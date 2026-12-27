@@ -1,5 +1,6 @@
 // ============================================================================
 // Forward Visibility Stage -> Standardized G-Buffer Base Pass
+// Supports Bindless Albedo, MetallicRoughness (glTF G=Rough, B=Metal), & Alpha Mask
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 
@@ -7,13 +8,13 @@ struct FGBufferPushConstants
 {
     float4x4 MVP;
     float3 BaseColor;
-    uint PackTexSampler;
+    uint PackTexIndices;
     float3 NormalRow0;
     float Metallic;
     float3 NormalRow1;
     float Roughness;
     float3 NormalRow2;
-    float ShadingModelId;
+    uint PackSamplerFlags;
 };
 
 [[vk::push_constant]]
@@ -35,9 +36,9 @@ struct FVSOutput
 
 struct FGBufferOutput
 {
-    float4 GBufferA     : SV_TARGET0; // BaseColor.rgb + Metallic
-    float4 GBufferB     : SV_TARGET1; // OctNormal.xy + Roughness + Specular
-    float4 GBufferC     : SV_TARGET2; // AO + ShadingModelID + CustomData
+    float4 GBufferA     : SV_TARGET0;
+    float4 GBufferB     : SV_TARGET1;
+    float4 GBufferC     : SV_TARGET2;
     float2 MotionVector : SV_TARGET3;
 };
 
@@ -58,13 +59,22 @@ FVSOutput MainVS(FVSInput Input)
 FGBufferOutput MainPS(FVSOutput Input)
 {
     FGBufferOutput Out;
-    uint AlbedoTexIdx = PC.PackTexSampler & 0xFFFFu;
-    uint SamplerIdx   = PC.PackTexSampler >> 16u;
+    uint AlbedoTexIdx = PC.PackTexIndices & 0xFFFFu;
+    uint MRTexIdx     = PC.PackTexIndices >> 16u;
+    uint SamplerIdx   = PC.PackSamplerFlags & 0xFFFFu;
+    bool bAlphaMasked = ((PC.PackSamplerFlags >> 16u) & 1u) != 0u;
+    float Cutoff      = float(PC.PackSamplerFlags >> 17u) / 32767.0;
+
+    SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SamplerIdx)];
     float3 Albedo = PC.BaseColor;
     if (AlbedoTexIdx != 0xFFFFu)
     {
-        SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SamplerIdx)];
-        Albedo *= BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].Sample(Samp, Input.UV).rgb;
+        float4 Sampled = BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].Sample(Samp, Input.UV);
+        if (bAlphaMasked && Sampled.a < Cutoff)
+        {
+            discard;
+        }
+        Albedo *= Sampled.rgb;
     }
     else
     {
@@ -73,9 +83,18 @@ FGBufferOutput MainPS(FVSOutput Input)
         Albedo *= lerp(1.0, 0.86, GridLine * 0.65);
     }
 
-    Out.GBufferA = float4(Albedo, PC.Metallic);
-    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.Roughness, 0.5);
-    Out.GBufferC = float4(1.0, PC.ShadingModelId, 0.0, 0.0);
+    float Metallic = PC.Metallic;
+    float Roughness = PC.Roughness;
+    if (MRTexIdx != 0xFFFFu)
+    {
+        float4 MR = BindlessTextures[NonUniformResourceIndex(MRTexIdx)].Sample(Samp, Input.UV);
+        Roughness = clamp(Roughness * MR.g, 0.05, 1.0);
+        Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
+    }
+
+    Out.GBufferA = float4(Albedo, Metallic);
+    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), Roughness, 0.5);
+    Out.GBufferC = float4(1.0, 1.0 / 255.0, 0.0, 0.0);
     Out.MotionVector = float2(0.0, 0.0);
     return Out;
 }

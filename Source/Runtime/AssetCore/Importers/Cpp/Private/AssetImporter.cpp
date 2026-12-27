@@ -4,6 +4,7 @@
 #include <assimp/Importer.hpp>
 #include <assimp/scene.h>
 #include <assimp/postprocess.h>
+#include <assimp/GltfMaterial.h>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -170,22 +171,56 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
             MatData.BaseColor[2] = Diffuse.b;
             MatData.BaseColor[3] = Diffuse.a;
         }
-        float Metallic = 0.0f;
-        if (Mat->Get(AI_MATKEY_METALLIC_FACTOR, Metallic) == AI_SUCCESS)
-        {
-            MatData.Metallic = Metallic;
-        }
-        float Roughness = 0.55f;
-        if (Mat->Get(AI_MATKEY_ROUGHNESS_FACTOR, Roughness) == AI_SUCCESS)
-        {
-            MatData.Roughness = std::clamp(Roughness, 0.05f, 1.0f);
-        }
         aiString TexPath;
         if ((Mat->GetTexture(aiTextureType_BASE_COLOR, 0, &TexPath) == AI_SUCCESS ||
              Mat->GetTexture(aiTextureType_DIFFUSE, 0, &TexPath) == AI_SUCCESS) &&
             TexPath.length > 0)
         {
             MatData.AlbedoTexturePath = (BaseDir / TexPath.C_Str()).generic_string();
+        }
+
+        aiString MRTexPath;
+        if ((Mat->GetTexture(AI_MATKEY_GLTF_PBRMETALLICROUGHNESS_METALLICROUGHNESS_TEXTURE, &MRTexPath) == AI_SUCCESS ||
+             Mat->GetTexture(aiTextureType_METALNESS, 0, &MRTexPath) == AI_SUCCESS ||
+             Mat->GetTexture(aiTextureType_DIFFUSE_ROUGHNESS, 0, &MRTexPath) == AI_SUCCESS) &&
+            MRTexPath.length > 0)
+        {
+            MatData.MetallicRoughnessTexturePath = (BaseDir / MRTexPath.C_Str()).generic_string();
+        }
+
+        const bool bIsGltf = (Ext == ".gltf" || Ext == ".glb");
+        float Metallic = 0.0f;
+        if (Mat->Get(AI_MATKEY_METALLIC_FACTOR, Metallic) == AI_SUCCESS)
+        {
+            MatData.Metallic = (bIsGltf && MatData.MetallicRoughnessTexturePath.empty() && Metallic > 0.99f)
+                ? 0.0f : std::clamp(Metallic, 0.0f, 1.0f);
+        }
+        else
+        {
+            // glTF defaults metallicFactor to 1.0 when MR texture exists, 0.0 otherwise (avoid black non-metals)
+            MatData.Metallic = (bIsGltf && !MatData.MetallicRoughnessTexturePath.empty()) ? 1.0f : 0.0f;
+        }
+
+        float Roughness = 0.55f;
+        if (Mat->Get(AI_MATKEY_ROUGHNESS_FACTOR, Roughness) == AI_SUCCESS)
+        {
+            MatData.Roughness = std::clamp(Roughness, 0.05f, 1.0f);
+        }
+        else if (bIsGltf && !MatData.MetallicRoughnessTexturePath.empty())
+        {
+            MatData.Roughness = 1.0f;
+        }
+
+        aiString AlphaMode;
+        if (Mat->Get(AI_MATKEY_GLTF_ALPHAMODE, AlphaMode) == AI_SUCCESS &&
+            std::strcmp(AlphaMode.C_Str(), "MASK") == 0)
+        {
+            MatData.bAlphaMasked = true;
+            float Cutoff = 0.5f;
+            if (Mat->Get(AI_MATKEY_GLTF_ALPHACUTOFF, Cutoff) == AI_SUCCESS)
+            {
+                MatData.AlphaCutoff = std::clamp(Cutoff, 0.01f, 0.99f);
+            }
         }
         Mesh->RenderData.Materials.push_back(std::move(MatData));
     }

@@ -86,6 +86,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
     float3 V = normalize(CameraPos - WorldPos);
+    // Flip back-facing normals so double-sided curtains/foliage shade naturally
+    if (dot(N, V) < 0.0)
+    {
+        N = -N;
+    }
     float ViewDepthCm = NearZ / max(Depth, 1e-6);
 
     // 1. Directional light (CSM 4-cascade soft shadow) + hemisphere ambient
@@ -93,7 +98,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float Shadow = SampleCSMShadow(ShadowDataIdx, WorldPos, N, ViewDepthCm);
     float3 Color = EvaluateDirectPBR(N, V, LDir, BaseColor, Metallic, Roughness, DirLightColor * DirLightInt) * Shadow;
     float Hemi = N.z * 0.5 + 0.5;
-    Color += lerp(float3(0.03, 0.04, 0.06), float3(0.10, 0.13, 0.19), Hemi) * BaseColor * AO;
+    Color += lerp(float3(0.07, 0.08, 0.11), float3(0.20, 0.24, 0.30), Hemi) * BaseColor * AO;
 
     // 2. Lookup 3D cluster & accumulate local dynamic lights in a single pass
     float LogZ = log(max(ViewDepthCm, NearZ) / NearZ) / log(FarZ / NearZ);

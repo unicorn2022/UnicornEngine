@@ -175,6 +175,10 @@ bool FAssetArchive::SaveStaticMesh(const UStaticMesh& Mesh, const FString& FileP
         WritePOD(Out, M.Metallic);
         WritePOD(Out, M.Roughness);
         WriteString(Out, M.AlbedoTexturePath);
+        WriteString(Out, M.MetallicRoughnessTexturePath);
+        const uint8 AlphaMaskByte = M.bAlphaMasked ? 1u : 0u;
+        WritePOD(Out, AlphaMaskByte);
+        WritePOD(Out, M.AlphaCutoff);
     }
 
     // LODs (including per-model Meshlet cluster buffers)
@@ -240,11 +244,15 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, u
     for (uint32 i = 0; i < MatCount; ++i)
     {
         auto& M = Mesh->RenderData.Materials[i];
+        uint8 AlphaMaskByte = 0u;
         if (!ReadString(In, M.Name) || !ReadPOD(In, M.BaseColor) || !ReadPOD(In, M.Metallic) ||
-            !ReadPOD(In, M.Roughness) || !ReadString(In, M.AlbedoTexturePath))
+            !ReadPOD(In, M.Roughness) || !ReadString(In, M.AlbedoTexturePath) ||
+            !ReadString(In, M.MetallicRoughnessTexturePath) ||
+            !ReadPOD(In, AlphaMaskByte) || !ReadPOD(In, M.AlphaCutoff))
         {
             return nullptr;
         }
+        M.bAlphaMasked = (AlphaMaskByte != 0u);
     }
 
     uint32 LodCount = 0;

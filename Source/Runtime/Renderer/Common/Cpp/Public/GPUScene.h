@@ -42,11 +42,12 @@ static_assert(sizeof(FGPUMeshletInstance) == 8, "FGPUMeshletInstance must be 8 b
 // 32 bytes GPU material record matching HLSL scalar layout
 struct FGPUMaterialData
 {
-    float BaseColor[4]{ 0.78f, 0.78f, 0.80f, 1.0f }; // 16B
-    float Metallic = 0.0f;                           //  4B
-    float Roughness = 0.55f;                         //  4B
-    float ShadingModelId = 1.0f / 255.0f;            //  4B
-    uint32 AlbedoTexIdx = UINT32_MAX;                //  4B
+    float BaseColor[3]{ 0.78f, 0.78f, 0.80f }; //  0..11
+    uint32 Flags = 0;                          // 12..15 (bit0=bAlphaMasked, high16=Cutoff*65535)
+    float Metallic = 0.0f;                     // 16..19
+    float Roughness = 0.55f;                   // 20..23
+    float ShadingModelId = 1.0f / 255.0f;      // 24..27
+    uint32 PackTexIndices = 0xFFFFFFFFu;       // 28..31 (low16=Albedo, high16=MetallicRoughness)
 };
 static_assert(sizeof(FGPUMaterialData) == 32, "FGPUMaterialData must be 32 bytes");
 

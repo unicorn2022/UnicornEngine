@@ -69,6 +69,11 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
 
     float3 WorldPos = ReconstructWorldPos(Input.UV, Depth, PC.InvViewProj);
     float3 V = normalize(PC.CameraPos - WorldPos);
+    // Flip back-facing normals so double-sided curtains/foliage shade naturally
+    if (dot(N, V) < 0.0)
+    {
+        N = -N;
+    }
 
     if (PC.Radius <= 0.0)
     {
@@ -78,7 +83,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         float Shadow = SampleCSMShadow(PC.ShadowDataBufIdx, WorldPos, N, ViewDepthCm);
         float3 Direct = EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity) * Shadow;
         float Hemi = N.z * 0.5 + 0.5;
-        float3 Ambient = lerp(float3(0.03, 0.04, 0.06), float3(0.10, 0.13, 0.19), Hemi) * BaseColor * AO;
+        float3 Ambient = lerp(float3(0.07, 0.08, 0.11), float3(0.20, 0.24, 0.30), Hemi) * BaseColor * AO;
         return float4(Direct + Ambient, 1.0);
     }
     else

@@ -38,9 +38,12 @@ namespace
     {
         float ViewProj[16];
         uint32 InstanceBufferIdx;
+        uint32 MeshletBufferIdx;
         uint32 MeshletInstanceBufferIdx;
+        uint32 MaterialBufferIdx;
+        uint32 LinearSamplerIdx;
     };
-    static_assert(sizeof(FVisRasterPC) == 72, "FVisRasterPC must be 72 bytes");
+    static_assert(sizeof(FVisRasterPC) == 84, "FVisRasterPC must be 84 bytes");
 
     struct FResolvePC
     {
@@ -141,7 +144,8 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
         PDesc.PixelShader = PS;
         PDesc.VertexLayout.Stride = sizeof(FStaticMeshVertex);
         PDesc.VertexLayout.Elements = {
-            { 0, offsetof(FStaticMeshVertex, Position), EVertexElementType::Float3 }
+            { 0, offsetof(FStaticMeshVertex, Position), EVertexElementType::Float3 },
+            { 3, offsetof(FStaticMeshVertex, UV),       EVertexElementType::Float2 }
         };
         PDesc.ColorAttachmentFormats = { EPixelFormat::R32_UINT };
         PDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
@@ -445,7 +449,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         FVisRasterPC RPC{};
         std::memcpy(RPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(RPC.ViewProj));
         RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+        RPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
         RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+        RPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+        RPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
         Cmd.SetPushConstants(&RPC, sizeof(RPC));
 
         Cmd.DrawIndexedIndirectCount(DrawArgsBuffer, 0, DrawCountBuffer, 0, BufferInstanceCapacity, sizeof(FGPUDrawIndexedIndirectCommand));
@@ -523,7 +530,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         FVisRasterPC RPC{};
         std::memcpy(RPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(RPC.ViewProj));
         RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+        RPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
         RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+        RPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+        RPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
         Cmd.SetPushConstants(&RPC, sizeof(RPC));
 
         Cmd.DrawIndexedIndirectCount(DrawArgsBuffer, 0, DrawCountBuffer, 0, BufferInstanceCapacity, sizeof(FGPUDrawIndexedIndirectCommand));

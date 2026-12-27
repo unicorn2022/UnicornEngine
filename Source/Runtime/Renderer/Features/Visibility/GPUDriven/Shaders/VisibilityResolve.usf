@@ -1,6 +1,7 @@
 // ============================================================================
 // GPU-Driven Meshlet Visibility Resolve -> Standardized G-Buffer A/B/C + MV
-// Unpacks 25-bit MeshletInstID + 7-bit LocalPrimID, resolves analytic barycentrics
+// Uses homogeneous clip-space barycentrics (immune to near-plane clipping w<=0)
+// and analytic UV gradients for SampleGrad Bindless PBR textures.
 // ============================================================================
 #define UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
 #include "/Engine/Common/Common.ush"
@@ -60,19 +61,13 @@ float4x4 LoadMatrixFromBuffer(RWByteAddressBuffer Buf, uint ByteOffset)
     );
 }
 
-float Cross2D(float2 A, float2 B)
+// Exact homogeneous clip-space perspective-correct barycentric weights (safe even when C.w <= 0)
+float3 ComputeClipBary(float2 NDC, float3 E0, float3 E1, float3 E2)
 {
-    return A.x * B.y - A.y * B.x;
-}
-
-float3 ComputePerspBary(float2 P, float2 P0, float2 P1, float2 P2, float InvArea, float3 RcpW)
-{
-    float L0 = Cross2D(P1 - P, P2 - P) * InvArea;
-    float L1 = Cross2D(P2 - P, P0 - P) * InvArea;
-    float L2 = 1.0 - L0 - L1;
-    float3 W = float3(L0, L1, L2) * RcpW;
+    float3 Ray = float3(NDC.x, NDC.y, 1.0);
+    float3 W = float3(dot(E0, Ray), dot(E1, Ray), dot(E2, Ray));
     float Sum = W.x + W.y + W.z;
-    return (abs(Sum) > 1e-8) ? (W / Sum) : float3(1.0, 0.0, 0.0);
+    return (abs(Sum) > 1e-12) ? (W / Sum) : float3(1.0, 0.0, 0.0);
 }
 
 void LoadVertex(RWByteAddressBuffer VBuf, uint VertexIndex, out float3 Pos, out float3 Norm, out float2 UV)
@@ -137,28 +132,23 @@ FGBufferOutput MainPS(FVSOutput Input)
     LoadVertex(VBuf, I1, Pos1, N1, UV1);
     LoadVertex(VBuf, I2, Pos2, N2, UV2);
 
-    float4 W0 = mul(WorldMat, float4(Pos0, 1.0));
-    float4 W1 = mul(WorldMat, float4(Pos1, 1.0));
-    float4 W2 = mul(WorldMat, float4(Pos2, 1.0));
+    float4 C0 = mul(ViewProj, mul(WorldMat, float4(Pos0, 1.0)));
+    float4 C1 = mul(ViewProj, mul(WorldMat, float4(Pos1, 1.0)));
+    float4 C2 = mul(ViewProj, mul(WorldMat, float4(Pos2, 1.0)));
 
-    float4 C0 = mul(ViewProj, W0);
-    float4 C1 = mul(ViewProj, W1);
-    float4 C2 = mul(ViewProj, W2);
-
-    float3 RcpW = 1.0 / max(float3(C0.w, C1.w, C2.w), 1e-5);
-    float2 P0 = C0.xy * RcpW.x;
-    float2 P1 = C1.xy * RcpW.y;
-    float2 P2 = C2.xy * RcpW.z;
+    float3 H0 = float3(C0.x, C0.y, C0.w);
+    float3 H1 = float3(C1.x, C1.y, C1.w);
+    float3 H2 = float3(C2.x, C2.y, C2.w);
+    float3 E0 = cross(H1, H2);
+    float3 E1 = cross(H2, H0);
+    float3 E2 = cross(H0, H1);
 
     float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
     float2 NDC = Input.Position.xy * InvVP * 2.0 - 1.0;
 
-    float Area = Cross2D(P1 - P0, P2 - P0);
-    float InvArea = (abs(Area) > 1e-8) ? (1.0 / Area) : 0.0;
-
-    float3 B   = ComputePerspBary(NDC, P0, P1, P2, InvArea, RcpW);
-    float3 Bdx = ComputePerspBary(NDC + float2(2.0 * InvVP.x, 0.0), P0, P1, P2, InvArea, RcpW);
-    float3 Bdy = ComputePerspBary(NDC + float2(0.0, 2.0 * InvVP.y), P0, P1, P2, InvArea, RcpW);
+    float3 B   = ComputeClipBary(NDC, E0, E1, E2);
+    float3 Bdx = ComputeClipBary(NDC + float2(2.0 * InvVP.x, 0.0), E0, E1, E2);
+    float3 Bdy = ComputeClipBary(NDC + float2(0.0, 2.0 * InvVP.y), E0, E1, E2);
 
     float2 UV   = UV0 * B.x   + UV1 * B.y   + UV2 * B.z;
     float2 UVdx = UV0 * Bdx.x + UV1 * Bdx.y + UV2 * Bdx.z;
@@ -175,20 +165,23 @@ FGBufferOutput MainPS(FVSOutput Input)
     float2 CurrUV = (CurrClip.xy / max(CurrClip.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
 
-    // Load material
+    // Load material (32B layout)
     uint MatOff = MaterialIndex * 32u;
-    float4 BaseColor    = asfloat(MatBuf.Load4(MatOff + 0u));
+    float3 BaseColor    = asfloat(MatBuf.Load3(MatOff + 0u));
     float  Metallic     = asfloat(MatBuf.Load(MatOff + 16u));
     float  Roughness    = asfloat(MatBuf.Load(MatOff + 20u));
     float  ShadingModel = asfloat(MatBuf.Load(MatOff + 24u));
-    uint   AlbedoTexIdx = MatBuf.Load(MatOff + 28u);
+    uint   PackTex      = MatBuf.Load(MatOff + 28u);
+    uint   AlbedoTexIdx = PackTex & 0xFFFFu;
+    uint   MRTexIdx     = PackTex >> 16u;
 
-    float3 Albedo = BaseColor.rgb;
-    if (AlbedoTexIdx != 0xFFFFFFFFu)
+    float2 dUVdx = UVdx - UV;
+    float2 dUVdy = UVdy - UV;
+    SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    float3 Albedo = BaseColor;
+    if (AlbedoTexIdx != 0xFFFFu)
     {
-        float2 dUVdx = UVdx - UV;
-        float2 dUVdy = UVdy - UV;
-        SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
         Albedo *= BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb;
     }
     else
@@ -197,6 +190,13 @@ FGBufferOutput MainPS(FVSOutput Input)
         float2 Grid = abs(frac(ScaledUV - 0.5) - 0.5) / max(dUV * 2.0, 1e-4);
         float GridLine = 1.0 - min(min(Grid.x, Grid.y), 1.0);
         Albedo *= lerp(1.0, 0.86, GridLine * 0.65);
+    }
+
+    if (MRTexIdx != 0xFFFFu)
+    {
+        float4 MR = BindlessTextures[NonUniformResourceIndex(MRTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy);
+        Roughness = clamp(Roughness * MR.g, 0.05, 1.0);
+        Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
     }
 
     Out.GBufferA = float4(Albedo, Metallic);

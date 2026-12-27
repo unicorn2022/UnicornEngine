@@ -7,15 +7,15 @@ namespace
     // 128 bytes exact match for PushConstant limit
     struct FGBufferPushConstants
     {
-        float MVP[16];          // 64B
-        float BaseColor[3];     // 12B
-        uint32 PackTexSampler;  //  4B (low16=AlbedoTexIdx or 0xFFFF, high16=SamplerIdx)
-        float NormalRow0[3];    // 12B
-        float Metallic;         //  4B
-        float NormalRow1[3];    // 12B
-        float Roughness;        //  4B
-        float NormalRow2[3];    // 12B
-        float ShadingModelId;   //  4B
+        float MVP[16];            // 64B
+        float BaseColor[3];       // 12B
+        uint32 PackTexIndices;    //  4B (low16=Albedo, high16=MetallicRoughness)
+        float NormalRow0[3];      // 12B
+        float Metallic;           //  4B
+        float NormalRow1[3];      // 12B
+        float Roughness;          //  4B
+        float NormalRow2[3];      // 12B
+        uint32 PackSamplerFlags;  //  4B (bits 0..15=Sampler, bit16=AlphaMasked, bits 17..31=Cutoff*32767)
     };
     static_assert(sizeof(FGBufferPushConstants) == 128, "FGBufferPushConstants must be 128 bytes!");
 }
@@ -165,6 +165,9 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
 
                 const auto& Mats = Proxy->Mesh->RenderData.Materials;
                 uint32 AlbedoIdx = 0xFFFFu;
+                uint32 MRIdx = 0xFFFFu;
+                bool bAlphaMasked = false;
+                float Cutoff = 0.5f;
                 if (Sec.MaterialIndex < Mats.size())
                 {
                     const auto& M = Mats[Sec.MaterialIndex];
@@ -173,10 +176,17 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                     PC.BaseColor[2] = M.BaseColor[2];
                     PC.Metallic = M.Metallic;
                     PC.Roughness = M.Roughness;
+                    bAlphaMasked = M.bAlphaMasked;
+                    Cutoff = M.AlphaCutoff;
                     if (Sec.MaterialIndex < Proxy->Mesh->MaterialAlbedoTextures.size() &&
                         Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex])
                     {
-                        AlbedoIdx = Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex]->GetBindlessIndex();
+                        AlbedoIdx = Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex]->GetBindlessIndex() & 0xFFFFu;
+                    }
+                    if (Sec.MaterialIndex < Proxy->Mesh->MaterialMetallicRoughnessTextures.size() &&
+                        Proxy->Mesh->MaterialMetallicRoughnessTextures[Sec.MaterialIndex])
+                    {
+                        MRIdx = Proxy->Mesh->MaterialMetallicRoughnessTextures[Sec.MaterialIndex]->GetBindlessIndex() & 0xFFFFu;
                     }
                 }
                 else
@@ -185,9 +195,10 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                     PC.Metallic = 0.0f;
                     PC.Roughness = 0.55f;
                 }
-                const uint32 SampIdx = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : 0u;
-                PC.PackTexSampler = (AlbedoIdx & 0xFFFFu) | ((SampIdx & 0xFFFFu) << 16u);
-                PC.ShadingModelId = 1.0f / 255.0f; // DefaultLit
+                const uint32 SampIdx = LinearRepeatSampler ? (LinearRepeatSampler->GetBindlessIndex() & 0xFFFFu) : 0u;
+                const uint32 Cutoff15 = static_cast<uint32>(std::clamp(Cutoff, 0.0f, 1.0f) * 32767.0f) & 0x7FFFu;
+                PC.PackTexIndices = AlbedoIdx | (MRIdx << 16u);
+                PC.PackSamplerFlags = SampIdx | (bAlphaMasked ? (1u << 16u) : 0u) | (Cutoff15 << 17u);
 
                 Cmd.SetPushConstants(&PC, sizeof(PC));
                 Cmd.DrawIndexed(Sec.IndexCount, 1, Sec.FirstIndex);

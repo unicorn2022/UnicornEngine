@@ -77,14 +77,25 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 for (size_t i = 0; i < SrcMats.size(); ++i)
                 {
                     FGPUMaterialData GM;
-                    std::memcpy(GM.BaseColor, SrcMats[i].BaseColor, sizeof(GM.BaseColor));
+                    GM.BaseColor[0] = SrcMats[i].BaseColor[0];
+                    GM.BaseColor[1] = SrcMats[i].BaseColor[1];
+                    GM.BaseColor[2] = SrcMats[i].BaseColor[2];
+                    const uint32 CutoffU16 = static_cast<uint32>(std::clamp(SrcMats[i].AlphaCutoff, 0.0f, 1.0f) * 65535.0f);
+                    GM.Flags = (SrcMats[i].bAlphaMasked ? 1u : 0u) | (CutoffU16 << 16u);
                     GM.Metallic = SrcMats[i].Metallic;
                     GM.Roughness = SrcMats[i].Roughness;
                     GM.ShadingModelId = 1.0f / 255.0f;
+                    uint32 AlbedoIdx = 0xFFFFu;
+                    uint32 MRIdx = 0xFFFFu;
                     if (i < Mesh->MaterialAlbedoTextures.size() && Mesh->MaterialAlbedoTextures[i])
                     {
-                        GM.AlbedoTexIdx = Mesh->MaterialAlbedoTextures[i]->GetBindlessIndex();
+                        AlbedoIdx = Mesh->MaterialAlbedoTextures[i]->GetBindlessIndex() & 0xFFFFu;
                     }
+                    if (i < Mesh->MaterialMetallicRoughnessTextures.size() && Mesh->MaterialMetallicRoughnessTextures[i])
+                    {
+                        MRIdx = Mesh->MaterialMetallicRoughnessTextures[i]->GetBindlessIndex() & 0xFFFFu;
+                    }
+                    GM.PackTexIndices = AlbedoIdx | (MRIdx << 16u);
                     Materials.push_back(GM);
                 }
             }

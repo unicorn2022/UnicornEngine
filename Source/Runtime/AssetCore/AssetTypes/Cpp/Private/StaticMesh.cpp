@@ -22,48 +22,56 @@ void UStaticMesh::UploadToGPU(FDynamicRHI& RHI)
           Name + "_IB" },
         LOD0.Indices.data());
 
-    // Load & deduplicate material albedo textures into Bindless SRV heap
+    // Load & deduplicate material textures (Albedo sRGB + MetallicRoughness linear) into Bindless SRV heap
     MaterialAlbedoTextures.clear();
     MaterialAlbedoTextures.resize(RenderData.Materials.size());
-    TMap<FString, FRHITextureRef> TexCache;
-    uint32 LoadedUniqueCount = 0;
+    MaterialMetallicRoughnessTextures.clear();
+    MaterialMetallicRoughnessTextures.resize(RenderData.Materials.size());
 
-    for (size_t i = 0; i < RenderData.Materials.size(); ++i)
+    TMap<FString, FRHITextureRef> TexCache;
+    auto LoadOrGet = [&](const FString& TexPath, bool bSRGB, uint32& OutCounter) -> FRHITextureRef
     {
-        const FString& TexPath = RenderData.Materials[i].AlbedoTexturePath;
         if (TexPath.empty())
         {
-            continue;
+            return nullptr;
         }
-        auto It = TexCache.find(TexPath);
+        const FString Key = (bSRGB ? "S:" : "L:") + TexPath;
+        auto It = TexCache.find(Key);
         if (It != TexCache.end())
         {
-            MaterialAlbedoTextures[i] = It->second;
-            continue;
+            return It->second;
         }
-        TSharedPtr<UTexture2D> Img = FTextureImporter::LoadTextureRGBA8(TexPath, /*bSRGB=*/true);
+        TSharedPtr<UTexture2D> Img = FTextureImporter::LoadTextureRGBA8(TexPath, bSRGB);
         if (!Img || Img->PixelsRGBA8.empty())
         {
-            continue;
+            return nullptr;
         }
         FRHITextureDesc TDesc;
         TDesc.Width = Img->Width;
         TDesc.Height = Img->Height;
         TDesc.Depth = 1;
         TDesc.MipLevels = 1;
-        TDesc.Format = EPixelFormat::R8G8B8A8_SRGB;
+        TDesc.Format = bSRGB ? EPixelFormat::R8G8B8A8_SRGB : EPixelFormat::R8G8B8A8_UNORM;
         TDesc.Usage = ETextureUsageFlags::Sampled;
         TDesc.DebugName = std::filesystem::path(TexPath).filename().string();
 
         FRHITextureRef GpuTex = RHI.CreateTexture2D(TDesc, Img->PixelsRGBA8.data(), Img->PixelsRGBA8.size());
-        TexCache.emplace(TexPath, GpuTex);
-        MaterialAlbedoTextures[i] = GpuTex;
-        ++LoadedUniqueCount;
+        TexCache.emplace(Key, GpuTex);
+        ++OutCounter;
+        return GpuTex;
+    };
+
+    uint32 LoadedAlbedoCount = 0;
+    uint32 LoadedMRCount = 0;
+    for (size_t i = 0; i < RenderData.Materials.size(); ++i)
+    {
+        MaterialAlbedoTextures[i] = LoadOrGet(RenderData.Materials[i].AlbedoTexturePath, /*bSRGB=*/true, LoadedAlbedoCount);
+        MaterialMetallicRoughnessTextures[i] = LoadOrGet(RenderData.Materials[i].MetallicRoughnessTexturePath, /*bSRGB=*/false, LoadedMRCount);
     }
 
-    if (LoadedUniqueCount > 0)
+    if (LoadedAlbedoCount > 0 || LoadedMRCount > 0)
     {
-        UNICORN_LOG(LogAssetCore, Display, "模型 [%s] 已上传 %u 张唯一 Albedo 贴图至 Bindless 堆（共 %zu 个材质）",
-            Name.c_str(), LoadedUniqueCount, RenderData.Materials.size());
+        UNICORN_LOG(LogAssetCore, Display, "模型 [%s] 已上传 %u 张 Albedo + %u 张 MetallicRoughness 贴图至 Bindless 堆（共 %zu 个材质）",
+            Name.c_str(), LoadedAlbedoCount, LoadedMRCount, RenderData.Materials.size());
     }
 }

@@ -789,6 +789,7 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     Feat13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
     Feat13.dynamicRendering = VK_TRUE;
     Feat13.synchronization2 = VK_TRUE;
+    Feat13.shaderDemoteToHelperInvocation = VK_TRUE;
 
     VkPhysicalDeviceVulkan12Features Feat12{};
     Feat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;

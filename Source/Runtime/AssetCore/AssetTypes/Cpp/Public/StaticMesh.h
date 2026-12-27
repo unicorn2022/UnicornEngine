@@ -55,6 +55,9 @@ struct FMaterialAssetData
     float Metallic = 0.0f;
     float Roughness = 0.55f;
     FString AlbedoTexturePath;
+    FString MetallicRoughnessTexturePath;
+    bool bAlphaMasked = false;
+    float AlphaCutoff = 0.5f;
 };
 
 struct FStaticMeshRenderData
@@ -75,6 +78,7 @@ public:
     FRHIBufferRef VertexBuffer;
     FRHIBufferRef IndexBuffer;
     TArray<FRHITextureRef> MaterialAlbedoTextures;
+    TArray<FRHITextureRef> MaterialMetallicRoughnessTextures;
 
     bool IsValid() const { return !RenderData.LODs.empty() && !RenderData.LODs[0].Vertices.empty(); }
     void UploadToGPU(class FDynamicRHI& RHI);
