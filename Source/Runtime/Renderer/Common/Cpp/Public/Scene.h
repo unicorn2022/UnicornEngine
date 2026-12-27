@@ -34,6 +34,45 @@ struct FPointLightData
     int32 ShadowSlot = -1;
 };
 
+struct FSkyAtmosphereData
+{
+    bool bEnabled = false;
+    float CloudCoverage = 0.48f;
+    float CloudDensity = 0.85f;
+    float WindSpeed = 1.0f;
+    float AerialFogDensity = 0.000045f;
+};
+
+struct FParticleEmitterData
+{
+    FVector WorldPosition = FVector::ZeroVector();
+    FVector SpawnExtent = FVector(500.0f, 700.0f, 340.0f);
+    FVector ColorA = FVector(1.0f, 0.55f, 0.16f);
+    FVector ColorB = FVector(0.82f, 0.90f, 1.0f);
+    uint32 ActiveParticleCount = 1024;
+    float EmissionScale = 1.8f;
+    float ParticleSizeScale = 1.0f;
+    float SimulationSpeed = 1.0f;
+    float SoftFadeCm = 35.0f;
+};
+
+enum class EBillboardStyle : uint32
+{
+    SoftGlow   = 0,
+    RingBeacon = 1,
+    StarFlare  = 2
+};
+
+struct FBillboardData
+{
+    FVector WorldPosition = FVector::ZeroVector();
+    FVector2D Size = FVector2D(64.0f, 64.0f);
+    FVector Color = FVector(0.35f, 0.85f, 1.0f);
+    float Intensity = 2.4f;
+    EBillboardStyle Style = EBillboardStyle::RingBeacon;
+    float SoftFadeCm = 25.0f;
+};
+
 struct FSceneView
 {
     FIntPoint ViewportSize{ 1280, 720 };
@@ -63,5 +102,8 @@ public:
     TArray<TSharedPtr<FPrimitiveSceneProxy>> Primitives;
     FDirectionalLightData DirectionalLight;
     TArray<FPointLightData> PointLights;
+    FSkyAtmosphereData SkyAtmosphere;
+    TArray<FParticleEmitterData> ParticleEmitters;
+    TArray<FBillboardData> Billboards;
     FBox SceneBounds;
 };

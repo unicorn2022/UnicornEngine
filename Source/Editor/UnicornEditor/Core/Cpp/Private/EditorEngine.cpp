@@ -112,7 +112,7 @@ bool UEditorEngine::InitImGui()
         Builder.AddText(AllLocText.c_str());
     }
     Builder.AddText(
-        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•◆矢栅锥凑糙盏轨遮挡塔剖矩联渲纹绑偏航俯仰朝向组灯日机模环副删槽上限搜索新增分组概览影响半径名称世界提示注首参数序轨键插值阶跃暂停循环倍速覆盖跳转时长剪辑刻帧暂无线性平滑自动移除个见面板无量率密度风速雾浓度尺寸模拟软淡出物理散射步进公告牌火烬微尘");
+        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•◆矢栅锥凑糙盏轨遮挡塔剖矩联渲纹绑偏航俯仰朝向组灯日机模环副删槽上限搜索新增分组概览影响半径名称世界提示注首参数序轨键插值阶跃暂停循环倍速覆盖跳转时长剪辑刻帧暂无线性平滑自动移除个见面板无量率密度风速雾浓度尺寸模拟软淡出物理散射步进公告牌火烬微尘标芒信射范主辅样式框宽高柔和辉");
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -534,7 +534,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         {
             if (FSceneNode* SelNode = ActiveWorld->FindNode(OutlinerPanel.SelectedNodeId))
             {
-                if (SelNode->Type != ESceneNodeType::PostProcessAndGI)
+                if (SelNode->Type != ESceneNodeType::PostProcessAndGI && SelNode->Type != ESceneNodeType::SkyAtmosphere)
                 {
                     if (FTransformTrack* Tr = ActiveWorld->AnimationSequence.FindOrAddTrack(SelNode->Id, SelNode->Name))
                     {
@@ -603,6 +603,9 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
     const FIntPoint SwapSize = VulkanRHI.GetViewport()->GetSize();
     const TArray<FPointLightData> FramePointLights = ActiveWorld->bEnablePointLights ? ActiveWorld->Scene.PointLights : TArray<FPointLightData>{};
     const FDirectionalLightData FrameDirLight = ActiveWorld->Scene.DirectionalLight;
+    const FSkyAtmosphereData FrameSky = ActiveWorld->Scene.SkyAtmosphere;
+    const TArray<FParticleEmitterData> FrameEmitters = ActiveWorld->Scene.ParticleEmitters;
+    const TArray<FBillboardData> FrameBillboards = ActiveWorld->Scene.Billboards;
     const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = ActiveWorld->Scene.Primitives;
     const FBox FrameSceneBounds = ActiveWorld->SceneBounds;
     const FRHITextureRef FrameViewportRT = ViewportRT;
@@ -611,13 +614,16 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
     const FPinInspectSelection FrameInspect = InspectSelection;
 
     ENQUEUE_RENDER_COMMAND(RenderEditorFrame)(
-        [this, FramePrimitives, FramePointLights, FrameDirLight, FrameSceneBounds, SceneView, SwapSize,
+        [this, FramePrimitives, FramePointLights, FrameDirLight, FrameSky, FrameEmitters, FrameBillboards, FrameSceneBounds, SceneView, SwapSize,
          FrameViewportRT, PrevVPAccess, FrameInspect, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
     {
         FScene RTScene;
         RTScene.Primitives = FramePrimitives;
         RTScene.DirectionalLight = FrameDirLight;
         RTScene.PointLights = FramePointLights;
+        RTScene.SkyAtmosphere = FrameSky;
+        RTScene.ParticleEmitters = FrameEmitters;
+        RTScene.Billboards = FrameBillboards;
         RTScene.SceneBounds = FrameSceneBounds;
 
         auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();

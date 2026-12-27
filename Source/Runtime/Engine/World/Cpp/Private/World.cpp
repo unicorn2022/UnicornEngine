@@ -160,6 +160,7 @@ void UWorld::BuildDefaultSceneGraph()
     Nodes.clear();
     NextNodeId = 1;
     UserLightCounter = 1;
+    UserEffectCounter = 1;
 
     // 1. Camera (root, non-removable)
     if (FSceneNode* CamNode = CreateNode("主摄像机", ESceneNodeType::Camera, 0))
@@ -175,6 +176,13 @@ void UWorld::BuildDefaultSceneGraph()
     {
         EnvironmentNodeId = EnvNode->Id;
         EnvNode->bRemovable = false;
+    }
+
+    // 2b. Sky Atmosphere & Volumetric Clouds (root, toggleable)
+    if (FSceneNode* SkyNode = CreateNode("大气与体积云", ESceneNodeType::SkyAtmosphere, 0))
+    {
+        SkyAtmosphereNodeId = SkyNode->Id;
+        SkyNode->bRemovable = true;
     }
 
     // 3. Lights folder
@@ -224,6 +232,59 @@ void UWorld::BuildDefaultSceneGraph()
                 M->bRemovable = (i != 0);
                 M->Transform.SetFromMatrix(P->LocalToWorld);
             }
+        }
+    }
+
+    // 4b. Effects & Billboards folder (Particle Emitters + Standalone Billboards)
+    if (FSceneNode* EffectsFolder = CreateNode("特效与公告牌", ESceneNodeType::Folder, 0))
+    {
+        RootEffectsFolderId = EffectsFolder->Id;
+        EffectsFolder->bRemovable = false;
+
+        const FVector Half = (SceneBounds.Max - SceneBounds.Min) * 0.5f;
+        const float SpanX = std::min(Half.X * 0.65f, 800.0f);
+        const float SpanY = std::min(Half.Y * 0.72f, 1100.0f);
+        const float MinZ = SceneBounds.Min.Z + 30.0f;
+        const float MaxZ = std::min(SceneBounds.Max.Z - 40.0f, MinZ + 780.0f);
+        const FVector PartCenter(SceneCenter.X, SceneCenter.Y, (MinZ + std::max(MinZ + 100.0f, MaxZ)) * 0.5f);
+        const FVector PartExtent(std::max(100.0f, SpanX), std::max(100.0f, SpanY), std::max(80.0f, (std::max(MinZ + 100.0f, MaxZ) - MinZ) * 0.5f));
+
+        if (FSceneNode* Emitter = CreateNode("中庭浮尘与火烬", ESceneNodeType::ParticleEmitter, RootEffectsFolderId))
+        {
+            Emitter->Transform.Position = PartCenter;
+            Emitter->ParticleSpawnExtent = PartExtent;
+            Emitter->ParticleCount = 1024;
+            Emitter->ParticleEmission = 1.8f;
+            Emitter->ParticleSizeScale = 1.0f;
+            Emitter->ParticleSimSpeed = 1.0f;
+            Emitter->ParticleSoftFadeCm = 35.0f;
+            Emitter->ParticleColorA = FVector(1.0f, 0.55f, 0.16f);
+            Emitter->ParticleColorB = FVector(0.82f, 0.90f, 1.0f);
+            Emitter->bRemovable = true;
+        }
+
+        const float BBZ = SceneBounds.Min.Z + (bIsLargeInterior ? 260.0f : SceneRadius * 0.6f);
+        const float BBOffX = bIsLargeInterior ? -160.0f : -SceneRadius * 0.4f;
+        const float BBOffY = bIsLargeInterior ? -280.0f : SceneRadius * 0.2f;
+        if (FSceneNode* BB1 = CreateNode("中庭公告牌_01", ESceneNodeType::Billboard, RootEffectsFolderId))
+        {
+            BB1->Transform.Position = FVector(SceneCenter.X + BBOffX, SceneCenter.Y + BBOffY, BBZ);
+            BB1->BillboardColor = FVector(1.0f, 0.78f, 0.30f);
+            BB1->BillboardIntensity = 2.6f;
+            BB1->BillboardSize = FVector2D(58.0f, 58.0f);
+            BB1->BillboardStyle = EBillboardStyle::RingBeacon;
+            BB1->BillboardSoftFadeCm = 25.0f;
+            BB1->bRemovable = true;
+        }
+        if (FSceneNode* BB2 = CreateNode("中庭公告牌_02", ESceneNodeType::Billboard, RootEffectsFolderId))
+        {
+            BB2->Transform.Position = FVector(SceneCenter.X - BBOffX, SceneCenter.Y + BBOffY + (bIsLargeInterior ? 420.0f : 0.0f), BBZ + 70.0f);
+            BB2->BillboardColor = FVector(0.32f, 0.86f, 1.0f);
+            BB2->BillboardIntensity = 2.8f;
+            BB2->BillboardSize = FVector2D(64.0f, 64.0f);
+            BB2->BillboardStyle = EBillboardStyle::StarFlare;
+            BB2->BillboardSoftFadeCm = 25.0f;
+            BB2->bRemovable = true;
         }
     }
 
@@ -389,6 +450,56 @@ FSceneNode* UWorld::AddDirectionalLightNode(uint64 ParentId)
     return DL;
 }
 
+FSceneNode* UWorld::AddSkyAtmosphereNode(uint64 ParentId)
+{
+    char Buf[64]{};
+    std::snprintf(Buf, sizeof(Buf), "大气与体积云_%02u", UserEffectCounter++);
+    FSceneNode* Sky = CreateNode(Buf, ESceneNodeType::SkyAtmosphere, ParentId);
+    if (!Sky) return nullptr;
+    Sky->bRemovable = true;
+    SkyAtmosphereNodeId = Sky->Id;
+    return Sky;
+}
+
+FSceneNode* UWorld::AddParticleEmitterNode(const FVector& WorldPos, uint64 ParentId)
+{
+    if (ParentId == 0) ParentId = RootEffectsFolderId;
+    char Buf[64]{};
+    std::snprintf(Buf, sizeof(Buf), "粒子发射器_%02u", UserEffectCounter++);
+    FSceneNode* Em = CreateNode(Buf, ESceneNodeType::ParticleEmitter, ParentId);
+    if (!Em) return nullptr;
+    const FMatrix ParentInv = GetParentWorldMatrix(Em->Id).Inverted();
+    Em->Transform.Position = ParentInv.TransformPosition(WorldPos);
+    Em->WorldMatrix = GetParentWorldMatrix(Em->Id) * Em->Transform.LocalMatrix();
+    Em->ParticleSpawnExtent = FVector(220.0f, 220.0f, 180.0f);
+    Em->ParticleCount = 512;
+    Em->ParticleEmission = 2.0f;
+    Em->ParticleSizeScale = 1.0f;
+    Em->ParticleSimSpeed = 1.0f;
+    Em->ParticleSoftFadeCm = 35.0f;
+    Em->bRemovable = true;
+    return Em;
+}
+
+FSceneNode* UWorld::AddBillboardNode(const FVector& WorldPos, uint64 ParentId, EBillboardStyle Style)
+{
+    if (ParentId == 0) ParentId = RootEffectsFolderId;
+    char Buf[64]{};
+    std::snprintf(Buf, sizeof(Buf), "公告牌_%02u", UserEffectCounter++);
+    FSceneNode* BB = CreateNode(Buf, ESceneNodeType::Billboard, ParentId);
+    if (!BB) return nullptr;
+    const FMatrix ParentInv = GetParentWorldMatrix(BB->Id).Inverted();
+    BB->Transform.Position = ParentInv.TransformPosition(WorldPos);
+    BB->WorldMatrix = GetParentWorldMatrix(BB->Id) * BB->Transform.LocalMatrix();
+    BB->BillboardStyle = Style;
+    BB->BillboardSize = FVector2D(64.0f, 64.0f);
+    BB->BillboardColor = (Style == EBillboardStyle::RingBeacon) ? FVector(1.0f, 0.78f, 0.30f) : FVector(0.35f, 0.85f, 1.0f);
+    BB->BillboardIntensity = 2.5f;
+    BB->BillboardSoftFadeCm = 25.0f;
+    BB->bRemovable = true;
+    return BB;
+}
+
 FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
 {
     const FSceneNode* Src = FindNode(NodeId);
@@ -406,7 +517,24 @@ FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
     Copy->LightIntensity = Src->LightIntensity;
     Copy->LightRadius = Src->LightRadius;
     Copy->bCastShadow = Src->bCastShadow;
-    Copy->PrimitiveIndex = -1; // Only duplicate transform/light nodes without duplicating GPU mesh buffers
+    Copy->CloudCoverage = Src->CloudCoverage;
+    Copy->CloudDensity = Src->CloudDensity;
+    Copy->WindSpeed = Src->WindSpeed;
+    Copy->AerialFogDensity = Src->AerialFogDensity;
+    Copy->ParticleSpawnExtent = Src->ParticleSpawnExtent;
+    Copy->ParticleColorA = Src->ParticleColorA;
+    Copy->ParticleColorB = Src->ParticleColorB;
+    Copy->ParticleCount = Src->ParticleCount;
+    Copy->ParticleEmission = Src->ParticleEmission;
+    Copy->ParticleSizeScale = Src->ParticleSizeScale;
+    Copy->ParticleSimSpeed = Src->ParticleSimSpeed;
+    Copy->ParticleSoftFadeCm = Src->ParticleSoftFadeCm;
+    Copy->BillboardColor = Src->BillboardColor;
+    Copy->BillboardIntensity = Src->BillboardIntensity;
+    Copy->BillboardSize = Src->BillboardSize;
+    Copy->BillboardStyle = Src->BillboardStyle;
+    Copy->BillboardSoftFadeCm = Src->BillboardSoftFadeCm;
+    Copy->PrimitiveIndex = -1; // Only duplicate transform/light/effect nodes without duplicating GPU mesh buffers
     if (Src->Type == ESceneNodeType::StaticMesh)
     {
         Copy->Type = ESceneNodeType::Folder;
@@ -550,6 +678,10 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
     bool bSetSun = false;
 
     Scene.PointLights.clear();
+    Scene.SkyAtmosphere = FSkyAtmosphereData{};
+    Scene.ParticleEmitters.clear();
+    Scene.Billboards.clear();
+    bool bSetSky = false;
 
     // Helper checks effective enable state walking ancestors
     auto IsEffectivelyEnabled = [this](const FSceneNode* N) -> bool
@@ -600,6 +732,45 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
                 Proxy->bVisible = bActive;
                 Proxy->bCastShadow = N->bCastShadow;
             }
+        }
+        else if (N->Type == ESceneNodeType::SkyAtmosphere && bActive && !bSetSky)
+        {
+            bSetSky = true;
+            Scene.SkyAtmosphere.bEnabled = true;
+            Scene.SkyAtmosphere.CloudCoverage = N->CloudCoverage;
+            Scene.SkyAtmosphere.CloudDensity = N->CloudDensity;
+            Scene.SkyAtmosphere.WindSpeed = N->WindSpeed;
+            Scene.SkyAtmosphere.AerialFogDensity = N->AerialFogDensity;
+        }
+        else if (N->Type == ESceneNodeType::ParticleEmitter && bActive)
+        {
+            FParticleEmitterData Em;
+            Em.WorldPosition = TransformPositionFromMatrix(N->WorldMatrix);
+            Em.SpawnExtent = FVector(
+                std::max(10.0f, N->ParticleSpawnExtent.X * std::abs(N->Transform.Scale.X)),
+                std::max(10.0f, N->ParticleSpawnExtent.Y * std::abs(N->Transform.Scale.Y)),
+                std::max(10.0f, N->ParticleSpawnExtent.Z * std::abs(N->Transform.Scale.Z)));
+            Em.ColorA = N->ParticleColorA;
+            Em.ColorB = N->ParticleColorB;
+            Em.ActiveParticleCount = N->ParticleCount;
+            Em.EmissionScale = N->ParticleEmission;
+            Em.ParticleSizeScale = N->ParticleSizeScale;
+            Em.SimulationSpeed = N->ParticleSimSpeed;
+            Em.SoftFadeCm = N->ParticleSoftFadeCm;
+            Scene.ParticleEmitters.push_back(Em);
+        }
+        else if (N->Type == ESceneNodeType::Billboard && bActive)
+        {
+            FBillboardData BB;
+            BB.WorldPosition = TransformPositionFromMatrix(N->WorldMatrix);
+            BB.Size = FVector2D(
+                std::max(2.0f, N->BillboardSize.X * std::abs(N->Transform.Scale.X)),
+                std::max(2.0f, N->BillboardSize.Y * std::abs(N->Transform.Scale.Z)));
+            BB.Color = N->BillboardColor;
+            BB.Intensity = N->BillboardIntensity;
+            BB.Style = N->BillboardStyle;
+            BB.SoftFadeCm = N->BillboardSoftFadeCm;
+            Scene.Billboards.push_back(BB);
         }
     }
 }
@@ -669,10 +840,13 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->NextNodeId = NextNodeId;
     Copy->RootLightsFolderId = RootLightsFolderId;
     Copy->RootMeshesFolderId = RootMeshesFolderId;
+    Copy->RootEffectsFolderId = RootEffectsFolderId;
     Copy->CameraNodeId = CameraNodeId;
     Copy->EnvironmentNodeId = EnvironmentNodeId;
+    Copy->SkyAtmosphereNodeId = SkyAtmosphereNodeId;
     Copy->PrimarySunNodeId = PrimarySunNodeId;
     Copy->UserLightCounter = UserLightCounter;
+    Copy->UserEffectCounter = UserEffectCounter;
     Copy->AnimationSequence = AnimationSequence;
     Copy->AnimationSequence.CurrentTime = 0.0f;
     Copy->AnimationSequence.bPlaying = !Copy->AnimationSequence.Tracks.empty();
@@ -684,6 +858,9 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     }
     Copy->Scene.DirectionalLight = Scene.DirectionalLight;
     Copy->Scene.PointLights = Scene.PointLights;
+    Copy->Scene.SkyAtmosphere = Scene.SkyAtmosphere;
+    Copy->Scene.ParticleEmitters = Scene.ParticleEmitters;
+    Copy->Scene.Billboards = Scene.Billboards;
     Copy->Scene.Primitives.reserve(Scene.Primitives.size());
     for (const auto& P : Scene.Primitives)
     {

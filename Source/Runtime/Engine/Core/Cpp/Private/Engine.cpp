@@ -460,16 +460,22 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec);
     const TArray<FPointLightData> FramePointLights = ActiveWorld->bEnablePointLights ? ActiveWorld->Scene.PointLights : TArray<FPointLightData>{};
     const FDirectionalLightData FrameDirLight = ActiveWorld->Scene.DirectionalLight;
+    const FSkyAtmosphereData FrameSky = ActiveWorld->Scene.SkyAtmosphere;
+    const TArray<FParticleEmitterData> FrameEmitters = ActiveWorld->Scene.ParticleEmitters;
+    const TArray<FBillboardData> FrameBillboards = ActiveWorld->Scene.Billboards;
     const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = ActiveWorld->Scene.Primitives;
     const FBox FrameSceneBounds = ActiveWorld->SceneBounds;
 
     ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
-        [this, FramePrimitives, FramePointLights, FrameDirLight, FrameSceneBounds, View, FrameIndex](FRHICommandListImmediate& RHICmdList)
+        [this, FramePrimitives, FramePointLights, FrameDirLight, FrameSky, FrameEmitters, FrameBillboards, FrameSceneBounds, View, FrameIndex](FRHICommandListImmediate& RHICmdList)
     {
         FScene RTScene;
         RTScene.Primitives = FramePrimitives;
         RTScene.DirectionalLight = FrameDirLight;
         RTScene.PointLights = FramePointLights;
+        RTScene.SkyAtmosphere = FrameSky;
+        RTScene.ParticleEmitters = FrameEmitters;
+        RTScene.Billboards = FrameBillboards;
         RTScene.SceneBounds = FrameSceneBounds;
 
         auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();

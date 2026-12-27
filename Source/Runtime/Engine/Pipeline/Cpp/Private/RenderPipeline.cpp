@@ -477,7 +477,8 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
             {
                 S.GpuTimeMs =
                     RHI.GetPassGpuTimeMs("Particle_Simulate") +
-                    RHI.GetPassGpuTimeMs("Particle_RenderBillboards");
+                    RHI.GetPassGpuTimeMs("Particle_RenderBillboards") +
+                    RHI.GetPassGpuTimeMs("Billboard_Render");
             }
             else if (S.ImplTypeName == "ToneMappingPass")
             {

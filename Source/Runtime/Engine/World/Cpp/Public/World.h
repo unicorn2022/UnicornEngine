@@ -22,7 +22,10 @@ enum class ESceneNodeType : uint8
     DirectionalLight,
     PointLight,
     StaticMesh,
-    PostProcessAndGI
+    PostProcessAndGI,
+    SkyAtmosphere,
+    ParticleEmitter,
+    Billboard
 };
 
 struct FSceneNode
@@ -46,6 +49,29 @@ struct FSceneNode
 
     // StaticMesh payload
     int32 PrimitiveIndex = -1;
+
+    // SkyAtmosphere payload
+    float CloudCoverage = 0.48f;
+    float CloudDensity = 0.85f;
+    float WindSpeed = 1.0f;
+    float AerialFogDensity = 0.000045f;
+
+    // ParticleEmitter payload
+    FVector ParticleSpawnExtent = FVector(500.0f, 700.0f, 340.0f);
+    FVector ParticleColorA = FVector(1.0f, 0.55f, 0.16f);
+    FVector ParticleColorB = FVector(0.82f, 0.90f, 1.0f);
+    uint32 ParticleCount = 1024;
+    float ParticleEmission = 1.8f;
+    float ParticleSizeScale = 1.0f;
+    float ParticleSimSpeed = 1.0f;
+    float ParticleSoftFadeCm = 35.0f;
+
+    // Billboard payload
+    FVector BillboardColor = FVector(0.35f, 0.85f, 1.0f);
+    float BillboardIntensity = 2.4f;
+    FVector2D BillboardSize = FVector2D(64.0f, 64.0f);
+    EBillboardStyle BillboardStyle = EBillboardStyle::RingBeacon;
+    float BillboardSoftFadeCm = 25.0f;
 };
 
 class UWorld
@@ -71,6 +97,9 @@ public:
     FSceneNode* CreateNode(const FString& Name, ESceneNodeType Type, uint64 ParentId = 0);
     FSceneNode* AddPointLightNode(const FVector& WorldPos, uint64 ParentId = 0, bool bCastShadow = true);
     FSceneNode* AddDirectionalLightNode(uint64 ParentId = 0);
+    FSceneNode* AddSkyAtmosphereNode(uint64 ParentId = 0);
+    FSceneNode* AddParticleEmitterNode(const FVector& WorldPos, uint64 ParentId = 0);
+    FSceneNode* AddBillboardNode(const FVector& WorldPos, uint64 ParentId = 0, EBillboardStyle Style = EBillboardStyle::RingBeacon);
     FSceneNode* DuplicateNode(uint64 NodeId);
     bool DeleteNode(uint64 NodeId);
     bool ReparentNode(uint64 NodeId, uint64 NewParentId);
@@ -105,8 +134,10 @@ public:
     uint64 NextNodeId = 1;
     uint64 RootLightsFolderId = 0;
     uint64 RootMeshesFolderId = 0;
+    uint64 RootEffectsFolderId = 0;
     uint64 CameraNodeId = 0;
     uint64 EnvironmentNodeId = 0;
+    uint64 SkyAtmosphereNodeId = 0;
     uint64 PrimarySunNodeId = 0;
 
     // Transform Animation Sequence (keyframe timeline driving node Position / Rotation / Scale)
@@ -122,5 +153,6 @@ private:
     FMatrix PrevViewProj = FMatrix::Identity();
     bool bHasPrevViewProj = false;
     uint32 UserLightCounter = 1;
+    uint32 UserEffectCounter = 1;
     TArray<float> BaseLightIntensities;
 };

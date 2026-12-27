@@ -30,6 +30,9 @@ namespace
         case ESceneNodeType::PointLight:       return "[灯]";
         case ESceneNodeType::StaticMesh:       return "[模]";
         case ESceneNodeType::PostProcessAndGI: return "[环]";
+        case ESceneNodeType::SkyAtmosphere:    return "[云]";
+        case ESceneNodeType::ParticleEmitter:  return "[粒]";
+        case ESceneNodeType::Billboard:        return "[牌]";
         default:                               return "[点]";
         }
     }
@@ -43,6 +46,9 @@ namespace
         case ESceneNodeType::Camera:           return IM_COL32(130, 210, 255, 255);
         case ESceneNodeType::StaticMesh:       return IM_COL32(165, 230, 165, 255);
         case ESceneNodeType::PostProcessAndGI: return IM_COL32(195, 155, 255, 255);
+        case ESceneNodeType::SkyAtmosphere:    return IM_COL32(120, 198, 255, 255);
+        case ESceneNodeType::ParticleEmitter:  return IM_COL32(255, 155, 88, 255);
+        case ESceneNodeType::Billboard:        return IM_COL32(95, 235, 210, 255);
         default:                               return IM_COL32(195, 202, 215, 255);
         }
     }
@@ -57,6 +63,9 @@ namespace
         case ESceneNodeType::PointLight:       return "点光源 (PointLight)";
         case ESceneNodeType::StaticMesh:       return "静态网格体 (StaticMesh)";
         case ESceneNodeType::PostProcessAndGI: return "渲染环境与 GI";
+        case ESceneNodeType::SkyAtmosphere:    return "大气与体积云 (SkyAtmosphere)";
+        case ESceneNodeType::ParticleEmitter:  return "粒子发射器 (ParticleEmitter)";
+        case ESceneNodeType::Billboard:        return "公告牌 (Billboard)";
         default:                               return "场景节点";
         }
     }
@@ -176,7 +185,7 @@ bool SViewportPanel::DrawAndInteractGizmo(
     bool bViewportHovered,
     bool bAllowInteract)
 {
-    if (Node.Type == ESceneNodeType::PostProcessAndGI)
+    if (Node.Type == ESceneNodeType::PostProcessAndGI || Node.Type == ESceneNodeType::SkyAtmosphere)
     {
         ActiveAxis = EGizmoAxis::None;
         HoveredAxis = EGizmoAxis::None;
@@ -232,6 +241,44 @@ bool SViewportPanel::DrawAndInteractGizmo(
         {
             DL->AddLine(S0, S1, IM_COL32(255, 235, 110, 220), 2.5f);
             DL->AddCircleFilled(S1, 5.0f, IM_COL32(255, 235, 110, 255));
+        }
+    }
+    else if (Node.Type == ESceneNodeType::ParticleEmitter)
+    {
+        const FVector Ext(
+            Node.ParticleSpawnExtent.X * std::abs(Node.Transform.Scale.X),
+            Node.ParticleSpawnExtent.Y * std::abs(Node.Transform.Scale.Y),
+            Node.ParticleSpawnExtent.Z * std::abs(Node.Transform.Scale.Z));
+        const FVector C[8] = {
+            Origin + FVector(-Ext.X, -Ext.Y, -Ext.Z), Origin + FVector( Ext.X, -Ext.Y, -Ext.Z),
+            Origin + FVector( Ext.X,  Ext.Y, -Ext.Z), Origin + FVector(-Ext.X,  Ext.Y, -Ext.Z),
+            Origin + FVector(-Ext.X, -Ext.Y,  Ext.Z), Origin + FVector( Ext.X, -Ext.Y,  Ext.Z),
+            Origin + FVector( Ext.X,  Ext.Y,  Ext.Z), Origin + FVector(-Ext.X,  Ext.Y,  Ext.Z)
+        };
+        static const int E[12][2] = {
+            {0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}
+        };
+        for (int i = 0; i < 12; ++i)
+        {
+            ImVec2 P0, P1;
+            if (ProjectWorldToScreen(C[E[i][0]], View.ViewProjMatrix, ImgPos, ImgSize, P0) &&
+                ProjectWorldToScreen(C[E[i][1]], View.ViewProjMatrix, ImgPos, ImgSize, P1))
+            {
+                DL->AddLine(P0, P1, IM_COL32(255, 165, 92, 165), 1.3f);
+            }
+        }
+    }
+    else if (Node.Type == ESceneNodeType::Billboard)
+    {
+        ImVec2 BBPt;
+        if (ProjectWorldToScreen(Origin, View.ViewProjMatrix, ImgPos, ImgSize, BBPt))
+        {
+            constexpr float R = 13.0f;
+            ImVec2 Pts[4] = {
+                ImVec2(BBPt.x, BBPt.y - R), ImVec2(BBPt.x + R, BBPt.y),
+                ImVec2(BBPt.x, BBPt.y + R), ImVec2(BBPt.x - R, BBPt.y)
+            };
+            DL->AddPolyline(Pts, 4, IM_COL32(95, 235, 210, 235), ImDrawFlags_Closed, 1.8f);
         }
     }
 
@@ -757,6 +804,16 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
             if (FSceneNode* PL = World.AddPointLightNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 80.0f), Node->Id, false))
                 SelectedNodeId = PL->Id;
         }
+        if (ImGui::MenuItem("在此节点下添加粒子发射器"))
+        {
+            if (FSceneNode* Em = World.AddParticleEmitterNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 60.0f), Node->Id))
+                SelectedNodeId = Em->Id;
+        }
+        if (ImGui::MenuItem("在此节点下添加公告牌"))
+        {
+            if (FSceneNode* BB = World.AddBillboardNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 60.0f), Node->Id))
+                SelectedNodeId = BB->Id;
+        }
         if (ImGui::MenuItem("在此节点下添加分组"))
         {
             if (FSceneNode* F = World.CreateNode("新分组", ESceneNodeType::Folder, Node->Id))
@@ -837,6 +894,22 @@ void SOutlinerPanel::Draw(UWorld& World)
         {
             if (FSceneNode* DL = World.AddDirectionalLightNode(World.RootLightsFolderId))
                 SelectedNodeId = DL->Id;
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("粒子发射器 (ParticleEmitter)"))
+        {
+            if (FSceneNode* Em = World.AddParticleEmitterNode(SpawnPos, World.RootEffectsFolderId))
+                SelectedNodeId = Em->Id;
+        }
+        if (ImGui::MenuItem("公告牌 (Billboard)"))
+        {
+            if (FSceneNode* BB = World.AddBillboardNode(SpawnPos, World.RootEffectsFolderId))
+                SelectedNodeId = BB->Id;
+        }
+        if (ImGui::MenuItem("大气与体积云 (SkyAtmosphere)"))
+        {
+            if (FSceneNode* Sky = World.AddSkyAtmosphereNode(0))
+                SelectedNodeId = Sky->Id;
         }
         ImGui::Separator();
         if (ImGui::MenuItem("分组节点 (Folder)"))
@@ -942,8 +1015,8 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
 
     ImGui::Separator();
 
-    // Every node owns a Transform component (skip for pure global PostProcess/GI singleton)
-    if (Node->Type != ESceneNodeType::PostProcessAndGI)
+    // Every node owns a Transform component (skip for global singletons)
+    if (Node->Type != ESceneNodeType::PostProcessAndGI && Node->Type != ESceneNodeType::SkyAtmosphere)
     {
         if (ImGui::CollapsingHeader(LOCTEXT("Details_Transform", "变换组件 (Transform)").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
         {
@@ -957,7 +1030,10 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             {
                 Node->Transform.Rotation = FRotator(std::clamp(Rot[0], -89.0f, 89.0f), Rot[1], Rot[2]);
             }
-            if (Node->Type == ESceneNodeType::StaticMesh || Node->Type == ESceneNodeType::Folder)
+            if (Node->Type == ESceneNodeType::StaticMesh ||
+                Node->Type == ESceneNodeType::Folder ||
+                Node->Type == ESceneNodeType::ParticleEmitter ||
+                Node->Type == ESceneNodeType::Billboard)
             {
                 float Scl[3] = { Node->Transform.Scale.X, Node->Transform.Scale.Y, Node->Transform.Scale.Z };
                 if (ImGui::DragFloat3("缩放", Scl, 0.02f, 0.01f, 100.0f))
@@ -1115,26 +1191,63 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             ImGui::SliderFloat("点光源全局倍率", &World.PointLightIntensityScale, 0.0f, 4.0f);
             ImGui::TextDisabled("当前活跃点光源: %zu", World.Scene.PointLights.size());
         }
-
-        if (ImGui::CollapsingHeader("大气与体积云 (Sky & Cloud)", ImGuiTreeNodeFlags_DefaultOpen))
+    }
+    else if (Node->Type == ESceneNodeType::SkyAtmosphere)
+    {
+        if (ImGui::CollapsingHeader("大气与体积云属性", ImGuiTreeNodeFlags_DefaultOpen))
         {
-            ImGui::SliderFloat("云量覆盖率", &Pipeline.SkyAndCloudPass.CloudCoverage, 0.0f, 1.0f);
-            ImGui::SliderFloat("云层密度", &Pipeline.SkyAndCloudPass.CloudDensity, 0.0f, 2.5f);
-            ImGui::SliderFloat("风速", &Pipeline.SkyAndCloudPass.WindSpeed, 0.0f, 6.0f);
-            ImGui::SliderFloat("空气透视雾浓度", &Pipeline.SkyAndCloudPass.AerialFogDensity, 0.0f, 0.0005f, "%.6f");
+            ImGui::SliderFloat("云量覆盖率", &Node->CloudCoverage, 0.0f, 1.0f);
+            ImGui::SliderFloat("云层密度", &Node->CloudDensity, 0.0f, 2.5f);
+            ImGui::SliderFloat("风速", &Node->WindSpeed, 0.0f, 6.0f);
+            ImGui::SliderFloat("空气透视雾浓度", &Node->AerialFogDensity, 0.0f, 0.0005f, "%.6f");
         }
-
-        if (ImGui::CollapsingHeader("GPU 粒子与公告牌 (Particles)", ImGuiTreeNodeFlags_DefaultOpen))
+    }
+    else if (Node->Type == ESceneNodeType::ParticleEmitter)
+    {
+        if (ImGui::CollapsingHeader("粒子发射器属性", ImGuiTreeNodeFlags_DefaultOpen))
         {
-            int PartCount = static_cast<int>(Pipeline.ParticleAndBillboardPass.ActiveParticleCount);
+            float Ext[3] = { Node->ParticleSpawnExtent.X, Node->ParticleSpawnExtent.Y, Node->ParticleSpawnExtent.Z };
+            if (ImGui::DragFloat3("发射范围 (cm)", Ext, 5.0f, 10.0f, 5000.0f))
+            {
+                Node->ParticleSpawnExtent = FVector(Ext[0], Ext[1], Ext[2]);
+            }
+            int PartCount = static_cast<int>(Node->ParticleCount);
             if (ImGui::SliderInt("活跃粒子数", &PartCount, 0, static_cast<int>(FParticleAndBillboardPass::MaxParticles)))
             {
-                Pipeline.ParticleAndBillboardPass.ActiveParticleCount = static_cast<uint32>(PartCount);
+                Node->ParticleCount = static_cast<uint32>(PartCount);
             }
-            ImGui::SliderFloat("发光强度", &Pipeline.ParticleAndBillboardPass.EmissionScale, 0.0f, 6.0f);
-            ImGui::SliderFloat("粒子尺寸倍率", &Pipeline.ParticleAndBillboardPass.ParticleSizeScale, 0.2f, 4.0f);
-            ImGui::SliderFloat("模拟速度", &Pipeline.ParticleAndBillboardPass.SimulationSpeed, 0.0f, 4.0f);
-            ImGui::SliderFloat("软粒子淡出 (cm)", &Pipeline.ParticleAndBillboardPass.SoftFadeCm, 2.0f, 150.0f);
+            ImGui::SliderFloat("发光强度", &Node->ParticleEmission, 0.0f, 6.0f);
+            ImGui::SliderFloat("粒子尺寸倍率", &Node->ParticleSizeScale, 0.2f, 4.0f);
+            ImGui::SliderFloat("模拟速度", &Node->ParticleSimSpeed, 0.0f, 4.0f);
+            ImGui::SliderFloat("软粒子淡出 (cm)", &Node->ParticleSoftFadeCm, 2.0f, 150.0f);
+            float ColA[3] = { Node->ParticleColorA.X, Node->ParticleColorA.Y, Node->ParticleColorA.Z };
+            if (ImGui::ColorEdit3("主颜色 (火烬)", ColA))
+                Node->ParticleColorA = FVector(ColA[0], ColA[1], ColA[2]);
+            float ColB[3] = { Node->ParticleColorB.X, Node->ParticleColorB.Y, Node->ParticleColorB.Z };
+            if (ImGui::ColorEdit3("辅颜色 (浮尘)", ColB))
+                Node->ParticleColorB = FVector(ColB[0], ColB[1], ColB[2]);
+        }
+    }
+    else if (Node->Type == ESceneNodeType::Billboard)
+    {
+        if (ImGui::CollapsingHeader("公告牌属性", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            int StyleIdx = static_cast<int>(Node->BillboardStyle);
+            const char* StyleItems[] = { "柔和光晕 (SoftGlow)", "光环信标 (RingBeacon)", "星芒辉光 (StarFlare)" };
+            if (ImGui::Combo("样式", &StyleIdx, StyleItems, 3))
+            {
+                Node->BillboardStyle = static_cast<EBillboardStyle>(StyleIdx);
+            }
+            float Col[3] = { Node->BillboardColor.X, Node->BillboardColor.Y, Node->BillboardColor.Z };
+            if (ImGui::ColorEdit3("颜色", Col))
+                Node->BillboardColor = FVector(Col[0], Col[1], Col[2]);
+            ImGui::SliderFloat("发光强度", &Node->BillboardIntensity, 0.0f, 8.0f);
+            float SizeXY[2] = { Node->BillboardSize.X, Node->BillboardSize.Y };
+            if (ImGui::DragFloat2("尺寸 (宽/高 cm)", SizeXY, 1.0f, 4.0f, 1000.0f))
+            {
+                Node->BillboardSize = FVector2D(SizeXY[0], SizeXY[1]);
+            }
+            ImGui::SliderFloat("软淡出 (cm)", &Node->BillboardSoftFadeCm, 1.0f, 150.0f);
         }
     }
     else if (Node->Type == ESceneNodeType::Folder)

@@ -104,7 +104,7 @@ FRDGTextureHandle FSkyAndCloudPass::AddToRDG(
     const FSceneView& View,
     uint64 FrameIndex)
 {
-    if (!SkyCloudPSO || !InputHDR.IsValid())
+    if (!SkyCloudPSO || !InputHDR.IsValid() || !Scene.SkyAtmosphere.bEnabled)
     {
         return InputHDR;
     }
@@ -137,11 +137,11 @@ FRDGTextureHandle FSkyAndCloudPass::AddToRDG(
     U.SunColor[0] = Scene.DirectionalLight.Color.X;
     U.SunColor[1] = Scene.DirectionalLight.Color.Y;
     U.SunColor[2] = Scene.DirectionalLight.Color.Z;
-    U.SunColor[3] = std::clamp(CloudCoverage, 0.0f, 1.0f);
+    U.SunColor[3] = std::clamp(Scene.SkyAtmosphere.CloudCoverage, 0.0f, 1.0f);
 
-    U.CloudParams[0] = std::clamp(CloudDensity, 0.0f, 3.0f);
-    U.CloudParams[1] = std::clamp(WindSpeed, 0.0f, 10.0f);
-    U.CloudParams[2] = std::clamp(AerialFogDensity, 0.0f, 0.002f);
+    U.CloudParams[0] = std::clamp(Scene.SkyAtmosphere.CloudDensity, 0.0f, 3.0f);
+    U.CloudParams[1] = std::clamp(Scene.SkyAtmosphere.WindSpeed, 0.0f, 10.0f);
+    U.CloudParams[2] = std::clamp(Scene.SkyAtmosphere.AerialFogDensity, 0.0f, 0.002f);
     U.CloudParams[3] = View.NearZ;
 
     U.ViewportSize[0] = W;

@@ -6,7 +6,9 @@
 class FParticleAndBillboardPass final : public FRenderPass
 {
 public:
-    static constexpr uint32 MaxParticles = 2048;
+    static constexpr uint32 MaxParticles  = 2048;
+    static constexpr uint32 MaxEmitters   = 16;
+    static constexpr uint32 MaxBillboards = 256;
 
     FParticleAndBillboardPass();
 
@@ -24,19 +26,16 @@ public:
         const FSceneView& View,
         uint64 FrameIndex);
 
-    uint32 ActiveParticleCount = 1024;
-    float EmissionScale = 1.8f;
-    float ParticleSizeScale = 1.0f;
-    float SimulationSpeed = 1.0f;
-    float SoftFadeCm = 35.0f;
-
 private:
     FRenderPassDesc Desc;
     FRHISamplerRef NearestSampler;
     FRHIComputePipelineStateRef SimPSO;
     FRHIGraphicsPipelineStateRef BillboardPSO;
+    FRHIGraphicsPipelineStateRef StandaloneBillboardPSO;
     FRHIBufferRef ParticleBuffer;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
+    FRHIBufferRef EmitterBuffers[GMaxFramesInFlight];
+    FRHIBufferRef BillboardBuffers[GMaxFramesInFlight];
     bool bParticlesInitialized = false;
     float LastTimeSeconds = 0.0f;
 };

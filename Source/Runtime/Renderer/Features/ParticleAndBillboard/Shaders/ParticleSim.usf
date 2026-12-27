@@ -1,5 +1,5 @@
 // ============================================================================
-// GPU Particle Compute Simulation (Ambient Dust Motes & Warm Embers)
+// Multi-Emitter GPU Particle Compute Simulation
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 
@@ -7,8 +7,8 @@ struct FParticlePC
 {
     uint ParticleBufIdx;
     uint UniformBufIdx;
-    uint DepthTexIdx;
-    uint NearestSamplerIdx;
+    uint EmitterBufIdx;
+    uint EmitterCount;
 };
 
 [[vk::push_constant]]
@@ -28,6 +28,8 @@ void RespawnParticle(
     uint Salt,
     float3 BMin,
     float3 BMax,
+    float3 ColorA,
+    float3 ColorB,
     bool bRandomAge)
 {
     uint S0 = Idx * 747796405u + Salt * 2891336453u + 1u;
@@ -51,9 +53,9 @@ void RespawnParticle(
         bEmber ? lerp(24.0, 52.0, RSpd) : lerp(6.0, 18.0, RSpd));
 
     float3 Color = bEmber
-        ? lerp(float3(1.0, 0.42, 0.12), float3(1.0, 0.80, 0.30), Hash11(S0 + 521u))
-        : lerp(float3(0.75, 0.88, 1.0), float3(1.0, 0.94, 0.78), Hash11(S0 + 601u));
-    float Alpha = bEmber ? 0.95 : 0.42;
+        ? ColorA * lerp(0.75, 1.25, Hash11(S0 + 521u))
+        : ColorB * lerp(0.75, 1.15, Hash11(S0 + 601u));
+    float Alpha = bEmber ? 0.95 : 0.45;
 
     Buf.Store4(ByteOff + 0u,  asuint(float4(Pos, Size)));
     Buf.Store4(ByteOff + 16u, asuint(float4(Vel, Age)));
@@ -65,7 +67,7 @@ void RespawnParticle(
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
-    uint4 Params = UBO.Load4(208u); // x=ActiveCount, y=MaxParticles, z=bResetInit, w=ViewportW
+    uint4 Params = UBO.Load4(208u);
     uint ActiveCount = Params.x;
     uint Idx = DTid.x;
     if (Idx >= ActiveCount)
@@ -75,16 +77,22 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float TimeSec  = asfloat(UBO.Load(140u));
     float DeltaSec = asfloat(UBO.Load(156u));
-    float3 BMin    = asfloat(UBO.Load4(176u)).xyz;
-    float3 BMax    = asfloat(UBO.Load4(192u)).xyz;
-    float SimSpeed = asfloat(UBO.Load(228u));
+
+    RWByteAddressBuffer Emitters = BindlessBuffers[NonUniformResourceIndex(PC.EmitterBufIdx)];
+    uint EmIdx = (PC.EmitterCount > 0u) ? (Idx % PC.EmitterCount) : 0u;
+    uint EmOff = EmIdx * 64u;
+    float3 BMin    = asfloat(Emitters.Load4(EmOff + 0u)).xyz;
+    float3 BMax    = asfloat(Emitters.Load4(EmOff + 16u)).xyz;
+    float4 ColASpd = asfloat(Emitters.Load4(EmOff + 32u));
+    float4 ColBFad = asfloat(Emitters.Load4(EmOff + 48u));
+    float SimSpeed = clamp(ColASpd.w, 0.0, 5.0);
 
     RWByteAddressBuffer Particles = BindlessBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
     uint ByteOff = Idx * 64u;
 
     if (Params.z != 0u)
     {
-        RespawnParticle(Particles, ByteOff, Idx, 1u, BMin, BMax, true);
+        RespawnParticle(Particles, ByteOff, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, true);
         return;
     }
 
@@ -99,7 +107,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (Age >= Life || PosAndSize.z > BMax.z + 120.0)
     {
         uint Salt = uint(TimeSec * 60.0) + 17u;
-        RespawnParticle(Particles, ByteOff, Idx, Salt, BMin, BMax, false);
+        RespawnParticle(Particles, ByteOff, Idx, Salt, BMin, BMax, ColASpd.rgb, ColBFad.rgb, false);
         return;
     }
 

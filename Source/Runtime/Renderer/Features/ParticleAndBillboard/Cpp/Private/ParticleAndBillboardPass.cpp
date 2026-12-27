@@ -14,6 +14,24 @@ namespace
     };
     static_assert(sizeof(FGPUParticle) == 64, "FGPUParticle must be 64 bytes");
 
+    struct FGPUEmitter
+    {
+        float BoundsMinAndEmit[4];  // 0..15: xyz = min, w = emission scale
+        float BoundsMaxAndSize[4];  // 16..31: xyz = max, w = size scale
+        float ColorAAndSpeed[4];    // 32..47: rgb = ColorA, w = sim speed
+        float ColorBAndFade[4];     // 48..63: rgb = ColorB, w = soft fade cm
+    };
+    static_assert(sizeof(FGPUEmitter) == 64, "FGPUEmitter must be 64 bytes");
+
+    struct FGPUBillboard
+    {
+        float PosAndSizeX[4];       // 0..15: xyz = world pos, w = width cm
+        float ColorAndInt[4];       // 16..31: rgb = tint, w = intensity
+        float StyleAndSizeY[4];     // 32..47: x = style, y = height cm, z = soft fade cm, w = time
+        float Pad[4];               // 48..63
+    };
+    static_assert(sizeof(FGPUBillboard) == 64, "FGPUBillboard must be 64 bytes");
+
     struct FParticleUniformGPU
     {
         float ViewProjMatrix[16];     // 0..63
@@ -24,16 +42,16 @@ namespace
         float BoundsMin[4];           // 176..191: xyz = bounds min, w = ParticleSizeScale
         float BoundsMax[4];           // 192..207: xyz = bounds max, w = SoftFadeCm
         uint32 Params[4];             // 208..223: x=ActiveCount, y=MaxParticles, z=bResetInit, w=ViewportW
-        float Params2[4];             // 224..239: x=ViewportH(as float), y=SimSpeed, z=NearZ, w=0
+        float Params2[4];             // 224..239: x=ViewportH, y=SimSpeed, z=NearZ, w=0
     };
     static_assert(sizeof(FParticleUniformGPU) == 240, "FParticleUniformGPU must be 240 bytes");
 
     struct FParticlePC
     {
-        uint32 ParticleBufIdx;
+        uint32 Buffer0Idx;
         uint32 UniformBufIdx;
-        uint32 DepthTexIdx;
-        uint32 NearestSamplerIdx;
+        uint32 Arg2;
+        uint32 Arg3;
     };
 }
 
@@ -41,20 +59,21 @@ FParticleAndBillboardPass::FParticleAndBillboardPass()
 {
     Desc.TypeName = "ParticleAndBillboardPass";
     Desc.StageId = "ParticleAndBillboard";
-    Desc.DisplayName = LOCTEXT("Pass_Particle", "粒子与公告牌: GPU 模拟 + 软粒子混合");
+    Desc.DisplayName = LOCTEXT("Pass_Particle", "粒子与公告牌: GPU 模拟 + 软公告牌");
     Desc.Category = LOCTEXT("Cat_Particle", "粒子与公告牌");
     Desc.BriefDescription = LOCTEXT("Pass_Particle_Brief",
-        "使用 Compute Shader 驱动 2048 颗持久化 GPU 粒子（上升浮尘/暖金火烬与湍流漂移），并以加法混合的面向相机软粒子公告牌叠加至 HDR 场景。");
+        "由场景树上的 ParticleEmitter 节点驱动多发射器 GPU 粒子模拟，并渲染所有 Billboard 独立公告牌节点（支持光晕/光环信标/星芒三种样式与软粒子深度淡出）。");
     Desc.Inputs = {
         { "SkyAndCloudHDR", LOCTEXT("Pin_SkyCloudHDR", "大气与体积云 HDR"), LOCTEXT("Pin_SkyCloudHDR_D", "待叠加粒子的 HDR 场景颜色"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
         { "SceneDepth",     LOCTEXT("Pin_Depth", "场景深度"),               LOCTEXT("Pin_Depth_D", "用于软粒子深度遮挡与淡出"),     EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT }
     };
     Desc.Outputs = {
-        { "ParticleHDR", LOCTEXT("Pin_ParticleHDR", "含粒子 HDR 颜色"), LOCTEXT("Pin_ParticleHDR_D", "叠加软粒子公告牌后的 HDR 画面"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
+        { "ParticleHDR", LOCTEXT("Pin_ParticleHDR", "含粒子与公告牌 HDR"), LOCTEXT("Pin_ParticleHDR_D", "叠加粒子与公告牌后的 HDR 画面"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };
     Desc.PrivateResources = {
         { "GPUParticleBuffer", LOCTEXT("Res_ParticleBuf", "GPU 粒子状态缓冲"), EPassResourceKind::Buffer, "2048 × 64B", 0, MaxParticles * sizeof(FGPUParticle), true },
-        { "ParticleUniform[2]", LOCTEXT("Res_ParticleUBO", "双缓冲粒子常量"), EPassResourceKind::Buffer, "240B ×2", sizeof(FParticleUniformGPU) * GMaxFramesInFlight, sizeof(FParticleUniformGPU) * GMaxFramesInFlight, true }
+        { "EmitterBuffer[2]",  LOCTEXT("Res_EmitterBuf",  "双缓冲发射器列表"), EPassResourceKind::Buffer, "16 × 64B ×2", 0, MaxEmitters * sizeof(FGPUEmitter) * GMaxFramesInFlight, true },
+        { "BillboardBuffer[2]",LOCTEXT("Res_BillboardBuf","双缓冲公告牌列表"), EPassResourceKind::Buffer, "256 × 64B ×2", 0, MaxBillboards * sizeof(FGPUBillboard) * GMaxFramesInFlight, true }
     };
 }
 
@@ -62,7 +81,9 @@ FPassMemoryFootprint FParticleAndBillboardPass::GetMemoryFootprint(const FIntPoi
 {
     FPassMemoryFootprint FP;
     FP.CpuPersistentBytes = sizeof(FParticleUniformGPU) * GMaxFramesInFlight;
-    FP.GpuPersistentBytes = MaxParticles * sizeof(FGPUParticle) + sizeof(FParticleUniformGPU) * GMaxFramesInFlight;
+    FP.GpuPersistentBytes =
+        MaxParticles * sizeof(FGPUParticle) +
+        (sizeof(FParticleUniformGPU) + MaxEmitters * sizeof(FGPUEmitter) + MaxBillboards * sizeof(FGPUBillboard)) * GMaxFramesInFlight;
     FP.GpuTransientEstBytes = 0;
     return FP;
 }
@@ -72,10 +93,12 @@ bool FParticleAndBillboardPass::Initialize(FDynamicRHI& RHI)
     NearestSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
-    const auto SimOut = SCM.CompileShader({ "/Features/ParticleAndBillboard/ParticleSim.usf", "MainCS", EShaderFrequency::Compute });
-    const auto VSOut  = SCM.CompileShader({ "/Features/ParticleAndBillboard/ParticleBillboard.usf", "MainVS", EShaderFrequency::Vertex });
-    const auto PSOut  = SCM.CompileShader({ "/Features/ParticleAndBillboard/ParticleBillboard.usf", "MainPS", EShaderFrequency::Pixel });
-    if (!SimOut.bSuccess || !VSOut.bSuccess || !PSOut.bSuccess)
+    const auto SimOut  = SCM.CompileShader({ "/Features/ParticleAndBillboard/ParticleSim.usf", "MainCS", EShaderFrequency::Compute });
+    const auto VSOut   = SCM.CompileShader({ "/Features/ParticleAndBillboard/ParticleBillboard.usf", "MainVS", EShaderFrequency::Vertex });
+    const auto PSOut   = SCM.CompileShader({ "/Features/ParticleAndBillboard/ParticleBillboard.usf", "MainPS", EShaderFrequency::Pixel });
+    const auto BBVSOut = SCM.CompileShader({ "/Features/ParticleAndBillboard/StandaloneBillboard.usf", "MainVS", EShaderFrequency::Vertex });
+    const auto BBPSOut = SCM.CompileShader({ "/Features/ParticleAndBillboard/StandaloneBillboard.usf", "MainPS", EShaderFrequency::Pixel });
+    if (!SimOut.bSuccess || !VSOut.bSuccess || !PSOut.bSuccess || !BBVSOut.bSuccess || !BBPSOut.bSuccess)
     {
         return false;
     }
@@ -95,6 +118,12 @@ bool FParticleAndBillboardPass::Initialize(FDynamicRHI& RHI)
     PDesc.DebugName = "ParticleBillboardPSO";
     BillboardPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
+    FRHIGraphicsPipelineDesc BBDesc = PDesc;
+    BBDesc.VertexShader = RHI.CreateShader(EShaderFrequency::Vertex, BBVSOut.SpirvBytes, "MainVS", "StandaloneBillboard_VS");
+    BBDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel,  BBPSOut.SpirvBytes, "MainPS", "StandaloneBillboard_PS");
+    BBDesc.DebugName = "StandaloneBillboardPSO";
+    StandaloneBillboardPSO = RHI.CreateGraphicsPipelineState(BBDesc);
+
     ParticleBuffer = RHI.CreateBuffer({
         MaxParticles * sizeof(FGPUParticle),
         sizeof(FGPUParticle),
@@ -105,25 +134,37 @@ bool FParticleAndBillboardPass::Initialize(FDynamicRHI& RHI)
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         UniformBuffers[i] = RHI.CreateBuffer({
-            sizeof(FParticleUniformGPU),
-            16,
+            sizeof(FParticleUniformGPU), 16,
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("Particle_Uniform_") + std::to_string(i)
+        });
+        EmitterBuffers[i] = RHI.CreateBuffer({
+            MaxEmitters * sizeof(FGPUEmitter), sizeof(FGPUEmitter),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("Particle_Emitters_") + std::to_string(i)
+        });
+        BillboardBuffers[i] = RHI.CreateBuffer({
+            MaxBillboards * sizeof(FGPUBillboard), sizeof(FGPUBillboard),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("Standalone_Billboards_") + std::to_string(i)
         });
     }
 
     bParticlesInitialized = false;
     LastTimeSeconds = 0.0f;
-    return NearestSampler && SimPSO && BillboardPSO && ParticleBuffer && UniformBuffers[0];
+    return NearestSampler && SimPSO && BillboardPSO && StandaloneBillboardPSO && ParticleBuffer && UniformBuffers[0];
 }
 
 void FParticleAndBillboardPass::Shutdown()
 {
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
+        BillboardBuffers[i].reset();
+        EmitterBuffers[i].reset();
         UniformBuffers[i].reset();
     }
     ParticleBuffer.reset();
+    StandaloneBillboardPSO.reset();
     BillboardPSO.reset();
     SimPSO.reset();
     NearestSampler.reset();
@@ -138,43 +179,74 @@ void FParticleAndBillboardPass::AddToRDG(
     const FSceneView& View,
     uint64 FrameIndex)
 {
-    if (!SimPSO || !BillboardPSO || !ParticleBuffer || !TargetHDR.IsValid())
-    {
-        return;
-    }
-
-    const uint32 ActiveCount = std::clamp(ActiveParticleCount, 0u, MaxParticles);
-    if (ActiveCount == 0u)
+    if (!TargetHDR.IsValid())
     {
         return;
     }
 
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FRHIBufferRef ActiveUniformBuf = UniformBuffers[Slot];
+
+    const uint32 EmitterCount = static_cast<uint32>(std::min<size_t>(Scene.ParticleEmitters.size(), MaxEmitters));
+    const uint32 BillboardCount = static_cast<uint32>(std::min<size_t>(Scene.Billboards.size(), MaxBillboards));
+    if (EmitterCount == 0u && BillboardCount == 0u)
+    {
+        return;
+    }
+
+    uint32 TotalParticles = 0u;
+    float AvgEmit = 1.8f;
+    float AvgSize = 1.0f;
+    float AvgSpeed = 1.0f;
+    float AvgFade = 35.0f;
+    TArray<FGPUEmitter> PackedEmitters(std::max(1u, EmitterCount));
+    if (EmitterCount > 0u)
+    {
+        float SumEmit = 0.0f, SumSize = 0.0f, SumSpeed = 0.0f, SumFade = 0.0f;
+        for (uint32 i = 0; i < EmitterCount; ++i)
+        {
+            const auto& E = Scene.ParticleEmitters[i];
+            TotalParticles += E.ActiveParticleCount;
+            SumEmit += E.EmissionScale;
+            SumSize += E.ParticleSizeScale;
+            SumSpeed += E.SimulationSpeed;
+            SumFade += E.SoftFadeCm;
+
+            const FVector BMin = E.WorldPosition - E.SpawnExtent;
+            const FVector BMax = E.WorldPosition + E.SpawnExtent;
+            PackedEmitters[i].BoundsMinAndEmit[0] = BMin.X;
+            PackedEmitters[i].BoundsMinAndEmit[1] = BMin.Y;
+            PackedEmitters[i].BoundsMinAndEmit[2] = BMin.Z;
+            PackedEmitters[i].BoundsMinAndEmit[3] = E.EmissionScale;
+            PackedEmitters[i].BoundsMaxAndSize[0] = BMax.X;
+            PackedEmitters[i].BoundsMaxAndSize[1] = BMax.Y;
+            PackedEmitters[i].BoundsMaxAndSize[2] = BMax.Z;
+            PackedEmitters[i].BoundsMaxAndSize[3] = E.ParticleSizeScale;
+            PackedEmitters[i].ColorAAndSpeed[0] = E.ColorA.X;
+            PackedEmitters[i].ColorAAndSpeed[1] = E.ColorA.Y;
+            PackedEmitters[i].ColorAAndSpeed[2] = E.ColorA.Z;
+            PackedEmitters[i].ColorAAndSpeed[3] = E.SimulationSpeed;
+            PackedEmitters[i].ColorBAndFade[0] = E.ColorB.X;
+            PackedEmitters[i].ColorBAndFade[1] = E.ColorB.Y;
+            PackedEmitters[i].ColorBAndFade[2] = E.ColorB.Z;
+            PackedEmitters[i].ColorBAndFade[3] = E.SoftFadeCm;
+        }
+        const float Inv = 1.0f / static_cast<float>(EmitterCount);
+        AvgEmit = SumEmit * Inv;
+        AvgSize = SumSize * Inv;
+        AvgSpeed = SumSpeed * Inv;
+        AvgFade = SumFade * Inv;
+    }
+    const uint32 ActiveCount = std::min(TotalParticles, MaxParticles);
+
     const float DeltaSec = bParticlesInitialized
         ? std::clamp(View.TimeSeconds - LastTimeSeconds, 0.0f, 0.05f)
         : 0.016f;
     const bool bResetInit = !bParticlesInitialized;
     LastTimeSeconds = View.TimeSeconds;
-    bParticlesInitialized = true;
-
-    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
-    FRHIBufferRef ActiveUniformBuf = UniformBuffers[Slot];
-
-    // Spawn box derived from scene bounds (clamped nicely around central atrium)
-    FVector BMin(-600.0f, -600.0f, 40.0f);
-    FVector BMax( 600.0f,  600.0f, 680.0f);
-    if (Scene.SceneBounds.bIsValid)
-    {
-        const FVector Center = (Scene.SceneBounds.Min + Scene.SceneBounds.Max) * 0.5f;
-        const FVector Half = (Scene.SceneBounds.Max - Scene.SceneBounds.Min) * 0.5f;
-        const float SpanX = std::min(Half.X * 0.65f, 800.0f);
-        const float SpanY = std::min(Half.Y * 0.72f, 1100.0f);
-        const float MinZ = Scene.SceneBounds.Min.Z + 30.0f;
-        const float MaxZ = std::min(Scene.SceneBounds.Max.Z - 40.0f, MinZ + 780.0f);
-        BMin = FVector(Center.X - SpanX, Center.Y - SpanY, MinZ);
-        BMax = FVector(Center.X + SpanX, Center.Y + SpanY, std::max(MinZ + 100.0f, MaxZ));
-    }
+    if (ActiveCount > 0u) bParticlesInitialized = true;
 
     FParticleUniformGPU U{};
     std::memcpy(U.ViewProjMatrix, View.ViewProjMatrix.Data(), sizeof(U.ViewProjMatrix));
@@ -183,84 +255,139 @@ void FParticleAndBillboardPass::AddToRDG(
     U.CameraPos[1] = View.CameraPosition.Y;
     U.CameraPos[2] = View.CameraPosition.Z;
     U.CameraPos[3] = View.TimeSeconds;
-
-    // Extract camera Right (row 0) and TrueUp (row 1) from column-major ViewMatrix
     U.CameraRight[0] = View.ViewMatrix.M[0][0];
     U.CameraRight[1] = View.ViewMatrix.M[1][0];
     U.CameraRight[2] = View.ViewMatrix.M[2][0];
     U.CameraRight[3] = DeltaSec;
-
     U.CameraUp[0] = View.ViewMatrix.M[0][1];
     U.CameraUp[1] = View.ViewMatrix.M[1][1];
     U.CameraUp[2] = View.ViewMatrix.M[2][1];
-    U.CameraUp[3] = std::max(0.0f, EmissionScale);
-
-    U.BoundsMin[0] = BMin.X;
-    U.BoundsMin[1] = BMin.Y;
-    U.BoundsMin[2] = BMin.Z;
-    U.BoundsMin[3] = std::max(0.1f, ParticleSizeScale);
-
-    U.BoundsMax[0] = BMax.X;
-    U.BoundsMax[1] = BMax.Y;
-    U.BoundsMax[2] = BMax.Z;
-    U.BoundsMax[3] = std::max(1.0f, SoftFadeCm);
-
+    U.CameraUp[3] = std::max(0.0f, AvgEmit);
+    U.BoundsMin[0] = PackedEmitters[0].BoundsMinAndEmit[0];
+    U.BoundsMin[1] = PackedEmitters[0].BoundsMinAndEmit[1];
+    U.BoundsMin[2] = PackedEmitters[0].BoundsMinAndEmit[2];
+    U.BoundsMin[3] = std::max(0.1f, AvgSize);
+    U.BoundsMax[0] = PackedEmitters[0].BoundsMaxAndSize[0];
+    U.BoundsMax[1] = PackedEmitters[0].BoundsMaxAndSize[1];
+    U.BoundsMax[2] = PackedEmitters[0].BoundsMaxAndSize[2];
+    U.BoundsMax[3] = std::max(1.0f, AvgFade);
     U.Params[0] = ActiveCount;
     U.Params[1] = MaxParticles;
     U.Params[2] = bResetInit ? 1u : 0u;
     U.Params[3] = W;
-
     U.Params2[0] = static_cast<float>(H);
-    U.Params2[1] = std::clamp(SimulationSpeed, 0.0f, 5.0f);
+    U.Params2[1] = std::clamp(AvgSpeed, 0.0f, 5.0f);
     U.Params2[2] = View.NearZ;
     U.Params2[3] = 0.0f;
 
-    // Pass 1: GPU Compute particle simulation
-    Builder.AddPass("Particle_Simulate", {}, {},
-        [this, ActiveUniformBuf, U, ActiveCount, bResetInit](FRDGPassExecuteContext& Ctx)
+    // 1. Multi-emitter GPU Particle Simulation + Particle Billboards
+    if (ActiveCount > 0u && SimPSO && BillboardPSO && ParticleBuffer)
     {
-        if (!ActiveUniformBuf || !ParticleBuffer) return;
-        auto& Cmd = Ctx.RHICmdList;
-        Cmd.UpdateBuffer(ActiveUniformBuf, &U, sizeof(U));
-        Cmd.TransitionBuffer(ParticleBuffer, bResetInit ? ERHIAccess::Unknown : ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
-        Cmd.SetComputePipeline(SimPSO);
+        FRHIBufferRef ActiveEmitterBuf = EmitterBuffers[Slot];
+        Builder.AddPass("Particle_Simulate", {}, {},
+            [this, ActiveUniformBuf, ActiveEmitterBuf, PackedEmitters, U, ActiveCount, EmitterCount, bResetInit](FRDGPassExecuteContext& Ctx)
+        {
+            if (!ActiveUniformBuf || !ActiveEmitterBuf || !ParticleBuffer) return;
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.UpdateBuffer(ActiveUniformBuf, &U, sizeof(U));
+            Cmd.UpdateBuffer(ActiveEmitterBuf, PackedEmitters.data(), static_cast<uint64>(EmitterCount) * sizeof(FGPUEmitter));
+            Cmd.TransitionBuffer(ParticleBuffer, bResetInit ? ERHIAccess::Unknown : ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
+            Cmd.SetComputePipeline(SimPSO);
 
-        FParticlePC PC{};
-        PC.ParticleBufIdx    = ParticleBuffer->GetBindlessIndex();
-        PC.UniformBufIdx     = ActiveUniformBuf->GetBindlessIndex();
-        PC.DepthTexIdx       = 0u;
-        PC.NearestSamplerIdx = 0u;
-        Cmd.SetPushConstants(&PC, sizeof(PC));
-        Cmd.Dispatch((ActiveCount + 63u) / 64u, 1u, 1u);
-        Cmd.TransitionBuffer(ParticleBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
-    }, /*bNeverCull=*/true);
+            FParticlePC PC{};
+            PC.Buffer0Idx    = ParticleBuffer->GetBindlessIndex();
+            PC.UniformBufIdx = ActiveUniformBuf->GetBindlessIndex();
+            PC.Arg2          = ActiveEmitterBuf->GetBindlessIndex();
+            PC.Arg3          = EmitterCount;
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch((ActiveCount + 63u) / 64u, 1u, 1u);
+            Cmd.TransitionBuffer(ParticleBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+        }, /*bNeverCull=*/true);
 
-    // Pass 2: Soft additive billboard rendering over HDR scene color
-    TArray<FRDGTextureUsage> Reads = { { SceneDepth, ERHIAccess::SRVGraphics } };
-    TArray<FRDGTextureUsage> Writes = { { TargetHDR, ERHIAccess::RTV } };
+        TArray<FRDGTextureUsage> Reads = { { SceneDepth, ERHIAccess::SRVGraphics } };
+        TArray<FRDGTextureUsage> Writes = { { TargetHDR, ERHIAccess::RTV } };
+        Builder.AddPass("Particle_RenderBillboards", Reads, Writes,
+            [this, TargetHDR, SceneDepth, ActiveUniformBuf, ActiveCount, W, H](FRDGPassExecuteContext& Ctx)
+        {
+            if (!ActiveUniformBuf || !ParticleBuffer || !BillboardPSO) return;
+            auto& Cmd = Ctx.RHICmdList;
+            FRHIRenderingInfo Info;
+            Info.RenderArea = { static_cast<int32>(W), static_cast<int32>(H) };
+            Info.ColorAttachments = {
+                { Ctx.GetTexture(TargetHDR), ELoadOp::Load, EStoreOp::Store, FLinearColor(0, 0, 0, 1) }
+            };
+            Cmd.BeginRendering(Info);
+            Cmd.SetViewport(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H));
+            Cmd.SetScissor(0, 0, W, H);
+            Cmd.SetGraphicsPipeline(BillboardPSO);
 
-    Builder.AddPass("Particle_RenderBillboards", Reads, Writes,
-        [this, TargetHDR, SceneDepth, ActiveUniformBuf, ActiveCount, W, H](FRDGPassExecuteContext& Ctx)
+            FParticlePC PC{};
+            PC.Buffer0Idx    = ParticleBuffer->GetBindlessIndex();
+            PC.UniformBufIdx = ActiveUniformBuf->GetBindlessIndex();
+            PC.Arg2          = Ctx.GetTexture(SceneDepth)->GetBindlessIndex();
+            PC.Arg3          = NearestSampler->GetBindlessIndex();
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Draw(6u, ActiveCount, 0u, 0u);
+            Cmd.EndRendering();
+        });
+    }
+
+    // 2. Standalone Scene Graph Billboard Nodes
+    if (BillboardCount > 0u && StandaloneBillboardPSO)
     {
-        if (!ActiveUniformBuf || !ParticleBuffer || !BillboardPSO) return;
-        auto& Cmd = Ctx.RHICmdList;
-        FRHIRenderingInfo Info;
-        Info.RenderArea = { static_cast<int32>(W), static_cast<int32>(H) };
-        Info.ColorAttachments = {
-            { Ctx.GetTexture(TargetHDR), ELoadOp::Load, EStoreOp::Store, FLinearColor(0, 0, 0, 1) }
-        };
-        Cmd.BeginRendering(Info);
-        Cmd.SetViewport(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H));
-        Cmd.SetScissor(0, 0, W, H);
-        Cmd.SetGraphicsPipeline(BillboardPSO);
+        TArray<FGPUBillboard> PackedBB(BillboardCount);
+        for (uint32 i = 0; i < BillboardCount; ++i)
+        {
+            const auto& BB = Scene.Billboards[i];
+            PackedBB[i].PosAndSizeX[0]   = BB.WorldPosition.X;
+            PackedBB[i].PosAndSizeX[1]   = BB.WorldPosition.Y;
+            PackedBB[i].PosAndSizeX[2]   = BB.WorldPosition.Z;
+            PackedBB[i].PosAndSizeX[3]   = BB.Size.X;
+            PackedBB[i].ColorAndInt[0]   = BB.Color.X;
+            PackedBB[i].ColorAndInt[1]   = BB.Color.Y;
+            PackedBB[i].ColorAndInt[2]   = BB.Color.Z;
+            PackedBB[i].ColorAndInt[3]   = BB.Intensity;
+            PackedBB[i].StyleAndSizeY[0] = static_cast<float>(static_cast<uint32>(BB.Style));
+            PackedBB[i].StyleAndSizeY[1] = BB.Size.Y;
+            PackedBB[i].StyleAndSizeY[2] = std::max(1.0f, BB.SoftFadeCm);
+            PackedBB[i].StyleAndSizeY[3] = View.TimeSeconds;
+            PackedBB[i].Pad[0] = 0.0f; PackedBB[i].Pad[1] = 0.0f;
+            PackedBB[i].Pad[2] = 0.0f; PackedBB[i].Pad[3] = 0.0f;
+        }
 
-        FParticlePC PC{};
-        PC.ParticleBufIdx    = ParticleBuffer->GetBindlessIndex();
-        PC.UniformBufIdx     = ActiveUniformBuf->GetBindlessIndex();
-        PC.DepthTexIdx       = Ctx.GetTexture(SceneDepth)->GetBindlessIndex();
-        PC.NearestSamplerIdx = NearestSampler->GetBindlessIndex();
-        Cmd.SetPushConstants(&PC, sizeof(PC));
-        Cmd.Draw(6u, ActiveCount, 0u, 0u);
-        Cmd.EndRendering();
-    });
+        FRHIBufferRef ActiveBBBuf = BillboardBuffers[Slot];
+        const bool bUploadUniformHere = (ActiveCount == 0u);
+        TArray<FRDGTextureUsage> Reads = { { SceneDepth, ERHIAccess::SRVGraphics } };
+        TArray<FRDGTextureUsage> Writes = { { TargetHDR, ERHIAccess::RTV } };
+        Builder.AddPass("Billboard_Render", Reads, Writes,
+            [this, TargetHDR, SceneDepth, ActiveUniformBuf, ActiveBBBuf, PackedBB, U, BillboardCount, W, H, bUploadUniformHere](FRDGPassExecuteContext& Ctx)
+        {
+            if (!ActiveUniformBuf || !ActiveBBBuf || !StandaloneBillboardPSO) return;
+            auto& Cmd = Ctx.RHICmdList;
+            if (bUploadUniformHere)
+            {
+                Cmd.UpdateBuffer(ActiveUniformBuf, &U, sizeof(U));
+            }
+            Cmd.UpdateBuffer(ActiveBBBuf, PackedBB.data(), static_cast<uint64>(BillboardCount) * sizeof(FGPUBillboard));
+
+            FRHIRenderingInfo Info;
+            Info.RenderArea = { static_cast<int32>(W), static_cast<int32>(H) };
+            Info.ColorAttachments = {
+                { Ctx.GetTexture(TargetHDR), ELoadOp::Load, EStoreOp::Store, FLinearColor(0, 0, 0, 1) }
+            };
+            Cmd.BeginRendering(Info);
+            Cmd.SetViewport(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H));
+            Cmd.SetScissor(0, 0, W, H);
+            Cmd.SetGraphicsPipeline(StandaloneBillboardPSO);
+
+            FParticlePC PC{};
+            PC.Buffer0Idx    = ActiveBBBuf->GetBindlessIndex();
+            PC.UniformBufIdx = ActiveUniformBuf->GetBindlessIndex();
+            PC.Arg2          = Ctx.GetTexture(SceneDepth)->GetBindlessIndex();
+            PC.Arg3          = NearestSampler->GetBindlessIndex();
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Draw(6u, BillboardCount, 0u, 0u);
+            Cmd.EndRendering();
+        });
+    }
 }

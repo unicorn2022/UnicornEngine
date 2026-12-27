@@ -1,0 +1,133 @@
+// ============================================================================
+// Standalone Scene Graph Billboard Renderer (SoftGlow / RingBeacon / StarFlare)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FBillboardPC
+{
+    uint BillboardBufIdx;
+    uint UniformBufIdx;
+    uint DepthTexIdx;
+    uint NearestSamplerIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FBillboardPC> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+struct FVSOutput
+{
+    float4 Position    : SV_POSITION;
+    float2 UV          : TEXCOORD0;
+    float3 Color       : TEXCOORD1;
+    float  Intensity   : TEXCOORD2;
+    float  Style       : TEXCOORD3;
+    float  SoftFadeCm  : TEXCOORD4;
+    float  TimeSec     : TEXCOORD5;
+    float  LinearDepth : TEXCOORD6;
+};
+
+FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
+{
+    FVSOutput Out;
+    RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    RWByteAddressBuffer BBs = BindlessBuffers[NonUniformResourceIndex(PC.BillboardBufIdx)];
+
+    float4x4 ViewProj = LoadMat4(UBO, 0u);
+    float3 CamRight   = asfloat(UBO.Load4(144u)).xyz;
+    float3 CamUp      = asfloat(UBO.Load4(160u)).xyz;
+
+    uint Off = InstanceID * 64u;
+    float4 PosSizeX   = asfloat(BBs.Load4(Off + 0u));
+    float4 ColInt     = asfloat(BBs.Load4(Off + 16u));
+    float4 StyleSizeY = asfloat(BBs.Load4(Off + 32u));
+
+    static const float2 QuadOffsets[6] = {
+        float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
+        float2(-1.0, -1.0), float2( 1.0,  1.0), float2(-1.0,  1.0)
+    };
+    float2 Corner = QuadOffsets[VertexID % 6u];
+    float3 WorldPos = PosSizeX.xyz
+                    + CamRight * (Corner.x * PosSizeX.w * 0.5)
+                    + CamUp    * (Corner.y * StyleSizeY.y * 0.5);
+    float4 ClipPos = mul(ViewProj, float4(WorldPos, 1.0));
+
+    Out.Position    = ClipPos;
+    Out.UV          = Corner;
+    Out.Color       = ColInt.rgb;
+    Out.Intensity   = ColInt.w;
+    Out.Style       = StyleSizeY.x;
+    Out.SoftFadeCm  = StyleSizeY.z;
+    Out.TimeSec     = StyleSizeY.w;
+    Out.LinearDepth = max(ClipPos.w, 1e-3);
+    return Out;
+}
+
+float4 MainPS(FVSOutput Input) : SV_TARGET0
+{
+    float R2 = dot(Input.UV, Input.UV);
+    if (R2 > 1.0)
+    {
+        discard;
+    }
+
+    RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    uint ViewportW  = UBO.Load(220u);
+    float ViewportH = asfloat(UBO.Load(224u));
+    float NearZ     = asfloat(UBO.Load(232u));
+
+    float2 ScreenUV = Input.Position.xy / max(float2(float(ViewportW), ViewportH), float2(1.0, 1.0));
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+    float SceneDepthRaw = BindlessTextures[NonUniformResourceIndex(PC.DepthTexIdx)].SampleLevel(NearSamp, ScreenUV, 0).r;
+    float SceneLinearDepth = (SceneDepthRaw > 1e-6) ? (NearZ / SceneDepthRaw) : 1e7;
+
+    if (Input.LinearDepth > SceneLinearDepth)
+    {
+        discard;
+    }
+
+    float SoftFade = saturate((SceneLinearDepth - Input.LinearDepth) / max(Input.SoftFadeCm, 1.0));
+    float R = sqrt(R2);
+    float Mask = 0.0;
+    int Style = int(round(Input.Style));
+
+    if (Style == 0) // SoftGlow
+    {
+        Mask = exp(-R2 * 4.2) * (1.0 - R2);
+    }
+    else if (Style == 1) // RingBeacon (core + pulsing ring + cross)
+    {
+        float Pulse = 0.72 + 0.10 * sin(Input.TimeSec * 2.8);
+        float Core  = exp(-R2 * 22.0);
+        float Ring  = exp(-pow((R - Pulse) * 14.0, 2.0)) * 0.85;
+        float Cross = exp(-abs(Input.UV.x) * 28.0) * exp(-abs(Input.UV.y) * 4.0)
+                    + exp(-abs(Input.UV.y) * 28.0) * exp(-abs(Input.UV.x) * 4.0);
+        Mask = (Core + Ring + Cross * 0.35) * smoothstep(1.0, 0.82, R);
+    }
+    else // StarFlare (core + 4-way & diagonal flare)
+    {
+        float Core  = exp(-R2 * 18.0);
+        float RayH  = exp(-abs(Input.UV.y) * 22.0) * (1.0 - abs(Input.UV.x));
+        float RayV  = exp(-abs(Input.UV.x) * 22.0) * (1.0 - abs(Input.UV.y));
+        float DiagA = exp(-abs(Input.UV.x - Input.UV.y) * 26.0) * (1.0 - R) * 0.55;
+        float DiagB = exp(-abs(Input.UV.x + Input.UV.y) * 26.0) * (1.0 - R) * 0.55;
+        float Spin  = 0.88 + 0.12 * sin(Input.TimeSec * 3.5);
+        Mask = (Core + (RayH + RayV + DiagA + DiagB) * Spin) * smoothstep(1.0, 0.78, R);
+    }
+
+    float3 FinalRGB = Input.Color * (Input.Intensity * Mask * SoftFade);
+    return float4(FinalRGB, 1.0);
+}

@@ -19,6 +19,9 @@ namespace
         case ESceneNodeType::PointLight:       return "[灯]";
         case ESceneNodeType::StaticMesh:       return "[模]";
         case ESceneNodeType::PostProcessAndGI: return "[环]";
+        case ESceneNodeType::SkyAtmosphere:    return "[云]";
+        case ESceneNodeType::ParticleEmitter:  return "[粒]";
+        case ESceneNodeType::Billboard:        return "[牌]";
         default:                               return "[点]";
         }
     }
@@ -164,7 +167,7 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
     {
         if (FSceneNode* SelNode = World.FindNode(InOutSelectedNodeId))
         {
-            if (SelNode->Type != ESceneNodeType::PostProcessAndGI)
+            if (SelNode->Type != ESceneNodeType::PostProcessAndGI && SelNode->Type != ESceneNodeType::SkyAtmosphere)
             {
                 FTransformTrack* Tr = Seq.FindOrAddTrack(SelNode->Id, SelNode->Name);
                 SelectedTrackNodeId = SelNode->Id;
@@ -177,7 +180,7 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
             }
             else
             {
-                ShowToast("提示: 全局环境节点不支持 Transform 轨道");
+                ShowToast("提示: 该全局节点不支持 Transform 轨道");
             }
         }
     }
@@ -187,7 +190,7 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
     {
         if (FSceneNode* SelNode = World.FindNode(InOutSelectedNodeId))
         {
-            if (SelNode->Type != ESceneNodeType::PostProcessAndGI)
+            if (SelNode->Type != ESceneNodeType::PostProcessAndGI && SelNode->Type != ESceneNodeType::SkyAtmosphere)
             {
                 if (FTransformTrack* Tr = Seq.FindOrAddTrack(SelNode->Id, SelNode->Name))
                 {
