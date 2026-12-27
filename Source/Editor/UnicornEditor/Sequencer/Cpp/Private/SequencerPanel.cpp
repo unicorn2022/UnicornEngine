@@ -225,6 +225,8 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
         ImGui::SameLine();
         ImGui::TextColored(ImVec4(0.38f, 0.90f, 0.72f, 1.0f), "| %s", StatusToast.c_str());
     }
+    ImGui::SameLine();
+    ImGui::TextDisabled("| 轨道: %zu", Seq.Tracks.size());
 
     ImGui::Separator();
 
@@ -346,7 +348,12 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
         }
 
         const float RowY = TracksStartY + static_cast<float>(ti) * RowH;
-        const bool bTrackSelected = (SelectedTrackNodeId == Track.TargetNodeId);
+        if (!ImGui::IsRectVisible(ImVec2(AreaOrigin.x, RowY), ImVec2(AreaOrigin.x + TotalW, RowY + RowH)))
+        {
+            continue;
+        }
+        const bool bTrackSelected = (SelectedTrackNodeId == Track.TargetNodeId) ||
+                                    (InOutSelectedNodeId != 0 && InOutSelectedNodeId == Track.TargetNodeId);
         const ImU32 BgCol = bTrackSelected
             ? IM_COL32(42, 62, 86, 255)
             : ((ti % 2 == 0) ? IM_COL32(26, 30, 38, 255) : IM_COL32(31, 35, 44, 255));

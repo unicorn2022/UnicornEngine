@@ -43,8 +43,6 @@ struct FSceneNode
     float LightIntensity = 5.2f;
     float LightRadius = 450.0f;
     bool bCastShadow = false;
-    bool bOrbitAnimation = false;
-    uint32 OrbitIndex = 0;
 
     // StaticMesh payload
     int32 PrimitiveIndex = -1;
@@ -99,7 +97,6 @@ public:
     float PointLightIntensityScale = 1.0f;
     bool bEnablePointLights = true;
     bool bIsLargeInterior = false;
-    bool bAnimatePointLights = true;
     FString LoadedModelPath;
     TSharedPtr<UStaticMesh> PrimaryMesh;
 
@@ -117,6 +114,7 @@ public:
 
 private:
     void BuildDefaultSceneGraph();
+    void BakeDefaultLightTrack(FSceneNode& Node, uint32 Index, uint32 Total);
     void UpdateNodeWorldRecursive(uint64 NodeId, const FMatrix& ParentWorld, float TimeSec);
     void DetachFromParent(FSceneNode& Node);
     void DeleteSubtreeRecursive(uint64 NodeId);

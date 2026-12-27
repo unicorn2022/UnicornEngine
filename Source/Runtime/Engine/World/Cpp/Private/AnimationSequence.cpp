@@ -458,10 +458,6 @@ void FAnimationSequence::EvaluateAndApply(UWorld& World, float Time)
         FSceneNode* Node = World.FindNode(Track.TargetNodeId);
         if (!Node) continue;
         Node->Transform = Track.Evaluate(Time);
-        if (Node->Type == ESceneNodeType::PointLight)
-        {
-            Node->bOrbitAnimation = false;
-        }
     }
 }
 

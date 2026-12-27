@@ -1013,7 +1013,15 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             ImGui::SliderFloat("强度", &Node->LightIntensity, 0.0f, 25.0f);
             ImGui::SliderFloat("影响半径 (cm)", &Node->LightRadius, 20.0f, 2500.0f);
             ImGui::Checkbox("投射阴影 (360°)", &Node->bCastShadow);
-            ImGui::Checkbox("轨道动画", &Node->bOrbitAnimation);
+            if (const FTransformTrack* Track = World.AnimationSequence.FindTrack(Node->Id))
+            {
+                ImGui::TextColored(ImVec4(0.38f, 0.90f, 0.72f, 1.0f),
+                    "动画轨道: %zu 个关键帧 (见动画序列面板)", Track->Keyframes.size());
+            }
+            else
+            {
+                ImGui::TextDisabled("无动画轨道");
+            }
 
             // Report live local shadow atlas slot usage
             uint32 ActiveShadowLights = 0;
@@ -1103,7 +1111,7 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
         if (ImGui::CollapsingHeader("全局光源控制", ImGuiTreeNodeFlags_DefaultOpen))
         {
             ImGui::Checkbox("启用所有点光源", &World.bEnablePointLights);
-            ImGui::Checkbox("动态轨道动画", &World.bAnimatePointLights);
+            ImGui::Checkbox("播放动画序列", &World.AnimationSequence.bPlaying);
             ImGui::SliderFloat("点光源全局倍率", &World.PointLightIntensityScale, 0.0f, 4.0f);
             ImGui::TextDisabled("当前活跃点光源: %zu", World.Scene.PointLights.size());
         }

@@ -203,8 +203,6 @@ void UWorld::BuildDefaultSceneGraph()
                 PL->LightIntensity = Scene.PointLights[i].Intensity;
                 PL->LightRadius = Scene.PointLights[i].Radius;
                 PL->bCastShadow = Scene.PointLights[i].bCastShadow;
-                PL->bOrbitAnimation = true;
-                PL->OrbitIndex = static_cast<uint32>(i);
             }
         }
     }
@@ -229,42 +227,82 @@ void UWorld::BuildDefaultSceneGraph()
         }
     }
 
-    // 5. Seed a default Transform animation sequence gliding 点光源_01 through the atrium
+    // 5. Bake all default point light animations into the Animation Sequence so every moving node has a visible track
     AnimationSequence = FAnimationSequence{};
-    for (const auto& N : Nodes)
+    AnimationSequence.Duration = 10.0f;
+    AnimationSequence.bLoop = true;
+    AnimationSequence.bPlaying = true;
+    const uint32 TotalLights = static_cast<uint32>(Scene.PointLights.size());
+    for (uint32 i = 0; i < TotalLights; ++i)
     {
-        if (N && N->Type == ESceneNodeType::PointLight && N->Name == "点光源_01")
+        char Buf[64]{};
+        std::snprintf(Buf, sizeof(Buf), "点光源_%02u", i + 1);
+        for (const auto& N : Nodes)
         {
-            N->bOrbitAnimation = false;
-            const float BaseZ = SceneBounds.Min.Z + (bIsLargeInterior ? 240.0f : SceneRadius * 0.45f);
-            FTransformTrack* Track = AnimationSequence.FindOrAddTrack(N->Id, N->Name);
-            const float Times[4] = { 0.0f, 3.3f, 6.6f, 10.0f };
-            for (int k = 0; k < 4; ++k)
+            if (N && N->Type == ESceneNodeType::PointLight && N->Name == Buf)
             {
-                FTransformComponent T;
-                const float Alpha = static_cast<float>(k) / 3.0f;
-                if (SceneExtentY > SceneExtentX)
-                {
-                    T.Position = FVector(
-                        SceneCenter.X + ((k % 2 == 0) ? -120.0f : 120.0f),
-                        SceneCenter.Y + (Alpha - 0.5f) * SceneExtentY * 0.68f,
-                        BaseZ + ((k == 1 || k == 2) ? 140.0f : 0.0f));
-                }
-                else
-                {
-                    T.Position = FVector(
-                        SceneCenter.X + (Alpha - 0.5f) * SceneExtentX * 0.68f,
-                        SceneCenter.Y + ((k % 2 == 0) ? -120.0f : 120.0f),
-                        BaseZ + ((k == 1 || k == 2) ? 140.0f : 0.0f));
-                }
-                T.Rotation = FRotator(0.0f, Alpha * 180.0f, 0.0f);
-                T.Scale = FVector::OneVector();
-                Track->AddOrUpdateKeyframe(Times[k], T, EKeyInterpMode::SmoothStep);
+                BakeDefaultLightTrack(*N, i, TotalLights);
+                break;
             }
-            N->Transform = Track->Evaluate(0.0f);
-            break;
         }
     }
+}
+
+void UWorld::BakeDefaultLightTrack(FSceneNode& Node, uint32 Index, uint32 Total)
+{
+    const float SafeTotal = static_cast<float>(std::max(1u, Total));
+    const float Fi = static_cast<float>(Index);
+    const float Duration = std::max(0.1f, AnimationSequence.Duration);
+    const float W = (2.0f * UNICORN_PI) / Duration;
+    const float SceneSpan = std::max(1.0f, static_cast<float>(GridSide));
+    const FMatrix ParentInv = GetParentWorldMatrix(Node.Id).Inverted();
+
+    FTransformTrack* Track = AnimationSequence.FindOrAddTrack(Node.Id, Node.Name);
+    if (!Track) return;
+
+    constexpr int32 KeyCount = 21; // 0.5s intervals across [0, 10]s for seamless linear loop
+    for (int32 k = 0; k < KeyCount; ++k)
+    {
+        const float Time = Duration * (static_cast<float>(k) / static_cast<float>(KeyCount - 1));
+        FVector WorldPos = Node.Transform.Position;
+        if (bIsLargeInterior)
+        {
+            const float T = Fi / SafeTotal;
+            float XPos = SceneCenter.X;
+            float YPos = SceneCenter.Y;
+            if (SceneExtentY > SceneExtentX)
+            {
+                YPos = SceneCenter.Y + (T - 0.5f) * SceneExtentY * 0.78f;
+                XPos = SceneCenter.X + std::sin(W * Time + Fi * 1.1f) * SceneExtentX * 0.22f;
+            }
+            else
+            {
+                XPos = SceneCenter.X + (T - 0.5f) * SceneExtentX * 0.78f;
+                YPos = SceneCenter.Y + std::sin(W * Time + Fi * 1.1f) * SceneExtentY * 0.22f;
+            }
+            const float ZPos = SceneBounds.Min.Z + 220.0f + ((Index % 2 == 0) ? 0.0f : 320.0f) + std::sin(2.0f * W * Time + Fi) * 35.0f;
+            WorldPos = FVector(XPos, YPos, ZPos);
+        }
+        else
+        {
+            const float RingT = static_cast<float>(Index % 4) * 0.22f + 0.35f;
+            const float OrbitR = SceneRadius * SceneSpan * RingT * 0.72f;
+            const float Turns = static_cast<float>(1u + (Index % 3u)); // Integer revolutions for seamless loop
+            const float Angle = Turns * W * Time + Fi * (2.0f * UNICORN_PI / SafeTotal);
+            WorldPos = SceneCenter + FVector(
+                std::cos(Angle) * OrbitR,
+                std::sin(Angle) * OrbitR,
+                SceneRadius * 0.28f + std::sin(2.0f * W * Time + Fi * 0.7f) * 55.0f);
+        }
+
+        FTransformComponent Tr;
+        Tr.Position = ParentInv.TransformPosition(WorldPos);
+        Tr.Rotation = FRotator(0.0f, 0.0f, 0.0f);
+        Tr.Scale = FVector::OneVector();
+        Track->AddOrUpdateKeyframe(Time, Tr, EKeyInterpMode::Linear, 1e-3f);
+    }
+
+    Node.Transform = Track->Evaluate(0.0f);
 }
 
 FSceneNode* UWorld::FindNode(uint64 NodeId)
@@ -328,7 +366,6 @@ FSceneNode* UWorld::AddPointLightNode(const FVector& WorldPos, uint64 ParentId, 
     PL->LightIntensity = bIsLargeInterior ? 3.2f : 2.5f;
     PL->LightRadius = bIsLargeInterior ? 520.0f : 380.0f;
     PL->bCastShadow = bCastShadow;
-    PL->bOrbitAnimation = false;
     PL->bRemovable = true;
     const FMatrix ParentInv = GetParentWorldMatrix(PL->Id).Inverted();
     PL->Transform.Position = ParentInv.TransformPosition(WorldPos);
@@ -369,7 +406,6 @@ FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
     Copy->LightIntensity = Src->LightIntensity;
     Copy->LightRadius = Src->LightRadius;
     Copy->bCastShadow = Src->bCastShadow;
-    Copy->bOrbitAnimation = false;
     Copy->PrimitiveIndex = -1; // Only duplicate transform/light nodes without duplicating GPU mesh buffers
     if (Src->Type == ESceneNodeType::StaticMesh)
     {
@@ -480,47 +516,9 @@ void UWorld::ResetCameraToDefault()
 
 void UWorld::UpdateNodeWorldRecursive(uint64 NodeId, const FMatrix& ParentWorld, float TimeSec)
 {
+    (void)TimeSec;
     FSceneNode* Node = FindNode(NodeId);
     if (!Node) return;
-
-    // Optional procedural orbit animation on default point lights
-    if (Node->Type == ESceneNodeType::PointLight && Node->bOrbitAnimation && bAnimatePointLights)
-    {
-        const float SceneSpan = std::max(1.0f, static_cast<float>(GridSide));
-        const float Fi = static_cast<float>(Node->OrbitIndex);
-        const float Total = static_cast<float>(std::max<uint32>(1u, RequestedLights));
-        FVector WorldPos = Node->Transform.Position;
-        if (bIsLargeInterior)
-        {
-            const float T = Fi / Total;
-            float XPos = SceneCenter.X;
-            float YPos = SceneCenter.Y;
-            if (SceneExtentY > SceneExtentX)
-            {
-                YPos = SceneCenter.Y + (T - 0.5f) * SceneExtentY * 0.78f;
-                XPos = SceneCenter.X + std::sin(TimeSec * 0.8f + Fi * 1.1f) * SceneExtentX * 0.22f;
-            }
-            else
-            {
-                XPos = SceneCenter.X + (T - 0.5f) * SceneExtentX * 0.78f;
-                YPos = SceneCenter.Y + std::sin(TimeSec * 0.8f + Fi * 1.1f) * SceneExtentY * 0.22f;
-            }
-            const float ZPos = SceneBounds.Min.Z + 220.0f + ((Node->OrbitIndex % 2 == 0) ? 0.0f : 320.0f) + std::sin(TimeSec * 1.5f + Fi) * 35.0f;
-            WorldPos = FVector(XPos, YPos, ZPos);
-        }
-        else
-        {
-            const float RingT = static_cast<float>(Node->OrbitIndex % 4) * 0.22f + 0.35f;
-            const float OrbitR = SceneRadius * SceneSpan * RingT * 0.72f;
-            const float Speed = 0.55f + static_cast<float>(Node->OrbitIndex % 3) * 0.22f;
-            const float Angle = TimeSec * Speed + Fi * (2.0f * UNICORN_PI / Total);
-            WorldPos = SceneCenter + FVector(
-                std::cos(Angle) * OrbitR,
-                std::sin(Angle) * OrbitR,
-                SceneRadius * 0.28f + std::sin(TimeSec * 1.6f + Fi * 0.7f) * 55.0f);
-        }
-        Node->Transform.Position = ParentWorld.Inverted().TransformPosition(WorldPos);
-    }
 
     Node->WorldMatrix = ParentWorld * Node->Transform.LocalMatrix();
 
@@ -665,7 +663,6 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->PointLightIntensityScale = PointLightIntensityScale;
     Copy->bEnablePointLights = bEnablePointLights;
     Copy->bIsLargeInterior = bIsLargeInterior;
-    Copy->bAnimatePointLights = true;
     Copy->LoadedModelPath = LoadedModelPath;
     Copy->PrimaryMesh = PrimaryMesh;
     Copy->BaseLightIntensities = BaseLightIntensities;
