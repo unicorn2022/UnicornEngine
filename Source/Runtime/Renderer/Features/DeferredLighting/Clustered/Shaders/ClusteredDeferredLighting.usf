@@ -19,7 +19,7 @@ struct FClusterShadePC
     uint GridSizeX;
     uint GridSizeY;
     uint GridSizeZ;
-    uint Pad;
+    uint bSuppressDiffuseIBL;
 };
 
 [[vk::push_constant]]
@@ -97,7 +97,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 LDir = normalize(DirLightDir);
     float Shadow = SampleCSMShadow(ShadowDataIdx, WorldPos, N, ViewDepthCm);
     float3 Color = EvaluateDirectPBR(N, V, LDir, BaseColor, Metallic, Roughness, DirLightColor * DirLightInt) * Shadow;
-    Color += EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
+    Color += (PC.bSuppressDiffuseIBL != 0u)
+        ? EvaluateHemisphereSpecularIBL(N, V, BaseColor, Metallic, Roughness, AO)
+        : EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
 
     // 2. Lookup 3D cluster & accumulate local dynamic lights in a single pass
     float LogZ = log(max(ViewDepthCm, NearZ) / NearZ) / log(FarZ / NearZ);

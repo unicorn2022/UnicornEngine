@@ -321,6 +321,7 @@ void UEditorEngine::RecreateViewportRT(uint32 NewW, uint32 NewH)
     VulkanRHI.WaitIdle();
     ReleaseViewportRT();
     TransientPool.ResetAll();
+    Pipeline.ResetHistoryResources();
     VulkanRHI.FlushDeferredDeletions(true);
 
     FRHITextureDesc D;
@@ -542,19 +543,21 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
     const TArray<FPointLightData> FramePointLights = ActiveWorld->bEnablePointLights ? ActiveWorld->Scene.PointLights : TArray<FPointLightData>{};
     const FDirectionalLightData FrameDirLight = ActiveWorld->Scene.DirectionalLight;
     const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = ActiveWorld->Scene.Primitives;
+    const FBox FrameSceneBounds = ActiveWorld->SceneBounds;
     const FRHITextureRef FrameViewportRT = ViewportRT;
     const ERHIAccess PrevVPAccess = bViewportRTInitialized ? ERHIAccess::SRVGraphics : ERHIAccess::Unknown;
     bViewportRTInitialized = true;
     const FPinInspectSelection FrameInspect = InspectSelection;
 
     ENQUEUE_RENDER_COMMAND(RenderEditorFrame)(
-        [this, FramePrimitives, FramePointLights, FrameDirLight, SceneView, SwapSize,
+        [this, FramePrimitives, FramePointLights, FrameDirLight, FrameSceneBounds, SceneView, SwapSize,
          FrameViewportRT, PrevVPAccess, FrameInspect, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
     {
         FScene RTScene;
         RTScene.Primitives = FramePrimitives;
         RTScene.DirectionalLight = FrameDirLight;
         RTScene.PointLights = FramePointLights;
+        RTScene.SceneBounds = FrameSceneBounds;
 
         auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
         FRDGBuilder Builder(&TransientPool, /*bEnableTimestamps=*/true);

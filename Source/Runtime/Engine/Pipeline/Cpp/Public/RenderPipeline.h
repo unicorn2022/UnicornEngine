@@ -9,6 +9,10 @@
 #include "ClusteredDeferredLightingPass.h"
 #include "ToneMappingPass.h"
 #include "PinInspectPass.h"
+#include "SSGIPass.h"
+#include "DDGIPass.h"
+#include "HybridGIPass.h"
+#include "LightingCompositePass.h"
 
 struct FStageRuntimeStats
 {
@@ -38,6 +42,9 @@ public:
 
     void SetExposure(float InExposure) { ToneMapPass.Exposure = InExposure; }
     float GetExposure() const { return ToneMapPass.Exposure; }
+    void SetGIIntensity(float InIntensity) { GIIntensity = std::clamp(InIntensity, 0.0f, 3.0f); }
+    float GetGIIntensity() const { return GIIntensity; }
+    void ResetHistoryResources();
 
     void BuildFrame(
         FRDGBuilder& Builder,
@@ -55,11 +62,23 @@ public:
     FCascadedShadowPass CascadedShadowPass;
     FStandardDeferredLightingPass StdDeferredPass;
     FClusteredDeferredLightingPass ClusteredDeferredPass;
+    FSSGIPass SSGIPass;
+    FDDGIPass DDGIPass;
+    FHybridGIPass HybridGIPass;
+    FLightingCompositePass LightingCompositePass;
     FToneMappingPass ToneMapPass;
     FPinInspectPass PinInspectPass;
 
+    float GIIntensity = 1.0f;
+
 private:
     void RegisterAllStages();
+    void EnsureCompositeHistory(uint32 W, uint32 H);
+
+    FRHITextureRef CompositeHistory[2];
+    bool bCompositeHistoryValid[2]{ false, false };
+    uint32 CompositeHistoryIdx = 0;
+    FIntPoint CachedCompositeSize{ 0, 0 };
 
     FRenderGraphAsset GraphAsset;
     TMap<FString, TUniquePtr<FNullRenderPass>> NullPasses;

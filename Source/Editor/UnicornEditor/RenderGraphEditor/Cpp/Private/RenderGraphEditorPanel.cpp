@@ -44,10 +44,12 @@ namespace
     ImU32 StageHeaderColor(const FString& StageId, bool bIsNull)
     {
         if (bIsNull) return IM_COL32(68, 72, 80, 160);
-        if (StageId == "Visibility")       return IM_COL32(42, 108, 168, 255);
-        if (StageId == "Shadow")           return IM_COL32(138, 104, 42, 255);
-        if (StageId == "DeferredLighting") return IM_COL32(168, 92, 48, 255);
-        if (StageId == "PostProcess")      return IM_COL32(118, 74, 158, 255);
+        if (StageId == "Visibility")          return IM_COL32(42, 108, 168, 255);
+        if (StageId == "Shadow")              return IM_COL32(138, 104, 42, 255);
+        if (StageId == "DeferredLighting")    return IM_COL32(168, 92, 48, 255);
+        if (StageId == "GlobalIllumination")  return IM_COL32(44, 146, 128, 255);
+        if (StageId == "LightingComposite")   return IM_COL32(72, 134, 88, 255);
+        if (StageId == "PostProcess")         return IM_COL32(118, 74, 158, 255);
         return IM_COL32(62, 122, 108, 255);
     }
 
@@ -57,8 +59,13 @@ namespace
         if (PinName == "GBufferB")      return EPinInspectMode::WorldNormal;
         if (PinName == "SceneDepth")    return EPinInspectMode::SceneDepth;
         if (PinName == "HiZPyramid")    return EPinInspectMode::HiZPyramid;
-        if (PinName == "ShadowAtlas")   return EPinInspectMode::ShadowAtlas;
-        if (PinName == "SceneColorHDR") return EPinInspectMode::HDRACES;
+        if (PinName == "ShadowAtlas")    return EPinInspectMode::ShadowAtlas;
+        if (PinName == "SceneColorHDR")  return EPinInspectMode::HDRACES;
+        if (PinName == "SSGIIrradiance") return EPinInspectMode::HDRACES;
+        if (PinName == "DDGIIrradiance") return EPinInspectMode::HDRACES;
+        if (PinName == "GIIrradiance")   return EPinInspectMode::HDRACES;
+        if (PinName == "DDGIAtlas")      return EPinInspectMode::HDRACES;
+        if (PinName == "CompositeHDR")   return EPinInspectMode::HDRACES;
         return EPinInspectMode::RawPassthrough;
     }
 
@@ -66,7 +73,10 @@ namespace
     {
         return PinName == "GBufferA" || PinName == "GBufferB" ||
                PinName == "SceneDepth" || PinName == "HiZPyramid" ||
-               PinName == "ShadowAtlas" || PinName == "SceneColorHDR";
+               PinName == "ShadowAtlas" || PinName == "SceneColorHDR" ||
+               PinName == "SSGIIrradiance" || PinName == "DDGIIrradiance" ||
+               PinName == "GIIrradiance" || PinName == "DDGIAtlas" ||
+               PinName == "CompositeHDR";
     }
 
     void DrawDashedRect(ImDrawList* DL, ImVec2 P0, ImVec2 P1, ImU32 Color, float Rounding, float Thickness, float DashLen = 7.0f)

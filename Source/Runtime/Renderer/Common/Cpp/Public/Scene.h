@@ -59,4 +59,5 @@ public:
     TArray<TSharedPtr<FPrimitiveSceneProxy>> Primitives;
     FDirectionalLightData DirectionalLight;
     TArray<FPointLightData> PointLights;
+    FBox SceneBounds;
 };

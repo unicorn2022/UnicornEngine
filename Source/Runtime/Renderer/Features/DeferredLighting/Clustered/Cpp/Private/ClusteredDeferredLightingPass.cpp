@@ -67,7 +67,7 @@ namespace
         uint32 GridSizeX;
         uint32 GridSizeY;
         uint32 GridSizeZ;
-        uint32 Pad;
+        uint32 bSuppressDiffuseIBL;
     };
 }
 
@@ -186,7 +186,8 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     const FGBufferTargets& GBuffer,
     const FScene& Scene,
     const FSceneView& View,
-    const FCascadedShadowData* ShadowData)
+    const FCascadedShadowData* ShadowData,
+    bool bSuppressDiffuseIBL)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -340,7 +341,7 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     // Pass 3: Single-Pass Clustered Deferred PBR Shading (+ CSM Shadow)
     // ------------------------------------------------------------------------
     Builder.AddPass("Clustered_DeferredLighting", ShadeReads, { { SceneHDR, ERHIAccess::UAVCompute } },
-        [this, GBuffer, SceneHDR, ActiveViewBuf, ActiveLightBuf, W, H](FRDGPassExecuteContext& Ctx)
+        [this, GBuffer, SceneHDR, ActiveViewBuf, ActiveLightBuf, W, H, bSuppressDiffuseIBL](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.TransitionBuffer(LightGridBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
@@ -361,6 +362,7 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         PC.GridSizeX            = GridSizeX;
         PC.GridSizeY            = GridSizeY;
         PC.GridSizeZ            = GridSizeZ;
+        PC.bSuppressDiffuseIBL  = bSuppressDiffuseIBL ? 1u : 0u;
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);

@@ -9,6 +9,9 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !CascadedShadowPass.Initialize(RHI) ||
         !StdDeferredPass.Initialize(RHI) ||
         !ClusteredDeferredPass.Initialize(RHI) ||
+        !SSGIPass.Initialize(RHI) ||
+        !DDGIPass.Initialize(RHI) ||
+        !LightingCompositePass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
     {
@@ -17,6 +20,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         return false;
     }
 
+    HybridGIPass.BindSubPasses(&SSGIPass, &DDGIPass);
     RegisterAllStages();
     const FString DefaultGraphPath = FPaths::ContentDir() + "/Engine/RenderGraphs/Default.ugraph";
     if (!GraphAsset.LoadFromFile(DefaultGraphPath))
@@ -28,10 +32,57 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
     return true;
 }
 
+void FRenderPipeline::ResetHistoryResources()
+{
+    SSGIPass.ResetHistoryResources();
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        CompositeHistory[i].reset();
+        bCompositeHistoryValid[i] = false;
+    }
+    CompositeHistoryIdx = 0;
+    CachedCompositeSize = { 0, 0 };
+}
+
+void FRenderPipeline::EnsureCompositeHistory(uint32 W, uint32 H)
+{
+    if (CompositeHistory[0] && CompositeHistory[1] &&
+        CachedCompositeSize.X == static_cast<int32>(W) &&
+        CachedCompositeSize.Y == static_cast<int32>(H))
+    {
+        return;
+    }
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        CompositeHistory[i].reset();
+        bCompositeHistoryValid[i] = false;
+    }
+    if (!GDynamicRHI) return;
+
+    FRHITextureDesc D;
+    D.Width = W;
+    D.Height = H;
+    D.Depth = 1;
+    D.MipLevels = 1;
+    D.Format = EPixelFormat::R16G16B16A16_SFLOAT;
+    D.Usage = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        D.DebugName = FString("CompositeHDR_History_") + std::to_string(i);
+        CompositeHistory[i] = GDynamicRHI->CreateTexture2D(D);
+    }
+    CachedCompositeSize = { static_cast<int32>(W), static_cast<int32>(H) };
+    CompositeHistoryIdx = 0;
+}
+
 void FRenderPipeline::Shutdown()
 {
+    ResetHistoryResources();
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
+    LightingCompositePass.Shutdown();
+    DDGIPass.Shutdown();
+    SSGIPass.Shutdown();
     ClusteredDeferredPass.Shutdown();
     StdDeferredPass.Shutdown();
     CascadedShadowPass.Shutdown();
@@ -64,8 +115,8 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("DeferredDecal",        LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  "NullRenderPass",               {});
     AddStage("Shadow",               LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  "CascadedShadowPass",           { "CascadedShadowPass" });
     AddStage("DeferredLighting",     LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
-    AddStage("GlobalIllumination",   LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  "NullRenderPass",               {});
-    AddStage("LightingComposite",    LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  "NullRenderPass",               {});
+    AddStage("GlobalIllumination",   LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  "HybridGIPass",                  { "HybridGIPass", "SSGIPass", "DDGIPass" });
+    AddStage("LightingComposite",    LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  "LightingCompositePass",         { "LightingCompositePass" });
     AddStage("SkyAndCloud",          LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  "NullRenderPass",               {});
     AddStage("Translucency",         LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  "NullRenderPass",               {});
     AddStage("ParticleAndBillboard", LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  "NullRenderPass",               {});
@@ -82,8 +133,8 @@ void FRenderPipeline::ResetDefaultGraph()
         { "DeferredDecal",        { "NullRenderPass",                560.0f, 220.0f } },
         { "Shadow",               { "CascadedShadowPass",            560.0f,  60.0f } },
         { "DeferredLighting",     { "ClusteredDeferredLightingPass", 830.0f, 130.0f } },
-        { "GlobalIllumination",   { "NullRenderPass",                830.0f, 340.0f } },
-        { "LightingComposite",    { "NullRenderPass",               1110.0f, 190.0f } },
+        { "GlobalIllumination",   { "HybridGIPass",                  830.0f, 340.0f } },
+        { "LightingComposite",    { "LightingCompositePass",        1110.0f, 190.0f } },
         { "SkyAndCloud",          { "NullRenderPass",               1360.0f, 140.0f } },
         { "Translucency",         { "NullRenderPass",               1360.0f, 290.0f } },
         { "ParticleAndBillboard", { "NullRenderPass",               1360.0f, 440.0f } },
@@ -108,6 +159,10 @@ const FRenderPass* FRenderPipeline::GetPassByTypeName(const FString& StageId, co
     if (TypeName == "CascadedShadowPass")            return &CascadedShadowPass;
     if (TypeName == "StandardDeferredLightingPass")  return &StdDeferredPass;
     if (TypeName == "ClusteredDeferredLightingPass") return &ClusteredDeferredPass;
+    if (TypeName == "SSGIPass")                      return &SSGIPass;
+    if (TypeName == "DDGIPass")                      return &DDGIPass;
+    if (TypeName == "HybridGIPass")                  return &HybridGIPass;
+    if (TypeName == "LightingCompositePass")         return &LightingCompositePass;
     if (TypeName == "ToneMappingPass")               return &ToneMapPass;
 
     const auto It = NullPasses.find(StageId);
@@ -134,15 +189,30 @@ void FRenderPipeline::BuildFrame(
         return;
     }
 
-    const FString VisImpl = GraphAsset.GetStageImpl("Visibility", "GPUDrivenVisibilityPass");
-    const FString ShdImpl = GraphAsset.GetStageImpl("Shadow", "CascadedShadowPass");
-    const FString LitImpl = GraphAsset.GetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
-    const FString PPImpl  = GraphAsset.GetStageImpl("PostProcess", "ToneMappingPass");
+    const FString VisImpl  = GraphAsset.GetStageImpl("Visibility", "GPUDrivenVisibilityPass");
+    const FString ShdImpl  = GraphAsset.GetStageImpl("Shadow", "CascadedShadowPass");
+    const FString LitImpl  = GraphAsset.GetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
+    const FString GIImpl   = GraphAsset.GetStageImpl("GlobalIllumination", "HybridGIPass");
+    const FString CompImpl = GraphAsset.GetStageImpl("LightingComposite", "LightingCompositePass");
+    const FString PPImpl   = GraphAsset.GetStageImpl("PostProcess", "ToneMappingPass");
 
     const bool bUseGPUDriven = (VisImpl != "ForwardVisibilityPass") && GPUScene.IsValid();
     const bool bUseShadow    = (ShdImpl == "CascadedShadowPass");
     const bool bUseClustered = (LitImpl != "StandardDeferredLightingPass");
+    const bool bUseComposite = (CompImpl == "LightingCompositePass");
     const bool bUseToneMap   = (PPImpl == "ToneMappingPass");
+
+    EGIBlendMode GIMode = EGIBlendMode::Off;
+    if (GIImpl == "SSGIPass")          GIMode = EGIBlendMode::SSGI;
+    else if (GIImpl == "DDGIPass")     GIMode = EGIBlendMode::DDGI;
+    else if (GIImpl == "HybridGIPass") GIMode = EGIBlendMode::Hybrid;
+
+    const bool bUseSSGI = (GIMode == EGIBlendMode::SSGI || GIMode == EGIBlendMode::Hybrid);
+    const bool bUseDDGI = (GIMode == EGIBlendMode::DDGI || GIMode == EGIBlendMode::Hybrid);
+    const bool bSuppressDiffuseIBL = bUseComposite && (GIMode != EGIBlendMode::Off);
+
+    const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
+    const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
 
     FRDGTextureHandle HiZHandle;
     FGBufferTargets GBuffer = bUseGPUDriven
@@ -157,9 +227,51 @@ void FRenderPipeline::BuildFrame(
         ShadowPtr = &ShadowData;
     }
 
-    FRDGTextureHandle SceneHDR = bUseClustered
-        ? ClusteredDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr)
-        : StdDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr);
+    FRDGTextureHandle DirectHDR = bUseClustered
+        ? ClusteredDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, bSuppressDiffuseIBL)
+        : StdDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, bSuppressDiffuseIBL);
+
+    FRDGTextureHandle PrevCompositeH;
+    FRDGTextureHandle CurrCompositeH;
+    if (bUseComposite)
+    {
+        EnsureCompositeHistory(W, H);
+        const uint32 PrevIdx = CompositeHistoryIdx;
+        const uint32 CurrIdx = 1u - CompositeHistoryIdx;
+        if (bUseSSGI && bCompositeHistoryValid[PrevIdx] && PrevIdx != CurrIdx && CompositeHistory[PrevIdx])
+        {
+            PrevCompositeH = Builder.RegisterExternalTexture("CompositeHDR_Prev", CompositeHistory[PrevIdx], ERHIAccess::SRVCompute);
+        }
+        if (CompositeHistory[CurrIdx])
+        {
+            CurrCompositeH = Builder.RegisterExternalTexture(
+                "CompositeHDR_Curr", CompositeHistory[CurrIdx],
+                bCompositeHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+            Builder.QueueTextureExtraction(CurrCompositeH, ERHIAccess::SRVCompute);
+            bCompositeHistoryValid[CurrIdx] = true;
+            CompositeHistoryIdx = CurrIdx;
+        }
+    }
+
+    FRDGTextureHandle SSGIHandle;
+    if (bUseSSGI)
+    {
+        SSGIHandle = SSGIPass.AddToRDG(Builder, GBuffer, HiZHandle, PrevCompositeH, View);
+    }
+
+    FRDGTextureHandle DDGIHandle;
+    FRDGTextureHandle DDGIAtlasHandle;
+    if (bUseDDGI)
+    {
+        DDGIHandle = DDGIPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, Scene.SceneBounds, &DDGIAtlasHandle);
+    }
+
+    FRDGTextureHandle FinalHDR = DirectHDR;
+    if (bUseComposite && CurrCompositeH.IsValid())
+    {
+        LightingCompositePass.AddToRDG(Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, CurrCompositeH, View, GIMode, GIIntensity);
+        FinalHDR = CurrCompositeH;
+    }
 
     // Pin inspection routing (when user clicks an output pin in the Render Graph Editor)
     if (!InspectPinName.empty())
@@ -191,9 +303,34 @@ void FRenderPipeline::BuildFrame(
             Src = ShadowData.ShadowAtlas;
             Mode = EPinInspectMode::ShadowAtlas;
         }
+        else if (InspectPinName == "SSGIIrradiance" && SSGIHandle.IsValid())
+        {
+            Src = SSGIHandle;
+            Mode = EPinInspectMode::HDRACES;
+        }
+        else if (InspectPinName == "DDGIIrradiance" && DDGIHandle.IsValid())
+        {
+            Src = DDGIHandle;
+            Mode = EPinInspectMode::HDRACES;
+        }
+        else if (InspectPinName == "DDGIAtlas" && DDGIAtlasHandle.IsValid())
+        {
+            Src = DDGIAtlasHandle;
+            Mode = EPinInspectMode::HDRACES;
+        }
+        else if (InspectPinName == "GIIrradiance")
+        {
+            Src = SSGIHandle.IsValid() ? SSGIHandle : DDGIHandle;
+            Mode = EPinInspectMode::HDRACES;
+        }
         else if (InspectPinName == "SceneColorHDR")
         {
-            Src = SceneHDR;
+            Src = DirectHDR;
+            Mode = EPinInspectMode::HDRACES;
+        }
+        else if (InspectPinName == "CompositeHDR")
+        {
+            Src = FinalHDR;
             Mode = EPinInspectMode::HDRACES;
         }
 
@@ -206,11 +343,11 @@ void FRenderPipeline::BuildFrame(
 
     if (bUseToneMap)
     {
-        ToneMapPass.AddToRDG(Builder, SceneHDR, OutputTarget, View);
+        ToneMapPass.AddToRDG(Builder, FinalHDR, OutputTarget, View);
     }
     else
     {
-        PinInspectPass.AddToRDG(Builder, SceneHDR, OutputTarget, View, EPinInspectMode::RawPassthrough, ToneMapPass.Exposure);
+        PinInspectPass.AddToRDG(Builder, FinalHDR, OutputTarget, View, EPinInspectMode::RawPassthrough, ToneMapPass.Exposure);
     }
 }
 
@@ -256,7 +393,7 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
             }
             else if (S.ImplTypeName == "StandardDeferredLightingPass")
             {
-                S.GpuTimeMs = RHI.GetPassGpuTimeMs("StandardDeferredLighting");
+                S.GpuTimeMs = RHI.GetPassGpuTimeMs("StandardDeferredLightingPass");
             }
             else if (S.ImplTypeName == "ClusteredDeferredLightingPass")
             {
@@ -264,6 +401,40 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
                     RHI.GetPassGpuTimeMs("Clustered_BuildAABB") +
                     RHI.GetPassGpuTimeMs("Clustered_LightCull") +
                     RHI.GetPassGpuTimeMs("Clustered_DeferredLighting");
+            }
+            else if (S.ImplTypeName == "SSGIPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("SSGI_RayMarch") +
+                    RHI.GetPassGpuTimeMs("SSGI_TemporalFilter") +
+                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_0") +
+                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_1") +
+                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_2");
+            }
+            else if (S.ImplTypeName == "DDGIPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("DDGI_RayTrace") +
+                    RHI.GetPassGpuTimeMs("DDGI_UpdateIrradiance") +
+                    RHI.GetPassGpuTimeMs("DDGI_UpdateVisibility") +
+                    RHI.GetPassGpuTimeMs("DDGI_Evaluate");
+            }
+            else if (S.ImplTypeName == "HybridGIPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("SSGI_RayMarch") +
+                    RHI.GetPassGpuTimeMs("SSGI_TemporalFilter") +
+                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_0") +
+                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_1") +
+                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_2") +
+                    RHI.GetPassGpuTimeMs("DDGI_RayTrace") +
+                    RHI.GetPassGpuTimeMs("DDGI_UpdateIrradiance") +
+                    RHI.GetPassGpuTimeMs("DDGI_UpdateVisibility") +
+                    RHI.GetPassGpuTimeMs("DDGI_Evaluate");
+            }
+            else if (S.ImplTypeName == "LightingCompositePass")
+            {
+                S.GpuTimeMs = RHI.GetPassGpuTimeMs("LightingCompositePass");
             }
             else if (S.ImplTypeName == "ToneMappingPass")
             {

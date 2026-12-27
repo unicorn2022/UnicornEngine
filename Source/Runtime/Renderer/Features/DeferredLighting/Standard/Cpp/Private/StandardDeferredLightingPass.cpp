@@ -99,7 +99,8 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(
     const FGBufferTargets& GBuffer,
     const FScene& Scene,
     const FSceneView& View,
-    const FCascadedShadowData* ShadowData)
+    const FCascadedShadowData* ShadowData,
+    bool bSuppressDiffuseIBL)
 {
     const uint32 W = static_cast<uint32>(View.ViewportSize.X);
     const uint32 H = static_cast<uint32>(View.ViewportSize.Y);
@@ -123,7 +124,7 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(
         { SceneHDR, ERHIAccess::RTV }
     };
 
-    Builder.AddPass("StandardDeferredLightingPass", Reads, Writes, [this, GBuffer, SceneHDR, ShadowDataBuf, &Scene, View](FRDGPassExecuteContext& Ctx)
+    Builder.AddPass("StandardDeferredLightingPass", Reads, Writes, [this, GBuffer, SceneHDR, ShadowDataBuf, &Scene, View, bSuppressDiffuseIBL](FRDGPassExecuteContext& Ctx)
     {
         if (!DirectionalPSO || !PointLightAdditivePSO || !PointSampler) return;
 
@@ -152,7 +153,7 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(
         PC.CameraPos[2] = View.CameraPosition.Z;
         PC.PackGBufferAB = (TexA->GetBindlessIndex() & 0xFFFFu) | ((TexB->GetBindlessIndex() & 0xFFFFu) << 16u);
         PC.PackGBufferCD = (TexC->GetBindlessIndex() & 0xFFFFu) | ((TexD->GetBindlessIndex() & 0xFFFFu) << 16u);
-        PC.SamplerIdx  = PointSampler->GetBindlessIndex();
+        PC.SamplerIdx  = (PointSampler->GetBindlessIndex() & 0xFFFFu) | ((bSuppressDiffuseIBL ? 1u : 0u) << 16u);
         PC.ShadowDataBufIdx = ShadowDataBuf ? ShadowDataBuf->GetBindlessIndex() : UINT32_MAX;
         PC.NearZ = View.NearZ;
 

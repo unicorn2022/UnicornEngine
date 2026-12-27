@@ -71,6 +71,8 @@ int main()
         check(Asset.GetStageImpl("Visibility") == "GPUDrivenVisibilityPass");
         check(Asset.GetStageImpl("Shadow") == "CascadedShadowPass");
         check(Asset.GetStageImpl("DeferredLighting") == "ClusteredDeferredLightingPass");
+        check(Asset.GetStageImpl("GlobalIllumination") == "HybridGIPass");
+        check(Asset.GetStageImpl("LightingComposite") == "LightingCompositePass");
         check(Asset.GetStageImpl("DeferredDecal") == "NullRenderPass");
         UNICORN_LOG(LogRDG, Display, "[PASS] FRenderStageRegistry / FNullRenderPass / Default.ugraph 测试");
     }

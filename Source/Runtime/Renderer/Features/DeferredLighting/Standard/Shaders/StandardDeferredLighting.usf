@@ -42,7 +42,10 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     uint GBufferCIdx = PC.PackGBufferCD & 0xFFFFu;
     uint DepthIdx    = PC.PackGBufferCD >> 16u;
 
-    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    uint SampIdx     = PC.SamplerIdx & 0xFFFFu;
+    uint bNoDiffIBL  = PC.SamplerIdx >> 16u;
+
+    SamplerState S = BindlessSamplers[NonUniformResourceIndex(SampIdx)];
     float Depth = BindlessTextures[NonUniformResourceIndex(DepthIdx)].Sample(S, Input.UV).r;
 
     // Reversed-Z sky background (Depth == 0.0)
@@ -82,7 +85,9 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         float ViewDepthCm = PC.NearZ / max(Depth, 1e-6);
         float Shadow = SampleCSMShadow(PC.ShadowDataBufIdx, WorldPos, N, ViewDepthCm);
         float3 Direct = EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity) * Shadow;
-        float3 Ambient = EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
+        float3 Ambient = (bNoDiffIBL != 0u)
+            ? EvaluateHemisphereSpecularIBL(N, V, BaseColor, Metallic, Roughness, AO)
+            : EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
         return float4(Direct + Ambient, 1.0);
     }
     else

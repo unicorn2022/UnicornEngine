@@ -28,7 +28,8 @@ public:
         const FGBufferTargets& GBuffer,
         const FScene& Scene,
         const FSceneView& View,
-        const FCascadedShadowData* ShadowData = nullptr);
+        const FCascadedShadowData* ShadowData = nullptr,
+        bool bSuppressDiffuseIBL = false);
 
     uint32 GetAABBCacheRebuildCount() const { return AABBCacheRebuildCount; }
 

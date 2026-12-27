@@ -225,6 +225,17 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting",
             InitParams.LightingOverride == "standard" ? "StandardDeferredLightingPass" : "ClusteredDeferredLightingPass");
     }
+    if (!InitParams.GIOverride.empty())
+    {
+        if (InitParams.GIOverride == "off")
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "NullRenderPass");
+        else if (InitParams.GIOverride == "ssgi")
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "SSGIPass");
+        else if (InitParams.GIOverride == "ddgi")
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "DDGIPass");
+        else
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "HybridGIPass");
+    }
 
     if (!OnPostInitialize())
     {
@@ -286,9 +297,10 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     const uint64 ValErrors = VulkanRHI.GetValidationErrorCount();
 
     UNICORN_LOG(LogTemp, Display,
-        "管线汇总 | Visibility=%s Lighting=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | 退出=%.2f ms | ValidationErrors=%llu",
+        "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | 退出=%.2f ms | ValidationErrors=%llu",
         Pipeline.GetGraphAsset().GetStageImpl("Visibility").c_str(),
         Pipeline.GetGraphAsset().GetStageImpl("DeferredLighting").c_str(),
+        Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination").c_str(),
         GTIdHash, RTIdHash, RHIIdHash,
         (GTIdHash != RTIdHash && RTIdHash != RHIIdHash && GTIdHash != RHIIdHash) ? "YES" : "NO",
         static_cast<unsigned long long>(VulkanRHI.GetCompletedFramesCount()),
@@ -347,6 +359,26 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
             Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
             UNICORN_LOG(LogTemp, Display, "已切换管线组合 4 -> GPU-Driven + Clustered (默认)");
         }
+        else if (Ev.key.keysym.sym == SDLK_5)
+        {
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "NullRenderPass");
+            UNICORN_LOG(LogTemp, Display, "已切换全局光照 -> 关闭 (Off)");
+        }
+        else if (Ev.key.keysym.sym == SDLK_6)
+        {
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "SSGIPass");
+            UNICORN_LOG(LogTemp, Display, "已切换全局光照 -> SSGI+SVGF");
+        }
+        else if (Ev.key.keysym.sym == SDLK_7)
+        {
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "DDGIPass");
+            UNICORN_LOG(LogTemp, Display, "已切换全局光照 -> DDGI Probe Volume");
+        }
+        else if (Ev.key.keysym.sym == SDLK_8)
+        {
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "HybridGIPass");
+            UNICORN_LOG(LogTemp, Display, "已切换全局光照 -> Hybrid (SSGI+DDGI 默认)");
+        }
         else if (Ev.key.keysym.sym == SDLK_l && ActiveWorld)
         {
             ActiveWorld->bEnablePointLights = !ActiveWorld->bEnablePointLights;
@@ -383,14 +415,16 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     const TArray<FPointLightData> FramePointLights = ActiveWorld->bEnablePointLights ? ActiveWorld->Scene.PointLights : TArray<FPointLightData>{};
     const FDirectionalLightData FrameDirLight = ActiveWorld->Scene.DirectionalLight;
     const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = ActiveWorld->Scene.Primitives;
+    const FBox FrameSceneBounds = ActiveWorld->SceneBounds;
 
     ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
-        [this, FramePrimitives, FramePointLights, FrameDirLight, View, FrameIndex](FRHICommandListImmediate& RHICmdList)
+        [this, FramePrimitives, FramePointLights, FrameDirLight, FrameSceneBounds, View, FrameIndex](FRHICommandListImmediate& RHICmdList)
     {
         FScene RTScene;
         RTScene.Primitives = FramePrimitives;
         RTScene.DirectionalLight = FrameDirLight;
         RTScene.PointLights = FramePointLights;
+        RTScene.SceneBounds = FrameSceneBounds;
 
         auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
         FRDGBuilder Builder(&TransientPool, /*bEnableTimestamps=*/true);

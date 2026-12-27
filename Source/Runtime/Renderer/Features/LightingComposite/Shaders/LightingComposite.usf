@@ -1,0 +1,87 @@
+// ============================================================================
+// Lighting Composite Pass (Direct PBR + Specular IBL + SSGI/DDGI Indirect)
+// ============================================================================
+#include "/Engine/Common/BRDF.ush"
+
+struct FLightingCompositePC
+{
+    uint DirectHDRIdx;
+    uint GBufferAIdx;
+    uint GBufferBIdx;
+    uint GBufferCIdx;
+    uint DepthIdx;
+    uint SSGIIIdx;
+    uint DDGIIIdx;
+    uint OutHDRUavIdx;
+    uint LinearSamplerIdx;
+    uint NearestSamplerIdx;
+    uint BlendMode; // 0=Off, 1=SSGI, 2=DDGI, 3=Hybrid
+    uint ViewportWidth;
+    uint ViewportHeight;
+    float GIIntensity;
+    uint bHasSSGI;
+    uint bHasDDGI;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FLightingCompositePC> PC;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.ViewportWidth || DTid.y >= PC.ViewportHeight)
+    {
+        return;
+    }
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+    SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
+    float4 DirectHDR = BindlessTextures[NonUniformResourceIndex(PC.DirectHDRIdx)].Load(int3(DTid.xy, 0));
+    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(NearSamp, UV, 0).r;
+
+    if (Depth <= 1e-6 || PC.BlendMode == 0u)
+    {
+        OutHDR[DTid.xy] = DirectHDR;
+        return;
+    }
+
+    float4 GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferAIdx)].SampleLevel(NearSamp, UV, 0);
+    float4 GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].SampleLevel(NearSamp, UV, 0);
+    float4 GBC = BindlessTextures[NonUniformResourceIndex(PC.GBufferCIdx)].SampleLevel(NearSamp, UV, 0);
+
+    float3 BaseColor = GBA.rgb;
+    float Metallic   = GBA.a;
+    float3 N         = DecodeOctNormal(GBB.xy);
+    float AO         = GBC.r;
+    float3 KD        = (1.0 - Metallic) * BaseColor * AO;
+
+    float3 SkyFallback = EvaluateHemisphereDiffuseIrradiance(N);
+    float3 IndirectIrr = SkyFallback;
+
+    if (PC.BlendMode == 1u && PC.bHasSSGI != 0u) // SSGI-Only
+    {
+        float4 SSGI = BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)].SampleLevel(LinSamp, UV, 0);
+        IndirectIrr = lerp(SkyFallback, SSGI.rgb, saturate(SSGI.a * 0.85));
+    }
+    else if (PC.BlendMode == 2u && PC.bHasDDGI != 0u) // DDGI-Only
+    {
+        float3 DDGI = BindlessTextures[NonUniformResourceIndex(PC.DDGIIIdx)].SampleLevel(LinSamp, UV, 0).rgb;
+        IndirectIrr = DDGI;
+    }
+    else if (PC.BlendMode == 3u) // Hybrid (SSGI near-field + DDGI far-field/offscreen)
+    {
+        float3 BaseDDGI = (PC.bHasDDGI != 0u)
+            ? BindlessTextures[NonUniformResourceIndex(PC.DDGIIIdx)].SampleLevel(LinSamp, UV, 0).rgb
+            : SkyFallback;
+        float4 SSGI = (PC.bHasSSGI != 0u)
+            ? BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)].SampleLevel(LinSamp, UV, 0)
+            : float4(0.0, 0.0, 0.0, 0.0);
+        IndirectIrr = lerp(BaseDDGI, SSGI.rgb, saturate(SSGI.a * 0.85));
+    }
+
+    float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity;
+    OutHDR[DTid.xy] = float4(FinalColor, 1.0);
+}

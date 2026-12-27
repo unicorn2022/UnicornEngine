@@ -1,0 +1,163 @@
+// ============================================================================
+// DDGI Probe Ray Trace (Spherical Fibonacci + Analytical/Sky/CSM Fallback)
+// Each workgroup processes 1 probe across 64 rays.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/Engine/Common/Shadows.ush"
+
+struct FDDGIRayTracePC
+{
+    uint VolumeBufIdx;
+    uint RayRadianceBufIdx;
+    uint PrevIrrAtlasIdx;
+    uint LinearSamplerIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FDDGIRayTracePC> PC;
+
+static const uint ATLAS_PROBES_X = 64u;
+static const float IRR_TILE = 10.0;
+static const float IRR_W = 640.0;
+static const float IRR_H = 320.0;
+
+float3 SphericalFibonacci(uint Idx, uint Total)
+{
+    const float GoldenAngle = 2.39996323;
+    float Z = 1.0 - (2.0 * float(Idx) + 1.0) / float(Total);
+    float R = sqrt(max(1.0 - Z * Z, 0.0));
+    float Phi = GoldenAngle * float(Idx);
+    return float3(cos(Phi) * R, sin(Phi) * R, Z);
+}
+
+float2 ProbeOctUV(uint ProbeIdx, float3 Dir)
+{
+    float2 Oct = EncodeOctNormal(normalize(Dir));
+    uint TileX = ProbeIdx % ATLAS_PROBES_X;
+    uint TileY = ProbeIdx / ATLAS_PROBES_X;
+    float2 LocalPx = float2(1.5, 1.5) + Oct * 7.0;
+    return (float2(float(TileX), float(TileY)) * IRR_TILE + LocalPx) / float2(IRR_W, IRR_H);
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+    uint ProbeIdx = Gid.x;
+    uint RayIdx = GTid.x;
+
+    RWByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
+    float3 VolMin  = asfloat(VolBuf.Load3(0u));
+    float SpaceX   = asfloat(VolBuf.Load(12u));
+    float3 VolMax  = asfloat(VolBuf.Load3(16u));
+    float SpaceY   = asfloat(VolBuf.Load(28u));
+    uint CountX    = VolBuf.Load(32u);
+    uint CountY    = VolBuf.Load(36u);
+    uint CountZ    = VolBuf.Load(40u);
+    float SpaceZ   = asfloat(VolBuf.Load(44u));
+    float3 Basis0  = asfloat(VolBuf.Load3(48u));
+    float3 Basis1  = asfloat(VolBuf.Load3(64u));
+    float3 Basis2  = asfloat(VolBuf.Load3(80u));
+    uint RayCount  = VolBuf.Load(92u);
+    float3 SunDir  = normalize(asfloat(VolBuf.Load3(96u)));
+    float SunInt   = asfloat(VolBuf.Load(108u));
+    float3 SunCol  = asfloat(VolBuf.Load3(112u));
+    uint ShadowIdx = VolBuf.Load(124u);
+    uint LightBufIdx = VolBuf.Load(128u);
+    uint LightCount  = VolBuf.Load(132u);
+    uint bHasPrev    = VolBuf.Load(232u);
+
+    uint TotalProbes = CountX * CountY * CountZ;
+    if (ProbeIdx >= TotalProbes || RayIdx >= RayCount)
+    {
+        return;
+    }
+
+    uint PX = ProbeIdx % CountX;
+    uint PY = (ProbeIdx / CountX) % CountY;
+    uint PZ = ProbeIdx / (CountX * CountY);
+    float3 ProbePos = VolMin + float3(float(PX) * SpaceX, float(PY) * SpaceY, float(PZ) * SpaceZ);
+
+    float3 LocalDir = SphericalFibonacci(RayIdx, RayCount);
+    float3 RayDir = normalize(Basis0 * LocalDir.x + Basis1 * LocalDir.y + Basis2 * LocalDir.z);
+
+    // Intersect ray with scene bounding box (interior enclosure fallback when RayQuery=0)
+    float3 InvDir = 1.0 / (abs(RayDir) < 1e-5 ? float3(1e-5, 1e-5, 1e-5) : RayDir);
+    float3 T0 = (VolMin - ProbePos) * InvDir;
+    float3 T1 = (VolMax - ProbePos) * InvDir;
+    float3 TMaxVec = max(T0, T1);
+    float HitDist = max(min(min(TMaxVec.x, TMaxVec.y), TMaxVec.z), 5.0);
+    float MaxProbeDist = length(float3(SpaceX, SpaceY, SpaceZ)) * 3.0;
+
+    float3 HitPos = ProbePos + RayDir * HitDist;
+    // Inward box normal
+    float3 HitN = -sign(RayDir);
+    float3 DistToMax = abs(HitPos - VolMax);
+    float3 DistToMin = abs(HitPos - VolMin);
+    float3 MinFace = min(DistToMax, DistToMin);
+    if (MinFace.x <= MinFace.y && MinFace.x <= MinFace.z)
+        HitN = float3(DistToMin.x < DistToMax.x ? 1.0 : -1.0, 0.0, 0.0);
+    else if (MinFace.y <= MinFace.z)
+        HitN = float3(0.0, DistToMin.y < DistToMax.y ? 1.0 : -1.0, 0.0);
+    else
+        HitN = float3(0.0, 0.0, DistToMin.z < DistToMax.z ? 1.0 : -1.0);
+
+    float3 Radiance = float3(0.0, 0.0, 0.0);
+
+    // Upward rays escaping atrium roof sample analytical sky dome directly
+    if (HitN.z < -0.5)
+    {
+        float SkyGrad = saturate(RayDir.z);
+        Radiance = lerp(float3(0.18, 0.24, 0.34), float3(0.36, 0.48, 0.68), SkyGrad);
+        HitDist = MaxProbeDist;
+    }
+    else
+    {
+        // Warm stone wall / floor bounce albedo
+        float3 BounceAlbedo = (HitN.z > 0.5) ? float3(0.46, 0.40, 0.32) : float3(0.42, 0.37, 0.30);
+
+        // 1. Directional sun contribution (shadowed by CSM)
+        float SunVis = SampleCSMShadow(ShadowIdx, HitPos, HitN, 400.0);
+        float NdotL = max(dot(HitN, SunDir), 0.0);
+        Radiance += BounceAlbedo * SunCol * SunInt * NdotL * SunVis * 0.16;
+
+        // 2. Dynamic point lights lighting the enclosing walls/floor
+        RWByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(LightBufIdx)];
+        uint CappedLights = min(LightCount, 64u);
+        for (uint l = 0u; l < CappedLights; ++l)
+        {
+            float4 PosRad = asfloat(LightBuf.Load4(l * 32u));
+            float4 ColInt = asfloat(LightBuf.Load4(l * 32u + 16u));
+            float3 ToL = PosRad.xyz - HitPos;
+            float D = length(ToL);
+            if (D < PosRad.w)
+            {
+                float NormD = D / max(PosRad.w, 1.0);
+                float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
+                Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.35, 0.1);
+                float LN = max(dot(HitN, ToL / max(D, 1e-4)), 0.15);
+                Radiance += BounceAlbedo * ColInt.rgb * ColInt.w * Atten * LN * 0.45;
+            }
+        }
+
+        // 3. Ambient sky fill reaching interior surfaces
+        float SkyFill = saturate(HitN.z * 0.35 + 0.45);
+        Radiance += BounceAlbedo * lerp(float3(0.11, 0.11, 0.12), float3(0.24, 0.29, 0.38), SkyFill);
+
+        // 4. Multi-bounce feedback from previous frame irradiance atlas
+        if (bHasPrev != 0u)
+        {
+            Texture2D PrevIrr = BindlessTextures[NonUniformResourceIndex(PC.PrevIrrAtlasIdx)];
+            SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+            float3 MultiBounce = PrevIrr.SampleLevel(LinSamp, ProbeOctUV(ProbeIdx, HitN), 0).rgb;
+            Radiance += BounceAlbedo * MultiBounce * 0.35;
+        }
+    }
+
+    // Clamp extreme fireflies for stable temporal integration
+    float Lum = dot(Radiance, float3(0.2126, 0.7152, 0.0722));
+    if (Lum > 6.0) Radiance *= (6.0 / Lum);
+
+    RWByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
+    uint OutOffset = (ProbeIdx * RayCount + RayIdx) * 16u;
+    RayBuf.Store4(OutOffset, asuint(float4(Radiance, min(HitDist, MaxProbeDist))));
+}

@@ -1,0 +1,115 @@
+// ============================================================================
+// DDGI Octahedral Irradiance Atlas Update (8x8 interior + 1px mirrored border)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FDDGIUpdatePC
+{
+    uint VolumeBufIdx;
+    uint RayRadianceBufIdx;
+    uint PrevAtlasIdx;
+    uint OutAtlasUavIdx;
+    uint LinearSamplerIdx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FDDGIUpdatePC> PC;
+
+static const uint ATLAS_PROBES_X = 64u;
+static const uint TILE_SIZE = 10u;
+static const uint INTERIOR = 8u;
+static const uint ATLAS_W = 640u;
+static const uint ATLAS_H = 320u;
+
+float3 SphericalFibonacci(uint Idx, uint Total)
+{
+    const float GoldenAngle = 2.39996323;
+    float Z = 1.0 - (2.0 * float(Idx) + 1.0) / float(Total);
+    float R = sqrt(max(1.0 - Z * Z, 0.0));
+    float Phi = GoldenAngle * float(Idx);
+    return float3(cos(Phi) * R, sin(Phi) * R, Z);
+}
+
+uint2 MirrorBorderCoord(uint2 Local)
+{
+    bool bLeft   = (Local.x == 0u);
+    bool bRight  = (Local.x == TILE_SIZE - 1u);
+    bool bTop    = (Local.y == 0u);
+    bool bBottom = (Local.y == TILE_SIZE - 1u);
+
+    if ((bLeft || bRight) && (bTop || bBottom))
+    {
+        return uint2(bLeft ? INTERIOR : 1u, bTop ? INTERIOR : 1u);
+    }
+    if (bTop)    return uint2(TILE_SIZE - 1u - Local.x, 1u);
+    if (bBottom) return uint2(TILE_SIZE - 1u - Local.x, INTERIOR);
+    if (bLeft)   return uint2(1u, TILE_SIZE - 1u - Local.y);
+    if (bRight)  return uint2(INTERIOR, TILE_SIZE - 1u - Local.y);
+    return Local;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= ATLAS_W || DTid.y >= ATLAS_H)
+    {
+        return;
+    }
+
+    uint TileX = DTid.x / TILE_SIZE;
+    uint TileY = DTid.y / TILE_SIZE;
+    uint ProbeIdx = TileY * ATLAS_PROBES_X + TileX;
+    uint2 Local = uint2(DTid.x % TILE_SIZE, DTid.y % TILE_SIZE);
+    uint2 InteriorCoord = MirrorBorderCoord(Local) - uint2(1u, 1u);
+
+    RWByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
+    uint CountX = VolBuf.Load(32u);
+    uint CountY = VolBuf.Load(36u);
+    uint CountZ = VolBuf.Load(40u);
+    if (ProbeIdx >= CountX * CountY * CountZ)
+    {
+        return;
+    }
+
+    float3 Basis0 = asfloat(VolBuf.Load3(48u));
+    float Hysteresis = asfloat(VolBuf.Load(60u));
+    float3 Basis1 = asfloat(VolBuf.Load3(64u));
+    float3 Basis2 = asfloat(VolBuf.Load3(80u));
+    uint RayCount = VolBuf.Load(92u);
+    uint bHasPrev = VolBuf.Load(232u);
+
+    float2 OctUV = (float2(InteriorCoord) + 0.5) / float(INTERIOR);
+    float3 TexelDir = DecodeOctNormal(OctUV);
+
+    RWByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
+    float3 Accum = float3(0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
+
+    for (uint r = 0u; r < RayCount; ++r)
+    {
+        float3 LocalDir = SphericalFibonacci(r, RayCount);
+        float3 RayDir = normalize(Basis0 * LocalDir.x + Basis1 * LocalDir.y + Basis2 * LocalDir.z);
+        float W = max(dot(RayDir, TexelDir), 0.0);
+        if (W > 1e-4)
+        {
+            float3 Rad = asfloat(RayBuf.Load4((ProbeIdx * RayCount + r) * 16u)).rgb;
+            Accum += Rad * W;
+            WeightSum += W;
+        }
+    }
+
+    float3 NewIrr = (WeightSum > 1e-4) ? (Accum / WeightSum) : float3(0.0, 0.0, 0.0);
+
+    RWTexture2D<float4> OutAtlas = BindlessStorageImages[NonUniformResourceIndex(PC.OutAtlasUavIdx)];
+    if (bHasPrev != 0u)
+    {
+        Texture2D PrevAtlas = BindlessTextures[NonUniformResourceIndex(PC.PrevAtlasIdx)];
+        float3 PrevIrr = PrevAtlas.Load(int3(DTid.xy, 0)).rgb;
+        NewIrr = lerp(NewIrr, PrevIrr, Hysteresis);
+    }
+
+    OutAtlas[DTid.xy] = float4(NewIrr, 1.0);
+}

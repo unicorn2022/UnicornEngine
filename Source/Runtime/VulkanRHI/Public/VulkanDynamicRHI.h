@@ -227,7 +227,7 @@ private:
         uint64 SubmittedTimelineValue = 0;
     };
 
-    static constexpr uint32 GMaxTimestampQueriesPerFrame = 64;
+    static constexpr uint32 GMaxTimestampQueriesPerFrame = 128;
     float TimestampPeriodNs = 1.0f;
     mutable std::mutex TimestampMutex;
     TMap<FString, float> PassGpuTimesMs;

@@ -36,6 +36,7 @@ bool UWorld::LoadStaticMeshScene(
     BaseLightIntensities.clear();
 
     SceneBounds = PrimaryMesh->RenderData.LocalBounds;
+    Scene.SceneBounds = SceneBounds;
     SceneCenter = (SceneBounds.Min + SceneBounds.Max) * 0.5f;
     SceneExtentX = SceneBounds.Max.X - SceneBounds.Min.X;
     SceneExtentY = SceneBounds.Max.Y - SceneBounds.Min.Y;

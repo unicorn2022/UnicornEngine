@@ -52,6 +52,7 @@
   "RG_ResetView": "重置视图",
   "Details_DirLight": "主方向光 (太阳)",
   "Details_PointLights": "动态点光源",
+  "Details_GI": "全局光照 (GI)",
   "Details_PostProcess": "后处理与曝光",
   "Details_Camera": "摄像机",
   "Details_ResetCam": "重置相机视角",

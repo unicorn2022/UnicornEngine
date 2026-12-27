@@ -52,6 +52,7 @@
   "RG_ResetView": "Reset View",
   "Details_DirLight": "Directional Light (Sun)",
   "Details_PointLights": "Dynamic Point Lights",
+  "Details_GI": "Global Illumination (GI)",
   "Details_PostProcess": "Post Process & Exposure",
   "Details_Camera": "Camera",
   "Details_ResetCam": "Reset Camera",

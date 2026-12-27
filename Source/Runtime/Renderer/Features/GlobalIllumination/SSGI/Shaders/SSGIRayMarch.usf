@@ -1,0 +1,179 @@
+// ============================================================================
+// SSGI Half-Resolution Cosine-Weighted Hemisphere Ray Marching
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FSSGIRayMarchPC
+{
+    uint ViewBufIdx;
+    uint DepthIdx;
+    uint HiZIdx;
+    uint GBufferBIdx;
+    uint PrevColorIdx;
+    uint NoiseIdx;
+    uint LinearSamplerIdx;
+    uint NearestSamplerIdx;
+    uint OutRawUavIdx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FSSGIRayMarchPC> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+void BuildOrthonormalBasis(float3 N, out float3 T, out float3 B)
+{
+    float3 Up = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    T = normalize(cross(Up, N));
+    B = cross(N, T);
+}
+
+float3 CosineSampleHemisphere(float2 U, float3 N)
+{
+    float Phi = 2.0 * PI * U.x;
+    float CosTheta = sqrt(saturate(1.0 - U.y));
+    float SinTheta = sqrt(saturate(U.y));
+    float3 Local = float3(cos(Phi) * SinTheta, sin(Phi) * SinTheta, CosTheta);
+    float3 T, B;
+    BuildOrthonormalBasis(N, T, B);
+    return normalize(T * Local.x + B * Local.y + N * Local.z);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    uint HalfW = ViewBuf.Load(220u);
+    uint HalfH = ViewBuf.Load(224u);
+    if (DTid.x >= HalfW || DTid.y >= HalfH)
+    {
+        return;
+    }
+
+    RWTexture2D<float4> OutRaw = BindlessStorageImages[NonUniformResourceIndex(PC.OutRawUavIdx)];
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
+
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+    SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+    Texture2D DepthTex    = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
+    Texture2D GBBTex      = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)];
+
+    float Depth = DepthTex.SampleLevel(NearSamp, UV, 0).r;
+    if (Depth <= 1e-6)
+    {
+        OutRaw[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float4x4 ViewProj     = LoadMat4(ViewBuf, 0u);
+    float4x4 InvViewProj  = LoadMat4(ViewBuf, 64u);
+    float4x4 PrevViewProj = LoadMat4(ViewBuf, 128u);
+    float3 CameraPos      = asfloat(ViewBuf.Load3(192u));
+    float NearZ           = asfloat(ViewBuf.Load(204u));
+    uint FrameIdx         = ViewBuf.Load(228u);
+    uint RaySteps         = ViewBuf.Load(232u);
+    float RayRadiusCm     = asfloat(ViewBuf.Load(236u));
+    float ThicknessCm     = asfloat(ViewBuf.Load(240u));
+    uint bHasHiZ          = ViewBuf.Load(244u);
+    uint bHasPrevColor    = ViewBuf.Load(248u);
+
+    if (bHasPrevColor == 0u)
+    {
+        OutRaw[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
+    float3 V = normalize(CameraPos - WorldPos);
+    float3 N = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, UV, 0).xy);
+    if (dot(N, V) < 0.0) N = -N;
+
+    Texture2D HiZTex       = BindlessTextures[NonUniformResourceIndex(PC.HiZIdx)];
+    Texture2D PrevColorTex = BindlessTextures[NonUniformResourceIndex(PC.PrevColorIdx)];
+    Texture2D NoiseTex     = BindlessTextures[NonUniformResourceIndex(PC.NoiseIdx)];
+
+    uint2 NoiseCoord = uint2((DTid.x + FrameIdx * 37u) & 127u, (DTid.y + FrameIdx * 17u) & 127u);
+    float4 NoiseSample = NoiseTex.Load(int3(NoiseCoord, 0));
+
+    float3 AccumRadiance = float3(0.0, 0.0, 0.0);
+    float HitSum = 0.0;
+    const uint NumRays = 4u;
+    const float StartBiasCm = 6.0;
+
+    for (uint r = 0u; r < NumRays; ++r)
+    {
+        float2 U;
+        U.x = frac(NoiseSample.x + float(r) * 0.25 + float(FrameIdx & 15u) * 0.75487766);
+        U.y = frac(NoiseSample.y + float(r) * 0.61803399 + float(FrameIdx & 15u) * 0.56984029);
+        float3 RayDir = CosineSampleHemisphere(U, N);
+        float3 RayOrigin = WorldPos + N * StartBiasCm;
+
+        float3 HitColor = float3(0.0, 0.0, 0.0);
+        float HitConf = 0.0;
+
+        for (uint s = 1u; s <= RaySteps; ++s)
+        {
+            float TNorm = (float(s) + NoiseSample.z * 0.5) / float(RaySteps);
+            float Dist = RayRadiusCm * (TNorm * TNorm);
+            float3 SamplePos = RayOrigin + RayDir * Dist;
+
+            float4 Clip = mul(ViewProj, float4(SamplePos, 1.0));
+            if (Clip.w <= 1e-4) break;
+            float2 SampUV = (Clip.xy / Clip.w) * 0.5 + 0.5;
+            if (any(SampUV < 0.0) || any(SampUV > 1.0)) break;
+
+            float RayDepth = Clip.z / Clip.w;
+            if (bHasHiZ != 0u && s > 4u)
+            {
+                float CoarseZ = HiZTex.SampleLevel(NearSamp, SampUV, 1).r;
+                if (RayDepth > CoarseZ + 0.015) continue;
+            }
+
+            float SceneDepth = DepthTex.SampleLevel(NearSamp, SampUV, 0).r;
+            if (SceneDepth <= 1e-6) continue;
+
+            float RayLinearCm   = NearZ / max(RayDepth, 1e-6);
+            float SceneLinearCm = NearZ / max(SceneDepth, 1e-6);
+            float DeltaCm = RayLinearCm - SceneLinearCm;
+            if (DeltaCm > 2.5 && DeltaCm < ThicknessCm * (1.0 + TNorm * 1.5))
+            {
+                float4 PrevClip = mul(PrevViewProj, float4(SamplePos, 1.0));
+                float2 PrevUV = (PrevClip.w > 1e-4) ? ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5) : SampUV;
+                if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
+                {
+                    float3 Rad = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
+                    float Lum = dot(Rad, float3(0.2126, 0.7152, 0.0722));
+                    if (Lum > 8.0) Rad *= (8.0 / Lum); // Clamp fireflies
+
+                    float EdgeFade = smoothstep(0.0, 0.08, min(min(PrevUV.x, 1.0 - PrevUV.x), min(PrevUV.y, 1.0 - PrevUV.y)));
+                    float DistFade = 1.0 - smoothstep(0.65, 1.0, TNorm);
+                    HitColor = Rad;
+                    HitConf = EdgeFade * DistFade;
+                }
+                break;
+            }
+        }
+
+        AccumRadiance += HitColor * HitConf;
+        HitSum += HitConf;
+    }
+
+    float3 AvgRad = AccumRadiance / float(NumRays);
+    float AvgConf = saturate(HitSum / float(NumRays));
+    OutRaw[DTid.xy] = float4(AvgRad, AvgConf);
+}

@@ -139,6 +139,21 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline)
         ImGui::TextDisabled("当前光源数量: %zu", World.Scene.PointLights.size());
     }
 
+    if (ImGui::CollapsingHeader(LOCTEXT("Details_GI", "全局光照 (GI)").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+    {
+        const FString ActiveGI = Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination", "NullRenderPass");
+        ImGui::TextDisabled("当前模式: %s", ActiveGI.c_str());
+        ImGui::TextDisabled("DDGI 后端: %s",
+            Pipeline.DDGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "低频 Probe / Sky 降级");
+        float GIInt = Pipeline.GetGIIntensity();
+        if (ImGui::SliderFloat("GI 强度", &GIInt, 0.0f, 3.0f))
+        {
+            Pipeline.SetGIIntensity(GIInt);
+        }
+        ImGui::SliderFloat("SSGI 半径 (cm)", &Pipeline.SSGIPass.RayRadiusCm, 60.0f, 800.0f);
+        ImGui::SliderFloat("DDGI 滞后系数", &Pipeline.DDGIPass.Hysteresis, 0.50f, 0.99f);
+    }
+
     if (ImGui::CollapsingHeader(LOCTEXT("Details_PostProcess", "后处理与曝光").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
     {
         float Exp = Pipeline.GetExposure();

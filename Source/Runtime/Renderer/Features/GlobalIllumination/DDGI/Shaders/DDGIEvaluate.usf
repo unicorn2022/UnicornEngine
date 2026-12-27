@@ -1,0 +1,143 @@
+// ============================================================================
+// DDGI Full-Resolution Trilinear 8-Probe Gather with Chebyshev Variance Test
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FDDGIEvaluatePC
+{
+    uint VolumeBufIdx;
+    uint IrrAtlasIdx;
+    uint VisAtlasIdx;
+    uint GBufferBIdx;
+    uint DepthIdx;
+    uint LinearSamplerIdx;
+    uint NearestSamplerIdx;
+    uint OutIrrUavIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FDDGIEvaluatePC> PC;
+
+static const uint ATLAS_PROBES_X = 64u;
+static const float IRR_TILE = 10.0;
+static const float VIS_TILE = 18.0;
+static const float IRR_W = 640.0;
+static const float IRR_H = 320.0;
+static const float VIS_W = 1152.0;
+static const float VIS_H = 576.0;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+float2 ProbeAtlasUV(uint ProbeIdx, float3 Dir, float TileSize, float Interior, float AtlasW, float AtlasH)
+{
+    float2 Oct = EncodeOctNormal(normalize(Dir));
+    uint TileX = ProbeIdx % ATLAS_PROBES_X;
+    uint TileY = ProbeIdx / ATLAS_PROBES_X;
+    float2 LocalPx = float2(1.0, 1.0) + float2(0.5, 0.5) + Oct * (Interior - 1.0);
+    return (float2(float(TileX), float(TileY)) * TileSize + LocalPx) / float2(AtlasW, AtlasH);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
+    uint ViewportW = VolBuf.Load(224u);
+    uint ViewportH = VolBuf.Load(228u);
+    if (DTid.x >= ViewportW || DTid.y >= ViewportH)
+    {
+        return;
+    }
+
+    RWTexture2D<float4> OutIrr = BindlessStorageImages[NonUniformResourceIndex(PC.OutIrrUavIdx)];
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(ViewportW), float(ViewportH));
+
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+    SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(NearSamp, UV, 0).r;
+    if (Depth <= 1e-6)
+    {
+        OutIrr[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float3 VolMin  = asfloat(VolBuf.Load3(0u));
+    float SpaceX   = asfloat(VolBuf.Load(12u));
+    float SpaceY   = asfloat(VolBuf.Load(28u));
+    uint CountX    = VolBuf.Load(32u);
+    uint CountY    = VolBuf.Load(36u);
+    uint CountZ    = VolBuf.Load(40u);
+    float SpaceZ   = asfloat(VolBuf.Load(44u));
+    float BiasCm   = asfloat(VolBuf.Load(76u));
+    float4x4 InvVP = LoadMat4(VolBuf, 144u);
+    float3 CamPos  = asfloat(VolBuf.Load3(208u));
+
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVP);
+    float3 V = normalize(CamPos - WorldPos);
+    float3 N = DecodeOctNormal(BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].SampleLevel(NearSamp, UV, 0).xy);
+    if (dot(N, V) < 0.0) N = -N;
+
+    float3 BiasedPos = WorldPos + (N * 0.65 + V * 0.35) * BiasCm;
+    float3 GridSpace = float3(SpaceX, SpaceY, SpaceZ);
+    float3 RelGrid = (BiasedPos - VolMin) / max(GridSpace, float3(1.0, 1.0, 1.0));
+    int3 MaxIdx = int3(int(CountX) - 1, int(CountY) - 1, int(CountZ) - 1);
+    int3 BaseIdx = clamp(int3(floor(RelGrid)), int3(0, 0, 0), max(MaxIdx - int3(1, 1, 1), int3(0, 0, 0)));
+    float3 Alpha = saturate(RelGrid - float3(BaseIdx));
+
+    Texture2D IrrTex = BindlessTextures[NonUniformResourceIndex(PC.IrrAtlasIdx)];
+    Texture2D VisTex = BindlessTextures[NonUniformResourceIndex(PC.VisAtlasIdx)];
+
+    float3 SumIrr = float3(0.0, 0.0, 0.0);
+    float SumWeight = 0.0;
+
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        int3 Offset = int3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
+        int3 PCrd = clamp(BaseIdx + Offset, int3(0, 0, 0), MaxIdx);
+        uint ProbeIdx = uint(PCrd.x) + uint(PCrd.y) * CountX + uint(PCrd.z) * (CountX * CountY);
+        float3 ProbePos = VolMin + float3(PCrd) * GridSpace;
+
+        float3 Trilinear = lerp(1.0 - Alpha, Alpha, float3(Offset));
+        float Weight = Trilinear.x * Trilinear.y * Trilinear.z;
+
+        float3 ToProbe = ProbePos - WorldPos;
+        float Dist = length(ToProbe);
+        float3 DirToProbe = ToProbe / max(Dist, 1e-4);
+
+        // Smooth backface wrap weight
+        float Backface = (dot(DirToProbe, N) + 1.0) * 0.5;
+        Weight *= (Backface * Backface) + 0.15;
+
+        // Chebyshev variance visibility test to prevent light leaking
+        float2 VisUV = ProbeAtlasUV(ProbeIdx, -DirToProbe, VIS_TILE, 16.0, VIS_W, VIS_H);
+        float2 Moments = VisTex.SampleLevel(LinSamp, VisUV, 0).rg;
+        if (Dist > Moments.x)
+        {
+            float Variance = max(abs(Moments.y - Moments.x * Moments.x), 1e-2);
+            float Diff = Dist - Moments.x;
+            float Cheb = Variance / (Variance + Diff * Diff);
+            Weight *= max(Cheb * Cheb * Cheb, 0.05);
+        }
+
+        Weight = max(Weight, 1e-5);
+        float2 IrrUV = ProbeAtlasUV(ProbeIdx, N, IRR_TILE, 8.0, IRR_W, IRR_H);
+        float3 ProbeIrr = IrrTex.SampleLevel(LinSamp, IrrUV, 0).rgb;
+
+        SumIrr += ProbeIrr * Weight;
+        SumWeight += Weight;
+    }
+
+    float3 FinalIrr = (SumWeight > 1e-5) ? (SumIrr / SumWeight) : float3(0.0, 0.0, 0.0);
+    OutIrr[DTid.xy] = float4(FinalIrr, 1.0);
+}
