@@ -17,10 +17,13 @@ FViewportPanelResult SViewportPanel::Draw(
     if (ImGui::Begin(Title.c_str()))
     {
         const ImVec2 Avail = ImGui::GetContentRegionAvail();
-        if (Avail.x >= 120.0f && Avail.y >= 120.0f)
+        const ImGuiIO& IO = ImGui::GetIO();
+        const int32 TargetW = static_cast<int32>(std::round(Avail.x * IO.DisplayFramebufferScale.x));
+        const int32 TargetH = static_cast<int32>(std::round(Avail.y * IO.DisplayFramebufferScale.y));
+        if (TargetW >= 120 && TargetH >= 120)
         {
-            Res.DesiredSize.X = static_cast<int32>(Avail.x);
-            Res.DesiredSize.Y = static_cast<int32>(Avail.y);
+            Res.DesiredSize.X = TargetW;
+            Res.DesiredSize.Y = TargetH;
         }
         else
         {

@@ -175,6 +175,22 @@ const FString& FLocalizationManager::Lookup(const FString& Key, const FString& F
     return Fallback;
 }
 
+FString FLocalizationManager::CollectAllLocalizedText() const
+{
+    std::shared_lock Lock(Mutex);
+    FString Result;
+    for (const auto& [Culture, Table] : Tables)
+    {
+        (void)Culture;
+        for (const auto& [Key, Value] : Table)
+        {
+            (void)Key;
+            Result.append(Value);
+        }
+    }
+    return Result;
+}
+
 bool FLocalizationManager::LoadDefaultEngineLanguages()
 {
     const FString Base = FString(UNICORN_SOURCE_DIR) + "/Content/Engine/Localization/";

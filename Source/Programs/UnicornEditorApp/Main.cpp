@@ -8,6 +8,7 @@ namespace
         P.WindowTitle = "UnicornEngine Editor";
         P.InitialW = 1600;
         P.InitialH = 900;
+        P.bStartMaximized = true;
         for (int i = 1; i + 1 < Argc; ++i)
         {
             if (std::strcmp(Argv[i], "--smoke-frames") == 0) P.SmokeFrames = static_cast<uint32>(std::max(1, std::atoi(Argv[i + 1])));

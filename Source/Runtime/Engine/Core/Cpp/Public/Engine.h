@@ -21,6 +21,7 @@ struct FEngineInitParams
     FString WindowTitle = "UnicornEngine Game";
     uint32 InitialW = 1280;
     uint32 InitialH = 720;
+    bool bStartMaximized = false;
 };
 
 class UEngine
@@ -37,6 +38,7 @@ protected:
     virtual void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) = 0;
     virtual EPixelFormat GetPipelineOutputFormat() const;
     virtual void UpdateCameraInput(UWorld& World, float DeltaSec, bool bAllowWASD);
+    float GetWindowDpiScale() const;
 
     static void ApplyWindowIcon(SDL_Window* Window);
 

@@ -73,21 +73,21 @@
   ],
   "buildPresets": [
     {
-      "name": "build-vs2022-relwithdebinfo",
-      "displayName": "Build UnicornGame (VS2022 RelWithDebInfo)",
-      "configurePreset": "windows-vs2022",
-      "configuration": "RelWithDebInfo",
-      "targets": [
-        "UnicornGame"
-      ]
-    },
-    {
       "name": "build-vs2022-editor",
       "displayName": "Build UnicornEditorApp (VS2022 RelWithDebInfo)",
       "configurePreset": "windows-vs2022",
       "configuration": "RelWithDebInfo",
       "targets": [
         "UnicornEditorApp"
+      ]
+    },
+    {
+      "name": "build-vs2022-relwithdebinfo",
+      "displayName": "Build UnicornGame (VS2022 RelWithDebInfo)",
+      "configurePreset": "windows-vs2022",
+      "configuration": "RelWithDebInfo",
+      "targets": [
+        "UnicornGame"
       ]
     },
     {

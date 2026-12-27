@@ -75,11 +75,12 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Editor/UnicornEditor/CMakeLists.txt")
 endif()
 
 # Programs
-if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Programs/UnicornGame/CMakeLists.txt")
-    add_subdirectory(Source/Programs/UnicornGame)
-endif()
 if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Programs/UnicornEditorApp/CMakeLists.txt")
     add_subdirectory(Source/Programs/UnicornEditorApp)
+    set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT UnicornEditorApp)
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Programs/UnicornGame/CMakeLists.txt")
+    add_subdirectory(Source/Programs/UnicornGame)
 endif()
 
 # Tests

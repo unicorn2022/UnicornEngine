@@ -6,7 +6,28 @@
 
 #include <SDL.h>
 #include <SDL_syswm.h>
+#include <SDL_vulkan.h>
 #include <windows.h>
+
+float UEngine::GetWindowDpiScale() const
+{
+#ifdef _WIN32
+    if (Window)
+    {
+        SDL_SysWMinfo WmInfo{};
+        SDL_VERSION(&WmInfo.version);
+        if (SDL_GetWindowWMInfo(Window, &WmInfo) && WmInfo.subsystem == SDL_SYSWM_WINDOWS)
+        {
+            const UINT Dpi = GetDpiForWindow(WmInfo.info.win.window);
+            if (Dpi > 0)
+            {
+                return std::clamp(static_cast<float>(Dpi) / 96.0f, 1.0f, 3.0f);
+            }
+        }
+    }
+#endif
+    return 1.0f;
+}
 
 void UEngine::ApplyWindowIcon(SDL_Window* InWindow)
 {
@@ -37,11 +58,19 @@ bool UEngine::HandleEvent(const SDL_Event& Ev)
     }
     if (Ev.type == SDL_WINDOWEVENT && Ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
     {
-        const uint32 NewW = static_cast<uint32>(std::max(1, Ev.window.data1));
-        const uint32 NewH = static_cast<uint32>(std::max(1, Ev.window.data2));
-        FRenderThread::Get().Flush();
-        TransientPool.ResetAll();
-        VulkanRHI.GetViewport()->Resize(NewW, NewH);
+        int DrawW = 0;
+        int DrawH = 0;
+        SDL_Vulkan_GetDrawableSize(Window, &DrawW, &DrawH);
+        if (DrawW > 0 && DrawH > 0)
+        {
+            const FIntPoint CurSize = VulkanRHI.GetViewport()->GetSize();
+            if (DrawW != CurSize.X || DrawH != CurSize.Y)
+            {
+                FRenderThread::Get().Flush();
+                TransientPool.ResetAll();
+                VulkanRHI.GetViewport()->Resize(static_cast<uint32>(DrawW), static_cast<uint32>(DrawH));
+            }
+        }
         return true;
     }
     return false;
@@ -80,6 +109,14 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     FLocalizationManager::Get().LoadDefaultEngineLanguages();
     FTaskGraph::Get().Initialize();
 
+#ifdef _WIN32
+#ifdef DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+#else
+    SetProcessDPIAware();
+#endif
+#endif
+
     if (SDL_Init(SDL_INIT_VIDEO) != 0)
     {
         UNICORN_LOG(LogTemp, Error, "SDL_Init 失败: %s", SDL_GetError());
@@ -87,16 +124,31 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         return 1;
     }
 
-    Uint32 WindowFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
+    Uint32 WindowFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI;
+    int WinW = static_cast<int>(InitParams.InitialW);
+    int WinH = static_cast<int>(InitParams.InitialH);
     if (InitParams.SmokeFrames > 0)
     {
         WindowFlags |= SDL_WINDOW_HIDDEN;
+    }
+    else
+    {
+        SDL_Rect Usable{};
+        if (SDL_GetDisplayUsableBounds(0, &Usable) == 0 && Usable.w > 0 && Usable.h > 0)
+        {
+            WinW = std::min(WinW, std::max(640, Usable.w - 32));
+            WinH = std::min(WinH, std::max(480, Usable.h - 64));
+        }
+        if (InitParams.bStartMaximized)
+        {
+            WindowFlags |= SDL_WINDOW_MAXIMIZED;
+        }
     }
 
     Window = SDL_CreateWindow(
         InitParams.WindowTitle.c_str(),
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        static_cast<int>(InitParams.InitialW), static_cast<int>(InitParams.InitialH),
+        WinW, WinH,
         WindowFlags);
     if (!Window)
     {
@@ -107,7 +159,18 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     }
     ApplyWindowIcon(Window);
 
-    if (!VulkanRHI.Initialize(Window, InitParams.InitialW, InitParams.InitialH, /*bEnableRHIThread=*/true))
+    int DrawW = 0;
+    int DrawH = 0;
+    SDL_Vulkan_GetDrawableSize(Window, &DrawW, &DrawH);
+    if (DrawW <= 0 || DrawH <= 0)
+    {
+        DrawW = WinW;
+        DrawH = WinH;
+    }
+    UNICORN_LOG(LogTemp, Display, "窗口创建完成: DPI 缩放=%.2fx | 物理绘图尺寸=%dx%d",
+        GetWindowDpiScale(), DrawW, DrawH);
+
+    if (!VulkanRHI.Initialize(Window, static_cast<uint32>(DrawW), static_cast<uint32>(DrawH), /*bEnableRHIThread=*/true))
     {
         UNICORN_LOG(LogTemp, Error, "VulkanRHI 初始化失败");
         SDL_DestroyWindow(Window);

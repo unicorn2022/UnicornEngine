@@ -103,9 +103,26 @@ bool UEditorEngine::InitImGui()
     IO.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
     IO.IniFilename = nullptr; // Keep deterministic default layout on startup
 
-    ApplyEditorTheme();
+    const float DpiScale = GetWindowDpiScale();
+    ApplyEditorTheme(DpiScale);
 
-    // Load Simplified Chinese font with priority fallback
+    // Build complete Simplified Chinese + localized UI glyph ranges
+    static_assert(sizeof(ImWchar) == sizeof(uint16), "Expected 16-bit ImWchar for glyph range buffer");
+    ImFontGlyphRangesBuilder Builder;
+    Builder.AddRanges(IO.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+    const FString AllLocText = FLocalizationManager::Get().CollectAllLocalizedText();
+    if (!AllLocText.empty())
+    {
+        Builder.AddText(AllLocText.c_str());
+    }
+    Builder.AddText(
+        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•");
+    ImVector<ImWchar> BuiltRanges;
+    Builder.BuildRanges(&BuiltRanges);
+    FontGlyphRanges.assign(BuiltRanges.Data, BuiltRanges.Data + BuiltRanges.Size);
+
+    // Load Simplified Chinese font at native physical pixel size with priority fallback
+    const float FontPx = std::round(16.0f * DpiScale);
     const char* FontCandidates[] = {
         "C:/Windows/Fonts/NotoSansSC-VF.ttf",
         "C:/Windows/Fonts/Noto Sans SC (TrueType).otf",
@@ -118,10 +135,10 @@ bool UEditorEngine::InitImGui()
         if (std::filesystem::exists(FontPath))
         {
             ImFont* Font = IO.Fonts->AddFontFromFileTTF(
-                FontPath, 16.0f, nullptr, IO.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+                FontPath, FontPx, nullptr, reinterpret_cast<const ImWchar*>(FontGlyphRanges.data()));
             if (Font)
             {
-                UNICORN_LOG(LogTemp, Display, "编辑器已加载中文字体: %s", FontPath);
+                UNICORN_LOG(LogTemp, Display, "编辑器已加载中文字体: %s (%.0fpx, DPI=%.2fx)", FontPath, FontPx, DpiScale);
                 bLoadedChinese = true;
                 break;
             }
@@ -218,7 +235,7 @@ void UEditorEngine::ShutdownImGui()
     bImGuiInitialized = false;
 }
 
-void UEditorEngine::ApplyEditorTheme()
+void UEditorEngine::ApplyEditorTheme(float DpiScale)
 {
     ImGui::StyleColorsDark();
     ImGuiStyle& Style = ImGui::GetStyle();
@@ -227,6 +244,7 @@ void UEditorEngine::ApplyEditorTheme()
     Style.GrabRounding = 3.0f;
     Style.TabRounding = 3.0f;
     Style.WindowBorderSize = 1.0f;
+    Style.ScaleAllSizes(DpiScale);
 
     // Convert dark UE5/Falcor sRGB colors to Linear because Swapchain is B8G8R8A8_SRGB
     ImVec4* C = Style.Colors;

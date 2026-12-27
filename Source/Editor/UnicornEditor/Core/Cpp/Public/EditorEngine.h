@@ -20,7 +20,7 @@ protected:
 private:
     bool InitImGui();
     void ShutdownImGui();
-    void ApplyEditorTheme();
+    void ApplyEditorTheme(float DpiScale);
     void RecreateViewportRT(uint32 NewW, uint32 NewH);
     void ReleaseViewportRT();
     void BuildEditorUI(float DeltaSec);
@@ -50,5 +50,6 @@ private:
     SProfilerPanel ProfilerPanel;
     FPinInspectSelection InspectSelection;
     TArray<FStageRuntimeStats> CachedStageStats;
+    TArray<uint16> FontGlyphRanges;
     float SmoothedFps = 60.0f;
 };

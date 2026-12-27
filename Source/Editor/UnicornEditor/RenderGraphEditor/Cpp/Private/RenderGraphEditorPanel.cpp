@@ -125,7 +125,10 @@ namespace
         const auto FP = Pass->GetMemoryFootprint(ViewportSize);
         const float GpuMs = Stat ? Stat->GpuTimeMs : 0.0f;
 
-        ImGui::SetNextWindowSizeConstraints(ImVec2(430.0f, 0.0f), ImVec2(620.0f, 680.0f));
+        const float DpiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
+        ImGui::SetNextWindowSizeConstraints(
+            ImVec2(430.0f * DpiScale, 0.0f),
+            ImVec2(620.0f * DpiScale, 680.0f * DpiScale));
         ImGui::BeginTooltip();
         ImGui::PushStyleColor(ImGuiCol_Text, D.bIsNullImplementation ? ImVec4(0.75f, 0.78f, 0.82f, 1.0f) : ImVec4(0.38f, 0.88f, 1.0f, 1.0f));
         ImGui::Text("%s  [%s]", D.DisplayName.ToString().c_str(), Slot.DisplayName.ToString().c_str());
@@ -266,8 +269,10 @@ void SRenderGraphEditor::Draw(
 
     auto& Graph = Pipeline.GetGraphAsset();
     const auto& Slots = FRenderStageRegistry::Get().GetAllStageSlots();
-    constexpr float NodeW = 212.0f;
-    constexpr float NodeBaseH = 92.0f;
+    const float DpiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
+    const float Scale = DpiScale * Zoom;
+    const float NodeW = 212.0f;
+    const float NodeBaseH = 92.0f;
 
     TMap<FString, const FStageRuntimeStats*> StatMap;
     for (const auto& S : Stats) StatMap[S.StageId] = &S;
@@ -278,9 +283,9 @@ void SRenderGraphEditor::Draw(
         const float GX = (It != Graph.Stages.end()) ? It->second.PosX : 60.0f;
         const float GY = (It != Graph.Stages.end()) ? It->second.PosY : 60.0f;
         const size_t OutCount = (Pass && !Pass->GetDesc().bIsNullImplementation) ? Pass->GetDesc().Outputs.size() : 0;
-        const float H = NodeBaseH + static_cast<float>(std::min<size_t>(OutCount, 6)) * 18.0f;
-        const ImVec2 Min(CanvasP0.x + PanOffset.X + GX * Zoom, CanvasP0.y + PanOffset.Y + GY * Zoom);
-        const ImVec2 Max(Min.x + NodeW * Zoom, Min.y + H * Zoom);
+        const float H = NodeBaseH + static_cast<float>(std::min<size_t>(OutCount, 6)) * 19.0f;
+        const ImVec2 Min(CanvasP0.x + PanOffset.X + GX * Scale, CanvasP0.y + PanOffset.Y + GY * Scale);
+        const ImVec2 Max(Min.x + NodeW * Scale, Min.y + H * Scale);
         return { Min, Max };
     };
 
@@ -312,7 +317,7 @@ void SRenderGraphEditor::Draw(
         const auto [B0, B1] = GetNodeRect(Edge.ToStage, ToP);
         const ImVec2 P0(A1.x, (A0.y + A1.y) * 0.5f);
         const ImVec2 P3(B0.x, (B0.y + B1.y) * 0.5f);
-        const float Span = std::max(45.0f * Zoom, std::abs(P3.x - P0.x) * 0.48f);
+        const float Span = std::max(45.0f * Scale, std::abs(P3.x - P0.x) * 0.48f);
         const ImVec2 P1(P0.x + Span, P0.y);
         const ImVec2 P2(P3.x - Span, P3.y);
 
@@ -345,29 +350,29 @@ void SRenderGraphEditor::Draw(
             IO.MousePos.y >= N0.y && IO.MousePos.y <= N1.y;
 
         // Body & header
-        const float HeaderH = 26.0f * Zoom;
+        const float HeaderH = 26.0f * Scale;
         const ImU32 BodyCol = bIsNull ? IM_COL32(34, 37, 43, 175) : IM_COL32(40, 44, 52, 245);
-        DL->AddRectFilled(N0, N1, BodyCol, 6.0f * Zoom);
-        DL->AddRectFilled(N0, ImVec2(N1.x, N0.y + HeaderH), StageHeaderColor(Slot.StageId, bIsNull), 6.0f * Zoom, ImDrawFlags_RoundCornersTop);
+        DL->AddRectFilled(N0, N1, BodyCol, 6.0f * Scale);
+        DL->AddRectFilled(N0, ImVec2(N1.x, N0.y + HeaderH), StageHeaderColor(Slot.StageId, bIsNull), 6.0f * Scale, ImDrawFlags_RoundCornersTop);
 
         if (bIsNull)
         {
-            DrawDashedRect(DL, N0, N1, bNodeHovered ? IM_COL32(180, 190, 205, 220) : IM_COL32(115, 122, 134, 180), 6.0f * Zoom, 1.5f);
+            DrawDashedRect(DL, N0, N1, bNodeHovered ? IM_COL32(180, 190, 205, 220) : IM_COL32(115, 122, 134, 180), 6.0f * Scale, 1.5f);
         }
         else
         {
-            DL->AddRect(N0, N1, bNodeHovered ? IM_COL32(95, 215, 255, 255) : IM_COL32(92, 102, 118, 220), 6.0f * Zoom, 0, bNodeHovered ? 2.2f : 1.3f);
+            DL->AddRect(N0, N1, bNodeHovered ? IM_COL32(95, 215, 255, 255) : IM_COL32(92, 102, 118, 220), 6.0f * Scale, 0, bNodeHovered ? 2.2f : 1.3f);
         }
 
-        const float FontSize = std::max(10.0f, 13.5f * Zoom);
+        const float FontSize = std::max(11.0f, 14.0f * Scale);
         const ImU32 TitleCol = bIsNull ? IM_COL32(175, 180, 188, 220) : IM_COL32(242, 245, 250, 255);
-        DL->AddText(nullptr, FontSize, ImVec2(N0.x + 8.0f * Zoom, N0.y + 6.0f * Zoom), TitleCol, Slot.DisplayName.ToString().c_str());
+        DL->AddText(nullptr, FontSize, ImVec2(N0.x + 8.0f * Scale, N0.y + 6.0f * Scale), TitleCol, Slot.DisplayName.ToString().c_str());
 
         if (bIsNull)
         {
-            DL->AddText(nullptr, FontSize * 0.88f, ImVec2(N0.x + 8.0f * Zoom, N0.y + HeaderH + 10.0f * Zoom),
+            DL->AddText(nullptr, FontSize * 0.88f, ImVec2(N0.x + 8.0f * Scale, N0.y + HeaderH + 10.0f * Scale),
                 IM_COL32(150, 156, 166, 210), LOCTEXT("RG_DisabledBadge", "[空实现 / 已关闭]").ToString().c_str());
-            DL->AddText(nullptr, FontSize * 0.82f, ImVec2(N0.x + 8.0f * Zoom, N0.y + HeaderH + 30.0f * Zoom),
+            DL->AddText(nullptr, FontSize * 0.82f, ImVec2(N0.x + 8.0f * Scale, N0.y + HeaderH + 30.0f * Scale),
                 IM_COL32(128, 134, 144, 200), "0.00 ms | VRAM: 0 B");
         }
         else
@@ -376,10 +381,10 @@ void SRenderGraphEditor::Draw(
             const float GpuMs = Stat ? Stat->GpuTimeMs : 0.0f;
             char StatLine[128]{};
             std::snprintf(StatLine, sizeof(StatLine), "%.2f ms | VRAM: %s", GpuMs, FormatBytes(FP.GpuPersistentBytes).c_str());
-            DL->AddText(nullptr, FontSize * 0.84f, ImVec2(N0.x + 8.0f * Zoom, N0.y + HeaderH + 7.0f * Zoom),
+            DL->AddText(nullptr, FontSize * 0.84f, ImVec2(N0.x + 8.0f * Scale, N0.y + HeaderH + 7.0f * Scale),
                 IM_COL32(155, 225, 185, 255), StatLine);
 
-            DL->AddText(nullptr, FontSize * 0.80f, ImVec2(N0.x + 8.0f * Zoom, N0.y + HeaderH + 25.0f * Zoom),
+            DL->AddText(nullptr, FontSize * 0.80f, ImVec2(N0.x + 8.0f * Scale, N0.y + HeaderH + 25.0f * Scale),
                 IM_COL32(190, 198, 210, 230), Pass->GetDesc().TypeName.c_str());
 
             // Draw inspectable output pins along right edge
@@ -387,11 +392,11 @@ void SRenderGraphEditor::Draw(
             for (size_t i = 0; i < std::min<size_t>(Outs.size(), 6); ++i)
             {
                 const auto& Pin = Outs[i];
-                const float PinY = N0.y + HeaderH + (48.0f + static_cast<float>(i) * 18.0f) * Zoom;
+                const float PinY = N0.y + HeaderH + (48.0f + static_cast<float>(i) * 19.0f) * Scale;
                 const ImVec2 PinPos(N1.x, PinY);
                 const bool bInspectable = IsInspectablePin(Pin.Name);
                 const bool bActivePin = InOutInspect.PinName == Pin.Name;
-                const float PinR = 5.5f * Zoom;
+                const float PinR = 5.5f * Scale;
 
                 const float Dx = IO.MousePos.x - PinPos.x;
                 const float Dy = IO.MousePos.y - PinPos.y;
@@ -402,7 +407,7 @@ void SRenderGraphEditor::Draw(
                     : (bInspectable ? (bPinHovered ? IM_COL32(120, 230, 255, 255) : IM_COL32(60, 185, 225, 255)) : IM_COL32(115, 125, 138, 220));
                 DL->AddCircleFilled(PinPos, PinR, PinFill);
                 DL->AddCircle(PinPos, PinR, IM_COL32(20, 24, 30, 255), 0, 1.2f);
-                DL->AddText(nullptr, FontSize * 0.78f, ImVec2(N0.x + 12.0f * Zoom, PinY - FontSize * 0.42f),
+                DL->AddText(nullptr, FontSize * 0.78f, ImVec2(N0.x + 12.0f * Scale, PinY - FontSize * 0.42f),
                     bActivePin ? IM_COL32(60, 245, 255, 255) : IM_COL32(180, 190, 204, 230),
                     Pin.Name.c_str());
 
@@ -450,8 +455,8 @@ void SRenderGraphEditor::Draw(
             auto It = Graph.Stages.find(DraggingStageId);
             if (It != Graph.Stages.end())
             {
-                It->second.PosX += IO.MouseDelta.x / Zoom;
-                It->second.PosY += IO.MouseDelta.y / Zoom;
+                It->second.PosX += IO.MouseDelta.x / Scale;
+                It->second.PosY += IO.MouseDelta.y / Scale;
             }
         }
         else

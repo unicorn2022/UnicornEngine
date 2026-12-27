@@ -38,6 +38,7 @@ public:
     const FString& GetCurrentCulture() const { return CurrentCulture; }
 
     const FString& Lookup(const FString& Key, const FString& Fallback) const;
+    FString CollectAllLocalizedText() const;
     bool LoadDefaultEngineLanguages();
 
 private:
