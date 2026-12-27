@@ -1,31 +1,51 @@
 // ============================================================================
-// GPU-Driven Two-Pass Hi-Z Instance Culling Compute Shader
+// GPU-Driven Meshlet Cluster Culling (Frustum + Optional Cone + Two-Pass Hi-Z)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 
 struct FCullPushConstants
 {
     float4x4 ViewProj;
+    float3 CameraPos;
+    uint bEnableConeCull;
     uint InstanceBufferIdx;
+    uint MeshletBufferIdx;
+    uint MeshletInstanceBufferIdx;
     uint DrawArgsIdx;
     uint DrawCountIdx;
     uint OccludedListIdx;
     uint OccludedCountIdx;
     uint HiZTexIdx;
     uint SamplerIdx;
-    uint InstanceCount;
-    uint HiZWidth;
-    uint HiZHeight;
-    uint HiZMipCount;
-    uint bUseHiZ;
-    uint Pad0;
-    uint Pad1;
-    uint Pad2;
-    uint Pad3;
+    uint MeshletInstanceCount;
+    uint PackHiZWH;       // low16=HiZWidth, high16=HiZHeight
+    uint PackHiZMipUse;   // low16=HiZMipCount, high16=bUseHiZ
 };
 
 [[vk::push_constant]]
 ConstantBuffer<FCullPushConstants> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+float ComputeMaxScale(float4x4 M)
+{
+    float Sx = length(float3(M._11, M._21, M._31));
+    float Sy = length(float3(M._12, M._22, M._32));
+    float Sz = length(float3(M._13, M._23, M._33));
+    return max(max(Sx, Sy), max(Sz, 1e-4));
+}
 
 bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOutOccludedByHiZ)
 {
@@ -57,11 +77,9 @@ bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOu
 
     if (bAnyBehindNear)
     {
-        // Straddles near plane -> conservatively keep visible
         return true;
     }
 
-    // Frustum reject (Vulkan NDC: XY in [-1, 1], Reversed-Z in [0, 1])
     if (MaxNDC.x < -1.0 || MinNDC.x > 1.0 || MaxNDC.y < -1.0 || MinNDC.y > 1.0 || MaxClipZ < 0.0)
     {
         return false;
@@ -69,11 +87,15 @@ bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOu
 
     if (bCheckHiZ)
     {
+        uint HiZWidth    = PC.PackHiZWH & 0xFFFFu;
+        uint HiZHeight   = PC.PackHiZWH >> 16u;
+        uint HiZMipCount = PC.PackHiZMipUse & 0xFFFFu;
+
         float2 MinUV = saturate(MinNDC * 0.5 + 0.5);
         float2 MaxUV = saturate(MaxNDC * 0.5 + 0.5);
-        float2 RectPixels = (MaxUV - MinUV) * float2(PC.HiZWidth, PC.HiZHeight);
+        float2 RectPixels = (MaxUV - MinUV) * float2(HiZWidth, HiZHeight);
         float MaxDim = max(max(RectPixels.x, RectPixels.y), 1.0);
-        float MipLevel = clamp(ceil(log2(MaxDim)), 0.0, float(PC.HiZMipCount - 1));
+        float MipLevel = clamp(ceil(log2(MaxDim)), 0.0, float(HiZMipCount - 1u));
 
         Texture2D HiZTex = BindlessTextures[NonUniformResourceIndex(PC.HiZTexIdx)];
         SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
@@ -83,7 +105,6 @@ bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOu
         float D3 = HiZTex.SampleLevel(Samp, float2(MaxUV.x, MaxUV.y), MipLevel).r;
         float FarthestHiZ = min(min(D0, D1), min(D2, D3));
 
-        // Reversed-Z: if object's closest depth is strictly behind farthest Hi-Z depth, it is occluded
         if (MaxClipZ + 0.0005 < FarthestHiZ)
         {
             bOutOccludedByHiZ = true;
@@ -94,44 +115,83 @@ bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOu
     return true;
 }
 
-void EmitDrawCommand(uint InstanceID)
+bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOccludedByHiZ)
 {
-    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    RWByteAddressBuffer ArgsBuf = BindlessBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
-    RWByteAddressBuffer CntBuf  = BindlessBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
+    bOutOccludedByHiZ = false;
 
-    uint InstByteOffset = InstanceID * 160u;
-    uint BaseVertex = InstBuf.Load(InstByteOffset + 144u);
-    uint FirstIndex = InstBuf.Load(InstByteOffset + 148u);
-    uint IndexCount = InstBuf.Load(InstByteOffset + 152u);
+    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+
+    uint2 Pair = MLInstBuf.Load2(MeshletInstID * 8u);
+    uint InstanceID = Pair.x;
+    uint GlobalMeshletID = Pair.y;
+
+    float4x4 WorldMat = LoadMat4(InstBuf, InstanceID * 160u);
+    uint MLOff = GlobalMeshletID * 64u;
+    float4 LocalSphere = asfloat(MLBuf.Load4(MLOff + 0u));
+
+    float3 WorldCenter = mul(WorldMat, float4(LocalSphere.xyz, 1.0)).xyz;
+    float WorldRadius = LocalSphere.w * ComputeMaxScale(WorldMat) * 1.02;
+
+    // Optional normal-cone backface culling (disabled when CullMode::None)
+    if (PC.bEnableConeCull != 0u)
+    {
+        float4 ApexCutoff = asfloat(MLBuf.Load4(MLOff + 16u));
+        if (ApexCutoff.w < 0.999)
+        {
+            float3 LocalAxis = asfloat(MLBuf.Load3(MLOff + 32u));
+            float3 WorldApex = mul(WorldMat, float4(ApexCutoff.xyz, 1.0)).xyz;
+            float3 WorldAxis = normalize(mul((float3x3)WorldMat, LocalAxis));
+            if (dot(normalize(WorldApex - PC.CameraPos), WorldAxis) >= ApexCutoff.w)
+            {
+                return false;
+            }
+        }
+    }
+
+    return TestSphereVisible(WorldCenter, WorldRadius, bCheckHiZ, bOutOccludedByHiZ);
+}
+
+void EmitMeshletDrawCommand(uint MeshletInstID)
+{
+    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    RWByteAddressBuffer ArgsBuf   = BindlessBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
+    RWByteAddressBuffer CntBuf    = BindlessBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
+
+    uint2 Pair = MLInstBuf.Load2(MeshletInstID * 8u);
+    uint BaseVertex     = InstBuf.Load(Pair.x * 160u + 144u);
+    uint MLOff          = Pair.y * 64u;
+    uint FirstDrawIndex = MLBuf.Load(MLOff + 44u);
+    uint TriangleCount  = MLBuf.Load(MLOff + 52u);
 
     uint DrawIdx = 0;
     CntBuf.InterlockedAdd(0, 1u, DrawIdx);
 
     uint CmdOffset = DrawIdx * 20u;
-    ArgsBuf.Store(CmdOffset + 0u,  IndexCount);
+    ArgsBuf.Store(CmdOffset + 0u,  TriangleCount * 3u);
     ArgsBuf.Store(CmdOffset + 4u,  1u);
-    ArgsBuf.Store(CmdOffset + 8u,  FirstIndex);
+    ArgsBuf.Store(CmdOffset + 8u,  FirstDrawIndex);
     ArgsBuf.Store(CmdOffset + 12u, BaseVertex);
-    ArgsBuf.Store(CmdOffset + 16u, InstanceID);
+    ArgsBuf.Store(CmdOffset + 16u, MeshletInstID);
 }
 
 [numthreads(64, 1, 1)]
 void Phase1CullCS(uint3 DTid : SV_DispatchThreadID)
 {
-    uint InstanceID = DTid.x;
-    if (InstanceID >= PC.InstanceCount)
+    uint MeshletInstID = DTid.x;
+    if (MeshletInstID >= PC.MeshletInstanceCount)
     {
         return;
     }
 
-    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    float4 Sphere = asfloat(InstBuf.Load4(InstanceID * 160u + 128u));
-
+    bool bUseHiZ = (PC.PackHiZMipUse >> 16u) != 0u;
     bool bOccludedByHiZ = false;
-    if (TestSphereVisible(Sphere.xyz, Sphere.w, PC.bUseHiZ != 0u, bOccludedByHiZ))
+    if (EvaluateMeshletVisible(MeshletInstID, bUseHiZ, bOccludedByHiZ))
     {
-        EmitDrawCommand(InstanceID);
+        EmitMeshletDrawCommand(MeshletInstID);
     }
     else if (bOccludedByHiZ)
     {
@@ -139,7 +199,7 @@ void Phase1CullCS(uint3 DTid : SV_DispatchThreadID)
         RWByteAddressBuffer OccCnt  = BindlessBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
         uint Slot = 0;
         OccCnt.InterlockedAdd(0, 1u, Slot);
-        OccList.Store(Slot * 4u, InstanceID);
+        OccList.Store(Slot * 4u, MeshletInstID);
     }
 }
 
@@ -154,14 +214,11 @@ void Phase2CullCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     RWByteAddressBuffer OccList = BindlessBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
-    uint InstanceID = OccList.Load(DTid.x * 4u);
-
-    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    float4 Sphere = asfloat(InstBuf.Load4(InstanceID * 160u + 128u));
+    uint MeshletInstID = OccList.Load(DTid.x * 4u);
 
     bool bStillOccluded = false;
-    if (TestSphereVisible(Sphere.xyz, Sphere.w, true, bStillOccluded))
+    if (EvaluateMeshletVisible(MeshletInstID, true, bStillOccluded))
     {
-        EmitDrawCommand(InstanceID);
+        EmitMeshletDrawCommand(MeshletInstID);
     }
 }

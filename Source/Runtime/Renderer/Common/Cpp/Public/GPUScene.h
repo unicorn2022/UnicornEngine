@@ -2,18 +2,42 @@
 
 #include "Scene.h"
 
-// 160 bytes, 16-byte aligned GPU instance record matching HLSL scalar layout
+// 64 bytes GPU Meshlet cluster descriptor (deduplicated per unique UStaticMesh)
+struct FGPUMeshlet
+{
+    float BoundsCenter[3]{};    //  0..11 (local space cm)
+    float BoundsRadius = 0.0f;  // 12..15
+    float ConeApex[3]{};        // 16..27 (local space cm)
+    float ConeCutoff = 1.0f;    // 28..31 (>= 1.0 disables backface cone culling)
+    float ConeAxis[3]{};        // 32..43 (local space unit axis)
+    uint32 FirstDrawIndex = 0;  // 44..47 (global offset in IndexPoolBuffer)
+    uint32 VertexCount = 0;     // 48..51
+    uint32 TriangleCount = 0;   // 52..55
+    uint32 MaterialIndex = 0;   // 56..59 (global offset in MaterialBuffer)
+    uint32 Pad = 0;             // 60..63
+};
+static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");
+
+// 160 bytes GPU scene instance record (one per visible FPrimitiveSceneProxy)
 struct FGPUSceneInstance
 {
-    float WorldMatrix[16]{};        // 64B
-    float PrevWorldMatrix[16]{};    // 64B
-    float WorldBoundsSphere[4]{};   // 16B (xyz=center cm, w=radius cm)
-    uint32 BaseVertex = 0;          //  4B
-    uint32 FirstIndex = 0;          //  4B
-    uint32 IndexCount = 0;          //  4B
-    uint32 MaterialIndex = 0;       //  4B
+    float WorldMatrix[16]{};        //   0..63
+    float PrevWorldMatrix[16]{};    //  64..127
+    float WorldBoundsSphere[4]{};   // 128..143 (xyz=center cm, w=radius cm)
+    uint32 BaseVertex = 0;          // 144..147 (global offset in VertexPoolBuffer)
+    uint32 MeshletOffset = 0;       // 148..151 (first global meshlet of this model)
+    uint32 MeshletCount = 0;        // 152..155
+    uint32 MaterialBase = 0;        // 156..159
 };
 static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 bytes");
+
+// 8 bytes per-cluster work item dispatched in GPU-Driven culling (1 thread per meshlet instance)
+struct FGPUMeshletInstance
+{
+    uint32 InstanceID = 0;
+    uint32 GlobalMeshletID = 0;
+};
+static_assert(sizeof(FGPUMeshletInstance) == 8, "FGPUMeshletInstance must be 8 bytes");
 
 // 32 bytes GPU material record matching HLSL scalar layout
 struct FGPUMaterialData
@@ -37,23 +61,36 @@ struct FGPUDrawIndexedIndirectCommand
 };
 static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
 
-// Unified GPU scene buffer pool enabling O(1) CPU submission & GPU-Driven visibility
+// Unified GPU scene pool: geometry & meshlet clusters are deduplicated per UStaticMesh asset;
+// scene instances reference shared model clusters without duplicating mesh data.
 class FGPUScene
 {
 public:
     void UploadFromScene(FDynamicRHI& RHI, const FScene& Scene);
     void Shutdown();
 
-    bool IsValid() const { return InstanceCount > 0 && InstanceBuffer && VertexPoolBuffer && IndexPoolBuffer && MaterialBuffer; }
+    bool IsValid() const
+    {
+        return MeshletInstanceCount > 0 && InstanceBuffer && MeshletBuffer &&
+               MeshletInstanceBuffer && VertexPoolBuffer && IndexPoolBuffer && MaterialBuffer;
+    }
     uint32 GetInstanceCount() const { return InstanceCount; }
+    uint32 GetUniqueModelCount() const { return UniqueModelCount; }
+    uint32 GetUniqueMeshletCount() const { return UniqueMeshletCount; }
+    uint32 GetTotalMeshletInstances() const { return MeshletInstanceCount; }
     uint64 GetGpuPersistentBytes() const { return GpuPersistentBytes; }
 
     FRHIBufferRef InstanceBuffer;
+    FRHIBufferRef MeshletBuffer;
+    FRHIBufferRef MeshletInstanceBuffer;
     FRHIBufferRef MaterialBuffer;
     FRHIBufferRef VertexPoolBuffer;
     FRHIBufferRef IndexPoolBuffer;
 
 private:
     uint32 InstanceCount = 0;
+    uint32 UniqueModelCount = 0;
+    uint32 UniqueMeshletCount = 0;
+    uint32 MeshletInstanceCount = 0;
     uint64 GpuPersistentBytes = 0;
 };

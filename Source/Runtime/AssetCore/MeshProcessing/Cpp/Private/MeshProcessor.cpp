@@ -24,65 +24,97 @@ void FMeshProcessor::BuildMeshlets(FStaticMeshLOD& LOD)
     LOD.Meshlets.clear();
     LOD.MeshletVertices.clear();
     LOD.MeshletTriangles.clear();
+    LOD.MeshletDrawIndices.clear();
 
     if (LOD.Vertices.empty() || LOD.Indices.empty())
     {
         return;
     }
 
-    const size_t MaxMeshlets = meshopt_buildMeshletsBound(LOD.Indices.size(), MaxMeshletVertices, MaxMeshletTriangles);
-    TArray<meshopt_Meshlet> RawMeshlets(MaxMeshlets);
-    LOD.MeshletVertices.resize(MaxMeshlets * MaxMeshletVertices);
-    LOD.MeshletTriangles.resize(MaxMeshlets * MaxMeshletTriangles * 3);
-
-    const size_t MeshletCount = meshopt_buildMeshlets(
-        RawMeshlets.data(),
-        LOD.MeshletVertices.data(),
-        LOD.MeshletTriangles.data(),
-        LOD.Indices.data(),
-        LOD.Indices.size(),
-        &LOD.Vertices[0].Position[0],
-        LOD.Vertices.size(),
-        sizeof(FStaticMeshVertex),
-        MaxMeshletVertices,
-        MaxMeshletTriangles,
-        0.5f);
-
-    RawMeshlets.resize(MeshletCount);
-    if (MeshletCount > 0)
+    // Build meshlets per material section so each meshlet has a single uniform material
+    TArray<FStaticMeshSection> FallbackSections;
+    const TArray<FStaticMeshSection>* SectionsToProcess = &LOD.Sections;
+    if (LOD.Sections.empty())
     {
-        const auto& Last = RawMeshlets.back();
-        LOD.MeshletVertices.resize(Last.vertex_offset + Last.vertex_count);
-        LOD.MeshletTriangles.resize(Last.triangle_offset + ((Last.triangle_count * 3 + 3) & ~3u));
-    }
-    else
-    {
-        LOD.MeshletVertices.clear();
-        LOD.MeshletTriangles.clear();
+        FallbackSections.push_back({ 0u, 0u, static_cast<uint32>(LOD.Indices.size()) });
+        SectionsToProcess = &FallbackSections;
     }
 
-    LOD.Meshlets.reserve(MeshletCount);
-    for (const auto& RM : RawMeshlets)
+    for (const auto& Sec : *SectionsToProcess)
     {
-        const meshopt_Bounds Bounds = meshopt_computeMeshletBounds(
-            &LOD.MeshletVertices[RM.vertex_offset],
-            &LOD.MeshletTriangles[RM.triangle_offset],
-            RM.triangle_count,
+        if (Sec.IndexCount < 3 || Sec.FirstIndex + Sec.IndexCount > LOD.Indices.size())
+        {
+            continue;
+        }
+
+        const size_t MaxMeshlets = meshopt_buildMeshletsBound(Sec.IndexCount, MaxMeshletVertices, MaxMeshletTriangles);
+        TArray<meshopt_Meshlet> RawMeshlets(MaxMeshlets);
+        TArray<uint32> SecMeshletVertices(MaxMeshlets * MaxMeshletVertices);
+        TArray<uint8> SecMeshletTriangles(MaxMeshlets * MaxMeshletTriangles * 3);
+
+        const size_t MeshletCount = meshopt_buildMeshlets(
+            RawMeshlets.data(),
+            SecMeshletVertices.data(),
+            SecMeshletTriangles.data(),
+            LOD.Indices.data() + Sec.FirstIndex,
+            Sec.IndexCount,
             &LOD.Vertices[0].Position[0],
             LOD.Vertices.size(),
-            sizeof(FStaticMeshVertex));
+            sizeof(FStaticMeshVertex),
+            MaxMeshletVertices,
+            MaxMeshletTriangles,
+            0.5f);
 
-        FMeshlet Out;
-        Out.VertexOffset = RM.vertex_offset;
-        Out.TriangleOffset = RM.triangle_offset;
-        Out.VertexCount = RM.vertex_count;
-        Out.TriangleCount = RM.triangle_count;
-        std::memcpy(Out.BoundsCenter, Bounds.center, sizeof(Out.BoundsCenter));
-        Out.BoundsRadius = Bounds.radius;
-        std::memcpy(Out.ConeApex, Bounds.cone_apex, sizeof(Out.ConeApex));
-        std::memcpy(Out.ConeAxis, Bounds.cone_axis, sizeof(Out.ConeAxis));
-        Out.ConeCutoff = Bounds.cone_cutoff;
-        LOD.Meshlets.push_back(Out);
+        RawMeshlets.resize(MeshletCount);
+        if (MeshletCount == 0)
+        {
+            continue;
+        }
+
+        const auto& Last = RawMeshlets.back();
+        SecMeshletVertices.resize(Last.vertex_offset + Last.vertex_count);
+        SecMeshletTriangles.resize(Last.triangle_offset + ((Last.triangle_count * 3 + 3) & ~3u));
+
+        const uint32 BaseVertOff = static_cast<uint32>(LOD.MeshletVertices.size());
+        const uint32 BaseTriOff = static_cast<uint32>(LOD.MeshletTriangles.size());
+        LOD.MeshletVertices.insert(LOD.MeshletVertices.end(), SecMeshletVertices.begin(), SecMeshletVertices.end());
+        LOD.MeshletTriangles.insert(LOD.MeshletTriangles.end(), SecMeshletTriangles.begin(), SecMeshletTriangles.end());
+
+        LOD.Meshlets.reserve(LOD.Meshlets.size() + MeshletCount);
+        for (const auto& RM : RawMeshlets)
+        {
+            const uint32* MLVerts = &LOD.MeshletVertices[BaseVertOff + RM.vertex_offset];
+            const uint8* MLTris = &LOD.MeshletTriangles[BaseTriOff + RM.triangle_offset];
+
+            const meshopt_Bounds Bounds = meshopt_computeMeshletBounds(
+                MLVerts,
+                MLTris,
+                RM.triangle_count,
+                &LOD.Vertices[0].Position[0],
+                LOD.Vertices.size(),
+                sizeof(FStaticMeshVertex));
+
+            const uint32 FirstDrawIdx = static_cast<uint32>(LOD.MeshletDrawIndices.size());
+            LOD.MeshletDrawIndices.reserve(FirstDrawIdx + RM.triangle_count * 3);
+            for (uint32 T = 0; T < RM.triangle_count * 3; ++T)
+            {
+                LOD.MeshletDrawIndices.push_back(MLVerts[MLTris[T]]);
+            }
+
+            FMeshlet Out;
+            std::memcpy(Out.BoundsCenter, Bounds.center, sizeof(Out.BoundsCenter));
+            Out.BoundsRadius = Bounds.radius;
+            std::memcpy(Out.ConeApex, Bounds.cone_apex, sizeof(Out.ConeApex));
+            std::memcpy(Out.ConeAxis, Bounds.cone_axis, sizeof(Out.ConeAxis));
+            Out.ConeCutoff = (std::isfinite(Bounds.cone_cutoff) && Bounds.cone_cutoff > -1.0f && Bounds.cone_cutoff < 0.999f)
+                ? Bounds.cone_cutoff : 1.0f;
+            Out.FirstDrawIndex = FirstDrawIdx;
+            Out.VertexCount = RM.vertex_count;
+            Out.TriangleCount = RM.triangle_count;
+            Out.MaterialIndex = Sec.MaterialIndex;
+            Out.Pad = 0;
+            LOD.Meshlets.push_back(Out);
+        }
     }
 }
 

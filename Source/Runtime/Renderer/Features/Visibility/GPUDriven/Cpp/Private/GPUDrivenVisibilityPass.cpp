@@ -7,19 +7,20 @@ namespace
     struct FCullPushConstants
     {
         float ViewProj[16];
+        float CameraPos[3];
+        uint32 bEnableConeCull;
         uint32 InstanceBufferIdx;
+        uint32 MeshletBufferIdx;
+        uint32 MeshletInstanceBufferIdx;
         uint32 DrawArgsIdx;
         uint32 DrawCountIdx;
         uint32 OccludedListIdx;
         uint32 OccludedCountIdx;
         uint32 HiZTexIdx;
         uint32 SamplerIdx;
-        uint32 InstanceCount;
-        uint32 HiZWidth;
-        uint32 HiZHeight;
-        uint32 HiZMipCount;
-        uint32 bUseHiZ;
-        uint32 Pad[4];
+        uint32 MeshletInstanceCount;
+        uint32 PackHiZWH;
+        uint32 PackHiZMipUse;
     };
     static_assert(sizeof(FCullPushConstants) == 128, "FCullPushConstants must be 128 bytes");
 
@@ -37,28 +38,33 @@ namespace
     {
         float ViewProj[16];
         uint32 InstanceBufferIdx;
+        uint32 MeshletInstanceBufferIdx;
     };
-    static_assert(sizeof(FVisRasterPC) == 68, "FVisRasterPC must be 68 bytes");
+    static_assert(sizeof(FVisRasterPC) == 72, "FVisRasterPC must be 72 bytes");
 
     struct FResolvePC
     {
         uint32 CameraBufferIdx;
         uint32 VisBufferIdx;
         uint32 InstanceBufferIdx;
+        uint32 MeshletBufferIdx;
+        uint32 MeshletInstanceBufferIdx;
         uint32 VertexPoolIdx;
         uint32 IndexPoolIdx;
         uint32 MaterialBufferIdx;
         uint32 ViewportWidth;
         uint32 ViewportHeight;
     };
-    static_assert(sizeof(FResolvePC) == 32, "FResolvePC must be 32 bytes");
+    static_assert(sizeof(FResolvePC) == 40, "FResolvePC must be 40 bytes");
 
     struct FCameraMatricesGPU
     {
         float ViewProj[16];
         float PrevViewProj[16];
+        float CameraPos[3];
+        float Pad;
     };
-    static_assert(sizeof(FCameraMatricesGPU) == 128, "FCameraMatricesGPU must be 128 bytes");
+    static_assert(sizeof(FCameraMatricesGPU) == 144, "FCameraMatricesGPU must be 144 bytes");
 }
 
 FGPUDrivenVisibilityPass::FGPUDrivenVisibilityPass()
@@ -304,15 +310,19 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     }
 
     EnsureHiZResources(*GDynamicRHI, W, H);
-    EnsureCullBuffers(*GDynamicRHI, GPUScene.GetInstanceCount());
+    const uint32 ClusterInstCount = GPUScene.GetTotalMeshletInstances();
+    EnsureCullBuffers(*GDynamicRHI, ClusterInstCount);
 
-    // Update ring-buffered camera matrix SSBO for VisibilityResolve (ViewProj + PrevViewProj)
+    // Update ring-buffered camera matrix SSBO for VisibilityResolve (ViewProj + PrevViewProj + CameraPos)
     const uint32 CamSlot = CameraSlotIndex;
     CameraSlotIndex = (CameraSlotIndex + 1u) % GMaxFramesInFlight;
     FRHIBufferRef ActiveCamBuf = CameraMatrixBuffers[CamSlot];
     FCameraMatricesGPU CamData{};
     std::memcpy(CamData.ViewProj, View.ViewProjMatrix.Data(), sizeof(CamData.ViewProj));
     std::memcpy(CamData.PrevViewProj, View.PrevViewProjMatrix.Data(), sizeof(CamData.PrevViewProj));
+    CamData.CameraPos[0] = View.CameraPosition.X;
+    CamData.CameraPos[1] = View.CameraPosition.Y;
+    CamData.CameraPos[2] = View.CameraPosition.Z;
     ActiveCamBuf->UpdateData(&CamData, sizeof(CamData));
 
     FRDGTextureHandle VisBuffer = Builder.CreateTexture("VisibilityBuffer", { W, H, 1, 1, EPixelFormat::R32_UINT, RTFlags });
@@ -334,7 +344,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         *OutHiZHandle = CurrHiZHandle;
     }
 
-    const uint32 InstCount = GPUScene.GetInstanceCount();
+    const uint32 InstCount = ClusterInstCount;
     const uint32 DispatchGroups = (InstCount + 63u) / 64u;
     const uint32 HiZW = HiZWidth;
     const uint32 HiZH = HiZHeight;
@@ -390,18 +400,22 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
 
         FCullPushConstants CullPC{};
         std::memcpy(CullPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CullPC.ViewProj));
-        CullPC.InstanceBufferIdx = GPUScene.InstanceBuffer->GetBindlessIndex();
-        CullPC.DrawArgsIdx       = DrawArgsBuffer->GetBindlessIndex();
-        CullPC.DrawCountIdx      = DrawCountBuffer->GetBindlessIndex();
-        CullPC.OccludedListIdx   = OccludedListBuffer->GetBindlessIndex();
-        CullPC.OccludedCountIdx  = OccludedCountBuffer->GetBindlessIndex();
-        CullPC.HiZTexIdx         = PrevHiZTex ? PrevHiZTex->GetBindlessIndex() : 0u;
-        CullPC.SamplerIdx        = NearestClampSampler->GetBindlessIndex();
-        CullPC.InstanceCount     = InstCount;
-        CullPC.HiZWidth          = HiZW;
-        CullPC.HiZHeight         = HiZH;
-        CullPC.HiZMipCount       = MipCount;
-        CullPC.bUseHiZ           = bUsePrevHiZ ? 1u : 0u;
+        CullPC.CameraPos[0] = View.CameraPosition.X;
+        CullPC.CameraPos[1] = View.CameraPosition.Y;
+        CullPC.CameraPos[2] = View.CameraPosition.Z;
+        CullPC.bEnableConeCull          = 0u; // Disabled to match CullMode::None double-sided geometry
+        CullPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+        CullPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+        CullPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+        CullPC.DrawArgsIdx              = DrawArgsBuffer->GetBindlessIndex();
+        CullPC.DrawCountIdx             = DrawCountBuffer->GetBindlessIndex();
+        CullPC.OccludedListIdx          = OccludedListBuffer->GetBindlessIndex();
+        CullPC.OccludedCountIdx         = OccludedCountBuffer->GetBindlessIndex();
+        CullPC.HiZTexIdx                = PrevHiZTex ? PrevHiZTex->GetBindlessIndex() : 0u;
+        CullPC.SamplerIdx               = NearestClampSampler->GetBindlessIndex();
+        CullPC.MeshletInstanceCount     = InstCount;
+        CullPC.PackHiZWH                = (HiZW & 0xFFFFu) | ((HiZH & 0xFFFFu) << 16u);
+        CullPC.PackHiZMipUse            = (MipCount & 0xFFFFu) | ((bUsePrevHiZ ? 1u : 0u) << 16u);
 
         Cmd.SetComputePipeline(Phase1CullPSO);
         Cmd.SetPushConstants(&CullPC, sizeof(CullPC));
@@ -426,7 +440,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
 
         FVisRasterPC RPC{};
         std::memcpy(RPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(RPC.ViewProj));
-        RPC.InstanceBufferIdx = GPUScene.InstanceBuffer->GetBindlessIndex();
+        RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+        RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
         Cmd.SetPushConstants(&RPC, sizeof(RPC));
 
         Cmd.DrawIndexedIndirectCount(DrawArgsBuffer, 0, DrawCountBuffer, 0, BufferInstanceCapacity, sizeof(FGPUDrawIndexedIndirectCommand));
@@ -463,18 +478,22 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
 
         FCullPushConstants CullPC{};
         std::memcpy(CullPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CullPC.ViewProj));
-        CullPC.InstanceBufferIdx = GPUScene.InstanceBuffer->GetBindlessIndex();
-        CullPC.DrawArgsIdx       = DrawArgsBuffer->GetBindlessIndex();
-        CullPC.DrawCountIdx      = DrawCountBuffer->GetBindlessIndex();
-        CullPC.OccludedListIdx   = OccludedListBuffer->GetBindlessIndex();
-        CullPC.OccludedCountIdx  = OccludedCountBuffer->GetBindlessIndex();
-        CullPC.HiZTexIdx         = Ctx.GetTexture(CurrHiZHandle)->GetBindlessIndex();
-        CullPC.SamplerIdx        = NearestClampSampler->GetBindlessIndex();
-        CullPC.InstanceCount     = InstCount;
-        CullPC.HiZWidth          = HiZW;
-        CullPC.HiZHeight         = HiZH;
-        CullPC.HiZMipCount       = MipCount;
-        CullPC.bUseHiZ           = 1u;
+        CullPC.CameraPos[0] = View.CameraPosition.X;
+        CullPC.CameraPos[1] = View.CameraPosition.Y;
+        CullPC.CameraPos[2] = View.CameraPosition.Z;
+        CullPC.bEnableConeCull          = 0u;
+        CullPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+        CullPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+        CullPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+        CullPC.DrawArgsIdx              = DrawArgsBuffer->GetBindlessIndex();
+        CullPC.DrawCountIdx             = DrawCountBuffer->GetBindlessIndex();
+        CullPC.OccludedListIdx          = OccludedListBuffer->GetBindlessIndex();
+        CullPC.OccludedCountIdx         = OccludedCountBuffer->GetBindlessIndex();
+        CullPC.HiZTexIdx                = Ctx.GetTexture(CurrHiZHandle)->GetBindlessIndex();
+        CullPC.SamplerIdx               = NearestClampSampler->GetBindlessIndex();
+        CullPC.MeshletInstanceCount     = InstCount;
+        CullPC.PackHiZWH                = (HiZW & 0xFFFFu) | ((HiZH & 0xFFFFu) << 16u);
+        CullPC.PackHiZMipUse            = (MipCount & 0xFFFFu) | (1u << 16u);
 
         Cmd.SetComputePipeline(Phase2CullPSO);
         Cmd.SetPushConstants(&CullPC, sizeof(CullPC));
@@ -499,7 +518,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
 
         FVisRasterPC RPC{};
         std::memcpy(RPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(RPC.ViewProj));
-        RPC.InstanceBufferIdx = GPUScene.InstanceBuffer->GetBindlessIndex();
+        RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+        RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
         Cmd.SetPushConstants(&RPC, sizeof(RPC));
 
         Cmd.DrawIndexedIndirectCount(DrawArgsBuffer, 0, DrawCountBuffer, 0, BufferInstanceCapacity, sizeof(FGPUDrawIndexedIndirectCommand));
@@ -543,14 +563,16 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.SetGraphicsPipeline(VisResolvePSO);
 
         FResolvePC RPC{};
-        RPC.CameraBufferIdx   = ActiveCamBuf->GetBindlessIndex();
-        RPC.VisBufferIdx      = Ctx.GetTexture(VisBuffer)->GetBindlessIndex();
-        RPC.InstanceBufferIdx = GPUScene.InstanceBuffer->GetBindlessIndex();
-        RPC.VertexPoolIdx     = GPUScene.VertexPoolBuffer->GetBindlessIndex();
-        RPC.IndexPoolIdx      = GPUScene.IndexPoolBuffer->GetBindlessIndex();
-        RPC.MaterialBufferIdx = GPUScene.MaterialBuffer->GetBindlessIndex();
-        RPC.ViewportWidth     = W;
-        RPC.ViewportHeight    = H;
+        RPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
+        RPC.VisBufferIdx             = Ctx.GetTexture(VisBuffer)->GetBindlessIndex();
+        RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+        RPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+        RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+        RPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+        RPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
+        RPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+        RPC.ViewportWidth            = W;
+        RPC.ViewportHeight           = H;
         Cmd.SetPushConstants(&RPC, sizeof(RPC));
 
         Cmd.Draw(3, 1, 0, 0);

@@ -1,6 +1,6 @@
 // ============================================================================
-// GPU-Driven Visibility Resolve -> Standardized G-Buffer A/B/C + MotionVector
-// Uses analytic perspective-correct barycentrics & screen-space UV gradients
+// GPU-Driven Meshlet Visibility Resolve -> Standardized G-Buffer A/B/C + MV
+// Unpacks 25-bit MeshletInstID + 7-bit LocalPrimID, resolves analytic barycentrics
 // ============================================================================
 #define UNICORN_SKIP_DEFAULT_BINDLESS_TEX0
 #include "/Engine/Common/Common.ush"
@@ -12,6 +12,8 @@ struct FResolvePC
     uint CameraBufferIdx;
     uint VisBufferIdx;
     uint InstanceBufferIdx;
+    uint MeshletBufferIdx;
+    uint MeshletInstanceBufferIdx;
     uint VertexPoolIdx;
     uint IndexPoolIdx;
     uint MaterialBufferIdx;
@@ -96,26 +98,34 @@ FGBufferOutput MainPS(FVSOutput Input)
         return Out;
     }
 
-    uint InstanceID = (Packed >> 18u) - 1u;
-    uint PrimID     = Packed & 0x3FFFFu;
+    uint MeshletInstID = (Packed >> 7u) - 1u;
+    uint LocalPrimID   = Packed & 0x7Fu;
 
-    RWByteAddressBuffer CamBuf  = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
-    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    RWByteAddressBuffer VBuf    = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
-    RWByteAddressBuffer IBuf    = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
-    RWByteAddressBuffer MatBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+    RWByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    RWByteAddressBuffer VBuf      = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    RWByteAddressBuffer IBuf      = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
+    RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+
+    uint2 Pair = MLInstBuf.Load2(MeshletInstID * 8u);
+    uint InstanceID      = Pair.x;
+    uint GlobalMeshletID = Pair.y;
 
     float4x4 ViewProj     = LoadMatrixFromBuffer(CamBuf, 0u);
     float4x4 PrevViewProj = LoadMatrixFromBuffer(CamBuf, 64u);
 
-    uint InstOff = InstanceID * 160u;
+    uint InstOff          = InstanceID * 160u;
     float4x4 WorldMat     = LoadMatrixFromBuffer(InstBuf, InstOff);
     float4x4 PrevWorldMat = LoadMatrixFromBuffer(InstBuf, InstOff + 64u);
     uint BaseVertex       = InstBuf.Load(InstOff + 144u);
-    uint FirstIndex       = InstBuf.Load(InstOff + 148u);
-    uint MaterialIndex    = InstBuf.Load(InstOff + 156u);
 
-    uint TriByteOff = (FirstIndex + PrimID * 3u) * 4u;
+    uint MLOff          = GlobalMeshletID * 64u;
+    uint FirstDrawIndex = MLBuf.Load(MLOff + 44u);
+    uint MaterialIndex  = MLBuf.Load(MLOff + 56u);
+
+    uint TriByteOff = (FirstDrawIndex + LocalPrimID * 3u) * 4u;
     uint I0 = BaseVertex + IBuf.Load(TriByteOff + 0u);
     uint I1 = BaseVertex + IBuf.Load(TriByteOff + 4u);
     uint I2 = BaseVertex + IBuf.Load(TriByteOff + 8u);
@@ -167,12 +177,11 @@ FGBufferOutput MainPS(FVSOutput Input)
 
     // Load material
     uint MatOff = MaterialIndex * 32u;
-    float4 BaseColor     = asfloat(MatBuf.Load4(MatOff + 0u));
-    float  Metallic      = asfloat(MatBuf.Load(MatOff + 16u));
-    float  Roughness     = asfloat(MatBuf.Load(MatOff + 20u));
-    float  ShadingModel  = asfloat(MatBuf.Load(MatOff + 24u));
+    float4 BaseColor    = asfloat(MatBuf.Load4(MatOff + 0u));
+    float  Metallic     = asfloat(MatBuf.Load(MatOff + 16u));
+    float  Roughness    = asfloat(MatBuf.Load(MatOff + 20u));
+    float  ShadingModel = asfloat(MatBuf.Load(MatOff + 24u));
 
-    // Subtle analytic anti-aliased grid (matches ForwardVisibilityPass visual contract)
     float2 ScaledUV = UV * 2.0;
     float2 Grid = abs(frac(ScaledUV - 0.5) - 0.5) / max(dUV * 2.0, 1e-4);
     float GridLine = 1.0 - min(min(Grid.x, Grid.y), 1.0);

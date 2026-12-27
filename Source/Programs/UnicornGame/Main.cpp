@@ -176,23 +176,15 @@ int main(int Argc, char** Argv)
     // 4. Shader virtual path mounts
     FShaderCompilerManager::Get().InitializeDefaultMappings();
 
-    // 5. Load scene model (via .uasset cache when available, otherwise Assimp + meshoptimizer cook)
-    const FString MeshStem = std::filesystem::path(ModelPath).stem().string();
-    const FString CookedPath = FPaths::AssetCacheDir() + "/" + MeshStem + ".uasset";
+    // 5. Load per-model asset (hits cache/Assets/<Stem>_<PathHash>.uasset if source & options hash match,
+    //    otherwise imports via Assimp, expands per-section Meshlet clusters, and writes cache)
+    FAssetImportOptions ImportOpts;
+    ImportOpts.bConvertToUECoords = true;
+    ImportOpts.UniformScale = 100.0f;
+    ImportOpts.bGenerateLODs = true;
+    ImportOpts.bBuildMeshlets = true;
 
-    TSharedPtr<UStaticMesh> SceneMesh = FAssetArchive::LoadStaticMesh(CookedPath);
-    if (!SceneMesh)
-    {
-        FAssimpImporter Importer;
-        FAssetImportOptions Opts;
-        Opts.bConvertToUECoords = true;
-        Opts.UniformScale = 100.0f;
-        SceneMesh = Importer.ImportStaticMesh(ModelPath, Opts);
-        if (SceneMesh)
-        {
-            FAssetArchive::SaveStaticMesh(*SceneMesh, CookedPath);
-        }
-    }
+    TSharedPtr<UStaticMesh> SceneMesh = FAssetArchive::LoadOrCookStaticMesh(ModelPath, ImportOpts);
     if (!SceneMesh || !SceneMesh->IsValid())
     {
         UNICORN_LOG(LogTemp, Error, "加载场景模型失败: %s", ModelPath.c_str());
@@ -482,13 +474,16 @@ int main(int Argc, char** Argv)
     const uint64 ValErrors = VulkanRHI.GetValidationErrorCount();
 
     UNICORN_LOG(LogTemp, Display,
-        "M3 管线汇总 | Visibility=%s Lighting=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | GPU实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | 退出=%.2f ms | ValidationErrors=%llu",
+        "M3 管线汇总 | Visibility=%s Lighting=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | 退出=%.2f ms | ValidationErrors=%llu",
         bUseGPUDriven ? "GPUDriven" : "Forward",
         bUseClustered ? "Clustered" : "Standard",
         GTIdHash, RTIdHash, RHIIdHash,
         (GTIdHash != RTIdHash && RTIdHash != RHIIdHash && GTIdHash != RHIIdHash) ? "YES" : "NO",
         static_cast<unsigned long long>(VulkanRHI.GetCompletedFramesCount()),
+        GPUScene.GetUniqueModelCount(),
+        GPUScene.GetUniqueMeshletCount(),
         GPUScene.GetInstanceCount(),
+        GPUScene.GetTotalMeshletInstances(),
         RequestedLights,
         LastExecuted, LastCulled,
         static_cast<double>(TransientPool.GetTransientPeakBytes()) / (1024.0 * 1024.0),

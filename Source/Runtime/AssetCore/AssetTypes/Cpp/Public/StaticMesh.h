@@ -12,19 +12,21 @@ struct FStaticMeshVertex
     float UV[2]{};
 };
 
-// Matches GPU-Driven Meshlet spec in docs (<= 64 vertices, <= 124 triangles)
+// 64-byte cache-line-aligned GPU-Driven Meshlet descriptor (<= 64 vertices, <= 124 triangles)
 struct FMeshlet
 {
-    uint32 VertexOffset = 0;
-    uint32 TriangleOffset = 0;
-    uint32 VertexCount = 0;
-    uint32 TriangleCount = 0;
-    float BoundsCenter[3]{};
-    float BoundsRadius = 0.0f;
-    float ConeApex[3]{};
-    float ConeAxis[3]{};
-    float ConeCutoff = 0.0f;
+    float BoundsCenter[3]{};    //  0..11
+    float BoundsRadius = 0.0f;  // 12..15
+    float ConeApex[3]{};        // 16..27
+    float ConeCutoff = 1.0f;    // 28..31 (>= 1.0 disables backface cone culling)
+    float ConeAxis[3]{};        // 32..43
+    uint32 FirstDrawIndex = 0;  // 44..47 (offset into flat MeshletDrawIndices)
+    uint32 VertexCount = 0;     // 48..51
+    uint32 TriangleCount = 0;   // 52..55
+    uint32 MaterialIndex = 0;   // 56..59
+    uint32 Pad = 0;             // 60..63
 };
+static_assert(sizeof(FMeshlet) == 64, "FMeshlet must be 64 bytes!");
 
 struct FStaticMeshSection
 {
@@ -39,10 +41,11 @@ struct FStaticMeshLOD
     TArray<uint32> Indices;
     TArray<FStaticMeshSection> Sections;
 
-    // GPU-Driven meshlet acceleration data (generated at import time via meshoptimizer)
+    // GPU-Driven meshlet acceleration data (generated per-model at import time via meshoptimizer)
     TArray<FMeshlet> Meshlets;
     TArray<uint32> MeshletVertices;
     TArray<uint8> MeshletTriangles;
+    TArray<uint32> MeshletDrawIndices; // Flat vertex indices ordered by meshlet for indirect draw & Resolve
 };
 
 struct FMaterialAssetData

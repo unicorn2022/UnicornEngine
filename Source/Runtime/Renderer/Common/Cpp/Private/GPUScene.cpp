@@ -12,6 +12,14 @@ namespace
         const float Sz = std::sqrt(M.M[2][0] * M.M[2][0] + M.M[2][1] * M.M[2][1] + M.M[2][2] * M.M[2][2]);
         return std::max({ Sx, Sy, Sz, 1e-4f });
     }
+
+    struct FUploadedModelRange
+    {
+        uint32 BaseVertex = 0;
+        uint32 MeshletOffset = 0;
+        uint32 MeshletCount = 0;
+        uint32 MaterialBase = 0;
+    };
 }
 
 void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
@@ -20,12 +28,13 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
     TArray<FStaticMeshVertex> Vertices;
     TArray<uint32> Indices;
+    TArray<FGPUMeshlet> Meshlets;
     TArray<FGPUMaterialData> Materials;
     TArray<FGPUSceneInstance> Instances;
+    TArray<FGPUMeshletInstance> MeshletInstances;
 
-    // Deduplicate mesh geometry uploads inside the unified pools
-    TMap<const UStaticMesh*, std::pair<uint32, uint32>> MeshOffsets; // (BaseVertex, FirstIndex)
-    TMap<const UStaticMesh*, uint32> MeshMaterialBase;
+    // Deduplicate vertices, meshlet draw indices, meshlet descriptors & materials per unique UStaticMesh
+    TMap<const UStaticMesh*, FUploadedModelRange> ModelCache;
 
     for (const auto& Proxy : Scene.Primitives)
     {
@@ -36,34 +45,32 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
         const UStaticMesh* Mesh = Proxy->Mesh.get();
         const auto& LOD0 = Mesh->RenderData.LODs[0];
-
-        uint32 BaseVertex = 0;
-        uint32 BaseIndex = 0;
-        auto GeomIt = MeshOffsets.find(Mesh);
-        if (GeomIt == MeshOffsets.end())
+        if (LOD0.Meshlets.empty() || LOD0.MeshletDrawIndices.empty())
         {
-            BaseVertex = static_cast<uint32>(Vertices.size());
-            BaseIndex = static_cast<uint32>(Indices.size());
+            UNICORN_LOG(LogRDG, Warning, "模型 %s 缺少 Meshlet 展开数据，跳过加入 FGPUScene", Mesh->Name.c_str());
+            continue;
+        }
+
+        FUploadedModelRange Range;
+        auto CacheIt = ModelCache.find(Mesh);
+        if (CacheIt == ModelCache.end())
+        {
+            Range.BaseVertex = static_cast<uint32>(Vertices.size());
+            const uint32 BaseDrawIndex = static_cast<uint32>(Indices.size());
+            Range.MeshletOffset = static_cast<uint32>(Meshlets.size());
+            Range.MeshletCount = static_cast<uint32>(LOD0.Meshlets.size());
+            Range.MaterialBase = static_cast<uint32>(Materials.size());
+
+            // 1. Append model vertices and flattened meshlet draw indices
             Vertices.insert(Vertices.end(), LOD0.Vertices.begin(), LOD0.Vertices.end());
-            Indices.insert(Indices.end(), LOD0.Indices.begin(), LOD0.Indices.end());
-            MeshOffsets.emplace(Mesh, std::make_pair(BaseVertex, BaseIndex));
-        }
-        else
-        {
-            BaseVertex = GeomIt->second.first;
-            BaseIndex = GeomIt->second.second;
-        }
+            Indices.insert(Indices.end(), LOD0.MeshletDrawIndices.begin(), LOD0.MeshletDrawIndices.end());
 
-        uint32 MatBase = 0;
-        auto MatIt = MeshMaterialBase.find(Mesh);
-        if (MatIt == MeshMaterialBase.end())
-        {
-            MatBase = static_cast<uint32>(Materials.size());
+            // 2. Append model materials
             const auto& SrcMats = Mesh->RenderData.Materials;
+            const uint32 MatCount = static_cast<uint32>(std::max<size_t>(1, SrcMats.size()));
             if (SrcMats.empty())
             {
-                FGPUMaterialData DefaultMat;
-                Materials.push_back(DefaultMat);
+                Materials.push_back(FGPUMaterialData{});
             }
             else
             {
@@ -81,46 +88,71 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                     Materials.push_back(GM);
                 }
             }
-            MeshMaterialBase.emplace(Mesh, MatBase);
+
+            // 3. Append model meshlet descriptors with global pool offsets
+            Meshlets.reserve(Meshlets.size() + LOD0.Meshlets.size());
+            for (const auto& ML : LOD0.Meshlets)
+            {
+                FGPUMeshlet GML;
+                std::memcpy(GML.BoundsCenter, ML.BoundsCenter, sizeof(GML.BoundsCenter));
+                GML.BoundsRadius = ML.BoundsRadius;
+                std::memcpy(GML.ConeApex, ML.ConeApex, sizeof(GML.ConeApex));
+                GML.ConeCutoff = ML.ConeCutoff;
+                std::memcpy(GML.ConeAxis, ML.ConeAxis, sizeof(GML.ConeAxis));
+                GML.FirstDrawIndex = BaseDrawIndex + ML.FirstDrawIndex;
+                GML.VertexCount = ML.VertexCount;
+                GML.TriangleCount = ML.TriangleCount;
+                GML.MaterialIndex = Range.MaterialBase + (ML.MaterialIndex < MatCount ? ML.MaterialIndex : 0u);
+                GML.Pad = 0;
+                Meshlets.push_back(GML);
+            }
+
+            ModelCache.emplace(Mesh, Range);
         }
         else
         {
-            MatBase = MatIt->second;
+            Range = CacheIt->second;
         }
 
-        // Compute world bounding sphere from LocalBounds
+        // Per-instance world bounding sphere
         const FBox& B = Mesh->RenderData.LocalBounds;
         const FVector LocalCenter = B.bIsValid ? (B.Min + B.Max) * 0.5f : FVector::ZeroVector();
         const float LocalRadius = B.bIsValid ? (B.Max - B.Min).Size() * 0.5f : 100.0f;
         const FVector WorldCenter = Proxy->LocalToWorld.TransformPosition(LocalCenter);
         const float WorldRadius = LocalRadius * ComputeMaxScale(Proxy->LocalToWorld) * 1.05f;
 
-        for (const auto& Sec : LOD0.Sections)
+        const uint32 InstanceID = static_cast<uint32>(Instances.size());
+        FGPUSceneInstance Inst;
+        std::memcpy(Inst.WorldMatrix, Proxy->LocalToWorld.Data(), sizeof(Inst.WorldMatrix));
+        std::memcpy(Inst.PrevWorldMatrix, Proxy->PrevLocalToWorld.Data(), sizeof(Inst.PrevWorldMatrix));
+        Inst.WorldBoundsSphere[0] = WorldCenter.X;
+        Inst.WorldBoundsSphere[1] = WorldCenter.Y;
+        Inst.WorldBoundsSphere[2] = WorldCenter.Z;
+        Inst.WorldBoundsSphere[3] = WorldRadius;
+        Inst.BaseVertex = Range.BaseVertex;
+        Inst.MeshletOffset = Range.MeshletOffset;
+        Inst.MeshletCount = Range.MeshletCount;
+        Inst.MaterialBase = Range.MaterialBase;
+        Instances.push_back(Inst);
+
+        // Emit one culling work item per (Instance, Meshlet) pair
+        MeshletInstances.reserve(MeshletInstances.size() + Range.MeshletCount);
+        for (uint32 m = 0; m < Range.MeshletCount; ++m)
         {
-            FGPUSceneInstance Inst;
-            std::memcpy(Inst.WorldMatrix, Proxy->LocalToWorld.Data(), sizeof(Inst.WorldMatrix));
-            std::memcpy(Inst.PrevWorldMatrix, Proxy->PrevLocalToWorld.Data(), sizeof(Inst.PrevWorldMatrix));
-            Inst.WorldBoundsSphere[0] = WorldCenter.X;
-            Inst.WorldBoundsSphere[1] = WorldCenter.Y;
-            Inst.WorldBoundsSphere[2] = WorldCenter.Z;
-            Inst.WorldBoundsSphere[3] = WorldRadius;
-            Inst.BaseVertex = BaseVertex;
-            Inst.FirstIndex = BaseIndex + Sec.FirstIndex;
-            Inst.IndexCount = Sec.IndexCount;
-            const uint32 MatCount = static_cast<uint32>(std::max<size_t>(1, Mesh->RenderData.Materials.size()));
-            Inst.MaterialIndex = MatBase + (Sec.MaterialIndex < MatCount ? Sec.MaterialIndex : 0);
-            Instances.push_back(Inst);
+            MeshletInstances.push_back({ InstanceID, Range.MeshletOffset + m });
         }
     }
 
-    if (Instances.empty() || Vertices.empty() || Indices.empty())
+    if (Instances.empty() || Meshlets.empty() || MeshletInstances.empty() || Vertices.empty() || Indices.empty())
     {
         return;
     }
 
     const uint64 VBBytes = Vertices.size() * sizeof(FStaticMeshVertex);
     const uint64 IBBytes = Indices.size() * sizeof(uint32);
+    const uint64 MLBytes = Meshlets.size() * sizeof(FGPUMeshlet);
     const uint64 InstBytes = Instances.size() * sizeof(FGPUSceneInstance);
+    const uint64 MLInstBytes = MeshletInstances.size() * sizeof(FGPUMeshletInstance);
     const uint64 MatBytes = Materials.size() * sizeof(FGPUMaterialData);
 
     VertexPoolBuffer = RHI.CreateBuffer(
@@ -135,11 +167,23 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
           "GPUScene_IndexPool" },
         Indices.data());
 
+    MeshletBuffer = RHI.CreateBuffer(
+        { MLBytes, sizeof(FGPUMeshlet),
+          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress,
+          "GPUScene_Meshlets" },
+        Meshlets.data());
+
     InstanceBuffer = RHI.CreateBuffer(
         { InstBytes, sizeof(FGPUSceneInstance),
           EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress,
           "GPUScene_Instances" },
         Instances.data());
+
+    MeshletInstanceBuffer = RHI.CreateBuffer(
+        { MLInstBytes, sizeof(FGPUMeshletInstance),
+          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress,
+          "GPUScene_MeshletInstances" },
+        MeshletInstances.data());
 
     MaterialBuffer = RHI.CreateBuffer(
         { MatBytes, sizeof(FGPUMaterialData),
@@ -147,21 +191,30 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
           "GPUScene_Materials" },
         Materials.data());
 
+    UniqueModelCount = static_cast<uint32>(ModelCache.size());
+    UniqueMeshletCount = static_cast<uint32>(Meshlets.size());
     InstanceCount = static_cast<uint32>(Instances.size());
-    GpuPersistentBytes = VBBytes + IBBytes + InstBytes + MatBytes;
+    MeshletInstanceCount = static_cast<uint32>(MeshletInstances.size());
+    GpuPersistentBytes = VBBytes + IBBytes + MLBytes + InstBytes + MLInstBytes + MatBytes;
 
     UNICORN_LOG(LogRDG, Display,
-        "FGPUScene 上传完成 | 实例=%u | 顶点=%zu | 索引=%zu | 材质=%zu | 持久显存=%.2f KB",
-        InstanceCount, Vertices.size(), Indices.size(), Materials.size(),
+        "FGPUScene 分模型去重上传完成 | 唯一模型=%u | 唯一Meshlet=%u | 场景实例=%u | 簇实例=%u | 顶点=%zu | 展开索引=%zu | 材质=%zu | 持久显存=%.2f KB",
+        UniqueModelCount, UniqueMeshletCount, InstanceCount, MeshletInstanceCount,
+        Vertices.size(), Indices.size(), Materials.size(),
         static_cast<double>(GpuPersistentBytes) / 1024.0);
 }
 
 void FGPUScene::Shutdown()
 {
+    MeshletInstanceBuffer.reset();
+    MeshletBuffer.reset();
     InstanceBuffer.reset();
     MaterialBuffer.reset();
     VertexPoolBuffer.reset();
     IndexPoolBuffer.reset();
     InstanceCount = 0;
+    UniqueModelCount = 0;
+    UniqueMeshletCount = 0;
+    MeshletInstanceCount = 0;
     GpuPersistentBytes = 0;
 }

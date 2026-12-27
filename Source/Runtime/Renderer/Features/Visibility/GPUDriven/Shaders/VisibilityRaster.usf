@@ -1,6 +1,7 @@
 // ============================================================================
-// GPU-Driven Visibility Buffer Rasterization (Zero material evaluation)
-// Outputs packed R32_UINT: ((InstanceID + 1) << 18) | (PrimitiveID & 0x3FFFF)
+// GPU-Driven Meshlet Visibility Buffer Rasterization (Zero material evaluation)
+// Outputs packed R32_UINT: ((MeshletInstID + 1) << 7) | (LocalPrimID & 0x7F)
+// Single meshlet <= 124 triangles fits 7 bits; supports >33M cluster instances.
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 
@@ -8,6 +9,7 @@ struct FVisRasterPC
 {
     float4x4 ViewProj;
     uint InstanceBufferIdx;
+    uint MeshletInstanceBufferIdx;
 };
 
 [[vk::push_constant]]
@@ -21,7 +23,7 @@ struct FVSInput
 struct FVSOutput
 {
     float4 Position : SV_POSITION;
-    [[vk::location(0)]] nointerpolation uint InstanceID : INSTANCEID;
+    [[vk::location(0)]] nointerpolation uint MeshletInstID : MESHLETINSTID;
 };
 
 float4x4 LoadMatrixFromBuffer(RWByteAddressBuffer Buf, uint ByteOffset)
@@ -38,20 +40,23 @@ float4x4 LoadMatrixFromBuffer(RWByteAddressBuffer Buf, uint ByteOffset)
     );
 }
 
-FVSOutput MainVS(FVSInput Input, uint BaseInstance : SV_InstanceID)
+FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
 {
-    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    float4x4 WorldMat = LoadMatrixFromBuffer(InstBuf, BaseInstance * 160u);
+    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+
+    uint InstanceID = MLInstBuf.Load(MeshletInstID * 8u);
+    float4x4 WorldMat = LoadMatrixFromBuffer(InstBuf, InstanceID * 160u);
 
     FVSOutput Out;
     float4 WorldPos = mul(WorldMat, float4(Input.Position, 1.0));
     Out.Position = mul(PC.ViewProj, WorldPos);
-    Out.InstanceID = BaseInstance;
+    Out.MeshletInstID = MeshletInstID;
     return Out;
 }
 
 uint MainPS(FVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
     // 0 is reserved for empty sky background
-    return ((Input.InstanceID + 1u) << 18u) | (PrimID & 0x3FFFFu);
+    return ((Input.MeshletInstID + 1u) << 7u) | (PrimID & 0x7Fu);
 }
