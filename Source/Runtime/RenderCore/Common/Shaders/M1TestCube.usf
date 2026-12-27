@@ -1,0 +1,52 @@
+// ============================================================================
+// Milestone 1 Verification Shader: Rotating Textured Cube (Bindless + Reversed-Z)
+// ============================================================================
+#include "/RenderCore/Common/Platform.ush"
+#include "/RenderCore/Common/CommonTypes.ush"
+
+[[vk::push_constant]]
+ConstantBuffer<FM1CubePushConstants> PC;
+
+struct FVSInput
+{
+    [[vk::location(0)]] float3 Position : POSITION;
+    [[vk::location(1)]] float3 Normal   : NORMAL;
+    [[vk::location(2)]] float2 UV       : TEXCOORD0;
+};
+
+struct FVSOutput
+{
+    float4 Position    : SV_POSITION;
+    [[vk::location(0)]] float3 WorldNormal : NORMAL;
+    [[vk::location(1)]] float2 UV          : TEXCOORD0;
+};
+
+FVSOutput MainVS(FVSInput Input)
+{
+    FVSOutput Out;
+    Out.Position = mul(PC.MVP, float4(Input.Position, 1.0));
+    float3 WN = float3(
+        dot(PC.NormalRow0, Input.Normal),
+        dot(PC.NormalRow1, Input.Normal),
+        dot(PC.NormalRow2, Input.Normal)
+    );
+    Out.WorldNormal = normalize(WN);
+    Out.UV = Input.UV;
+    return Out;
+}
+
+float4 MainPS(FVSOutput Input) : SV_TARGET
+{
+    float3 BaseColor = BindlessTextures[NonUniformResourceIndex(PC.AlbedoTexIndex)]
+        .Sample(BindlessSamplers[NonUniformResourceIndex(PC.SamplerIndex)], Input.UV).rgb;
+
+    // Directional key + sky hemisphere fill (UE LH Z-Up: +Z is Up)
+    float3 N = normalize(Input.WorldNormal);
+    float3 L = normalize(float3(0.55, 0.45, 0.70));
+    float NdotL = max(dot(N, L), 0.0);
+    float Hemi = N.z * 0.5 + 0.5;
+    float3 Ambient = lerp(float3(0.12, 0.13, 0.17), float3(0.32, 0.38, 0.48), Hemi);
+
+    float3 Color = BaseColor * (Ambient + NdotL * float3(1.15, 1.08, 0.96));
+    return float4(Color, 1.0);
+}

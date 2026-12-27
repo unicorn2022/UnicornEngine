@@ -1,0 +1,11 @@
+// ============================================================================
+// UnicornEngine Platform Shader Header (HLSL & Slang compatible subset)
+// Set 0 Global Bindless Descriptor Heap Contract
+// ============================================================================
+#ifndef UNICORN_PLATFORM_USH
+#define UNICORN_PLATFORM_USH
+
+[[vk::binding(0, 0)]] Texture2D    BindlessTextures[];
+[[vk::binding(1, 0)]] SamplerState BindlessSamplers[];
+
+#endif

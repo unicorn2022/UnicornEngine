@@ -1,0 +1,478 @@
+#include "ShaderCompiler.h"
+
+#include <windows.h>
+#include <wrl/client.h>
+#include <dxcapi.h>
+#include <spirv_cross/spirv_reflect.hpp>
+
+using Microsoft::WRL::ComPtr;
+
+DEFINE_LOG_CATEGORY(LogShader);
+
+namespace
+{
+    std::wstring Utf8ToWide(const FString& Str)
+    {
+        if (Str.empty()) return {};
+        const int Len = MultiByteToWideChar(CP_UTF8, 0, Str.data(), static_cast<int>(Str.size()), nullptr, 0);
+        std::wstring Out(static_cast<size_t>(Len), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, Str.data(), static_cast<int>(Str.size()), Out.data(), Len);
+        return Out;
+    }
+
+    FString WideToUtf8(const std::wstring& WStr)
+    {
+        if (WStr.empty()) return {};
+        const int Len = WideCharToMultiByte(CP_UTF8, 0, WStr.data(), static_cast<int>(WStr.size()), nullptr, 0, nullptr, nullptr);
+        FString Out(static_cast<size_t>(Len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, WStr.data(), static_cast<int>(WStr.size()), Out.data(), Len, nullptr, nullptr);
+        return Out;
+    }
+
+    FString ReadTextFileUtf8(const FString& PhysicalPath)
+    {
+        std::ifstream File(std::filesystem::path(Utf8ToWide(PhysicalPath)), std::ios::binary);
+        if (!File.is_open()) return {};
+        std::ostringstream Ss;
+        Ss << File.rdbuf();
+        return Ss.str();
+    }
+
+    const wchar_t* ToDxcTargetProfile(EShaderFrequency Freq)
+    {
+        switch (Freq)
+        {
+        case EShaderFrequency::Vertex:  return L"vs_6_6";
+        case EShaderFrequency::Pixel:   return L"ps_6_6";
+        case EShaderFrequency::Compute: return L"cs_6_6";
+        case EShaderFrequency::Task:    return L"as_6_6";
+        case EShaderFrequency::Mesh:    return L"ms_6_6";
+        default:                        return L"ps_6_6";
+        }
+    }
+
+    FString GetLowerExtension(const FString& Path)
+    {
+        FString Ext = std::filesystem::path(Utf8ToWide(Path)).extension().string();
+        std::transform(Ext.begin(), Ext.end(), Ext.begin(), [](unsigned char C) { return static_cast<char>(std::tolower(C)); });
+        return Ext;
+    }
+
+    class FUnicornDxcIncludeHandler final : public IDxcIncludeHandler
+    {
+    public:
+        FUnicornDxcIncludeHandler(IDxcUtils* InUtils, FShaderCompilerManager* InManager, TArray<FString>& InTrackedPaths)
+            : Utils(InUtils), Manager(InManager), TrackedPaths(InTrackedPaths)
+        {
+        }
+
+        HRESULT STDMETHODCALLTYPE LoadSource(LPCWSTR pFilename, IDxcBlob** ppIncludeSource) override
+        {
+            if (!pFilename || !ppIncludeSource) return E_INVALIDARG;
+            FString Requested = WideToUtf8(pFilename);
+            std::replace(Requested.begin(), Requested.end(), '\\', '/');
+            if (Requested.starts_with("./"))
+            {
+                Requested = Requested.substr(2);
+            }
+            // Strip Windows drive prefix or DXC-prepended parent dir (e.g. "E:/.../Shaders//RenderCore/Common/Platform.ush")
+            static const char* KnownRoots[] = { "/RenderCore/", "/AssetCore/", "/Engine/", "/Features/", "/Editor/" };
+            for (const char* RootPrefix : KnownRoots)
+            {
+                const size_t DoublePos = Requested.find(FString("/") + RootPrefix);
+                if (DoublePos != FString::npos)
+                {
+                    Requested = Requested.substr(DoublePos + 1);
+                    break;
+                }
+                if (Requested.size() > 2 && Requested[1] == ':' && Requested.find(RootPrefix) == 2)
+                {
+                    Requested = Requested.substr(2);
+                    break;
+                }
+            }
+            FString Physical;
+            if (Requested.starts_with("/"))
+            {
+                if (!Manager->ResolveVirtualPath(Requested, Physical))
+                {
+                    UNICORN_LOG(LogShader, Warning, "IncludeHandler 无法解析虚拟路径: '%s'", Requested.c_str());
+                    return E_FAIL;
+                }
+            }
+            else if (std::filesystem::exists(std::filesystem::path(Utf8ToWide(Requested))))
+            {
+                Physical = Requested;
+            }
+            else
+            {
+                UNICORN_LOG(LogShader, Warning, "IncludeHandler 文件不存在: '%s'", Requested.c_str());
+                return E_FAIL;
+            }
+
+            const FString Source = ReadTextFileUtf8(Physical);
+            if (Source.empty())
+            {
+                return E_FAIL;
+            }
+            TrackedPaths.push_back(Physical);
+
+            ComPtr<IDxcBlobEncoding> Blob;
+            const HRESULT Hr = Utils->CreateBlob(Source.data(), static_cast<UINT32>(Source.size()), CP_UTF8, &Blob);
+            if (FAILED(Hr)) return Hr;
+            *ppIncludeSource = Blob.Detach();
+            return S_OK;
+        }
+
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override
+        {
+            if (!ppvObject) return E_POINTER;
+            if (riid == __uuidof(IUnknown) || riid == __uuidof(IDxcIncludeHandler))
+            {
+                *ppvObject = static_cast<IDxcIncludeHandler*>(this);
+                AddRef();
+                return S_OK;
+            }
+            *ppvObject = nullptr;
+            return E_NOINTERFACE;
+        }
+
+        ULONG STDMETHODCALLTYPE AddRef() override { return ++RefCount; }
+        ULONG STDMETHODCALLTYPE Release() override { return --RefCount; }
+
+    private:
+        IDxcUtils* Utils = nullptr;
+        FShaderCompilerManager* Manager = nullptr;
+        TArray<FString>& TrackedPaths;
+        std::atomic<ULONG> RefCount{ 1 };
+    };
+
+    // ========================================================================
+    // HLSL Backend via DXC (Primary Core Pipeline Compiler)
+    // ========================================================================
+    class FDxcShaderCompiler final : public IShaderCompiler
+    {
+    public:
+        explicit FDxcShaderCompiler(FShaderCompilerManager* InManager) : Manager(InManager)
+        {
+            DxcCreateInstance(CLSID_DxcUtils, IID_PPV_ARGS(&Utils));
+            DxcCreateInstance(CLSID_DxcCompiler, IID_PPV_ARGS(&Compiler));
+        }
+
+        EShaderSourceLanguage GetLanguage() const override { return EShaderSourceLanguage::HLSL; }
+
+        FShaderCompileOutput Compile(const FShaderCompileRequest& Request, const FString& PhysicalPath) override
+        {
+            FShaderCompileOutput Out;
+            Out.Language = EShaderSourceLanguage::HLSL;
+
+            if (!Utils || !Compiler)
+            {
+                Out.ErrorMessage = "DXC COM 实例初始化失败。";
+                return Out;
+            }
+
+            const FString Source = ReadTextFileUtf8(PhysicalPath);
+            if (Source.empty())
+            {
+                Out.ErrorMessage = "无法读取 Shader 文件: " + PhysicalPath;
+                return Out;
+            }
+
+            DxcBuffer SourceBuf{};
+            SourceBuf.Ptr = Source.data();
+            SourceBuf.Size = Source.size();
+            SourceBuf.Encoding = DXC_CP_UTF8;
+
+            const std::wstring WEntry = Utf8ToWide(Request.EntryPoint);
+            const std::wstring WProfile = ToDxcTargetProfile(Request.Frequency);
+            const std::wstring WSourceName = Utf8ToWide(PhysicalPath);
+
+            TArray<std::wstring> OwnedArgs;
+            OwnedArgs.push_back(WSourceName);
+            OwnedArgs.push_back(L"-E"); OwnedArgs.push_back(WEntry);
+            OwnedArgs.push_back(L"-T"); OwnedArgs.push_back(WProfile);
+            OwnedArgs.push_back(L"-spirv");
+            OwnedArgs.push_back(L"-fspv-target-env=vulkan1.3");
+            OwnedArgs.push_back(L"-fvk-use-scalar-layout"); // Unified scalar layout contract (HLSL + Slang)
+            OwnedArgs.push_back(L"-O3");
+            if (Request.bGenerateDebugInfo)
+            {
+                OwnedArgs.push_back(L"-Zi");
+            }
+            for (const auto& Def : Request.Defines)
+            {
+                OwnedArgs.push_back(L"-D" + Utf8ToWide(Def.Name + "=" + Def.Value));
+            }
+
+            TArray<LPCWSTR> Args;
+            Args.reserve(OwnedArgs.size());
+            for (const auto& S : OwnedArgs) Args.push_back(S.c_str());
+
+            FUnicornDxcIncludeHandler IncludeHandler(Utils.Get(), Manager, Out.IncludedPhysicalPaths);
+            ComPtr<IDxcResult> Result;
+            const HRESULT Hr = Compiler->Compile(
+                &SourceBuf, Args.data(), static_cast<UINT32>(Args.size()),
+                &IncludeHandler, IID_PPV_ARGS(&Result));
+
+            if (FAILED(Hr) || !Result)
+            {
+                Out.ErrorMessage = "DXC Compile 调用失败。";
+                return Out;
+            }
+
+            ComPtr<IDxcBlobUtf8> Errors;
+            Result->GetOutput(DXC_OUT_ERRORS, IID_PPV_ARGS(&Errors), nullptr);
+
+            HRESULT Status = S_OK;
+            Result->GetStatus(&Status);
+            if (FAILED(Status))
+            {
+                Out.ErrorMessage = (Errors && Errors->GetStringLength() > 0)
+                    ? FString(Errors->GetStringPointer(), Errors->GetStringLength())
+                    : "DXC 编译失败（无详细诊断输出）。";
+                return Out;
+            }
+
+            ComPtr<IDxcBlob> SpirvBlob;
+            Result->GetOutput(DXC_OUT_OBJECT, IID_PPV_ARGS(&SpirvBlob), nullptr);
+            if (!SpirvBlob || SpirvBlob->GetBufferSize() == 0)
+            {
+                Out.ErrorMessage = "DXC 未产出 SPIR-V 字节码。";
+                return Out;
+            }
+
+            Out.SpirvBytes.resize(SpirvBlob->GetBufferSize());
+            std::memcpy(Out.SpirvBytes.data(), SpirvBlob->GetBufferPointer(), SpirvBlob->GetBufferSize());
+            Out.bSuccess = true;
+            return Out;
+        }
+
+    private:
+        FShaderCompilerManager* Manager = nullptr;
+        ComPtr<IDxcUtils> Utils;
+        ComPtr<IDxcCompiler3> Compiler;
+    };
+
+    // ========================================================================
+    // Slang Backend (First-class extension routing via slangc)
+    // ========================================================================
+    class FSlangShaderCompiler final : public IShaderCompiler
+    {
+    public:
+        explicit FSlangShaderCompiler(FShaderCompilerManager* InManager) : Manager(InManager) {}
+
+        EShaderSourceLanguage GetLanguage() const override { return EShaderSourceLanguage::Slang; }
+
+        FShaderCompileOutput Compile(const FShaderCompileRequest& Request, const FString& PhysicalPath) override
+        {
+            FShaderCompileOutput Out;
+            Out.Language = EShaderSourceLanguage::Slang;
+
+            // Detect slangc from PATH / VULKAN_SDK / SLANG_SDK
+            FString SlangExe;
+            const char* EnvVulkan = std::getenv("VULKAN_SDK");
+            if (EnvVulkan)
+            {
+                const FString Cand = FString(EnvVulkan) + "/Bin/slangc.exe";
+                if (std::filesystem::exists(std::filesystem::path(Utf8ToWide(Cand)))) SlangExe = Cand;
+            }
+            if (SlangExe.empty())
+            {
+                const char* EnvSlang = std::getenv("SLANG_SDK");
+                if (EnvSlang)
+                {
+                    const FString Cand = FString(EnvSlang) + "/bin/slangc.exe";
+                    if (std::filesystem::exists(std::filesystem::path(Utf8ToWide(Cand)))) SlangExe = Cand;
+                }
+            }
+            if (SlangExe.empty())
+            {
+                Out.ErrorMessage = "当前环境未检测到 slangc.exe（Vulkan SDK 1.3.296+ 自带 Slang，或可设置 SLANG_SDK 环境变量）。";
+                return Out;
+            }
+
+            const std::filesystem::path TempSpv = std::filesystem::temp_directory_path() / "unicorn_slang_out.spv";
+            FString Cmd = "\"" + SlangExe + "\" \"" + PhysicalPath + "\" -target spirv -profile spirv_1_6 "
+                        + "-entry " + Request.EntryPoint + " -fvk-use-scalar-layout -o \"" + TempSpv.string() + "\"";
+            const int Ret = std::system(Cmd.c_str());
+            if (Ret != 0 || !std::filesystem::exists(TempSpv))
+            {
+                Out.ErrorMessage = "slangc 编译失败: " + PhysicalPath;
+                return Out;
+            }
+
+            std::ifstream File(TempSpv, std::ios::binary | std::ios::ate);
+            const auto Size = static_cast<size_t>(File.tellg());
+            File.seekg(0, std::ios::beg);
+            Out.SpirvBytes.resize(Size);
+            File.read(reinterpret_cast<char*>(Out.SpirvBytes.data()), Size);
+            File.close();
+            std::filesystem::remove(TempSpv);
+
+            Out.bSuccess = !Out.SpirvBytes.empty();
+            return Out;
+        }
+
+    private:
+        FShaderCompilerManager* Manager = nullptr;
+    };
+}
+
+// ============================================================================
+// FShaderCompilerManager
+// ============================================================================
+FShaderCompilerManager& FShaderCompilerManager::Get()
+{
+    static FShaderCompilerManager Instance;
+    return Instance;
+}
+
+FShaderCompilerManager::FShaderCompilerManager()
+    : DxcCompiler(std::make_unique<FDxcShaderCompiler>(this))
+    , SlangCompiler(std::make_unique<FSlangShaderCompiler>(this))
+{
+}
+
+void FShaderCompilerManager::InitializeDefaultMappings()
+{
+    const std::filesystem::path Root(UNICORN_SOURCE_DIR);
+    auto MountSubModuleShaders = [this](const FString& VirtualBase, const std::filesystem::path& ScanRoot) {
+        if (!std::filesystem::exists(ScanRoot)) return;
+        for (const auto& Entry : std::filesystem::recursive_directory_iterator(ScanRoot))
+        {
+            if (Entry.is_directory() && Entry.path().filename() == "Shaders")
+            {
+                const auto Rel = std::filesystem::relative(Entry.path().parent_path(), ScanRoot);
+                FString RelStr = Rel.generic_string();
+                if (RelStr == ".") RelStr.clear();
+                FString Prefix = VirtualBase;
+                if (!RelStr.empty()) Prefix += "/" + RelStr;
+                Prefix += "/";
+                RegisterVirtualPath(Prefix, Entry.path().generic_string() + "/");
+            }
+        }
+    };
+
+    // Unified shader virtual path mounting (matches architecture doc Section 4.5)
+    MountSubModuleShaders("/RenderCore", Root / "Source/Runtime/RenderCore");
+    MountSubModuleShaders("/AssetCore",  Root / "Source/Runtime/AssetCore");
+    MountSubModuleShaders("/Features",   Root / "Source/Runtime/Renderer/Features");
+    MountSubModuleShaders("/Editor",     Root / "Source/Editor/UnicornEditor");
+
+    const auto EngineCommon = Root / "Source/Runtime/Renderer/Common/Shaders";
+    if (std::filesystem::exists(EngineCommon))
+    {
+        RegisterVirtualPath("/Engine/Common/", EngineCommon.generic_string() + "/");
+    }
+}
+
+void FShaderCompilerManager::RegisterVirtualPath(const FString& VirtualPrefix, const FString& PhysicalDirectory)
+{
+    std::unique_lock Lock(MappingMutex);
+    VirtualMappings[VirtualPrefix] = PhysicalDirectory;
+    UNICORN_LOG(LogShader, Display, "挂载 Shader 虚拟路径: %s -> %s", VirtualPrefix.c_str(), PhysicalDirectory.c_str());
+}
+
+bool FShaderCompilerManager::ResolveVirtualPath(const FString& VirtualPath, FString& OutPhysicalPath) const
+{
+    std::shared_lock Lock(MappingMutex);
+    for (const auto& [Prefix, PhysDir] : VirtualMappings)
+    {
+        if (VirtualPath.starts_with(Prefix))
+        {
+            OutPhysicalPath = PhysDir + VirtualPath.substr(Prefix.size());
+            return true;
+        }
+    }
+    return false;
+}
+
+TArray<FString> FShaderCompilerManager::GetAllPhysicalShaderDirs() const
+{
+    std::shared_lock Lock(MappingMutex);
+    TArray<FString> Out;
+    for (const auto& [Prefix, PhysDir] : VirtualMappings)
+    {
+        Out.push_back(PhysDir);
+    }
+    return Out;
+}
+
+bool FShaderCompilerManager::ReflectSpirv(TSpan<const uint8> SpirvBytes, FShaderReflectionData& OutReflection)
+{
+    if (SpirvBytes.size() < 4 || (SpirvBytes.size() % 4) != 0)
+    {
+        return false;
+    }
+
+    try
+    {
+        const uint32* Words = reinterpret_cast<const uint32*>(SpirvBytes.data());
+        spirv_cross::CompilerReflection Reflect(Words, SpirvBytes.size() / 4);
+        const auto Resources = Reflect.get_shader_resources();
+
+        auto Collect = [&](const auto& List, const char* TypeLabel) {
+            for (const auto& Res : List)
+            {
+                FShaderReflectionBinding B;
+                B.Set = Reflect.get_decoration(Res.id, spv::DecorationDescriptorSet);
+                B.Binding = Reflect.get_decoration(Res.id, spv::DecorationBinding);
+                B.Name = Res.name;
+                B.TypeName = TypeLabel;
+                OutReflection.Bindings.push_back(std::move(B));
+            }
+        };
+
+        Collect(Resources.separate_images, "Texture");
+        Collect(Resources.separate_samplers, "Sampler");
+        Collect(Resources.storage_images, "RWTexture");
+        Collect(Resources.storage_buffers, "StorageBuffer");
+        Collect(Resources.uniform_buffers, "UniformBuffer");
+
+        if (!Resources.push_constant_buffers.empty())
+        {
+            const auto& PC = Resources.push_constant_buffers[0];
+            const auto& Type = Reflect.get_type(PC.base_type_id);
+            OutReflection.PushConstantSizeBytes = static_cast<uint32>(Reflect.get_declared_struct_size(Type));
+        }
+        return true;
+    }
+    catch (const std::exception& Ex)
+    {
+        UNICORN_LOG(LogShader, Warning, "SPIRV-Cross 反射异常: %s", Ex.what());
+        return false;
+    }
+}
+
+FShaderCompileOutput FShaderCompilerManager::CompileShader(const FShaderCompileRequest& Request)
+{
+    FShaderCompileOutput Out;
+    FString PhysicalPath;
+    if (!ResolveVirtualPath(Request.VirtualPath, PhysicalPath))
+    {
+        Out.ErrorMessage = "无法解析 Shader 虚拟路径: " + Request.VirtualPath;
+        UNICORN_LOG(LogShader, Error, "%s", Out.ErrorMessage.c_str());
+        return Out;
+    }
+
+    const FString Ext = GetLowerExtension(PhysicalPath);
+    IShaderCompiler* Backend = (Ext == ".slang") ? SlangCompiler.get() : DxcCompiler.get();
+
+    Out = Backend->Compile(Request, PhysicalPath);
+    if (!Out.bSuccess)
+    {
+        UNICORN_LOG(LogShader, Error, "编译失败 [%s:%s]: %s",
+            Request.VirtualPath.c_str(), Request.EntryPoint.c_str(), Out.ErrorMessage.c_str());
+        return Out;
+    }
+
+    // Unified reflection口径 via SPIRV-Cross regardless of HLSL or Slang source
+    ReflectSpirv(Out.SpirvBytes, Out.Reflection);
+
+    UNICORN_LOG(LogShader, Display, "编译成功 [%s:%s] (%s -> SPIR-V %zu 字节, 绑定=%zu, PushConst=%uB)",
+        Request.VirtualPath.c_str(), Request.EntryPoint.c_str(),
+        (Out.Language == EShaderSourceLanguage::Slang) ? "Slang" : "HLSL/DXC",
+        Out.SpirvBytes.size(), Out.Reflection.Bindings.size(), Out.Reflection.PushConstantSizeBytes);
+    return Out;
+}

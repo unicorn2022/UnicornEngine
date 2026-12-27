@@ -1,0 +1,19 @@
+// ============================================================================
+// UnicornEngine Shared GPU Structs (HLSL & Slang compatible, scalar layout)
+// ============================================================================
+#ifndef UNICORN_COMMON_TYPES_USH
+#define UNICORN_COMMON_TYPES_USH
+
+// Fits comfortably inside guaranteed 128B Vulkan push constant limit (108 bytes total)
+struct FM1CubePushConstants
+{
+    float4x4 MVP;           // 64B
+    float3 NormalRow0;      // 12B
+    uint AlbedoTexIndex;    //  4B
+    float3 NormalRow1;      // 12B
+    uint SamplerIndex;      //  4B
+    float3 NormalRow2;      // 12B
+    float Time;             //  4B
+};
+
+#endif

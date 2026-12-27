@@ -1,0 +1,109 @@
+#pragma once
+
+#include "RHIResources.h"
+
+struct FRHIRenderTargetBinding
+{
+    FRHITextureRef Texture;
+    ELoadOp LoadOp = ELoadOp::Clear;
+    EStoreOp StoreOp = EStoreOp::Store;
+    FLinearColor ClearColor = FLinearColor(0.05f, 0.06f, 0.09f, 1.0f);
+};
+
+struct FRHIDepthBinding
+{
+    FRHITextureRef Texture;
+    ELoadOp LoadOp = ELoadOp::Clear;
+    EStoreOp StoreOp = EStoreOp::Store;
+    float ClearDepth = 0.0f; // Reversed-Z far plane
+};
+
+struct FRHIRenderingInfo
+{
+    FIntPoint RenderArea{ 1, 1 };
+    TArray<FRHIRenderTargetBinding> ColorAttachments;
+    FRHIDepthBinding DepthAttachment;
+};
+
+enum class ERHICommandType : uint8
+{
+    TransitionTexture = 0,
+    BeginRendering,
+    EndRendering,
+    SetViewport,
+    SetScissor,
+    SetGraphicsPipeline,
+    SetPushConstants,
+    BindVertexBuffer,
+    BindIndexBuffer,
+    DrawIndexed
+};
+
+struct FRHICommandPacket
+{
+    struct FEntry
+    {
+        ERHICommandType Type;
+        // TransitionTexture
+        FRHITextureRef Texture;
+        ERHIAccess BeforeAccess = ERHIAccess::Unknown;
+        ERHIAccess AfterAccess = ERHIAccess::Unknown;
+        // BeginRendering
+        FRHIRenderingInfo RenderingInfo;
+        // Viewport / Scissor
+        float X = 0.0f, Y = 0.0f, Width = 0.0f, Height = 0.0f;
+        float MinDepth = 0.0f, MaxDepth = 1.0f;
+        // Pipeline / Buffers
+        FRHIGraphicsPipelineStateRef Pipeline;
+        FRHIBufferRef Buffer;
+        uint64 Offset = 0;
+        bool bIndexUInt32 = true;
+        // Push constants (inline copy up to 128B)
+        uint8 PushData[GMaxPushConstantSize]{};
+        uint32 PushSize = 0;
+        // DrawIndexed
+        uint32 IndexCount = 0;
+        uint32 InstanceCount = 1;
+        uint32 FirstIndex = 0;
+        int32 VertexOffset = 0;
+        uint32 FirstInstance = 0;
+    };
+
+    uint64 FrameNumber = 0;
+    TArray<FEntry> Commands;
+
+    void Reset(uint64 InFrameNumber)
+    {
+        FrameNumber = InFrameNumber;
+        Commands.clear();
+    }
+};
+
+// Backend-agnostic command list recorded on Render Thread and executed on RHI Thread
+class FRHICommandList
+{
+public:
+    void BeginFrame(uint64 FrameNumber);
+    void TransitionTexture(const FRHITextureRef& Texture, ERHIAccess Before, ERHIAccess After);
+    void BeginRendering(const FRHIRenderingInfo& Info);
+    void EndRendering();
+    void SetViewport(float X, float Y, float Width, float Height, float MinDepth = 0.0f, float MaxDepth = 1.0f);
+    void SetScissor(int32 X, int32 Y, uint32 Width, uint32 Height);
+    void SetGraphicsPipeline(const FRHIGraphicsPipelineStateRef& Pipeline);
+    void SetPushConstants(const void* Data, uint32 SizeBytes);
+    void BindVertexBuffer(const FRHIBufferRef& Buffer, uint64 Offset = 0);
+    void BindIndexBuffer(const FRHIBufferRef& Buffer, uint64 Offset = 0, bool bUInt32 = true);
+    void DrawIndexed(uint32 IndexCount, uint32 InstanceCount = 1, uint32 FirstIndex = 0, int32 VertexOffset = 0, uint32 FirstInstance = 0);
+
+    TUniquePtr<FRHICommandPacket> ExtractPacket();
+    bool HasCommands() const { return CurrentPacket && !CurrentPacket->Commands.empty(); }
+
+private:
+    TUniquePtr<FRHICommandPacket> CurrentPacket = std::make_unique<FRHICommandPacket>();
+};
+
+class FRHICommandListImmediate : public FRHICommandList
+{
+public:
+    void SubmitAndFlush();
+};

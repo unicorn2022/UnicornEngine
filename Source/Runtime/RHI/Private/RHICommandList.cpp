@@ -1,0 +1,108 @@
+#include "RHICommandList.h"
+#include "DynamicRHI.h"
+
+void FRHICommandList::BeginFrame(uint64 FrameNumber)
+{
+    if (!CurrentPacket)
+    {
+        CurrentPacket = std::make_unique<FRHICommandPacket>();
+    }
+    CurrentPacket->Reset(FrameNumber);
+}
+
+void FRHICommandList::TransitionTexture(const FRHITextureRef& Texture, ERHIAccess Before, ERHIAccess After)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::TransitionTexture;
+    E.Texture = Texture;
+    E.BeforeAccess = Before;
+    E.AfterAccess = After;
+}
+
+void FRHICommandList::BeginRendering(const FRHIRenderingInfo& Info)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::BeginRendering;
+    E.RenderingInfo = Info;
+}
+
+void FRHICommandList::EndRendering()
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::EndRendering;
+}
+
+void FRHICommandList::SetViewport(float X, float Y, float Width, float Height, float MinDepth, float MaxDepth)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::SetViewport;
+    E.X = X; E.Y = Y; E.Width = Width; E.Height = Height;
+    E.MinDepth = MinDepth; E.MaxDepth = MaxDepth;
+}
+
+void FRHICommandList::SetScissor(int32 X, int32 Y, uint32 Width, uint32 Height)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::SetScissor;
+    E.X = static_cast<float>(X); E.Y = static_cast<float>(Y);
+    E.Width = static_cast<float>(Width); E.Height = static_cast<float>(Height);
+}
+
+void FRHICommandList::SetGraphicsPipeline(const FRHIGraphicsPipelineStateRef& Pipeline)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::SetGraphicsPipeline;
+    E.Pipeline = Pipeline;
+}
+
+void FRHICommandList::SetPushConstants(const void* Data, uint32 SizeBytes)
+{
+    checkf(SizeBytes <= GMaxPushConstantSize, "PushConstants size %u exceeds %u bytes!", SizeBytes, GMaxPushConstantSize);
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::SetPushConstants;
+    std::memcpy(E.PushData, Data, SizeBytes);
+    E.PushSize = SizeBytes;
+}
+
+void FRHICommandList::BindVertexBuffer(const FRHIBufferRef& Buffer, uint64 Offset)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::BindVertexBuffer;
+    E.Buffer = Buffer;
+    E.Offset = Offset;
+}
+
+void FRHICommandList::BindIndexBuffer(const FRHIBufferRef& Buffer, uint64 Offset, bool bUInt32)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::BindIndexBuffer;
+    E.Buffer = Buffer;
+    E.Offset = Offset;
+    E.bIndexUInt32 = bUInt32;
+}
+
+void FRHICommandList::DrawIndexed(uint32 IndexCount, uint32 InstanceCount, uint32 FirstIndex, int32 VertexOffset, uint32 FirstInstance)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::DrawIndexed;
+    E.IndexCount = IndexCount;
+    E.InstanceCount = InstanceCount;
+    E.FirstIndex = FirstIndex;
+    E.VertexOffset = VertexOffset;
+    E.FirstInstance = FirstInstance;
+}
+
+TUniquePtr<FRHICommandPacket> FRHICommandList::ExtractPacket()
+{
+    TUniquePtr<FRHICommandPacket> Out = std::move(CurrentPacket);
+    CurrentPacket = std::make_unique<FRHICommandPacket>();
+    return Out;
+}
+
+void FRHICommandListImmediate::SubmitAndFlush()
+{
+    if (GDynamicRHI && HasCommands())
+    {
+        GDynamicRHI->SubmitCommandPacket(ExtractPacket(), /*bPresent=*/false);
+    }
+}

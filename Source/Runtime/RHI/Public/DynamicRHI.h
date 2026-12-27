@@ -1,0 +1,37 @@
+#pragma once
+
+#include "RHICommandList.h"
+#include "Logging/LogMacros.h"
+
+DECLARE_LOG_CATEGORY_EXTERN(LogRHI, Log);
+
+class FDynamicRHI
+{
+public:
+    virtual ~FDynamicRHI() = default;
+
+    virtual bool Initialize(void* NativeSDLWindow, uint32 Width, uint32 Height, bool bEnableRHIThread) = 0;
+    virtual void Shutdown() = 0;
+    virtual void WaitIdle() = 0;
+
+    virtual const FRHIDeviceCapabilities& GetCapabilities() const = 0;
+    virtual FRHIViewportRef GetViewport() const = 0;
+
+    // Resource creation
+    virtual FRHIBufferRef CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData = nullptr) = 0;
+    virtual FRHITextureRef CreateTexture2D(const FRHITextureDesc& Desc, const void* InitialData = nullptr, uint64 DataSizeBytes = 0) = 0;
+    virtual FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) = 0;
+    virtual FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) = 0;
+    virtual FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) = 0;
+
+    // Frame execution (dispatches to RHI Thread when enabled)
+    virtual void BeginFrame_RHI(uint64 FrameNumber) = 0;
+    virtual void SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool bPresent = true) = 0;
+    virtual void FlushRHIThread() = 0;
+
+    virtual uint64 GetValidationErrorCount() const = 0;
+    virtual uint64 GetCompletedFramesCount() const = 0;
+    virtual uint32 GetRHIThreadIdHash() const = 0;
+};
+
+extern FDynamicRHI* GDynamicRHI;

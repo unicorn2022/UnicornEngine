@@ -1,0 +1,230 @@
+#pragma once
+
+#include "DynamicRHI.h"
+#include <volk.h>
+#include <vk_mem_alloc.h>
+
+DECLARE_LOG_CATEGORY_EXTERN(LogVulkanRHI, Log);
+
+class FVulkanBuffer final : public FRHIBuffer
+{
+public:
+    VkBuffer Buffer = VK_NULL_HANDLE;
+    VmaAllocation Allocation = VK_NULL_HANDLE;
+    VmaAllocator Allocator = VK_NULL_HANDLE;
+    uint64 SizeBytes = 0;
+    uint64 DeviceAddress = 0;
+    void* MappedPtr = nullptr;
+    FString DebugName;
+
+    ~FVulkanBuffer() override;
+    const FString& GetDebugName() const override { return DebugName; }
+    uint64 GetSize() const override { return SizeBytes; }
+    uint64 GetDeviceAddress() const override { return DeviceAddress; }
+    void* GetMappedData() const override { return MappedPtr; }
+};
+
+class FVulkanTexture final : public FRHITexture
+{
+public:
+    VkImage Image = VK_NULL_HANDLE;
+    VkImageView ImageView = VK_NULL_HANDLE;
+    VmaAllocation Allocation = VK_NULL_HANDLE;
+    VmaAllocator Allocator = VK_NULL_HANDLE;
+    bool bOwnsImage = true;
+    bool bIsSwapchainImage = false;
+    FRHITextureDesc Desc;
+    uint32 BindlessIndex = UINT32_MAX;
+    VkImageLayout CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    ~FVulkanTexture() override;
+    const FString& GetDebugName() const override { return Desc.DebugName; }
+    const FRHITextureDesc& GetDesc() const override { return Desc; }
+    uint32 GetBindlessIndex() const override { return BindlessIndex; }
+};
+
+class FVulkanSampler final : public FRHISampler
+{
+public:
+    VkSampler Sampler = VK_NULL_HANDLE;
+    VkDevice Device = VK_NULL_HANDLE;
+    uint32 BindlessIndex = UINT32_MAX;
+    FString DebugName;
+
+    ~FVulkanSampler() override;
+    const FString& GetDebugName() const override { return DebugName; }
+    uint32 GetBindlessIndex() const override { return BindlessIndex; }
+};
+
+class FVulkanShader final : public FRHIShader
+{
+public:
+    VkShaderModule Module = VK_NULL_HANDLE;
+    VkDevice Device = VK_NULL_HANDLE;
+    EShaderFrequency Frequency = EShaderFrequency::Vertex;
+    FString EntryPoint = "main";
+    FString DebugName;
+
+    ~FVulkanShader() override;
+    const FString& GetDebugName() const override { return DebugName; }
+    EShaderFrequency GetFrequency() const override { return Frequency; }
+    const FString& GetEntryPoint() const override { return EntryPoint; }
+};
+
+class FVulkanGraphicsPipelineState final : public FRHIGraphicsPipelineState
+{
+public:
+    VkPipeline Pipeline = VK_NULL_HANDLE;
+    VkDevice Device = VK_NULL_HANDLE;
+    FRHIGraphicsPipelineDesc Desc;
+
+    ~FVulkanGraphicsPipelineState() override;
+    const FString& GetDebugName() const override { return Desc.DebugName; }
+    const FRHIGraphicsPipelineDesc& GetDesc() const override { return Desc; }
+};
+
+class FVulkanDynamicRHI;
+
+class FVulkanViewport final : public FRHIViewport
+{
+public:
+    FVulkanViewport(FVulkanDynamicRHI* InRHI, void* InSDLWindow, uint32 Width, uint32 Height);
+    ~FVulkanViewport() override;
+
+    FIntPoint GetSize() const override { return Size; }
+    void Resize(uint32 NewWidth, uint32 NewHeight) override;
+    FRHITextureRef GetCurrentBackBuffer() const override;
+    FRHITextureRef GetDepthTexture() const override { return DepthTexture; }
+
+    bool CreateSurfaceAndSwapchain(uint32 Width, uint32 Height);
+    void DestroySwapchain();
+    bool AcquireNextImage(VkSemaphore SignalSemaphore, uint32& OutImageIndex);
+    bool Present(VkQueue Queue, VkSemaphore WaitSemaphore, uint32 ImageIndex);
+
+    VkSurfaceKHR Surface = VK_NULL_HANDLE;
+    VkSwapchainKHR Swapchain = VK_NULL_HANDLE;
+    VkFormat SwapchainFormat = VK_FORMAT_B8G8R8A8_SRGB;
+    EPixelFormat SwapchainPixelFormat = EPixelFormat::B8G8R8A8_SRGB;
+    TArray<TSharedPtr<FVulkanTexture>> BackBuffers;
+    TSharedPtr<FVulkanTexture> DepthTexture;
+    uint32 CurrentImageIndex = 0;
+    FIntPoint Size{ 1280, 720 };
+    std::atomic<bool> bNeedsResize{ false };
+
+private:
+    FVulkanDynamicRHI* RHI = nullptr;
+    void* SDLWindow = nullptr;
+};
+
+struct FDeferredDeletionEntry
+{
+    uint64 TimelineValue = 0;
+    std::function<void()> DestroyFunc;
+};
+
+class FVulkanDynamicRHI final : public FDynamicRHI
+{
+public:
+    bool Initialize(void* NativeSDLWindow, uint32 Width, uint32 Height, bool bEnableRHIThread) override;
+    void Shutdown() override;
+    void WaitIdle() override;
+
+    const FRHIDeviceCapabilities& GetCapabilities() const override { return Capabilities; }
+    FRHIViewportRef GetViewport() const override { return Viewport; }
+
+    FRHIBufferRef CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData = nullptr) override;
+    FRHITextureRef CreateTexture2D(const FRHITextureDesc& Desc, const void* InitialData = nullptr, uint64 DataSizeBytes = 0) override;
+    FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) override;
+    FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) override;
+    FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) override;
+
+    void BeginFrame_RHI(uint64 FrameNumber) override;
+    void SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool bPresent = true) override;
+    void FlushRHIThread() override;
+
+    uint64 GetValidationErrorCount() const override { return ValidationErrors.load(std::memory_order_relaxed); }
+    uint64 GetCompletedFramesCount() const override { return CompletedFrames.load(std::memory_order_relaxed); }
+    uint32 GetRHIThreadIdHash() const override { return RHIThreadIdHash.load(std::memory_order_relaxed); }
+
+    void EnqueueDeferredDeletion(std::function<void()> DestroyFunc);
+    void FlushDeferredDeletions(bool bForceAll = false);
+
+    // Public Vulkan handles for internal FVulkanViewport / helpers
+    VkInstance Instance = VK_NULL_HANDLE;
+    VkDebugUtilsMessengerEXT DebugMessenger = VK_NULL_HANDLE;
+    VkPhysicalDevice PhysicalDevice = VK_NULL_HANDLE;
+    VkDevice Device = VK_NULL_HANDLE;
+    VkQueue GraphicsQueue = VK_NULL_HANDLE;
+    uint32 GraphicsQueueFamily = 0;
+    VmaAllocator Allocator = VK_NULL_HANDLE;
+    VkDescriptorSetLayout BindlessSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool BindlessDescriptorPool = VK_NULL_HANDLE;
+    VkDescriptorSet BindlessDescriptorSet = VK_NULL_HANDLE;
+    VkPipelineLayout SharedPipelineLayout = VK_NULL_HANDLE;
+
+    uint32 AllocateBindlessTextureSlot();
+    uint32 AllocateBindlessSamplerSlot();
+    void UpdateBindlessTexture(uint32 Slot, VkImageView View);
+    void UpdateBindlessSampler(uint32 Slot, VkSampler Sampler);
+    void SetObjectDebugName(uint64 Handle, VkObjectType Type, const FString& Name) const;
+
+    static VkFormat ToVkFormat(EPixelFormat Format);
+    static EPixelFormat FromVkFormat(VkFormat Format);
+
+    std::atomic<uint64> ValidationErrors{ 0 };
+
+private:
+    struct FFrameSync
+    {
+        VkCommandPool CommandPool = VK_NULL_HANDLE;
+        VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
+        VkSemaphore ImageAvailableSemaphore = VK_NULL_HANDLE;
+        VkSemaphore RenderFinishedSemaphore = VK_NULL_HANDLE;
+        uint64 SubmittedTimelineValue = 0;
+    };
+
+    struct FRHIJob
+    {
+        TUniquePtr<FRHICommandPacket> Packet;
+        bool bPresent = false;
+        uint64 FrameNumber = 0;
+    };
+
+    bool CreateInstance(void* SDLWindow);
+    bool PickPhysicalDevice(VkSurfaceKHR TestSurface);
+    bool CreateLogicalDevice();
+    bool CreateBindlessResources();
+    bool CreateFrameSyncObjects();
+    void StartRHIThread();
+    void StopRHIThread();
+    void RHIThreadLoop();
+    void ExecuteJob_RHIThread(FRHIJob& Job);
+    void RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet);
+    void ImmediateSubmit(const std::function<void(VkCommandBuffer)>& RecordFn);
+
+    FRHIDeviceCapabilities Capabilities;
+    TSharedPtr<FVulkanViewport> Viewport;
+    FFrameSync FrameSyncs[GMaxFramesInFlight]{};
+    VkSemaphore TimelineSemaphore = VK_NULL_HANDLE;
+    VkCommandPool UploadCommandPool = VK_NULL_HANDLE;
+    std::mutex UploadMutex;
+
+    std::atomic<uint64> NextTimelineValue{ 1 };
+    std::atomic<uint64> CompletedFrames{ 0 };
+    std::atomic<uint32> NextBindlessTextureSlot{ 0 };
+    std::atomic<uint32> NextBindlessSamplerSlot{ 0 };
+
+    std::mutex DeletionMutex;
+    TArray<FDeferredDeletionEntry> DeletionQueue;
+
+    // RHI Thread state
+    bool bUseRHIThread = true;
+    std::atomic<bool> bStoppingRHI{ false };
+    std::atomic<uint32> RHIThreadIdHash{ 0 };
+    std::thread RHIThread;
+    std::mutex JobMutex;
+    std::condition_variable JobCv;
+    std::condition_variable FlushCv;
+    std::queue<FRHIJob> JobQueue;
+    std::atomic<uint64> InFlightJobs{ 0 };
+};
