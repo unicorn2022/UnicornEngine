@@ -1,0 +1,107 @@
+// ============================================================================
+// Camera-Facing Soft Additive Particle Billboard Renderer
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FParticlePC
+{
+    uint ParticleBufIdx;
+    uint UniformBufIdx;
+    uint DepthTexIdx;
+    uint NearestSamplerIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FParticlePC> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+struct FVSOutput
+{
+    float4 Position    : SV_POSITION;
+    float2 UV          : TEXCOORD0;
+    float3 Color       : TEXCOORD1;
+    float  Alpha       : TEXCOORD2;
+    float  LinearDepth : TEXCOORD3;
+};
+
+FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
+{
+    FVSOutput Out;
+    RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    RWByteAddressBuffer Particles = BindlessBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
+
+    float4x4 ViewProj = LoadMat4(UBO, 0u);
+    float4 RightDt    = asfloat(UBO.Load4(144u));
+    float4 UpEmit     = asfloat(UBO.Load4(160u));
+    float SizeScale   = asfloat(UBO.Load(188u));
+    float EmitScale   = UpEmit.w;
+
+    uint ByteOff = InstanceID * 64u;
+    float4 PosAndSize = asfloat(Particles.Load4(ByteOff + 0u));
+    float4 VelAndAge  = asfloat(Particles.Load4(ByteOff + 16u));
+    float4 ColAndA    = asfloat(Particles.Load4(ByteOff + 32u));
+    float4 LifeSeed   = asfloat(Particles.Load4(ByteOff + 48u));
+
+    float LifeRatio = saturate(VelAndAge.w / max(LifeSeed.x, 0.5));
+    float LifeFade  = smoothstep(0.0, 0.14, LifeRatio) * smoothstep(1.0, 0.72, LifeRatio);
+
+    static const float2 QuadOffsets[6] = {
+        float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
+        float2(-1.0, -1.0), float2( 1.0,  1.0), float2(-1.0,  1.0)
+    };
+    float2 Corner = QuadOffsets[VertexID % 6u];
+    float Radius = PosAndSize.w * SizeScale * (0.65 + 0.55 * sin(LifeRatio * PI));
+
+    float3 WorldPos = PosAndSize.xyz + (RightDt.xyz * Corner.x + UpEmit.xyz * Corner.y) * Radius;
+    float4 ClipPos  = mul(ViewProj, float4(WorldPos, 1.0));
+
+    Out.Position    = ClipPos;
+    Out.UV          = Corner;
+    Out.Color       = ColAndA.rgb * EmitScale;
+    Out.Alpha       = ColAndA.w * LifeFade;
+    Out.LinearDepth = max(ClipPos.w, 1e-3);
+    return Out;
+}
+
+float4 MainPS(FVSOutput Input) : SV_TARGET0
+{
+    float DistSq = dot(Input.UV, Input.UV);
+    if (DistSq > 1.0)
+    {
+        discard;
+    }
+
+    RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    uint ViewportW   = UBO.Load(220u);
+    float ViewportH  = asfloat(UBO.Load(224u));
+    float SoftFadeCm = asfloat(UBO.Load(204u));
+    float NearZ      = asfloat(UBO.Load(232u));
+
+    float2 ScreenUV = Input.Position.xy / max(float2(float(ViewportW), ViewportH), float2(1.0, 1.0));
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+    float SceneDepthRaw = BindlessTextures[NonUniformResourceIndex(PC.DepthTexIdx)].SampleLevel(NearSamp, ScreenUV, 0).r;
+    float SceneLinearDepth = (SceneDepthRaw > 1e-6) ? (NearZ / SceneDepthRaw) : 1e7;
+
+    if (Input.LinearDepth > SceneLinearDepth)
+    {
+        discard;
+    }
+
+    float SoftFade = saturate((SceneLinearDepth - Input.LinearDepth) / max(SoftFadeCm, 1.0));
+    float Glow = exp(-DistSq * 4.5) * (1.0 - DistSq);
+    float3 FinalRGB = Input.Color * (Input.Alpha * Glow * SoftFade);
+    return float4(FinalRGB, 1.0);
+}

@@ -12,6 +12,8 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !SSGIPass.Initialize(RHI) ||
         !DDGIPass.Initialize(RHI) ||
         !LightingCompositePass.Initialize(RHI) ||
+        !SkyAndCloudPass.Initialize(RHI) ||
+        !ParticleAndBillboardPass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
     {
@@ -65,7 +67,7 @@ void FRenderPipeline::EnsureCompositeHistory(uint32 W, uint32 H)
     D.Depth = 1;
     D.MipLevels = 1;
     D.Format = EPixelFormat::R16G16B16A16_SFLOAT;
-    D.Usage = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
+    D.Usage = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled | ETextureUsageFlags::RenderTarget;
     for (uint32 i = 0; i < 2; ++i)
     {
         D.DebugName = FString("CompositeHDR_History_") + std::to_string(i);
@@ -80,6 +82,8 @@ void FRenderPipeline::Shutdown()
     ResetHistoryResources();
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
+    ParticleAndBillboardPass.Shutdown();
+    SkyAndCloudPass.Shutdown();
     LightingCompositePass.Shutdown();
     DDGIPass.Shutdown();
     SSGIPass.Shutdown();
@@ -117,9 +121,9 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("DeferredLighting",     LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
     AddStage("GlobalIllumination",   LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  "HybridGIPass",                  { "HybridGIPass", "SSGIPass", "DDGIPass" });
     AddStage("LightingComposite",    LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  "LightingCompositePass",         { "LightingCompositePass" });
-    AddStage("SkyAndCloud",          LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  "NullRenderPass",               {});
+    AddStage("SkyAndCloud",          LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",         LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  "NullRenderPass",               {});
-    AddStage("ParticleAndBillboard", LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  "NullRenderPass",               {});
+    AddStage("ParticleAndBillboard", LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
     AddStage("PostProcess",          LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  "ToneMappingPass",              { "ToneMappingPass" });
 }
 
@@ -135,9 +139,9 @@ void FRenderPipeline::ResetDefaultGraph()
         { "DeferredLighting",     { "ClusteredDeferredLightingPass", 830.0f, 130.0f } },
         { "GlobalIllumination",   { "HybridGIPass",                  830.0f, 340.0f } },
         { "LightingComposite",    { "LightingCompositePass",        1110.0f, 190.0f } },
-        { "SkyAndCloud",          { "NullRenderPass",               1360.0f, 140.0f } },
+        { "SkyAndCloud",          { "SkyAndCloudPass",              1360.0f, 140.0f } },
         { "Translucency",         { "NullRenderPass",               1360.0f, 290.0f } },
-        { "ParticleAndBillboard", { "NullRenderPass",               1360.0f, 440.0f } },
+        { "ParticleAndBillboard", { "ParticleAndBillboardPass",     1360.0f, 440.0f } },
         { "PostProcess",          { "ToneMappingPass",              1620.0f, 200.0f } }
     };
 }
@@ -163,6 +167,8 @@ const FRenderPass* FRenderPipeline::GetPassByTypeName(const FString& StageId, co
     if (TypeName == "DDGIPass")                      return &DDGIPass;
     if (TypeName == "HybridGIPass")                  return &HybridGIPass;
     if (TypeName == "LightingCompositePass")         return &LightingCompositePass;
+    if (TypeName == "SkyAndCloudPass")               return &SkyAndCloudPass;
+    if (TypeName == "ParticleAndBillboardPass")      return &ParticleAndBillboardPass;
     if (TypeName == "ToneMappingPass")               return &ToneMapPass;
 
     const auto It = NullPasses.find(StageId);
@@ -195,12 +201,16 @@ void FRenderPipeline::BuildFrame(
     const FString LitImpl  = GraphAsset.GetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
     const FString GIImpl   = GraphAsset.GetStageImpl("GlobalIllumination", "HybridGIPass");
     const FString CompImpl = GraphAsset.GetStageImpl("LightingComposite", "LightingCompositePass");
+    const FString SkyImpl  = GraphAsset.GetStageImpl("SkyAndCloud", "SkyAndCloudPass");
+    const FString PartImpl = GraphAsset.GetStageImpl("ParticleAndBillboard", "ParticleAndBillboardPass");
     const FString PPImpl   = GraphAsset.GetStageImpl("PostProcess", "ToneMappingPass");
 
     const bool bUseGPUDriven = (VisImpl != "ForwardVisibilityPass") && GPUScene.IsValid();
     const bool bUseShadow    = (ShdImpl == "CascadedShadowPass");
     const bool bUseClustered = (LitImpl != "StandardDeferredLightingPass");
     const bool bUseComposite = (CompImpl == "LightingCompositePass");
+    const bool bUseSkyCloud  = (SkyImpl == "SkyAndCloudPass");
+    const bool bUseParticles = (PartImpl == "ParticleAndBillboardPass");
     const bool bUseToneMap   = (PPImpl == "ToneMappingPass");
 
     EGIBlendMode GIMode = EGIBlendMode::Off;
@@ -274,6 +284,18 @@ void FRenderPipeline::BuildFrame(
         FinalHDR = CurrCompositeH;
     }
 
+    FRDGTextureHandle SkyCloudHDR;
+    if (bUseSkyCloud)
+    {
+        SkyCloudHDR = SkyAndCloudPass.AddToRDG(Builder, FinalHDR, GBuffer.SceneDepth, Scene, View, FrameIndex);
+        FinalHDR = SkyCloudHDR;
+    }
+
+    if (bUseParticles)
+    {
+        ParticleAndBillboardPass.AddToRDG(Builder, FinalHDR, GBuffer.SceneDepth, Scene, View, FrameIndex);
+    }
+
     // Pin inspection routing (when user clicks an output pin in the Render Graph Editor)
     if (!InspectPinName.empty())
     {
@@ -330,6 +352,16 @@ void FRenderPipeline::BuildFrame(
             Mode = EPinInspectMode::HDRACES;
         }
         else if (InspectPinName == "CompositeHDR")
+        {
+            Src = CurrCompositeH.IsValid() ? CurrCompositeH : DirectHDR;
+            Mode = EPinInspectMode::HDRACES;
+        }
+        else if (InspectPinName == "SkyAndCloudHDR" && SkyCloudHDR.IsValid())
+        {
+            Src = SkyCloudHDR;
+            Mode = EPinInspectMode::HDRACES;
+        }
+        else if (InspectPinName == "ParticleHDR")
         {
             Src = FinalHDR;
             Mode = EPinInspectMode::HDRACES;
@@ -436,6 +468,16 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
             else if (S.ImplTypeName == "LightingCompositePass")
             {
                 S.GpuTimeMs = RHI.GetPassGpuTimeMs("LightingCompositePass");
+            }
+            else if (S.ImplTypeName == "SkyAndCloudPass")
+            {
+                S.GpuTimeMs = RHI.GetPassGpuTimeMs("SkyAndCloudPass");
+            }
+            else if (S.ImplTypeName == "ParticleAndBillboardPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("Particle_Simulate") +
+                    RHI.GetPassGpuTimeMs("Particle_RenderBillboards");
             }
             else if (S.ImplTypeName == "ToneMappingPass")
             {

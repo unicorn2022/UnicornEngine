@@ -9,9 +9,9 @@
     "DeferredLighting":     { "Impl": "ClusteredDeferredLightingPass", "Pos": [830, 130] },
     "GlobalIllumination":   { "Impl": "HybridGIPass",                  "Pos": [830, 340] },
     "LightingComposite":    { "Impl": "LightingCompositePass",         "Pos": [1110, 190] },
-    "SkyAndCloud":          { "Impl": "NullRenderPass",                "Pos": [1360, 140] },
+    "SkyAndCloud":          { "Impl": "SkyAndCloudPass",               "Pos": [1360, 140] },
     "Translucency":         { "Impl": "NullRenderPass",                "Pos": [1360, 290] },
-    "ParticleAndBillboard": { "Impl": "NullRenderPass",                "Pos": [1360, 440] },
+    "ParticleAndBillboard": { "Impl": "ParticleAndBillboardPass",      "Pos": [1360, 440] },
     "PostProcess":          { "Impl": "ToneMappingPass",               "Pos": [1620, 200] }
   }
 }

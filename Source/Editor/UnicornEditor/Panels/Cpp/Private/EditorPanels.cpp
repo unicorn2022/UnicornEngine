@@ -1115,6 +1115,27 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             ImGui::SliderFloat("点光源全局倍率", &World.PointLightIntensityScale, 0.0f, 4.0f);
             ImGui::TextDisabled("当前活跃点光源: %zu", World.Scene.PointLights.size());
         }
+
+        if (ImGui::CollapsingHeader("大气与体积云 (Sky & Cloud)", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::SliderFloat("云量覆盖率", &Pipeline.SkyAndCloudPass.CloudCoverage, 0.0f, 1.0f);
+            ImGui::SliderFloat("云层密度", &Pipeline.SkyAndCloudPass.CloudDensity, 0.0f, 2.5f);
+            ImGui::SliderFloat("风速", &Pipeline.SkyAndCloudPass.WindSpeed, 0.0f, 6.0f);
+            ImGui::SliderFloat("空气透视雾浓度", &Pipeline.SkyAndCloudPass.AerialFogDensity, 0.0f, 0.0005f, "%.6f");
+        }
+
+        if (ImGui::CollapsingHeader("GPU 粒子与公告牌 (Particles)", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            int PartCount = static_cast<int>(Pipeline.ParticleAndBillboardPass.ActiveParticleCount);
+            if (ImGui::SliderInt("活跃粒子数", &PartCount, 0, static_cast<int>(FParticleAndBillboardPass::MaxParticles)))
+            {
+                Pipeline.ParticleAndBillboardPass.ActiveParticleCount = static_cast<uint32>(PartCount);
+            }
+            ImGui::SliderFloat("发光强度", &Pipeline.ParticleAndBillboardPass.EmissionScale, 0.0f, 6.0f);
+            ImGui::SliderFloat("粒子尺寸倍率", &Pipeline.ParticleAndBillboardPass.ParticleSizeScale, 0.2f, 4.0f);
+            ImGui::SliderFloat("模拟速度", &Pipeline.ParticleAndBillboardPass.SimulationSpeed, 0.0f, 4.0f);
+            ImGui::SliderFloat("软粒子淡出 (cm)", &Pipeline.ParticleAndBillboardPass.SoftFadeCm, 2.0f, 150.0f);
+        }
     }
     else if (Node->Type == ESceneNodeType::Folder)
     {

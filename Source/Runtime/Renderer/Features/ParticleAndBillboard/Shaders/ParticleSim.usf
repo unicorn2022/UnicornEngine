@@ -1,0 +1,117 @@
+// ============================================================================
+// GPU Particle Compute Simulation (Ambient Dust Motes & Warm Embers)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FParticlePC
+{
+    uint ParticleBufIdx;
+    uint UniformBufIdx;
+    uint DepthTexIdx;
+    uint NearestSamplerIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FParticlePC> PC;
+
+float Hash11(uint N)
+{
+    N = (N << 13u) ^ N;
+    N = N * (N * N * 15731u + 789221u) + 1376312589u;
+    return float(N & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+void RespawnParticle(
+    RWByteAddressBuffer Buf,
+    uint ByteOff,
+    uint Idx,
+    uint Salt,
+    float3 BMin,
+    float3 BMax,
+    bool bRandomAge)
+{
+    uint S0 = Idx * 747796405u + Salt * 2891336453u + 1u;
+    float RX = Hash11(S0 + 11u);
+    float RY = Hash11(S0 + 37u);
+    float RZ = Hash11(S0 + 73u);
+    float RLife = Hash11(S0 + 101u);
+    float RSize = Hash11(S0 + 149u);
+    float RCol  = Hash11(S0 + 197u);
+    float RSpd  = Hash11(S0 + 251u);
+
+    float3 Pos = lerp(BMin, BMax, float3(RX, RY, RZ));
+    float Life = lerp(4.5, 11.0, RLife);
+    float Age  = bRandomAge ? (Life * Hash11(S0 + 313u)) : 0.0;
+    bool bEmber = (RCol > 0.65);
+
+    float Size = bEmber ? lerp(2.2, 4.5, RSize) : lerp(1.6, 3.8, RSize);
+    float3 Vel = float3(
+        lerp(-14.0, 14.0, Hash11(S0 + 401u)),
+        lerp(-14.0, 14.0, Hash11(S0 + 461u)),
+        bEmber ? lerp(24.0, 52.0, RSpd) : lerp(6.0, 18.0, RSpd));
+
+    float3 Color = bEmber
+        ? lerp(float3(1.0, 0.42, 0.12), float3(1.0, 0.80, 0.30), Hash11(S0 + 521u))
+        : lerp(float3(0.75, 0.88, 1.0), float3(1.0, 0.94, 0.78), Hash11(S0 + 601u));
+    float Alpha = bEmber ? 0.95 : 0.42;
+
+    Buf.Store4(ByteOff + 0u,  asuint(float4(Pos, Size)));
+    Buf.Store4(ByteOff + 16u, asuint(float4(Vel, Age)));
+    Buf.Store4(ByteOff + 32u, asuint(float4(Color, Alpha)));
+    Buf.Store4(ByteOff + 48u, asuint(float4(Life, float(Idx) * 1.37, Hash11(S0 + 701u) * 6.28318, bEmber ? 1.0 : 0.0)));
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    uint4 Params = UBO.Load4(208u); // x=ActiveCount, y=MaxParticles, z=bResetInit, w=ViewportW
+    uint ActiveCount = Params.x;
+    uint Idx = DTid.x;
+    if (Idx >= ActiveCount)
+    {
+        return;
+    }
+
+    float TimeSec  = asfloat(UBO.Load(140u));
+    float DeltaSec = asfloat(UBO.Load(156u));
+    float3 BMin    = asfloat(UBO.Load4(176u)).xyz;
+    float3 BMax    = asfloat(UBO.Load4(192u)).xyz;
+    float SimSpeed = asfloat(UBO.Load(228u));
+
+    RWByteAddressBuffer Particles = BindlessBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
+    uint ByteOff = Idx * 64u;
+
+    if (Params.z != 0u)
+    {
+        RespawnParticle(Particles, ByteOff, Idx, 1u, BMin, BMax, true);
+        return;
+    }
+
+    float4 PosAndSize = asfloat(Particles.Load4(ByteOff + 0u));
+    float4 VelAndAge  = asfloat(Particles.Load4(ByteOff + 16u));
+    float4 LifeSeed   = asfloat(Particles.Load4(ByteOff + 48u));
+
+    float Dt = DeltaSec * SimSpeed;
+    float Age = VelAndAge.w + Dt;
+    float Life = max(LifeSeed.x, 0.5);
+
+    if (Age >= Life || PosAndSize.z > BMax.z + 120.0)
+    {
+        uint Salt = uint(TimeSec * 60.0) + 17u;
+        RespawnParticle(Particles, ByteOff, Idx, Salt, BMin, BMax, false);
+        return;
+    }
+
+    float Phase = LifeSeed.z + TimeSec * 1.1;
+    float3 Turb = float3(
+        sin(Phase + PosAndSize.y * 0.015),
+        cos(Phase * 0.87 + PosAndSize.x * 0.015),
+        sin(Phase * 0.65) * 0.35) * 16.0;
+
+    PosAndSize.xyz += (VelAndAge.xyz + Turb) * Dt;
+    VelAndAge.w = Age;
+
+    Particles.Store4(ByteOff + 0u,  asuint(PosAndSize));
+    Particles.Store4(ByteOff + 16u, asuint(VelAndAge));
+}

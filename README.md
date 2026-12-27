@@ -12,21 +12,47 @@
 
 ## 核心特性
 
-- **三线程渲染架构**：`GameThread` / `RenderThread` / `RHIThread` 流水线并行 + 帧背压与安全延迟销毁
-- **Vulkan 1.3+ 现代化 RHI**：Dynamic Rendering、Synchronization2、Timeline Semaphores、Bindless `Set 0`、BDA、VMA
-- **双语言 Shader 系统**：`HLSL`（`.usf`/`.ush` + DXC 主力）与 `Slang`（`.slang` 一等扩展）双兼容，统一产出 SPIR-V 与 `SPIRV-Cross` 反射
-- **两阶段 2×2 渲染管线**：Visibility（Forward / GPU-Driven）+ Deferred Shading（Standard / Cluster-Based）
-- **全局光照与特效**：SSGI / DDGI（无硬光追自动降级 Probe Cubemap / Sky fallback）、粒子、Billboard、贴花、半透明、大气与体积云、植被、骨骼动画
-- **双模式与中文化**：Editor Mode / Game Mode，除窗口标题 `UnicornEngine Editor` 外 UI 全面中文化
-- **Falcor 风格可视化特效图**：固定全阶段拓扑 + 右键热切换阶段实现 / 空实现置灰直通 + `Ctrl + 鼠标悬停` 资源/显存详情浮窗
+- **三线程渲染架构**：`GameThread` / `RenderThread` / `RHIThread` 流水线并行 + 帧槽位背压、RHIThread 同步 `UpdateBuffer`、跨帧独立瞬态显存池与安全延迟销毁
+- **Vulkan 1.3+ 现代化 RHI**：Dynamic Rendering、Synchronization2、Timeline Semaphores、Bindless `Set 0`（槽位 GPU 完成回收）、BDA、VMA
+- **双语言 Shader 系统**：`HLSL`（`.usf`/`.ush` + DXC 主力）与 `Slang`（`.slang` 一等扩展）双兼容，统一产出 SPIR-V、反射与根目录 `cache/Shaders/` 磁盘缓存
+- **两阶段 2×2 渲染管线**：Visibility（`Forward` / `GPU-Driven Two-Pass Hi-Z` Meshlet 级剔除）+ Deferred Shading（`Standard` / `Clustered 16×9×24`）
+- **实时阴影系统**：4 级 CSM 级联阴影（`4096` 图集 + 级联混合 PCF）+ 按需分配的 `2048×2048` 局部点光源 360° 阴影图集（每盏光源独立开关，最多 8 盏同时投射阴影）
+- **全局光照（M5）**：半分辨率 **SSGI + SVGF** 时域/空域降噪、**DDGI Probe Volume**（`VK_KHR_ray_query` + 无硬光追自动降级 Probe Cubemap/Sky fallback）、**Hybrid** 近远场混合与 `LightingComposite`
+- **大气云与 GPU 粒子（M6-1）**：Rayleigh/Mie 物理大气散射 + 24 步 FBM 体积云光线步进与轻度空气透视雾；Compute Shader 驱动持久化 GPU 粒子（浮尘/火烬）+ 软粒子加法混合公告牌
+- **双模式与全面中文化**：`UnicornEngine Editor`（ImGui Docking + Windows Per-Monitor V2 高分屏原生缩放 + 中英切换）与独立 `UnicornGame` 模式
+- **Falcor 风格可视化特效图**：固定 11 阶段拓扑 + 右键热切换实现/空实现置灰直通 + `Ctrl + 鼠标悬停` 资源/显存详情浮窗 + 输出引脚点击预览
+- **场景图、3D Gizmo 与动画序列**：层级场景节点树（增删/复制/拖拽重挂父子）、每节点绑定 `FTransformComponent` 与视口 3D Gizmo（移动/旋转/缩放）、上下文属性检视器、可视化 **Sequencer 时间轴**（位置/旋转/缩放关键帧、线性/平滑/阶跃插值、拖拽改时、自动插帧、`.useq` 存取）
 
 ## 快速启动
 
-直接双击仓库根目录的 [StartUnicornEngine.bat](StartUnicornEngine.bat) 即可启动引擎（若尚未编译会自动尝试调用 VS/CMake 编译 `UnicornGame`）。也可在命令行透传参数：
+### 编辑器模式（推荐）
+直接双击根目录 [StartUnicornEditor.bat](StartUnicornEditor.bat) 一键启动中文编辑器（如未编译会自动调用 VS2022/CMake 构建 `UnicornEditorApp`）。
 
+### 游戏模式
+直接双击根目录 [StartUnicornEngine.bat](StartUnicornEngine.bat) 启动独立游戏运行模式。
+
+### 常用命令行参数
 ```bat
-StartUnicornEngine.bat --model path\to\scene.obj
+StartUnicornEditor.bat --model path\to\scene.gltf --visibility gpudriven --lighting clustered --gi hybrid --lights 16 --point-shadows 2 --play-sequence
 ```
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--model <path>` | 指定加载的模型（默认自动加载 `Content/Samples/Sponza/Sponza.gltf`） |
+| `--visibility <forward\|gpudriven>` | 覆盖可见性阶段实现 |
+| `--lighting <standard\|clustered>` | 覆盖延迟光照阶段实现 |
+| `--gi <off\|ssgi\|ddgi\|hybrid>` | 覆盖全局光照模式 |
+| `--lights <0..1024>` | 设置动态点光源数量（默认 16） |
+| `--point-shadows <0..8>` | 启动时开启指定数量点光源的 360° 阴影 |
+| `--play-sequence` | 启动时自动播放 Transform 动画序列 |
+| `--smoke-frames <N>` | 隐藏窗口无头冒烟测试 N 帧并退出 |
+
+### 编辑器常用快捷键
+- **视口漫游**：按住鼠标 **右键 + `W/A/S/D/Q/E`**（`Shift` 加速）
+- **Gizmo 模式**：`W` 移动 / `E` 旋转 / `R` 缩放（非右键漫游状态下）
+- **动画序列**：`K` 在当前时间点为选中节点插入/更新 Transform 关键帧
+- **特效图编辑器**：**右键**阶段节点切换实现/空实现；**`Ctrl + 悬停`** 查看输入/输出/私有资源与 RAM/VRAM 占用；**点击青色圆点**在主视口预览中间纹理
+- **游戏模式快捷切换**：`1~4` 切换 2×2 可见性/光照组合，`5~8` 切换 GI 模式，`L` 开关点光源
 
 ## 文档
 
@@ -34,6 +60,11 @@ StartUnicornEngine.bat --model path\to\scene.obj
 
 ## 当前进度
 
-- ✅ **Milestone 1**：CMake 工程骨架、`Core` 模块（UE 左手 Z-Up 1cm 数学/日志/TaskGraph/中文本地化）、`RHI`、`VulkanRHI` 1.3、`RenderCore` 三线程与 DXC/Slang 双后端、旋转纹理立方体实测（Validation Errors = 0）
-- ✅ **Milestone 2**：`FRDGBuilder` 渲染依赖图（自动 Barrier、死 Pass 裁剪、瞬态显存池、固定阶段特效图与 `Default.ugraph`）、`AssetCore`（Assimp OBJ/FBX/glTF/Collada 导入、UE 左手 Z-Up 1cm 转换、meshoptimizer LOD/Meshlet、`.uasset` 二进制缓存）、`Renderer`（`ForwardVisibilityPass` + `StandardDeferredLightingPass` + `ToneMappingPass` ACES 延迟管线，30 帧冒烟实测 瞬态显存峰值 24.61 MB / Validation Errors = 0）
-- ✅ **Milestone 3**：RHI Compute/Bindless/Indirect 扩展、`FGPUScene` + GPU-Driven Two-Pass Hi-Z 可见性与 `VisibilityResolve`、CSM 4 级级联阴影（`2048×2048` 图集 + 3×3 PCF）、`ClusteredDeferredLighting`（`16×9×24 = 3,456` 簇、最多 1,024 动态点光源），全部 4 种 2×2 正交组合实测通过（128 光源 + 45 GPU 实例，瞬态显存峰值 40.61 MB / Validation Errors = 0）
+- ✅ **Milestone 1**：CMake 工程骨架、`Core` 模块（UE 左手 Z-Up 1cm 数学/日志/TaskGraph/中文本地化）、`RHI`、`VulkanRHI` 1.3、`RenderCore` 三线程与 DXC/Slang 双后端（Validation Errors = 0）
+- ✅ **Milestone 2**：`FRDGBuilder` 渲染依赖图（自动 Barrier、死 Pass 裁剪、瞬态显存池、固定阶段特效图与 `Default.ugraph`）、`AssetCore`（Assimp OBJ/FBX/glTF/Collada 导入、meshoptimizer LOD/Meshlet、分模型 `.uasset` 缓存至 `cache/Assets/`）、`ForwardVisibilityPass` + `StandardDeferredLightingPass` + `ToneMappingPass` ACES 管线
+- ✅ **Milestone 3**：RHI Compute/Bindless/Indirect 扩展、`FGPUScene` + GPU-Driven Two-Pass Hi-Z Meshlet 级剔除与 `VisibilityResolve`、CSM 4 级级联阴影（`4096` 图集）、`ClusteredDeferredLighting`（`16×9×24` 簇、最多 1,024 动态点光源），2×2 正交管线全组合验证通过
+- ✅ **Milestone 4**：`UGameEngine` / `UEditorEngine` 双模式架构、全中文 ImGui Docking 编辑器（Per-Monitor V2 DPI 原生缩放）、Falcor 风格固定拓扑特效图编辑器、内存与 GPU 剖析器及 PIE 零污染运行
+- ✅ **Milestone 5**：半分辨率 `SSGI + SVGF`、`DDGI Probe Volume`（含 GTX 1650 等无硬光追设备降级）、`HybridGI` 混合与 `LightingComposite` 合成；修复三线程 CPU-GPU 缓冲竞态与跨帧瞬态池重叠闪烁
+- ✅ **编辑器场景图与动画序列**：层级场景大纲、每节点 `FTransformComponent` 与 3D Gizmo、上下文属性检视器、任意光源独立阴影开关、可视化 `SSequencerPanel` 关键帧时间轴（默认点光源全烘焙为无缝循环轨道）
+- ✅ **Milestone 6-1**：`FSkyAndCloudPass`（Rayleigh/Mie 物理大气散射 + 24 步 FBM 体积云光线步进 + 空气透视雾）与 `FParticleAndBillboardPass`（Compute 驱动持久化 GPU 粒子 + 软粒子加法混合公告牌）
+- 🚧 **Milestone 6 后续规划**：延迟贴花（Deferred Decal）、半透明（Sorted Forward / WBOIT）、骨骼动画 Compute Skinning、植被风场/SSS、TAA/Bloom 后处理增强

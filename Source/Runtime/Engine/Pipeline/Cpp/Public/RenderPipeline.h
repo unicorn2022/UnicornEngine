@@ -13,6 +13,8 @@
 #include "DDGIPass.h"
 #include "HybridGIPass.h"
 #include "LightingCompositePass.h"
+#include "SkyAndCloudPass.h"
+#include "ParticleAndBillboardPass.h"
 
 struct FStageRuntimeStats
 {
@@ -67,6 +69,8 @@ public:
     FDDGIPass DDGIPass;
     FHybridGIPass HybridGIPass;
     FLightingCompositePass LightingCompositePass;
+    FSkyAndCloudPass SkyAndCloudPass;
+    FParticleAndBillboardPass ParticleAndBillboardPass;
     FToneMappingPass ToneMapPass;
     FPinInspectPass PinInspectPass;
 

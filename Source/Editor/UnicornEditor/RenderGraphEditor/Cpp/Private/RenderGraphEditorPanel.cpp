@@ -49,6 +49,8 @@ namespace
         if (StageId == "DeferredLighting")    return IM_COL32(168, 92, 48, 255);
         if (StageId == "GlobalIllumination")  return IM_COL32(44, 146, 128, 255);
         if (StageId == "LightingComposite")   return IM_COL32(72, 134, 88, 255);
+        if (StageId == "SkyAndCloud")         return IM_COL32(58, 128, 198, 255);
+        if (StageId == "ParticleAndBillboard")return IM_COL32(192, 118, 52, 255);
         if (StageId == "PostProcess")         return IM_COL32(118, 74, 158, 255);
         return IM_COL32(62, 122, 108, 255);
     }
@@ -66,6 +68,8 @@ namespace
         if (PinName == "GIIrradiance")   return EPinInspectMode::HDRACES;
         if (PinName == "DDGIAtlas")      return EPinInspectMode::HDRACES;
         if (PinName == "CompositeHDR")   return EPinInspectMode::HDRACES;
+        if (PinName == "SkyAndCloudHDR") return EPinInspectMode::HDRACES;
+        if (PinName == "ParticleHDR")    return EPinInspectMode::HDRACES;
         return EPinInspectMode::RawPassthrough;
     }
 
@@ -76,7 +80,8 @@ namespace
                PinName == "ShadowAtlas" || PinName == "SceneColorHDR" ||
                PinName == "SSGIIrradiance" || PinName == "DDGIIrradiance" ||
                PinName == "GIIrradiance" || PinName == "DDGIAtlas" ||
-               PinName == "CompositeHDR";
+               PinName == "CompositeHDR" || PinName == "SkyAndCloudHDR" ||
+               PinName == "ParticleHDR";
     }
 
     void DrawDashedRect(ImDrawList* DL, ImVec2 P0, ImVec2 P1, ImU32 Color, float Rounding, float Thickness, float DashLen = 7.0f)
