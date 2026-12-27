@@ -1,4 +1,5 @@
 #include "ShaderCompiler.h"
+#include "Misc/Paths.h"
 
 #include <windows.h>
 #include <wrl/client.h>
@@ -56,6 +57,244 @@ namespace
         FString Ext = std::filesystem::path(Utf8ToWide(Path)).extension().string();
         std::transform(Ext.begin(), Ext.end(), Ext.begin(), [](unsigned char C) { return static_cast<char>(std::tolower(C)); });
         return Ext;
+    }
+
+    // ------------------------------------------------------------------------
+    // Persistent Shader Disk Cache (cache/Shaders/*.ushader)
+    // ------------------------------------------------------------------------
+    constexpr uint32 GShaderCacheMagic = 0x55534843u; // 'USHC'
+    constexpr uint32 GShaderCacheVersion = 1u;
+
+    uint64 HashFNV1a64(const void* Data, size_t Size, uint64 Seed = 14695981039346656037ull)
+    {
+        const uint8* Bytes = static_cast<const uint8*>(Data);
+        uint64 H = Seed;
+        for (size_t i = 0; i < Size; ++i)
+        {
+            H ^= static_cast<uint64>(Bytes[i]);
+            H *= 1099511628211ull;
+        }
+        return H;
+    }
+
+    uint64 HashString64(const FString& S, uint64 Seed = 14695981039346656037ull)
+    {
+        return HashFNV1a64(S.data(), S.size(), Seed);
+    }
+
+    bool HashFileContents64(const FString& PhysicalPath, uint64& OutHash)
+    {
+        const FString Text = ReadTextFileUtf8(PhysicalPath);
+        if (Text.empty() && !std::filesystem::exists(std::filesystem::path(Utf8ToWide(PhysicalPath))))
+        {
+            return false;
+        }
+        OutHash = HashString64(Text);
+        return true;
+    }
+
+    FString ComputeShaderCachePath(const FShaderCompileRequest& Request)
+    {
+        uint64 Key = HashString64(Request.VirtualPath);
+        Key = HashFNV1a64("\0", 1, Key);
+        Key = HashString64(Request.EntryPoint, Key);
+        const uint8 FreqByte = static_cast<uint8>(Request.Frequency);
+        const uint8 DbgByte = Request.bGenerateDebugInfo ? 1u : 0u;
+        Key = HashFNV1a64(&FreqByte, 1, Key);
+        Key = HashFNV1a64(&DbgByte, 1, Key);
+        Key = HashFNV1a64(&GShaderCacheVersion, sizeof(GShaderCacheVersion), Key);
+
+        TArray<FShaderDefine> SortedDefines = Request.Defines;
+        std::sort(SortedDefines.begin(), SortedDefines.end(), [](const FShaderDefine& A, const FShaderDefine& B) {
+            return (A.Name != B.Name) ? (A.Name < B.Name) : (A.Value < B.Value);
+        });
+        for (const auto& D : SortedDefines)
+        {
+            Key = HashString64(D.Name, Key);
+            Key = HashFNV1a64("=", 1, Key);
+            Key = HashString64(D.Value, Key);
+            Key = HashFNV1a64(";", 1, Key);
+        }
+
+        FString Stem = std::filesystem::path(Utf8ToWide(Request.VirtualPath)).stem().string();
+        for (char& C : Stem)
+        {
+            if (!std::isalnum(static_cast<unsigned char>(C)) && C != '_' && C != '-') C = '_';
+        }
+        char Hex[17]{};
+        std::snprintf(Hex, sizeof(Hex), "%016llx", static_cast<unsigned long long>(Key));
+        return FPaths::ShaderCacheDir() + "/" + Stem + "_" + Request.EntryPoint + "_" + Hex + ".ushader";
+    }
+
+    template<typename T>
+    bool WriteCachePOD(std::ofstream& Out, const T& Val)
+    {
+        Out.write(reinterpret_cast<const char*>(&Val), sizeof(T));
+        return Out.good();
+    }
+
+    template<typename T>
+    bool ReadCachePOD(std::ifstream& In, T& Val)
+    {
+        In.read(reinterpret_cast<char*>(&Val), sizeof(T));
+        return In.good();
+    }
+
+    bool WriteCacheString(std::ofstream& Out, const FString& S)
+    {
+        const uint32 Len = static_cast<uint32>(S.size());
+        if (!WriteCachePOD(Out, Len)) return false;
+        if (Len > 0) Out.write(S.data(), Len);
+        return Out.good();
+    }
+
+    bool ReadCacheString(std::ifstream& In, FString& S)
+    {
+        uint32 Len = 0;
+        if (!ReadCachePOD(In, Len) || Len > 16u * 1024u * 1024u) return false;
+        S.resize(Len);
+        if (Len > 0) In.read(S.data(), Len);
+        return In.good();
+    }
+
+    bool TryLoadShaderCache(const FString& CachePath, FShaderCompileOutput& Out)
+    {
+        const std::filesystem::path FsPath(Utf8ToWide(CachePath));
+        if (!std::filesystem::exists(FsPath))
+        {
+            return false;
+        }
+        std::ifstream In(FsPath, std::ios::binary);
+        if (!In.is_open()) return false;
+
+        uint32 Magic = 0, Version = 0;
+        uint8 Lang = 0;
+        if (!ReadCachePOD(In, Magic) || Magic != GShaderCacheMagic ||
+            !ReadCachePOD(In, Version) || Version != GShaderCacheVersion ||
+            !ReadCachePOD(In, Lang))
+        {
+            return false;
+        }
+
+        uint32 DepCount = 0;
+        if (!ReadCachePOD(In, DepCount) || DepCount == 0 || DepCount > 1024)
+        {
+            return false;
+        }
+        TArray<FString> Deps;
+        Deps.reserve(DepCount);
+        for (uint32 i = 0; i < DepCount; ++i)
+        {
+            FString DepPath;
+            uint64 StoredHash = 0;
+            if (!ReadCacheString(In, DepPath) || !ReadCachePOD(In, StoredHash))
+            {
+                return false;
+            }
+            uint64 LiveHash = 0;
+            if (!HashFileContents64(DepPath, LiveHash) || LiveHash != StoredHash)
+            {
+                return false; // Dependency modified or removed -> invalidate cache
+            }
+            if (i > 0) Deps.push_back(std::move(DepPath));
+        }
+
+        uint32 SpirvSize = 0;
+        if (!ReadCachePOD(In, SpirvSize) || SpirvSize == 0 || (SpirvSize % 4) != 0 || SpirvSize > 64u * 1024u * 1024u)
+        {
+            return false;
+        }
+        TArray<uint8> Spirv(SpirvSize);
+        In.read(reinterpret_cast<char*>(Spirv.data()), SpirvSize);
+        if (!In.good()) return false;
+
+        FShaderReflectionData Refl;
+        uint32 BindingCount = 0;
+        if (!ReadCachePOD(In, Refl.PushConstantSizeBytes) ||
+            !ReadCachePOD(In, Refl.ThreadGroupSizeX) ||
+            !ReadCachePOD(In, Refl.ThreadGroupSizeY) ||
+            !ReadCachePOD(In, Refl.ThreadGroupSizeZ) ||
+            !ReadCachePOD(In, BindingCount) || BindingCount > 4096)
+        {
+            return false;
+        }
+        Refl.Bindings.resize(BindingCount);
+        for (uint32 i = 0; i < BindingCount; ++i)
+        {
+            auto& B = Refl.Bindings[i];
+            if (!ReadCachePOD(In, B.Set) || !ReadCachePOD(In, B.Binding) ||
+                !ReadCacheString(In, B.Name) || !ReadCacheString(In, B.TypeName))
+            {
+                return false;
+            }
+        }
+
+        Out.bSuccess = true;
+        Out.Language = static_cast<EShaderSourceLanguage>(Lang);
+        Out.SpirvBytes = std::move(Spirv);
+        Out.Reflection = std::move(Refl);
+        Out.IncludedPhysicalPaths = std::move(Deps);
+        return true;
+    }
+
+    void SaveShaderCache(const FString& CachePath, const FString& MainPhysicalPath, const FShaderCompileOutput& Compiled)
+    {
+        if (!Compiled.bSuccess || Compiled.SpirvBytes.empty()) return;
+        std::error_code Ec;
+        const std::filesystem::path FsPath(Utf8ToWide(CachePath));
+        std::filesystem::create_directories(FsPath.parent_path(), Ec);
+
+        // Deduplicate dependency files (main file first, then all included .ush headers)
+        TArray<FString> UniqueDeps;
+        UniqueDeps.push_back(MainPhysicalPath);
+        for (const auto& P : Compiled.IncludedPhysicalPaths)
+        {
+            if (std::find(UniqueDeps.begin(), UniqueDeps.end(), P) == UniqueDeps.end())
+            {
+                UniqueDeps.push_back(P);
+            }
+        }
+
+        TArray<std::pair<FString, uint64>> DepHashes;
+        DepHashes.reserve(UniqueDeps.size());
+        for (const auto& P : UniqueDeps)
+        {
+            uint64 H = 0;
+            if (!HashFileContents64(P, H)) return;
+            DepHashes.emplace_back(P, H);
+        }
+
+        std::ofstream Out(FsPath, std::ios::binary | std::ios::trunc);
+        if (!Out.is_open()) return;
+
+        const uint8 Lang = static_cast<uint8>(Compiled.Language);
+        const uint32 DepCount = static_cast<uint32>(DepHashes.size());
+        const uint32 SpirvSize = static_cast<uint32>(Compiled.SpirvBytes.size());
+        const uint32 BindingCount = static_cast<uint32>(Compiled.Reflection.Bindings.size());
+
+        WriteCachePOD(Out, GShaderCacheMagic);
+        WriteCachePOD(Out, GShaderCacheVersion);
+        WriteCachePOD(Out, Lang);
+        WriteCachePOD(Out, DepCount);
+        for (const auto& [P, H] : DepHashes)
+        {
+            WriteCacheString(Out, P);
+            WriteCachePOD(Out, H);
+        }
+        WriteCachePOD(Out, SpirvSize);
+        Out.write(reinterpret_cast<const char*>(Compiled.SpirvBytes.data()), SpirvSize);
+        WriteCachePOD(Out, Compiled.Reflection.PushConstantSizeBytes);
+        WriteCachePOD(Out, Compiled.Reflection.ThreadGroupSizeX);
+        WriteCachePOD(Out, Compiled.Reflection.ThreadGroupSizeY);
+        WriteCachePOD(Out, Compiled.Reflection.ThreadGroupSizeZ);
+        WriteCachePOD(Out, BindingCount);
+        for (const auto& B : Compiled.Reflection.Bindings)
+        {
+            WriteCachePOD(Out, B.Set);
+            WriteCachePOD(Out, B.Binding);
+            WriteCacheString(Out, B.Name);
+            WriteCacheString(Out, B.TypeName);
+        }
     }
 
     class FUnicornDxcIncludeHandler final : public IDxcIncludeHandler
@@ -456,6 +695,16 @@ FShaderCompileOutput FShaderCompilerManager::CompileShader(const FShaderCompileR
         return Out;
     }
 
+    const FString CachePath = ComputeShaderCachePath(Request);
+    if (TryLoadShaderCache(CachePath, Out))
+    {
+        UNICORN_LOG(LogShader, Display, "命中 Shader 缓存 [%s:%s] (%s -> SPIR-V %zu 字节, 绑定=%zu, PushConst=%uB)",
+            Request.VirtualPath.c_str(), Request.EntryPoint.c_str(),
+            (Out.Language == EShaderSourceLanguage::Slang) ? "Slang" : "HLSL/DXC",
+            Out.SpirvBytes.size(), Out.Reflection.Bindings.size(), Out.Reflection.PushConstantSizeBytes);
+        return Out;
+    }
+
     const FString Ext = GetLowerExtension(PhysicalPath);
     IShaderCompiler* Backend = (Ext == ".slang") ? SlangCompiler.get() : DxcCompiler.get();
 
@@ -469,8 +718,9 @@ FShaderCompileOutput FShaderCompilerManager::CompileShader(const FShaderCompileR
 
     // Unified reflection口径 via SPIRV-Cross regardless of HLSL or Slang source
     ReflectSpirv(Out.SpirvBytes, Out.Reflection);
+    SaveShaderCache(CachePath, PhysicalPath, Out);
 
-    UNICORN_LOG(LogShader, Display, "编译成功 [%s:%s] (%s -> SPIR-V %zu 字节, 绑定=%zu, PushConst=%uB)",
+    UNICORN_LOG(LogShader, Display, "编译成功并缓存 [%s:%s] (%s -> SPIR-V %zu 字节, 绑定=%zu, PushConst=%uB)",
         Request.VirtualPath.c_str(), Request.EntryPoint.c_str(),
         (Out.Language == EShaderSourceLanguage::Slang) ? "Slang" : "HLSL/DXC",
         Out.SpirvBytes.size(), Out.Reflection.Bindings.size(), Out.Reflection.PushConstantSizeBytes);

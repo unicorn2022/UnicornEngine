@@ -45,16 +45,18 @@ namespace
         }
 
         // Approximate slice bounding sphere in world space (LH Z-Up, cm)
+        const FVector CamForward = (RayDirs[0] + RayDirs[1] + RayDirs[2] + RayDirs[3]).GetSafeNormal();
         const float CamNear = std::max(1.0f, View.NearZ);
-        const float DN = (SplitNear - CamNear);
-        const float DF = (SplitFar - CamNear);
+        const float DN = std::max(0.0f, SplitNear - CamNear);
+        const float DF = std::max(0.0f, SplitFar - CamNear);
 
         FVector SlicePts[8];
         FVector Center = FVector::ZeroVector();
         for (int i = 0; i < 4; ++i)
         {
-            SlicePts[i]     = WorldNear[i] + RayDirs[i] * std::max(0.0f, DN);
-            SlicePts[i + 4] = WorldNear[i] + RayDirs[i] * std::max(0.0f, DF);
+            const float CosAngle = std::max(0.1f, FVector::DotProduct(RayDirs[i], CamForward));
+            SlicePts[i]     = WorldNear[i] + RayDirs[i] * (DN / CosAngle);
+            SlicePts[i + 4] = WorldNear[i] + RayDirs[i] * (DF / CosAngle);
             Center = Center + SlicePts[i] + SlicePts[i + 4];
         }
         Center = Center * (1.0f / 8.0f);
@@ -72,7 +74,8 @@ namespace
             : FVector::UpVector();
 
         // Texel snapping in light space to eliminate shadow swimming
-        const FMatrix LightViewRaw = FMatrix::LookAtLH(Center - Dir * (Radius + 1500.0f), Center, UpHint);
+        constexpr float BackOffset = 500.0f;
+        const FMatrix LightViewRaw = FMatrix::LookAtLH(Center - Dir * (Radius + BackOffset), Center, UpHint);
         const FVector CenterLS = LightViewRaw.TransformPosition(Center);
         const float TexelWorld = (Radius * 2.0f) / static_cast<float>(QuadrantRes);
         const float SnappedX = std::floor(CenterLS.X / TexelWorld) * TexelWorld;
@@ -80,8 +83,8 @@ namespace
         const FMatrix InvLightView = LightViewRaw.Inverted();
         const FVector SnappedCenter = InvLightView.TransformPosition(FVector(SnappedX, SnappedY, CenterLS.Z));
 
-        const float DepthRange = Radius * 2.0f + 3000.0f;
-        const FMatrix LightView = FMatrix::LookAtLH(SnappedCenter - Dir * (Radius + 1500.0f), SnappedCenter, UpHint);
+        const float DepthRange = Radius * 2.0f + BackOffset * 2.0f;
+        const FMatrix LightView = FMatrix::LookAtLH(SnappedCenter - Dir * (Radius + BackOffset), SnappedCenter, UpHint);
         const FMatrix LightProj = FMatrix::OrthoReversedZ(-Radius, Radius, -Radius, Radius, 10.0f, DepthRange);
         return LightProj * LightView;
     }
@@ -207,7 +210,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
         GPUData.ShadowAtlasTexIdx = AtlasTex->GetBindlessIndex();
         GPUData.ShadowSamplerIdx  = NearestClampSampler->GetBindlessIndex();
         GPUData.AtlasResolution   = static_cast<float>(AtlasResolution);
-        GPUData.NormalBiasCm      = 2.2f;
+        GPUData.NormalBiasCm      = 1.2f;
         ActiveShadowBuf->UpdateData(&GPUData, sizeof(GPUData));
 
         FRHIRenderingInfo Info;

@@ -78,7 +78,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         float Shadow = SampleCSMShadow(PC.ShadowDataBufIdx, WorldPos, N, ViewDepthCm);
         float3 Direct = EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity) * Shadow;
         float Hemi = N.z * 0.5 + 0.5;
-        float3 Ambient = lerp(float3(0.06, 0.07, 0.10), float3(0.22, 0.28, 0.38), Hemi) * BaseColor * AO;
+        float3 Ambient = lerp(float3(0.03, 0.04, 0.06), float3(0.10, 0.13, 0.19), Hemi) * BaseColor * AO;
         return float4(Direct + Ambient, 1.0);
     }
     else

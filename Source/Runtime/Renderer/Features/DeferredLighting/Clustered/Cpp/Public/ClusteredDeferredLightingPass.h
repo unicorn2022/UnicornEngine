@@ -30,6 +30,8 @@ public:
         const FSceneView& View,
         const FCascadedShadowData* ShadowData = nullptr);
 
+    uint32 GetAABBCacheRebuildCount() const { return AABBCacheRebuildCount; }
+
 private:
     FRenderPassDesc Desc;
     FRHISamplerRef PointSampler;
@@ -47,4 +49,14 @@ private:
     FRHIBufferRef ClusterViewBuffers[GMaxFramesInFlight];
     FRHIBufferRef PointLightBuffers[GMaxFramesInFlight];
     uint32 FrameSlot = 0;
+
+    // Cluster AABB cache state (rebuilt only when viewport / projection / depth range changes)
+    bool bClusterAABBCacheValid = false;
+    uint32 CachedWidth = 0;
+    uint32 CachedHeight = 0;
+    float CachedNearZ = 0.0f;
+    float CachedFarZ = 0.0f;
+    float CachedProj00 = 0.0f;
+    float CachedProj11 = 0.0f;
+    uint32 AABBCacheRebuildCount = 0;
 };

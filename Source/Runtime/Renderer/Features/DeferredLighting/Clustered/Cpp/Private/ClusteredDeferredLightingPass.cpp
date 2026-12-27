@@ -171,6 +171,14 @@ void FClusteredDeferredLightingPass::Shutdown()
     LightCullPSO.reset();
     BuildAABBPSO.reset();
     PointSampler.reset();
+    bClusterAABBCacheValid = false;
+    CachedWidth = 0;
+    CachedHeight = 0;
+    CachedNearZ = 0.0f;
+    CachedFarZ = 0.0f;
+    CachedProj00 = 0.0f;
+    CachedProj11 = 0.0f;
+    AABBCacheRebuildCount = 0;
 }
 
 FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
@@ -252,32 +260,61 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
 
     const uint32 ClusterGroups = (TotalClusters + 63u) / 64u;
 
-    // ------------------------------------------------------------------------
-    // Pass 1: Build 16x9x24 Cluster View-Space AABBs
-    // ------------------------------------------------------------------------
-    Builder.AddPass("Clustered_BuildAABB", {}, {},
-        [this, ActiveViewBuf, ClusterGroups](FRDGPassExecuteContext& Ctx)
+    const float Proj00 = View.ProjMatrix.M[0][0];
+    const float Proj11 = View.ProjMatrix.M[1][1];
+    const bool bNeedRebuildAABB =
+        !bClusterAABBCacheValid ||
+        CachedWidth != W || CachedHeight != H ||
+        std::abs(CachedNearZ - View.NearZ) > 1e-5f ||
+        std::abs(CachedFarZ - View.FarZ) > 1e-5f ||
+        std::abs(CachedProj00 - Proj00) > 1e-5f ||
+        std::abs(CachedProj11 - Proj11) > 1e-5f;
+
+    if (bNeedRebuildAABB)
     {
-        auto& Cmd = Ctx.RHICmdList;
-        Cmd.TransitionBuffer(ClusterAABBBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
-        Cmd.SetComputePipeline(BuildAABBPSO);
-        FClusterBuildPC PC{
-            ActiveViewBuf->GetBindlessIndex(),
-            ClusterAABBBuffer->GetBindlessIndex(),
-            GridSizeX, GridSizeY, GridSizeZ
-        };
-        Cmd.SetPushConstants(&PC, sizeof(PC));
-        Cmd.Dispatch(ClusterGroups, 1u, 1u);
-    }, /*bNeverCull=*/true);
+        CachedWidth = W;
+        CachedHeight = H;
+        CachedNearZ = View.NearZ;
+        CachedFarZ = View.FarZ;
+        CachedProj00 = Proj00;
+        CachedProj11 = Proj11;
+        bClusterAABBCacheValid = true;
+        ++AABBCacheRebuildCount;
+
+        UNICORN_LOG(LogRDG, Display,
+            "Cluster AABB 缓存重建 (#%u): %ux%ux%u (Viewport=%ux%u, Near=%.1f, Far=%.1f)",
+            AABBCacheRebuildCount, GridSizeX, GridSizeY, GridSizeZ, W, H, View.NearZ, View.FarZ);
+
+        // ------------------------------------------------------------------------
+        // Pass 1: Build 16x9x24 Cluster View-Space AABBs (cached across frames)
+        // ------------------------------------------------------------------------
+        Builder.AddPass("Clustered_BuildAABB", {}, {},
+            [this, ActiveViewBuf, ClusterGroups](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.TransitionBuffer(ClusterAABBBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+            Cmd.SetComputePipeline(BuildAABBPSO);
+            FClusterBuildPC PC{
+                ActiveViewBuf->GetBindlessIndex(),
+                ClusterAABBBuffer->GetBindlessIndex(),
+                GridSizeX, GridSizeY, GridSizeZ
+            };
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch(ClusterGroups, 1u, 1u);
+        }, /*bNeverCull=*/true);
+    }
 
     // ------------------------------------------------------------------------
     // Pass 2: Parallel Cluster Light Culling
     // ------------------------------------------------------------------------
     Builder.AddPass("Clustered_LightCull", {}, {},
-        [this, ActiveViewBuf, ActiveLightBuf, ClusterGroups](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, ActiveLightBuf, ClusterGroups, bNeedRebuildAABB](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
-        Cmd.TransitionBuffer(ClusterAABBBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
+        if (bNeedRebuildAABB)
+        {
+            Cmd.TransitionBuffer(ClusterAABBBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
+        }
         Cmd.TransitionBuffer(LightIndexCounterBuffer, ERHIAccess::UAVCompute, ERHIAccess::CopyDst);
         Cmd.FillBuffer(LightIndexCounterBuffer, 0, 4, 0);
         Cmd.TransitionBuffer(LightIndexCounterBuffer, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);

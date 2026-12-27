@@ -269,13 +269,14 @@ int main(int Argc, char** Argv)
     FGPUScene GPUScene;
     GPUScene.UploadFromScene(VulkanRHI, RenderScene);
 
-    RenderScene.DirectionalLight.Direction = FVector(0.45f, 0.35f, -0.82f).GetSafeNormal();
+    RenderScene.DirectionalLight.Direction = FVector(0.62f, 0.38f, -0.68f).GetSafeNormal();
     RenderScene.DirectionalLight.Color = FVector(1.0f, 0.96f, 0.88f);
-    RenderScene.DirectionalLight.Intensity = 2.6f;
+    RenderScene.DirectionalLight.Intensity = 5.2f;
 
-    // Procedural spiral/ring colored dynamic point lights
+    // Procedural spiral/ring colored dynamic point lights (balanced so key sun CSM shadow reads clearly)
     RenderScene.PointLights.resize(RequestedLights);
-    const float IntensityScale = (RequestedLights > 16) ? (8.5f * 16.0f / static_cast<float>(RequestedLights)) : 12.0f;
+    const float LightIntensity = std::clamp(10.0f / static_cast<float>(std::max(1u, RequestedLights)), 0.35f, 1.6f);
+    const float LightRadius = std::max(220.0f, Radius * 0.55f);
     for (uint32 i = 0; i < RequestedLights; ++i)
     {
         const float T = static_cast<float>(i) / static_cast<float>(std::max(1u, RequestedLights));
@@ -289,8 +290,9 @@ int main(int Argc, char** Argv)
         else if (Hue < 5.0f) Col = FVector(X, 0.2f, 1.0f);
         else Col = FVector(1.0f, 0.2f, X);
 
-        RenderScene.PointLights[i] = { Center, std::max(320.0f, Radius * 1.15f), Col, std::max(2.5f, IntensityScale) };
+        RenderScene.PointLights[i] = { Center, LightRadius, Col, LightIntensity };
     }
+    bool bEnablePointLights = true;
 
     // Auto-frame camera based on scene bounds in UE LH Z-Up (cm)
     const float CamDistScale = (RequestedInstances > 1) ? static_cast<float>(GridSide) * 0.85f : 1.0f;
@@ -340,6 +342,11 @@ int main(int Argc, char** Argv)
             {
                 bUseGPUDriven = true; bUseClustered = true;
                 UNICORN_LOG(LogTemp, Display, "已切换管线组合 4 -> GPU-Driven + Clustered (默认)");
+            }
+            else if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_l)
+            {
+                bEnablePointLights = !bEnablePointLights;
+                UNICORN_LOG(LogTemp, Display, "动态点光源已%s（便于对比纯太阳 CSM 阴影）", bEnablePointLights ? "开启" : "关闭");
             }
             else if (Ev.type == SDL_WINDOWEVENT && Ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
             {
@@ -413,7 +420,7 @@ int main(int Argc, char** Argv)
         const uint64 ThisFrame = FrameIndex++;
         const bool FrameUseGPUDriven = bUseGPUDriven;
         const bool FrameUseClustered = bUseClustered;
-        const TArray<FPointLightData> FramePointLights = RenderScene.PointLights;
+        const TArray<FPointLightData> FramePointLights = bEnablePointLights ? RenderScene.PointLights : TArray<FPointLightData>{};
         const FDirectionalLightData FrameDirLight = RenderScene.DirectionalLight;
         const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = RenderScene.Primitives;
 

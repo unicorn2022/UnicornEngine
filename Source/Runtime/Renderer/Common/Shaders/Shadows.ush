@@ -64,7 +64,7 @@ float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal
     float2 BaseAtlasUV = QuadOffset + clamp(QuadUV, 0.001, 0.999) * 0.5;
     float2 TexelSize = float2(1.0 / AtlasRes, 1.0 / AtlasRes);
     float CompareDepth = NDC.z;
-    float DepthBias = 0.0018 * (1.0 + float(CascadeIdx) * 0.5);
+    float DepthBias = 0.0006 * (1.0 + float(CascadeIdx) * 0.35);
 
     Texture2D ShadowAtlas = BindlessTextures[NonUniformResourceIndex(AtlasTexIdx)];
     SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SamplerIdx)];
