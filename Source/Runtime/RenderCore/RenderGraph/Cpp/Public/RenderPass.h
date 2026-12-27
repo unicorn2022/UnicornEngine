@@ -1,0 +1,134 @@
+#pragma once
+
+#include "RDGBuilder.h"
+#include "Localization/LocalizationManager.h"
+
+enum class EPassPinDirection : uint8
+{
+    Input = 0,
+    Output
+};
+
+enum class EPassResourceKind : uint8
+{
+    Texture2D = 0,
+    Texture3D,
+    TextureCube,
+    Buffer,
+    AccelerationStructure
+};
+
+struct FPassPinDesc
+{
+    FString Name;                   // Stable internal identifier for graph serialization
+    FText DisplayName;              // Localized UI label (default Simplified Chinese)
+    FText Description;
+    EPassPinDirection Direction = EPassPinDirection::Input;
+    EPassResourceKind Kind = EPassResourceKind::Texture2D;
+    EPixelFormat Format = EPixelFormat::Unknown;
+    float ResolutionScale = 1.0f;
+    bool bOptional = false;
+};
+
+struct FPassPrivateResourceDesc
+{
+    FString Name;
+    FText DisplayName;
+    EPassResourceKind Kind = EPassResourceKind::Texture2D;
+    FString SpecSummary;
+    uint64 CpuMemoryBytes = 0;
+    uint64 GpuMemoryBytes = 0;
+    bool bPersistentAcrossFrames = true;
+};
+
+struct FPassMemoryFootprint
+{
+    uint64 CpuPersistentBytes = 0;
+    uint64 GpuPersistentBytes = 0;
+    uint64 GpuTransientEstBytes = 0;
+};
+
+struct FRenderPassDesc
+{
+    FString TypeName;               // Unique implementation ID (e.g. "GPUDrivenVisibilityPass")
+    FString StageId;                // Fixed stage slot ID (e.g. "Visibility", "GlobalIllumination")
+    FText DisplayName;
+    FText Category;
+    FText BriefDescription;
+    FText DetailedTooltip;
+    bool bIsNullImplementation = false;
+    TArray<FPassPinDesc> Inputs;
+    TArray<FPassPinDesc> Outputs;
+    TArray<FPassPrivateResourceDesc> PrivateResources;
+};
+
+struct FRenderStageSlot
+{
+    FString StageId;
+    FText DisplayName;
+    bool bAllowNullImplementation = true;
+    FString DefaultPassTypeName;
+    TArray<FString> AvailablePassTypeNames;
+};
+
+// Base interface for all introspectable render graph algorithm modules
+class FRenderPass
+{
+public:
+    virtual ~FRenderPass() = default;
+    virtual const FRenderPassDesc& GetDesc() const = 0;
+    virtual FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const = 0;
+    virtual void OnDrawInspectorUI() {}
+};
+
+// Zero-cost pass-through implementation for disabled optional stages
+class FNullRenderPass final : public FRenderPass
+{
+public:
+    explicit FNullRenderPass(FString InStageId, FText InDisplayName = LOCTEXT("Stage_NullPass", "空实现 (关闭 / 零开销直通)"));
+    const FRenderPassDesc& GetDesc() const override { return Desc; }
+    FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& /*ViewportSize*/) const override { return {}; }
+
+private:
+    FRenderPassDesc Desc;
+};
+
+// Global registry of fixed render stage slots and their selectable implementations
+class FRenderStageRegistry
+{
+public:
+    static FRenderStageRegistry& Get();
+
+    void RegisterStageSlot(const FRenderStageSlot& Slot);
+    void RegisterPassImplementation(const FString& StageId, const FString& PassTypeName);
+
+    const FRenderStageSlot* FindStageSlot(const FString& StageId) const;
+    const TArray<FRenderStageSlot>& GetAllStageSlots() const { return OrderedSlots; }
+    void Clear();
+
+private:
+    TArray<FRenderStageSlot> OrderedSlots;
+    TMap<FString, size_t> SlotIndexMap;
+};
+
+struct FStageConfigEntry
+{
+    FString ImplTypeName;
+    float PosX = 0.0f;
+    float PosY = 0.0f;
+};
+
+// Fixed-topology .ugraph asset storing only each stage's selected implementation and canvas pos
+class FRenderGraphAsset
+{
+public:
+    uint32 GraphVersion = 1;
+    FString Name = "Default";
+    TMap<FString, FStageConfigEntry> Stages;
+
+    bool LoadFromFile(const FString& FilePath);
+    bool SaveToFile(const FString& FilePath) const;
+
+    void SetStageImpl(const FString& StageId, const FString& ImplTypeName);
+    FString GetStageImpl(const FString& StageId, const FString& Fallback = "NullRenderPass") const;
+};

@@ -81,6 +81,16 @@ void FRHICommandList::BindIndexBuffer(const FRHIBufferRef& Buffer, uint64 Offset
     E.bIndexUInt32 = bUInt32;
 }
 
+void FRHICommandList::Draw(uint32 VertexCount, uint32 InstanceCount, uint32 FirstVertex, uint32 FirstInstance)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::Draw;
+    E.VertexCount = VertexCount;
+    E.InstanceCount = InstanceCount;
+    E.FirstVertex = FirstVertex;
+    E.FirstInstance = FirstInstance;
+}
+
 void FRHICommandList::DrawIndexed(uint32 IndexCount, uint32 InstanceCount, uint32 FirstIndex, int32 VertexOffset, uint32 FirstInstance)
 {
     auto& E = CurrentPacket->Commands.emplace_back();
@@ -90,6 +100,20 @@ void FRHICommandList::DrawIndexed(uint32 IndexCount, uint32 InstanceCount, uint3
     E.FirstIndex = FirstIndex;
     E.VertexOffset = VertexOffset;
     E.FirstInstance = FirstInstance;
+}
+
+void FRHICommandList::BeginGpuTimestamp(FStringView PassName)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::BeginTimestamp;
+    E.TimestampName = FString(PassName);
+}
+
+void FRHICommandList::EndGpuTimestamp(FStringView PassName)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::EndTimestamp;
+    E.TimestampName = FString(PassName);
 }
 
 TUniquePtr<FRHICommandPacket> FRHICommandList::ExtractPacket()

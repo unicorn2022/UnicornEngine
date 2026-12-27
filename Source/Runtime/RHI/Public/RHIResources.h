@@ -48,6 +48,7 @@ struct FRHIGraphicsPipelineDesc
     bool bFrontCounterClockwise = true;
     bool bDepthTestEnable = true;
     bool bDepthWriteEnable = true;
+    bool bAdditiveBlend = false;
     ECompareOp DepthCompareOp = ECompareOp::GreaterOrEqual; // Reversed-Z default
     FString DebugName;
 };

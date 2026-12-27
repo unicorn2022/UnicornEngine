@@ -32,6 +32,7 @@ public:
     virtual uint64 GetValidationErrorCount() const = 0;
     virtual uint64 GetCompletedFramesCount() const = 0;
     virtual uint32 GetRHIThreadIdHash() const = 0;
+    virtual float GetPassGpuTimeMs(FStringView /*PassName*/) const { return 0.0f; }
 };
 
 extern FDynamicRHI* GDynamicRHI;

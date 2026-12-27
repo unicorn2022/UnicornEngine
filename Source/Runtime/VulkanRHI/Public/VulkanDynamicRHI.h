@@ -145,6 +145,7 @@ public:
     uint64 GetValidationErrorCount() const override { return ValidationErrors.load(std::memory_order_relaxed); }
     uint64 GetCompletedFramesCount() const override { return CompletedFrames.load(std::memory_order_relaxed); }
     uint32 GetRHIThreadIdHash() const override { return RHIThreadIdHash.load(std::memory_order_relaxed); }
+    float GetPassGpuTimeMs(FStringView PassName) const override;
 
     void EnqueueDeferredDeletion(std::function<void()> DestroyFunc);
     void FlushDeferredDeletions(bool bForceAll = false);
@@ -164,7 +165,7 @@ public:
 
     uint32 AllocateBindlessTextureSlot();
     uint32 AllocateBindlessSamplerSlot();
-    void UpdateBindlessTexture(uint32 Slot, VkImageView View);
+    void UpdateBindlessTexture(uint32 Slot, VkImageView View, bool bIsDepth = false);
     void UpdateBindlessSampler(uint32 Slot, VkSampler Sampler);
     void SetObjectDebugName(uint64 Handle, VkObjectType Type, const FString& Name) const;
 
@@ -174,14 +175,29 @@ public:
     std::atomic<uint64> ValidationErrors{ 0 };
 
 private:
+    struct FTimestampRecord
+    {
+        FString PassName;
+        uint32 StartQuery = 0;
+        uint32 EndQuery = 0;
+    };
+
     struct FFrameSync
     {
         VkCommandPool CommandPool = VK_NULL_HANDLE;
         VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
         VkSemaphore ImageAvailableSemaphore = VK_NULL_HANDLE;
         VkSemaphore RenderFinishedSemaphore = VK_NULL_HANDLE;
+        VkQueryPool TimestampQueryPool = VK_NULL_HANDLE;
+        uint32 NextQueryIndex = 0;
+        TArray<FTimestampRecord> PendingTimestamps;
         uint64 SubmittedTimelineValue = 0;
     };
+
+    static constexpr uint32 GMaxTimestampQueriesPerFrame = 64;
+    float TimestampPeriodNs = 1.0f;
+    mutable std::mutex TimestampMutex;
+    TMap<FString, float> PassGpuTimesMs;
 
     struct FRHIJob
     {
@@ -199,7 +215,7 @@ private:
     void StopRHIThread();
     void RHIThreadLoop();
     void ExecuteJob_RHIThread(FRHIJob& Job);
-    void RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet);
+    void RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet, FFrameSync& Sync);
     void ImmediateSubmit(const std::function<void(VkCommandBuffer)>& RecordFn);
 
     FRHIDeviceCapabilities Capabilities;

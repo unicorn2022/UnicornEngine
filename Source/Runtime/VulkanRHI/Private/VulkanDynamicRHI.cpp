@@ -696,6 +696,7 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
             Capabilities.DeviceName = Props.deviceName;
             Capabilities.ApiVersionMajor = VK_API_VERSION_MAJOR(Props.apiVersion);
             Capabilities.ApiVersionMinor = VK_API_VERSION_MINOR(Props.apiVersion);
+            TimestampPeriodNs = Props.limits.timestampPeriod;
         }
     }
 
@@ -899,6 +900,14 @@ bool FVulkanDynamicRHI::CreateFrameSyncObjects()
         {
             return false;
         }
+        VkQueryPoolCreateInfo QpInfo{};
+        QpInfo.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+        QpInfo.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        QpInfo.queryCount = GMaxTimestampQueriesPerFrame;
+        if (vkCreateQueryPool(Device, &QpInfo, nullptr, &Sync.TimestampQueryPool) != VK_SUCCESS)
+        {
+            return false;
+        }
     }
     return true;
 }
@@ -917,11 +926,11 @@ uint32 FVulkanDynamicRHI::AllocateBindlessSamplerSlot()
     return Slot;
 }
 
-void FVulkanDynamicRHI::UpdateBindlessTexture(uint32 Slot, VkImageView View)
+void FVulkanDynamicRHI::UpdateBindlessTexture(uint32 Slot, VkImageView View, bool bIsDepth)
 {
     VkDescriptorImageInfo ImgInfo{};
     ImgInfo.imageView = View;
-    ImgInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    ImgInfo.imageLayout = bIsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
 
     VkWriteDescriptorSet Write{};
     Write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -1155,10 +1164,10 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
         Out->CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     }
 
-    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::Sampled) && !bDepth)
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::Sampled))
     {
         Out->BindlessIndex = AllocateBindlessTextureSlot();
-        UpdateBindlessTexture(Out->BindlessIndex, Out->ImageView);
+        UpdateBindlessTexture(Out->BindlessIndex, Out->ImageView, bDepth);
     }
 
     return Out;
@@ -1291,6 +1300,16 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
     for (auto& B : BlendAtts)
     {
         B.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+        if (Desc.bAdditiveBlend)
+        {
+            B.blendEnable = VK_TRUE;
+            B.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            B.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            B.colorBlendOp = VK_BLEND_OP_ADD;
+            B.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            B.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            B.alphaBlendOp = VK_BLEND_OP_ADD;
+        }
     }
 
     VkPipelineColorBlendStateCreateInfo CB{};
@@ -1512,6 +1531,28 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         WaitInfo.pSemaphores = &TimelineSemaphore;
         WaitInfo.pValues = &Sync.SubmittedTimelineValue;
         vkWaitSemaphores(Device, &WaitInfo, UINT64_MAX);
+
+        // Harvest completed GPU timestamps for this slot
+        if (Sync.TimestampQueryPool != VK_NULL_HANDLE && !Sync.PendingTimestamps.empty())
+        {
+            uint64 Results[GMaxTimestampQueriesPerFrame]{};
+            const uint32 Count = Sync.NextQueryIndex;
+            if (Count > 0 && vkGetQueryPoolResults(Device, Sync.TimestampQueryPool, 0, Count,
+                Count * sizeof(uint64), Results, sizeof(uint64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            {
+                std::lock_guard Lock(TimestampMutex);
+                for (const auto& Rec : Sync.PendingTimestamps)
+                {
+                    if (Rec.EndQuery > Rec.StartQuery && Rec.EndQuery < Count)
+                    {
+                        const double DeltaNs = static_cast<double>(Results[Rec.EndQuery] - Results[Rec.StartQuery]) * TimestampPeriodNs;
+                        PassGpuTimesMs[Rec.PassName] = static_cast<float>(DeltaNs * 1e-6);
+                    }
+                }
+            }
+            Sync.PendingTimestamps.clear();
+            Sync.NextQueryIndex = 0;
+        }
     }
 
     FlushDeferredDeletions(false);
@@ -1532,10 +1573,17 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(Sync.CommandBuffer, &BeginInfo);
 
+    if (Sync.TimestampQueryPool != VK_NULL_HANDLE)
+    {
+        vkCmdResetQueryPool(Sync.CommandBuffer, Sync.TimestampQueryPool, 0, GMaxTimestampQueriesPerFrame);
+        Sync.NextQueryIndex = 0;
+        Sync.PendingTimestamps.clear();
+    }
+
     // Bind global Bindless Descriptor Set (Set 0) once for the command buffer
     vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
 
-    RecordCommandPacket(Sync.CommandBuffer, *Job.Packet);
+    RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync);
 
     vkEndCommandBuffer(Sync.CommandBuffer);
 
@@ -1580,7 +1628,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     CompletedFrames.fetch_add(1, std::memory_order_relaxed);
 }
 
-void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet)
+void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet, FFrameSync& Sync)
 {
     for (const auto& E : Packet.Commands)
     {
@@ -1701,11 +1749,44 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             vkCmdBindIndexBuffer(Cmd, Buf->Buffer, E.Offset, E.bIndexUInt32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
             break;
         }
+        case ERHICommandType::Draw:
+            vkCmdDraw(Cmd, E.VertexCount, E.InstanceCount, E.FirstVertex, E.FirstInstance);
+            break;
         case ERHICommandType::DrawIndexed:
             vkCmdDrawIndexed(Cmd, E.IndexCount, E.InstanceCount, E.FirstIndex, E.VertexOffset, E.FirstInstance);
             break;
+        case ERHICommandType::BeginTimestamp:
+            if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex + 1 < GMaxTimestampQueriesPerFrame)
+            {
+                const uint32 Q = Sync.NextQueryIndex++;
+                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Sync.TimestampQueryPool, Q);
+                Sync.PendingTimestamps.push_back({ E.TimestampName, Q, Q });
+            }
+            break;
+        case ERHICommandType::EndTimestamp:
+            if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex < GMaxTimestampQueriesPerFrame)
+            {
+                const uint32 Q = Sync.NextQueryIndex++;
+                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, Sync.TimestampQueryPool, Q);
+                for (auto It = Sync.PendingTimestamps.rbegin(); It != Sync.PendingTimestamps.rend(); ++It)
+                {
+                    if (It->PassName == E.TimestampName && It->EndQuery == It->StartQuery)
+                    {
+                        It->EndQuery = Q;
+                        break;
+                    }
+                }
+            }
+            break;
         }
     }
+}
+
+float FVulkanDynamicRHI::GetPassGpuTimeMs(FStringView PassName) const
+{
+    std::lock_guard Lock(TimestampMutex);
+    const auto It = PassGpuTimesMs.find(FString(PassName));
+    return (It != PassGpuTimesMs.end()) ? It->second : 0.0f;
 }
 
 void FVulkanDynamicRHI::WaitIdle()
@@ -1729,6 +1810,7 @@ void FVulkanDynamicRHI::Shutdown()
         auto& Sync = FrameSyncs[i];
         if (Sync.ImageAvailableSemaphore) vkDestroySemaphore(Device, Sync.ImageAvailableSemaphore, nullptr);
         if (Sync.RenderFinishedSemaphore) vkDestroySemaphore(Device, Sync.RenderFinishedSemaphore, nullptr);
+        if (Sync.TimestampQueryPool) vkDestroyQueryPool(Device, Sync.TimestampQueryPool, nullptr);
         if (Sync.CommandPool) vkDestroyCommandPool(Device, Sync.CommandPool, nullptr);
         Sync = {};
     }

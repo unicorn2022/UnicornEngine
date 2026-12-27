@@ -1,0 +1,17 @@
+{
+  "GraphVersion": 1,
+  "Name": "Default",
+  "Stages": {
+    "SkeletalSkinning":     { "Impl": "NullRenderPass",                "Pos": [40, 280] },
+    "Visibility":           { "Impl": "ForwardVisibilityPass",         "Pos": [286, 245] },
+    "DeferredDecal":        { "Impl": "NullRenderPass",                "Pos": [580, 252] },
+    "Shadow":               { "Impl": "NullRenderPass",                "Pos": [580, 96] },
+    "DeferredLighting":     { "Impl": "StandardDeferredLightingPass",  "Pos": [860, 168] },
+    "GlobalIllumination":   { "Impl": "NullRenderPass",                "Pos": [860, 390] },
+    "LightingComposite":    { "Impl": "NullRenderPass",                "Pos": [1170, 210] },
+    "SkyAndCloud":          { "Impl": "NullRenderPass",                "Pos": [1416, 210] },
+    "Translucency":         { "Impl": "NullRenderPass",                "Pos": [1416, 380] },
+    "ParticleAndBillboard": { "Impl": "NullRenderPass",                "Pos": [1416, 520] },
+    "PostProcess":          { "Impl": "ToneMappingPass",               "Pos": [1672, 275] }
+  }
+}

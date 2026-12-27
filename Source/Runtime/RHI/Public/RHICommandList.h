@@ -36,7 +36,10 @@ enum class ERHICommandType : uint8
     SetPushConstants,
     BindVertexBuffer,
     BindIndexBuffer,
-    DrawIndexed
+    Draw,
+    DrawIndexed,
+    BeginTimestamp,
+    EndTimestamp
 };
 
 struct FRHICommandPacket
@@ -61,12 +64,16 @@ struct FRHICommandPacket
         // Push constants (inline copy up to 128B)
         uint8 PushData[GMaxPushConstantSize]{};
         uint32 PushSize = 0;
-        // DrawIndexed
+        // Draw / DrawIndexed
+        uint32 VertexCount = 0;
         uint32 IndexCount = 0;
         uint32 InstanceCount = 1;
+        uint32 FirstVertex = 0;
         uint32 FirstIndex = 0;
         int32 VertexOffset = 0;
         uint32 FirstInstance = 0;
+        // Timestamp query
+        FString TimestampName;
     };
 
     uint64 FrameNumber = 0;
@@ -93,7 +100,10 @@ public:
     void SetPushConstants(const void* Data, uint32 SizeBytes);
     void BindVertexBuffer(const FRHIBufferRef& Buffer, uint64 Offset = 0);
     void BindIndexBuffer(const FRHIBufferRef& Buffer, uint64 Offset = 0, bool bUInt32 = true);
+    void Draw(uint32 VertexCount, uint32 InstanceCount = 1, uint32 FirstVertex = 0, uint32 FirstInstance = 0);
     void DrawIndexed(uint32 IndexCount, uint32 InstanceCount = 1, uint32 FirstIndex = 0, int32 VertexOffset = 0, uint32 FirstInstance = 0);
+    void BeginGpuTimestamp(FStringView PassName);
+    void EndGpuTimestamp(FStringView PassName);
 
     TUniquePtr<FRHICommandPacket> ExtractPacket();
     bool HasCommands() const { return CurrentPacket && !CurrentPacket->Commands.empty(); }
