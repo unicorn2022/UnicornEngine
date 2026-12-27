@@ -20,6 +20,14 @@
 - **双模式与中文化**：Editor Mode / Game Mode，除窗口标题 `UnicornEngine Editor` 外 UI 全面中文化
 - **Falcor 风格可视化特效图**：固定全阶段拓扑 + 右键热切换阶段实现 / 空实现置灰直通 + `Ctrl + 鼠标悬停` 资源/显存详情浮窗
 
+## 快速启动
+
+直接双击仓库根目录的 [StartUnicornEngine.bat](StartUnicornEngine.bat) 即可启动引擎（若尚未编译会自动尝试调用 VS/CMake 编译 `UnicornGame`）。也可在命令行透传参数：
+
+```bat
+StartUnicornEngine.bat --model path\to\scene.obj
+```
+
 ## 文档
 
 - [架构设计文档 v1.10](docs/EngineArchitectureDesign.md)
