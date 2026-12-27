@@ -33,6 +33,8 @@ namespace
         case ESceneNodeType::SkyAtmosphere:    return "[云]";
         case ESceneNodeType::ParticleEmitter:  return "[粒]";
         case ESceneNodeType::Billboard:        return "[牌]";
+        case ESceneNodeType::Decal:            return "[贴]";
+        case ESceneNodeType::TranslucentMesh:  return "[透]";
         default:                               return "[点]";
         }
     }
@@ -49,6 +51,8 @@ namespace
         case ESceneNodeType::SkyAtmosphere:    return IM_COL32(120, 198, 255, 255);
         case ESceneNodeType::ParticleEmitter:  return IM_COL32(255, 155, 88, 255);
         case ESceneNodeType::Billboard:        return IM_COL32(95, 235, 210, 255);
+        case ESceneNodeType::Decal:            return IM_COL32(226, 128, 210, 255);
+        case ESceneNodeType::TranslucentMesh:  return IM_COL32(98, 212, 235, 255);
         default:                               return IM_COL32(195, 202, 215, 255);
         }
     }
@@ -66,6 +70,8 @@ namespace
         case ESceneNodeType::SkyAtmosphere:    return "大气与体积云 (SkyAtmosphere)";
         case ESceneNodeType::ParticleEmitter:  return "粒子发射器 (ParticleEmitter)";
         case ESceneNodeType::Billboard:        return "公告牌 (Billboard)";
+        case ESceneNodeType::Decal:            return "延迟贴花 (Decal)";
+        case ESceneNodeType::TranslucentMesh:  return "半透明物体 (TranslucentMesh)";
         default:                               return "场景节点";
         }
     }
@@ -279,6 +285,26 @@ bool SViewportPanel::DrawAndInteractGizmo(
                 ImVec2(BBPt.x, BBPt.y + R), ImVec2(BBPt.x - R, BBPt.y)
             };
             DL->AddPolyline(Pts, 4, IM_COL32(95, 235, 210, 235), ImDrawFlags_Closed, 1.8f);
+        }
+    }
+    else if (Node.Type == ESceneNodeType::Decal)
+    {
+        const FMatrix BoxWorld = Node.WorldMatrix * FMatrix::Scale(Node.DecalHalfExtents);
+        const FVector LocalC[8] = {
+            {-1,-1,-1},{ 1,-1,-1},{ 1, 1,-1},{-1, 1,-1},
+            {-1,-1, 1},{ 1,-1, 1},{ 1, 1, 1},{-1, 1, 1}
+        };
+        static const int E[12][2] = {
+            {0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7}
+        };
+        for (int i = 0; i < 12; ++i)
+        {
+            ImVec2 P0, P1;
+            if (ProjectWorldToScreen(BoxWorld.TransformPosition(LocalC[E[i][0]]), View.ViewProjMatrix, ImgPos, ImgSize, P0) &&
+                ProjectWorldToScreen(BoxWorld.TransformPosition(LocalC[E[i][1]]), View.ViewProjMatrix, ImgPos, ImgSize, P1))
+            {
+                DL->AddLine(P0, P1, IM_COL32(226, 128, 210, 175), 1.4f);
+            }
         }
     }
 
@@ -814,6 +840,16 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
             if (FSceneNode* BB = World.AddBillboardNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 60.0f), Node->Id))
                 SelectedNodeId = BB->Id;
         }
+        if (ImGui::MenuItem("在此节点下添加贴花"))
+        {
+            if (FSceneNode* D = World.AddDecalNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 0.0f), Node->Id))
+                SelectedNodeId = D->Id;
+        }
+        if (ImGui::MenuItem("在此节点下添加半透明物体"))
+        {
+            if (FSceneNode* T = World.AddTranslucentNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 60.0f), Node->Id))
+                SelectedNodeId = T->Id;
+        }
         if (ImGui::MenuItem("在此节点下添加分组"))
         {
             if (FSceneNode* F = World.CreateNode("新分组", ESceneNodeType::Folder, Node->Id))
@@ -905,6 +941,16 @@ void SOutlinerPanel::Draw(UWorld& World)
         {
             if (FSceneNode* BB = World.AddBillboardNode(SpawnPos, World.RootEffectsFolderId))
                 SelectedNodeId = BB->Id;
+        }
+        if (ImGui::MenuItem("延迟贴花 (Decal)"))
+        {
+            if (FSceneNode* D = World.AddDecalNode(FVector(SpawnPos.X, SpawnPos.Y, World.SceneBounds.Min.Z + 5.0f), World.RootEffectsFolderId))
+                SelectedNodeId = D->Id;
+        }
+        if (ImGui::MenuItem("半透明物体 (TranslucentMesh)"))
+        {
+            if (FSceneNode* T = World.AddTranslucentNode(SpawnPos, World.RootEffectsFolderId))
+                SelectedNodeId = T->Id;
         }
         if (ImGui::MenuItem("大气与体积云 (SkyAtmosphere)"))
         {
@@ -1033,7 +1079,9 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             if (Node->Type == ESceneNodeType::StaticMesh ||
                 Node->Type == ESceneNodeType::Folder ||
                 Node->Type == ESceneNodeType::ParticleEmitter ||
-                Node->Type == ESceneNodeType::Billboard)
+                Node->Type == ESceneNodeType::Billboard ||
+                Node->Type == ESceneNodeType::Decal ||
+                Node->Type == ESceneNodeType::TranslucentMesh)
             {
                 float Scl[3] = { Node->Transform.Scale.X, Node->Transform.Scale.Y, Node->Transform.Scale.Z };
                 if (ImGui::DragFloat3("缩放", Scl, 0.02f, 0.01f, 100.0f))
@@ -1248,6 +1296,48 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
                 Node->BillboardSize = FVector2D(SizeXY[0], SizeXY[1]);
             }
             ImGui::SliderFloat("软淡出 (cm)", &Node->BillboardSoftFadeCm, 1.0f, 150.0f);
+        }
+    }
+    else if (Node->Type == ESceneNodeType::Decal)
+    {
+        if (ImGui::CollapsingHeader("延迟贴花属性", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            int StyleIdx = static_cast<int>(Node->DecalStyle);
+            const char* StyleItems[] = { "纹章圆环 (EmblemRing)", "焦痕 (ScorchCrater)", "科技网格 (TechGrid)", "潮湿水渍 (WetPuddle)" };
+            if (ImGui::Combo("样式", &StyleIdx, StyleItems, 4))
+            {
+                Node->DecalStyle = static_cast<EDecalStyle>(StyleIdx);
+            }
+            float Ext[3] = { Node->DecalHalfExtents.X, Node->DecalHalfExtents.Y, Node->DecalHalfExtents.Z };
+            if (ImGui::DragFloat3("投射半尺寸 (cm)", Ext, 2.5f, 5.0f, 2000.0f))
+            {
+                Node->DecalHalfExtents = FVector(Ext[0], Ext[1], Ext[2]);
+            }
+            float Col[3] = { Node->DecalColor.X, Node->DecalColor.Y, Node->DecalColor.Z };
+            if (ImGui::ColorEdit3("颜色", Col))
+                Node->DecalColor = FVector(Col[0], Col[1], Col[2]);
+            ImGui::SliderFloat("不透明度", &Node->DecalOpacity, 0.0f, 1.0f);
+            ImGui::SliderFloat("粗糙度", &Node->DecalRoughness, 0.04f, 1.0f);
+            ImGui::SliderFloat("金属度", &Node->DecalMetallic, 0.0f, 1.0f);
+        }
+    }
+    else if (Node->Type == ESceneNodeType::TranslucentMesh)
+    {
+        if (ImGui::CollapsingHeader("半透明物体属性", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            int ShapeIdx = static_cast<int>(Node->TranslucentShape);
+            const char* ShapeItems[] = { "水晶球 (CrystalSphere)", "玻璃幕板 (GlassPanel)", "能量块 (EnergyCube)" };
+            if (ImGui::Combo("形状", &ShapeIdx, ShapeItems, 3))
+            {
+                Node->TranslucentShape = static_cast<ETranslucentShape>(ShapeIdx);
+            }
+            float Col[3] = { Node->TranslucentColor.X, Node->TranslucentColor.Y, Node->TranslucentColor.Z };
+            if (ImGui::ColorEdit3("颜色", Col))
+                Node->TranslucentColor = FVector(Col[0], Col[1], Col[2]);
+            ImGui::SliderFloat("不透明度", &Node->TranslucentOpacity, 0.02f, 0.98f);
+            ImGui::SliderFloat("粗糙度", &Node->TranslucentRoughness, 0.04f, 1.0f);
+            ImGui::SliderFloat("折射率 (IOR)", &Node->TranslucentIOR, 1.0f, 2.5f);
+            ImGui::SliderFloat("自发光强度", &Node->TranslucentEmissive, 0.0f, 4.0f);
         }
     }
     else if (Node->Type == ESceneNodeType::Folder)

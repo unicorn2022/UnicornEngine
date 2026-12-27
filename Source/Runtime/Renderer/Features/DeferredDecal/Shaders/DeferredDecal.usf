@@ -1,0 +1,162 @@
+// ============================================================================
+// Deferred Decal OBB Projection Pass (modifies GBufferA & GBufferB in-place)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FDecalPC
+{
+    uint DepthIdx;
+    uint GBufferAUavIdx;
+    uint GBufferBUavIdx;
+    uint ViewBufIdx;
+    uint DecalBufIdx;
+    uint NearestSamplerIdx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FDecalPC> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+float Hash21(float2 P)
+{
+    P = frac(P * float2(123.34, 456.21));
+    P += dot(P, P + 45.32);
+    return frac(P.x * P.y);
+}
+
+float Noise2D(float2 P)
+{
+    float2 I = floor(P);
+    float2 F = frac(P);
+    F = F * F * (3.0 - 2.0 * F);
+    float A = Hash21(I);
+    float B = Hash21(I + float2(1, 0));
+    float C = Hash21(I + float2(0, 1));
+    float D = Hash21(I + float2(1, 1));
+    return lerp(lerp(A, B, F.x), lerp(C, D, F.x), F.y);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.ViewportWidth || DTid.y >= PC.ViewportHeight)
+    {
+        return;
+    }
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(NearSamp, UV, 0).r;
+    if (Depth <= 1e-6)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer ViewBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    RWByteAddressBuffer DecalBuf = BindlessBuffers[NonUniformResourceIndex(PC.DecalBufIdx)];
+
+    float4x4 InvViewProj = LoadMat4(ViewBuf, 0u);
+    uint DecalCount = ViewBuf.Load(72u);
+    if (DecalCount == 0u)
+    {
+        return;
+    }
+
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
+
+    RWTexture2D<float4> GBufferAUav = BindlessStorageImages[NonUniformResourceIndex(PC.GBufferAUavIdx)];
+    RWTexture2D<float4> GBufferBUav = BindlessStorageImages[NonUniformResourceIndex(PC.GBufferBUavIdx)];
+    float4 GBA = GBufferAUav[DTid.xy];
+    float4 GBB = GBufferBUav[DTid.xy];
+    float3 N = DecodeOctNormal(GBB.xy);
+    bool bModified = false;
+
+    for (uint i = 0u; i < DecalCount; ++i)
+    {
+        uint BaseOff = i * 128u;
+        float4x4 InvDecal = LoadMat4(DecalBuf, BaseOff + 0u);
+        float4 UpStyle    = asfloat(DecalBuf.Load4(BaseOff + 64u));
+        float4 ColOpacity = asfloat(DecalBuf.Load4(BaseOff + 80u));
+        float4 RoughMetal = asfloat(DecalBuf.Load4(BaseOff + 96u));
+
+        float3 LocalPos = mul(InvDecal, float4(WorldPos, 1.0)).xyz;
+        if (abs(LocalPos.x) > 1.0 || abs(LocalPos.y) > 1.0 || abs(LocalPos.z) > 1.0)
+        {
+            continue;
+        }
+
+        float ZFade = smoothstep(1.0, 0.70, abs(LocalPos.z));
+        float AngleFade = smoothstep(0.15, 0.55, abs(dot(N, normalize(UpStyle.xyz))));
+        float2 P = LocalPos.xy;
+        float R = length(P);
+        int Style = int(round(UpStyle.w));
+
+        float Pattern = 0.0;
+        float3 DecalCol = ColOpacity.rgb;
+        float TargetRough = RoughMetal.x;
+        float TargetMetal = RoughMetal.y;
+
+        if (Style == 0) // EmblemRing (concentric golden crest)
+        {
+            float Ring1 = exp(-pow((R - 0.78) * 18.0, 2.0));
+            float Ring2 = exp(-pow((R - 0.52) * 22.0, 2.0));
+            float Diamond = exp(-pow((abs(P.x) + abs(P.y) - 0.42) * 16.0, 2.0));
+            float Core = exp(-R * R * 26.0) * 0.9;
+            float EdgeFade = smoothstep(1.0, 0.88, R);
+            Pattern = saturate(Ring1 + Ring2 * 0.85 + Diamond * 0.9 + Core) * EdgeFade;
+        }
+        else if (Style == 1) // ScorchCrater (charred blast mark)
+        {
+            float NVal = Noise2D(P * 4.5 + 3.1) * 0.35 + Noise2D(P * 9.0) * 0.15;
+            Pattern = smoothstep(0.95, 0.25, R + (NVal - 0.25) * 0.6);
+            DecalCol = lerp(DecalCol * 0.18, DecalCol * 0.65, smoothstep(0.2, 0.75, R));
+            TargetRough = 0.92;
+            TargetMetal = 0.0;
+        }
+        else if (Style == 2) // TechGrid (precision border + grid)
+        {
+            float2 Grid = abs(frac(P * 4.0) - 0.5);
+            float Lines = 1.0 - smoothstep(0.02, 0.06, min(Grid.x, Grid.y));
+            float Border = smoothstep(0.88, 0.95, max(abs(P.x), abs(P.y)));
+            Pattern = saturate(Lines * 0.75 + Border);
+        }
+        else // WetPuddle (darkens albedo & drops roughness for specular sheen)
+        {
+            float NVal = Noise2D(P * 3.0 + 7.4) * 0.65 + Noise2D(P * 7.2) * 0.35;
+            Pattern = smoothstep(0.92, 0.45, R + (NVal - 0.5) * 0.55);
+            DecalCol = GBA.rgb * lerp(1.0, 0.48, Pattern);
+            TargetRough = RoughMetal.x;
+            TargetMetal = 0.05;
+        }
+
+        float Alpha = saturate(Pattern * ColOpacity.w * ZFade * AngleFade);
+        if (Alpha > 0.005)
+        {
+            GBA.rgb = lerp(GBA.rgb, DecalCol, Alpha);
+            GBA.a   = lerp(GBA.a, TargetMetal, Alpha);
+            GBB.b   = lerp(GBB.b, TargetRough, Alpha);
+            bModified = true;
+        }
+    }
+
+    if (bModified)
+    {
+        GBufferAUav[DTid.xy] = GBA;
+        GBufferBUav[DTid.xy] = GBB;
+    }
+}

@@ -73,6 +73,44 @@ struct FBillboardData
     float SoftFadeCm = 25.0f;
 };
 
+enum class EDecalStyle : uint32
+{
+    EmblemRing   = 0,
+    ScorchCrater = 1,
+    TechGrid     = 2,
+    WetPuddle    = 3
+};
+
+struct FDecalData
+{
+    FMatrix InvDecalMatrix = FMatrix::Identity();
+    FVector DecalUp = FVector::UpVector();
+    FVector Color = FVector(0.95f, 0.72f, 0.25f);
+    float Opacity = 0.85f;
+    float Roughness = 0.25f;
+    float Metallic = 0.1f;
+    EDecalStyle Style = EDecalStyle::EmblemRing;
+};
+
+enum class ETranslucentShape : uint32
+{
+    CrystalSphere = 0,
+    GlassPanel    = 1,
+    EnergyCube    = 2
+};
+
+struct FTranslucentObjectData
+{
+    FMatrix LocalToWorld = FMatrix::Identity();
+    FVector WorldPosition = FVector::ZeroVector();
+    FVector BaseColor = FVector(0.35f, 0.85f, 1.0f);
+    float Opacity = 0.42f;
+    float Roughness = 0.08f;
+    float IOR = 1.45f;
+    float EmissiveIntensity = 0.35f;
+    ETranslucentShape Shape = ETranslucentShape::CrystalSphere;
+};
+
 struct FSceneView
 {
     FIntPoint ViewportSize{ 1280, 720 };
@@ -105,5 +143,7 @@ public:
     FSkyAtmosphereData SkyAtmosphere;
     TArray<FParticleEmitterData> ParticleEmitters;
     TArray<FBillboardData> Billboards;
+    TArray<FDecalData> Decals;
+    TArray<FTranslucentObjectData> TranslucentObjects;
     FBox SceneBounds;
 };

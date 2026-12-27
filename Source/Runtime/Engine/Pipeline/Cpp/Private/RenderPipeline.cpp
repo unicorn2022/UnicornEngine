@@ -6,6 +6,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
 {
     if (!ForwardVisPass.Initialize(RHI) ||
         !GPUDrivenVisPass.Initialize(RHI) ||
+        !DeferredDecalPass.Initialize(RHI) ||
         !CascadedShadowPass.Initialize(RHI) ||
         !StdDeferredPass.Initialize(RHI) ||
         !ClusteredDeferredPass.Initialize(RHI) ||
@@ -13,6 +14,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !DDGIPass.Initialize(RHI) ||
         !LightingCompositePass.Initialize(RHI) ||
         !SkyAndCloudPass.Initialize(RHI) ||
+        !TranslucencyPass.Initialize(RHI) ||
         !ParticleAndBillboardPass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
@@ -83,6 +85,7 @@ void FRenderPipeline::Shutdown()
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
     ParticleAndBillboardPass.Shutdown();
+    TranslucencyPass.Shutdown();
     SkyAndCloudPass.Shutdown();
     LightingCompositePass.Shutdown();
     DDGIPass.Shutdown();
@@ -90,6 +93,7 @@ void FRenderPipeline::Shutdown()
     ClusteredDeferredPass.Shutdown();
     StdDeferredPass.Shutdown();
     CascadedShadowPass.Shutdown();
+    DeferredDecalPass.Shutdown();
     GPUDrivenVisPass.Shutdown();
     ForwardVisPass.Shutdown();
     NullPasses.clear();
@@ -116,13 +120,13 @@ void FRenderPipeline::RegisterAllStages()
 
     AddStage("SkeletalSkinning",     LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  "NullRenderPass",               {});
     AddStage("Visibility",           LOCTEXT("Stage_Visibility", "可见性阶段"),           false, "GPUDrivenVisibilityPass",      { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" });
-    AddStage("DeferredDecal",        LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  "NullRenderPass",               {});
+    AddStage("DeferredDecal",        LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  "DeferredDecalPass",            { "DeferredDecalPass" });
     AddStage("Shadow",               LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  "CascadedShadowPass",           { "CascadedShadowPass" });
     AddStage("DeferredLighting",     LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
     AddStage("GlobalIllumination",   LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  "HybridGIPass",                  { "HybridGIPass", "SSGIPass", "DDGIPass" });
     AddStage("LightingComposite",    LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  "LightingCompositePass",         { "LightingCompositePass" });
     AddStage("SkyAndCloud",          LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  "SkyAndCloudPass",              { "SkyAndCloudPass" });
-    AddStage("Translucency",         LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  "NullRenderPass",               {});
+    AddStage("Translucency",         LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  "TranslucencyPass",             { "TranslucencyPass" });
     AddStage("ParticleAndBillboard", LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
     AddStage("PostProcess",          LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  "ToneMappingPass",              { "ToneMappingPass" });
 }
@@ -134,13 +138,13 @@ void FRenderPipeline::ResetDefaultGraph()
     GraphAsset.Stages = {
         { "SkeletalSkinning",     { "NullRenderPass",                40.0f,  230.0f } },
         { "Visibility",           { "GPUDrivenVisibilityPass",       290.0f, 200.0f } },
-        { "DeferredDecal",        { "NullRenderPass",                560.0f, 220.0f } },
+        { "DeferredDecal",        { "DeferredDecalPass",            560.0f, 220.0f } },
         { "Shadow",               { "CascadedShadowPass",            560.0f,  60.0f } },
         { "DeferredLighting",     { "ClusteredDeferredLightingPass", 830.0f, 130.0f } },
         { "GlobalIllumination",   { "HybridGIPass",                  830.0f, 340.0f } },
         { "LightingComposite",    { "LightingCompositePass",        1110.0f, 190.0f } },
         { "SkyAndCloud",          { "SkyAndCloudPass",              1360.0f, 140.0f } },
-        { "Translucency",         { "NullRenderPass",               1360.0f, 290.0f } },
+        { "Translucency",         { "TranslucencyPass",             1360.0f, 290.0f } },
         { "ParticleAndBillboard", { "ParticleAndBillboardPass",     1360.0f, 440.0f } },
         { "PostProcess",          { "ToneMappingPass",              1620.0f, 200.0f } }
     };
@@ -160,6 +164,7 @@ const FRenderPass* FRenderPipeline::GetPassByTypeName(const FString& StageId, co
 {
     if (TypeName == "ForwardVisibilityPass")         return &ForwardVisPass;
     if (TypeName == "GPUDrivenVisibilityPass")       return &GPUDrivenVisPass;
+    if (TypeName == "DeferredDecalPass")             return &DeferredDecalPass;
     if (TypeName == "CascadedShadowPass")            return &CascadedShadowPass;
     if (TypeName == "StandardDeferredLightingPass")  return &StdDeferredPass;
     if (TypeName == "ClusteredDeferredLightingPass") return &ClusteredDeferredPass;
@@ -168,6 +173,7 @@ const FRenderPass* FRenderPipeline::GetPassByTypeName(const FString& StageId, co
     if (TypeName == "HybridGIPass")                  return &HybridGIPass;
     if (TypeName == "LightingCompositePass")         return &LightingCompositePass;
     if (TypeName == "SkyAndCloudPass")               return &SkyAndCloudPass;
+    if (TypeName == "TranslucencyPass")              return &TranslucencyPass;
     if (TypeName == "ParticleAndBillboardPass")      return &ParticleAndBillboardPass;
     if (TypeName == "ToneMappingPass")               return &ToneMapPass;
 
@@ -196,22 +202,26 @@ void FRenderPipeline::BuildFrame(
         return;
     }
 
-    const FString VisImpl  = GraphAsset.GetStageImpl("Visibility", "GPUDrivenVisibilityPass");
-    const FString ShdImpl  = GraphAsset.GetStageImpl("Shadow", "CascadedShadowPass");
-    const FString LitImpl  = GraphAsset.GetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
-    const FString GIImpl   = GraphAsset.GetStageImpl("GlobalIllumination", "HybridGIPass");
-    const FString CompImpl = GraphAsset.GetStageImpl("LightingComposite", "LightingCompositePass");
-    const FString SkyImpl  = GraphAsset.GetStageImpl("SkyAndCloud", "SkyAndCloudPass");
-    const FString PartImpl = GraphAsset.GetStageImpl("ParticleAndBillboard", "ParticleAndBillboardPass");
-    const FString PPImpl   = GraphAsset.GetStageImpl("PostProcess", "ToneMappingPass");
+    const FString VisImpl   = GraphAsset.GetStageImpl("Visibility", "GPUDrivenVisibilityPass");
+    const FString DecalImpl = GraphAsset.GetStageImpl("DeferredDecal", "DeferredDecalPass");
+    const FString ShdImpl   = GraphAsset.GetStageImpl("Shadow", "CascadedShadowPass");
+    const FString LitImpl   = GraphAsset.GetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
+    const FString GIImpl    = GraphAsset.GetStageImpl("GlobalIllumination", "HybridGIPass");
+    const FString CompImpl  = GraphAsset.GetStageImpl("LightingComposite", "LightingCompositePass");
+    const FString SkyImpl   = GraphAsset.GetStageImpl("SkyAndCloud", "SkyAndCloudPass");
+    const FString TransImpl = GraphAsset.GetStageImpl("Translucency", "TranslucencyPass");
+    const FString PartImpl  = GraphAsset.GetStageImpl("ParticleAndBillboard", "ParticleAndBillboardPass");
+    const FString PPImpl    = GraphAsset.GetStageImpl("PostProcess", "ToneMappingPass");
 
-    const bool bUseGPUDriven = (VisImpl != "ForwardVisibilityPass") && GPUScene.IsValid();
-    const bool bUseShadow    = (ShdImpl == "CascadedShadowPass");
-    const bool bUseClustered = (LitImpl != "StandardDeferredLightingPass");
-    const bool bUseComposite = (CompImpl == "LightingCompositePass");
-    const bool bUseSkyCloud  = (SkyImpl == "SkyAndCloudPass");
-    const bool bUseParticles = (PartImpl == "ParticleAndBillboardPass");
-    const bool bUseToneMap   = (PPImpl == "ToneMappingPass");
+    const bool bUseGPUDriven   = (VisImpl != "ForwardVisibilityPass") && GPUScene.IsValid();
+    const bool bUseDecal       = (DecalImpl == "DeferredDecalPass");
+    const bool bUseShadow      = (ShdImpl == "CascadedShadowPass");
+    const bool bUseClustered   = (LitImpl != "StandardDeferredLightingPass");
+    const bool bUseComposite   = (CompImpl == "LightingCompositePass");
+    const bool bUseSkyCloud    = (SkyImpl == "SkyAndCloudPass");
+    const bool bUseTranslucency= (TransImpl == "TranslucencyPass");
+    const bool bUseParticles   = (PartImpl == "ParticleAndBillboardPass");
+    const bool bUseToneMap     = (PPImpl == "ToneMappingPass");
 
     EGIBlendMode GIMode = EGIBlendMode::Off;
     if (GIImpl == "SSGIPass")          GIMode = EGIBlendMode::SSGI;
@@ -229,6 +239,11 @@ void FRenderPipeline::BuildFrame(
     FGBufferTargets GBuffer = bUseGPUDriven
         ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View, &HiZHandle, FrameIndex, &Scene)
         : ForwardVisPass.AddToRDG(Builder, Scene, View);
+
+    if (bUseDecal)
+    {
+        DeferredDecalPass.AddToRDG(Builder, GBuffer, Scene, View, FrameIndex);
+    }
 
     FCascadedShadowData ShadowData;
     const FCascadedShadowData* ShadowPtr = nullptr;
@@ -289,6 +304,11 @@ void FRenderPipeline::BuildFrame(
     {
         SkyCloudHDR = SkyAndCloudPass.AddToRDG(Builder, FinalHDR, GBuffer.SceneDepth, Scene, View, FrameIndex);
         FinalHDR = SkyCloudHDR;
+    }
+
+    if (bUseTranslucency)
+    {
+        TranslucencyPass.AddToRDG(Builder, FinalHDR, GBuffer.SceneDepth, Scene, View, FrameIndex);
     }
 
     if (bUseParticles)
@@ -361,7 +381,7 @@ void FRenderPipeline::BuildFrame(
             Src = SkyCloudHDR;
             Mode = EPinInspectMode::HDRACES;
         }
-        else if (InspectPinName == "ParticleHDR")
+        else if (InspectPinName == "TranslucentHDR" || InspectPinName == "ParticleHDR")
         {
             Src = FinalHDR;
             Mode = EPinInspectMode::HDRACES;
@@ -420,6 +440,10 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
                     RHI.GetPassGpuTimeMs("GPUDriven_BuildHiZ_Final") +
                     RHI.GetPassGpuTimeMs("GPUDriven_VisibilityResolve");
             }
+            else if (S.ImplTypeName == "DeferredDecalPass")
+            {
+                S.GpuTimeMs = RHI.GetPassGpuTimeMs("DeferredDecalPass");
+            }
             else if (S.ImplTypeName == "CascadedShadowPass")
             {
                 S.GpuTimeMs = RHI.GetPassGpuTimeMs("CascadedShadowPass");
@@ -472,6 +496,10 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
             else if (S.ImplTypeName == "SkyAndCloudPass")
             {
                 S.GpuTimeMs = RHI.GetPassGpuTimeMs("SkyAndCloudPass");
+            }
+            else if (S.ImplTypeName == "TranslucencyPass")
+            {
+                S.GpuTimeMs = RHI.GetPassGpuTimeMs("TranslucencyPass");
             }
             else if (S.ImplTypeName == "ParticleAndBillboardPass")
             {

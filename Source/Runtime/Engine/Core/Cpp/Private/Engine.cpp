@@ -463,11 +463,13 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     const FSkyAtmosphereData FrameSky = ActiveWorld->Scene.SkyAtmosphere;
     const TArray<FParticleEmitterData> FrameEmitters = ActiveWorld->Scene.ParticleEmitters;
     const TArray<FBillboardData> FrameBillboards = ActiveWorld->Scene.Billboards;
+    const TArray<FDecalData> FrameDecals = ActiveWorld->Scene.Decals;
+    const TArray<FTranslucentObjectData> FrameTranslucent = ActiveWorld->Scene.TranslucentObjects;
     const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = ActiveWorld->Scene.Primitives;
     const FBox FrameSceneBounds = ActiveWorld->SceneBounds;
 
     ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
-        [this, FramePrimitives, FramePointLights, FrameDirLight, FrameSky, FrameEmitters, FrameBillboards, FrameSceneBounds, View, FrameIndex](FRHICommandListImmediate& RHICmdList)
+        [this, FramePrimitives, FramePointLights, FrameDirLight, FrameSky, FrameEmitters, FrameBillboards, FrameDecals, FrameTranslucent, FrameSceneBounds, View, FrameIndex](FRHICommandListImmediate& RHICmdList)
     {
         FScene RTScene;
         RTScene.Primitives = FramePrimitives;
@@ -476,6 +478,8 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         RTScene.SkyAtmosphere = FrameSky;
         RTScene.ParticleEmitters = FrameEmitters;
         RTScene.Billboards = FrameBillboards;
+        RTScene.Decals = FrameDecals;
+        RTScene.TranslucentObjects = FrameTranslucent;
         RTScene.SceneBounds = FrameSceneBounds;
 
         auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();

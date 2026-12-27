@@ -286,6 +286,57 @@ void UWorld::BuildDefaultSceneGraph()
             BB2->BillboardSoftFadeCm = 25.0f;
             BB2->bRemovable = true;
         }
+
+        // Default ground decals (emblem ring + wet puddle)
+        const float GroundZ = SceneBounds.Min.Z + 5.0f;
+        if (FSceneNode* D1 = CreateNode("中庭地面纹章贴花", ESceneNodeType::Decal, RootEffectsFolderId))
+        {
+            D1->Transform.Position = FVector(SceneCenter.X, SceneCenter.Y + (bIsLargeInterior ? -260.0f : 0.0f), GroundZ);
+            D1->DecalHalfExtents = FVector(135.0f, 135.0f, 60.0f);
+            D1->DecalColor = FVector(0.95f, 0.72f, 0.25f);
+            D1->DecalOpacity = 0.85f;
+            D1->DecalRoughness = 0.28f;
+            D1->DecalMetallic = 0.35f;
+            D1->DecalStyle = EDecalStyle::EmblemRing;
+            D1->bRemovable = true;
+        }
+        if (FSceneNode* D2 = CreateNode("中庭潮湿水渍贴花", ESceneNodeType::Decal, RootEffectsFolderId))
+        {
+            D2->Transform.Position = FVector(SceneCenter.X + (bIsLargeInterior ? 65.0f : 120.0f), SceneCenter.Y + (bIsLargeInterior ? 120.0f : 80.0f), GroundZ);
+            D2->DecalHalfExtents = FVector(160.0f, 140.0f, 55.0f);
+            D2->DecalColor = FVector(0.18f, 0.22f, 0.28f);
+            D2->DecalOpacity = 0.65f;
+            D2->DecalRoughness = 0.06f;
+            D2->DecalMetallic = 0.05f;
+            D2->DecalStyle = EDecalStyle::WetPuddle;
+            D2->bRemovable = true;
+        }
+
+        // Default translucent objects (crystal sphere + glass panel)
+        const float ObjZ = SceneBounds.Min.Z + (bIsLargeInterior ? 155.0f : SceneRadius * 0.4f);
+        if (FSceneNode* T1 = CreateNode("中庭水晶球", ESceneNodeType::TranslucentMesh, RootEffectsFolderId))
+        {
+            T1->Transform.Position = FVector(SceneCenter.X + (bIsLargeInterior ? 80.0f : 0.0f), SceneCenter.Y + (bIsLargeInterior ? -360.0f : 0.0f), ObjZ);
+            T1->TranslucentColor = FVector(0.32f, 0.84f, 1.0f);
+            T1->TranslucentOpacity = 0.38f;
+            T1->TranslucentRoughness = 0.06f;
+            T1->TranslucentIOR = 1.50f;
+            T1->TranslucentEmissive = 0.30f;
+            T1->TranslucentShape = ETranslucentShape::CrystalSphere;
+            T1->bRemovable = true;
+        }
+        if (FSceneNode* T2 = CreateNode("中庭彩色玻璃幕板", ESceneNodeType::TranslucentMesh, RootEffectsFolderId))
+        {
+            T2->Transform.Position = FVector(SceneCenter.X + (bIsLargeInterior ? -95.0f : -120.0f), SceneCenter.Y + (bIsLargeInterior ? -120.0f : 0.0f), ObjZ + 15.0f);
+            T2->Transform.Rotation = FRotator(0.0f, 18.0f, 0.0f);
+            T2->TranslucentColor = FVector(1.0f, 0.68f, 0.28f);
+            T2->TranslucentOpacity = 0.34f;
+            T2->TranslucentRoughness = 0.10f;
+            T2->TranslucentIOR = 1.48f;
+            T2->TranslucentEmissive = 0.22f;
+            T2->TranslucentShape = ETranslucentShape::GlassPanel;
+            T2->bRemovable = true;
+        }
     }
 
     // 5. Bake all default point light animations into the Animation Sequence so every moving node has a visible track
@@ -500,6 +551,45 @@ FSceneNode* UWorld::AddBillboardNode(const FVector& WorldPos, uint64 ParentId, E
     return BB;
 }
 
+FSceneNode* UWorld::AddDecalNode(const FVector& WorldPos, uint64 ParentId, EDecalStyle Style)
+{
+    if (ParentId == 0) ParentId = RootEffectsFolderId;
+    char Buf[64]{};
+    std::snprintf(Buf, sizeof(Buf), "贴花_%02u", UserEffectCounter++);
+    FSceneNode* D = CreateNode(Buf, ESceneNodeType::Decal, ParentId);
+    if (!D) return nullptr;
+    const FMatrix ParentInv = GetParentWorldMatrix(D->Id).Inverted();
+    D->Transform.Position = ParentInv.TransformPosition(WorldPos);
+    D->WorldMatrix = GetParentWorldMatrix(D->Id) * D->Transform.LocalMatrix();
+    D->DecalStyle = Style;
+    D->DecalHalfExtents = FVector(120.0f, 120.0f, 60.0f);
+    D->DecalColor = (Style == EDecalStyle::WetPuddle) ? FVector(0.18f, 0.22f, 0.28f) : FVector(0.95f, 0.72f, 0.25f);
+    D->DecalOpacity = (Style == EDecalStyle::WetPuddle) ? 0.65f : 0.85f;
+    D->DecalRoughness = (Style == EDecalStyle::WetPuddle) ? 0.06f : 0.25f;
+    D->bRemovable = true;
+    return D;
+}
+
+FSceneNode* UWorld::AddTranslucentNode(const FVector& WorldPos, uint64 ParentId, ETranslucentShape Shape)
+{
+    if (ParentId == 0) ParentId = RootEffectsFolderId;
+    char Buf[64]{};
+    std::snprintf(Buf, sizeof(Buf), "半透明物体_%02u", UserEffectCounter++);
+    FSceneNode* T = CreateNode(Buf, ESceneNodeType::TranslucentMesh, ParentId);
+    if (!T) return nullptr;
+    const FMatrix ParentInv = GetParentWorldMatrix(T->Id).Inverted();
+    T->Transform.Position = ParentInv.TransformPosition(WorldPos);
+    T->WorldMatrix = GetParentWorldMatrix(T->Id) * T->Transform.LocalMatrix();
+    T->TranslucentShape = Shape;
+    T->TranslucentColor = (Shape == ETranslucentShape::GlassPanel) ? FVector(1.0f, 0.68f, 0.28f) : FVector(0.32f, 0.84f, 1.0f);
+    T->TranslucentOpacity = 0.38f;
+    T->TranslucentRoughness = 0.08f;
+    T->TranslucentIOR = 1.48f;
+    T->TranslucentEmissive = 0.25f;
+    T->bRemovable = true;
+    return T;
+}
+
 FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
 {
     const FSceneNode* Src = FindNode(NodeId);
@@ -534,6 +624,18 @@ FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
     Copy->BillboardSize = Src->BillboardSize;
     Copy->BillboardStyle = Src->BillboardStyle;
     Copy->BillboardSoftFadeCm = Src->BillboardSoftFadeCm;
+    Copy->DecalHalfExtents = Src->DecalHalfExtents;
+    Copy->DecalColor = Src->DecalColor;
+    Copy->DecalOpacity = Src->DecalOpacity;
+    Copy->DecalRoughness = Src->DecalRoughness;
+    Copy->DecalMetallic = Src->DecalMetallic;
+    Copy->DecalStyle = Src->DecalStyle;
+    Copy->TranslucentColor = Src->TranslucentColor;
+    Copy->TranslucentOpacity = Src->TranslucentOpacity;
+    Copy->TranslucentRoughness = Src->TranslucentRoughness;
+    Copy->TranslucentIOR = Src->TranslucentIOR;
+    Copy->TranslucentEmissive = Src->TranslucentEmissive;
+    Copy->TranslucentShape = Src->TranslucentShape;
     Copy->PrimitiveIndex = -1; // Only duplicate transform/light/effect nodes without duplicating GPU mesh buffers
     if (Src->Type == ESceneNodeType::StaticMesh)
     {
@@ -681,6 +783,8 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
     Scene.SkyAtmosphere = FSkyAtmosphereData{};
     Scene.ParticleEmitters.clear();
     Scene.Billboards.clear();
+    Scene.Decals.clear();
+    Scene.TranslucentObjects.clear();
     bool bSetSky = false;
 
     // Helper checks effective enable state walking ancestors
@@ -772,6 +876,36 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
             BB.SoftFadeCm = N->BillboardSoftFadeCm;
             Scene.Billboards.push_back(BB);
         }
+        else if (N->Type == ESceneNodeType::Decal && bActive)
+        {
+            FDecalData D;
+            const FMatrix BoxWorld = N->WorldMatrix * FMatrix::Scale(FVector(
+                std::max(5.0f, N->DecalHalfExtents.X),
+                std::max(5.0f, N->DecalHalfExtents.Y),
+                std::max(5.0f, N->DecalHalfExtents.Z)));
+            D.InvDecalMatrix = BoxWorld.Inverted();
+            const FVector UpVec = N->WorldMatrix.TransformVector(FVector::UpVector()).GetSafeNormal();
+            D.DecalUp = (UpVec.SizeSquared() > 1e-4f) ? UpVec : FVector::UpVector();
+            D.Color = N->DecalColor;
+            D.Opacity = std::clamp(N->DecalOpacity, 0.0f, 1.0f);
+            D.Roughness = std::clamp(N->DecalRoughness, 0.04f, 1.0f);
+            D.Metallic = std::clamp(N->DecalMetallic, 0.0f, 1.0f);
+            D.Style = N->DecalStyle;
+            Scene.Decals.push_back(D);
+        }
+        else if (N->Type == ESceneNodeType::TranslucentMesh && bActive)
+        {
+            FTranslucentObjectData T;
+            T.LocalToWorld = N->WorldMatrix;
+            T.WorldPosition = TransformPositionFromMatrix(N->WorldMatrix);
+            T.BaseColor = N->TranslucentColor;
+            T.Opacity = std::clamp(N->TranslucentOpacity, 0.02f, 0.98f);
+            T.Roughness = std::clamp(N->TranslucentRoughness, 0.04f, 1.0f);
+            T.IOR = std::clamp(N->TranslucentIOR, 1.0f, 2.5f);
+            T.EmissiveIntensity = std::max(0.0f, N->TranslucentEmissive);
+            T.Shape = N->TranslucentShape;
+            Scene.TranslucentObjects.push_back(T);
+        }
     }
 }
 
@@ -861,6 +995,8 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->Scene.SkyAtmosphere = Scene.SkyAtmosphere;
     Copy->Scene.ParticleEmitters = Scene.ParticleEmitters;
     Copy->Scene.Billboards = Scene.Billboards;
+    Copy->Scene.Decals = Scene.Decals;
+    Copy->Scene.TranslucentObjects = Scene.TranslucentObjects;
     Copy->Scene.Primitives.reserve(Scene.Primitives.size());
     for (const auto& P : Scene.Primitives)
     {

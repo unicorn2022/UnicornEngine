@@ -4,13 +4,13 @@
   "Stages": {
     "SkeletalSkinning":     { "Impl": "NullRenderPass",                "Pos": [40, 230] },
     "Visibility":           { "Impl": "GPUDrivenVisibilityPass",       "Pos": [290, 200] },
-    "DeferredDecal":        { "Impl": "NullRenderPass",                "Pos": [560, 220] },
+    "DeferredDecal":        { "Impl": "DeferredDecalPass",             "Pos": [560, 220] },
     "Shadow":               { "Impl": "CascadedShadowPass",            "Pos": [560, 60] },
     "DeferredLighting":     { "Impl": "ClusteredDeferredLightingPass", "Pos": [830, 130] },
     "GlobalIllumination":   { "Impl": "HybridGIPass",                  "Pos": [830, 340] },
     "LightingComposite":    { "Impl": "LightingCompositePass",         "Pos": [1110, 190] },
     "SkyAndCloud":          { "Impl": "SkyAndCloudPass",               "Pos": [1360, 140] },
-    "Translucency":         { "Impl": "NullRenderPass",                "Pos": [1360, 290] },
+    "Translucency":         { "Impl": "TranslucencyPass",              "Pos": [1360, 290] },
     "ParticleAndBillboard": { "Impl": "ParticleAndBillboardPass",      "Pos": [1360, 440] },
     "PostProcess":          { "Impl": "ToneMappingPass",               "Pos": [1620, 200] }
   }

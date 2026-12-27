@@ -25,7 +25,9 @@ enum class ESceneNodeType : uint8
     PostProcessAndGI,
     SkyAtmosphere,
     ParticleEmitter,
-    Billboard
+    Billboard,
+    Decal,
+    TranslucentMesh
 };
 
 struct FSceneNode
@@ -72,6 +74,22 @@ struct FSceneNode
     FVector2D BillboardSize = FVector2D(64.0f, 64.0f);
     EBillboardStyle BillboardStyle = EBillboardStyle::RingBeacon;
     float BillboardSoftFadeCm = 25.0f;
+
+    // Decal payload
+    FVector DecalHalfExtents = FVector(120.0f, 120.0f, 60.0f);
+    FVector DecalColor = FVector(0.95f, 0.72f, 0.25f);
+    float DecalOpacity = 0.85f;
+    float DecalRoughness = 0.25f;
+    float DecalMetallic = 0.1f;
+    EDecalStyle DecalStyle = EDecalStyle::EmblemRing;
+
+    // TranslucentMesh payload
+    FVector TranslucentColor = FVector(0.35f, 0.85f, 1.0f);
+    float TranslucentOpacity = 0.42f;
+    float TranslucentRoughness = 0.08f;
+    float TranslucentIOR = 1.45f;
+    float TranslucentEmissive = 0.35f;
+    ETranslucentShape TranslucentShape = ETranslucentShape::CrystalSphere;
 };
 
 class UWorld
@@ -100,6 +118,8 @@ public:
     FSceneNode* AddSkyAtmosphereNode(uint64 ParentId = 0);
     FSceneNode* AddParticleEmitterNode(const FVector& WorldPos, uint64 ParentId = 0);
     FSceneNode* AddBillboardNode(const FVector& WorldPos, uint64 ParentId = 0, EBillboardStyle Style = EBillboardStyle::RingBeacon);
+    FSceneNode* AddDecalNode(const FVector& WorldPos, uint64 ParentId = 0, EDecalStyle Style = EDecalStyle::EmblemRing);
+    FSceneNode* AddTranslucentNode(const FVector& WorldPos, uint64 ParentId = 0, ETranslucentShape Shape = ETranslucentShape::CrystalSphere);
     FSceneNode* DuplicateNode(uint64 NodeId);
     bool DeleteNode(uint64 NodeId);
     bool ReparentNode(uint64 NodeId, uint64 NewParentId);

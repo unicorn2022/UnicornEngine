@@ -66,5 +66,6 @@ StartUnicornEditor.bat --model path\to\scene.gltf --visibility gpudriven --light
 - ✅ **Milestone 4**：`UGameEngine` / `UEditorEngine` 双模式架构、全中文 ImGui Docking 编辑器（Per-Monitor V2 DPI 原生缩放）、Falcor 风格固定拓扑特效图编辑器、内存与 GPU 剖析器及 PIE 零污染运行
 - ✅ **Milestone 5**：半分辨率 `SSGI + SVGF`、`DDGI Probe Volume`（含 GTX 1650 等无硬光追设备降级）、`HybridGI` 混合与 `LightingComposite` 合成；修复三线程 CPU-GPU 缓冲竞态与跨帧瞬态池重叠闪烁
 - ✅ **编辑器场景图与动画序列**：层级场景大纲、每节点 `FTransformComponent` 与 3D Gizmo、上下文属性检视器、任意光源独立阴影开关、可视化 `SSequencerPanel` 关键帧时间轴（默认点光源全烘焙为无缝循环轨道）
-- ✅ **Milestone 6-1**：`FSkyAndCloudPass`（Rayleigh/Mie 物理大气散射 + 24 步 FBM 体积云光线步进 + 空气透视雾）与 `FParticleAndBillboardPass`（Compute 驱动持久化 GPU 粒子 + 软粒子加法混合公告牌）
-- 🚧 **Milestone 6 后续规划**：延迟贴花（Deferred Decal）、半透明（Sorted Forward / WBOIT）、骨骼动画 Compute Skinning、植被风场/SSS、TAA/Bloom 后处理增强
+- ✅ **Milestone 6-1**：`FSkyAndCloudPass`（Rayleigh/Mie 物理大气散射 + 24 步 FBM 体积云光线步进 + 空气透视雾）与 `FParticleAndBillboardPass`（多发射器 Compute 驱动持久化 GPU 粒子 + 独立程序化公告牌节点，支持光晕/光环信标/星芒样式与软粒子淡出）
+- ✅ **Milestone 6-2**：`FDeferredDecalPass`（OBB 屏幕空间投影延迟贴花，支持纹章圆环/焦痕/科技网格/潮湿水渍覆盖 `GBufferA/B`）与 `FTranslucencyPass`（从远到近排序前向 Alpha 混合半透明 PBR，支持 IOR 菲涅尔反射与水晶球/玻璃幕板/能量块），均已接入独立场景图节点、3D Gizmo 与关键帧动画
+- 🚧 **Milestone 6 后续规划**：骨骼动画 Compute Skinning、植被风场/SSS、TAA/Bloom 后处理增强

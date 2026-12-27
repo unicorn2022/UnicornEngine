@@ -308,8 +308,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     const ETextureUsageFlags RTFlags = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled;
 
     FGBufferTargets Out;
-    Out.GBufferA     = Builder.CreateTexture("GBufferA",     { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags });
-    Out.GBufferB     = Builder.CreateTexture("GBufferB",     { W, H, 1, 1, EPixelFormat::R16G16B16A16_UNORM, RTFlags });
+    Out.GBufferA     = Builder.CreateTexture("GBufferA",     { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags | ETextureUsageFlags::Storage });
+    Out.GBufferB     = Builder.CreateTexture("GBufferB",     { W, H, 1, 1, EPixelFormat::R16G16B16A16_UNORM, RTFlags | ETextureUsageFlags::Storage });
     Out.GBufferC     = Builder.CreateTexture("GBufferC",     { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags });
     Out.MotionVector = Builder.CreateTexture("MotionVector", { W, H, 1, 1, EPixelFormat::R16G16_SFLOAT,      RTFlags });
     Out.SceneDepth   = Builder.CreateTexture("SceneDepth",   { W, H, 1, 1, EPixelFormat::D32_SFLOAT,         ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });

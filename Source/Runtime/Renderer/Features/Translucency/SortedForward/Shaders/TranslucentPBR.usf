@@ -1,0 +1,129 @@
+// ============================================================================
+// Sorted Forward PBR Translucency Shader (IOR Fresnel + GGX + Sky Reflection)
+// ============================================================================
+#include "/Engine/Common/BRDF.ush"
+
+struct FTranslucentPC
+{
+    uint ObjectIndex;
+    uint ViewBufIdx;
+    uint ObjectBufIdx;
+    uint Pad;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FTranslucentPC> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+struct FVSInput
+{
+    [[vk::location(0)]] float3 Position : POSITION;
+    [[vk::location(1)]] float3 Normal   : NORMAL;
+    [[vk::location(2)]] float2 UV       : TEXCOORD0;
+};
+
+struct FVSOutput
+{
+    float4 Position    : SV_POSITION;
+    float3 WorldPos    : TEXCOORD0;
+    float3 WorldNormal : TEXCOORD1;
+    float2 UV          : TEXCOORD2;
+};
+
+FVSOutput MainVS(FVSInput Input)
+{
+    FVSOutput Out;
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    RWByteAddressBuffer ObjBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ObjectBufIdx)];
+
+    float4x4 ViewProj     = LoadMat4(ViewBuf, 0u);
+    float4x4 LocalToWorld = LoadMat4(ObjBuf, PC.ObjectIndex * 96u);
+
+    float4 WorldPos = mul(LocalToWorld, float4(Input.Position, 1.0));
+    Out.Position    = mul(ViewProj, WorldPos);
+    Out.WorldPos    = WorldPos.xyz;
+    Out.WorldNormal = normalize(mul((float3x3)LocalToWorld, Input.Normal));
+    Out.UV          = Input.UV;
+    return Out;
+}
+
+float4 MainPS(FVSOutput Input) : SV_TARGET0
+{
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    RWByteAddressBuffer ObjBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ObjectBufIdx)];
+
+    float4 CamPosTime = asfloat(ViewBuf.Load4(64u));
+    float4 SunDirInt  = asfloat(ViewBuf.Load4(80u));
+    float4 SunColCnt  = asfloat(ViewBuf.Load4(96u));
+    uint PLCount      = min(asuint(SunColCnt.w), 8u);
+
+    uint ObjOff = PC.ObjectIndex * 96u;
+    float4 BaseColOp = asfloat(ObjBuf.Load4(ObjOff + 64u));
+    float4 Params    = asfloat(ObjBuf.Load4(ObjOff + 80u)); // x=Rough, y=IOR, z=Emissive, w=Shape
+
+    float3 BaseColor = BaseColOp.rgb;
+    float Opacity    = saturate(BaseColOp.a);
+    float Roughness  = clamp(Params.x, 0.04, 1.0);
+    float IOR        = clamp(Params.y, 1.0, 2.5);
+    float Emissive   = max(0.0, Params.z);
+
+    float3 V = normalize(CamPosTime.xyz - Input.WorldPos);
+    float3 N = normalize(Input.WorldNormal);
+    if (dot(N, V) < 0.0)
+    {
+        N = -N;
+    }
+
+    float NdotV = saturate(dot(N, V));
+    float F0Scalar = pow((IOR - 1.0) / max(IOR + 1.0, 0.01), 2.0);
+    float3 F0 = float3(F0Scalar, F0Scalar, F0Scalar);
+    float3 Fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
+
+    // Subtle procedural sky reflection
+    float3 R = reflect(-V, N);
+    float Up = saturate(R.z);
+    float3 SkyRefl = lerp(float3(0.32, 0.34, 0.40), float3(0.28, 0.56, 0.98), Up) * 0.9;
+
+    // Direct sun specular + faint tinted diffuse
+    float3 LSun = normalize(SunDirInt.xyz);
+    float3 SunRad = SunColCnt.rgb * SunDirInt.w;
+    float3 Direct = EvaluateDirectPBR(N, V, LSun, SunRad, BaseColor, 0.0, Roughness) * float3(0.45, 0.45, 0.45);
+    float3 HSun = normalize(LSun + V);
+    float SpecSun = pow(saturate(dot(N, HSun)), lerp(256.0, 12.0, Roughness));
+    Direct += SunRad * SpecSun * (0.25 + Fresnel.x);
+
+    // Forward point lights (up to 8)
+    for (uint i = 0u; i < PLCount; ++i)
+    {
+        uint LOff = 112u + i * 32u;
+        float4 PLPosR = asfloat(ViewBuf.Load4(LOff + 0u));
+        float4 PLColI = asfloat(ViewBuf.Load4(LOff + 16u));
+        float3 ToL = PLPosR.xyz - Input.WorldPos;
+        float Dist = length(ToL);
+        if (Dist < PLPosR.w)
+        {
+            float3 L = ToL / max(Dist, 1e-4);
+            float Atten = pow(saturate(1.0 - Dist / PLPosR.w), 2.0);
+            float3 H = normalize(L + V);
+            float Spec = pow(saturate(dot(N, H)), lerp(192.0, 10.0, Roughness));
+            Direct += PLColI.rgb * (PLColI.w * Atten * Spec * (0.4 + Fresnel.x));
+        }
+    }
+
+    float3 Color = BaseColor * (0.25 + Emissive) + Direct + SkyRefl * Fresnel * 1.4;
+    float FinalAlpha = saturate(Opacity + Fresnel.x * 0.65);
+    return float4(Color, FinalAlpha);
+}

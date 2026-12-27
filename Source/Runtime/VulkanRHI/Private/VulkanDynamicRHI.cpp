@@ -1622,6 +1622,16 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
             B.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
             B.alphaBlendOp = VK_BLEND_OP_ADD;
         }
+        else if (Desc.bAlphaBlend)
+        {
+            B.blendEnable = VK_TRUE;
+            B.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+            B.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            B.colorBlendOp = VK_BLEND_OP_ADD;
+            B.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+            B.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+            B.alphaBlendOp = VK_BLEND_OP_ADD;
+        }
     }
 
     VkPipelineColorBlendStateCreateInfo CB{};

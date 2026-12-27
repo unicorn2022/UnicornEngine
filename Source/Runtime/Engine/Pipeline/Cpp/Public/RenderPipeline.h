@@ -4,6 +4,7 @@
 #include "GPUScene.h"
 #include "ForwardVisibilityPass.h"
 #include "GPUDrivenVisibilityPass.h"
+#include "DeferredDecalPass.h"
 #include "CascadedShadowPass.h"
 #include "StandardDeferredLightingPass.h"
 #include "ClusteredDeferredLightingPass.h"
@@ -14,6 +15,7 @@
 #include "HybridGIPass.h"
 #include "LightingCompositePass.h"
 #include "SkyAndCloudPass.h"
+#include "TranslucencyPass.h"
 #include "ParticleAndBillboardPass.h"
 
 struct FStageRuntimeStats
@@ -62,6 +64,7 @@ public:
 
     FForwardVisibilityPass ForwardVisPass;
     FGPUDrivenVisibilityPass GPUDrivenVisPass;
+    FDeferredDecalPass DeferredDecalPass;
     FCascadedShadowPass CascadedShadowPass;
     FStandardDeferredLightingPass StdDeferredPass;
     FClusteredDeferredLightingPass ClusteredDeferredPass;
@@ -70,6 +73,7 @@ public:
     FHybridGIPass HybridGIPass;
     FLightingCompositePass LightingCompositePass;
     FSkyAndCloudPass SkyAndCloudPass;
+    FTranslucencyPass TranslucencyPass;
     FParticleAndBillboardPass ParticleAndBillboardPass;
     FToneMappingPass ToneMapPass;
     FPinInspectPass PinInspectPass;

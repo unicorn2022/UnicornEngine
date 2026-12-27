@@ -22,6 +22,8 @@ namespace
         case ESceneNodeType::SkyAtmosphere:    return "[云]";
         case ESceneNodeType::ParticleEmitter:  return "[粒]";
         case ESceneNodeType::Billboard:        return "[牌]";
+        case ESceneNodeType::Decal:            return "[贴]";
+        case ESceneNodeType::TranslucentMesh:  return "[透]";
         default:                               return "[点]";
         }
     }
