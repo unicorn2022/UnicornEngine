@@ -192,6 +192,10 @@ public:
     uint32 AllocateBindlessSamplerSlot();
     uint32 AllocateBindlessStorageImageSlot();
     uint32 AllocateBindlessStorageBufferSlot();
+    void FreeBindlessTextureSlot(uint32 Slot);
+    void FreeBindlessSamplerSlot(uint32 Slot);
+    void FreeBindlessStorageImageSlot(uint32 Slot);
+    void FreeBindlessStorageBufferSlot(uint32 Slot);
     void UpdateBindlessTexture(uint32 Slot, VkImageView View, bool bIsDepth = false);
     void UpdateBindlessSampler(uint32 Slot, VkSampler Sampler);
     void UpdateBindlessStorageImage(uint32 Slot, VkImageView View);
@@ -260,6 +264,11 @@ private:
     std::atomic<uint32> NextBindlessSamplerSlot{ 0 };
     std::atomic<uint32> NextBindlessStorageImageSlot{ 0 };
     std::atomic<uint32> NextBindlessStorageBufferSlot{ 0 };
+    std::mutex BindlessSlotMutex;
+    TArray<uint32> FreeBindlessTextureSlots;
+    TArray<uint32> FreeBindlessSamplerSlots;
+    TArray<uint32> FreeBindlessStorageImageSlots;
+    TArray<uint32> FreeBindlessStorageBufferSlots;
 
     std::mutex DeletionMutex;
     TArray<FDeferredDeletionEntry> DeletionQueue;

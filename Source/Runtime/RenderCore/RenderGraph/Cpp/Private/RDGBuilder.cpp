@@ -326,6 +326,15 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             Tex.CurrentAccess = Tex.ExtractFinalAccess;
         }
     }
+
+    // Safety release: ensure every acquired non-external, non-extracted transient texture returns to the pool
+    for (auto& Tex : Textures)
+    {
+        if (Tex.bLive && !Tex.bExternal && !Tex.bExtract && Tex.PhysicalTexture)
+        {
+            ActivePool->Release(Tex.PhysicalTexture);
+        }
+    }
 }
 
 FRHITextureRef FRDGBuilder::ResolveTexture(FRDGTextureHandle Handle) const

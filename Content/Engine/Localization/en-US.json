@@ -62,5 +62,7 @@
   "Profiler_Stage": "Stage",
   "Profiler_Impl": "Implementation",
   "Profiler_Time": "GPU Time (ms)",
-  "Profiler_VRAM": "Persistent VRAM"
+  "Profiler_VRAM": "Persistent VRAM",
+  "Pin_MV": "Motion Vector",
+  "Pin_MV_D": "Screen-space velocity field"
 }

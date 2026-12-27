@@ -116,7 +116,39 @@ bool UEditorEngine::InitImGui()
         Builder.AddText(AllLocText.c_str());
     }
     Builder.AddText(
-        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•");
+        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•矢栅锥凑糙盏轨遮挡塔剖矩联渲纹绑偏航俯仰朝向");
+    // Automatically collect all text from registered render stages and passes
+    for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
+    {
+        Builder.AddText(Slot.DisplayName.ToString().c_str());
+        auto AddPassText = [&](const FRenderPass* Pass)
+        {
+            if (!Pass) return;
+            const auto& D = Pass->GetDesc();
+            Builder.AddText(D.DisplayName.ToString().c_str());
+            Builder.AddText(D.Category.ToString().c_str());
+            Builder.AddText(D.BriefDescription.ToString().c_str());
+            for (const auto& Pin : D.Inputs)
+            {
+                Builder.AddText(Pin.DisplayName.ToString().c_str());
+                Builder.AddText(Pin.Description.ToString().c_str());
+            }
+            for (const auto& Pin : D.Outputs)
+            {
+                Builder.AddText(Pin.DisplayName.ToString().c_str());
+                Builder.AddText(Pin.Description.ToString().c_str());
+            }
+            for (const auto& Res : D.PrivateResources)
+            {
+                Builder.AddText(Res.DisplayName.ToString().c_str());
+            }
+        };
+        for (const auto& ImplName : Slot.AvailablePassTypeNames)
+        {
+            AddPassText(Pipeline.GetPassByTypeName(Slot.StageId, ImplName));
+        }
+        AddPassText(Pipeline.GetPassByTypeName(Slot.StageId, "NullRenderPass"));
+    }
     ImVector<ImWchar> BuiltRanges;
     Builder.BuildRanges(&BuiltRanges);
     FontGlyphRanges.assign(BuiltRanges.Data, BuiltRanges.Data + BuiltRanges.Size);
@@ -288,6 +320,8 @@ void UEditorEngine::RecreateViewportRT(uint32 NewW, uint32 NewH)
     VulkanRHI.FlushRHIThread();
     VulkanRHI.WaitIdle();
     ReleaseViewportRT();
+    TransientPool.ResetAll();
+    VulkanRHI.FlushDeferredDeletions(true);
 
     FRHITextureDesc D;
     D.Width = NewW;
@@ -489,8 +523,10 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
 {
     if (!ActiveWorld) return;
 
-    // Resize offscreen ViewportRT safely before starting this frame's rendering
-    if (PendingViewportSize.X != ViewportRTSize.X || PendingViewportSize.Y != ViewportRTSize.Y)
+    // Debounce offscreen ViewportRT resize while dragging splitters (left mouse button held)
+    const bool bLeftMouseDown = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
+    if ((PendingViewportSize.X != ViewportRTSize.X || PendingViewportSize.Y != ViewportRTSize.Y) &&
+        (!bLeftMouseDown || FrameIndex <= 2))
     {
         RecreateViewportRT(static_cast<uint32>(PendingViewportSize.X), static_cast<uint32>(PendingViewportSize.Y));
     }

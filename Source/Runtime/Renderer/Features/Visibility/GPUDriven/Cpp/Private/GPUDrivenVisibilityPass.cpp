@@ -88,7 +88,7 @@ FGPUDrivenVisibilityPass::FGPUDrivenVisibilityPass()
         { "GBufferB",     LOCTEXT("Pin_GBB", "法线/粗糙度 (GBufferB)"),   LOCTEXT("Pin_GBB_D", "RG=八面体法线, B=粗糙度, A=高光"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM },
         { "GBufferC",     LOCTEXT("Pin_GBC", "AO/着色模型 (GBufferC)"),   LOCTEXT("Pin_GBC_D", "R=AO, G=着色模型 ID"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
         { "SceneDepth",   LOCTEXT("Pin_Depth", "场景深度 (D32F)"),        LOCTEXT("Pin_Depth_D", "反向 Z 硬件深度缓冲"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
-        { "MotionVector", LOCTEXT("Pin_MV", "运动矢量"),                  LOCTEXT("Pin_MV_D", "屏幕空间速度场"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16_SFLOAT },
+        { "MotionVector", LOCTEXT("Pin_MV", "运动向量"),                  LOCTEXT("Pin_MV_D", "屏幕空间速度场"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16_SFLOAT },
         { "HiZPyramid",   LOCTEXT("Pin_HiZ", "Hi-Z 深度金字塔"),          LOCTEXT("Pin_HiZ_D", "反向 Z 最小深度金字塔"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R32_SFLOAT }
     };
     Desc.PrivateResources = {

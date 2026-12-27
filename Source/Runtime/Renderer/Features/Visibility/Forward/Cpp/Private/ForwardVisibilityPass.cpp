@@ -26,7 +26,7 @@ FForwardVisibilityPass::FForwardVisibilityPass()
     Desc.StageId = "Visibility";
     Desc.DisplayName = LOCTEXT("Pass_ForwardVis", "可见性阶段: 传统前向");
     Desc.Category = LOCTEXT("Cat_Visibility", "可见性");
-    Desc.BriefDescription = LOCTEXT("Pass_ForwardVis_Brief", "基于 CPU 视锥剔除与标准光栅化，直接输出标准化 G-Buffer A/B/C、运动矢量与反向 Z 深度。");
+    Desc.BriefDescription = LOCTEXT("Pass_ForwardVis_Brief", "基于 CPU 视锥剔除与标准光栅化，直接输出标准化 G-Buffer A/B/C、运动向量与反向 Z 深度。");
     Desc.Inputs = {
         { "Scene", LOCTEXT("Pin_Scene", "场景数据"), LOCTEXT("Pin_Scene_Desc", "渲染场景代理集合"), EPassPinDirection::Input, EPassResourceKind::Buffer }
     };
@@ -35,7 +35,7 @@ FForwardVisibilityPass::FForwardVisibilityPass()
         { "GBufferB",     LOCTEXT("Pin_GBB", "法线/粗糙度 (GBufferB)"),   LOCTEXT("Pin_GBB_D", "RG=八面体法线, B=粗糙度, A=高光"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM },
         { "GBufferC",     LOCTEXT("Pin_GBC", "AO/着色模型 (GBufferC)"),   LOCTEXT("Pin_GBC_D", "R=AO, G=着色模型 ID"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
         { "SceneDepth",   LOCTEXT("Pin_Depth", "场景深度 (D32F)"),        LOCTEXT("Pin_Depth_D", "反向 Z 硬件深度缓冲"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
-        { "MotionVector", LOCTEXT("Pin_MV", "运动矢量"),                  LOCTEXT("Pin_MV_D", "屏幕空间速度场"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16_SFLOAT }
+        { "MotionVector", LOCTEXT("Pin_MV", "运动向量"),                  LOCTEXT("Pin_MV_D", "屏幕空间速度场"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16_SFLOAT }
     };
     Desc.PrivateResources = {
         { "MeshDrawCommands", LOCTEXT("Res_MDC", "网格绘制指令缓冲"), EPassResourceKind::Buffer, "CPU 排序缓冲", 2 * 1024 * 1024, 0, true }

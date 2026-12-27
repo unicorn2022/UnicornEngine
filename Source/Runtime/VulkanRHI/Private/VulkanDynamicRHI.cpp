@@ -140,10 +140,15 @@ FVulkanBuffer::~FVulkanBuffer()
         VkBuffer B = Buffer;
         VmaAllocation A = Allocation;
         VmaAllocator Alloc = Allocator;
-        VkRHI->EnqueueDeferredDeletion([Alloc, B, A]() {
+        uint32 Slot = BindlessIndex;
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Alloc, B, A, Slot]() {
             if (Alloc && B != VK_NULL_HANDLE)
             {
                 vmaDestroyBuffer(Alloc, B, A);
+            }
+            if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
+            {
+                VkRHI->FreeBindlessStorageBufferSlot(Slot);
             }
         });
     }
@@ -173,7 +178,10 @@ FVulkanTexture::~FVulkanTexture()
         VkImage Img = bOwnsImage ? Image : VK_NULL_HANDLE;
         VmaAllocation Alloc = Allocation;
         VmaAllocator VmaAlloc = Allocator;
-        VkRHI->EnqueueDeferredDeletion([Dev, View, MipViews, Img, Alloc, VmaAlloc]() {
+        uint32 TexSlot = BindlessIndex;
+        TArray<uint32> UavSlots = std::move(MipBindlessUAVIndices);
+        uint32 FallbackUavSlot = UavSlots.empty() ? BindlessUAVIndex : UINT32_MAX;
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Dev, View, MipViews, Img, Alloc, VmaAlloc, TexSlot, UavSlots, FallbackUavSlot]() {
             if (Dev != VK_NULL_HANDLE)
             {
                 for (VkImageView MV : MipViews)
@@ -192,6 +200,18 @@ FVulkanTexture::~FVulkanTexture()
             {
                 vmaDestroyImage(VmaAlloc, Img, Alloc);
             }
+            if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
+            {
+                VkRHI->FreeBindlessTextureSlot(TexSlot);
+                for (uint32 UavSlot : UavSlots)
+                {
+                    VkRHI->FreeBindlessStorageImageSlot(UavSlot);
+                }
+                if (FallbackUavSlot != UINT32_MAX)
+                {
+                    VkRHI->FreeBindlessStorageImageSlot(FallbackUavSlot);
+                }
+            }
         });
     }
 }
@@ -203,10 +223,15 @@ FVulkanSampler::~FVulkanSampler()
         auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
         VkDevice Dev = Device;
         VkSampler S = Sampler;
-        VkRHI->EnqueueDeferredDeletion([Dev, S]() {
+        uint32 Slot = BindlessIndex;
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Dev, S, Slot]() {
             if (Dev != VK_NULL_HANDLE && S != VK_NULL_HANDLE)
             {
                 vkDestroySampler(Dev, S, nullptr);
+            }
+            if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
+            {
+                VkRHI->FreeBindlessSamplerSlot(Slot);
             }
         });
     }
@@ -992,6 +1017,13 @@ bool FVulkanDynamicRHI::CreateFrameSyncObjects()
 
 uint32 FVulkanDynamicRHI::AllocateBindlessTextureSlot()
 {
+    std::lock_guard Lock(BindlessSlotMutex);
+    if (!FreeBindlessTextureSlots.empty())
+    {
+        const uint32 Slot = FreeBindlessTextureSlots.back();
+        FreeBindlessTextureSlots.pop_back();
+        return Slot;
+    }
     const uint32 Slot = NextBindlessTextureSlot.fetch_add(1, std::memory_order_relaxed);
     checkf(Slot < GMaxBindlessTextures, "Bindless texture heap exhausted!");
     return Slot;
@@ -999,6 +1031,13 @@ uint32 FVulkanDynamicRHI::AllocateBindlessTextureSlot()
 
 uint32 FVulkanDynamicRHI::AllocateBindlessSamplerSlot()
 {
+    std::lock_guard Lock(BindlessSlotMutex);
+    if (!FreeBindlessSamplerSlots.empty())
+    {
+        const uint32 Slot = FreeBindlessSamplerSlots.back();
+        FreeBindlessSamplerSlots.pop_back();
+        return Slot;
+    }
     const uint32 Slot = NextBindlessSamplerSlot.fetch_add(1, std::memory_order_relaxed);
     checkf(Slot < GMaxBindlessSamplers, "Bindless sampler heap exhausted!");
     return Slot;
@@ -1006,6 +1045,13 @@ uint32 FVulkanDynamicRHI::AllocateBindlessSamplerSlot()
 
 uint32 FVulkanDynamicRHI::AllocateBindlessStorageImageSlot()
 {
+    std::lock_guard Lock(BindlessSlotMutex);
+    if (!FreeBindlessStorageImageSlots.empty())
+    {
+        const uint32 Slot = FreeBindlessStorageImageSlots.back();
+        FreeBindlessStorageImageSlots.pop_back();
+        return Slot;
+    }
     const uint32 Slot = NextBindlessStorageImageSlot.fetch_add(1, std::memory_order_relaxed);
     checkf(Slot < GMaxBindlessStorageImages, "Bindless storage image heap exhausted!");
     return Slot;
@@ -1013,9 +1059,44 @@ uint32 FVulkanDynamicRHI::AllocateBindlessStorageImageSlot()
 
 uint32 FVulkanDynamicRHI::AllocateBindlessStorageBufferSlot()
 {
+    std::lock_guard Lock(BindlessSlotMutex);
+    if (!FreeBindlessStorageBufferSlots.empty())
+    {
+        const uint32 Slot = FreeBindlessStorageBufferSlots.back();
+        FreeBindlessStorageBufferSlots.pop_back();
+        return Slot;
+    }
     const uint32 Slot = NextBindlessStorageBufferSlot.fetch_add(1, std::memory_order_relaxed);
     checkf(Slot < GMaxBindlessStorageBuffers, "Bindless storage buffer heap exhausted!");
     return Slot;
+}
+
+void FVulkanDynamicRHI::FreeBindlessTextureSlot(uint32 Slot)
+{
+    if (Slot == UINT32_MAX) return;
+    std::lock_guard Lock(BindlessSlotMutex);
+    FreeBindlessTextureSlots.push_back(Slot);
+}
+
+void FVulkanDynamicRHI::FreeBindlessSamplerSlot(uint32 Slot)
+{
+    if (Slot == UINT32_MAX) return;
+    std::lock_guard Lock(BindlessSlotMutex);
+    FreeBindlessSamplerSlots.push_back(Slot);
+}
+
+void FVulkanDynamicRHI::FreeBindlessStorageImageSlot(uint32 Slot)
+{
+    if (Slot == UINT32_MAX) return;
+    std::lock_guard Lock(BindlessSlotMutex);
+    FreeBindlessStorageImageSlots.push_back(Slot);
+}
+
+void FVulkanDynamicRHI::FreeBindlessStorageBufferSlot(uint32 Slot)
+{
+    if (Slot == UINT32_MAX) return;
+    std::lock_guard Lock(BindlessSlotMutex);
+    FreeBindlessStorageBufferSlots.push_back(Slot);
 }
 
 void FVulkanDynamicRHI::UpdateBindlessTexture(uint32 Slot, VkImageView View, bool bIsDepth)
@@ -2141,6 +2222,17 @@ void FVulkanDynamicRHI::Shutdown()
     StopRHIThread();
     WaitIdle();
     FlushDeferredDeletions(true);
+    {
+        std::lock_guard Lock(BindlessSlotMutex);
+        FreeBindlessTextureSlots.clear();
+        FreeBindlessSamplerSlots.clear();
+        FreeBindlessStorageImageSlots.clear();
+        FreeBindlessStorageBufferSlots.clear();
+        NextBindlessTextureSlot.store(0, std::memory_order_relaxed);
+        NextBindlessSamplerSlot.store(0, std::memory_order_relaxed);
+        NextBindlessStorageImageSlot.store(0, std::memory_order_relaxed);
+        NextBindlessStorageBufferSlot.store(0, std::memory_order_relaxed);
+    }
 
     Viewport.reset();
 

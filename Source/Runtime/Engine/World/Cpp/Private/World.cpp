@@ -40,7 +40,8 @@ bool UWorld::LoadStaticMeshScene(
     SceneExtentX = SceneBounds.Max.X - SceneBounds.Min.X;
     SceneExtentY = SceneBounds.Max.Y - SceneBounds.Min.Y;
     SceneRadius = std::max(120.0f, (SceneBounds.Max - SceneBounds.Min).Size() * 0.5f);
-    bIsLargeInterior = (SceneExtentX > 1500.0f) && (RequestedInstances == 1);
+    const float MaxHorizExtent = std::max(SceneExtentX, SceneExtentY);
+    bIsLargeInterior = (MaxHorizExtent > 1500.0f) && (RequestedInstances == 1);
     GridSide = static_cast<uint32>(std::ceil(std::sqrt(static_cast<double>(RequestedInstances))));
     const float GridSpacing = std::max(300.0f, SceneExtentX * 1.15f);
 
@@ -110,9 +111,9 @@ bool UWorld::LoadStaticMeshScene(
 
     if (bIsLargeInterior)
     {
-        DefaultCamera.Position = FVector(SceneCenter.X - SceneExtentX * 0.30f, SceneCenter.Y, SceneBounds.Min.Z + 185.0f);
-        DefaultCamera.YawDeg = 0.0f;
-        DefaultCamera.PitchDeg = 6.0f;
+        DefaultCamera.Position = FVector(80.0f, -794.3f, 133.9f);
+        DefaultCamera.YawDeg = 90.0f;   // Facing +Y down Sponza's main atrium corridor
+        DefaultCamera.PitchDeg = 4.0f;
         DefaultCamera.MoveSpeed = 380.0f;
     }
     else
@@ -162,8 +163,18 @@ void UWorld::Tick(float DeltaSec, float TimeSec)
         if (bIsLargeInterior)
         {
             const float T = static_cast<float>(i) / static_cast<float>(std::max<size_t>(1, Scene.PointLights.size()));
-            const float XPos = SceneCenter.X + (T - 0.5f) * SceneExtentX * 0.78f;
-            const float YPos = SceneCenter.Y + std::sin(TimeSec * 0.8f + Fi * 1.1f) * SceneExtentY * 0.22f;
+            float XPos = SceneCenter.X;
+            float YPos = SceneCenter.Y;
+            if (SceneExtentY > SceneExtentX)
+            {
+                YPos = SceneCenter.Y + (T - 0.5f) * SceneExtentY * 0.78f;
+                XPos = SceneCenter.X + std::sin(TimeSec * 0.8f + Fi * 1.1f) * SceneExtentX * 0.22f;
+            }
+            else
+            {
+                XPos = SceneCenter.X + (T - 0.5f) * SceneExtentX * 0.78f;
+                YPos = SceneCenter.Y + std::sin(TimeSec * 0.8f + Fi * 1.1f) * SceneExtentY * 0.22f;
+            }
             const float ZPos = SceneBounds.Min.Z + 220.0f + ((i % 2 == 0) ? 0.0f : 320.0f) + std::sin(TimeSec * 1.5f + Fi) * 35.0f;
             Scene.PointLights[i].Position = FVector(XPos, YPos, ZPos);
         }

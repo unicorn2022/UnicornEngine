@@ -78,6 +78,8 @@ void SOutlinerPanel::Draw(UWorld& World)
         return;
     }
 
+    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.56f);
+
     if (ImGui::Selectable(LOCTEXT("Details_DirLight", "主方向光 (太阳)").ToString().c_str(), SelectedItemIndex == 0))
         SelectedItemIndex = 0;
 
@@ -110,6 +112,8 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline)
         ImGui::End();
         return;
     }
+
+    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.56f);
 
     if (ImGui::CollapsingHeader(LOCTEXT("Details_DirLight", "主方向光 (太阳)").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
     {
@@ -147,6 +151,7 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline)
     if (ImGui::CollapsingHeader(LOCTEXT("Details_Camera", "摄像机").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::TextDisabled("位置: (%.1f, %.1f, %.1f)", World.Camera.Position.X, World.Camera.Position.Y, World.Camera.Position.Z);
+        ImGui::TextDisabled("朝向: Yaw %.1f° / Pitch %.1f°", World.Camera.YawDeg, World.Camera.PitchDeg);
         ImGui::SliderFloat("移动速度 (cm/s)", &World.Camera.MoveSpeed, 50.0f, 2000.0f);
         ImGui::SliderFloat("FOV (°)", &World.Camera.FovDeg, 25.0f, 95.0f);
         if (ImGui::Button(LOCTEXT("Details_ResetCam", "重置相机视角").ToString().c_str()))
@@ -155,6 +160,7 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline)
         }
     }
 
+    ImGui::PopItemWidth();
     ImGui::End();
 }
 
@@ -171,6 +177,8 @@ void SProfilerPanel::Draw(
         ImGui::End();
         return;
     }
+
+    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.56f);
 
     ImGui::Text("%s: %u   |   %s: %u   |   %s: %.2f MB   |   %s: ",
         LOCTEXT("Profiler_ActivePasses", "活跃 RDG Pass").ToString().c_str(), ActivePasses,
