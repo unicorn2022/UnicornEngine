@@ -9,15 +9,15 @@ namespace
     {
         float InvViewProj[16];     // 64B
         float CameraPos[3];        // 12B
-        uint32 GBufferAIdx;        //  4B
+        uint32 PackGBufferAB;      //  4B (low16=GBufferA, high16=GBufferB)
         float LightPosOrDir[3];    // 12B (Dir for directional, Pos cm for point)
-        uint32 GBufferBIdx;        //  4B
+        uint32 PackGBufferCD;      //  4B (low16=GBufferC, high16=Depth)
         float LightColor[3];       // 12B
-        uint32 GBufferCIdx;        //  4B
+        uint32 SamplerIdx;         //  4B
         float Intensity;           //  4B
         float Radius;              //  4B (0 = directional)
-        uint32 DepthIdx;           //  4B
-        uint32 SamplerIdx;         //  4B
+        uint32 ShadowDataBufIdx;   //  4B (UINT32_MAX = disabled)
+        float NearZ;               //  4B
     };
     static_assert(sizeof(FDeferredLightPC) == 128, "FDeferredLightPC must be 128 bytes!");
 }
@@ -94,7 +94,12 @@ void FStandardDeferredLightingPass::Shutdown()
     PointSampler.reset();
 }
 
-FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(FRDGBuilder& Builder, const FGBufferTargets& GBuffer, const FScene& Scene, const FSceneView& View)
+FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(
+    FRDGBuilder& Builder,
+    const FGBufferTargets& GBuffer,
+    const FScene& Scene,
+    const FSceneView& View,
+    const FCascadedShadowData* ShadowData)
 {
     const uint32 W = static_cast<uint32>(View.ViewportSize.X);
     const uint32 H = static_cast<uint32>(View.ViewportSize.Y);
@@ -108,11 +113,17 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(FRDGBuilder& Builder, 
         { GBuffer.GBufferC,   ERHIAccess::SRVGraphics },
         { GBuffer.SceneDepth, ERHIAccess::SRVGraphics }
     };
+    FRHIBufferRef ShadowDataBuf;
+    if (ShadowData && ShadowData->ShadowAtlas.IsValid() && ShadowData->ShadowDataBuffer)
+    {
+        Reads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVGraphics });
+        ShadowDataBuf = ShadowData->ShadowDataBuffer;
+    }
     TArray<FRDGTextureUsage> Writes = {
         { SceneHDR, ERHIAccess::RTV }
     };
 
-    Builder.AddPass("StandardDeferredLightingPass", Reads, Writes, [this, GBuffer, SceneHDR, &Scene, View](FRDGPassExecuteContext& Ctx)
+    Builder.AddPass("StandardDeferredLightingPass", Reads, Writes, [this, GBuffer, SceneHDR, ShadowDataBuf, &Scene, View](FRDGPassExecuteContext& Ctx)
     {
         if (!DirectionalPSO || !PointLightAdditivePSO || !PointSampler) return;
 
@@ -133,17 +144,17 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(FRDGBuilder& Builder, 
         Cmd.SetViewport(0, 0, static_cast<float>(View.ViewportSize.X), static_cast<float>(View.ViewportSize.Y));
         Cmd.SetScissor(0, 0, static_cast<uint32>(View.ViewportSize.X), static_cast<uint32>(View.ViewportSize.Y));
 
-        // 1. Directional light + sky hemisphere ambient
+        // 1. Directional light (CSM soft shadow) + sky hemisphere ambient
         FDeferredLightPC PC{};
         std::memcpy(PC.InvViewProj, View.InvViewProjMatrix.Data(), sizeof(PC.InvViewProj));
         PC.CameraPos[0] = View.CameraPosition.X;
         PC.CameraPos[1] = View.CameraPosition.Y;
         PC.CameraPos[2] = View.CameraPosition.Z;
-        PC.GBufferAIdx = TexA->GetBindlessIndex();
-        PC.GBufferBIdx = TexB->GetBindlessIndex();
-        PC.GBufferCIdx = TexC->GetBindlessIndex();
-        PC.DepthIdx    = TexD->GetBindlessIndex();
+        PC.PackGBufferAB = (TexA->GetBindlessIndex() & 0xFFFFu) | ((TexB->GetBindlessIndex() & 0xFFFFu) << 16u);
+        PC.PackGBufferCD = (TexC->GetBindlessIndex() & 0xFFFFu) | ((TexD->GetBindlessIndex() & 0xFFFFu) << 16u);
         PC.SamplerIdx  = PointSampler->GetBindlessIndex();
+        PC.ShadowDataBufIdx = ShadowDataBuf ? ShadowDataBuf->GetBindlessIndex() : UINT32_MAX;
+        PC.NearZ = View.NearZ;
 
         const FVector LightDir = (-Scene.DirectionalLight.Direction).GetSafeNormal();
         PC.LightPosOrDir[0] = LightDir.X; PC.LightPosOrDir[1] = LightDir.Y; PC.LightPosOrDir[2] = LightDir.Z;

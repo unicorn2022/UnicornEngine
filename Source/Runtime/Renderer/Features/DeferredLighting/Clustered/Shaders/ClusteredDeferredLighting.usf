@@ -1,0 +1,133 @@
+// ============================================================================
+// Clustered Deferred Lighting Compute Shader (Single-Pass CSM + Local Lights)
+// ============================================================================
+#include "/Engine/Common/BRDF.ush"
+#include "/Engine/Common/Shadows.ush"
+
+struct FClusterShadePC
+{
+    uint ClusterViewBufIdx;
+    uint PointLightBufIdx;
+    uint LightGridBufIdx;
+    uint LightIndexListBufIdx;
+    uint GBufferAIdx;
+    uint GBufferBIdx;
+    uint GBufferCIdx;
+    uint DepthIdx;
+    uint SamplerIdx;
+    uint SceneHDRUavIdx;
+    uint GridSizeX;
+    uint GridSizeY;
+    uint GridSizeZ;
+    uint Pad;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FClusterShadePC> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
+    uint ViewportW = ViewBuf.Load(240u);
+    uint ViewportH = ViewBuf.Load(244u);
+    if (DTid.x >= ViewportW || DTid.y >= ViewportH)
+    {
+        return;
+    }
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(ViewportW), float(ViewportH));
+    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(S, UV, 0).r;
+
+    RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.SceneHDRUavIdx)];
+
+    // Reversed-Z sky background (Depth == 0.0)
+    if (Depth <= 1e-6)
+    {
+        float Grad = saturate(1.0 - UV.y);
+        float3 Sky = lerp(float3(0.07, 0.09, 0.14), float3(0.24, 0.38, 0.62), Grad);
+        OutHDR[DTid.xy] = float4(Sky, 1.0);
+        return;
+    }
+
+    float4x4 InvViewProj = LoadMat4(ViewBuf, 128u);
+    float3 CameraPos     = asfloat(ViewBuf.Load3(192u));
+    float NearZ          = asfloat(ViewBuf.Load(204u));
+    float3 DirLightDir   = asfloat(ViewBuf.Load3(208u));
+    float FarZ           = asfloat(ViewBuf.Load(220u));
+    float3 DirLightColor = asfloat(ViewBuf.Load3(224u));
+    float DirLightInt    = asfloat(ViewBuf.Load(236u));
+    uint ShadowDataIdx   = ViewBuf.Load(252u);
+
+    float4 GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferAIdx)].SampleLevel(S, UV, 0);
+    float4 GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].SampleLevel(S, UV, 0);
+    float4 GBC = BindlessTextures[NonUniformResourceIndex(PC.GBufferCIdx)].SampleLevel(S, UV, 0);
+
+    float3 BaseColor = GBA.rgb;
+    float Metallic   = GBA.a;
+    float3 N         = DecodeOctNormal(GBB.xy);
+    float Roughness  = max(GBB.z, 0.05);
+    float AO         = GBC.r;
+
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
+    float3 V = normalize(CameraPos - WorldPos);
+    float ViewDepthCm = NearZ / max(Depth, 1e-6);
+
+    // 1. Directional light (CSM 4-cascade soft shadow) + hemisphere ambient
+    float3 LDir = normalize(DirLightDir);
+    float Shadow = SampleCSMShadow(ShadowDataIdx, WorldPos, N, ViewDepthCm);
+    float3 Color = EvaluateDirectPBR(N, V, LDir, BaseColor, Metallic, Roughness, DirLightColor * DirLightInt) * Shadow;
+    float Hemi = N.z * 0.5 + 0.5;
+    Color += lerp(float3(0.06, 0.07, 0.10), float3(0.22, 0.28, 0.38), Hemi) * BaseColor * AO;
+
+    // 2. Lookup 3D cluster & accumulate local dynamic lights in a single pass
+    float LogZ = log(max(ViewDepthCm, NearZ) / NearZ) / log(FarZ / NearZ);
+    uint TileX = min((DTid.x * PC.GridSizeX) / ViewportW, PC.GridSizeX - 1u);
+    uint TileY = min((DTid.y * PC.GridSizeY) / ViewportH, PC.GridSizeY - 1u);
+    uint SliceZ = (uint)clamp(floor(LogZ * float(PC.GridSizeZ)), 0.0, float(PC.GridSizeZ - 1u));
+    uint ClusterIdx = TileX + TileY * PC.GridSizeX + SliceZ * (PC.GridSizeX * PC.GridSizeY);
+
+    RWByteAddressBuffer GridBuf  = BindlessBuffers[NonUniformResourceIndex(PC.LightGridBufIdx)];
+    RWByteAddressBuffer IdxBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LightIndexListBufIdx)];
+    RWByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(PC.PointLightBufIdx)];
+
+    uint2 GridEntry = GridBuf.Load2(ClusterIdx * 8u);
+    uint Offset = GridEntry.x;
+    uint Count  = GridEntry.y;
+
+    for (uint k = 0u; k < Count; ++k)
+    {
+        uint LightIdx = IdxBuf.Load((Offset + k) * 4u);
+        float4 PosRad = asfloat(LightBuf.Load4(LightIdx * 32u));
+        float4 ColInt = asfloat(LightBuf.Load4(LightIdx * 32u + 16u));
+
+        float3 ToLight = PosRad.xyz - WorldPos;
+        float Dist = length(ToLight);
+        if (Dist >= PosRad.w)
+        {
+            continue;
+        }
+        float3 L = ToLight / max(Dist, 1e-4);
+        float NormD = Dist / max(PosRad.w, 1.0);
+        float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
+        Atten = (Atten * Atten) / max((Dist * 0.01) * (Dist * 0.01) + 0.25, 0.1);
+        Color += EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, ColInt.rgb * ColInt.w * Atten);
+    }
+
+    OutHDR[DTid.xy] = float4(Color, 1.0);
+}

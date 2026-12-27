@@ -1,0 +1,80 @@
+// ============================================================================
+// Clustered Deferred Lighting - Build 16x9x24 Log-Z View-Space AABBs
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FClusterBuildPC
+{
+    uint ClusterViewBufIdx;
+    uint ClusterAABBBufIdx;
+    uint GridSizeX;
+    uint GridSizeY;
+    uint GridSizeZ;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FClusterBuildPC> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+float3 ScreenUVToViewRay(float2 UV, float4x4 InvProj)
+{
+    float2 NDC = UV * 2.0 - 1.0;
+    float4 V = mul(InvProj, float4(NDC.x, NDC.y, 1.0, 1.0));
+    float3 P = V.xyz / max(V.w, 1e-6);
+    return P / max(P.z, 1e-6); // normalized so Z = 1.0 in view space (+Z forward)
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint TotalClusters = PC.GridSizeX * PC.GridSizeY * PC.GridSizeZ;
+    uint Idx = DTid.x;
+    if (Idx >= TotalClusters)
+    {
+        return;
+    }
+
+    uint TileX = Idx % PC.GridSizeX;
+    uint TileY = (Idx / PC.GridSizeX) % PC.GridSizeY;
+    uint SliceZ = Idx / (PC.GridSizeX * PC.GridSizeY);
+
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
+    float4x4 InvProj = LoadMat4(ViewBuf, 64u);
+    float NearZ = asfloat(ViewBuf.Load(204u));
+    float FarZ  = asfloat(ViewBuf.Load(220u));
+
+    float2 UVMin = float2(float(TileX), float(TileY)) / float2(float(PC.GridSizeX), float(PC.GridSizeY));
+    float2 UVMax = float2(float(TileX + 1u), float(TileY + 1u)) / float2(float(PC.GridSizeX), float(PC.GridSizeY));
+
+    float ZNear = NearZ * pow(FarZ / NearZ, float(SliceZ) / float(PC.GridSizeZ));
+    float ZFar  = NearZ * pow(FarZ / NearZ, float(SliceZ + 1u) / float(PC.GridSizeZ));
+
+    float3 R00 = ScreenUVToViewRay(float2(UVMin.x, UVMin.y), InvProj);
+    float3 R10 = ScreenUVToViewRay(float2(UVMax.x, UVMin.y), InvProj);
+    float3 R01 = ScreenUVToViewRay(float2(UVMin.x, UVMax.y), InvProj);
+    float3 R11 = ScreenUVToViewRay(float2(UVMax.x, UVMax.y), InvProj);
+
+    float3 MinP = min(min(R00 * ZNear, R10 * ZNear), min(R01 * ZNear, R11 * ZNear));
+    MinP = min(MinP, min(min(R00 * ZFar, R10 * ZFar), min(R01 * ZFar, R11 * ZFar)));
+
+    float3 MaxP = max(max(R00 * ZNear, R10 * ZNear), max(R01 * ZNear, R11 * ZNear));
+    MaxP = max(MaxP, max(max(R00 * ZFar, R10 * ZFar), max(R01 * ZFar, R11 * ZFar)));
+
+    RWByteAddressBuffer AABBBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterAABBBufIdx)];
+    uint ByteOff = Idx * 32u;
+    AABBBuf.Store4(ByteOff + 0u,  asuint(float4(MinP, 0.0)));
+    AABBBuf.Store4(ByteOff + 16u, asuint(float4(MaxP, 0.0)));
+}

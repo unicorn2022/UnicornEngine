@@ -2,6 +2,7 @@
 
 #include "RenderPass.h"
 #include "Scene.h"
+#include "CascadedShadowPass.h"
 
 class FStandardDeferredLightingPass final : public FRenderPass
 {
@@ -14,7 +15,12 @@ public:
     bool Initialize(class FDynamicRHI& RHI);
     void Shutdown();
 
-    FRDGTextureHandle AddToRDG(FRDGBuilder& Builder, const FGBufferTargets& GBuffer, const FScene& Scene, const FSceneView& View);
+    FRDGTextureHandle AddToRDG(
+        FRDGBuilder& Builder,
+        const FGBufferTargets& GBuffer,
+        const FScene& Scene,
+        const FSceneView& View,
+        const FCascadedShadowData* ShadowData = nullptr);
 
 private:
     FRenderPassDesc Desc;

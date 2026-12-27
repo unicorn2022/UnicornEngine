@@ -209,6 +209,20 @@ struct FMatrix
         Proj[3][2] = NearZ;   // At Z_view = NearZ -> Z_ndc = NearZ / NearZ = 1.0
         return FMatrix(Proj);
     }
+
+    // Reversed-Z Orthographic Projection for Vulkan (NDC: X in [-1,1], Y flipped [-1,1] down, Z: Near=1.0, Far=0.0)
+    static FMatrix OrthoReversedZ(float Left, float Right, float Bottom, float Top, float NearZ, float FarZ)
+    {
+        glm::mat4 Proj(0.0f);
+        Proj[0][0] = 2.0f / (Right - Left);
+        Proj[3][0] = -(Right + Left) / (Right - Left);
+        Proj[1][1] = -2.0f / (Top - Bottom); // Vulkan Y-down clip space
+        Proj[3][1] = (Top + Bottom) / (Top - Bottom);
+        Proj[2][2] = -1.0f / (FarZ - NearZ);
+        Proj[3][2] = FarZ / (FarZ - NearZ);
+        Proj[3][3] = 1.0f;
+        return FMatrix(Proj);
+    }
 };
 
 struct FTransform

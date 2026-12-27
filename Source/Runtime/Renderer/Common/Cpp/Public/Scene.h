@@ -39,6 +39,8 @@ struct FSceneView
     FMatrix ViewProjMatrix = FMatrix::Identity();
     FMatrix InvViewProjMatrix = FMatrix::Identity();
     FMatrix PrevViewProjMatrix = FMatrix::Identity();
+    float NearZ = 10.0f;
+    float FarZ = 12000.0f;
     float TimeSeconds = 0.0f;
 };
 

@@ -2,20 +2,21 @@
 // Standard Deferred Lighting Pass (Directional + Additive Local Point Lights)
 // ============================================================================
 #include "/Engine/Common/BRDF.ush"
+#include "/Engine/Common/Shadows.ush"
 
 struct FDeferredLightPC
 {
     float4x4 InvViewProj;
     float3 CameraPos;
-    uint GBufferAIdx;
+    uint PackGBufferAB;
     float3 LightPosOrDir;
-    uint GBufferBIdx;
+    uint PackGBufferCD;
     float3 LightColor;
-    uint GBufferCIdx;
+    uint SamplerIdx;
     float Intensity;
     float Radius;
-    uint DepthIdx;
-    uint SamplerIdx;
+    uint ShadowDataBufIdx;
+    float NearZ;
 };
 
 [[vk::push_constant]]
@@ -36,8 +37,13 @@ FVSOutput MainVS(uint VertexID : SV_VertexID)
 
 float4 MainPS(FVSOutput Input) : SV_TARGET
 {
+    uint GBufferAIdx = PC.PackGBufferAB & 0xFFFFu;
+    uint GBufferBIdx = PC.PackGBufferAB >> 16u;
+    uint GBufferCIdx = PC.PackGBufferCD & 0xFFFFu;
+    uint DepthIdx    = PC.PackGBufferCD >> 16u;
+
     SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
-    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].Sample(S, Input.UV).r;
+    float Depth = BindlessTextures[NonUniformResourceIndex(DepthIdx)].Sample(S, Input.UV).r;
 
     // Reversed-Z sky background (Depth == 0.0)
     if (Depth <= 1e-6)
@@ -51,9 +57,9 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         return float4(Sky, 1.0);
     }
 
-    float4 GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferAIdx)].Sample(S, Input.UV);
-    float4 GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].Sample(S, Input.UV);
-    float4 GBC = BindlessTextures[NonUniformResourceIndex(PC.GBufferCIdx)].Sample(S, Input.UV);
+    float4 GBA = BindlessTextures[NonUniformResourceIndex(GBufferAIdx)].Sample(S, Input.UV);
+    float4 GBB = BindlessTextures[NonUniformResourceIndex(GBufferBIdx)].Sample(S, Input.UV);
+    float4 GBC = BindlessTextures[NonUniformResourceIndex(GBufferCIdx)].Sample(S, Input.UV);
 
     float3 BaseColor = GBA.rgb;
     float Metallic   = GBA.a;
@@ -66,9 +72,11 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
 
     if (PC.Radius <= 0.0)
     {
-        // Directional key light + sky hemisphere ambient (UE LH Z-Up: +Z is Up)
+        // Directional key light (with CSM 4-cascade soft shadow) + sky hemisphere ambient
         float3 L = normalize(PC.LightPosOrDir);
-        float3 Direct = EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity);
+        float ViewDepthCm = PC.NearZ / max(Depth, 1e-6);
+        float Shadow = SampleCSMShadow(PC.ShadowDataBufIdx, WorldPos, N, ViewDepthCm);
+        float3 Direct = EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity) * Shadow;
         float Hemi = N.z * 0.5 + 0.5;
         float3 Ambient = lerp(float3(0.06, 0.07, 0.10), float3(0.22, 0.28, 0.38), Hemi) * BaseColor * AO;
         return float4(Direct + Ambient, 1.0);

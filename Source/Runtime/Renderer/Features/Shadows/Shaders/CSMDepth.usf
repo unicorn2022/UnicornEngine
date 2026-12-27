@@ -1,0 +1,24 @@
+// ============================================================================
+// Cascaded Shadow Map Depth-Only Pass
+// ============================================================================
+struct FCSMDepthPC
+{
+    float4x4 LightMVP;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FCSMDepthPC> PC;
+
+struct FVSInput
+{
+    [[vk::location(0)]] float3 Position : POSITION;
+};
+
+float4 MainVS(FVSInput Input) : SV_POSITION
+{
+    return mul(PC.LightMVP, float4(Input.Position, 1.0));
+}
+
+void MainPS()
+{
+}
