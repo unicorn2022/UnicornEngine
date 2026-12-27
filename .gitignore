@@ -9,6 +9,7 @@ CMakeUserPresets.json
 
 # Compiler / linker outputs
 *.obj
+!Content/**/*.obj
 *.o
 *.pdb
 *.ilk
