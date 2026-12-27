@@ -1,0 +1,62 @@
+// ============================================================================
+// Reversed-Z Hi-Z Depth Pyramid Build (Min-reduction for conservative culling)
+// ============================================================================
+#define UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
+#include "/Engine/Common/Common.ush"
+
+[[vk::binding(2, 0)]] RWTexture2D<float> BindlessStorageImagesF[];
+
+struct FHiZPushConstants
+{
+    uint SrcIdx;     // Texture2D SRV index for Mip0, or UAV index for Mip >= 1
+    uint DstUavIdx;
+    uint SrcWidth;
+    uint SrcHeight;
+    uint DstWidth;
+    uint DstHeight;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FHiZPushConstants> PC;
+
+[numthreads(8, 8, 1)]
+void HiZMip0CS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.DstWidth || DTid.y >= PC.DstHeight)
+    {
+        return;
+    }
+
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.SrcIdx)];
+    int2 BaseCoord = int2(DTid.xy * 2);
+    int2 MaxCoord = int2(PC.SrcWidth - 1, PC.SrcHeight - 1);
+
+    float D0 = DepthTex.Load(int3(clamp(BaseCoord + int2(0, 0), int2(0, 0), MaxCoord), 0)).r;
+    float D1 = DepthTex.Load(int3(clamp(BaseCoord + int2(1, 0), int2(0, 0), MaxCoord), 0)).r;
+    float D2 = DepthTex.Load(int3(clamp(BaseCoord + int2(0, 1), int2(0, 0), MaxCoord), 0)).r;
+    float D3 = DepthTex.Load(int3(clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord), 0)).r;
+
+    float MinDepth = min(min(D0, D1), min(D2, D3));
+    BindlessStorageImagesF[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = MinDepth;
+}
+
+[numthreads(8, 8, 1)]
+void HiZDownsampleCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.DstWidth || DTid.y >= PC.DstHeight)
+    {
+        return;
+    }
+
+    RWTexture2D<float> SrcMip = BindlessStorageImagesF[NonUniformResourceIndex(PC.SrcIdx)];
+    int2 BaseCoord = int2(DTid.xy * 2);
+    int2 MaxCoord = int2(PC.SrcWidth - 1, PC.SrcHeight - 1);
+
+    float D0 = SrcMip[clamp(BaseCoord + int2(0, 0), int2(0, 0), MaxCoord)];
+    float D1 = SrcMip[clamp(BaseCoord + int2(1, 0), int2(0, 0), MaxCoord)];
+    float D2 = SrcMip[clamp(BaseCoord + int2(0, 1), int2(0, 0), MaxCoord)];
+    float D3 = SrcMip[clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord)];
+
+    float MinDepth = min(min(D0, D1), min(D2, D3));
+    BindlessStorageImagesF[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = MinDepth;
+}

@@ -15,6 +15,7 @@ public:
     uint64 SizeBytes = 0;
     uint64 DeviceAddress = 0;
     void* MappedPtr = nullptr;
+    uint32 BindlessIndex = UINT32_MAX;
     FString DebugName;
 
     ~FVulkanBuffer() override;
@@ -22,6 +23,8 @@ public:
     uint64 GetSize() const override { return SizeBytes; }
     uint64 GetDeviceAddress() const override { return DeviceAddress; }
     void* GetMappedData() const override { return MappedPtr; }
+    uint32 GetBindlessIndex() const override { return BindlessIndex; }
+    void UpdateData(const void* Data, uint64 SizeBytes, uint64 Offset = 0) override;
 };
 
 class FVulkanTexture final : public FRHITexture
@@ -29,18 +32,26 @@ class FVulkanTexture final : public FRHITexture
 public:
     VkImage Image = VK_NULL_HANDLE;
     VkImageView ImageView = VK_NULL_HANDLE;
+    TArray<VkImageView> MipImageViews;
+    TArray<uint32> MipBindlessUAVIndices;
     VmaAllocation Allocation = VK_NULL_HANDLE;
     VmaAllocator Allocator = VK_NULL_HANDLE;
     bool bOwnsImage = true;
     bool bIsSwapchainImage = false;
     FRHITextureDesc Desc;
     uint32 BindlessIndex = UINT32_MAX;
+    uint32 BindlessUAVIndex = UINT32_MAX;
     VkImageLayout CurrentLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
     ~FVulkanTexture() override;
     const FString& GetDebugName() const override { return Desc.DebugName; }
     const FRHITextureDesc& GetDesc() const override { return Desc; }
     uint32 GetBindlessIndex() const override { return BindlessIndex; }
+    uint32 GetBindlessUAVIndex() const override { return BindlessUAVIndex; }
+    uint32 GetMipBindlessUAVIndex(uint32 Mip) const override
+    {
+        return (Mip < MipBindlessUAVIndices.size()) ? MipBindlessUAVIndices[Mip] : BindlessUAVIndex;
+    }
 };
 
 class FVulkanSampler final : public FRHISampler
@@ -81,6 +92,19 @@ public:
     ~FVulkanGraphicsPipelineState() override;
     const FString& GetDebugName() const override { return Desc.DebugName; }
     const FRHIGraphicsPipelineDesc& GetDesc() const override { return Desc; }
+};
+
+class FVulkanComputePipelineState final : public FRHIComputePipelineState
+{
+public:
+    VkPipeline Pipeline = VK_NULL_HANDLE;
+    VkDevice Device = VK_NULL_HANDLE;
+    FRHIShaderRef ComputeShader;
+    FString DebugName;
+
+    ~FVulkanComputePipelineState() override;
+    const FString& GetDebugName() const override { return DebugName; }
+    const FRHIShaderRef& GetComputeShader() const override { return ComputeShader; }
 };
 
 class FVulkanDynamicRHI;
@@ -137,6 +161,7 @@ public:
     FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) override;
     FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) override;
     FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) override;
+    FRHIComputePipelineStateRef CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName) override;
 
     void BeginFrame_RHI(uint64 FrameNumber) override;
     void SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool bPresent = true) override;
@@ -165,8 +190,12 @@ public:
 
     uint32 AllocateBindlessTextureSlot();
     uint32 AllocateBindlessSamplerSlot();
+    uint32 AllocateBindlessStorageImageSlot();
+    uint32 AllocateBindlessStorageBufferSlot();
     void UpdateBindlessTexture(uint32 Slot, VkImageView View, bool bIsDepth = false);
     void UpdateBindlessSampler(uint32 Slot, VkSampler Sampler);
+    void UpdateBindlessStorageImage(uint32 Slot, VkImageView View);
+    void UpdateBindlessStorageBuffer(uint32 Slot, VkBuffer Buffer, uint64 Range);
     void SetObjectDebugName(uint64 Handle, VkObjectType Type, const FString& Name) const;
 
     static VkFormat ToVkFormat(EPixelFormat Format);
@@ -229,6 +258,8 @@ private:
     std::atomic<uint64> CompletedFrames{ 0 };
     std::atomic<uint32> NextBindlessTextureSlot{ 0 };
     std::atomic<uint32> NextBindlessSamplerSlot{ 0 };
+    std::atomic<uint32> NextBindlessStorageImageSlot{ 0 };
+    std::atomic<uint32> NextBindlessStorageBufferSlot{ 0 };
 
     std::mutex DeletionMutex;
     TArray<FDeferredDeletionEntry> DeletionQueue;

@@ -6,6 +6,8 @@
 constexpr uint32 GMaxFramesInFlight = 2;
 constexpr uint32 GMaxBindlessTextures = 4096;
 constexpr uint32 GMaxBindlessSamplers = 32;
+constexpr uint32 GMaxBindlessStorageImages = 1024;
+constexpr uint32 GMaxBindlessStorageBuffers = 1024;
 constexpr uint32 GMaxPushConstantSize = 128;
 
 enum class EPixelFormat : uint8

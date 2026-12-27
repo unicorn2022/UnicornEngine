@@ -1,0 +1,61 @@
+#pragma once
+
+#include "RenderPass.h"
+#include "GPUScene.h"
+
+class FGPUDrivenVisibilityPass final : public FRenderPass
+{
+public:
+    FGPUDrivenVisibilityPass();
+
+    bool Initialize(FDynamicRHI& RHI);
+    void Shutdown();
+
+    const FRenderPassDesc& GetDesc() const override { return Desc; }
+    FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const override;
+
+    // Orchestrates 5 RDG passes:
+    //   1. Phase1 Cull & Raster (Frustum + Prev-frame Hi-Z -> VisibilityBuffer + SceneDepth)
+    //   2. Build Hi-Z Pyramid (Phase 1)
+    //   3. Phase2 Disocclusion Cull & Raster (Current Hi-Z -> append to VisibilityBuffer + SceneDepth)
+    //   4. Build Hi-Z Pyramid (Final, kept in SRVCompute for next frame & SSGI)
+    //   5. Visibility Resolve (analytic barycentrics -> standardized GBufferA/B/C + MotionVector)
+    FGBufferTargets AddToRDG(
+        FRDGBuilder& Builder,
+        const FGPUScene& GPUScene,
+        const FSceneView& View,
+        FRDGTextureHandle* OutHiZHandle = nullptr);
+
+private:
+    bool EnsureHiZResources(FDynamicRHI& RHI, uint32 ViewportW, uint32 ViewportH);
+    void EnsureCullBuffers(FDynamicRHI& RHI, uint32 RequiredInstances);
+    void ReleaseHiZResources();
+
+    FRenderPassDesc Desc;
+    FRHIComputePipelineStateRef Phase1CullPSO;
+    FRHIComputePipelineStateRef Phase2CullPSO;
+    FRHIComputePipelineStateRef HiZMip0PSO;
+    FRHIComputePipelineStateRef HiZDownsamplePSO;
+    FRHIGraphicsPipelineStateRef VisRasterPSO;
+    FRHIGraphicsPipelineStateRef VisResolvePSO;
+    FRHISamplerRef NearestClampSampler;
+
+    // Ping-pong persistent Hi-Z pyramids (R32_SFLOAT, half-res base mip, up to 8 mips)
+    FRHITextureRef HiZTextures[2];
+    uint32 HiZWidth = 0;
+    uint32 HiZHeight = 0;
+    uint32 HiZMipCount = 0;
+    uint32 HiZReadIdx = 0;
+    bool bHasPrevHiZ = false;
+    bool bHiZInitialized[2]{ false, false };
+    FIntPoint CachedViewportSize{ 0, 0 };
+
+    // Persistent GPU-Driven culling & indirect buffers (grown on demand)
+    FRHIBufferRef DrawArgsBuffer;
+    FRHIBufferRef DrawCountBuffer;
+    FRHIBufferRef OccludedListBuffer;
+    FRHIBufferRef OccludedCountBuffer;
+    FRHIBufferRef CameraMatrixBuffers[GMaxFramesInFlight]; // 128B each: ViewProj + PrevViewProj (ring-buffered per frame in flight)
+    uint32 CameraSlotIndex = 0;
+    uint32 BufferInstanceCapacity = 0;
+};

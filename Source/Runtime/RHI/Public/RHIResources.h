@@ -15,6 +15,8 @@ public:
     virtual uint64 GetSize() const = 0;
     virtual uint64 GetDeviceAddress() const = 0;
     virtual void* GetMappedData() const = 0;
+    virtual uint32 GetBindlessIndex() const { return UINT32_MAX; }
+    virtual void UpdateData(const void* Data, uint64 SizeBytes, uint64 Offset = 0) = 0;
 };
 
 class FRHITexture : public IRHIResource
@@ -22,6 +24,8 @@ class FRHITexture : public IRHIResource
 public:
     virtual const FRHITextureDesc& GetDesc() const = 0;
     virtual uint32 GetBindlessIndex() const = 0;
+    virtual uint32 GetBindlessUAVIndex() const { return UINT32_MAX; }
+    virtual uint32 GetMipBindlessUAVIndex(uint32 Mip) const { (void)Mip; return GetBindlessUAVIndex(); }
 };
 
 class FRHISampler : public IRHIResource
@@ -59,6 +63,12 @@ public:
     virtual const FRHIGraphicsPipelineDesc& GetDesc() const = 0;
 };
 
+class FRHIComputePipelineState : public IRHIResource
+{
+public:
+    virtual const TSharedPtr<FRHIShader>& GetComputeShader() const = 0;
+};
+
 class FRHIViewport
 {
 public:
@@ -74,4 +84,5 @@ using FRHITextureRef = TSharedPtr<FRHITexture>;
 using FRHISamplerRef = TSharedPtr<FRHISampler>;
 using FRHIShaderRef = TSharedPtr<FRHIShader>;
 using FRHIGraphicsPipelineStateRef = TSharedPtr<FRHIGraphicsPipelineState>;
+using FRHIComputePipelineStateRef = TSharedPtr<FRHIComputePipelineState>;
 using FRHIViewportRef = TSharedPtr<FRHIViewport>;

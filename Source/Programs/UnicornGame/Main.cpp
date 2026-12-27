@@ -12,7 +12,9 @@
 #include "AssetImporter.h"
 #include "AssetArchive.h"
 #include "Scene.h"
+#include "GPUScene.h"
 #include "ForwardVisibilityPass.h"
+#include "GPUDrivenVisibilityPass.h"
 #include "StandardDeferredLightingPass.h"
 #include "ToneMappingPass.h"
 
@@ -46,6 +48,30 @@ namespace
         return FString(UNICORN_SOURCE_DIR) + "/Content/Samples/SampleScene.obj";
     }
 
+    bool ParseUseGPUDriven(int Argc, char** Argv)
+    {
+        for (int i = 1; i + 1 < Argc; ++i)
+        {
+            if (std::strcmp(Argv[i], "--visibility") == 0)
+            {
+                return std::strcmp(Argv[i + 1], "forward") != 0;
+            }
+        }
+        return true; // Default: GPU-Driven Two-Pass Hi-Z
+    }
+
+    uint32 ParseInstanceCount(int Argc, char** Argv)
+    {
+        for (int i = 1; i + 1 < Argc; ++i)
+        {
+            if (std::strcmp(Argv[i], "--instances") == 0)
+            {
+                return static_cast<uint32>(std::max(1, std::atoi(Argv[i + 1])));
+            }
+        }
+        return 1;
+    }
+
     void ApplyWindowIcon(SDL_Window* Window)
     {
         SDL_SysWMinfo WmInfo{};
@@ -68,8 +94,11 @@ int main(int Argc, char** Argv)
     const uint32 GTIdHash = static_cast<uint32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
     const uint32 SmokeFrames = ParseSmokeFrames(Argc, Argv);
     const FString ModelPath = ParseModelPath(Argc, Argv);
+    bool bUseGPUDriven = ParseUseGPUDriven(Argc, Argv);
+    const uint32 RequestedInstances = ParseInstanceCount(Argc, Argv);
 
-    UNICORN_LOG(LogTemp, Display, "UnicornEngine Game Mode 启动 (M2 延迟渲染管线, SmokeFrames=%u)", SmokeFrames);
+    UNICORN_LOG(LogTemp, Display, "UnicornEngine Game Mode 启动 (M3 延迟渲染管线, Visibility=%s, Instances=%u, SmokeFrames=%u)",
+        bUseGPUDriven ? "GPUDriven" : "Forward", RequestedInstances, SmokeFrames);
 
     // 1. Core services
     FLocalizationManager::Get().LoadDefaultEngineLanguages();
@@ -91,7 +120,7 @@ int main(int Argc, char** Argv)
     }
 
     SDL_Window* Window = SDL_CreateWindow(
-        "UnicornEngine Game (M2 Deferred)",
+        "UnicornEngine Game (M3 GPU-Driven Deferred)",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         static_cast<int>(InitialW), static_cast<int>(InitialH),
         WindowFlags);
@@ -145,17 +174,20 @@ int main(int Argc, char** Argv)
 
     // 6. Initialize Render Passes & Register Stage Slots
     FForwardVisibilityPass ForwardVisPass;
+    FGPUDrivenVisibilityPass GPUDrivenVisPass;
     FStandardDeferredLightingPass StdDeferredPass;
     FToneMappingPass ToneMapPass;
 
     const EPixelFormat SwapFmt = VulkanRHI.GetViewport()->GetCurrentBackBuffer()->GetDesc().Format;
     if (!ForwardVisPass.Initialize(VulkanRHI) ||
+        !GPUDrivenVisPass.Initialize(VulkanRHI) ||
         !StdDeferredPass.Initialize(VulkanRHI) ||
         !ToneMapPass.Initialize(VulkanRHI, SwapFmt))
     {
         UNICORN_LOG(LogTemp, Error, "延迟渲染管线 Pass 初始化失败");
         ToneMapPass.Shutdown();
         StdDeferredPass.Shutdown();
+        GPUDrivenVisPass.Shutdown();
         ForwardVisPass.Shutdown();
         SceneMesh.reset();
         VulkanRHI.Shutdown();
@@ -166,15 +198,37 @@ int main(int Argc, char** Argv)
 
     auto& StageReg = FRenderStageRegistry::Get();
     StageReg.RegisterPassImplementation("Visibility", "ForwardVisibilityPass");
+    StageReg.RegisterPassImplementation("Visibility", "GPUDrivenVisibilityPass");
     StageReg.RegisterPassImplementation("DeferredLighting", "StandardDeferredLightingPass");
     StageReg.RegisterPassImplementation("PostProcess", "ToneMappingPass");
 
-    // 7. Build Scene (1 directional light + 4 orbiting colored dynamic point lights)
+    // 7. Build Scene (1 directional light + 4 orbiting colored dynamic point lights + optional instance grid)
     FScene RenderScene;
-    auto Proxy = std::make_shared<FPrimitiveSceneProxy>();
-    Proxy->Name = SceneMesh->Name;
-    Proxy->Mesh = SceneMesh;
-    RenderScene.Primitives.push_back(Proxy);
+    const FBox& Bounds = SceneMesh->RenderData.LocalBounds;
+    const FVector Center = (Bounds.Min + Bounds.Max) * 0.5f;
+    const float Radius = std::max(120.0f, (Bounds.Max - Bounds.Min).Size() * 0.5f);
+    const uint32 GridSide = static_cast<uint32>(std::ceil(std::sqrt(static_cast<double>(RequestedInstances))));
+    const float GridSpacing = std::max(300.0f, (Bounds.Max.X - Bounds.Min.X) * 1.15f);
+
+    for (uint32 i = 0; i < RequestedInstances; ++i)
+    {
+        auto P = std::make_shared<FPrimitiveSceneProxy>();
+        P->Name = SceneMesh->Name + "_" + std::to_string(i);
+        P->Mesh = SceneMesh;
+        if (RequestedInstances > 1)
+        {
+            const uint32 GX = i % GridSide;
+            const uint32 GY = i / GridSide;
+            const float OffsetX = (static_cast<float>(GX) - static_cast<float>(GridSide - 1) * 0.5f) * GridSpacing;
+            const float OffsetY = (static_cast<float>(GY) - static_cast<float>(GridSide - 1) * 0.5f) * GridSpacing;
+            P->LocalToWorld = FMatrix::Translation(FVector(OffsetX, OffsetY, 0.0f));
+            P->PrevLocalToWorld = P->LocalToWorld;
+        }
+        RenderScene.Primitives.push_back(P);
+    }
+
+    FGPUScene GPUScene;
+    GPUScene.UploadFromScene(VulkanRHI, RenderScene);
 
     RenderScene.DirectionalLight.Direction = FVector(0.45f, 0.35f, -0.82f).GetSafeNormal();
     RenderScene.DirectionalLight.Color = FVector(1.0f, 0.96f, 0.88f);
@@ -186,13 +240,13 @@ int main(int Argc, char** Argv)
     RenderScene.PointLights[2] = { FVector(180, -120, 160), 650.0f, FVector(0.35f, 1.0f, 0.55f), 12.0f };
     RenderScene.PointLights[3] = { FVector(-180, -120, 160), 650.0f, FVector(0.85f, 0.42f, 1.0f), 12.0f };
 
-    // Auto-frame camera based on mesh bounds in UE LH Z-Up (cm)
-    const FBox& Bounds = SceneMesh->RenderData.LocalBounds;
-    const FVector Center = (Bounds.Min + Bounds.Max) * 0.5f;
-    const float Radius = std::max(120.0f, (Bounds.Max - Bounds.Min).Size() * 0.5f);
-    FVector CamPos = Center + FVector(-Radius * 1.15f, -Radius * 0.65f, Radius * 0.62f);
+    // Auto-frame camera based on scene bounds in UE LH Z-Up (cm)
+    const float CamDistScale = (RequestedInstances > 1) ? static_cast<float>(GridSide) * 0.85f : 1.0f;
+    FVector CamPos = Center + FVector(-Radius * 1.15f * CamDistScale, -Radius * 0.65f * CamDistScale, Radius * 0.62f * CamDistScale);
     float CamYaw = 28.0f;
     float CamPitch = -22.0f;
+    FMatrix PrevViewProj = FMatrix::Identity();
+    bool bHasPrevViewProj = false;
 
     // 8. Start Render Thread & RDG Transient Pool
     FRenderThread::Get().Start();
@@ -214,6 +268,16 @@ int main(int Argc, char** Argv)
             if (Ev.type == SDL_QUIT || (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_ESCAPE))
             {
                 bRunning = false;
+            }
+            else if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_1)
+            {
+                bUseGPUDriven = false;
+                UNICORN_LOG(LogTemp, Display, "已切换可见性阶段 -> ForwardVisibilityPass");
+            }
+            else if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_2)
+            {
+                bUseGPUDriven = true;
+                UNICORN_LOG(LogTemp, Display, "已切换可见性阶段 -> GPUDrivenVisibilityPass (Two-Pass Hi-Z)");
             }
             else if (Ev.type == SDL_WINDOWEVENT && Ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
             {
@@ -272,21 +336,23 @@ int main(int Argc, char** Argv)
         View.ProjMatrix = FMatrix::PerspectiveReversedZ(DegreesToRadians(52.0f), Aspect, 10.0f);
         View.ViewProjMatrix = View.ProjMatrix * View.ViewMatrix;
         View.InvViewProjMatrix = View.ViewProjMatrix.Inverted();
+        View.PrevViewProjMatrix = bHasPrevViewProj ? PrevViewProj : View.ViewProjMatrix;
         View.TimeSeconds = TimeSec;
+        PrevViewProj = View.ViewProjMatrix;
+        bHasPrevViewProj = true;
 
         const uint64 ThisFrame = FrameIndex++;
+        const bool FrameUseGPUDriven = bUseGPUDriven;
         const TArray<FPointLightData> FramePointLights = RenderScene.PointLights;
         const FDirectionalLightData FrameDirLight = RenderScene.DirectionalLight;
+        const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = RenderScene.Primitives;
 
-        ENQUEUE_RENDER_COMMAND(RenderM2DeferredFrame)(
-            [&VulkanRHI, &ForwardVisPass, &StdDeferredPass, &ToneMapPass, &TransientPool,
-             SceneMesh, FramePointLights, FrameDirLight, View, ThisFrame, &LastCulled, &LastExecuted](FRHICommandListImmediate& RHICmdList)
+        ENQUEUE_RENDER_COMMAND(RenderM3DeferredFrame)(
+            [&VulkanRHI, &ForwardVisPass, &GPUDrivenVisPass, &GPUScene, &StdDeferredPass, &ToneMapPass, &TransientPool,
+             FramePrimitives, FramePointLights, FrameDirLight, FrameUseGPUDriven, View, ThisFrame, &LastCulled, &LastExecuted](FRHICommandListImmediate& RHICmdList)
         {
             FScene RTScene;
-            auto RTProxy = std::make_shared<FPrimitiveSceneProxy>();
-            RTProxy->Name = SceneMesh->Name;
-            RTProxy->Mesh = SceneMesh;
-            RTScene.Primitives.push_back(RTProxy);
+            RTScene.Primitives = FramePrimitives;
             RTScene.DirectionalLight = FrameDirLight;
             RTScene.PointLights = FramePointLights;
 
@@ -296,7 +362,9 @@ int main(int Argc, char** Argv)
             FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
             Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
 
-            FGBufferTargets GBuffer = ForwardVisPass.AddToRDG(Builder, RTScene, View);
+            FGBufferTargets GBuffer = FrameUseGPUDriven
+                ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View)
+                : ForwardVisPass.AddToRDG(Builder, RTScene, View);
             FRDGTextureHandle SceneHDR = StdDeferredPass.AddToRDG(Builder, GBuffer, RTScene, View);
             ToneMapPass.AddToRDG(Builder, SceneHDR, BackBufferHandle, View);
 
@@ -329,10 +397,12 @@ int main(int Argc, char** Argv)
     const uint64 ValErrors = VulkanRHI.GetValidationErrorCount();
 
     UNICORN_LOG(LogTemp, Display,
-        "M2 延迟管线汇总 | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | 退出=%.2f ms | ValidationErrors=%llu",
+        "M3 管线汇总 | Visibility=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | GPU实例=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | 退出=%.2f ms | ValidationErrors=%llu",
+        bUseGPUDriven ? "GPUDriven" : "Forward",
         GTIdHash, RTIdHash, RHIIdHash,
         (GTIdHash != RTIdHash && RTIdHash != RHIIdHash && GTIdHash != RHIIdHash) ? "YES" : "NO",
         static_cast<unsigned long long>(VulkanRHI.GetCompletedFramesCount()),
+        GPUScene.GetInstanceCount(),
         LastExecuted, LastCulled,
         static_cast<double>(TransientPool.GetTransientPeakBytes()) / (1024.0 * 1024.0),
         ShutdownMs,
@@ -341,9 +411,10 @@ int main(int Argc, char** Argv)
     TransientPool.ResetAll();
     ToneMapPass.Shutdown();
     StdDeferredPass.Shutdown();
+    GPUDrivenVisPass.Shutdown();
     ForwardVisPass.Shutdown();
+    GPUScene.Shutdown();
     RenderScene.Primitives.clear();
-    Proxy.reset();
     SceneMesh.reset();
 
     VulkanRHI.Shutdown();

@@ -1,0 +1,167 @@
+// ============================================================================
+// GPU-Driven Two-Pass Hi-Z Instance Culling Compute Shader
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FCullPushConstants
+{
+    float4x4 ViewProj;
+    uint InstanceBufferIdx;
+    uint DrawArgsIdx;
+    uint DrawCountIdx;
+    uint OccludedListIdx;
+    uint OccludedCountIdx;
+    uint HiZTexIdx;
+    uint SamplerIdx;
+    uint InstanceCount;
+    uint HiZWidth;
+    uint HiZHeight;
+    uint HiZMipCount;
+    uint bUseHiZ;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+    uint Pad3;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FCullPushConstants> PC;
+
+bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOutOccludedByHiZ)
+{
+    bOutOccludedByHiZ = false;
+
+    float2 MinNDC = float2(1e10, 1e10);
+    float2 MaxNDC = float2(-1e10, -1e10);
+    float MaxClipZ = 0.0; // Reversed-Z: closer to camera = larger Z in [0, 1]
+    bool bAnyBehindNear = false;
+
+    [unroll]
+    for (uint i = 0; i < 8; ++i)
+    {
+        float3 Corner = Center + float3(
+            (i & 1) != 0 ? Radius : -Radius,
+            (i & 2) != 0 ? Radius : -Radius,
+            (i & 4) != 0 ? Radius : -Radius);
+        float4 Clip = mul(PC.ViewProj, float4(Corner, 1.0));
+        if (Clip.w <= 1e-4)
+        {
+            bAnyBehindNear = true;
+            continue;
+        }
+        float3 NDC = Clip.xyz / Clip.w;
+        MinNDC = min(MinNDC, NDC.xy);
+        MaxNDC = max(MaxNDC, NDC.xy);
+        MaxClipZ = max(MaxClipZ, NDC.z);
+    }
+
+    if (bAnyBehindNear)
+    {
+        // Straddles near plane -> conservatively keep visible
+        return true;
+    }
+
+    // Frustum reject (Vulkan NDC: XY in [-1, 1], Reversed-Z in [0, 1])
+    if (MaxNDC.x < -1.0 || MinNDC.x > 1.0 || MaxNDC.y < -1.0 || MinNDC.y > 1.0 || MaxClipZ < 0.0)
+    {
+        return false;
+    }
+
+    if (bCheckHiZ)
+    {
+        float2 MinUV = saturate(MinNDC * 0.5 + 0.5);
+        float2 MaxUV = saturate(MaxNDC * 0.5 + 0.5);
+        float2 RectPixels = (MaxUV - MinUV) * float2(PC.HiZWidth, PC.HiZHeight);
+        float MaxDim = max(max(RectPixels.x, RectPixels.y), 1.0);
+        float MipLevel = clamp(ceil(log2(MaxDim)), 0.0, float(PC.HiZMipCount - 1));
+
+        Texture2D HiZTex = BindlessTextures[NonUniformResourceIndex(PC.HiZTexIdx)];
+        SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+        float D0 = HiZTex.SampleLevel(Samp, float2(MinUV.x, MinUV.y), MipLevel).r;
+        float D1 = HiZTex.SampleLevel(Samp, float2(MaxUV.x, MinUV.y), MipLevel).r;
+        float D2 = HiZTex.SampleLevel(Samp, float2(MinUV.x, MaxUV.y), MipLevel).r;
+        float D3 = HiZTex.SampleLevel(Samp, float2(MaxUV.x, MaxUV.y), MipLevel).r;
+        float FarthestHiZ = min(min(D0, D1), min(D2, D3));
+
+        // Reversed-Z: if object's closest depth is strictly behind farthest Hi-Z depth, it is occluded
+        if (MaxClipZ + 0.0005 < FarthestHiZ)
+        {
+            bOutOccludedByHiZ = true;
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void EmitDrawCommand(uint InstanceID)
+{
+    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    RWByteAddressBuffer ArgsBuf = BindlessBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
+    RWByteAddressBuffer CntBuf  = BindlessBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
+
+    uint InstByteOffset = InstanceID * 160u;
+    uint BaseVertex = InstBuf.Load(InstByteOffset + 144u);
+    uint FirstIndex = InstBuf.Load(InstByteOffset + 148u);
+    uint IndexCount = InstBuf.Load(InstByteOffset + 152u);
+
+    uint DrawIdx = 0;
+    CntBuf.InterlockedAdd(0, 1u, DrawIdx);
+
+    uint CmdOffset = DrawIdx * 20u;
+    ArgsBuf.Store(CmdOffset + 0u,  IndexCount);
+    ArgsBuf.Store(CmdOffset + 4u,  1u);
+    ArgsBuf.Store(CmdOffset + 8u,  FirstIndex);
+    ArgsBuf.Store(CmdOffset + 12u, BaseVertex);
+    ArgsBuf.Store(CmdOffset + 16u, InstanceID);
+}
+
+[numthreads(64, 1, 1)]
+void Phase1CullCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint InstanceID = DTid.x;
+    if (InstanceID >= PC.InstanceCount)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    float4 Sphere = asfloat(InstBuf.Load4(InstanceID * 160u + 128u));
+
+    bool bOccludedByHiZ = false;
+    if (TestSphereVisible(Sphere.xyz, Sphere.w, PC.bUseHiZ != 0u, bOccludedByHiZ))
+    {
+        EmitDrawCommand(InstanceID);
+    }
+    else if (bOccludedByHiZ)
+    {
+        RWByteAddressBuffer OccList = BindlessBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
+        RWByteAddressBuffer OccCnt  = BindlessBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
+        uint Slot = 0;
+        OccCnt.InterlockedAdd(0, 1u, Slot);
+        OccList.Store(Slot * 4u, InstanceID);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void Phase2CullCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer OccCnt = BindlessBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
+    uint TotalOccluded = OccCnt.Load(0);
+    if (DTid.x >= TotalOccluded)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer OccList = BindlessBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
+    uint InstanceID = OccList.Load(DTid.x * 4u);
+
+    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    float4 Sphere = asfloat(InstBuf.Load4(InstanceID * 160u + 128u));
+
+    bool bStillOccluded = false;
+    if (TestSphereVisible(Sphere.xyz, Sphere.w, true, bStillOccluded))
+    {
+        EmitDrawCommand(InstanceID);
+    }
+}

@@ -62,16 +62,32 @@ namespace
                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
         case ERHIAccess::SRVGraphics:
             return { VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
-                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
                      bIsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         case ERHIAccess::SRVCompute:
             return { VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
                      bIsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        case ERHIAccess::UAVGraphics:
+            return { VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_GENERAL };
         case ERHIAccess::UAVCompute:
             return { VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                      VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                      VK_IMAGE_LAYOUT_GENERAL };
+        case ERHIAccess::VertexBuffer:
+            return { VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT,
+                     VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED };
+        case ERHIAccess::IndexBuffer:
+            return { VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+                     VK_ACCESS_2_INDEX_READ_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED };
+        case ERHIAccess::IndirectArgs:
+            return { VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+                     VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED };
         default:
             return { VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED };
         }
@@ -133,20 +149,44 @@ FVulkanBuffer::~FVulkanBuffer()
     }
 }
 
+void FVulkanBuffer::UpdateData(const void* Data, uint64 InSizeBytes, uint64 Offset)
+{
+    if (!Data || InSizeBytes == 0 || !MappedPtr)
+    {
+        return;
+    }
+    checkf(Offset + InSizeBytes <= SizeBytes, "FVulkanBuffer::UpdateData overflow (%llu + %llu > %llu)",
+        static_cast<unsigned long long>(Offset),
+        static_cast<unsigned long long>(InSizeBytes),
+        static_cast<unsigned long long>(SizeBytes));
+    std::memcpy(static_cast<uint8*>(MappedPtr) + Offset, Data, static_cast<size_t>(InSizeBytes));
+}
+
 FVulkanTexture::~FVulkanTexture()
 {
-    if (GDynamicRHI && (ImageView != VK_NULL_HANDLE || (bOwnsImage && Image != VK_NULL_HANDLE)))
+    if (GDynamicRHI && (ImageView != VK_NULL_HANDLE || !MipImageViews.empty() || (bOwnsImage && Image != VK_NULL_HANDLE)))
     {
         auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
         VkDevice Dev = VkRHI->Device;
         VkImageView View = ImageView;
+        TArray<VkImageView> MipViews = std::move(MipImageViews);
         VkImage Img = bOwnsImage ? Image : VK_NULL_HANDLE;
         VmaAllocation Alloc = Allocation;
         VmaAllocator VmaAlloc = Allocator;
-        VkRHI->EnqueueDeferredDeletion([Dev, View, Img, Alloc, VmaAlloc]() {
-            if (View != VK_NULL_HANDLE && Dev != VK_NULL_HANDLE)
+        VkRHI->EnqueueDeferredDeletion([Dev, View, MipViews, Img, Alloc, VmaAlloc]() {
+            if (Dev != VK_NULL_HANDLE)
             {
-                vkDestroyImageView(Dev, View, nullptr);
+                for (VkImageView MV : MipViews)
+                {
+                    if (MV != VK_NULL_HANDLE)
+                    {
+                        vkDestroyImageView(Dev, MV, nullptr);
+                    }
+                }
+                if (View != VK_NULL_HANDLE)
+                {
+                    vkDestroyImageView(Dev, View, nullptr);
+                }
             }
             if (Img != VK_NULL_HANDLE && VmaAlloc != VK_NULL_HANDLE)
             {
@@ -184,6 +224,23 @@ FVulkanGraphicsPipelineState::~FVulkanGraphicsPipelineState()
 {
     Desc.VertexShader.reset();
     Desc.PixelShader.reset();
+    if (GDynamicRHI && Pipeline != VK_NULL_HANDLE)
+    {
+        auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
+        VkDevice Dev = Device;
+        VkPipeline P = Pipeline;
+        VkRHI->EnqueueDeferredDeletion([Dev, P]() {
+            if (Dev != VK_NULL_HANDLE && P != VK_NULL_HANDLE)
+            {
+                vkDestroyPipeline(Dev, P, nullptr);
+            }
+        });
+    }
+}
+
+FVulkanComputePipelineState::~FVulkanComputePipelineState()
+{
+    ComputeShader.reset();
     if (GDynamicRHI && Pipeline != VK_NULL_HANDLE)
     {
         auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
@@ -739,9 +796,14 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     Feat12.timelineSemaphore = VK_TRUE;
     Feat12.descriptorIndexing = VK_TRUE;
     Feat12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
+    Feat12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
+    Feat12.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
     Feat12.descriptorBindingPartiallyBound = VK_TRUE;
     Feat12.runtimeDescriptorArray = VK_TRUE;
     Feat12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+    Feat12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
+    Feat12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+    Feat12.drawIndirectCount = VK_TRUE;
     Feat12.bufferDeviceAddress = VK_TRUE;
     Feat12.scalarBlockLayout = VK_TRUE;
 
@@ -749,6 +811,10 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     Feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     Feat2.pNext = &Feat12;
     Feat2.features.samplerAnisotropy = VK_TRUE;
+    Feat2.features.multiDrawIndirect = VK_TRUE;
+    Feat2.features.drawIndirectFirstInstance = VK_TRUE;
+    Feat2.features.geometryShader = VK_TRUE;
+    Feat2.features.fragmentStoresAndAtomics = VK_TRUE;
 
     TArray<const char*> DeviceExtensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
 
@@ -779,7 +845,7 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
 
 bool FVulkanDynamicRHI::CreateBindlessResources()
 {
-    VkDescriptorSetLayoutBinding Bindings[2]{};
+    VkDescriptorSetLayoutBinding Bindings[4]{};
     Bindings[0].binding = 0;
     Bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     Bindings[0].descriptorCount = GMaxBindlessTextures;
@@ -790,37 +856,48 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
     Bindings[1].descriptorCount = GMaxBindlessSamplers;
     Bindings[1].stageFlags = VK_SHADER_STAGE_ALL;
 
-    VkDescriptorBindingFlags Flags[2] = {
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
-    };
+    Bindings[2].binding = 2;
+    Bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    Bindings[2].descriptorCount = GMaxBindlessStorageImages;
+    Bindings[2].stageFlags = VK_SHADER_STAGE_ALL;
+
+    Bindings[3].binding = 3;
+    Bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    Bindings[3].descriptorCount = GMaxBindlessStorageBuffers;
+    Bindings[3].stageFlags = VK_SHADER_STAGE_ALL;
+
+    const VkDescriptorBindingFlags CommonFlags =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+    VkDescriptorBindingFlags Flags[4] = { CommonFlags, CommonFlags, CommonFlags, CommonFlags };
 
     VkDescriptorSetLayoutBindingFlagsCreateInfo FlagsInfo{};
     FlagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-    FlagsInfo.bindingCount = 2;
+    FlagsInfo.bindingCount = 4;
     FlagsInfo.pBindingFlags = Flags;
 
     VkDescriptorSetLayoutCreateInfo LayoutInfo{};
     LayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     LayoutInfo.pNext = &FlagsInfo;
     LayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    LayoutInfo.bindingCount = 2;
+    LayoutInfo.bindingCount = 4;
     LayoutInfo.pBindings = Bindings;
     if (vkCreateDescriptorSetLayout(Device, &LayoutInfo, nullptr, &BindlessSetLayout) != VK_SUCCESS)
     {
         return false;
     }
 
-    VkDescriptorPoolSize PoolSizes[2] = {
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, GMaxBindlessTextures },
-        { VK_DESCRIPTOR_TYPE_SAMPLER, GMaxBindlessSamplers }
+    VkDescriptorPoolSize PoolSizes[4] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  GMaxBindlessTextures },
+        { VK_DESCRIPTOR_TYPE_SAMPLER,        GMaxBindlessSamplers },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  GMaxBindlessStorageImages },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GMaxBindlessStorageBuffers }
     };
 
     VkDescriptorPoolCreateInfo PoolInfo{};
     PoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     PoolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     PoolInfo.maxSets = 1;
-    PoolInfo.poolSizeCount = 2;
+    PoolInfo.poolSizeCount = 4;
     PoolInfo.pPoolSizes = PoolSizes;
     if (vkCreateDescriptorPool(Device, &PoolInfo, nullptr, &BindlessDescriptorPool) != VK_SUCCESS)
     {
@@ -926,6 +1003,20 @@ uint32 FVulkanDynamicRHI::AllocateBindlessSamplerSlot()
     return Slot;
 }
 
+uint32 FVulkanDynamicRHI::AllocateBindlessStorageImageSlot()
+{
+    const uint32 Slot = NextBindlessStorageImageSlot.fetch_add(1, std::memory_order_relaxed);
+    checkf(Slot < GMaxBindlessStorageImages, "Bindless storage image heap exhausted!");
+    return Slot;
+}
+
+uint32 FVulkanDynamicRHI::AllocateBindlessStorageBufferSlot()
+{
+    const uint32 Slot = NextBindlessStorageBufferSlot.fetch_add(1, std::memory_order_relaxed);
+    checkf(Slot < GMaxBindlessStorageBuffers, "Bindless storage buffer heap exhausted!");
+    return Slot;
+}
+
 void FVulkanDynamicRHI::UpdateBindlessTexture(uint32 Slot, VkImageView View, bool bIsDepth)
 {
     VkDescriptorImageInfo ImgInfo{};
@@ -956,6 +1047,41 @@ void FVulkanDynamicRHI::UpdateBindlessSampler(uint32 Slot, VkSampler Sampler)
     Write.descriptorCount = 1;
     Write.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     Write.pImageInfo = &ImgInfo;
+    vkUpdateDescriptorSets(Device, 1, &Write, 0, nullptr);
+}
+
+void FVulkanDynamicRHI::UpdateBindlessStorageImage(uint32 Slot, VkImageView View)
+{
+    VkDescriptorImageInfo ImgInfo{};
+    ImgInfo.imageView = View;
+    ImgInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+
+    VkWriteDescriptorSet Write{};
+    Write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    Write.dstSet = BindlessDescriptorSet;
+    Write.dstBinding = 2;
+    Write.dstArrayElement = Slot;
+    Write.descriptorCount = 1;
+    Write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+    Write.pImageInfo = &ImgInfo;
+    vkUpdateDescriptorSets(Device, 1, &Write, 0, nullptr);
+}
+
+void FVulkanDynamicRHI::UpdateBindlessStorageBuffer(uint32 Slot, VkBuffer Buffer, uint64 Range)
+{
+    VkDescriptorBufferInfo BufInfo{};
+    BufInfo.buffer = Buffer;
+    BufInfo.offset = 0;
+    BufInfo.range = Range;
+
+    VkWriteDescriptorSet Write{};
+    Write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    Write.dstSet = BindlessDescriptorSet;
+    Write.dstBinding = 3;
+    Write.dstArrayElement = Slot;
+    Write.descriptorCount = 1;
+    Write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    Write.pBufferInfo = &BufInfo;
     vkUpdateDescriptorSets(Device, 1, &Write, 0, nullptr);
 }
 
@@ -1008,10 +1134,11 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndexBuffer))         Usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::UniformBuffer))       Usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))       Usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndirectBuffer))      Usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndirectBuffer))      Usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferSrc))         Usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferDst))         Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress)) Usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))       Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (InitialData)                                                         Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
     const bool bCpuVisible = EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::CpuVisible);
@@ -1064,6 +1191,12 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
                 vkCmdCopyBuffer(Cmd, Staging->Buffer, Out->Buffer, 1, &Copy);
             });
         }
+    }
+
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))
+    {
+        Out->BindlessIndex = AllocateBindlessStorageBufferSlot();
+        UpdateBindlessStorageBuffer(Out->BindlessIndex, Out->Buffer, Desc.SizeBytes);
     }
 
     return Out;
@@ -1168,6 +1301,27 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
     {
         Out->BindlessIndex = AllocateBindlessTextureSlot();
         UpdateBindlessTexture(Out->BindlessIndex, Out->ImageView, bDepth);
+    }
+
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::Storage) && !bDepth)
+    {
+        Out->MipImageViews.resize(Desc.MipLevels, VK_NULL_HANDLE);
+        Out->MipBindlessUAVIndices.resize(Desc.MipLevels, UINT32_MAX);
+        for (uint32 Mip = 0; Mip < Desc.MipLevels; ++Mip)
+        {
+            VkImageViewCreateInfo MipViewInfo{};
+            MipViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            MipViewInfo.image = Out->Image;
+            MipViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            MipViewInfo.format = VkFmt;
+            MipViewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, Mip, 1, 0, 1 };
+            check(vkCreateImageView(Device, &MipViewInfo, nullptr, &Out->MipImageViews[Mip]) == VK_SUCCESS);
+
+            const uint32 UavSlot = AllocateBindlessStorageImageSlot();
+            UpdateBindlessStorageImage(UavSlot, Out->MipImageViews[Mip]);
+            Out->MipBindlessUAVIndices[Mip] = UavSlot;
+        }
+        Out->BindlessUAVIndex = Out->MipBindlessUAVIndices[0];
     }
 
     return Out;
@@ -1404,6 +1558,35 @@ void FVulkanDynamicRHI::FlushDeferredDeletions(bool bForceAll)
     }
 }
 
+FRHIComputePipelineStateRef FVulkanDynamicRHI::CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName)
+{
+    auto CS = std::static_pointer_cast<FVulkanShader>(ComputeShader);
+    check(CS);
+
+    VkPipelineShaderStageCreateInfo Stage{};
+    Stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    Stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    Stage.module = CS->Module;
+    Stage.pName = CS->EntryPoint.c_str();
+
+    VkComputePipelineCreateInfo PipeInfo{};
+    PipeInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    PipeInfo.stage = Stage;
+    PipeInfo.layout = SharedPipelineLayout;
+
+    auto Out = std::make_shared<FVulkanComputePipelineState>();
+    Out->Device = Device;
+    Out->ComputeShader = ComputeShader;
+    Out->DebugName = FString(DebugName);
+    if (vkCreateComputePipelines(Device, VK_NULL_HANDLE, 1, &PipeInfo, nullptr, &Out->Pipeline) != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogVulkanRHI, Error, "vkCreateComputePipelines 失败: %s", Out->DebugName.c_str());
+        return nullptr;
+    }
+    SetObjectDebugName(reinterpret_cast<uint64>(Out->Pipeline), VK_OBJECT_TYPE_PIPELINE, Out->DebugName);
+    return Out;
+}
+
 void FVulkanDynamicRHI::BeginFrame_RHI(uint64 /*FrameNumber*/)
 {
     FlushDeferredDeletions(false);
@@ -1580,8 +1763,9 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         Sync.PendingTimestamps.clear();
     }
 
-    // Bind global Bindless Descriptor Set (Set 0) once for the command buffer
+    // Bind global Bindless Descriptor Set (Set 0) once for both Graphics and Compute
     vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+    vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
 
     RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync);
 
@@ -1668,6 +1852,49 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             Tex->CurrentLayout = Dst.Layout;
             break;
         }
+        case ERHICommandType::TransitionBuffer:
+        {
+            if (!E.Buffer) break;
+            auto Buf = std::static_pointer_cast<FVulkanBuffer>(E.Buffer);
+            const FBarrierState Src = ToBarrierState(E.BeforeAccess, false);
+            const FBarrierState Dst = ToBarrierState(E.AfterAccess, false);
+
+            VkBufferMemoryBarrier2 Barrier{};
+            Barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+            Barrier.srcStageMask = Src.Stage;
+            Barrier.srcAccessMask = Src.Access;
+            Barrier.dstStageMask = Dst.Stage;
+            Barrier.dstAccessMask = Dst.Access;
+            Barrier.buffer = Buf->Buffer;
+            Barrier.offset = 0;
+            Barrier.size = VK_WHOLE_SIZE;
+
+            VkDependencyInfo Dep{};
+            Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            Dep.bufferMemoryBarrierCount = 1;
+            Dep.pBufferMemoryBarriers = &Barrier;
+            vkCmdPipelineBarrier2(Cmd, &Dep);
+            break;
+        }
+        case ERHICommandType::RHIMemoryBarrier:
+        {
+            const FBarrierState Src = ToBarrierState(E.BeforeAccess, false);
+            const FBarrierState Dst = ToBarrierState(E.AfterAccess, false);
+
+            VkMemoryBarrier2 Barrier{};
+            Barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            Barrier.srcStageMask = Src.Stage;
+            Barrier.srcAccessMask = Src.Access;
+            Barrier.dstStageMask = Dst.Stage;
+            Barrier.dstAccessMask = Dst.Access;
+
+            VkDependencyInfo Dep{};
+            Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            Dep.memoryBarrierCount = 1;
+            Dep.pMemoryBarriers = &Barrier;
+            vkCmdPipelineBarrier2(Cmd, &Dep);
+            break;
+        }
         case ERHICommandType::BeginRendering:
         {
             TArray<VkRenderingAttachmentInfo> ColorAtts;
@@ -1685,7 +1912,17 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 AI.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
                 AI.loadOp = ToVkLoadOp(CA.LoadOp);
                 AI.storeOp = ToVkStoreOp(CA.StoreOp);
-                AI.clearValue.color = { { CA.ClearColor.R, CA.ClearColor.G, CA.ClearColor.B, CA.ClearColor.A } };
+                if (Tex->Desc.Format == EPixelFormat::R32_UINT)
+                {
+                    AI.clearValue.color.uint32[0] = 0;
+                    AI.clearValue.color.uint32[1] = 0;
+                    AI.clearValue.color.uint32[2] = 0;
+                    AI.clearValue.color.uint32[3] = 0;
+                }
+                else
+                {
+                    AI.clearValue.color = { { CA.ClearColor.R, CA.ClearColor.G, CA.ClearColor.B, CA.ClearColor.A } };
+                }
                 ColorAtts.push_back(AI);
             }
 
@@ -1733,6 +1970,12 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             vkCmdBindPipeline(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, PSO->Pipeline);
             break;
         }
+        case ERHICommandType::SetComputePipeline:
+        {
+            auto PSO = std::static_pointer_cast<FVulkanComputePipelineState>(E.ComputePipeline);
+            vkCmdBindPipeline(Cmd, VK_PIPELINE_BIND_POINT_COMPUTE, PSO->Pipeline);
+            break;
+        }
         case ERHICommandType::SetPushConstants:
             vkCmdPushConstants(Cmd, SharedPipelineLayout, VK_SHADER_STAGE_ALL, 0, E.PushSize, E.PushData);
             break;
@@ -1755,6 +1998,22 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
         case ERHICommandType::DrawIndexed:
             vkCmdDrawIndexed(Cmd, E.IndexCount, E.InstanceCount, E.FirstIndex, E.VertexOffset, E.FirstInstance);
             break;
+        case ERHICommandType::DrawIndexedIndirectCount:
+        {
+            auto ArgBuf = std::static_pointer_cast<FVulkanBuffer>(E.Buffer);
+            auto CntBuf = std::static_pointer_cast<FVulkanBuffer>(E.CountBuffer);
+            vkCmdDrawIndexedIndirectCount(Cmd, ArgBuf->Buffer, E.Offset, CntBuf->Buffer, E.CountBufferOffset, E.MaxDrawCount, E.Stride);
+            break;
+        }
+        case ERHICommandType::Dispatch:
+            vkCmdDispatch(Cmd, E.GroupCountX, E.GroupCountY, E.GroupCountZ);
+            break;
+        case ERHICommandType::FillBuffer:
+        {
+            auto Buf = std::static_pointer_cast<FVulkanBuffer>(E.Buffer);
+            vkCmdFillBuffer(Cmd, Buf->Buffer, E.Offset, E.SizeBytes == 0 ? VK_WHOLE_SIZE : E.SizeBytes, E.FillValue);
+            break;
+        }
         case ERHICommandType::BeginTimestamp:
             if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex + 1 < GMaxTimestampQueriesPerFrame)
             {

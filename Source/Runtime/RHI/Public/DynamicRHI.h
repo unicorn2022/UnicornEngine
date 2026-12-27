@@ -23,6 +23,7 @@ public:
     virtual FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) = 0;
     virtual FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) = 0;
     virtual FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) = 0;
+    virtual FRHIComputePipelineStateRef CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName) = 0;
 
     // Frame execution (dispatches to RHI Thread when enabled)
     virtual void BeginFrame_RHI(uint64 FrameNumber) = 0;

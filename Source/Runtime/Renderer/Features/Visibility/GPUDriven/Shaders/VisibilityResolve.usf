@@ -1,0 +1,186 @@
+// ============================================================================
+// GPU-Driven Visibility Resolve -> Standardized G-Buffer A/B/C + MotionVector
+// Uses analytic perspective-correct barycentrics & screen-space UV gradients
+// ============================================================================
+#define UNICORN_SKIP_DEFAULT_BINDLESS_TEX0
+#include "/Engine/Common/Common.ush"
+
+[[vk::binding(0, 0)]] Texture2D<uint> BindlessVisTextures[];
+
+struct FResolvePC
+{
+    uint CameraBufferIdx;
+    uint VisBufferIdx;
+    uint InstanceBufferIdx;
+    uint VertexPoolIdx;
+    uint IndexPoolIdx;
+    uint MaterialBufferIdx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FResolvePC> PC;
+
+struct FVSOutput
+{
+    float4 Position : SV_POSITION;
+    [[vk::location(0)]] float2 UV : TEXCOORD0;
+};
+
+struct FGBufferOutput
+{
+    float4 GBufferA     : SV_TARGET0;
+    float4 GBufferB     : SV_TARGET1;
+    float4 GBufferC     : SV_TARGET2;
+    float2 MotionVector : SV_TARGET3;
+};
+
+FVSOutput MainVS(uint VertexID : SV_VertexID)
+{
+    FVSOutput Out;
+    GenerateFullscreenTriangle(VertexID, Out.Position, Out.UV);
+    return Out;
+}
+
+float4x4 LoadMatrixFromBuffer(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+float Cross2D(float2 A, float2 B)
+{
+    return A.x * B.y - A.y * B.x;
+}
+
+float3 ComputePerspBary(float2 P, float2 P0, float2 P1, float2 P2, float InvArea, float3 RcpW)
+{
+    float L0 = Cross2D(P1 - P, P2 - P) * InvArea;
+    float L1 = Cross2D(P2 - P, P0 - P) * InvArea;
+    float L2 = 1.0 - L0 - L1;
+    float3 W = float3(L0, L1, L2) * RcpW;
+    float Sum = W.x + W.y + W.z;
+    return (abs(Sum) > 1e-8) ? (W / Sum) : float3(1.0, 0.0, 0.0);
+}
+
+void LoadVertex(RWByteAddressBuffer VBuf, uint VertexIndex, out float3 Pos, out float3 Norm, out float2 UV)
+{
+    uint ByteOff = VertexIndex * 48u;
+    Pos  = asfloat(VBuf.Load3(ByteOff + 0u));
+    Norm = asfloat(VBuf.Load3(ByteOff + 12u));
+    UV   = asfloat(VBuf.Load2(ByteOff + 40u));
+}
+
+FGBufferOutput MainPS(FVSOutput Input)
+{
+    FGBufferOutput Out;
+    Out.GBufferA = float4(0.0, 0.0, 0.0, 0.0);
+    Out.GBufferB = float4(0.5, 0.5, 0.5, 0.5);
+    Out.GBufferC = float4(1.0, 0.0, 0.0, 0.0);
+    Out.MotionVector = float2(0.0, 0.0);
+
+    int2 PixelCoord = int2(Input.Position.xy);
+    Texture2D<uint> VisTex = BindlessVisTextures[NonUniformResourceIndex(PC.VisBufferIdx)];
+    uint Packed = VisTex.Load(int3(PixelCoord, 0));
+    if (Packed == 0u)
+    {
+        return Out;
+    }
+
+    uint InstanceID = (Packed >> 18u) - 1u;
+    uint PrimID     = Packed & 0x3FFFFu;
+
+    RWByteAddressBuffer CamBuf  = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    RWByteAddressBuffer VBuf    = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    RWByteAddressBuffer IBuf    = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
+    RWByteAddressBuffer MatBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+
+    float4x4 ViewProj     = LoadMatrixFromBuffer(CamBuf, 0u);
+    float4x4 PrevViewProj = LoadMatrixFromBuffer(CamBuf, 64u);
+
+    uint InstOff = InstanceID * 160u;
+    float4x4 WorldMat     = LoadMatrixFromBuffer(InstBuf, InstOff);
+    float4x4 PrevWorldMat = LoadMatrixFromBuffer(InstBuf, InstOff + 64u);
+    uint BaseVertex       = InstBuf.Load(InstOff + 144u);
+    uint FirstIndex       = InstBuf.Load(InstOff + 148u);
+    uint MaterialIndex    = InstBuf.Load(InstOff + 156u);
+
+    uint TriByteOff = (FirstIndex + PrimID * 3u) * 4u;
+    uint I0 = BaseVertex + IBuf.Load(TriByteOff + 0u);
+    uint I1 = BaseVertex + IBuf.Load(TriByteOff + 4u);
+    uint I2 = BaseVertex + IBuf.Load(TriByteOff + 8u);
+
+    float3 Pos0, Pos1, Pos2;
+    float3 N0, N1, N2;
+    float2 UV0, UV1, UV2;
+    LoadVertex(VBuf, I0, Pos0, N0, UV0);
+    LoadVertex(VBuf, I1, Pos1, N1, UV1);
+    LoadVertex(VBuf, I2, Pos2, N2, UV2);
+
+    float4 W0 = mul(WorldMat, float4(Pos0, 1.0));
+    float4 W1 = mul(WorldMat, float4(Pos1, 1.0));
+    float4 W2 = mul(WorldMat, float4(Pos2, 1.0));
+
+    float4 C0 = mul(ViewProj, W0);
+    float4 C1 = mul(ViewProj, W1);
+    float4 C2 = mul(ViewProj, W2);
+
+    float3 RcpW = 1.0 / max(float3(C0.w, C1.w, C2.w), 1e-5);
+    float2 P0 = C0.xy * RcpW.x;
+    float2 P1 = C1.xy * RcpW.y;
+    float2 P2 = C2.xy * RcpW.z;
+
+    float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
+    float2 NDC = Input.Position.xy * InvVP * 2.0 - 1.0;
+
+    float Area = Cross2D(P1 - P0, P2 - P0);
+    float InvArea = (abs(Area) > 1e-8) ? (1.0 / Area) : 0.0;
+
+    float3 B   = ComputePerspBary(NDC, P0, P1, P2, InvArea, RcpW);
+    float3 Bdx = ComputePerspBary(NDC + float2(2.0 * InvVP.x, 0.0), P0, P1, P2, InvArea, RcpW);
+    float3 Bdy = ComputePerspBary(NDC + float2(0.0, 2.0 * InvVP.y), P0, P1, P2, InvArea, RcpW);
+
+    float2 UV   = UV0 * B.x   + UV1 * B.y   + UV2 * B.z;
+    float2 UVdx = UV0 * Bdx.x + UV1 * Bdx.y + UV2 * Bdx.z;
+    float2 UVdy = UV0 * Bdy.x + UV1 * Bdy.y + UV2 * Bdy.z;
+    float2 dUV  = max(abs(UVdx - UV) + abs(UVdy - UV), 1e-4);
+
+    float3 LocalPos = Pos0 * B.x + Pos1 * B.y + Pos2 * B.z;
+    float3 LocalN   = normalize(N0 * B.x + N1 * B.y + N2 * B.z);
+    float3 WorldN   = normalize(mul((float3x3)WorldMat, LocalN));
+
+    // Motion Vector
+    float4 CurrClip = mul(ViewProj,     mul(WorldMat,     float4(LocalPos, 1.0)));
+    float4 PrevClip = mul(PrevViewProj, mul(PrevWorldMat, float4(LocalPos, 1.0)));
+    float2 CurrUV = (CurrClip.xy / max(CurrClip.w, 1e-5)) * 0.5 + 0.5;
+    float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
+
+    // Load material
+    uint MatOff = MaterialIndex * 32u;
+    float4 BaseColor     = asfloat(MatBuf.Load4(MatOff + 0u));
+    float  Metallic      = asfloat(MatBuf.Load(MatOff + 16u));
+    float  Roughness     = asfloat(MatBuf.Load(MatOff + 20u));
+    float  ShadingModel  = asfloat(MatBuf.Load(MatOff + 24u));
+
+    // Subtle analytic anti-aliased grid (matches ForwardVisibilityPass visual contract)
+    float2 ScaledUV = UV * 2.0;
+    float2 Grid = abs(frac(ScaledUV - 0.5) - 0.5) / max(dUV * 2.0, 1e-4);
+    float GridLine = 1.0 - min(min(Grid.x, Grid.y), 1.0);
+    float3 Albedo = BaseColor.rgb * lerp(1.0, 0.86, GridLine * 0.65);
+
+    Out.GBufferA = float4(Albedo, Metallic);
+    Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, 0.5);
+    Out.GBufferC = float4(1.0, ShadingModel, 0.0, 0.0);
+    Out.MotionVector = CurrUV - PrevUV;
+    return Out;
+}

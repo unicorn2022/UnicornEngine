@@ -28,16 +28,22 @@ struct FRHIRenderingInfo
 enum class ERHICommandType : uint8
 {
     TransitionTexture = 0,
+    TransitionBuffer,
+    RHIMemoryBarrier,
     BeginRendering,
     EndRendering,
     SetViewport,
     SetScissor,
     SetGraphicsPipeline,
+    SetComputePipeline,
     SetPushConstants,
     BindVertexBuffer,
     BindIndexBuffer,
     Draw,
     DrawIndexed,
+    DrawIndexedIndirectCount,
+    Dispatch,
+    FillBuffer,
     BeginTimestamp,
     EndTimestamp
 };
@@ -58,13 +64,20 @@ struct FRHICommandPacket
         float MinDepth = 0.0f, MaxDepth = 1.0f;
         // Pipeline / Buffers
         FRHIGraphicsPipelineStateRef Pipeline;
+        FRHIComputePipelineStateRef ComputePipeline;
         FRHIBufferRef Buffer;
+        FRHIBufferRef CountBuffer;
         uint64 Offset = 0;
+        uint64 SizeBytes = 0;
+        uint64 CountBufferOffset = 0;
+        uint32 MaxDrawCount = 0;
+        uint32 Stride = 0;
+        uint32 FillValue = 0;
         bool bIndexUInt32 = true;
         // Push constants (inline copy up to 128B)
         uint8 PushData[GMaxPushConstantSize]{};
         uint32 PushSize = 0;
-        // Draw / DrawIndexed
+        // Draw / DrawIndexed / Dispatch
         uint32 VertexCount = 0;
         uint32 IndexCount = 0;
         uint32 InstanceCount = 1;
@@ -72,6 +85,9 @@ struct FRHICommandPacket
         uint32 FirstIndex = 0;
         int32 VertexOffset = 0;
         uint32 FirstInstance = 0;
+        uint32 GroupCountX = 1;
+        uint32 GroupCountY = 1;
+        uint32 GroupCountZ = 1;
         // Timestamp query
         FString TimestampName;
     };
@@ -92,16 +108,22 @@ class FRHICommandList
 public:
     void BeginFrame(uint64 FrameNumber);
     void TransitionTexture(const FRHITextureRef& Texture, ERHIAccess Before, ERHIAccess After);
+    void TransitionBuffer(const FRHIBufferRef& Buffer, ERHIAccess Before, ERHIAccess After);
+    void RHIMemoryBarrier(ERHIAccess Before = ERHIAccess::UAVCompute, ERHIAccess After = ERHIAccess::UAVCompute);
     void BeginRendering(const FRHIRenderingInfo& Info);
     void EndRendering();
     void SetViewport(float X, float Y, float Width, float Height, float MinDepth = 0.0f, float MaxDepth = 1.0f);
     void SetScissor(int32 X, int32 Y, uint32 Width, uint32 Height);
     void SetGraphicsPipeline(const FRHIGraphicsPipelineStateRef& Pipeline);
+    void SetComputePipeline(const FRHIComputePipelineStateRef& Pipeline);
     void SetPushConstants(const void* Data, uint32 SizeBytes);
     void BindVertexBuffer(const FRHIBufferRef& Buffer, uint64 Offset = 0);
     void BindIndexBuffer(const FRHIBufferRef& Buffer, uint64 Offset = 0, bool bUInt32 = true);
     void Draw(uint32 VertexCount, uint32 InstanceCount = 1, uint32 FirstVertex = 0, uint32 FirstInstance = 0);
     void DrawIndexed(uint32 IndexCount, uint32 InstanceCount = 1, uint32 FirstIndex = 0, int32 VertexOffset = 0, uint32 FirstInstance = 0);
+    void DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, const FRHIBufferRef& CountBuffer, uint64 CountOffset, uint32 MaxDrawCount, uint32 Stride);
+    void Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 GroupCountZ);
+    void FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value);
     void BeginGpuTimestamp(FStringView PassName);
     void EndGpuTimestamp(FStringView PassName);
 

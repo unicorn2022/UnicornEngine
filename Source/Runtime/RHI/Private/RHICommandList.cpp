@@ -19,6 +19,23 @@ void FRHICommandList::TransitionTexture(const FRHITextureRef& Texture, ERHIAcces
     E.AfterAccess = After;
 }
 
+void FRHICommandList::TransitionBuffer(const FRHIBufferRef& Buffer, ERHIAccess Before, ERHIAccess After)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::TransitionBuffer;
+    E.Buffer = Buffer;
+    E.BeforeAccess = Before;
+    E.AfterAccess = After;
+}
+
+void FRHICommandList::RHIMemoryBarrier(ERHIAccess Before, ERHIAccess After)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::RHIMemoryBarrier;
+    E.BeforeAccess = Before;
+    E.AfterAccess = After;
+}
+
 void FRHICommandList::BeginRendering(const FRHIRenderingInfo& Info)
 {
     auto& E = CurrentPacket->Commands.emplace_back();
@@ -53,6 +70,13 @@ void FRHICommandList::SetGraphicsPipeline(const FRHIGraphicsPipelineStateRef& Pi
     auto& E = CurrentPacket->Commands.emplace_back();
     E.Type = ERHICommandType::SetGraphicsPipeline;
     E.Pipeline = Pipeline;
+}
+
+void FRHICommandList::SetComputePipeline(const FRHIComputePipelineStateRef& Pipeline)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::SetComputePipeline;
+    E.ComputePipeline = Pipeline;
 }
 
 void FRHICommandList::SetPushConstants(const void* Data, uint32 SizeBytes)
@@ -100,6 +124,37 @@ void FRHICommandList::DrawIndexed(uint32 IndexCount, uint32 InstanceCount, uint3
     E.FirstIndex = FirstIndex;
     E.VertexOffset = VertexOffset;
     E.FirstInstance = FirstInstance;
+}
+
+void FRHICommandList::DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, const FRHIBufferRef& CountBuffer, uint64 CountOffset, uint32 MaxDrawCount, uint32 Stride)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::DrawIndexedIndirectCount;
+    E.Buffer = ArgBuffer;
+    E.Offset = ArgOffset;
+    E.CountBuffer = CountBuffer;
+    E.CountBufferOffset = CountOffset;
+    E.MaxDrawCount = MaxDrawCount;
+    E.Stride = Stride;
+}
+
+void FRHICommandList::Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 GroupCountZ)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::Dispatch;
+    E.GroupCountX = GroupCountX;
+    E.GroupCountY = GroupCountY;
+    E.GroupCountZ = GroupCountZ;
+}
+
+void FRHICommandList::FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::FillBuffer;
+    E.Buffer = Buffer;
+    E.Offset = Offset;
+    E.SizeBytes = SizeBytes;
+    E.FillValue = Value;
 }
 
 void FRHICommandList::BeginGpuTimestamp(FStringView PassName)
