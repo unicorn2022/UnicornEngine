@@ -3,6 +3,7 @@
 #include "Math/UnicornMath.h"
 #include "HAL/TaskGraph.h"
 #include "Localization/LocalizationManager.h"
+#include "Misc/Paths.h"
 #include "VulkanDynamicRHI.h"
 #include "RenderingThread.h"
 #include "ShaderCompiler.h"
@@ -117,7 +118,7 @@ int main(int Argc, char** Argv)
 
     // 5. Load scene model (via .uasset cache when available, otherwise Assimp + meshoptimizer cook)
     const FString MeshStem = std::filesystem::path(ModelPath).stem().string();
-    const FString CookedPath = FString(UNICORN_SOURCE_DIR) + "/Content/Cooked/" + MeshStem + ".uasset";
+    const FString CookedPath = FPaths::AssetCacheDir() + "/" + MeshStem + ".uasset";
 
     TSharedPtr<UStaticMesh> SceneMesh = FAssetArchive::LoadStaticMesh(CookedPath);
     if (!SceneMesh)

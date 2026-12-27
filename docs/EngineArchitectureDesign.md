@@ -162,6 +162,7 @@ UnicornEngine/
 │   │   ├── Materials/                  # 默认材质、网格图标、噪声贴图
 │   │   └── Meshes/                     # 基础几何体、SkySphere
 │   └── Samples/                        # 测试场景与 OBJ/FBX/glTF 示例资产
+├── cache/                              # 引擎生成的缓存目录（Assets / Shaders / Pipelines，已加入 .gitignore）
 ├── ThirdParty/                         # volk, VMA, SDL3, assimp, meshoptimizer, ImGui, Tracy...
 └── Source/
     ├── Runtime/
@@ -421,7 +422,7 @@ RHI 层定义一套干净的面向对象与命令式接口（对齐 UE `RHI` 模
     - `/Features/<RelativePath>/` → `Source/Runtime/Renderer/Features/<RelativePath>/Shaders/`（递归映射各特效及同目标下的不同实现，支持 `.usf` 与 `.slang`）
     - `/Editor/<SubModule>/` → `Source/Editor/UnicornEditor/<SubModule>/Shaders/`（仅 `WITH_EDITOR=1` 启用，隔离编辑器辅助 Shader 如网格/描边/Picking，不污染 Runtime）
   - 示例：`#include "/RenderCore/Common/Platform.ush"`、`#include "/Engine/Common/BRDF.ush"`；引用自身入口时使用 `"/Features/Visibility/GPUDriven/VisibilityResolve.usf"`、`"/Features/GlobalIllumination/SSGI/SSGIRayMarch.usf"`、`"/AssetCore/TextureProcessing/EquirectToCube.usf"` 或 `"/Editor/Viewport/SelectionOutline.usf"`。
-  - 支持基于 `FShaderPermutation` 的变体哈希缓存（`Intermediate/ShaderCache/`）；在调试/编辑器模式下，文件监听器自动递归扫描 `RenderCore/*/Shaders/`、`AssetCore/*/Shaders/`、`Renderer/Common/Shaders/`、`Renderer/Features/**/Shaders/` 与 `Editor/UnicornEditor/*/Shaders/` 实现 **热重载（Hot Reload）**（编译失败保留旧 PSO 不崩溃）。
+  - 支持基于 `FShaderPermutation` 的变体哈希缓存（`cache/Shaders/`）；在调试/编辑器模式下，文件监听器自动递归扫描 `RenderCore/*/Shaders/`、`AssetCore/*/Shaders/`、`Renderer/Common/Shaders/`、`Renderer/Features/**/Shaders/` 与 `Editor/UnicornEditor/*/Shaders/` 实现 **热重载（Hot Reload）**（编译失败保留旧 PSO 不崩溃）。
 
 ---
 
@@ -432,7 +433,7 @@ RHI 层定义一套干净的面向对象与命令式接口（对齐 UE `RHI` 模
 为避免每次启动重新解析庞大的 FBX/OBJ 文本或二进制文件，管线严格区分：
 
 - **Source Assets**（`Content/Source/` 或外部导入）：`.obj`/`.mtl`、`.fbx`、`.gltf`/`.glb`、`.png`/`.tga`/`.hdr`/`.exr`。
-- **Cooked Runtime Assets**（`Content/Cooked/`）：`.uasset` 自定义二进制格式，包含头部魔数、版本号、依赖资产列表、压缩后的顶点/索引/Meshlet/LOD/骨骼动画数据和 Mip 链纹理，支持零解析直接映射加载。
+- **Cooked Runtime Assets**（`cache/Assets/`）：`.uasset` 自定义二进制格式，包含头部魔数、版本号、依赖资产列表、压缩后的顶点/索引/Meshlet/LOD/骨骼动画数据和 Mip 链纹理，支持零解析直接映射加载。
 
 ### 5.2 统一导入抽象与处理流水线
 

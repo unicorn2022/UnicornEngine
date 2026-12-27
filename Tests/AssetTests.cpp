@@ -1,5 +1,6 @@
 #include "CoreMinimal.h"
 #include "Logging/LogMacros.h"
+#include "Misc/Paths.h"
 #include "AssetImporter.h"
 #include "AssetArchive.h"
 #include "MeshProcessor.h"
@@ -9,8 +10,8 @@ int main()
     SetCurrentThreadName("AssetTestThread");
     UNICORN_LOG(LogAssetCore, Display, "开始运行 AssetTests 单元测试...");
 
-    const FString SampleObj = FString(UNICORN_SOURCE_DIR) + "/Content/Samples/SampleScene.obj";
-    const FString CookedUAsset = FString(UNICORN_SOURCE_DIR) + "/Content/Cooked/SampleScene.uasset";
+    const FString SampleObj = FPaths::ContentDir() + "/Samples/SampleScene.obj";
+    const FString CookedUAsset = FPaths::AssetCacheDir() + "/SampleScene.uasset";
 
     // 1. Import via Assimp + LH Z-Up (1cm) normalization + meshoptimizer Meshlets
     FAssimpImporter Importer;
