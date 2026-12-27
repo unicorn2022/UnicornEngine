@@ -17,11 +17,12 @@
         "strategy": "external"
       },
       "toolset": {
-        "value": "host=x64",
+        "value": "v143,host=x64",
         "strategy": "external"
       },
       "environment": {
-        "VSLANG": "1033"
+        "VSLANG": "1033",
+        "PATH": "D:/Program/VS/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja;$penv{PATH}"
       },
       "cacheVariables": {
         "CMAKE_C_COMPILER": "cl.exe",
@@ -31,6 +32,13 @@
         "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "Embedded",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "FETCHCONTENT_UPDATES_DISCONNECTED": "ON"
+      },
+      "vendor": {
+        "microsoft.com/VisualStudioSettings/CMake/1.0": {
+          "hostOS": [
+            "Windows"
+          ]
+        }
       },
       "condition": {
         "type": "equals",
@@ -52,13 +60,24 @@
   "buildPresets": [
     {
       "name": "build-relwithdebinfo",
-      "displayName": "Build RelWithDebInfo",
+      "displayName": "Build UnicornGame (RelWithDebInfo)",
+      "configurePreset": "windows-msvc-ninja",
+      "targets": [
+        "UnicornGame"
+      ]
+    },
+    {
+      "name": "build-all",
+      "displayName": "Build All Targets (RelWithDebInfo)",
       "configurePreset": "windows-msvc-ninja"
     },
     {
       "name": "build-debug",
-      "displayName": "Build Debug",
-      "configurePreset": "windows-msvc-ninja-debug"
+      "displayName": "Build UnicornGame (Debug)",
+      "configurePreset": "windows-msvc-ninja-debug",
+      "targets": [
+        "UnicornGame"
+      ]
     }
   ]
 }
