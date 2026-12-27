@@ -4,11 +4,12 @@
 
 namespace
 {
-    // 104 bytes <= 128B PushConstant limit
+    // 128 bytes exact match for PushConstant limit
     struct FGBufferPushConstants
     {
         float MVP[16];          // 64B
-        float BaseColor[4];     // 16B
+        float BaseColor[3];     // 12B
+        uint32 PackTexSampler;  //  4B (low16=AlbedoTexIdx or 0xFFFF, high16=SamplerIdx)
         float NormalRow0[3];    // 12B
         float Metallic;         //  4B
         float NormalRow1[3];    // 12B
@@ -54,6 +55,8 @@ FPassMemoryFootprint FForwardVisibilityPass::GetMemoryFootprint(const FIntPoint&
 
 bool FForwardVisibilityPass::Initialize(FDynamicRHI& RHI)
 {
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 4.0f });
+
     auto& SCM = FShaderCompilerManager::Get();
     FShaderCompileRequest VSReq{ "/Features/Visibility/Forward/GBufferBasePass.usf", "MainVS", EShaderFrequency::Vertex };
     FShaderCompileRequest PSReq{ "/Features/Visibility/Forward/GBufferBasePass.usf", "MainPS", EShaderFrequency::Pixel };
@@ -90,12 +93,13 @@ bool FForwardVisibilityPass::Initialize(FDynamicRHI& RHI)
     PDesc.DebugName = "ForwardGBufferBasePassPSO";
 
     BasePassPSO = RHI.CreateGraphicsPipelineState(PDesc);
-    return BasePassPSO != nullptr;
+    return BasePassPSO != nullptr && LinearRepeatSampler != nullptr;
 }
 
 void FForwardVisibilityPass::Shutdown()
 {
     BasePassPSO.reset();
+    LinearRepeatSampler.reset();
 }
 
 FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FScene& Scene, const FSceneView& View)
@@ -160,19 +164,29 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                 PC.NormalRow2[0] = Proxy->LocalToWorld.M[0][2]; PC.NormalRow2[1] = Proxy->LocalToWorld.M[1][2]; PC.NormalRow2[2] = Proxy->LocalToWorld.M[2][2];
 
                 const auto& Mats = Proxy->Mesh->RenderData.Materials;
+                uint32 AlbedoIdx = 0xFFFFu;
                 if (Sec.MaterialIndex < Mats.size())
                 {
                     const auto& M = Mats[Sec.MaterialIndex];
-                    std::memcpy(PC.BaseColor, M.BaseColor, sizeof(PC.BaseColor));
+                    PC.BaseColor[0] = M.BaseColor[0];
+                    PC.BaseColor[1] = M.BaseColor[1];
+                    PC.BaseColor[2] = M.BaseColor[2];
                     PC.Metallic = M.Metallic;
                     PC.Roughness = M.Roughness;
+                    if (Sec.MaterialIndex < Proxy->Mesh->MaterialAlbedoTextures.size() &&
+                        Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex])
+                    {
+                        AlbedoIdx = Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex]->GetBindlessIndex();
+                    }
                 }
                 else
                 {
-                    PC.BaseColor[0] = 0.78f; PC.BaseColor[1] = 0.78f; PC.BaseColor[2] = 0.80f; PC.BaseColor[3] = 1.0f;
+                    PC.BaseColor[0] = 0.78f; PC.BaseColor[1] = 0.78f; PC.BaseColor[2] = 0.80f;
                     PC.Metallic = 0.0f;
                     PC.Roughness = 0.55f;
                 }
+                const uint32 SampIdx = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : 0u;
+                PC.PackTexSampler = (AlbedoIdx & 0xFFFFu) | ((SampIdx & 0xFFFFu) << 16u);
                 PC.ShadingModelId = 1.0f / 255.0f; // DefaultLit
 
                 Cmd.SetPushConstants(&PC, sizeof(PC));

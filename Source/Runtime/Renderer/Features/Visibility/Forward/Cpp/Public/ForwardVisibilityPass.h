@@ -19,4 +19,5 @@ public:
 private:
     FRenderPassDesc Desc;
     FRHIGraphicsPipelineStateRef BasePassPSO;
+    FRHISamplerRef LinearRepeatSampler;
 };

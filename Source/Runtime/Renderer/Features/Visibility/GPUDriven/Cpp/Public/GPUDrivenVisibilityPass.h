@@ -39,6 +39,7 @@ private:
     FRHIGraphicsPipelineStateRef VisRasterPSO;
     FRHIGraphicsPipelineStateRef VisResolvePSO;
     FRHISamplerRef NearestClampSampler;
+    FRHISamplerRef LinearRepeatSampler;
 
     // Ping-pong persistent Hi-Z pyramids (R32_SFLOAT, half-res base mip, up to 8 mips)
     FRHITextureRef HiZTextures[2];

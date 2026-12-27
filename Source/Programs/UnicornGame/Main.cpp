@@ -47,7 +47,12 @@ namespace
                 return Argv[i + 1];
             }
         }
-        return FString(UNICORN_SOURCE_DIR) + "/Content/Samples/SampleScene.obj";
+        const FString SponzaPath = FPaths::ContentDir() + "/Samples/Sponza/Sponza.gltf";
+        if (std::filesystem::exists(SponzaPath))
+        {
+            return SponzaPath;
+        }
+        return FPaths::ContentDir() + "/Samples/SampleScene.obj";
     }
 
     bool ParseUseGPUDriven(int Argc, char** Argv)
@@ -233,13 +238,16 @@ int main(int Argc, char** Argv)
     StageReg.RegisterPassImplementation("DeferredLighting", "ClusteredDeferredLightingPass");
     StageReg.RegisterPassImplementation("PostProcess", "ToneMappingPass");
 
-    // 7. Build Scene (1 directional light + 4 orbiting colored dynamic point lights + optional instance grid)
+    // 7. Build Scene (1 directional light + dynamic point lights + optional instance grid)
     FScene RenderScene;
     const FBox& Bounds = SceneMesh->RenderData.LocalBounds;
     const FVector Center = (Bounds.Min + Bounds.Max) * 0.5f;
+    const float ExtentX = Bounds.Max.X - Bounds.Min.X;
+    const float ExtentY = Bounds.Max.Y - Bounds.Min.Y;
     const float Radius = std::max(120.0f, (Bounds.Max - Bounds.Min).Size() * 0.5f);
+    const bool bIsLargeInterior = (ExtentX > 1500.0f) && (RequestedInstances == 1);
     const uint32 GridSide = static_cast<uint32>(std::ceil(std::sqrt(static_cast<double>(RequestedInstances))));
-    const float GridSpacing = std::max(300.0f, (Bounds.Max.X - Bounds.Min.X) * 1.15f);
+    const float GridSpacing = std::max(300.0f, ExtentX * 1.15f);
 
     for (uint32 i = 0; i < RequestedInstances; ++i)
     {
@@ -261,14 +269,21 @@ int main(int Argc, char** Argv)
     FGPUScene GPUScene;
     GPUScene.UploadFromScene(VulkanRHI, RenderScene);
 
-    RenderScene.DirectionalLight.Direction = FVector(0.62f, 0.38f, -0.68f).GetSafeNormal();
+    // Steep sun angle for Sponza atrium roof opening so crisp shafts & shadows land on arches/floor
+    RenderScene.DirectionalLight.Direction = bIsLargeInterior
+        ? FVector(0.28f, 0.34f, -0.90f).GetSafeNormal()
+        : FVector(0.62f, 0.38f, -0.68f).GetSafeNormal();
     RenderScene.DirectionalLight.Color = FVector(1.0f, 0.96f, 0.88f);
     RenderScene.DirectionalLight.Intensity = 5.2f;
 
-    // Procedural spiral/ring colored dynamic point lights (balanced so key sun CSM shadow reads clearly)
+    // Procedural colored dynamic point lights (balanced so key sun CSM shadow reads clearly)
     RenderScene.PointLights.resize(RequestedLights);
-    const float LightIntensity = std::clamp(10.0f / static_cast<float>(std::max(1u, RequestedLights)), 0.35f, 1.6f);
-    const float LightRadius = std::max(220.0f, Radius * 0.55f);
+    const float LightIntensity = bIsLargeInterior
+        ? std::clamp(22.0f / static_cast<float>(std::max(1u, RequestedLights)), 0.8f, 3.2f)
+        : std::clamp(10.0f / static_cast<float>(std::max(1u, RequestedLights)), 0.35f, 1.6f);
+    const float LightRadius = bIsLargeInterior
+        ? std::max(380.0f, ExtentX * 0.24f)
+        : std::max(220.0f, Radius * 0.55f);
     for (uint32 i = 0; i < RequestedLights; ++i)
     {
         const float T = static_cast<float>(i) / static_cast<float>(std::max(1u, RequestedLights));
@@ -286,13 +301,28 @@ int main(int Argc, char** Argv)
     }
     bool bEnablePointLights = true;
 
-    // Auto-frame camera based on scene bounds in UE LH Z-Up (cm)
-    const float CamDistScale = (RequestedInstances > 1) ? static_cast<float>(GridSide) * 0.85f : 1.0f;
-    FVector CamPos = Center + FVector(-Radius * 1.15f * CamDistScale, -Radius * 0.65f * CamDistScale, Radius * 0.62f * CamDistScale);
-    float CamYaw = 28.0f;
-    float CamPitch = -22.0f;
+    // Auto-frame camera in UE LH Z-Up (cm)
+    FVector CamPos;
+    float CamYaw = 0.0f;
+    float CamPitch = 0.0f;
+    if (bIsLargeInterior)
+    {
+        // Place inside atrium/corridor at eye height looking along +X
+        CamPos = FVector(Center.X - ExtentX * 0.30f, Center.Y, Bounds.Min.Z + 185.0f);
+        CamYaw = 0.0f;
+        CamPitch = 6.0f;
+    }
+    else
+    {
+        const float CamDistScale = (RequestedInstances > 1) ? static_cast<float>(GridSide) * 0.85f : 1.0f;
+        CamPos = Center + FVector(-Radius * 1.15f * CamDistScale, -Radius * 0.65f * CamDistScale, Radius * 0.62f * CamDistScale);
+        const FVector ToCenter = (Center - CamPos).GetSafeNormal();
+        CamYaw = std::atan2(ToCenter.Y, ToCenter.X) * (180.0f / UNICORN_PI);
+        CamPitch = std::asin(std::clamp(ToCenter.Z, -0.99f, 0.99f)) * (180.0f / UNICORN_PI);
+    }
     FMatrix PrevViewProj = FMatrix::Identity();
     bool bHasPrevViewProj = false;
+    bool bLookingWithMouse = false;
 
     // 8. Start Render Thread & RDG Transient Pool
     FRenderThread::Get().Start();
@@ -340,6 +370,22 @@ int main(int Argc, char** Argv)
                 bEnablePointLights = !bEnablePointLights;
                 UNICORN_LOG(LogTemp, Display, "动态点光源已%s（便于对比纯太阳 CSM 阴影）", bEnablePointLights ? "开启" : "关闭");
             }
+            else if (Ev.type == SDL_MOUSEBUTTONDOWN && Ev.button.button == SDL_BUTTON_RIGHT)
+            {
+                bLookingWithMouse = true;
+                SDL_SetRelativeMouseMode(SDL_TRUE);
+            }
+            else if (Ev.type == SDL_MOUSEBUTTONUP && Ev.button.button == SDL_BUTTON_RIGHT)
+            {
+                bLookingWithMouse = false;
+                SDL_SetRelativeMouseMode(SDL_FALSE);
+            }
+            else if (Ev.type == SDL_MOUSEMOTION && bLookingWithMouse)
+            {
+                constexpr float Sensitivity = 0.14f;
+                CamYaw += static_cast<float>(Ev.motion.xrel) * Sensitivity;
+                CamPitch = std::clamp(CamPitch - static_cast<float>(Ev.motion.yrel) * Sensitivity, -85.0f, 85.0f);
+            }
             else if (Ev.type == SDL_WINDOWEVENT && Ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
             {
                 const uint32 NewW = static_cast<uint32>(std::max(1, Ev.window.data1));
@@ -365,31 +411,49 @@ int main(int Argc, char** Argv)
         const float DeltaSec = std::min(0.1f, std::chrono::duration<float>(Now - LastFrameTime).count());
         LastFrameTime = Now;
 
-        // Basic WASD free-cam movement (UE LH Z-Up)
+        // UE-style free-fly camera (RMB look, WASD move, Q/E down/up, Shift sprint)
         const uint8* Keys = SDL_GetKeyboardState(nullptr);
-        const float MoveSpeed = Radius * 0.85f * DeltaSec;
-        const FQuat CamRot = FRotator(CamPitch, CamYaw, 0.0f).ToQuat();
-        const FMatrix RotMat = FMatrix::Rotation(CamRot);
-        const FVector Fwd = RotMat.TransformVector(FVector::ForwardVector()).GetSafeNormal();
-        const FVector Right = RotMat.TransformVector(FVector::RightVector()).GetSafeNormal();
+        const float BaseSpeed = bIsLargeInterior ? 380.0f : (Radius * 0.85f);
+        const float Sprint = (Keys[SDL_SCANCODE_LSHIFT] || Keys[SDL_SCANCODE_RSHIFT]) ? 3.0f : 1.0f;
+        const float MoveSpeed = BaseSpeed * Sprint * DeltaSec;
+        const float YawRad = DegreesToRadians(CamYaw);
+        const float PitchRad = DegreesToRadians(CamPitch);
+        const FVector Fwd(
+            std::cos(PitchRad) * std::cos(YawRad),
+            std::cos(PitchRad) * std::sin(YawRad),
+            std::sin(PitchRad));
+        const FVector Right = FVector::CrossProduct(FVector::UpVector(), Fwd).GetSafeNormal();
         if (Keys[SDL_SCANCODE_W]) CamPos = CamPos + Fwd * MoveSpeed;
         if (Keys[SDL_SCANCODE_S]) CamPos = CamPos - Fwd * MoveSpeed;
         if (Keys[SDL_SCANCODE_D]) CamPos = CamPos + Right * MoveSpeed;
         if (Keys[SDL_SCANCODE_A]) CamPos = CamPos - Right * MoveSpeed;
+        if (Keys[SDL_SCANCODE_E]) CamPos = CamPos + FVector::UpVector() * MoveSpeed;
+        if (Keys[SDL_SCANCODE_Q]) CamPos = CamPos - FVector::UpVector() * MoveSpeed;
 
-        // Orbit dynamic point lights across concentric rings
+        // Animate dynamic point lights
         const float SceneSpan = std::max(1.0f, static_cast<float>(GridSide));
         for (size_t i = 0; i < RenderScene.PointLights.size(); ++i)
         {
             const float Fi = static_cast<float>(i);
-            const float RingT = static_cast<float>(i % 4) * 0.22f + 0.35f;
-            const float OrbitR = Radius * SceneSpan * RingT * 0.72f;
-            const float Speed = 0.55f + static_cast<float>(i % 3) * 0.22f;
-            const float Angle = TimeSec * Speed + Fi * (2.0f * UNICORN_PI / std::max(1.0f, static_cast<float>(RenderScene.PointLights.size())));
-            RenderScene.PointLights[i].Position = Center + FVector(
-                std::cos(Angle) * OrbitR,
-                std::sin(Angle) * OrbitR,
-                Radius * 0.28f + std::sin(TimeSec * 1.6f + Fi * 0.7f) * 55.0f);
+            if (bIsLargeInterior)
+            {
+                const float T = static_cast<float>(i) / static_cast<float>(std::max<size_t>(1, RenderScene.PointLights.size()));
+                const float XPos = Center.X + (T - 0.5f) * ExtentX * 0.78f;
+                const float YPos = Center.Y + std::sin(TimeSec * 0.8f + Fi * 1.1f) * ExtentY * 0.22f;
+                const float ZPos = Bounds.Min.Z + 220.0f + ((i % 2 == 0) ? 0.0f : 320.0f) + std::sin(TimeSec * 1.5f + Fi) * 35.0f;
+                RenderScene.PointLights[i].Position = FVector(XPos, YPos, ZPos);
+            }
+            else
+            {
+                const float RingT = static_cast<float>(i % 4) * 0.22f + 0.35f;
+                const float OrbitR = Radius * SceneSpan * RingT * 0.72f;
+                const float Speed = 0.55f + static_cast<float>(i % 3) * 0.22f;
+                const float Angle = TimeSec * Speed + Fi * (2.0f * UNICORN_PI / std::max(1.0f, static_cast<float>(RenderScene.PointLights.size())));
+                RenderScene.PointLights[i].Position = Center + FVector(
+                    std::cos(Angle) * OrbitR,
+                    std::sin(Angle) * OrbitR,
+                    Radius * 0.28f + std::sin(TimeSec * 1.6f + Fi * 0.7f) * 55.0f);
+            }
         }
 
         const FIntPoint VPSize = VulkanRHI.GetViewport()->GetSize();
@@ -400,7 +464,7 @@ int main(int Argc, char** Argv)
         View.CameraPosition = CamPos;
         View.NearZ = 10.0f;
         View.FarZ = 12000.0f;
-        View.ViewMatrix = FMatrix::LookAtLH(CamPos, Center, FVector::UpVector());
+        View.ViewMatrix = FMatrix::LookAtLH(CamPos, CamPos + Fwd * 100.0f, FVector::UpVector());
         View.ProjMatrix = FMatrix::PerspectiveReversedZ(DegreesToRadians(52.0f), Aspect, View.NearZ);
         View.ViewProjMatrix = View.ProjMatrix * View.ViewMatrix;
         View.InvViewProjMatrix = View.ViewProjMatrix.Inverted();

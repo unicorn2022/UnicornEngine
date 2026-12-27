@@ -45,17 +45,18 @@ namespace
     struct FResolvePC
     {
         uint32 CameraBufferIdx;
-        uint32 VisBufferIdx;
+        uint32 VisBufferUavIdx;
         uint32 InstanceBufferIdx;
         uint32 MeshletBufferIdx;
         uint32 MeshletInstanceBufferIdx;
         uint32 VertexPoolIdx;
         uint32 IndexPoolIdx;
         uint32 MaterialBufferIdx;
+        uint32 LinearSamplerIdx;
         uint32 ViewportWidth;
         uint32 ViewportHeight;
     };
-    static_assert(sizeof(FResolvePC) == 40, "FResolvePC must be 40 bytes");
+    static_assert(sizeof(FResolvePC) == 44, "FResolvePC must be 44 bytes");
 
     struct FCameraMatricesGPU
     {
@@ -107,6 +108,7 @@ FPassMemoryFootprint FGPUDrivenVisibilityPass::GetMemoryFootprint(const FIntPoin
 bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
 {
     NearestClampSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 4.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
 
@@ -219,6 +221,7 @@ void FGPUDrivenVisibilityPass::Shutdown()
     Phase2CullPSO.reset();
     Phase1CullPSO.reset();
     NearestClampSampler.reset();
+    LinearRepeatSampler.reset();
 }
 
 bool FGPUDrivenVisibilityPass::EnsureHiZResources(FDynamicRHI& RHI, uint32 ViewportW, uint32 ViewportH)
@@ -325,7 +328,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     CamData.CameraPos[2] = View.CameraPosition.Z;
     ActiveCamBuf->UpdateData(&CamData, sizeof(CamData));
 
-    FRDGTextureHandle VisBuffer = Builder.CreateTexture("VisibilityBuffer", { W, H, 1, 1, EPixelFormat::R32_UINT, RTFlags });
+    FRDGTextureHandle VisBuffer = Builder.CreateTexture("VisibilityBuffer",
+        { W, H, 1, 1, EPixelFormat::R32_UINT, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Storage });
 
     const uint32 WriteIdx = bHasPrevHiZ ? (1u - HiZReadIdx) : 0u;
     const uint32 ReadIdx  = HiZReadIdx;
@@ -541,7 +545,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // Pass 5: Visibility Resolve -> Standardized G-Buffer A/B/C + MotionVector
     // ------------------------------------------------------------------------
     Builder.AddPass("GPUDriven_VisibilityResolve",
-        { { VisBuffer, ERHIAccess::SRVGraphics } },
+        { { VisBuffer, ERHIAccess::UAVGraphics } },
         { { Out.GBufferA, ERHIAccess::RTV }, { Out.GBufferB, ERHIAccess::RTV },
           { Out.GBufferC, ERHIAccess::RTV }, { Out.MotionVector, ERHIAccess::RTV } },
         [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, View, W, H](FRDGPassExecuteContext& Ctx)
@@ -564,13 +568,14 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
 
         FResolvePC RPC{};
         RPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
-        RPC.VisBufferIdx             = Ctx.GetTexture(VisBuffer)->GetBindlessIndex();
+        RPC.VisBufferUavIdx          = Ctx.GetTexture(VisBuffer)->GetBindlessUAVIndex();
         RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
         RPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
         RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
         RPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
         RPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
         RPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+        RPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
         RPC.ViewportWidth            = W;
         RPC.ViewportHeight           = H;
         Cmd.SetPushConstants(&RPC, sizeof(RPC));

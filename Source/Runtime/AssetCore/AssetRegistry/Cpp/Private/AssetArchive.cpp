@@ -96,18 +96,18 @@ uint64 FAssetArchive::ComputeSourceModelHash(const FString& SourceModelPath)
         return 0;
     }
 
-    // If source is .obj, include sibling .mtl with matching stem when present
+    // If source is .obj or .gltf, include sibling .mtl / .bin with matching stem when present
     FString Ext = P.extension().string();
     std::transform(Ext.begin(), Ext.end(), Ext.begin(), [](unsigned char C) { return static_cast<char>(std::tolower(C)); });
-    if (Ext == ".obj")
+    if (Ext == ".obj" || Ext == ".gltf")
     {
-        std::filesystem::path MtlPath = P;
-        MtlPath.replace_extension(".mtl");
-        if (std::filesystem::exists(MtlPath))
+        std::filesystem::path SidecarPath = P;
+        SidecarPath.replace_extension(Ext == ".obj" ? ".mtl" : ".bin");
+        if (std::filesystem::exists(SidecarPath))
         {
             const char Sep = '|';
             Hash = HashFNV1a64(&Sep, 1, Hash);
-            HashFileStream64(MtlPath, Hash);
+            HashFileStream64(SidecarPath, Hash);
         }
     }
     return Hash;

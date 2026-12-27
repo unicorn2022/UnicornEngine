@@ -125,13 +125,18 @@ bool FAssimpImporter::CanImport(FStringView FilePath) const
 TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePath, const FAssetImportOptions& Options)
 {
     Assimp::Importer Importer;
-    const unsigned int Flags =
+    const FString Ext = ToLowerExt(FilePath);
+    unsigned int Flags =
         aiProcess_Triangulate |
         aiProcess_GenSmoothNormals |
         aiProcess_CalcTangentSpace |
         aiProcess_JoinIdenticalVertices |
-        aiProcess_FlipUVs |
         aiProcess_ImproveCacheLocality;
+    // glTF uses top-left UV origin matching Vulkan/stb_image; OBJ/FBX/DAE typically use bottom-left
+    if (Ext != ".gltf" && Ext != ".glb")
+    {
+        Flags |= aiProcess_FlipUVs;
+    }
 
     const aiScene* Scene = Importer.ReadFile(FilePath.c_str(), Flags);
     if (!Scene || !Scene->mRootNode || (Scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE))
@@ -176,7 +181,9 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
             MatData.Roughness = std::clamp(Roughness, 0.05f, 1.0f);
         }
         aiString TexPath;
-        if (Mat->GetTexture(aiTextureType_DIFFUSE, 0, &TexPath) == AI_SUCCESS && TexPath.length > 0)
+        if ((Mat->GetTexture(aiTextureType_BASE_COLOR, 0, &TexPath) == AI_SUCCESS ||
+             Mat->GetTexture(aiTextureType_DIFFUSE, 0, &TexPath) == AI_SUCCESS) &&
+            TexPath.length > 0)
         {
             MatData.AlbedoTexturePath = (BaseDir / TexPath.C_Str()).generic_string();
         }

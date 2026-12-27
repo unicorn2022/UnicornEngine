@@ -6,7 +6,8 @@
 struct FGBufferPushConstants
 {
     float4x4 MVP;
-    float4 BaseColor;
+    float3 BaseColor;
+    uint PackTexSampler;
     float3 NormalRow0;
     float Metallic;
     float3 NormalRow1;
@@ -57,10 +58,20 @@ FVSOutput MainVS(FVSInput Input)
 FGBufferOutput MainPS(FVSOutput Input)
 {
     FGBufferOutput Out;
-    // Subtle procedural tile modulation so geometric surfaces read clearly even without albedo textures
-    float2 Grid = abs(frac(Input.UV * 2.0 - 0.5) - 0.5) / max(fwidth(Input.UV * 2.0), 1e-4);
-    float GridLine = 1.0 - min(min(Grid.x, Grid.y), 1.0);
-    float3 Albedo = PC.BaseColor.rgb * lerp(1.0, 0.86, GridLine * 0.65);
+    uint AlbedoTexIdx = PC.PackTexSampler & 0xFFFFu;
+    uint SamplerIdx   = PC.PackTexSampler >> 16u;
+    float3 Albedo = PC.BaseColor;
+    if (AlbedoTexIdx != 0xFFFFu)
+    {
+        SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SamplerIdx)];
+        Albedo *= BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].Sample(Samp, Input.UV).rgb;
+    }
+    else
+    {
+        float2 Grid = abs(frac(Input.UV * 2.0 - 0.5) - 0.5) / max(fwidth(Input.UV * 2.0), 1e-4);
+        float GridLine = 1.0 - min(min(Grid.x, Grid.y), 1.0);
+        Albedo *= lerp(1.0, 0.86, GridLine * 0.65);
+    }
 
     Out.GBufferA = float4(Albedo, PC.Metallic);
     Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.Roughness, 0.5);

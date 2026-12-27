@@ -2,21 +2,22 @@
 // GPU-Driven Meshlet Visibility Resolve -> Standardized G-Buffer A/B/C + MV
 // Unpacks 25-bit MeshletInstID + 7-bit LocalPrimID, resolves analytic barycentrics
 // ============================================================================
-#define UNICORN_SKIP_DEFAULT_BINDLESS_TEX0
+#define UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
 #include "/Engine/Common/Common.ush"
 
-[[vk::binding(0, 0)]] Texture2D<uint> BindlessVisTextures[];
+[[vk::binding(2, 0)]] RWTexture2D<uint> BindlessVisImages[];
 
 struct FResolvePC
 {
     uint CameraBufferIdx;
-    uint VisBufferIdx;
+    uint VisBufferUavIdx;
     uint InstanceBufferIdx;
     uint MeshletBufferIdx;
     uint MeshletInstanceBufferIdx;
     uint VertexPoolIdx;
     uint IndexPoolIdx;
     uint MaterialBufferIdx;
+    uint LinearSamplerIdx;
     uint ViewportWidth;
     uint ViewportHeight;
 };
@@ -91,8 +92,7 @@ FGBufferOutput MainPS(FVSOutput Input)
     Out.MotionVector = float2(0.0, 0.0);
 
     int2 PixelCoord = int2(Input.Position.xy);
-    Texture2D<uint> VisTex = BindlessVisTextures[NonUniformResourceIndex(PC.VisBufferIdx)];
-    uint Packed = VisTex.Load(int3(PixelCoord, 0));
+    uint Packed = BindlessVisImages[NonUniformResourceIndex(PC.VisBufferUavIdx)][PixelCoord];
     if (Packed == 0u)
     {
         return Out;
@@ -181,11 +181,23 @@ FGBufferOutput MainPS(FVSOutput Input)
     float  Metallic     = asfloat(MatBuf.Load(MatOff + 16u));
     float  Roughness    = asfloat(MatBuf.Load(MatOff + 20u));
     float  ShadingModel = asfloat(MatBuf.Load(MatOff + 24u));
+    uint   AlbedoTexIdx = MatBuf.Load(MatOff + 28u);
 
-    float2 ScaledUV = UV * 2.0;
-    float2 Grid = abs(frac(ScaledUV - 0.5) - 0.5) / max(dUV * 2.0, 1e-4);
-    float GridLine = 1.0 - min(min(Grid.x, Grid.y), 1.0);
-    float3 Albedo = BaseColor.rgb * lerp(1.0, 0.86, GridLine * 0.65);
+    float3 Albedo = BaseColor.rgb;
+    if (AlbedoTexIdx != 0xFFFFFFFFu)
+    {
+        float2 dUVdx = UVdx - UV;
+        float2 dUVdy = UVdy - UV;
+        SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+        Albedo *= BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb;
+    }
+    else
+    {
+        float2 ScaledUV = UV * 2.0;
+        float2 Grid = abs(frac(ScaledUV - 0.5) - 0.5) / max(dUV * 2.0, 1e-4);
+        float GridLine = 1.0 - min(min(Grid.x, Grid.y), 1.0);
+        Albedo *= lerp(1.0, 0.86, GridLine * 0.65);
+    }
 
     Out.GBufferA = float4(Albedo, Metallic);
     Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, 0.5);
