@@ -12,7 +12,7 @@ struct FCascadedShadowData
 class FCascadedShadowPass final : public FRenderPass
 {
 public:
-    static constexpr uint32 AtlasResolution = 2048;
+    static constexpr uint32 AtlasResolution = 4096;
     static constexpr uint32 CascadeCount = 4;
 
     FCascadedShadowPass();

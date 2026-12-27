@@ -20,28 +20,44 @@ float4x4 LoadCSMMatrix(RWByteAddressBuffer Buf, uint ByteOffset)
     );
 }
 
-// Returns shadow factor in [0, 1] (1 = fully lit, 0 = fully shadowed)
-float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal, float ViewDepthCm)
+float SampleBilinearShadowTap(
+    Texture2D ShadowAtlas,
+    SamplerState Samp,
+    float2 AtlasUV,
+    float2 QuadMinUV,
+    float2 QuadMaxUV,
+    float AtlasRes,
+    float CompareDepth,
+    float DepthBias)
 {
-    if (ShadowDataBufIdx == 0xFFFFFFFFu)
-    {
-        return 1.0;
-    }
+    float2 TexelPos = AtlasUV * AtlasRes - 0.5;
+    float2 BaseTexel = floor(TexelPos);
+    float2 F = frac(TexelPos);
+    float InvRes = 1.0 / AtlasRes;
 
-    RWByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
-    float4 Splits     = asfloat(ShadowBuf.Load4(256u));
-    uint AtlasTexIdx  = ShadowBuf.Load(272u);
-    uint SamplerIdx   = ShadowBuf.Load(276u);
-    float AtlasRes    = max(asfloat(ShadowBuf.Load(280u)), 1.0);
-    float NormalBias  = asfloat(ShadowBuf.Load(284u));
+    float2 UV00 = clamp((BaseTexel + float2(0.5, 0.5)) * InvRes, QuadMinUV, QuadMaxUV);
+    float2 UV10 = clamp((BaseTexel + float2(1.5, 0.5)) * InvRes, QuadMinUV, QuadMaxUV);
+    float2 UV01 = clamp((BaseTexel + float2(0.5, 1.5)) * InvRes, QuadMinUV, QuadMaxUV);
+    float2 UV11 = clamp((BaseTexel + float2(1.5, 1.5)) * InvRes, QuadMinUV, QuadMaxUV);
 
-    // Pick cascade index based on positive view-space depth (cm)
-    uint CascadeIdx = 3u;
-    if (ViewDepthCm <= Splits.x)      CascadeIdx = 0u;
-    else if (ViewDepthCm <= Splits.y) CascadeIdx = 1u;
-    else if (ViewDepthCm <= Splits.z) CascadeIdx = 2u;
-    else if (ViewDepthCm > Splits.w)  return 1.0;
+    float D00 = (CompareDepth + DepthBias >= ShadowAtlas.SampleLevel(Samp, UV00, 0).r) ? 1.0 : 0.0;
+    float D10 = (CompareDepth + DepthBias >= ShadowAtlas.SampleLevel(Samp, UV10, 0).r) ? 1.0 : 0.0;
+    float D01 = (CompareDepth + DepthBias >= ShadowAtlas.SampleLevel(Samp, UV01, 0).r) ? 1.0 : 0.0;
+    float D11 = (CompareDepth + DepthBias >= ShadowAtlas.SampleLevel(Samp, UV11, 0).r) ? 1.0 : 0.0;
 
+    return lerp(lerp(D00, D10, F.x), lerp(D01, D11, F.x), F.y);
+}
+
+float SampleSingleCascadePCF(
+    RWByteAddressBuffer ShadowBuf,
+    Texture2D ShadowAtlas,
+    SamplerState Samp,
+    uint CascadeIdx,
+    float3 WorldPos,
+    float3 WorldNormal,
+    float AtlasRes,
+    float NormalBias)
+{
     float4x4 LightVP = LoadCSMMatrix(ShadowBuf, CascadeIdx * 64u);
     float BiasScale = 1.0 + float(CascadeIdx) * 0.75;
     float3 BiasedPos = WorldPos + WorldNormal * (NormalBias * BiasScale);
@@ -61,15 +77,15 @@ float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal
     // 4-quadrant 2x2 atlas layout:
     // (0,0) -> C0, (1,0) -> C1, (0,1) -> C2, (1,1) -> C3
     float2 QuadOffset = float2(float(CascadeIdx & 1u), float((CascadeIdx >> 1u) & 1u)) * 0.5;
-    float2 BaseAtlasUV = QuadOffset + clamp(QuadUV, 0.001, 0.999) * 0.5;
+    float EdgePad = 1.5 / AtlasRes;
+    float2 QuadMinUV = QuadOffset + float2(EdgePad, EdgePad);
+    float2 QuadMaxUV = QuadOffset + float2(0.5 - EdgePad, 0.5 - EdgePad);
+    float2 BaseAtlasUV = clamp(QuadOffset + QuadUV * 0.5, QuadMinUV, QuadMaxUV);
     float2 TexelSize = float2(1.0 / AtlasRes, 1.0 / AtlasRes);
     float CompareDepth = NDC.z;
-    float DepthBias = 0.0006 * (1.0 + float(CascadeIdx) * 0.35);
+    float DepthBias = 0.00025 * (1.0 + float(CascadeIdx) * 0.25);
 
-    Texture2D ShadowAtlas = BindlessTextures[NonUniformResourceIndex(AtlasTexIdx)];
-    SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SamplerIdx)];
-
-    // 3x3 PCF soft shadow filter (Reversed-Z: larger depth = closer to light)
+    // 3x3 bilinear PCF soft shadow filter (Reversed-Z: larger depth = closer to light)
     float LitSum = 0.0;
     [unroll]
     for (int Y = -1; Y <= 1; ++Y)
@@ -78,11 +94,54 @@ float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal
         for (int X = -1; X <= 1; ++X)
         {
             float2 SampleUV = BaseAtlasUV + float2(float(X), float(Y)) * TexelSize;
-            float SampledD = ShadowAtlas.SampleLevel(Samp, SampleUV, 0).r;
-            LitSum += (CompareDepth + DepthBias >= SampledD) ? 1.0 : 0.0;
+            LitSum += SampleBilinearShadowTap(
+                ShadowAtlas, Samp, SampleUV, QuadMinUV, QuadMaxUV, AtlasRes, CompareDepth, DepthBias);
         }
     }
     return LitSum / 9.0;
+}
+
+// Returns shadow factor in [0, 1] (1 = fully lit, 0 = fully shadowed)
+float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal, float ViewDepthCm)
+{
+    if (ShadowDataBufIdx == 0xFFFFFFFFu)
+    {
+        return 1.0;
+    }
+
+    RWByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
+    float4 Splits     = asfloat(ShadowBuf.Load4(256u));
+    uint AtlasTexIdx  = ShadowBuf.Load(272u);
+    uint SamplerIdx   = ShadowBuf.Load(276u);
+    float AtlasRes    = max(asfloat(ShadowBuf.Load(280u)), 1.0);
+    float NormalBias  = asfloat(ShadowBuf.Load(284u));
+
+    // Pick cascade index based on positive view-space depth (cm)
+    uint CascadeIdx = 3u;
+    float SplitFar = Splits.w;
+    if (ViewDepthCm <= Splits.x)      { CascadeIdx = 0u; SplitFar = Splits.x; }
+    else if (ViewDepthCm <= Splits.y) { CascadeIdx = 1u; SplitFar = Splits.y; }
+    else if (ViewDepthCm <= Splits.z) { CascadeIdx = 2u; SplitFar = Splits.z; }
+    else if (ViewDepthCm > Splits.w)  { return 1.0; }
+
+    Texture2D ShadowAtlas = BindlessTextures[NonUniformResourceIndex(AtlasTexIdx)];
+    SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SamplerIdx)];
+
+    float Shadow = SampleSingleCascadePCF(ShadowBuf, ShadowAtlas, Samp, CascadeIdx, WorldPos, WorldNormal, AtlasRes, NormalBias);
+
+    // Smoothly blend across the last 12% of cascades 0..2 to eliminate seam transitions
+    if (CascadeIdx < 3u)
+    {
+        float BlendStart = SplitFar * 0.88;
+        if (ViewDepthCm > BlendStart)
+        {
+            float T = smoothstep(BlendStart, SplitFar, ViewDepthCm);
+            float NextShadow = SampleSingleCascadePCF(ShadowBuf, ShadowAtlas, Samp, CascadeIdx + 1u, WorldPos, WorldNormal, AtlasRes, NormalBias);
+            Shadow = lerp(Shadow, NextShadow, T);
+        }
+    }
+
+    return Shadow;
 }
 
 #endif

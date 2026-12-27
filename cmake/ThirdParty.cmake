@@ -5,6 +5,17 @@ set(FETCHCONTENT_BASE_DIR "${CMAKE_SOURCE_DIR}/ThirdParty" CACHE PATH "Third-par
 set(FETCHCONTENT_UPDATES_DISCONNECTED ON CACHE BOOL "Skip updating already-fetched third-party sources")
 
 function(unicorn_setup_third_party)
+    # Reuse already-fetched source trees to stay offline and avoid subbuild generator clashes
+    if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/meshoptimizer-src/CMakeLists.txt")
+        set(FETCHCONTENT_SOURCE_DIR_MESHOPTIMIZER "${CMAKE_SOURCE_DIR}/ThirdParty/meshoptimizer-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/assimp-src/CMakeLists.txt")
+        set(FETCHCONTENT_SOURCE_DIR_ASSIMP "${CMAKE_SOURCE_DIR}/ThirdParty/assimp-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/stb-src")
+        set(FETCHCONTENT_SOURCE_DIR_STB "${CMAKE_SOURCE_DIR}/ThirdParty/stb-src" CACHE PATH "" FORCE)
+    endif()
+
     # ------------------------------------------------------------------------
     # 1. meshoptimizer (Vertex cache, overdraw, auto LOD, Meshlet builder)
     # ------------------------------------------------------------------------

@@ -74,7 +74,7 @@ namespace
             : FVector::UpVector();
 
         // Texel snapping in world-origin-anchored light space to eliminate shadow swimming
-        constexpr float BackOffset = 500.0f;
+        constexpr float BackOffset = 3000.0f;
         const FMatrix LightOriginView = FMatrix::LookAtLH(FVector::ZeroVector(), Dir, UpHint);
         const FVector CenterLS = LightOriginView.TransformPosition(Center);
         const float TexelWorld = (Radius * 2.0f) / static_cast<float>(QuadrantRes);
@@ -83,7 +83,7 @@ namespace
         const FMatrix InvLightOriginView = LightOriginView.Inverted();
         const FVector SnappedCenter = InvLightOriginView.TransformPosition(FVector(SnappedX, SnappedY, CenterLS.Z));
 
-        const float DepthRange = Radius * 2.0f + BackOffset * 2.0f;
+        const float DepthRange = Radius * 2.0f + BackOffset + 1000.0f;
         const FMatrix LightView = FMatrix::LookAtLH(SnappedCenter - Dir * (Radius + BackOffset), SnappedCenter, UpHint);
         const FMatrix LightProj = FMatrix::OrthoReversedZ(-Radius, Radius, -Radius, Radius, 10.0f, DepthRange);
         return LightProj * LightView;
@@ -96,12 +96,12 @@ FCascadedShadowPass::FCascadedShadowPass()
     Desc.StageId = "ShadowMap";
     Desc.DisplayName = LOCTEXT("Pass_CSM", "阴影阶段: 4 级级联阴影 (CSM)");
     Desc.Category = LOCTEXT("Cat_Shadow", "阴影");
-    Desc.BriefDescription = LOCTEXT("Pass_CSM_Brief", "基于 2048x2048 4 象限深度图集的主方向光级联阴影，支持 texel-snapping 防抖动与 3x3 PCF 软阴影。");
+    Desc.BriefDescription = LOCTEXT("Pass_CSM_Brief", "基于 4096x4096 4 象限深度图集的主方向光级联阴影，支持 texel-snapping 防抖动、双线性 PCF 与级联平滑混合。");
     Desc.Inputs = {
         { "Scene", LOCTEXT("Pin_Scene", "场景数据"), LOCTEXT("Pin_Scene_D", "可投射阴影的场景代理"), EPassPinDirection::Input, EPassResourceKind::Buffer }
     };
     Desc.Outputs = {
-        { "ShadowAtlas", LOCTEXT("Pin_ShadowAtlas", "CSM 阴影图集 (D32F)"), LOCTEXT("Pin_ShadowAtlas_D", "2048x2048 4 级联深度图集"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT }
+        { "ShadowAtlas", LOCTEXT("Pin_ShadowAtlas", "CSM 阴影图集 (D32F)"), LOCTEXT("Pin_ShadowAtlas_D", "4096x4096 4 级联深度图集"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT }
     };
     Desc.PrivateResources = {
         { "ShadowDataBuffers[2]", LOCTEXT("Res_CSMData", "双缓冲级联矩阵缓冲"), EPassResourceKind::Buffer, "2x288B SSBO", 0, 576, true }
@@ -183,7 +183,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
     Out.ShadowAtlas = AtlasHandle;
     Out.ShadowDataBuffer = ActiveShadowBuf;
 
-    const float Splits[4] = { 400.0f, 1200.0f, 3500.0f, 10000.0f };
+    const float Splits[4] = { 550.0f, 1500.0f, 3800.0f, 10000.0f };
     FMatrix CascadeVPs[4];
     float PrevSplit = View.NearZ;
     const uint32 QuadrantRes = AtlasResolution / 2u;
@@ -210,7 +210,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
         GPUData.ShadowAtlasTexIdx = AtlasTex->GetBindlessIndex();
         GPUData.ShadowSamplerIdx  = NearestClampSampler->GetBindlessIndex();
         GPUData.AtlasResolution   = static_cast<float>(AtlasResolution);
-        GPUData.NormalBiasCm      = 1.2f;
+        GPUData.NormalBiasCm      = 1.5f;
         ActiveShadowBuf->UpdateData(&GPUData, sizeof(GPUData));
 
         FRHIRenderingInfo Info;

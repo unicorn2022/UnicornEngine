@@ -1,5 +1,7 @@
 # Build artifacts
 build/
+build-vs/
+build-debug/
 out/
 Intermediate/
 ThirdParty/
