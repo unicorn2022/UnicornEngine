@@ -5,10 +5,11 @@
 
 enum class EGIBlendMode : uint32
 {
-    Off    = 0,
-    SSGI   = 1,
-    DDGI   = 2,
-    Hybrid = 3
+    Off      = 0,
+    SSGI     = 1,
+    DDGI     = 2,
+    Hybrid   = 3,
+    ReSTIRGI = 4
 };
 
 class FLightingCompositePass final : public FRenderPass

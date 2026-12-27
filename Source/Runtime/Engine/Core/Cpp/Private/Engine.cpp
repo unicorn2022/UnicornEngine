@@ -280,6 +280,8 @@ int32 UEngine::Run(const FEngineInitParams& Params)
             Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "SSGIPass");
         else if (InitParams.GIOverride == "ddgi")
             Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "DDGIPass");
+        else if (InitParams.GIOverride == "restir")
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "ReSTIRGIPass");
         else
             Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "HybridGIPass");
     }
@@ -444,6 +446,11 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
         {
             Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "HybridGIPass");
             UNICORN_LOG(LogTemp, Display, "已切换全局光照 -> Hybrid (SSGI+DDGI 默认)");
+        }
+        else if (Ev.key.keysym.sym == SDLK_9)
+        {
+            Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "ReSTIRGIPass");
+            UNICORN_LOG(LogTemp, Display, "已切换全局光照 -> Screen-Space ReSTIR GI");
         }
         else if (Ev.key.keysym.sym == SDLK_l && ActiveWorld)
         {

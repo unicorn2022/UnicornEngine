@@ -86,8 +86,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
     Mean /= 9.0;
     float4 StdDev = sqrt(max(M2 / 9.0 - Mean * Mean, 0.0));
-    float4 ClampMin = max(Mean - StdDev * 1.5, 0.0);
-    float4 ClampMax = Mean + StdDev * 1.5;
+    float4 ClampMin = max(Mean - StdDev * 3.5, 0.0);
+    float4 ClampMax = Mean + StdDev * 3.5;
 
     float2 MV = MVTex.SampleLevel(NearSamp, UV, 0).xy;
     float2 PrevUV = UV - MV;

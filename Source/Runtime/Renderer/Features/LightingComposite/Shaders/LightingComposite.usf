@@ -81,6 +81,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             : float4(0.0, 0.0, 0.0, 0.0);
         IndirectIrr = lerp(BaseDDGI, SSGI.rgb, saturate(SSGI.a * 0.85));
     }
+    else if (PC.BlendMode == 4u && PC.bHasSSGI != 0u) // Screen-Space ReSTIR GI (no blue sky leak)
+    {
+        IndirectIrr = BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)].SampleLevel(LinSamp, UV, 0).rgb;
+    }
 
     float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity;
     OutHDR[DTid.xy] = float4(FinalColor, 1.0);

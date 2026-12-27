@@ -15,6 +15,7 @@
 #include "SSGIPass.h"
 #include "DDGIPass.h"
 #include "HybridGIPass.h"
+#include "ReSTIRGIPass.h"
 #include "LightingCompositePass.h"
 #include "SkyAndCloudPass.h"
 #include "TranslucencyPass.h"
@@ -75,6 +76,7 @@ public:
     FSSGIPass SSGIPass;
     FDDGIPass DDGIPass;
     FHybridGIPass HybridGIPass;
+    FReSTIRGIPass ReSTIRGIPass;
     FLightingCompositePass LightingCompositePass;
     FSkyAndCloudPass SkyAndCloudPass;
     FTranslucencyPass TranslucencyPass;

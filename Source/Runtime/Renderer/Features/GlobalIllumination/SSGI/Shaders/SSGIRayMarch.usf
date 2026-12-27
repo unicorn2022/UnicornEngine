@@ -158,7 +158,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 {
                     float3 Rad = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
                     float Lum = dot(Rad, float3(0.2126, 0.7152, 0.0722));
-                    if (Lum > 8.0) Rad *= (8.0 / Lum); // Clamp fireflies
+                    if (Lum > 6.0) Rad *= (6.0 / Lum); // Clamp fireflies smoothly to reduce flicker
 
                     float EdgeFade = smoothstep(0.0, 0.08, min(min(PrevUV.x, 1.0 - PrevUV.x), min(PrevUV.y, 1.0 - PrevUV.y)));
                     float DistFade = 1.0 - smoothstep(0.65, 1.0, TNorm);

@@ -1,0 +1,145 @@
+// ============================================================================
+// ReSTIR GI Pass 4: Final Resolve + Temporal EMA & Edge-Avoiding A-Trous Denoise
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FReSTIRResolvePC
+{
+    uint ViewBufIdx;
+    uint ResBufIdx;
+    uint CurrDNIdx;
+    uint PrevDNIdx;
+    uint MotionVecIdx;
+    uint PrevFinalIdx;
+    uint LinearSamplerIdx;
+    uint NearestSamplerIdx;
+    uint OutCurrFinalUavIdx;
+    uint bHasHistory;
+    uint Pad0;
+    uint Pad1;
+};
+
+struct FReSTIRDenoisePC
+{
+    uint ViewBufIdx;
+    uint SrcTexIdx;
+    uint CurrDNIdx;
+    uint OutTexUavIdx;
+    uint StepSize;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReSTIRResolvePC> ResolvePC;
+
+struct FReservoir
+{
+    float3 SamplePos;
+    float  WeightSum;
+    float3 SampleNormal;
+    uint   M;
+    float3 SampleRadiance;
+    float  W;
+    float3 VisiblePos;
+    uint   Valid;
+};
+
+float Luminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
+{
+    uint Base = Index * 64u;
+    uint4 A = Buf.Load4(Base + 0u);
+    uint4 B = Buf.Load4(Base + 16u);
+    uint4 C = Buf.Load4(Base + 32u);
+    uint4 D = Buf.Load4(Base + 48u);
+    FReservoir R;
+    R.SamplePos = asfloat(A.xyz);
+    R.WeightSum = asfloat(A.w);
+    R.SampleNormal = asfloat(B.xyz);
+    R.M = B.w;
+    R.SampleRadiance = asfloat(C.xyz);
+    R.W = asfloat(C.w);
+    R.VisiblePos = asfloat(D.xyz);
+    R.Valid = D.w;
+    return R;
+}
+
+[numthreads(8, 8, 1)]
+void ResolveCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
+    uint HalfW = ViewBuf.Load(220u);
+    uint HalfH = ViewBuf.Load(224u);
+    if (DTid.x >= HalfW || DTid.y >= HalfH)
+    {
+        return;
+    }
+
+    Texture2D CurrDN = BindlessTextures[NonUniformResourceIndex(ResolvePC.CurrDNIdx)];
+    RWTexture2D<float4> OutFinal = BindlessStorageImages[NonUniformResourceIndex(ResolvePC.OutCurrFinalUavIdx)];
+
+    float4 DN = CurrDN.Load(int3(DTid.xy, 0));
+    if (DN.x <= 1e-4)
+    {
+        OutFinal[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    uint PixelIdx = DTid.y * HalfW + DTid.x;
+    RWByteAddressBuffer ResBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ResBufIdx)];
+    FReservoir R = LoadReservoir(ResBuf, PixelIdx);
+
+    float3 CurrIrr = float3(0.0, 0.0, 0.0);
+    float ValidConf = 0.0;
+    if (R.Valid != 0u && R.W > 0.0)
+    {
+        float3 ToS = R.SamplePos - R.VisiblePos;
+        float DistSq = dot(ToS, ToS);
+        if (DistSq > 1e-2)
+        {
+            float3 Dir = ToS * rsqrt(DistSq);
+            float NdotL = max(dot(DN.yzw, Dir), 0.0);
+            CurrIrr = R.SampleRadiance * (NdotL * R.W / PI);
+            float Lum = Luminance(CurrIrr);
+            if (Lum > 24.0) CurrIrr *= (24.0 / Lum);
+            ValidConf = 1.0;
+        }
+    }
+
+    float3 FinalIrr = CurrIrr;
+    float FinalConf = ValidConf;
+
+    if (ResolvePC.bHasHistory != 0u)
+    {
+        SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(ResolvePC.NearestSamplerIdx)];
+        SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(ResolvePC.LinearSamplerIdx)];
+        Texture2D MVTex       = BindlessTextures[NonUniformResourceIndex(ResolvePC.MotionVecIdx)];
+        Texture2D PrevDN      = BindlessTextures[NonUniformResourceIndex(ResolvePC.PrevDNIdx)];
+        Texture2D PrevFinal   = BindlessTextures[NonUniformResourceIndex(ResolvePC.PrevFinalIdx)];
+
+        float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
+        float2 MV = MVTex.SampleLevel(NearSamp, UV, 0).xy;
+        float2 PrevUV = UV - MV;
+
+        if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
+        {
+            float4 PDN = PrevDN.SampleLevel(NearSamp, PrevUV, 0);
+            float DepthDiff = abs(PDN.x - DN.x) / max(DN.x, 10.0);
+            if (PDN.x > 1e-4 && DepthDiff < 0.12 && dot(PDN.yzw, DN.yzw) > 0.85)
+            {
+                float4 Hist = PrevFinal.SampleLevel(LinSamp, PrevUV, 0);
+                float Alpha = 0.12;
+                FinalIrr = lerp(Hist.rgb, CurrIrr, Alpha);
+                FinalConf = lerp(Hist.a, ValidConf, Alpha);
+            }
+        }
+    }
+
+    OutFinal[DTid.xy] = float4(FinalIrr, FinalConf);
+}

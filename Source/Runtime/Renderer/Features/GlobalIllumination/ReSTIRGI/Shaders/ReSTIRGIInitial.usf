@@ -1,0 +1,251 @@
+// ============================================================================
+// ReSTIR GI Pass 1: Half-Resolution Initial Candidate Sampling (RIS)
+// 64-byte Reservoir layout per pixel:
+//   0..11  : float3 SamplePos      (hit world pos cm)
+//   12..15 : float  WeightSum      (RIS w_sum)
+//   16..27 : float3 SampleNormal   (hit world normal)
+//   28..31 : uint   M              (sample count)
+//   32..43 : float3 SampleRadiance (outgoing radiance Lo)
+//   44..47 : float  W              (unbiased contribution weight)
+//   48..59 : float3 VisiblePos     (shading point world pos cm)
+//   60..63 : uint   Valid          (1=valid, 0=invalid)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FReSTIRInitialPC
+{
+    uint ViewBufIdx;
+    uint DepthIdx;
+    uint HiZIdx;
+    uint GBufferBIdx;
+    uint PrevColorIdx;
+    uint LinearSamplerIdx;
+    uint NearestSamplerIdx;
+    uint OutReservoirBufIdx;
+    uint OutDepthNormUavIdx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReSTIRInitialPC> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+float Luminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+uint HashU32(uint X)
+{
+    X ^= X >> 16;
+    X *= 0x7feb352du;
+    X ^= X >> 15;
+    X *= 0x846ca68bu;
+    X ^= X >> 16;
+    return X;
+}
+
+float Rand01(inout uint State)
+{
+    State = HashU32(State);
+    return float(State & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+void BuildOrthonormalBasis(float3 N, out float3 T, out float3 B)
+{
+    float3 Up = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    T = normalize(cross(Up, N));
+    B = cross(N, T);
+}
+
+float3 CosineSampleHemisphere(float2 U, float3 N)
+{
+    float Phi = 2.0 * PI * U.x;
+    float CosTheta = sqrt(saturate(1.0 - U.y));
+    float SinTheta = sqrt(saturate(U.y));
+    float3 Local = float3(cos(Phi) * SinTheta, sin(Phi) * SinTheta, CosTheta);
+    float3 T, B;
+    BuildOrthonormalBasis(N, T, B);
+    return normalize(T * Local.x + B * Local.y + N * Local.z);
+}
+
+void StoreReservoir(
+    RWByteAddressBuffer Buf, uint Index,
+    float3 SamplePos, float WeightSum,
+    float3 SampleNormal, uint M,
+    float3 SampleRad, float W,
+    float3 VisiblePos, uint Valid)
+{
+    uint Base = Index * 64u;
+    Buf.Store4(Base + 0u,  asuint(float4(SamplePos, WeightSum)));
+    Buf.Store4(Base + 16u, uint4(asuint(SampleNormal), M));
+    Buf.Store4(Base + 32u, asuint(float4(SampleRad, W)));
+    Buf.Store4(Base + 48u, uint4(asuint(VisiblePos), Valid));
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    uint HalfW = ViewBuf.Load(220u);
+    uint HalfH = ViewBuf.Load(224u);
+    if (DTid.x >= HalfW || DTid.y >= HalfH)
+    {
+        return;
+    }
+
+    uint PixelIdx = DTid.y * HalfW + DTid.x;
+    RWByteAddressBuffer OutRes = BindlessBuffers[NonUniformResourceIndex(PC.OutReservoirBufIdx)];
+    RWTexture2D<float4> OutDN  = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthNormUavIdx)];
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+    SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+    Texture2D DepthTex    = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
+    Texture2D GBBTex      = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)];
+
+    float NearZ = asfloat(ViewBuf.Load(204u));
+    float Depth = DepthTex.SampleLevel(NearSamp, UV, 0).r;
+    if (Depth <= 1e-6)
+    {
+        OutDN[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        StoreReservoir(OutRes, PixelIdx, 0, 0, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+
+    float4x4 ViewProj     = LoadMat4(ViewBuf, 0u);
+    float4x4 InvViewProj  = LoadMat4(ViewBuf, 64u);
+    float4x4 PrevViewProj = LoadMat4(ViewBuf, 128u);
+    float3 CameraPos      = asfloat(ViewBuf.Load3(192u));
+    uint FrameIdx         = ViewBuf.Load(228u);
+    uint RaySteps         = ViewBuf.Load(232u);
+    float RayRadiusCm     = asfloat(ViewBuf.Load(236u));
+    float ThicknessCm     = asfloat(ViewBuf.Load(240u));
+    uint bHasHiZ          = ViewBuf.Load(244u);
+    uint bHasPrevColor    = ViewBuf.Load(248u);
+
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
+    float3 V = normalize(CameraPos - WorldPos);
+    float3 N = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, UV, 0).xy);
+    if (dot(N, V) < 0.0) N = -N;
+    float LinearCm = NearZ / max(Depth, 1e-6);
+
+    OutDN[DTid.xy] = float4(LinearCm, N.x, N.y, N.z);
+
+    if (bHasPrevColor == 0u)
+    {
+        StoreReservoir(OutRes, PixelIdx, 0, 0, 0, 0, 0, 0, WorldPos, 0);
+        return;
+    }
+
+    Texture2D HiZTex       = BindlessTextures[NonUniformResourceIndex(PC.HiZIdx)];
+    Texture2D PrevColorTex = BindlessTextures[NonUniformResourceIndex(PC.PrevColorIdx)];
+
+    uint Rng = HashU32(DTid.x * 1973u + DTid.y * 9277u + FrameIdx * 26699u + 1u);
+
+    // Reservoir state
+    float3 SelPos = float3(0, 0, 0);
+    float3 SelNorm = N;
+    float3 SelRad = float3(0, 0, 0);
+    float SelPHat = 0.0;
+    float WeightSum = 0.0;
+    uint M = 0u;
+    uint Valid = 0u;
+
+    const uint NumCandidates = 4u;
+    const float StartBiasCm = 6.0;
+
+    for (uint c = 0u; c < NumCandidates; ++c)
+    {
+        float2 U = float2(Rand01(Rng), Rand01(Rng));
+        float3 RayDir = CosineSampleHemisphere(U, N);
+        float3 RayOrigin = WorldPos + N * StartBiasCm;
+        float Jitter = Rand01(Rng) * 0.5;
+
+        bool bHit = false;
+        float3 HitPos = float3(0, 0, 0);
+        float3 HitNorm = -RayDir;
+        float3 HitRad = float3(0, 0, 0);
+
+        for (uint s = 1u; s <= RaySteps; ++s)
+        {
+            float TNorm = (float(s) + Jitter) / float(RaySteps);
+            float Dist = RayRadiusCm * (TNorm * TNorm);
+            float3 SamplePos = RayOrigin + RayDir * Dist;
+
+            float4 Clip = mul(ViewProj, float4(SamplePos, 1.0));
+            if (Clip.w <= 1e-4) break;
+            float2 SampUV = (Clip.xy / Clip.w) * 0.5 + 0.5;
+            if (any(SampUV < 0.0) || any(SampUV > 1.0)) break;
+
+            float RayDepth = Clip.z / Clip.w;
+            if (bHasHiZ != 0u && s > 4u)
+            {
+                float CoarseZ = HiZTex.SampleLevel(NearSamp, SampUV, 1).r;
+                if (RayDepth > CoarseZ + 0.015) continue;
+            }
+
+            float SceneDepth = DepthTex.SampleLevel(NearSamp, SampUV, 0).r;
+            if (SceneDepth <= 1e-6) continue;
+
+            float RayLinearCm   = NearZ / max(RayDepth, 1e-6);
+            float SceneLinearCm = NearZ / max(SceneDepth, 1e-6);
+            float DeltaCm = RayLinearCm - SceneLinearCm;
+            if (DeltaCm > 2.5 && DeltaCm < ThicknessCm * (1.0 + TNorm * 1.5))
+            {
+                float4 PrevClip = mul(PrevViewProj, float4(SamplePos, 1.0));
+                float2 PrevUV = (PrevClip.w > 1e-4) ? ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5) : SampUV;
+                if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
+                {
+                    float3 Rad = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
+                    float Lum = Luminance(Rad);
+                    // Gentle HDR cap to keep single-sample fireflies from dominating RIS
+                    if (Lum > 20.0) Rad *= (20.0 / Lum);
+
+                    HitPos = ReconstructWorldPos(SampUV, SceneDepth, InvViewProj);
+                    HitNorm = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, SampUV, 0).xy);
+                    if (dot(HitNorm, -RayDir) < 0.0) HitNorm = -HitNorm;
+                    HitRad = Rad;
+                    bHit = true;
+                }
+                break;
+            }
+        }
+
+        float NdotL = max(dot(N, RayDir), 0.05);
+        float PHat = bHit ? (Luminance(HitRad) * NdotL) : 0.0;
+        // Cosine hemisphere PDF = NdotL / PI -> w = p_hat / pdf = PI * Luminance(HitRad)
+        float SourcePDF = NdotL / PI;
+        float CandidateW = bHit ? (PHat / max(SourcePDF, 1e-5)) : 0.0;
+
+        WeightSum += CandidateW;
+        M += 1u;
+        if (CandidateW > 0.0 && Rand01(Rng) * WeightSum <= CandidateW)
+        {
+            SelPos = HitPos;
+            SelNorm = HitNorm;
+            SelRad = HitRad;
+            SelPHat = PHat;
+            Valid = 1u;
+        }
+    }
+
+    float W = (Valid != 0u && M > 0u && SelPHat > 1e-5) ? (WeightSum / (float(M) * SelPHat)) : 0.0;
+    W = min(W, 20.0);
+    StoreReservoir(OutRes, PixelIdx, SelPos, WeightSum, SelNorm, M, SelRad, W, WorldPos, Valid);
+}

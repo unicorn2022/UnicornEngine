@@ -1,0 +1,231 @@
+// ============================================================================
+// ReSTIR GI Pass 3: Spatial Reservoir Reuse (with Geometry Jacobian & Visibility)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FReSTIRSpatialPC
+{
+    uint ViewBufIdx;
+    uint SrcResBufIdx;
+    uint DstResBufIdx;
+    uint CurrDNIdx;
+    uint DepthIdx;
+    uint NearestSamplerIdx;
+    uint SearchRadiusPx;
+    uint PassSeed;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReSTIRSpatialPC> PC;
+
+struct FReservoir
+{
+    float3 SamplePos;
+    float  WeightSum;
+    float3 SampleNormal;
+    uint   M;
+    float3 SampleRadiance;
+    float  W;
+    float3 VisiblePos;
+    uint   Valid;
+};
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+float Luminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+uint HashU32(uint X)
+{
+    X ^= X >> 16;
+    X *= 0x7feb352du;
+    X ^= X >> 15;
+    X *= 0x846ca68bu;
+    X ^= X >> 16;
+    return X;
+}
+
+float Rand01(inout uint State)
+{
+    State = HashU32(State);
+    return float(State & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
+{
+    uint Base = Index * 64u;
+    uint4 A = Buf.Load4(Base + 0u);
+    uint4 B = Buf.Load4(Base + 16u);
+    uint4 C = Buf.Load4(Base + 32u);
+    uint4 D = Buf.Load4(Base + 48u);
+    FReservoir R;
+    R.SamplePos = asfloat(A.xyz);
+    R.WeightSum = asfloat(A.w);
+    R.SampleNormal = asfloat(B.xyz);
+    R.M = B.w;
+    R.SampleRadiance = asfloat(C.xyz);
+    R.W = asfloat(C.w);
+    R.VisiblePos = asfloat(D.xyz);
+    R.Valid = D.w;
+    return R;
+}
+
+void StoreReservoir(RWByteAddressBuffer Buf, uint Index, FReservoir R)
+{
+    uint Base = Index * 64u;
+    Buf.Store4(Base + 0u,  asuint(float4(R.SamplePos, R.WeightSum)));
+    Buf.Store4(Base + 16u, uint4(asuint(R.SampleNormal), R.M));
+    Buf.Store4(Base + 32u, asuint(float4(R.SampleRadiance, R.W)));
+    Buf.Store4(Base + 48u, uint4(asuint(R.VisiblePos), R.Valid));
+}
+
+float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)
+{
+    if (R.Valid == 0u) return 0.0;
+    float3 ToS = R.SamplePos - CurrPos;
+    float DistSq = dot(ToS, ToS);
+    if (DistSq < 1e-2) return 0.0;
+    float3 Dir = ToS * rsqrt(DistSq);
+    float NdotL = max(dot(CurrNorm, Dir), 0.0);
+    return Luminance(R.SampleRadiance) * NdotL;
+}
+
+float ComputeJacobian(FReservoir R, float3 CurrPos)
+{
+    float3 PrevVec = R.VisiblePos - R.SamplePos;
+    float3 CurrVec = CurrPos - R.SamplePos;
+    float PrevDistSq = max(dot(PrevVec, PrevVec), 1e-2);
+    float CurrDistSq = max(dot(CurrVec, CurrVec), 1e-2);
+    float3 PrevDir = PrevVec * rsqrt(PrevDistSq);
+    float3 CurrDir = CurrVec * rsqrt(CurrDistSq);
+    float CosPrev = max(abs(dot(R.SampleNormal, PrevDir)), 0.05);
+    float CosCurr = max(abs(dot(R.SampleNormal, CurrDir)), 0.05);
+    return clamp((CosCurr / CosPrev) * (PrevDistSq / CurrDistSq), 0.1, 10.0);
+}
+
+bool CheckScreenVisibility(
+    float3 StartPos, float3 EndPos,
+    float4x4 ViewProj, float NearZ,
+    Texture2D DepthTex, SamplerState NearSamp)
+{
+    const uint Steps = 6u;
+    for (uint s = 1u; s < Steps; ++s)
+    {
+        float T = float(s) / float(Steps);
+        float3 P = lerp(StartPos, EndPos, T);
+        float4 Clip = mul(ViewProj, float4(P, 1.0));
+        if (Clip.w <= 1e-4) continue;
+        float2 UV = (Clip.xy / Clip.w) * 0.5 + 0.5;
+        if (any(UV < 0.0) || any(UV > 1.0)) continue;
+        float SceneD = DepthTex.SampleLevel(NearSamp, UV, 0).r;
+        if (SceneD <= 1e-6) continue;
+        float RayLin = NearZ / max(Clip.z / Clip.w, 1e-6);
+        float SceneLin = NearZ / max(SceneD, 1e-6);
+        if (RayLin - SceneLin > 12.0 && RayLin - SceneLin < 160.0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    uint HalfW = ViewBuf.Load(220u);
+    uint HalfH = ViewBuf.Load(224u);
+    if (DTid.x >= HalfW || DTid.y >= HalfH)
+    {
+        return;
+    }
+
+    uint PixelIdx = DTid.y * HalfW + DTid.x;
+    RWByteAddressBuffer SrcBuf = BindlessBuffers[NonUniformResourceIndex(PC.SrcResBufIdx)];
+    RWByteAddressBuffer DstBuf = BindlessBuffers[NonUniformResourceIndex(PC.DstResBufIdx)];
+    Texture2D CurrDN = BindlessTextures[NonUniformResourceIndex(PC.CurrDNIdx)];
+
+    FReservoir Center = LoadReservoir(SrcBuf, PixelIdx);
+    float4 DN = CurrDN.Load(int3(DTid.xy, 0));
+    if (DN.x <= 1e-4)
+    {
+        StoreReservoir(DstBuf, PixelIdx, Center);
+        return;
+    }
+
+    float4x4 ViewProj = LoadMat4(ViewBuf, 0u);
+    float NearZ = asfloat(ViewBuf.Load(204u));
+    uint FrameIdx = ViewBuf.Load(228u);
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+
+    float3 CurrPos = Center.VisiblePos;
+    float3 CurrNorm = DN.yzw;
+    uint Rng = HashU32(DTid.x * 4999u + DTid.y * 8191u + FrameIdx * 31337u + PC.PassSeed * 977u);
+
+    FReservoir OutR = Center;
+    float CenterPHat = ComputeTargetPdf(Center, CurrPos, CurrNorm);
+    OutR.WeightSum = CenterPHat * Center.W * float(Center.M);
+    float ValidM = float(Center.M);
+
+    const uint NumNeighbors = 6u;
+    float Radius = float(PC.SearchRadiusPx);
+
+    for (uint n = 0u; n < NumNeighbors; ++n)
+    {
+        float Angle = Rand01(Rng) * 2.0 * PI;
+        float R = sqrt(Rand01(Rng)) * Radius;
+        int2 Offset = int2(round(cos(Angle) * R), round(sin(Angle) * R));
+        int2 NPx = clamp(int2(DTid.xy) + Offset, int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
+        if (NPx.x == int(DTid.x) && NPx.y == int(DTid.y)) continue;
+
+        float4 NDN = CurrDN.Load(int3(NPx, 0));
+        if (NDN.x <= 1e-4) continue;
+        float DepthDiff = abs(NDN.x - DN.x) / max(DN.x, 10.0);
+        if (DepthDiff > 0.12 || dot(NDN.yzw, CurrNorm) < 0.85) continue;
+
+        uint NIdx = uint(NPx.y) * HalfW + uint(NPx.x);
+        FReservoir NR = LoadReservoir(SrcBuf, NIdx);
+        if (NR.Valid == 0u || NR.M == 0u) continue;
+
+        float PHat = ComputeTargetPdf(NR, CurrPos, CurrNorm);
+        if (PHat <= 1e-5) continue;
+
+        float J = ComputeJacobian(NR, CurrPos);
+        float NM = float(min(NR.M, 16u));
+        float NW = PHat * NR.W * NM * J;
+
+        OutR.WeightSum += NW;
+        ValidM += NM;
+        if (NW > 0.0 && Rand01(Rng) * OutR.WeightSum <= NW)
+        {
+            if (CheckScreenVisibility(CurrPos + CurrNorm * 6.0, NR.SamplePos, ViewProj, NearZ, DepthTex, NearSamp))
+            {
+                OutR.SamplePos = NR.SamplePos;
+                OutR.SampleNormal = NR.SampleNormal;
+                OutR.SampleRadiance = NR.SampleRadiance;
+                OutR.Valid = 1u;
+            }
+        }
+    }
+
+    float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
+    OutR.M = uint(min(ValidM, 48.0));
+    OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? min(OutR.WeightSum / (float(OutR.M) * FinalPHat), 20.0) : 0.0;
+    OutR.VisiblePos = CurrPos;
+    StoreReservoir(DstBuf, PixelIdx, OutR);
+}
