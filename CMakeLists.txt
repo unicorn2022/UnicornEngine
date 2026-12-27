@@ -67,10 +67,19 @@ endif()
 if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Runtime/Renderer/CMakeLists.txt")
     add_subdirectory(Source/Runtime/Renderer)
 endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Runtime/Engine/CMakeLists.txt")
+    add_subdirectory(Source/Runtime/Engine)
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Editor/UnicornEditor/CMakeLists.txt")
+    add_subdirectory(Source/Editor/UnicornEditor)
+endif()
 
 # Programs
 if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Programs/UnicornGame/CMakeLists.txt")
     add_subdirectory(Source/Programs/UnicornGame)
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Programs/UnicornEditorApp/CMakeLists.txt")
+    add_subdirectory(Source/Programs/UnicornEditorApp)
 endif()
 
 # Tests

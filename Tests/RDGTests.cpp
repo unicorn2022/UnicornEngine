@@ -68,7 +68,9 @@ int main()
         FRenderGraphAsset Asset;
         const FString GraphPath = FString(UNICORN_SOURCE_DIR) + "/Content/Engine/RenderGraphs/Default.ugraph";
         check(Asset.LoadFromFile(GraphPath));
-        check(Asset.GetStageImpl("Visibility") == "ForwardVisibilityPass");
+        check(Asset.GetStageImpl("Visibility") == "GPUDrivenVisibilityPass");
+        check(Asset.GetStageImpl("Shadow") == "CascadedShadowPass");
+        check(Asset.GetStageImpl("DeferredLighting") == "ClusteredDeferredLightingPass");
         check(Asset.GetStageImpl("DeferredDecal") == "NullRenderPass");
         UNICORN_LOG(LogRDG, Display, "[PASS] FRenderStageRegistry / FNullRenderPass / Default.ugraph 测试");
     }

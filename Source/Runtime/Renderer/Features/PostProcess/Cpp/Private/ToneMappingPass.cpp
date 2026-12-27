@@ -84,7 +84,7 @@ void FToneMappingPass::AddToRDG(FRDGBuilder& Builder, FRDGTextureHandle SceneCol
             { OutTex, ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 1) }
         };
 
-        FToneMapPC PC{ HDRTex->GetBindlessIndex(), LinearSampler->GetBindlessIndex(), 1.25f, 0.0f };
+        FToneMapPC PC{ HDRTex->GetBindlessIndex(), LinearSampler->GetBindlessIndex(), Exposure, 0.0f };
 
         auto& Cmd = Ctx.RHICmdList;
         Cmd.BeginRendering(Info);

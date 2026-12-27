@@ -2108,6 +2108,15 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 }
             }
             break;
+        case ERHICommandType::ExecuteCustomNative:
+            if (E.CustomNativeCallback)
+            {
+                E.CustomNativeCallback(Cmd);
+                // Rebind global Bindless Descriptor Set (Set 0) after external pipeline/descriptor usage
+                vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+                vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+            }
+            break;
         }
     }
 }

@@ -1,0 +1,349 @@
+#include "Engine.h"
+#include "HAL/TaskGraph.h"
+#include "Localization/LocalizationManager.h"
+#include "ShaderCompiler.h"
+#include "Misc/Paths.h"
+
+#include <SDL.h>
+#include <SDL_syswm.h>
+#include <windows.h>
+
+void UEngine::ApplyWindowIcon(SDL_Window* InWindow)
+{
+    SDL_SysWMinfo WmInfo{};
+    SDL_VERSION(&WmInfo.version);
+    if (SDL_GetWindowWMInfo(InWindow, &WmInfo) && WmInfo.subsystem == SDL_SYSWM_WINDOWS)
+    {
+        HWND Hwnd = WmInfo.info.win.window;
+        HINSTANCE HInst = GetModuleHandleW(nullptr);
+        HICON BigIcon = static_cast<HICON>(LoadImageW(HInst, MAKEINTRESOURCEW(101), IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR));
+        HICON SmallIcon = static_cast<HICON>(LoadImageW(HInst, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+        if (BigIcon)   SendMessageW(Hwnd, WM_SETICON, ICON_BIG,   reinterpret_cast<LPARAM>(BigIcon));
+        if (SmallIcon) SendMessageW(Hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(SmallIcon));
+    }
+}
+
+EPixelFormat UEngine::GetPipelineOutputFormat() const
+{
+    return VulkanRHI.GetViewport()->GetCurrentBackBuffer()->GetDesc().Format;
+}
+
+bool UEngine::HandleEvent(const SDL_Event& Ev)
+{
+    if (Ev.type == SDL_QUIT || (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_ESCAPE))
+    {
+        bRunning = false;
+        return true;
+    }
+    if (Ev.type == SDL_WINDOWEVENT && Ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
+    {
+        const uint32 NewW = static_cast<uint32>(std::max(1, Ev.window.data1));
+        const uint32 NewH = static_cast<uint32>(std::max(1, Ev.window.data2));
+        FRenderThread::Get().Flush();
+        TransientPool.ResetAll();
+        VulkanRHI.GetViewport()->Resize(NewW, NewH);
+        return true;
+    }
+    return false;
+}
+
+void UEngine::UpdateCameraInput(UWorld& World, float DeltaSec, bool bAllowWASD)
+{
+    if (!bAllowWASD)
+    {
+        return;
+    }
+    const uint8* Keys = SDL_GetKeyboardState(nullptr);
+    const float Sprint = (Keys[SDL_SCANCODE_LSHIFT] || Keys[SDL_SCANCODE_RSHIFT]) ? 3.0f : 1.0f;
+    const float MoveSpeed = World.Camera.MoveSpeed * Sprint * DeltaSec;
+    const float YawRad = DegreesToRadians(World.Camera.YawDeg);
+    const float PitchRad = DegreesToRadians(World.Camera.PitchDeg);
+    const FVector Fwd(
+        std::cos(PitchRad) * std::cos(YawRad),
+        std::cos(PitchRad) * std::sin(YawRad),
+        std::sin(PitchRad));
+    const FVector Right = FVector::CrossProduct(FVector::UpVector(), Fwd).GetSafeNormal();
+    if (Keys[SDL_SCANCODE_W]) World.Camera.Position = World.Camera.Position + Fwd * MoveSpeed;
+    if (Keys[SDL_SCANCODE_S]) World.Camera.Position = World.Camera.Position - Fwd * MoveSpeed;
+    if (Keys[SDL_SCANCODE_D]) World.Camera.Position = World.Camera.Position + Right * MoveSpeed;
+    if (Keys[SDL_SCANCODE_A]) World.Camera.Position = World.Camera.Position - Right * MoveSpeed;
+    if (Keys[SDL_SCANCODE_E]) World.Camera.Position = World.Camera.Position + FVector::UpVector() * MoveSpeed;
+    if (Keys[SDL_SCANCODE_Q]) World.Camera.Position = World.Camera.Position - FVector::UpVector() * MoveSpeed;
+}
+
+int32 UEngine::Run(const FEngineInitParams& Params)
+{
+    InitParams = Params;
+    SetCurrentThreadName("GameThread");
+    GTIdHash = static_cast<uint32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+
+    FLocalizationManager::Get().LoadDefaultEngineLanguages();
+    FTaskGraph::Get().Initialize();
+
+    if (SDL_Init(SDL_INIT_VIDEO) != 0)
+    {
+        UNICORN_LOG(LogTemp, Error, "SDL_Init 失败: %s", SDL_GetError());
+        FTaskGraph::Get().Shutdown();
+        return 1;
+    }
+
+    Uint32 WindowFlags = SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE;
+    if (InitParams.SmokeFrames > 0)
+    {
+        WindowFlags |= SDL_WINDOW_HIDDEN;
+    }
+
+    Window = SDL_CreateWindow(
+        InitParams.WindowTitle.c_str(),
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        static_cast<int>(InitParams.InitialW), static_cast<int>(InitParams.InitialH),
+        WindowFlags);
+    if (!Window)
+    {
+        UNICORN_LOG(LogTemp, Error, "SDL_CreateWindow 失败: %s", SDL_GetError());
+        SDL_Quit();
+        FTaskGraph::Get().Shutdown();
+        return 1;
+    }
+    ApplyWindowIcon(Window);
+
+    if (!VulkanRHI.Initialize(Window, InitParams.InitialW, InitParams.InitialH, /*bEnableRHIThread=*/true))
+    {
+        UNICORN_LOG(LogTemp, Error, "VulkanRHI 初始化失败");
+        SDL_DestroyWindow(Window);
+        SDL_Quit();
+        FTaskGraph::Get().Shutdown();
+        return 2;
+    }
+
+    FShaderCompilerManager::Get().InitializeDefaultMappings();
+
+    FString ModelPath = InitParams.ModelPath;
+    if (ModelPath.empty())
+    {
+        const FString SponzaPath = FPaths::ContentDir() + "/Samples/Sponza/Sponza.gltf";
+        ModelPath = std::filesystem::exists(SponzaPath)
+            ? SponzaPath
+            : (FPaths::ContentDir() + "/Samples/SampleScene.obj");
+    }
+
+    ActiveWorld = std::make_shared<UWorld>();
+    if (!ActiveWorld->LoadStaticMeshScene(ModelPath, InitParams.InstanceCount, InitParams.LightCount, VulkanRHI))
+    {
+        ActiveWorld.reset();
+        VulkanRHI.Shutdown();
+        SDL_DestroyWindow(Window);
+        SDL_Quit();
+        FTaskGraph::Get().Shutdown();
+        return 3;
+    }
+
+    GPUScene.UploadFromScene(VulkanRHI, ActiveWorld->Scene);
+
+    if (!Pipeline.Initialize(VulkanRHI, GetPipelineOutputFormat()))
+    {
+        GPUScene.Shutdown();
+        ActiveWorld->ClearGPUResources();
+        ActiveWorld.reset();
+        VulkanRHI.Shutdown();
+        SDL_DestroyWindow(Window);
+        SDL_Quit();
+        FTaskGraph::Get().Shutdown();
+        return 4;
+    }
+
+    if (!InitParams.VisibilityOverride.empty())
+    {
+        Pipeline.GetGraphAsset().SetStageImpl("Visibility",
+            InitParams.VisibilityOverride == "forward" ? "ForwardVisibilityPass" : "GPUDrivenVisibilityPass");
+    }
+    if (!InitParams.LightingOverride.empty())
+    {
+        Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting",
+            InitParams.LightingOverride == "standard" ? "StandardDeferredLightingPass" : "ClusteredDeferredLightingPass");
+    }
+
+    if (!OnPostInitialize())
+    {
+        OnPreShutdown();
+        Pipeline.Shutdown();
+        GPUScene.Shutdown();
+        if (ActiveWorld) ActiveWorld->ClearGPUResources();
+        ActiveWorld.reset();
+        VulkanRHI.Shutdown();
+        SDL_DestroyWindow(Window);
+        SDL_Quit();
+        FTaskGraph::Get().Shutdown();
+        return 4;
+    }
+
+    FRenderThread::Get().Start();
+
+    bRunning = true;
+    uint64 FrameIndex = 0;
+    const auto StartTime = std::chrono::steady_clock::now();
+    auto LastFrameTime = StartTime;
+
+    while (bRunning)
+    {
+        SDL_Event Ev;
+        while (SDL_PollEvent(&Ev))
+        {
+            HandleEvent(Ev);
+        }
+        if (!bRunning) break;
+
+        if ((SDL_GetWindowFlags(Window) & SDL_WINDOW_MINIMIZED) != 0)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+
+        const auto Now = std::chrono::steady_clock::now();
+        const float TimeSec = std::chrono::duration<float>(Now - StartTime).count();
+        const float DeltaSec = std::min(0.1f, std::chrono::duration<float>(Now - LastFrameTime).count());
+        LastFrameTime = Now;
+
+        TickAndRenderFrame(DeltaSec, TimeSec, FrameIndex++);
+
+        if (InitParams.SmokeFrames > 0 && FrameIndex >= InitParams.SmokeFrames)
+        {
+            bRunning = false;
+        }
+    }
+
+    const auto ShutdownStart = std::chrono::steady_clock::now();
+    FRenderThread::Get().Stop();
+    VulkanRHI.FlushRHIThread();
+    VulkanRHI.WaitIdle();
+    const float ShutdownMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - ShutdownStart).count();
+
+    const uint32 RTIdHash = FRenderThread::Get().GetThreadIdHash();
+    const uint32 RHIIdHash = VulkanRHI.GetRHIThreadIdHash();
+    const uint64 ValErrors = VulkanRHI.GetValidationErrorCount();
+
+    UNICORN_LOG(LogTemp, Display,
+        "管线汇总 | Visibility=%s Lighting=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | 退出=%.2f ms | ValidationErrors=%llu",
+        Pipeline.GetGraphAsset().GetStageImpl("Visibility").c_str(),
+        Pipeline.GetGraphAsset().GetStageImpl("DeferredLighting").c_str(),
+        GTIdHash, RTIdHash, RHIIdHash,
+        (GTIdHash != RTIdHash && RTIdHash != RHIIdHash && GTIdHash != RHIIdHash) ? "YES" : "NO",
+        static_cast<unsigned long long>(VulkanRHI.GetCompletedFramesCount()),
+        GPUScene.GetUniqueModelCount(),
+        GPUScene.GetUniqueMeshletCount(),
+        GPUScene.GetInstanceCount(),
+        GPUScene.GetTotalMeshletInstances(),
+        InitParams.LightCount,
+        LastExecutedPasses, LastCulledPasses,
+        static_cast<double>(TransientPool.GetTransientPeakBytes()) / (1024.0 * 1024.0),
+        ShutdownMs,
+        static_cast<unsigned long long>(ValErrors));
+
+    OnPreShutdown();
+    TransientPool.ResetAll();
+    Pipeline.Shutdown();
+    GPUScene.Shutdown();
+    if (ActiveWorld) ActiveWorld->ClearGPUResources();
+    ActiveWorld.reset();
+
+    VulkanRHI.Shutdown();
+    FTaskGraph::Get().Shutdown();
+    SDL_DestroyWindow(Window);
+    SDL_Quit();
+
+    return (ValErrors == 0) ? 0 : 5;
+}
+
+bool UGameEngine::HandleEvent(const SDL_Event& Ev)
+{
+    if (UEngine::HandleEvent(Ev)) return true;
+
+    if (Ev.type == SDL_KEYDOWN)
+    {
+        if (Ev.key.keysym.sym == SDLK_1)
+        {
+            Pipeline.GetGraphAsset().SetStageImpl("Visibility", "ForwardVisibilityPass");
+            Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting", "StandardDeferredLightingPass");
+            UNICORN_LOG(LogTemp, Display, "已切换管线组合 1 -> Forward + Standard");
+        }
+        else if (Ev.key.keysym.sym == SDLK_2)
+        {
+            Pipeline.GetGraphAsset().SetStageImpl("Visibility", "ForwardVisibilityPass");
+            Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
+            UNICORN_LOG(LogTemp, Display, "已切换管线组合 2 -> Forward + Clustered (16x9x24)");
+        }
+        else if (Ev.key.keysym.sym == SDLK_3)
+        {
+            Pipeline.GetGraphAsset().SetStageImpl("Visibility", "GPUDrivenVisibilityPass");
+            Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting", "StandardDeferredLightingPass");
+            UNICORN_LOG(LogTemp, Display, "已切换管线组合 3 -> GPU-Driven + Standard");
+        }
+        else if (Ev.key.keysym.sym == SDLK_4)
+        {
+            Pipeline.GetGraphAsset().SetStageImpl("Visibility", "GPUDrivenVisibilityPass");
+            Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
+            UNICORN_LOG(LogTemp, Display, "已切换管线组合 4 -> GPU-Driven + Clustered (默认)");
+        }
+        else if (Ev.key.keysym.sym == SDLK_l && ActiveWorld)
+        {
+            ActiveWorld->bEnablePointLights = !ActiveWorld->bEnablePointLights;
+            UNICORN_LOG(LogTemp, Display, "动态点光源已%s", ActiveWorld->bEnablePointLights ? "开启" : "关闭");
+        }
+    }
+    else if (Ev.type == SDL_MOUSEBUTTONDOWN && Ev.button.button == SDL_BUTTON_RIGHT)
+    {
+        bLookingWithMouse = true;
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+    }
+    else if (Ev.type == SDL_MOUSEBUTTONUP && Ev.button.button == SDL_BUTTON_RIGHT)
+    {
+        bLookingWithMouse = false;
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+    }
+    else if (Ev.type == SDL_MOUSEMOTION && bLookingWithMouse && ActiveWorld)
+    {
+        constexpr float Sensitivity = 0.14f;
+        ActiveWorld->Camera.YawDeg += static_cast<float>(Ev.motion.xrel) * Sensitivity;
+        ActiveWorld->Camera.PitchDeg = std::clamp(ActiveWorld->Camera.PitchDeg - static_cast<float>(Ev.motion.yrel) * Sensitivity, -85.0f, 85.0f);
+    }
+    return false;
+}
+
+void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex)
+{
+    if (!ActiveWorld) return;
+    UpdateCameraInput(*ActiveWorld, DeltaSec, true);
+    ActiveWorld->Tick(DeltaSec, TimeSec);
+
+    const FIntPoint VPSize = VulkanRHI.GetViewport()->GetSize();
+    const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec);
+    const TArray<FPointLightData> FramePointLights = ActiveWorld->bEnablePointLights ? ActiveWorld->Scene.PointLights : TArray<FPointLightData>{};
+    const FDirectionalLightData FrameDirLight = ActiveWorld->Scene.DirectionalLight;
+    const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = ActiveWorld->Scene.Primitives;
+
+    ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
+        [this, FramePrimitives, FramePointLights, FrameDirLight, View, FrameIndex](FRHICommandListImmediate& RHICmdList)
+    {
+        FScene RTScene;
+        RTScene.Primitives = FramePrimitives;
+        RTScene.DirectionalLight = FrameDirLight;
+        RTScene.PointLights = FramePointLights;
+
+        auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
+        FRDGBuilder Builder(&TransientPool, /*bEnableTimestamps=*/true);
+        FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
+        Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
+
+        Pipeline.BuildFrame(Builder, RTScene, GPUScene, View, BackBufferHandle);
+
+        Builder.Compile();
+        RHICmdList.BeginFrame(FrameIndex);
+        Builder.Execute(RHICmdList);
+        LastCulledPasses = Builder.GetCulledPassCount();
+        LastExecutedPasses = Builder.GetExecutedPassCount();
+
+        VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
+    });
+
+    FrameEndSync.Sync();
+}

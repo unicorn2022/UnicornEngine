@@ -2,6 +2,16 @@
   "version": "0.2.0",
   "configurations": [
     {
+      "name": "UnicornEngine Editor",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-vs/bin/RelWithDebInfo/UnicornEditorApp.exe",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "stopAtEntry": false,
+      "console": "integratedTerminal"
+    },
+    {
       "name": "UnicornGame (GPU-Driven + Clustered)",
       "type": "cppvsdbg",
       "request": "launch",

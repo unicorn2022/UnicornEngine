@@ -1,0 +1,85 @@
+// ============================================================================
+// Render Graph Pin Inspection / Debug Visualization Pass
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FPinInspectPC
+{
+    uint TexIdx;
+    uint SamplerIdx;
+    uint InspectMode;
+    float NearZ;
+    float Exposure;
+    float Pad0;
+    float Pad1;
+    float Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FPinInspectPC> PC;
+
+struct FVSOutput
+{
+    float4 Position : SV_POSITION;
+    [[vk::location(0)]] float2 UV : TEXCOORD0;
+};
+
+FVSOutput MainVS(uint VertexID : SV_VertexID)
+{
+    FVSOutput Out;
+    GenerateFullscreenTriangle(VertexID, Out.Position, Out.UV);
+    return Out;
+}
+
+float3 ACESFilm(float3 X)
+{
+    const float A = 2.51;
+    const float B = 0.03;
+    const float C = 2.43;
+    const float D = 0.59;
+    const float E = 0.14;
+    return saturate((X * (A * X + B)) / (X * (C * X + D) + E));
+}
+
+float4 MainPS(FVSOutput Input) : SV_TARGET
+{
+    Texture2D Tex = BindlessTextures[NonUniformResourceIndex(PC.TexIdx)];
+    SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    float4 Val = Tex.SampleLevel(Samp, Input.UV, 0);
+
+    switch (PC.InspectMode)
+    {
+    case 1u: // Albedo (GBufferA.rgb)
+        return float4(Val.rgb, 1.0);
+    case 2u: // Metallic (GBufferA.a)
+        return float4(Val.aaa, 1.0);
+    case 3u: // World Normal (GBufferB.xy octahedral)
+    {
+        float3 N = DecodeOctNormal(Val.xy);
+        return float4(N * 0.5 + 0.5, 1.0);
+    }
+    case 4u: // Roughness (GBufferB.z)
+        return float4(Val.zzz, 1.0);
+    case 5u: // Linearized Reversed-Z Depth
+    {
+        float LinearCm = PC.NearZ / max(Val.r, 1e-6);
+        float Vis = 1.0 - saturate(log2(1.0 + LinearCm * 0.02) / 7.0);
+        return float4(Vis, Vis, Vis, 1.0);
+    }
+    case 6u: // Hi-Z Pyramid (reversed-Z min depth)
+    {
+        float Vis = pow(saturate(Val.r * 20.0), 0.35);
+        return float4(Vis * 0.25, Vis * 0.85, Vis, 1.0);
+    }
+    case 7u: // CSM Shadow Atlas
+    {
+        float Vis = pow(saturate(Val.r), 0.5);
+        return float4(Vis, Vis, Vis, 1.0);
+    }
+    case 8u: // HDR preview (ACES)
+        return float4(ACESFilm(Val.rgb * PC.Exposure), 1.0);
+    case 0u: // Raw / Passthrough
+    default:
+        return float4(Val.rgb, 1.0);
+    }
+}

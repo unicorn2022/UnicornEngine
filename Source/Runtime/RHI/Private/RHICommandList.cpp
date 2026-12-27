@@ -171,6 +171,13 @@ void FRHICommandList::EndGpuTimestamp(FStringView PassName)
     E.TimestampName = FString(PassName);
 }
 
+void FRHICommandList::ExecuteCustomNative(std::function<void(void*)> Callback)
+{
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::ExecuteCustomNative;
+    E.CustomNativeCallback = std::move(Callback);
+}
+
 TUniquePtr<FRHICommandPacket> FRHICommandList::ExtractPacket()
 {
     TUniquePtr<FRHICommandPacket> Out = std::move(CurrentPacket);

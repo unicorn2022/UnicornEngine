@@ -82,6 +82,15 @@
       ]
     },
     {
+      "name": "build-vs2022-editor",
+      "displayName": "Build UnicornEditorApp (VS2022 RelWithDebInfo)",
+      "configurePreset": "windows-vs2022",
+      "configuration": "RelWithDebInfo",
+      "targets": [
+        "UnicornEditorApp"
+      ]
+    },
+    {
       "name": "build-vs2022-all",
       "displayName": "Build All Targets (VS2022 RelWithDebInfo)",
       "configurePreset": "windows-vs2022",

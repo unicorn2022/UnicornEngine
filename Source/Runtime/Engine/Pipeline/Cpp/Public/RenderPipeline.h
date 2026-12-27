@@ -1,0 +1,67 @@
+#pragma once
+
+#include "RenderPass.h"
+#include "GPUScene.h"
+#include "ForwardVisibilityPass.h"
+#include "GPUDrivenVisibilityPass.h"
+#include "CascadedShadowPass.h"
+#include "StandardDeferredLightingPass.h"
+#include "ClusteredDeferredLightingPass.h"
+#include "ToneMappingPass.h"
+#include "PinInspectPass.h"
+
+struct FStageRuntimeStats
+{
+    FString StageId;
+    FString ImplTypeName;
+    FText DisplayName;
+    float GpuTimeMs = 0.0f;
+    FPassMemoryFootprint Footprint;
+    bool bIsNull = true;
+};
+
+class FRenderPipeline
+{
+public:
+    bool Initialize(class FDynamicRHI& RHI, EPixelFormat FinalOutputFormat);
+    void Shutdown();
+
+    bool LoadGraphAsset(const FString& FilePath);
+    bool SaveGraphAsset(const FString& FilePath) const;
+    void ResetDefaultGraph();
+
+    FRenderGraphAsset& GetGraphAsset() { return GraphAsset; }
+    const FRenderGraphAsset& GetGraphAsset() const { return GraphAsset; }
+
+    const FRenderPass* GetActivePass(const FString& StageId) const;
+    const FRenderPass* GetPassByTypeName(const FString& StageId, const FString& TypeName) const;
+
+    void SetExposure(float InExposure) { ToneMapPass.Exposure = InExposure; }
+    float GetExposure() const { return ToneMapPass.Exposure; }
+
+    void BuildFrame(
+        FRDGBuilder& Builder,
+        const FScene& Scene,
+        const FGPUScene& GPUScene,
+        const FSceneView& View,
+        FRDGTextureHandle OutputTarget,
+        EPinInspectMode InspectMode = EPinInspectMode::RawPassthrough,
+        const FString& InspectPinName = "");
+
+    TArray<FStageRuntimeStats> GatherStageStats(const class FDynamicRHI& RHI, const FIntPoint& ViewportSize) const;
+
+    FForwardVisibilityPass ForwardVisPass;
+    FGPUDrivenVisibilityPass GPUDrivenVisPass;
+    FCascadedShadowPass CascadedShadowPass;
+    FStandardDeferredLightingPass StdDeferredPass;
+    FClusteredDeferredLightingPass ClusteredDeferredPass;
+    FToneMappingPass ToneMapPass;
+    FPinInspectPass PinInspectPass;
+
+private:
+    void RegisterAllStages();
+
+    FRenderGraphAsset GraphAsset;
+    TMap<FString, TUniquePtr<FNullRenderPass>> NullPasses;
+    bool bInitialized = false;
+};

@@ -1,0 +1,64 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "VulkanDynamicRHI.h"
+#include "RenderingThread.h"
+#include "RDGBuilder.h"
+#include "GPUScene.h"
+#include "World.h"
+#include "RenderPipeline.h"
+
+struct SDL_Window;
+
+struct FEngineInitParams
+{
+    FString ModelPath;
+    FString VisibilityOverride; // "", "forward", "gpudriven"
+    FString LightingOverride;   // "", "standard", "clustered"
+    uint32 InstanceCount = 1;
+    uint32 LightCount = 16;
+    uint32 SmokeFrames = 0;
+    FString WindowTitle = "UnicornEngine Game";
+    uint32 InitialW = 1280;
+    uint32 InitialH = 720;
+};
+
+class UEngine
+{
+public:
+    virtual ~UEngine() = default;
+
+    int32 Run(const FEngineInitParams& Params);
+
+protected:
+    virtual bool OnPostInitialize() { return true; }
+    virtual void OnPreShutdown() {}
+    virtual bool HandleEvent(const union SDL_Event& Ev);
+    virtual void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) = 0;
+    virtual EPixelFormat GetPipelineOutputFormat() const;
+    virtual void UpdateCameraInput(UWorld& World, float DeltaSec, bool bAllowWASD);
+
+    static void ApplyWindowIcon(SDL_Window* Window);
+
+    FEngineInitParams InitParams;
+    SDL_Window* Window = nullptr;
+    FVulkanDynamicRHI VulkanRHI;
+    FGPUScene GPUScene;
+    TSharedPtr<UWorld> ActiveWorld;
+    FRenderPipeline Pipeline;
+    FRDGTexturePool TransientPool;
+    FFrameEndSync FrameEndSync;
+
+    uint32 GTIdHash = 0;
+    uint32 LastCulledPasses = 0;
+    uint32 LastExecutedPasses = 0;
+    bool bLookingWithMouse = false;
+    bool bRunning = true;
+};
+
+class UGameEngine : public UEngine
+{
+protected:
+    bool HandleEvent(const union SDL_Event& Ev) override;
+    void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) override;
+};

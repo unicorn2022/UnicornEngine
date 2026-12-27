@@ -1,0 +1,54 @@
+#pragma once
+
+#include "Engine.h"
+#include "EditorPanels.h"
+#include "RenderGraphEditorPanel.h"
+
+struct VkDescriptorPool_T;
+struct VkDescriptorSet_T;
+struct VkSampler_T;
+
+class UEditorEngine final : public UEngine
+{
+protected:
+    bool OnPostInitialize() override;
+    void OnPreShutdown() override;
+    bool HandleEvent(const union SDL_Event& Ev) override;
+    void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) override;
+    EPixelFormat GetPipelineOutputFormat() const override { return EPixelFormat::R8G8B8A8_SRGB; }
+
+private:
+    bool InitImGui();
+    void ShutdownImGui();
+    void ApplyEditorTheme();
+    void RecreateViewportRT(uint32 NewW, uint32 NewH);
+    void ReleaseViewportRT();
+    void BuildEditorUI(float DeltaSec);
+    void EnterPIE();
+    void ExitPIE();
+
+    VkDescriptorPool_T* ImGuiDescriptorPool = nullptr;
+    VkSampler_T* ViewportImGuiSampler = nullptr;
+    VkDescriptorSet_T* ViewportImGuiDescSet = nullptr;
+
+    FRHITextureRef ViewportRT;
+    FIntPoint ViewportRTSize{ 960, 540 };
+    FIntPoint PendingViewportSize{ 960, 540 };
+    bool bViewportRTInitialized = false;
+    bool bViewportHovered = false;
+    bool bImGuiInitialized = false;
+    bool bDockLayoutBuilt = false;
+
+    TSharedPtr<UWorld> EditorWorld;
+    TSharedPtr<UWorld> PIEWorld;
+    bool bInPIE = false;
+
+    SRenderGraphEditor RenderGraphEditor;
+    SViewportPanel ViewportPanel;
+    SOutlinerPanel OutlinerPanel;
+    SDetailsPanel DetailsPanel;
+    SProfilerPanel ProfilerPanel;
+    FPinInspectSelection InspectSelection;
+    TArray<FStageRuntimeStats> CachedStageStats;
+    float SmoothedFps = 60.0f;
+};

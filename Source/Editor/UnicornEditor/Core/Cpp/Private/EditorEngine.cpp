@@ -1,0 +1,547 @@
+#include "EditorEngine.h"
+#include "Localization/LocalizationManager.h"
+#include "Misc/Paths.h"
+
+#include <SDL.h>
+#include <imgui.h>
+#include <imgui_internal.h>
+#include <imgui_impl_sdl2.h>
+#include <imgui_impl_vulkan.h>
+#include <volk.h>
+
+namespace
+{
+    struct FImDrawDataSnapshot
+    {
+        ImDrawData DrawData;
+        TArray<ImDrawList*> OwnedLists;
+        TArray<ImDrawList*> RawPtrs;
+
+        ~FImDrawDataSnapshot()
+        {
+            // Detach borrowed RawPtrs buffer before ImDrawData's ImVector destructor runs
+            DrawData.CmdLists.Data = nullptr;
+            DrawData.CmdLists.Size = 0;
+            DrawData.CmdLists.Capacity = 0;
+            for (ImDrawList* DL : OwnedLists)
+            {
+                IM_DELETE(DL);
+            }
+        }
+    };
+
+    TSharedPtr<FImDrawDataSnapshot> CloneDrawData(ImDrawData* Src)
+    {
+        if (!Src || !Src->Valid) return nullptr;
+        auto Snap = std::make_shared<FImDrawDataSnapshot>();
+        Snap->DrawData = *Src;
+        Snap->OwnedLists.reserve(static_cast<size_t>(Src->CmdListsCount));
+        Snap->RawPtrs.reserve(static_cast<size_t>(Src->CmdListsCount));
+        for (int i = 0; i < Src->CmdListsCount; ++i)
+        {
+            ImDrawList* Copy = Src->CmdLists[i]->CloneOutput();
+            Snap->OwnedLists.push_back(Copy);
+            Snap->RawPtrs.push_back(Copy);
+        }
+        Snap->DrawData.CmdLists.Data = Snap->RawPtrs.data();
+        Snap->DrawData.CmdLists.Size = static_cast<int>(Snap->RawPtrs.size());
+        Snap->DrawData.CmdLists.Capacity = static_cast<int>(Snap->RawPtrs.capacity());
+        return Snap;
+    }
+
+    ImVec4 SRGBToLinear(ImVec4 C)
+    {
+        auto ToLin = [](float V) -> float
+        {
+            return (V <= 0.04045f) ? (V / 12.92f) : std::pow((V + 0.055f) / 1.055f, 2.4f);
+        };
+        return ImVec4(ToLin(C.x), ToLin(C.y), ToLin(C.z), C.w);
+    }
+
+    static void CheckVkResult(VkResult Err)
+    {
+        if (Err != VK_SUCCESS)
+        {
+            UNICORN_LOG(LogVulkanRHI, Error, "ImGui Vulkan 错误: VkResult=%d", static_cast<int>(Err));
+        }
+    }
+}
+
+bool UEditorEngine::OnPostInitialize()
+{
+    EditorWorld = ActiveWorld;
+    if (EditorWorld)
+    {
+        EditorWorld->bAnimatePointLights = true;
+    }
+    if (!InitImGui())
+    {
+        return false;
+    }
+    RecreateViewportRT(static_cast<uint32>(ViewportRTSize.X), static_cast<uint32>(ViewportRTSize.Y));
+    return ViewportRT != nullptr;
+}
+
+void UEditorEngine::OnPreShutdown()
+{
+    if (bInPIE)
+    {
+        ExitPIE();
+    }
+    ReleaseViewportRT();
+    ShutdownImGui();
+    EditorWorld.reset();
+    PIEWorld.reset();
+}
+
+bool UEditorEngine::InitImGui()
+{
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& IO = ImGui::GetIO();
+    IO.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    IO.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    IO.IniFilename = nullptr; // Keep deterministic default layout on startup
+
+    ApplyEditorTheme();
+
+    // Load Simplified Chinese font with priority fallback
+    const char* FontCandidates[] = {
+        "C:/Windows/Fonts/NotoSansSC-VF.ttf",
+        "C:/Windows/Fonts/Noto Sans SC (TrueType).otf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf"
+    };
+    bool bLoadedChinese = false;
+    for (const char* FontPath : FontCandidates)
+    {
+        if (std::filesystem::exists(FontPath))
+        {
+            ImFont* Font = IO.Fonts->AddFontFromFileTTF(
+                FontPath, 16.0f, nullptr, IO.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+            if (Font)
+            {
+                UNICORN_LOG(LogTemp, Display, "编辑器已加载中文字体: %s", FontPath);
+                bLoadedChinese = true;
+                break;
+            }
+        }
+    }
+    if (!bLoadedChinese)
+    {
+        IO.Fonts->AddFontDefault();
+        UNICORN_LOG(LogTemp, Warning, "未找到中文字体，回退至 ImGui 默认字体");
+    }
+
+    // Create dedicated descriptor pool for ImGui fonts & offscreen viewport texture
+    VkDescriptorPoolSize PoolSizes[] = {
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 }
+    };
+    VkDescriptorPoolCreateInfo PoolInfo{};
+    PoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    PoolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    PoolInfo.maxSets = 64;
+    PoolInfo.poolSizeCount = 1;
+    PoolInfo.pPoolSizes = PoolSizes;
+    if (vkCreateDescriptorPool(VulkanRHI.Device, &PoolInfo, nullptr, &ImGuiDescriptorPool) != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogTemp, Error, "创建 ImGui VkDescriptorPool 失败");
+        return false;
+    }
+
+    // Sampler for displaying offscreen ViewportRT in SViewportPanel
+    VkSamplerCreateInfo SampInfo{};
+    SampInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    SampInfo.magFilter = VK_FILTER_LINEAR;
+    SampInfo.minFilter = VK_FILTER_LINEAR;
+    SampInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    SampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    SampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    vkCreateSampler(VulkanRHI.Device, &SampInfo, nullptr, &ViewportImGuiSampler);
+
+    if (!ImGui_ImplSDL2_InitForVulkan(Window))
+    {
+        UNICORN_LOG(LogTemp, Error, "ImGui_ImplSDL2_InitForVulkan 失败");
+        return false;
+    }
+
+    const VkFormat SwapFmt = FVulkanDynamicRHI::ToVkFormat(
+        VulkanRHI.GetViewport()->GetCurrentBackBuffer()->GetDesc().Format);
+    ImGui_ImplVulkan_LoadFunctions([](const char* FunctionName, void* UserData) {
+        return vkGetInstanceProcAddr(static_cast<VkInstance>(UserData), FunctionName);
+    }, VulkanRHI.Instance);
+
+    ImGui_ImplVulkan_InitInfo InitInfo{};
+    InitInfo.Instance = VulkanRHI.Instance;
+    InitInfo.PhysicalDevice = VulkanRHI.PhysicalDevice;
+    InitInfo.Device = VulkanRHI.Device;
+    InitInfo.QueueFamily = VulkanRHI.GraphicsQueueFamily;
+    InitInfo.Queue = VulkanRHI.GraphicsQueue;
+    InitInfo.DescriptorPool = ImGuiDescriptorPool;
+    InitInfo.MinImageCount = 2;
+    InitInfo.ImageCount = 3;
+    InitInfo.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
+    InitInfo.UseDynamicRendering = true;
+    InitInfo.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+    InitInfo.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
+    InitInfo.PipelineRenderingCreateInfo.pColorAttachmentFormats = &SwapFmt;
+    InitInfo.CheckVkResultFn = CheckVkResult;
+
+    if (!ImGui_ImplVulkan_Init(&InitInfo))
+    {
+        UNICORN_LOG(LogTemp, Error, "ImGui_ImplVulkan_Init 失败");
+        ImGui_ImplSDL2_Shutdown();
+        return false;
+    }
+
+    bImGuiInitialized = true;
+    return true;
+}
+
+void UEditorEngine::ShutdownImGui()
+{
+    if (!bImGuiInitialized) return;
+    VulkanRHI.WaitIdle();
+    ImGui_ImplVulkan_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+    if (ViewportImGuiSampler)
+    {
+        vkDestroySampler(VulkanRHI.Device, ViewportImGuiSampler, nullptr);
+        ViewportImGuiSampler = nullptr;
+    }
+    if (ImGuiDescriptorPool)
+    {
+        vkDestroyDescriptorPool(VulkanRHI.Device, ImGuiDescriptorPool, nullptr);
+        ImGuiDescriptorPool = nullptr;
+    }
+    ImGui::DestroyContext();
+    bImGuiInitialized = false;
+}
+
+void UEditorEngine::ApplyEditorTheme()
+{
+    ImGui::StyleColorsDark();
+    ImGuiStyle& Style = ImGui::GetStyle();
+    Style.WindowRounding = 4.0f;
+    Style.FrameRounding = 3.0f;
+    Style.GrabRounding = 3.0f;
+    Style.TabRounding = 3.0f;
+    Style.WindowBorderSize = 1.0f;
+
+    // Convert dark UE5/Falcor sRGB colors to Linear because Swapchain is B8G8R8A8_SRGB
+    ImVec4* C = Style.Colors;
+    C[ImGuiCol_WindowBg]         = ImVec4(0.11f, 0.12f, 0.14f, 1.0f);
+    C[ImGuiCol_TitleBg]          = ImVec4(0.08f, 0.09f, 0.11f, 1.0f);
+    C[ImGuiCol_TitleBgActive]    = ImVec4(0.12f, 0.14f, 0.18f, 1.0f);
+    C[ImGuiCol_MenuBarBg]        = ImVec4(0.09f, 0.10f, 0.12f, 1.0f);
+    C[ImGuiCol_FrameBg]          = ImVec4(0.16f, 0.18f, 0.22f, 1.0f);
+    C[ImGuiCol_Button]           = ImVec4(0.18f, 0.22f, 0.28f, 1.0f);
+    C[ImGuiCol_ButtonHovered]    = ImVec4(0.24f, 0.36f, 0.50f, 1.0f);
+    C[ImGuiCol_Header]           = ImVec4(0.18f, 0.24f, 0.32f, 1.0f);
+    C[ImGuiCol_TabActive]        = ImVec4(0.16f, 0.34f, 0.52f, 1.0f);
+    C[ImGuiCol_TabUnfocusedActive] = ImVec4(0.14f, 0.22f, 0.32f, 1.0f);
+    for (int i = 0; i < ImGuiCol_COUNT; ++i)
+    {
+        C[i] = SRGBToLinear(C[i]);
+    }
+}
+
+void UEditorEngine::ReleaseViewportRT()
+{
+    if (ViewportImGuiDescSet)
+    {
+        ImGui_ImplVulkan_RemoveTexture(ViewportImGuiDescSet);
+        ViewportImGuiDescSet = nullptr;
+    }
+    ViewportRT.reset();
+    bViewportRTInitialized = false;
+}
+
+void UEditorEngine::RecreateViewportRT(uint32 NewW, uint32 NewH)
+{
+    NewW = std::max(64u, NewW);
+    NewH = std::max(64u, NewH);
+    if (ViewportRT && ViewportRTSize.X == static_cast<int32>(NewW) && ViewportRTSize.Y == static_cast<int32>(NewH))
+    {
+        return;
+    }
+
+    FRenderThread::Get().Flush();
+    VulkanRHI.FlushRHIThread();
+    VulkanRHI.WaitIdle();
+    ReleaseViewportRT();
+
+    FRHITextureDesc D;
+    D.Width = NewW;
+    D.Height = NewH;
+    D.Depth = 1;
+    D.MipLevels = 1;
+    D.Format = EPixelFormat::R8G8B8A8_SRGB;
+    D.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled;
+    D.DebugName = "Editor_ViewportRT";
+    ViewportRT = VulkanRHI.CreateTexture2D(D);
+    ViewportRTSize = { static_cast<int32>(NewW), static_cast<int32>(NewH) };
+    PendingViewportSize = ViewportRTSize;
+    bViewportRTInitialized = false;
+
+    if (ViewportRT && ViewportImGuiSampler)
+    {
+        auto VkTex = std::static_pointer_cast<FVulkanTexture>(ViewportRT);
+        ViewportImGuiDescSet = ImGui_ImplVulkan_AddTexture(
+            ViewportImGuiSampler, VkTex->ImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    }
+}
+
+void UEditorEngine::EnterPIE()
+{
+    if (bInPIE || !EditorWorld) return;
+    FRenderThread::Get().Flush();
+    PIEWorld = EditorWorld->CloneForPIE();
+    ActiveWorld = PIEWorld;
+    bInPIE = true;
+    UNICORN_LOG(LogTemp, Display, "已进入运行 (PIE) 模式");
+}
+
+void UEditorEngine::ExitPIE()
+{
+    if (!bInPIE) return;
+    FRenderThread::Get().Flush();
+    ActiveWorld = EditorWorld;
+    if (PIEWorld)
+    {
+        PIEWorld->ClearGPUResources();
+        PIEWorld.reset();
+    }
+    bInPIE = false;
+    UNICORN_LOG(LogTemp, Display, "已退出运行 (PIE) 模式并恢复编辑世界");
+}
+
+bool UEditorEngine::HandleEvent(const SDL_Event& Ev)
+{
+    if (bImGuiInitialized)
+    {
+        ImGui_ImplSDL2_ProcessEvent(&Ev);
+    }
+    if (Ev.type == SDL_QUIT)
+    {
+        bRunning = false;
+        return true;
+    }
+    if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_ESCAPE && !bInPIE)
+    {
+        bRunning = false;
+        return true;
+    }
+    if (Ev.type == SDL_WINDOWEVENT && Ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
+    {
+        return UEngine::HandleEvent(Ev);
+    }
+    if (Ev.type == SDL_MOUSEBUTTONDOWN && Ev.button.button == SDL_BUTTON_RIGHT && bViewportHovered)
+    {
+        bLookingWithMouse = true;
+        SDL_SetRelativeMouseMode(SDL_TRUE);
+    }
+    else if (Ev.type == SDL_MOUSEBUTTONUP && Ev.button.button == SDL_BUTTON_RIGHT)
+    {
+        bLookingWithMouse = false;
+        SDL_SetRelativeMouseMode(SDL_FALSE);
+    }
+    else if (Ev.type == SDL_MOUSEMOTION && bLookingWithMouse && ActiveWorld)
+    {
+        constexpr float Sensitivity = 0.14f;
+        ActiveWorld->Camera.YawDeg += static_cast<float>(Ev.motion.xrel) * Sensitivity;
+        ActiveWorld->Camera.PitchDeg = std::clamp(ActiveWorld->Camera.PitchDeg - static_cast<float>(Ev.motion.yrel) * Sensitivity, -85.0f, 85.0f);
+    }
+    return false;
+}
+
+void UEditorEngine::BuildEditorUI(float DeltaSec)
+{
+    if (DeltaSec > 1e-4f)
+    {
+        SmoothedFps = SmoothedFps * 0.90f + (1.0f / DeltaSec) * 0.10f;
+    }
+
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplSDL2_NewFrame();
+    ImGui::NewFrame();
+
+    const ImGuiViewport* MainVP = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(MainVP->WorkPos);
+    ImGui::SetNextWindowSize(MainVP->WorkSize);
+    ImGui::SetNextWindowViewport(MainVP->ID);
+
+    ImGuiWindowFlags DockHostFlags =
+        ImGuiWindowFlags_MenuBar | ImGuiWindowFlags_NoDocking |
+        ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoBringToFrontOnFocus | ImGuiWindowFlags_NoNavFocus;
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
+    ImGui::Begin("##UnicornDockHost", nullptr, DockHostFlags);
+    ImGui::PopStyleVar(2);
+
+    const FString DefaultGraphPath = FPaths::ContentDir() + "/Engine/RenderGraphs/Default.ugraph";
+    if (ImGui::BeginMenuBar())
+    {
+        if (ImGui::BeginMenu(LOCTEXT("Menu_File", "文件").ToString().c_str()))
+        {
+            if (ImGui::MenuItem(LOCTEXT("Menu_SaveGraph", "保存特效图 (.ugraph)").ToString().c_str()))
+                Pipeline.SaveGraphAsset(DefaultGraphPath);
+            if (ImGui::MenuItem(LOCTEXT("Menu_ReloadGraph", "重新加载特效图").ToString().c_str()))
+                Pipeline.LoadGraphAsset(DefaultGraphPath);
+            if (ImGui::MenuItem(LOCTEXT("Menu_ResetGraph", "恢复默认管线").ToString().c_str()))
+                Pipeline.ResetDefaultGraph();
+            ImGui::Separator();
+            if (ImGui::MenuItem(LOCTEXT("Menu_Exit", "退出").ToString().c_str()))
+                bRunning = false;
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu(LOCTEXT("Menu_Language", "语言").ToString().c_str()))
+        {
+            auto& Loc = FLocalizationManager::Get();
+            if (ImGui::MenuItem("简体中文 (zh-CN)", nullptr, Loc.GetCurrentCulture() == "zh-CN"))
+                Loc.SetCulture("zh-CN");
+            if (ImGui::MenuItem("English (en-US)", nullptr, Loc.GetCurrentCulture() == "en-US"))
+                Loc.SetCulture("en-US");
+            ImGui::EndMenu();
+        }
+        ImGui::Separator();
+        if (!bInPIE)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Button, SRGBToLinear(ImVec4(0.14f, 0.52f, 0.28f, 1.0f)));
+            if (ImGui::SmallButton(LOCTEXT("Toolbar_PlayPIE", "运行 (PIE)").ToString().c_str()))
+                EnterPIE();
+            ImGui::PopStyleColor();
+        }
+        else
+        {
+            ImGui::PushStyleColor(ImGuiCol_Button, SRGBToLinear(ImVec4(0.68f, 0.18f, 0.18f, 1.0f)));
+            if (ImGui::SmallButton(LOCTEXT("Toolbar_StopPIE", "停止 (PIE)").ToString().c_str()))
+                ExitPIE();
+            ImGui::PopStyleColor();
+        }
+        ImGui::EndMenuBar();
+    }
+
+    const ImGuiID DockID = ImGui::GetID("UnicornEditorDockSpace");
+    ImGui::DockSpace(DockID, ImVec2(0.0f, 0.0f));
+    if (!bDockLayoutBuilt)
+    {
+        bDockLayoutBuilt = true;
+        ImGui::DockBuilderRemoveNode(DockID);
+        ImGui::DockBuilderAddNode(DockID, ImGuiDockNodeFlags_DockSpace);
+        ImGui::DockBuilderSetNodeSize(DockID, MainVP->WorkSize);
+
+        ImGuiID MainID = DockID;
+        ImGuiID BottomID = ImGui::DockBuilderSplitNode(MainID, ImGuiDir_Down, 0.36f, nullptr, &MainID);
+        ImGuiID LeftID = ImGui::DockBuilderSplitNode(MainID, ImGuiDir_Left, 0.17f, nullptr, &MainID);
+        ImGuiID RightID = ImGui::DockBuilderSplitNode(MainID, ImGuiDir_Right, 0.23f, nullptr, &MainID);
+        ImGuiID BottomRightID = ImGui::DockBuilderSplitNode(BottomID, ImGuiDir_Right, 0.34f, nullptr, &BottomID);
+
+        ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Outliner", "场景大纲").ToString() + "###OutlinerPanel").c_str(), LeftID);
+        ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Viewport", "主视口").ToString() + "###ViewportPanel").c_str(), MainID);
+        ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Details", "属性检视器").ToString() + "###DetailsPanel").c_str(), RightID);
+        ImGui::DockBuilderDockWindow((LOCTEXT("Panel_RenderGraph", "特效图编辑器").ToString() + "###RenderGraphPanel").c_str(), BottomID);
+        ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Profiler", "内存与 GPU 剖析器").ToString() + "###ProfilerPanel").c_str(), BottomRightID);
+        ImGui::DockBuilderFinish(DockID);
+    }
+    ImGui::End();
+
+    CachedStageStats = Pipeline.GatherStageStats(VulkanRHI, ViewportRTSize);
+
+    const auto VPRes = ViewportPanel.Draw(ViewportImGuiDescSet, ViewportRTSize, SmoothedFps, Pipeline, InspectSelection);
+    bViewportHovered = VPRes.bHovered;
+    PendingViewportSize = VPRes.DesiredSize;
+
+    if (ActiveWorld)
+    {
+        OutlinerPanel.Draw(*ActiveWorld);
+        DetailsPanel.Draw(*ActiveWorld, Pipeline);
+    }
+    RenderGraphEditor.Draw(Pipeline, CachedStageStats, ViewportRTSize, InspectSelection);
+    ProfilerPanel.Draw(CachedStageStats, LastExecutedPasses, LastCulledPasses,
+        TransientPool.GetTransientPeakBytes(), VulkanRHI.GetValidationErrorCount());
+
+    ImGui::Render();
+}
+
+void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex)
+{
+    if (!ActiveWorld) return;
+
+    // Resize offscreen ViewportRT safely before starting this frame's rendering
+    if (PendingViewportSize.X != ViewportRTSize.X || PendingViewportSize.Y != ViewportRTSize.Y)
+    {
+        RecreateViewportRT(static_cast<uint32>(PendingViewportSize.X), static_cast<uint32>(PendingViewportSize.Y));
+    }
+
+    UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse || bViewportHovered);
+    ActiveWorld->Tick(DeltaSec, TimeSec);
+
+    BuildEditorUI(DeltaSec);
+    auto DrawSnap = CloneDrawData(ImGui::GetDrawData());
+
+    const FSceneView SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec);
+    const FIntPoint SwapSize = VulkanRHI.GetViewport()->GetSize();
+    const TArray<FPointLightData> FramePointLights = ActiveWorld->bEnablePointLights ? ActiveWorld->Scene.PointLights : TArray<FPointLightData>{};
+    const FDirectionalLightData FrameDirLight = ActiveWorld->Scene.DirectionalLight;
+    const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = ActiveWorld->Scene.Primitives;
+    const FRHITextureRef FrameViewportRT = ViewportRT;
+    const ERHIAccess PrevVPAccess = bViewportRTInitialized ? ERHIAccess::SRVGraphics : ERHIAccess::Unknown;
+    bViewportRTInitialized = true;
+    const FPinInspectSelection FrameInspect = InspectSelection;
+
+    ENQUEUE_RENDER_COMMAND(RenderEditorFrame)(
+        [this, FramePrimitives, FramePointLights, FrameDirLight, SceneView, SwapSize,
+         FrameViewportRT, PrevVPAccess, FrameInspect, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
+    {
+        FScene RTScene;
+        RTScene.Primitives = FramePrimitives;
+        RTScene.DirectionalLight = FrameDirLight;
+        RTScene.PointLights = FramePointLights;
+
+        auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
+        FRDGBuilder Builder(&TransientPool, /*bEnableTimestamps=*/true);
+
+        FRDGTextureHandle VPHandle = Builder.RegisterExternalTexture("Editor_ViewportRT", FrameViewportRT, PrevVPAccess);
+        Builder.QueueTextureExtraction(VPHandle, ERHIAccess::SRVGraphics);
+
+        FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
+        Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
+
+        Pipeline.BuildFrame(Builder, RTScene, GPUScene, SceneView, VPHandle, FrameInspect.Mode, FrameInspect.PinName);
+
+        Builder.AddPass("EditorImGuiComposite",
+            { { VPHandle, ERHIAccess::SRVGraphics } },
+            { { BackBufferHandle, ERHIAccess::RTV } },
+            [SwapSize, BackBufferHandle, DrawSnap](FRDGPassExecuteContext& Ctx)
+        {
+            FRHIRenderingInfo Info;
+            Info.RenderArea = SwapSize;
+            Info.ColorAttachments = {
+                { Ctx.GetTexture(BackBufferHandle), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.04f, 0.045f, 0.06f, 1.0f) }
+            };
+            Ctx.RHICmdList.BeginRendering(Info);
+            if (DrawSnap)
+            {
+                Ctx.RHICmdList.ExecuteCustomNative([DrawSnap](void* NativeCmd)
+                {
+                    ImGui_ImplVulkan_RenderDrawData(&DrawSnap->DrawData, static_cast<VkCommandBuffer>(NativeCmd));
+                });
+            }
+            Ctx.RHICmdList.EndRendering();
+        });
+
+        Builder.Compile();
+        RHICmdList.BeginFrame(FrameIndex);
+        Builder.Execute(RHICmdList);
+        LastCulledPasses = Builder.GetCulledPassCount();
+        LastExecutedPasses = Builder.GetExecutedPassCount();
+
+        VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
+    });
+
+    FrameEndSync.Sync();
+}

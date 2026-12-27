@@ -45,7 +45,8 @@ enum class ERHICommandType : uint8
     Dispatch,
     FillBuffer,
     BeginTimestamp,
-    EndTimestamp
+    EndTimestamp,
+    ExecuteCustomNative
 };
 
 struct FRHICommandPacket
@@ -90,6 +91,8 @@ struct FRHICommandPacket
         uint32 GroupCountZ = 1;
         // Timestamp query
         FString TimestampName;
+        // Native callback (e.g. ImGui Vulkan draw data on RHI thread)
+        std::function<void(void*)> CustomNativeCallback;
     };
 
     uint64 FrameNumber = 0;
@@ -126,6 +129,7 @@ public:
     void FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value);
     void BeginGpuTimestamp(FStringView PassName);
     void EndGpuTimestamp(FStringView PassName);
+    void ExecuteCustomNative(std::function<void(void*)> Callback);
 
     TUniquePtr<FRHICommandPacket> ExtractPacket();
     bool HasCommands() const { return CurrentPacket && !CurrentPacket->Commands.empty(); }

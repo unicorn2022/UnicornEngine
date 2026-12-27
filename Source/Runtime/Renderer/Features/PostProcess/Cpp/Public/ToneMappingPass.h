@@ -16,6 +16,8 @@ public:
 
     void AddToRDG(FRDGBuilder& Builder, FRDGTextureHandle SceneColorHDR, FRDGTextureHandle OutputTarget, const FSceneView& View);
 
+    float Exposure = 1.25f;
+
 private:
     FRenderPassDesc Desc;
     FRHISamplerRef LinearSampler;

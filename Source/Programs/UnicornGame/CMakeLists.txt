@@ -3,9 +3,7 @@ add_executable(UnicornGame Main.cpp UnicornGame.rc)
 target_compile_definitions(UnicornGame PRIVATE WITH_EDITOR=0)
 
 target_link_libraries(UnicornGame PRIVATE
-    Unicorn::Renderer
-    Unicorn::VulkanRHI
-    Unicorn::SDL2
+    Unicorn::Engine
 )
 
 unicorn_copy_runtime_dlls(UnicornGame)

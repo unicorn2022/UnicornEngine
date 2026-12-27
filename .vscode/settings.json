@@ -2,7 +2,12 @@
   "cmake.cmakePath": "D:/Program/VS/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe",
   "cmake.useCMakePresets": "always",
   "cmake.configureOnOpen": true,
-  "cmake.options.statusBarVisibility": "visible",
+  "cmake.options.statusBarVisibility": "hidden",
+  "cmake.options.advanced": {
+    "build": { "statusBarVisibility": "visible" },
+    "debug": { "statusBarVisibility": "visible" },
+    "launch": { "statusBarVisibility": "visible" }
+  },
   "cmake.debugConfig": {
     "cwd": "${workspaceFolder}"
   },

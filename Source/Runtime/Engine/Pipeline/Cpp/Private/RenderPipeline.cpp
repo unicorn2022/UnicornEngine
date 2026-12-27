@@ -1,0 +1,276 @@
+#include "RenderPipeline.h"
+#include "DynamicRHI.h"
+#include "Misc/Paths.h"
+
+bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputFormat)
+{
+    if (!ForwardVisPass.Initialize(RHI) ||
+        !GPUDrivenVisPass.Initialize(RHI) ||
+        !CascadedShadowPass.Initialize(RHI) ||
+        !StdDeferredPass.Initialize(RHI) ||
+        !ClusteredDeferredPass.Initialize(RHI) ||
+        !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
+        !PinInspectPass.Initialize(RHI, FinalOutputFormat))
+    {
+        UNICORN_LOG(LogRDG, Error, "FRenderPipeline 渲染 Pass 初始化失败");
+        Shutdown();
+        return false;
+    }
+
+    RegisterAllStages();
+    const FString DefaultGraphPath = FPaths::ContentDir() + "/Engine/RenderGraphs/Default.ugraph";
+    if (!GraphAsset.LoadFromFile(DefaultGraphPath))
+    {
+        ResetDefaultGraph();
+    }
+
+    bInitialized = true;
+    return true;
+}
+
+void FRenderPipeline::Shutdown()
+{
+    PinInspectPass.Shutdown();
+    ToneMapPass.Shutdown();
+    ClusteredDeferredPass.Shutdown();
+    StdDeferredPass.Shutdown();
+    CascadedShadowPass.Shutdown();
+    GPUDrivenVisPass.Shutdown();
+    ForwardVisPass.Shutdown();
+    NullPasses.clear();
+    bInitialized = false;
+}
+
+void FRenderPipeline::RegisterAllStages()
+{
+    auto& Reg = FRenderStageRegistry::Get();
+    Reg.Clear();
+    NullPasses.clear();
+
+    auto AddStage = [&](const FString& Id, FText Name, bool bAllowNull, const FString& DefaultImpl, TArray<FString> Impls)
+    {
+        FRenderStageSlot Slot;
+        Slot.StageId = Id;
+        Slot.DisplayName = Name;
+        Slot.bAllowNullImplementation = bAllowNull;
+        Slot.DefaultPassTypeName = DefaultImpl;
+        Slot.AvailablePassTypeNames = std::move(Impls);
+        Reg.RegisterStageSlot(Slot);
+        NullPasses.emplace(Id, std::make_unique<FNullRenderPass>(Id));
+    };
+
+    AddStage("SkeletalSkinning",     LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  "NullRenderPass",               {});
+    AddStage("Visibility",           LOCTEXT("Stage_Visibility", "可见性阶段"),           false, "GPUDrivenVisibilityPass",      { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" });
+    AddStage("DeferredDecal",        LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  "NullRenderPass",               {});
+    AddStage("Shadow",               LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  "CascadedShadowPass",           { "CascadedShadowPass" });
+    AddStage("DeferredLighting",     LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
+    AddStage("GlobalIllumination",   LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  "NullRenderPass",               {});
+    AddStage("LightingComposite",    LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  "NullRenderPass",               {});
+    AddStage("SkyAndCloud",          LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  "NullRenderPass",               {});
+    AddStage("Translucency",         LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  "NullRenderPass",               {});
+    AddStage("ParticleAndBillboard", LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  "NullRenderPass",               {});
+    AddStage("PostProcess",          LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  "ToneMappingPass",              { "ToneMappingPass" });
+}
+
+void FRenderPipeline::ResetDefaultGraph()
+{
+    GraphAsset.GraphVersion = 1;
+    GraphAsset.Name = "Default";
+    GraphAsset.Stages = {
+        { "SkeletalSkinning",     { "NullRenderPass",                40.0f,  230.0f } },
+        { "Visibility",           { "GPUDrivenVisibilityPass",       290.0f, 200.0f } },
+        { "DeferredDecal",        { "NullRenderPass",                560.0f, 220.0f } },
+        { "Shadow",               { "CascadedShadowPass",            560.0f,  60.0f } },
+        { "DeferredLighting",     { "ClusteredDeferredLightingPass", 830.0f, 130.0f } },
+        { "GlobalIllumination",   { "NullRenderPass",                830.0f, 340.0f } },
+        { "LightingComposite",    { "NullRenderPass",               1110.0f, 190.0f } },
+        { "SkyAndCloud",          { "NullRenderPass",               1360.0f, 140.0f } },
+        { "Translucency",         { "NullRenderPass",               1360.0f, 290.0f } },
+        { "ParticleAndBillboard", { "NullRenderPass",               1360.0f, 440.0f } },
+        { "PostProcess",          { "ToneMappingPass",              1620.0f, 200.0f } }
+    };
+}
+
+bool FRenderPipeline::LoadGraphAsset(const FString& FilePath)
+{
+    return GraphAsset.LoadFromFile(FilePath);
+}
+
+bool FRenderPipeline::SaveGraphAsset(const FString& FilePath) const
+{
+    return GraphAsset.SaveToFile(FilePath);
+}
+
+const FRenderPass* FRenderPipeline::GetPassByTypeName(const FString& StageId, const FString& TypeName) const
+{
+    if (TypeName == "ForwardVisibilityPass")         return &ForwardVisPass;
+    if (TypeName == "GPUDrivenVisibilityPass")       return &GPUDrivenVisPass;
+    if (TypeName == "CascadedShadowPass")            return &CascadedShadowPass;
+    if (TypeName == "StandardDeferredLightingPass")  return &StdDeferredPass;
+    if (TypeName == "ClusteredDeferredLightingPass") return &ClusteredDeferredPass;
+    if (TypeName == "ToneMappingPass")               return &ToneMapPass;
+
+    const auto It = NullPasses.find(StageId);
+    return (It != NullPasses.end()) ? It->second.get() : nullptr;
+}
+
+const FRenderPass* FRenderPipeline::GetActivePass(const FString& StageId) const
+{
+    const FString Impl = GraphAsset.GetStageImpl(StageId, "NullRenderPass");
+    return GetPassByTypeName(StageId, Impl);
+}
+
+void FRenderPipeline::BuildFrame(
+    FRDGBuilder& Builder,
+    const FScene& Scene,
+    const FGPUScene& GPUScene,
+    const FSceneView& View,
+    FRDGTextureHandle OutputTarget,
+    EPinInspectMode InspectMode,
+    const FString& InspectPinName)
+{
+    if (!bInitialized)
+    {
+        return;
+    }
+
+    const FString VisImpl = GraphAsset.GetStageImpl("Visibility", "GPUDrivenVisibilityPass");
+    const FString ShdImpl = GraphAsset.GetStageImpl("Shadow", "CascadedShadowPass");
+    const FString LitImpl = GraphAsset.GetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
+    const FString PPImpl  = GraphAsset.GetStageImpl("PostProcess", "ToneMappingPass");
+
+    const bool bUseGPUDriven = (VisImpl != "ForwardVisibilityPass") && GPUScene.IsValid();
+    const bool bUseShadow    = (ShdImpl == "CascadedShadowPass");
+    const bool bUseClustered = (LitImpl != "StandardDeferredLightingPass");
+    const bool bUseToneMap   = (PPImpl == "ToneMappingPass");
+
+    FRDGTextureHandle HiZHandle;
+    FGBufferTargets GBuffer = bUseGPUDriven
+        ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View, &HiZHandle)
+        : ForwardVisPass.AddToRDG(Builder, Scene, View);
+
+    FCascadedShadowData ShadowData;
+    const FCascadedShadowData* ShadowPtr = nullptr;
+    if (bUseShadow)
+    {
+        ShadowData = CascadedShadowPass.AddToRDG(Builder, Scene, View);
+        ShadowPtr = &ShadowData;
+    }
+
+    FRDGTextureHandle SceneHDR = bUseClustered
+        ? ClusteredDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr)
+        : StdDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr);
+
+    // Pin inspection routing (when user clicks an output pin in the Render Graph Editor)
+    if (!InspectPinName.empty())
+    {
+        FRDGTextureHandle Src;
+        EPinInspectMode Mode = InspectMode;
+        if (InspectPinName == "GBufferA" || InspectPinName == "Albedo" || InspectPinName == "Metallic")
+        {
+            Src = GBuffer.GBufferA;
+            if (InspectPinName == "GBufferA") Mode = EPinInspectMode::Albedo;
+        }
+        else if (InspectPinName == "GBufferB" || InspectPinName == "Roughness")
+        {
+            Src = GBuffer.GBufferB;
+            if (InspectPinName == "GBufferB") Mode = EPinInspectMode::WorldNormal;
+        }
+        else if (InspectPinName == "SceneDepth")
+        {
+            Src = GBuffer.SceneDepth;
+            Mode = EPinInspectMode::SceneDepth;
+        }
+        else if (InspectPinName == "HiZPyramid" && HiZHandle.IsValid())
+        {
+            Src = HiZHandle;
+            Mode = EPinInspectMode::HiZPyramid;
+        }
+        else if (InspectPinName == "ShadowAtlas" && ShadowData.ShadowAtlas.IsValid())
+        {
+            Src = ShadowData.ShadowAtlas;
+            Mode = EPinInspectMode::ShadowAtlas;
+        }
+        else if (InspectPinName == "SceneColorHDR")
+        {
+            Src = SceneHDR;
+            Mode = EPinInspectMode::HDRACES;
+        }
+
+        if (Src.IsValid())
+        {
+            PinInspectPass.AddToRDG(Builder, Src, OutputTarget, View, Mode, ToneMapPass.Exposure);
+            return;
+        }
+    }
+
+    if (bUseToneMap)
+    {
+        ToneMapPass.AddToRDG(Builder, SceneHDR, OutputTarget, View);
+    }
+    else
+    {
+        PinInspectPass.AddToRDG(Builder, SceneHDR, OutputTarget, View, EPinInspectMode::RawPassthrough, ToneMapPass.Exposure);
+    }
+}
+
+TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& RHI, const FIntPoint& ViewportSize) const
+{
+    TArray<FStageRuntimeStats> Out;
+    for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
+    {
+        FStageRuntimeStats S;
+        S.StageId = Slot.StageId;
+        S.ImplTypeName = GraphAsset.GetStageImpl(Slot.StageId, "NullRenderPass");
+        const FRenderPass* Pass = GetActivePass(Slot.StageId);
+        if (Pass)
+        {
+            S.DisplayName = Pass->GetDesc().DisplayName;
+            S.bIsNull = Pass->GetDesc().bIsNullImplementation;
+            S.Footprint = Pass->GetMemoryFootprint(ViewportSize);
+        }
+        else
+        {
+            S.DisplayName = LOCTEXT("Stage_NullPass", "空实现 (关闭 / 零开销直通)");
+            S.bIsNull = true;
+        }
+
+        if (!S.bIsNull)
+        {
+            if (S.ImplTypeName == "ForwardVisibilityPass")
+            {
+                S.GpuTimeMs = RHI.GetPassGpuTimeMs("ForwardVisibilityPass");
+            }
+            else if (S.ImplTypeName == "GPUDrivenVisibilityPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("GPUDriven_Phase1_CullAndRaster") +
+                    RHI.GetPassGpuTimeMs("GPUDriven_BuildHiZ_Phase1") +
+                    RHI.GetPassGpuTimeMs("GPUDriven_Phase2_Disocclusion") +
+                    RHI.GetPassGpuTimeMs("GPUDriven_BuildHiZ_Final") +
+                    RHI.GetPassGpuTimeMs("GPUDriven_VisibilityResolve");
+            }
+            else if (S.ImplTypeName == "CascadedShadowPass")
+            {
+                S.GpuTimeMs = RHI.GetPassGpuTimeMs("CascadedShadowPass");
+            }
+            else if (S.ImplTypeName == "StandardDeferredLightingPass")
+            {
+                S.GpuTimeMs = RHI.GetPassGpuTimeMs("StandardDeferredLighting");
+            }
+            else if (S.ImplTypeName == "ClusteredDeferredLightingPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("Clustered_BuildAABB") +
+                    RHI.GetPassGpuTimeMs("Clustered_LightCull") +
+                    RHI.GetPassGpuTimeMs("Clustered_DeferredLighting");
+            }
+            else if (S.ImplTypeName == "ToneMappingPass")
+            {
+                S.GpuTimeMs = RHI.GetPassGpuTimeMs("ToneMappingPass");
+            }
+        }
+        Out.push_back(std::move(S));
+    }
+    return Out;
+}
