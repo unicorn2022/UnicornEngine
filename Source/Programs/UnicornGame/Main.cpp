@@ -12,6 +12,8 @@ namespace
             if (std::strcmp(Argv[i], "--play-sequence") == 0) { P.bPlaySequence = true; continue; }
             if (i + 1 >= Argc) break;
             if (std::strcmp(Argv[i], "--smoke-frames") == 0) P.SmokeFrames = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
+            else if (std::strcmp(Argv[i], "--scene") == 0) P.ScenePath = Argv[++i];
+            else if (std::strcmp(Argv[i], "--save-scene") == 0) P.ExportScenePath = Argv[++i];
             else if (std::strcmp(Argv[i], "--model") == 0) P.ModelPath = Argv[++i];
             else if (std::strcmp(Argv[i], "--visibility") == 0) P.VisibilityOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--lighting") == 0) P.LightingOverride = Argv[++i];

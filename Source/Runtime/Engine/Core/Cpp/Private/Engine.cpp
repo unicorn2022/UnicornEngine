@@ -199,17 +199,41 @@ int32 UEngine::Run(const FEngineInitParams& Params)
 
     FShaderCompilerManager::Get().InitializeDefaultMappings();
 
-    FString ModelPath = InitParams.ModelPath;
-    if (ModelPath.empty())
+    ActiveWorld = std::make_shared<UWorld>();
+    bool bWorldLoaded = false;
+    if (!InitParams.ScenePath.empty())
     {
-        const FString SponzaPath = FPaths::ContentDir() + "/Samples/Sponza/Sponza.gltf";
-        ModelPath = std::filesystem::exists(SponzaPath)
-            ? SponzaPath
-            : (FPaths::ContentDir() + "/Samples/SampleScene.obj");
+        bWorldLoaded = ActiveWorld->LoadSceneFromFile(InitParams.ScenePath, VulkanRHI);
+    }
+    else if (!InitParams.ModelPath.empty())
+    {
+        bWorldLoaded = ActiveWorld->LoadStaticMeshScene(InitParams.ModelPath, InitParams.InstanceCount, InitParams.LightCount, VulkanRHI);
+    }
+    else
+    {
+        const FString DefaultScene = FPaths::ScenesDir() + "/Sponza/Sponza.uscene";
+        const FString SubmoduleGltf = FPaths::ScenesDir() + "/Sponza/Assets/Sponza.gltf";
+        const FString LegacySponza = FPaths::ContentDir() + "/Samples/Sponza/Sponza.gltf";
+        if (std::filesystem::exists(DefaultScene))
+        {
+            bWorldLoaded = ActiveWorld->LoadSceneFromFile(DefaultScene, VulkanRHI);
+        }
+        else if (std::filesystem::exists(SubmoduleGltf))
+        {
+            bWorldLoaded = ActiveWorld->LoadStaticMeshScene(SubmoduleGltf, InitParams.InstanceCount, InitParams.LightCount, VulkanRHI);
+        }
+        else if (std::filesystem::exists(LegacySponza))
+        {
+            bWorldLoaded = ActiveWorld->LoadStaticMeshScene(LegacySponza, InitParams.InstanceCount, InitParams.LightCount, VulkanRHI);
+        }
+        else
+        {
+            bWorldLoaded = ActiveWorld->LoadStaticMeshScene(
+                FPaths::ContentDir() + "/Samples/SampleScene.obj", InitParams.InstanceCount, InitParams.LightCount, VulkanRHI);
+        }
     }
 
-    ActiveWorld = std::make_shared<UWorld>();
-    if (!ActiveWorld->LoadStaticMeshScene(ModelPath, InitParams.InstanceCount, InitParams.LightCount, VulkanRHI))
+    if (!bWorldLoaded)
     {
         ActiveWorld.reset();
         VulkanRHI.Shutdown();
@@ -217,6 +241,11 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         SDL_Quit();
         FTaskGraph::Get().Shutdown();
         return 3;
+    }
+
+    if (!InitParams.ExportScenePath.empty())
+    {
+        ActiveWorld->SaveSceneToFile(InitParams.ExportScenePath);
     }
 
     GPUScene.UploadFromScene(VulkanRHI, ActiveWorld->Scene);

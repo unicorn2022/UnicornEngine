@@ -117,7 +117,11 @@ public:
         const FString& ModelPath,
         uint32 InstanceCount,
         uint32 LightCount,
-        class FDynamicRHI& RHI);
+        class FDynamicRHI& RHI,
+        const FString& CacheDirOverride = "");
+
+    bool SaveSceneToFile(const FString& FilePath);
+    bool LoadSceneFromFile(const FString& FilePath, class FDynamicRHI& RHI);
 
     void Tick(float DeltaSec, float TimeSec);
     void ResetCameraToDefault();
@@ -165,6 +169,8 @@ public:
     bool bEnablePointLights = true;
     bool bIsLargeInterior = false;
     FString LoadedModelPath;
+    FString SceneFilePath;
+    FString SceneDirectory;
     TSharedPtr<UStaticMesh> PrimaryMesh;
 
     // Scene Graph storage & well-known root IDs

@@ -128,7 +128,7 @@ uint64 FAssetArchive::ComputeImportOptionsHash(const FAssetImportOptions& Option
     return Hash;
 }
 
-FString FAssetArchive::GetModelCachePath(const FString& SourceModelPath)
+FString FAssetArchive::GetModelCachePath(const FString& SourceModelPath, const FString& CacheDirOverride)
 {
     const FString NormKey = NormalizePathKey(SourceModelPath);
     const uint64 PathHash = HashFNV1a64(NormKey.data(), NormKey.size());
@@ -139,7 +139,8 @@ FString FAssetArchive::GetModelCachePath(const FString& SourceModelPath)
     }
     char Hex[17]{};
     std::snprintf(Hex, sizeof(Hex), "%016llx", static_cast<unsigned long long>(PathHash));
-    return FPaths::AssetCacheDir() + "/" + Stem + "_" + Hex + ".uasset";
+    const FString BaseDir = CacheDirOverride.empty() ? FPaths::AssetCacheDir() : CacheDirOverride;
+    return BaseDir + "/" + Stem + "_" + Hex + ".uasset";
 }
 
 bool FAssetArchive::SaveStaticMesh(const UStaticMesh& Mesh, const FString& FilePath, uint64 SourceHash, uint64 OptionsHash)
@@ -277,11 +278,14 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, u
     return Mesh;
 }
 
-TSharedPtr<UStaticMesh> FAssetArchive::LoadOrCookStaticMesh(const FString& SourceModelPath, const FAssetImportOptions& Options)
+TSharedPtr<UStaticMesh> FAssetArchive::LoadOrCookStaticMesh(
+    const FString& SourceModelPath,
+    const FAssetImportOptions& Options,
+    const FString& CacheDirOverride)
 {
     const uint64 SourceHash = ComputeSourceModelHash(SourceModelPath);
     const uint64 OptionsHash = ComputeImportOptionsHash(Options);
-    const FString CachePath = GetModelCachePath(SourceModelPath);
+    const FString CachePath = GetModelCachePath(SourceModelPath, CacheDirOverride);
 
     if (SourceHash != 0)
     {

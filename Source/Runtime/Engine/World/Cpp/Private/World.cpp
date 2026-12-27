@@ -1,6 +1,7 @@
 #include "World.h"
 #include "AssetArchive.h"
 #include "DynamicRHI.h"
+#include "Misc/Paths.h"
 
 namespace
 {
@@ -27,7 +28,8 @@ bool UWorld::LoadStaticMeshScene(
     const FString& ModelPath,
     uint32 InstanceCount,
     uint32 LightCount,
-    FDynamicRHI& RHI)
+    FDynamicRHI& RHI,
+    const FString& CacheDirOverride)
 {
     LoadedModelPath = ModelPath;
     RequestedInstances = std::max(1u, InstanceCount);
@@ -39,7 +41,23 @@ bool UWorld::LoadStaticMeshScene(
     ImportOpts.bGenerateLODs = true;
     ImportOpts.bBuildMeshlets = true;
 
-    PrimaryMesh = FAssetArchive::LoadOrCookStaticMesh(ModelPath, ImportOpts);
+    FString EffectiveCacheDir = CacheDirOverride;
+    if (EffectiveCacheDir.empty())
+    {
+        if (!SceneDirectory.empty())
+        {
+            EffectiveCacheDir = FPaths::SceneAssetCacheDir(SceneDirectory);
+        }
+        else
+        {
+            const std::filesystem::path MP(ModelPath);
+            EffectiveCacheDir = MP.has_parent_path()
+                ? FPaths::SceneAssetCacheDir(MP.parent_path().generic_string())
+                : FPaths::AssetCacheDir();
+        }
+    }
+
+    PrimaryMesh = FAssetArchive::LoadOrCookStaticMesh(ModelPath, ImportOpts, EffectiveCacheDir);
     if (!PrimaryMesh || !PrimaryMesh->IsValid())
     {
         UNICORN_LOG(LogTemp, Error, "UWorld 加载场景模型失败: %s", ModelPath.c_str());
@@ -1059,6 +1077,8 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->bEnablePointLights = bEnablePointLights;
     Copy->bIsLargeInterior = bIsLargeInterior;
     Copy->LoadedModelPath = LoadedModelPath;
+    Copy->SceneFilePath = SceneFilePath;
+    Copy->SceneDirectory = SceneDirectory;
     Copy->PrimaryMesh = PrimaryMesh;
     Copy->BaseLightIntensities = BaseLightIntensities;
     Copy->NextNodeId = NextNodeId;

@@ -15,18 +15,35 @@ struct FPaths
         return ProjectDir() + "/Content";
     }
 
+    static FString ScenesDir()
+    {
+        return ContentDir() + "/Scenes";
+    }
+
     static FString CacheDir()
     {
         return ProjectDir() + "/cache";
     }
 
-    // Cooked binary asset cache (.uasset)
+    // Engine-wide fallback cooked binary asset cache (.uasset)
     static FString AssetCacheDir()
     {
         return CacheDir() + "/Assets";
     }
 
-    // Compiled shader / SPIR-V permutation cache
+    // Scene-scoped cooked binary asset cache (<SceneDir>/Cache/Assets/)
+    static FString SceneAssetCacheDir(const FString& SceneDir)
+    {
+        return SceneDir + "/Cache/Assets";
+    }
+
+    // Reserved scene-scoped custom material shader cache (<SceneDir>/Cache/Shaders/)
+    static FString SceneShaderCacheDir(const FString& SceneDir)
+    {
+        return SceneDir + "/Cache/Shaders";
+    }
+
+    // Compiled engine shader / SPIR-V permutation cache (shared across scenes)
     static FString ShaderCacheDir()
     {
         return CacheDir() + "/Shaders";

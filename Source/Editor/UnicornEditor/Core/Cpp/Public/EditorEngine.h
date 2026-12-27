@@ -27,6 +27,10 @@ private:
     void BuildEditorUI(float DeltaSec, const FSceneView& SceneView);
     void EnterPIE();
     void ExitPIE();
+    bool OpenSceneFile(const FString& Path);
+    bool ImportModelAsNewScene(const FString& ModelPath);
+    bool SaveCurrentScene(const FString& TargetPath);
+    void ShowSceneToast(const FString& Message);
 
     VkDescriptorPool_T* ImGuiDescriptorPool = nullptr;
     VkSampler_T* ViewportImGuiSampler = nullptr;
@@ -54,5 +58,7 @@ private:
     FPinInspectSelection InspectSelection;
     TArray<FStageRuntimeStats> CachedStageStats;
     TArray<uint16> FontGlyphRanges;
+    FString SceneStatusToast;
+    float SceneStatusToastTimer = 0.0f;
     float SmoothedFps = 60.0f;
 };

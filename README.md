@@ -23,6 +23,24 @@
 - **Falcor 风格可视化特效图**：固定 11 阶段拓扑 + 右键热切换实现/空实现置灰直通 + `Ctrl + 鼠标悬停` 资源/显存详情浮窗 + 输出引脚点击预览
 - **场景图、3D Gizmo 与动画序列**：层级场景节点树（增删/复制/拖拽重挂父子）、每节点绑定 `FTransformComponent` 与视口 3D Gizmo（移动/旋转/缩放）、上下文属性检视器、可视化 **Sequencer 时间轴**（位置/旋转/缩放关键帧、线性/平滑/阶跃插值、拖拽改时、自动插帧、`.useq` 存取）
 
+## 克隆与场景库（Submodule）
+
+主引擎仓库已将大体积测试场景剥离至独立仓库 [UnicornEngineScene](https://github.com/unicorn2022/UnicornEngineScene.git)（**每个场景一个独立分支，`master` 分支汇聚全部场景**），保持引擎仓库本身极轻量：
+
+```bat
+# 仅克隆轻量引擎本体（最快）
+git clone https://github.com/unicorn2022/UnicornEngine.git
+
+# 同时拉取全部测试场景至 Content/Scenes/（master 分支）
+git clone --recursive https://github.com/unicorn2022/UnicornEngine.git
+# 或在已有仓库中初始化：
+git submodule update --init --recursive
+```
+
+### 缓存分层
+- **引擎级缓存**（`<Repo>/cache/`）：引擎公共 Shader SPIR-V 缓存（`cache/Shaders/`）与 PSO 缓存，跨场景共享。
+- **场景私有缓存**（`<SceneDir>/Cache/`）：该场景模型的 `.uasset` / LOD / Meshlet 展开缓存（`Cache/Assets/`）以及预留的自定义材质 Shader 缓存（`Cache/Shaders/`），已在场景库 `.gitignore` 中忽略。
+
 ## 快速启动
 
 ### 编辑器模式（推荐）
@@ -33,12 +51,14 @@
 
 ### 常用命令行参数
 ```bat
-StartUnicornEditor.bat --model path\to\scene.gltf --visibility gpudriven --lighting clustered --gi hybrid --lights 16 --point-shadows 2 --play-sequence
+StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid --play-sequence
 ```
 
 | 参数 | 说明 |
 | :--- | :--- |
-| `--model <path>` | 指定加载的模型（默认自动加载 `Content/Samples/Sponza/Sponza.gltf`） |
+| `--scene <path.uscene>` | 打开指定 `.uscene` 场景文件（默认优先加载 `Content/Scenes/Sponza/Sponza.uscene`） |
+| `--save-scene <path.uscene>` | 加载完成后导出保存为 `.uscene` 场景文件 |
+| `--model <path>` | 直接导入裸模型（`.gltf/.fbx/.obj/.dae`）并自动生成默认场景树 |
 | `--visibility <forward\|gpudriven>` | 覆盖可见性阶段实现 |
 | `--lighting <standard\|clustered>` | 覆盖延迟光照阶段实现 |
 | `--gi <off\|ssgi\|ddgi\|hybrid>` | 覆盖全局光照模式 |
@@ -48,6 +68,7 @@ StartUnicornEditor.bat --model path\to\scene.gltf --visibility gpudriven --light
 | `--smoke-frames <N>` | 隐藏窗口无头冒烟测试 N 帧并退出 |
 
 ### 编辑器常用快捷键
+- **场景操作**：`Ctrl+O` 打开场景（`.uscene`） / `Ctrl+S` 保存当前场景（菜单支持导入模型为新场景、另存为）
 - **视口漫游**：按住鼠标 **右键 + `W/A/S/D/Q/E`**（`Shift` 加速）
 - **Gizmo 模式**：`W` 移动 / `E` 旋转 / `R` 缩放（非右键漫游状态下）
 - **动画序列**：`K` 在当前时间点为选中节点插入/更新 Transform 关键帧
@@ -69,3 +90,4 @@ StartUnicornEditor.bat --model path\to\scene.gltf --visibility gpudriven --light
 - ✅ **Milestone 6-1**：`FSkyAndCloudPass`（Rayleigh/Mie 物理大气散射 + 24 步 FBM 体积云光线步进 + 空气透视雾）与 `FParticleAndBillboardPass`（多发射器 Compute 驱动持久化 GPU 粒子 + 独立程序化公告牌节点，支持光晕/光环信标/星芒样式与软粒子淡出）
 - ✅ **Milestone 6-2**：`FDeferredDecalPass`（OBB 屏幕空间投影延迟贴花，支持纹章圆环/焦痕/科技网格/潮湿水渍覆盖 `GBufferA/B`）与 `FTranslucencyPass`（从远到近排序前向 Alpha 混合半透明 PBR，支持 IOR 菲涅尔反射与水晶球/玻璃幕板/能量块），均已接入独立场景图节点、3D Gizmo 与关键帧动画
 - ✅ **Milestone 6-3**：`FSkeletalSkinningPass`（GPU Compute 4-Bone 线性混合蒙皮，支持待机呼吸/行走摆臂/挥手致意动画）、`FVegetationPass`（双面风场摆动蕨类植被簇与根尖渐变着色）及 `FToneMappingPass` 升级（1/4 分辨率可分离 9-tap HDR Bloom + ACES），至此 **`Default.ugraph` 全部 11/11 固定渲染阶段默认激活**
+- ✅ **场景序列化与仓库解耦**：支持 `.uscene` 场景保存/加载（全部节点、层级、相机、动画序列）、Windows 原生打开/导入/保存对话框、场景私有 `Cache/Assets/`（及预留 `Cache/Shaders/`），并将 Sponza 剥离主库历史、迁入独立 Submodule [UnicornEngineScene](https://github.com/unicorn2022/UnicornEngineScene.git)（`sponza` 分支 + `master` 全量汇总分支）

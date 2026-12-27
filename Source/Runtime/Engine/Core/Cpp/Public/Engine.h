@@ -12,6 +12,8 @@ struct SDL_Window;
 
 struct FEngineInitParams
 {
+    FString ScenePath;
+    FString ExportScenePath;
     FString ModelPath;
     FString VisibilityOverride; // "", "forward", "gpudriven"
     FString LightingOverride;   // "", "standard", "clustered"

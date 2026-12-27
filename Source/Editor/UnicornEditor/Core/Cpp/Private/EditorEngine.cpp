@@ -9,8 +9,90 @@
 #include <imgui_impl_vulkan.h>
 #include <volk.h>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <commdlg.h>
+#pragma comment(lib, "Comdlg32.lib")
+#endif
+
 namespace
 {
+#ifdef _WIN32
+    std::wstring Utf8ToWide(const FString& Utf8)
+    {
+        if (Utf8.empty()) return L"";
+        const int Len = MultiByteToWideChar(CP_UTF8, 0, Utf8.c_str(), static_cast<int>(Utf8.size()), nullptr, 0);
+        if (Len <= 0) return L"";
+        std::wstring Wide(static_cast<size_t>(Len), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, Utf8.c_str(), static_cast<int>(Utf8.size()), Wide.data(), Len);
+        return Wide;
+    }
+
+    FString WideToUtf8(const std::wstring& Wide)
+    {
+        if (Wide.empty()) return "";
+        const int Len = WideCharToMultiByte(CP_UTF8, 0, Wide.c_str(), static_cast<int>(Wide.size()), nullptr, 0, nullptr, nullptr);
+        if (Len <= 0) return "";
+        FString Out(static_cast<size_t>(Len), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, Wide.c_str(), static_cast<int>(Wide.size()), Out.data(), Len, nullptr, nullptr);
+        return Out;
+    }
+
+    bool ShowOpenFileDialog(const wchar_t* Filter, const FString& InitialDir, FString& OutPath)
+    {
+        const std::filesystem::path SavedCwd = std::filesystem::current_path();
+        wchar_t FileBuf[MAX_PATH]{};
+        const std::wstring InitWide = Utf8ToWide(InitialDir);
+
+        OPENFILENAMEW Ofn{};
+        Ofn.lStructSize = sizeof(Ofn);
+        Ofn.lpstrFilter = Filter;
+        Ofn.lpstrFile = FileBuf;
+        Ofn.nMaxFile = MAX_PATH;
+        Ofn.lpstrInitialDir = InitWide.empty() ? nullptr : InitWide.c_str();
+        Ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        const bool bOk = (GetOpenFileNameW(&Ofn) != FALSE);
+        std::error_code EC;
+        std::filesystem::current_path(SavedCwd, EC);
+        if (bOk)
+        {
+            OutPath = std::filesystem::path(WideToUtf8(FileBuf)).generic_string();
+        }
+        return bOk;
+    }
+
+    bool ShowSaveFileDialog(const wchar_t* Filter, const wchar_t* DefaultExt, const FString& InitialDir, const FString& DefaultName, FString& OutPath)
+    {
+        const std::filesystem::path SavedCwd = std::filesystem::current_path();
+        wchar_t FileBuf[MAX_PATH]{};
+        const std::wstring NameWide = Utf8ToWide(DefaultName);
+        if (!NameWide.empty() && NameWide.size() < MAX_PATH)
+        {
+            std::memcpy(FileBuf, NameWide.c_str(), NameWide.size() * sizeof(wchar_t));
+        }
+        const std::wstring InitWide = Utf8ToWide(InitialDir);
+
+        OPENFILENAMEW Ofn{};
+        Ofn.lStructSize = sizeof(Ofn);
+        Ofn.lpstrFilter = Filter;
+        Ofn.lpstrDefExt = DefaultExt;
+        Ofn.lpstrFile = FileBuf;
+        Ofn.nMaxFile = MAX_PATH;
+        Ofn.lpstrInitialDir = InitWide.empty() ? nullptr : InitWide.c_str();
+        Ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+
+        const bool bOk = (GetSaveFileNameW(&Ofn) != FALSE);
+        std::error_code EC;
+        std::filesystem::current_path(SavedCwd, EC);
+        if (bOk)
+        {
+            OutPath = std::filesystem::path(WideToUtf8(FileBuf)).generic_string();
+        }
+        return bOk;
+    }
+#endif
+
     struct FImDrawDataSnapshot
     {
         ImDrawData DrawData;
@@ -112,7 +194,7 @@ bool UEditorEngine::InitImGui()
         Builder.AddText(AllLocText.c_str());
     }
     Builder.AddText(
-        "°，×±·—“”•…←↑→↓◆、。一三上下不与世两个中临为主久乒乓于云产亮仅介从代令仰件任传估位低体何作使例供侧保信俯倍值偏停像光入全八公关内再写冲准凑几出击分切划列创初删到制刻前剔剖剪副力功加动化半单占卫历原参及双反发取变叠口只可史右叶合同名后向含启吸告呼命和响器噪四回围图圆在地场坐块型域基塔境增声处备复外多大天太失始子字存守完实宽密寸对导射将小尔尖尘尺局层屏属峰左差已带帧常幕平并序度庭延建开异式引弹强当形彩影径待循微心态性总恢悬情意成或所手扑执找技投折拓拟择持指按挡挥换据排探接控推提插搜摄摆播支放效散数整文斯新方旋无日时明星映显晕景晶暂曝最有朝未本机材条板析果染柔查栅标树样格框案械检植概槽模止此步段气水汇法泛波注活流测浓浮涅淡深混添渍渲湿源滑滞滤漏漫潮火灯点烬焦照片牌物特状独率环现玻球理璃生用由画界痕的皮盏盖盘直相看着瞬矢矩础硬示离私种科积称移程空立章端简算管簇类粒粗糙系素索紧级纲纹线组终经绑结绘统缓编缘缝缩网置耗联背能脚臂自至致航色节芒花范荐菲蒙蔽蕨融行补表被裁裂覆见视览角解触言计认设证试该详语误请读调败质贴资走超跃路跳轨转轮软轻载辅辉辐辑输辨边过运近进远迟追退选透通速遍道遮部配重量金针链销错锥键长闭间阈防阳阴阵阶降限除随集零雾需青静面顶预频颜风馈首驱验骨骼高默齐（），：");
+        "°，×±·—“”•…←↑→↓◆、。一三上下不与世两个中临为主久乒乓于云产亮仅介从代令仰件任传估位低体何作使例供侧保信俯倍值偏停像光入全八公关内再写冲准凑几出击分切划列创初删到制刻前剔剖剪副力功加动化半单占卫历原参及双反发取变叠口只可史右叶合同名后向含启吸告呼命和响器噪四回围图圆在地场坐块型域基塔境增声处备复外多大天太失始子字存守完实宽密寸对导射将小尔尖尘尺局层屏属峰左差已带帧常幕平并序度庭延建开异式引弹强当形彩影径待循微心态性总恢悬情意成或所手扑执找技投折拓拟择持指按挡挥换据排探接控推提插搜摄摆播支放效散数整文斯新方旋无日时明星映显晕景晶暂曝最有朝未本机材条板析果染柔查栅标树样格框案械检植概槽模止此步段气水汇法泛波注活流测浓浮涅淡深混添渍渲湿源滑滞滤漏漫潮火灯点烬焦照片牌物特状独率环现玻球理璃生用由画界痕的皮盏盖盘直相看着瞬矢矩础硬示离私种科积称移程空立章端简算管簇类粒粗糙系素索紧级纲纹线组终经绑结绘统缓编缘缝缩网置耗联背能脚臂自至致航色节芒花范荐菲蒙蔽蕨融行补表被裁裂覆见视览角解触言计认设证试该详语误请读调败质贴资走超跃路跳轨转轮软轻载辅辉辐辑输辨边过运近进远迟追退选透通速遍道遮部配重量金针链销错锥键长闭间阈防阳阴阵阶降限除随集零雾需青静面顶预频颜风馈首驱验骨骼高默齐（），：打另成败");
     // Automatically collect all scene node names & animation sequence names
     if (EditorWorld)
     {
@@ -387,6 +469,78 @@ void UEditorEngine::ExitPIE()
     UNICORN_LOG(LogTemp, Display, "已退出运行 (PIE) 模式并恢复编辑世界");
 }
 
+void UEditorEngine::ShowSceneToast(const FString& Message)
+{
+    SceneStatusToast = Message;
+    SceneStatusToastTimer = 3.5f;
+}
+
+bool UEditorEngine::OpenSceneFile(const FString& Path)
+{
+    if (Path.empty()) return false;
+    if (bInPIE) ExitPIE();
+    FRenderThread::Get().Flush();
+    VulkanRHI.FlushRHIThread();
+    VulkanRHI.WaitIdle();
+
+    auto NewWorld = std::make_shared<UWorld>();
+    if (!NewWorld->LoadSceneFromFile(Path, VulkanRHI))
+    {
+        ShowSceneToast("打开场景失败: " + Path);
+        return false;
+    }
+
+    GPUScene.Shutdown();
+    if (EditorWorld) EditorWorld->ClearGPUResources();
+    EditorWorld = NewWorld;
+    ActiveWorld = EditorWorld;
+    GPUScene.UploadFromScene(VulkanRHI, ActiveWorld->Scene);
+    Pipeline.ResetHistoryResources();
+    ResetAllTransientPools();
+    VulkanRHI.FlushDeferredDeletions(true);
+    OutlinerPanel.SelectedNodeId = 0;
+    ShowSceneToast("已打开场景: " + std::filesystem::path(Path).filename().string());
+    return true;
+}
+
+bool UEditorEngine::ImportModelAsNewScene(const FString& ModelPath)
+{
+    if (ModelPath.empty()) return false;
+    if (bInPIE) ExitPIE();
+    FRenderThread::Get().Flush();
+    VulkanRHI.FlushRHIThread();
+    VulkanRHI.WaitIdle();
+
+    auto NewWorld = std::make_shared<UWorld>();
+    if (!NewWorld->LoadStaticMeshScene(ModelPath, 1, 16, VulkanRHI))
+    {
+        ShowSceneToast("导入模型失败: " + ModelPath);
+        return false;
+    }
+
+    GPUScene.Shutdown();
+    if (EditorWorld) EditorWorld->ClearGPUResources();
+    EditorWorld = NewWorld;
+    ActiveWorld = EditorWorld;
+    GPUScene.UploadFromScene(VulkanRHI, ActiveWorld->Scene);
+    Pipeline.ResetHistoryResources();
+    ResetAllTransientPools();
+    VulkanRHI.FlushDeferredDeletions(true);
+    OutlinerPanel.SelectedNodeId = 0;
+    ShowSceneToast("已导入模型为新场景: " + std::filesystem::path(ModelPath).filename().string());
+    return true;
+}
+
+bool UEditorEngine::SaveCurrentScene(const FString& TargetPath)
+{
+    if (!ActiveWorld || TargetPath.empty()) return false;
+    const bool bOk = ActiveWorld->SaveSceneToFile(TargetPath);
+    ShowSceneToast(bOk
+        ? ("已保存场景: " + std::filesystem::path(TargetPath).filename().string())
+        : "保存场景失败");
+    return bOk;
+}
+
 bool UEditorEngine::HandleEvent(const SDL_Event& Ev)
 {
     if (bImGuiInitialized)
@@ -433,6 +587,10 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
     {
         SmoothedFps = SmoothedFps * 0.90f + (1.0f / DeltaSec) * 0.10f;
     }
+    if (SceneStatusToastTimer > 0.0f)
+    {
+        SceneStatusToastTimer = std::max(0.0f, SceneStatusToastTimer - DeltaSec);
+    }
 
     ImGui_ImplVulkan_NewFrame();
     ImGui_ImplSDL2_NewFrame();
@@ -455,10 +613,66 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
     ImGui::PopStyleVar(2);
 
     const FString DefaultGraphPath = FPaths::ContentDir() + "/Engine/RenderGraphs/Default.ugraph";
+    auto TriggerOpenScene = [&]()
+    {
+#ifdef _WIN32
+        FString Chosen;
+        const FString InitDir = (ActiveWorld && !ActiveWorld->SceneDirectory.empty()) ? ActiveWorld->SceneDirectory : FPaths::ScenesDir();
+        if (ShowOpenFileDialog(L"Unicorn 场景 (*.uscene)\0*.uscene\0所有文件 (*.*)\0*.*\0\0", InitDir, Chosen))
+        {
+            OpenSceneFile(Chosen);
+        }
+#endif
+    };
+    auto TriggerImportModel = [&]()
+    {
+#ifdef _WIN32
+        FString Chosen;
+        if (ShowOpenFileDialog(L"3D 模型 (*.gltf;*.glb;*.fbx;*.obj;*.dae)\0*.gltf;*.glb;*.fbx;*.obj;*.dae\0所有文件 (*.*)\0*.*\0\0", FPaths::ScenesDir(), Chosen))
+        {
+            ImportModelAsNewScene(Chosen);
+        }
+#endif
+    };
+    auto TriggerSaveSceneAs = [&]()
+    {
+#ifdef _WIN32
+        FString Chosen;
+        const FString InitDir = (ActiveWorld && !ActiveWorld->SceneDirectory.empty()) ? ActiveWorld->SceneDirectory : FPaths::ScenesDir();
+        const FString DefName = (ActiveWorld && !ActiveWorld->SceneFilePath.empty())
+            ? std::filesystem::path(ActiveWorld->SceneFilePath).filename().string()
+            : "NewScene.uscene";
+        if (ShowSaveFileDialog(L"Unicorn 场景 (*.uscene)\0*.uscene\0\0", L"uscene", InitDir, DefName, Chosen))
+        {
+            SaveCurrentScene(Chosen);
+        }
+#endif
+    };
+    auto TriggerSaveScene = [&]()
+    {
+        if (ActiveWorld && !ActiveWorld->SceneFilePath.empty())
+        {
+            SaveCurrentScene(ActiveWorld->SceneFilePath);
+        }
+        else
+        {
+            TriggerSaveSceneAs();
+        }
+    };
+
     if (ImGui::BeginMenuBar())
     {
         if (ImGui::BeginMenu(LOCTEXT("Menu_File", "文件").ToString().c_str()))
         {
+            if (ImGui::MenuItem("打开场景 (.uscene)...", "Ctrl+O"))
+                TriggerOpenScene();
+            if (ImGui::MenuItem("导入模型为新场景..."))
+                TriggerImportModel();
+            if (ImGui::MenuItem("保存场景", "Ctrl+S"))
+                TriggerSaveScene();
+            if (ImGui::MenuItem("场景另存为 (.uscene)..."))
+                TriggerSaveSceneAs();
+            ImGui::Separator();
             if (ImGui::MenuItem(LOCTEXT("Menu_SaveGraph", "保存特效图 (.ugraph)").ToString().c_str()))
                 Pipeline.SaveGraphAsset(DefaultGraphPath);
             if (ImGui::MenuItem(LOCTEXT("Menu_ReloadGraph", "重新加载特效图").ToString().c_str()))
@@ -494,7 +708,20 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
                 ExitPIE();
             ImGui::PopStyleColor();
         }
+        if (SceneStatusToastTimer > 0.0f && !SceneStatusToast.empty())
+        {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.38f, 0.90f, 0.72f, 1.0f), "  |  %s", SceneStatusToast.c_str());
+        }
         ImGui::EndMenuBar();
+    }
+
+    // Global Ctrl+O / Ctrl+S scene shortcuts
+    const ImGuiIO& ShortcutIO = ImGui::GetIO();
+    if (!ShortcutIO.WantTextInput && ShortcutIO.KeyCtrl)
+    {
+        if (ImGui::IsKeyPressed(ImGuiKey_O, false)) TriggerOpenScene();
+        if (ImGui::IsKeyPressed(ImGuiKey_S, false)) TriggerSaveScene();
     }
 
     const ImGuiID DockID = ImGui::GetID("UnicornEditorDockSpace");
