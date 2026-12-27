@@ -1,0 +1,22 @@
+{
+  "Menu_File": "File",
+  "Menu_Edit": "Edit",
+  "Menu_View": "View",
+  "Menu_RenderGraph": "RenderGraph",
+  "Menu_Build": "Build",
+  "Menu_Help": "Help",
+  "Toolbar_PlayPIE": "Play (PIE)",
+  "Toolbar_Visibility": "Visibility",
+  "Toolbar_Lighting": "Lighting",
+  "Toolbar_GI": "Global Illumination",
+  "Panel_Outliner": "Scene Outliner",
+  "Panel_Viewport": "Viewport",
+  "Panel_Details": "Details Inspector",
+  "Panel_ContentBrowser": "Content Browser",
+  "Panel_RenderGraph": "Render Graph Editor",
+  "Panel_Profiler": "Memory & GPU Profiler",
+  "Stage_Visibility": "Visibility Stage",
+  "Stage_DeferredLighting": "Deferred Lighting Stage",
+  "Stage_GlobalIllumination": "Global Illumination Stage",
+  "Stage_NullPass": "Null Pass (Disabled / Pass-Through)"
+}

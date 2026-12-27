@@ -1,0 +1,22 @@
+{
+  "Menu_File": "文件",
+  "Menu_Edit": "编辑",
+  "Menu_View": "视图",
+  "Menu_RenderGraph": "特效图",
+  "Menu_Build": "构建",
+  "Menu_Help": "帮助",
+  "Toolbar_PlayPIE": "运行 (PIE)",
+  "Toolbar_Visibility": "可见性",
+  "Toolbar_Lighting": "光照",
+  "Toolbar_GI": "全局光照",
+  "Panel_Outliner": "场景大纲",
+  "Panel_Viewport": "主视口",
+  "Panel_Details": "属性检视器",
+  "Panel_ContentBrowser": "内容浏览器",
+  "Panel_RenderGraph": "特效图编辑器",
+  "Panel_Profiler": "内存与 GPU 剖析器",
+  "Stage_Visibility": "可见性阶段",
+  "Stage_DeferredLighting": "延迟光照阶段",
+  "Stage_GlobalIllumination": "全局光照阶段",
+  "Stage_NullPass": "空实现 (关闭 / 零开销直通)"
+}

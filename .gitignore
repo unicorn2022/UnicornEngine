@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+out/
+Intermediate/
+.vs/
+CMakeUserPresets.json
+
+# Compiler / linker outputs
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.exp
+*.lib
+*.dll
+*.exe
+*.suo
+*.user
+*.log
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp

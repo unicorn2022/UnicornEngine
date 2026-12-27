@@ -1,0 +1,63 @@
+cmake_minimum_required(VERSION 3.25)
+
+if(POLICY CMP0141)
+    cmake_policy(SET CMP0141 NEW)
+    set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded" CACHE STRING "" FORCE)
+endif()
+
+project(UnicornEngine
+    VERSION 0.1.0
+    DESCRIPTION "UnicornEngine - C++20 & Vulkan 1.3+ Rendering Engine"
+    LANGUAGES CXX C
+)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
+
+option(UNICORN_BUILD_TESTS "Build UnicornEngine unit tests" ON)
+option(UNICORN_ENABLE_VALIDATION "Enable Vulkan validation layers" ON)
+
+if(MSVC)
+    add_compile_options(/utf-8 /W3 /permissive- /Zc:__cplusplus /MP)
+    add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
+endif()
+
+add_compile_definitions(
+    UNICORN_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    UNICORN_ENABLE_VALIDATION=$<IF:$<BOOL:${UNICORN_ENABLE_VALIDATION}>,1,0>
+)
+
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
+include(UnicornBuildHelpers)
+
+# Locate Vulkan SDK (bundled with Volk, VMA, GLM, SDL2, DXC, SPIRV-Cross)
+unicorn_setup_vulkan_sdk()
+
+# Core runtime modules
+add_subdirectory(Source/Runtime/Core)
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Runtime/RHI/CMakeLists.txt")
+    add_subdirectory(Source/Runtime/RHI)
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Runtime/VulkanRHI/CMakeLists.txt")
+    add_subdirectory(Source/Runtime/VulkanRHI)
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Runtime/RenderCore/CMakeLists.txt")
+    add_subdirectory(Source/Runtime/RenderCore)
+endif()
+
+# Programs
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Programs/UnicornGame/CMakeLists.txt")
+    add_subdirectory(Source/Programs/UnicornGame)
+endif()
+
+# Tests
+if(UNICORN_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/Tests/CMakeLists.txt")
+    enable_testing()
+    add_subdirectory(Tests)
+endif()

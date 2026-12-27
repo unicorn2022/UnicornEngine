@@ -1,0 +1,147 @@
+#include "CoreMinimal.h"
+#include "Logging/LogMacros.h"
+
+#include <windows.h>
+
+DEFINE_LOG_CATEGORY(LogCore);
+DEFINE_LOG_CATEGORY(LogTemp);
+
+namespace
+{
+    thread_local FString GCurrentThreadName = "UnknownThread";
+    std::mutex GLogMutex;
+    std::atomic<uint8> GMinVerbosity{ static_cast<uint8>(ELogVerbosity::Log) };
+
+    const char* VerbosityToString(ELogVerbosity V)
+    {
+        switch (V)
+        {
+        case ELogVerbosity::Trace:   return "Trace";
+        case ELogVerbosity::Verbose: return "Verbose";
+        case ELogVerbosity::Log:     return "Log";
+        case ELogVerbosity::Display: return "Display";
+        case ELogVerbosity::Warning: return "Warning";
+        case ELogVerbosity::Error:   return "Error";
+        case ELogVerbosity::Fatal:   return "Fatal";
+        default:                     return "Log";
+        }
+    }
+}
+
+void SetCurrentThreadName(const char* Name)
+{
+    GCurrentThreadName = Name ? Name : "UnknownThread";
+    // Also set OS thread name for debugger / Tracy / profiling clarity
+    if (Name)
+    {
+        const int WideLen = MultiByteToWideChar(CP_UTF8, 0, Name, -1, nullptr, 0);
+        if (WideLen > 0)
+        {
+            std::wstring WideName(static_cast<size_t>(WideLen), L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, Name, -1, WideName.data(), WideLen);
+            SetThreadDescription(GetCurrentThread(), WideName.c_str());
+        }
+    }
+}
+
+const char* GetCurrentThreadName()
+{
+    return GCurrentThreadName.c_str();
+}
+
+// FName & FNamePool
+FName::FName(FStringView Text)
+{
+    *this = FNamePool::Get().FindOrAdd(Text);
+}
+
+FString FName::ToString() const
+{
+    return FNamePool::Get().Resolve(*this);
+}
+
+FNamePool& FNamePool::Get()
+{
+    static FNamePool Instance;
+    return Instance;
+}
+
+uint64 FNamePool::HashString(FStringView Text)
+{
+    // FNV-1a 64-bit hash
+    uint64 Hash = 14695981039346656037ULL;
+    for (unsigned char C : Text)
+    {
+        Hash ^= static_cast<uint64>(C);
+        Hash *= 1099511628211ULL;
+    }
+    return Hash == 0 ? 1 : Hash;
+}
+
+FName FNamePool::FindOrAdd(FStringView Text)
+{
+    if (Text.empty())
+    {
+        return FName(0);
+    }
+    const uint64 H = HashString(Text);
+    {
+        std::shared_lock Lock(Mutex);
+        if (Entries.find(H) != Entries.end())
+        {
+            return FName(H);
+        }
+    }
+    std::unique_lock Lock(Mutex);
+    Entries.emplace(H, FString(Text));
+    return FName(H);
+}
+
+FString FNamePool::Resolve(FName Name) const
+{
+    if (Name.IsNone())
+    {
+        return "None";
+    }
+    std::shared_lock Lock(Mutex);
+    const auto It = Entries.find(Name.Hash);
+    return (It != Entries.end()) ? It->second : "<InvalidFName>";
+}
+
+// FLogSystem
+void FLogSystem::SetMinVerbosity(ELogVerbosity InMinVerbosity)
+{
+    GMinVerbosity.store(static_cast<uint8>(InMinVerbosity), std::memory_order_relaxed);
+}
+
+void FLogSystem::LogMessage(const FLogCategoryBase& Category, ELogVerbosity Verbosity, const char* Format, ...)
+{
+    if (static_cast<uint8>(Verbosity) < GMinVerbosity.load(std::memory_order_relaxed))
+    {
+        return;
+    }
+
+    char Buffer[2048];
+    va_list Args;
+    va_start(Args, Format);
+    std::vsnprintf(Buffer, sizeof(Buffer), Format, Args);
+    va_end(Args);
+
+    const auto Now = std::chrono::system_clock::now();
+    const auto TimeT = std::chrono::system_clock::to_time_t(Now);
+    const auto Ms = std::chrono::duration_cast<std::chrono::milliseconds>(Now.time_since_epoch()) % 1000;
+    std::tm LocalTm{};
+    localtime_s(&LocalTm, &TimeT);
+
+    FILE* Out = (Verbosity >= ELogVerbosity::Error) ? stderr : stdout;
+    std::lock_guard Lock(GLogMutex);
+    std::fprintf(Out, "[%02d:%02d:%02d.%03d][%s][%s][%s] %s\n",
+        LocalTm.tm_hour, LocalTm.tm_min, LocalTm.tm_sec, static_cast<int>(Ms.count()),
+        GetCurrentThreadName(), Category.CategoryName, VerbosityToString(Verbosity), Buffer);
+    std::fflush(Out);
+
+    if (Verbosity == ELogVerbosity::Fatal)
+    {
+        std::abort();
+    }
+}
