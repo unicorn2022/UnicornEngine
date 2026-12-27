@@ -1,0 +1,23 @@
+newmtl Mat_Floor
+Kd 0.62 0.64 0.68
+Ka 0.0 0.0 0.0
+Ks 0.2 0.2 0.2
+Ns 40.0
+
+newmtl Mat_Pillar
+Kd 0.85 0.78 0.66
+Ka 0.0 0.0 0.0
+Ks 0.15 0.15 0.15
+Ns 20.0
+
+newmtl Mat_Accent
+Kd 0.32 0.56 0.92
+Ka 0.0 0.0 0.0
+Ks 0.8 0.8 0.8
+Ns 120.0
+
+newmtl Mat_Gold
+Kd 0.95 0.76 0.28
+Ka 0.0 0.0 0.0
+Ks 0.95 0.95 0.95
+Ns 180.0

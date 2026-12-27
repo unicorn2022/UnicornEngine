@@ -27,3 +27,4 @@
 ## 当前进度
 
 - ✅ **Milestone 1**：CMake 工程骨架、`Core` 模块（UE 左手 Z-Up 1cm 数学/日志/TaskGraph/中文本地化）、`RHI`、`VulkanRHI` 1.3、`RenderCore` 三线程与 DXC/Slang 双后端、旋转纹理立方体实测（Validation Errors = 0）
+- ✅ **Milestone 2**：`FRDGBuilder` 渲染依赖图（自动 Barrier、死 Pass 裁剪、瞬态显存池、固定阶段特效图与 `Default.ugraph`）、`AssetCore`（Assimp OBJ/FBX/glTF/Collada 导入、UE 左手 Z-Up 1cm 转换、meshoptimizer LOD/Meshlet、`.uasset` 二进制缓存）、`Renderer`（`ForwardVisibilityPass` + `StandardDeferredLightingPass` + `ToneMappingPass` ACES 延迟管线，30 帧冒烟实测 瞬态显存峰值 24.61 MB / Validation Errors = 0）

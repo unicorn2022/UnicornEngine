@@ -23,7 +23,7 @@ option(UNICORN_BUILD_TESTS "Build UnicornEngine unit tests" ON)
 option(UNICORN_ENABLE_VALIDATION "Enable Vulkan validation layers" ON)
 
 if(MSVC)
-    add_compile_options(/utf-8 /W3 /permissive- /Zc:__cplusplus /MP)
+    add_compile_options(/MP)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 endif()
 
@@ -38,6 +38,17 @@ include(UnicornBuildHelpers)
 # Locate Vulkan SDK (bundled with Volk, VMA, GLM, SDL2, DXC, SPIRV-Cross)
 unicorn_setup_vulkan_sdk()
 
+# Third-party dependencies (Assimp, meshoptimizer, stb)
+if(EXISTS "${CMAKE_SOURCE_DIR}/cmake/ThirdParty.cmake")
+    include(ThirdParty)
+    unicorn_setup_third_party()
+endif()
+
+# Strict UnicornEngine compiler flags (applied after third-party to avoid /utf-8 vs /source-charset:utf-8 conflict)
+if(MSVC)
+    add_compile_options(/utf-8 /W3 /permissive- /Zc:__cplusplus)
+endif()
+
 # Core runtime modules
 add_subdirectory(Source/Runtime/Core)
 
@@ -49,6 +60,12 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Runtime/VulkanRHI/CMakeLists.txt")
 endif()
 if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Runtime/RenderCore/CMakeLists.txt")
     add_subdirectory(Source/Runtime/RenderCore)
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Runtime/AssetCore/CMakeLists.txt")
+    add_subdirectory(Source/Runtime/AssetCore)
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Runtime/Renderer/CMakeLists.txt")
+    add_subdirectory(Source/Runtime/Renderer)
 endif()
 
 # Programs

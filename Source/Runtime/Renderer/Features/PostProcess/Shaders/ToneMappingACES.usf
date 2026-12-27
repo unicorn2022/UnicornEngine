@@ -1,0 +1,47 @@
+// ============================================================================
+// ACES Filmic Tone Mapping Pass
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FToneMapPC
+{
+    uint HDRTexIdx;
+    uint SamplerIdx;
+    float Exposure;
+    float Padding;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FToneMapPC> PC;
+
+struct FVSOutput
+{
+    float4 Position : SV_POSITION;
+    [[vk::location(0)]] float2 UV : TEXCOORD0;
+};
+
+FVSOutput MainVS(uint VertexID : SV_VertexID)
+{
+    FVSOutput Out;
+    GenerateFullscreenTriangle(VertexID, Out.Position, Out.UV);
+    return Out;
+}
+
+// Narkowicz 2015 ACES Filmic Tone Mapping curve
+float3 ACESFilm(float3 X)
+{
+    const float A = 2.51;
+    const float B = 0.03;
+    const float C = 2.43;
+    const float D = 0.59;
+    const float E = 0.14;
+    return saturate((X * (A * X + B)) / (X * (C * X + D) + E));
+}
+
+float4 MainPS(FVSOutput Input) : SV_TARGET
+{
+    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    float3 HDR = BindlessTextures[NonUniformResourceIndex(PC.HDRTexIdx)].Sample(S, Input.UV).rgb * PC.Exposure;
+    // Output stays linear because Swapchain is B8G8R8A8_SRGB (hardware linear->sRGB encode)
+    return float4(ACESFilm(HDR), 1.0);
+}

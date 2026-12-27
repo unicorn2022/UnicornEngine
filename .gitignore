@@ -2,6 +2,8 @@
 build/
 out/
 Intermediate/
+ThirdParty/
+Content/Cooked/
 .vs/
 CMakeUserPresets.json
 

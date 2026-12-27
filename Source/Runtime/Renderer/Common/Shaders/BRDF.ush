@@ -1,0 +1,59 @@
+// ============================================================================
+// UnicornEngine PBR BRDF (Cook-Torrance GGX)
+// ============================================================================
+#ifndef UNICORN_BRDF_USH
+#define UNICORN_BRDF_USH
+
+#include "/Engine/Common/Common.ush"
+
+float DistributionGGX(float NdotH, float Roughness)
+{
+    float A = Roughness * Roughness;
+    float A2 = A * A;
+    float Denom = (NdotH * NdotH * (A2 - 1.0) + 1.0);
+    return A2 / max(PI * Denom * Denom, 1e-6);
+}
+
+float GeometrySchlickGGX(float NdotV, float Roughness)
+{
+    float R = Roughness + 1.0;
+    float K = (R * R) * 0.125;
+    return NdotV / max(NdotV * (1.0 - K) + K, 1e-6);
+}
+
+float GeometrySmith(float NdotV, float NdotL, float Roughness)
+{
+    return GeometrySchlickGGX(NdotV, Roughness) * GeometrySchlickGGX(NdotL, Roughness);
+}
+
+float3 FresnelSchlick(float CosTheta, float3 F0)
+{
+    return F0 + (1.0 - F0) * pow(saturate(1.0 - CosTheta), 5.0);
+}
+
+float3 EvaluateDirectPBR(
+    float3 N, float3 V, float3 L,
+    float3 BaseColor, float Metallic, float Roughness,
+    float3 LightRadiance)
+{
+    float NdotL = max(dot(N, L), 0.0);
+    if (NdotL <= 0.0) return float3(0.0, 0.0, 0.0);
+
+    float NdotV = max(dot(N, V), 1e-4);
+    float3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float HdotV = max(dot(H, V), 0.0);
+
+    float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+    float D = DistributionGGX(NdotH, max(Roughness, 0.05));
+    float G = GeometrySmith(NdotV, NdotL, max(Roughness, 0.05));
+    float3 F = FresnelSchlick(HdotV, F0);
+
+    float3 Specular = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    float3 KD = (1.0 - F) * (1.0 - Metallic);
+    float3 Diffuse = KD * BaseColor / PI;
+
+    return (Diffuse + Specular) * LightRadiance * NdotL;
+}
+
+#endif

@@ -1,0 +1,52 @@
+// ============================================================================
+// UnicornEngine Renderer Common Shader Utilities (HLSL & Slang compatible)
+// ============================================================================
+#ifndef UNICORN_RENDERER_COMMON_USH
+#define UNICORN_RENDERER_COMMON_USH
+
+#include "/RenderCore/Common/Platform.ush"
+
+static const float PI = 3.14159265359;
+
+// Octahedron normal encoding / decoding (maps unit sphere <-> [0,1]^2)
+float2 OctWrap(float2 V)
+{
+    return (1.0 - abs(V.yx)) * float2(V.x >= 0.0 ? 1.0 : -1.0, V.y >= 0.0 ? 1.0 : -1.0);
+}
+
+float2 EncodeOctNormal(float3 N)
+{
+    N /= (abs(N.x) + abs(N.y) + abs(N.z) + 1e-6);
+    if (N.z < 0.0)
+    {
+        N.xy = OctWrap(N.xy);
+    }
+    return N.xy * 0.5 + 0.5;
+}
+
+float3 DecodeOctNormal(float2 Enc)
+{
+    float2 F = Enc * 2.0 - 1.0;
+    float3 N = float3(F.x, F.y, 1.0 - abs(F.x) - abs(F.y));
+    float T = saturate(-N.z);
+    N.xy += float2(N.x >= 0.0 ? -T : T, N.y >= 0.0 ? -T : T);
+    return normalize(N);
+}
+
+// Reconstruct world-space position from UV [0,1]^2 and Reversed-Z depth
+float3 ReconstructWorldPos(float2 UV, float Depth, float4x4 InvViewProj)
+{
+    float2 NdcXY = UV * 2.0 - 1.0;
+    float4 Clip = float4(NdcXY.x, NdcXY.y, Depth, 1.0);
+    float4 World = mul(InvViewProj, Clip);
+    return World.xyz / max(World.w, 1e-6);
+}
+
+// Fullscreen triangle vertex helper (3 vertices, no VB)
+void GenerateFullscreenTriangle(uint VertexID, out float4 OutPos, out float2 OutUV)
+{
+    OutUV = float2((VertexID << 1) & 2, VertexID & 2);
+    OutPos = float4(OutUV * 2.0 - 1.0, 0.0, 1.0);
+}
+
+#endif

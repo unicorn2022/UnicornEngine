@@ -5,3 +5,7 @@ add_test(NAME CoreTests COMMAND CoreTests)
 add_executable(RDGTests RDGTests.cpp)
 target_link_libraries(RDGTests PRIVATE Unicorn::RenderCore)
 add_test(NAME RDGTests COMMAND RDGTests)
+
+add_executable(AssetTests AssetTests.cpp)
+target_link_libraries(AssetTests PRIVATE Unicorn::AssetCore)
+add_test(NAME AssetTests COMMAND AssetTests)

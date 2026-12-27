@@ -1,0 +1,70 @@
+// ============================================================================
+// Forward Visibility Stage -> Standardized G-Buffer Base Pass
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FGBufferPushConstants
+{
+    float4x4 MVP;
+    float4 BaseColor;
+    float3 NormalRow0;
+    float Metallic;
+    float3 NormalRow1;
+    float Roughness;
+    float3 NormalRow2;
+    float ShadingModelId;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FGBufferPushConstants> PC;
+
+struct FVSInput
+{
+    [[vk::location(0)]] float3 Position : POSITION;
+    [[vk::location(1)]] float3 Normal   : NORMAL;
+    [[vk::location(3)]] float2 UV       : TEXCOORD0;
+};
+
+struct FVSOutput
+{
+    float4 Position    : SV_POSITION;
+    [[vk::location(0)]] float3 WorldNormal : NORMAL;
+    [[vk::location(1)]] float2 UV          : TEXCOORD0;
+};
+
+struct FGBufferOutput
+{
+    float4 GBufferA     : SV_TARGET0; // BaseColor.rgb + Metallic
+    float4 GBufferB     : SV_TARGET1; // OctNormal.xy + Roughness + Specular
+    float4 GBufferC     : SV_TARGET2; // AO + ShadingModelID + CustomData
+    float2 MotionVector : SV_TARGET3;
+};
+
+FVSOutput MainVS(FVSInput Input)
+{
+    FVSOutput Out;
+    Out.Position = mul(PC.MVP, float4(Input.Position, 1.0));
+    float3 WN = float3(
+        dot(PC.NormalRow0, Input.Normal),
+        dot(PC.NormalRow1, Input.Normal),
+        dot(PC.NormalRow2, Input.Normal)
+    );
+    Out.WorldNormal = normalize(WN);
+    Out.UV = Input.UV;
+    return Out;
+}
+
+FGBufferOutput MainPS(FVSOutput Input)
+{
+    FGBufferOutput Out;
+    // Subtle procedural tile modulation so geometric surfaces read clearly even without albedo textures
+    float2 Grid = abs(frac(Input.UV * 2.0 - 0.5) - 0.5) / max(fwidth(Input.UV * 2.0), 1e-4);
+    float GridLine = 1.0 - min(min(Grid.x, Grid.y), 1.0);
+    float3 Albedo = PC.BaseColor.rgb * lerp(1.0, 0.86, GridLine * 0.65);
+
+    Out.GBufferA = float4(Albedo, PC.Metallic);
+    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.Roughness, 0.5);
+    Out.GBufferC = float4(1.0, PC.ShadingModelId, 0.0, 0.0);
+    Out.MotionVector = float2(0.0, 0.0);
+    return Out;
+}
