@@ -8,10 +8,11 @@
     "Shadow":               { "Impl": "CascadedShadowPass",            "Pos": [560, 60] },
     "DeferredLighting":     { "Impl": "ClusteredDeferredLightingPass", "Pos": [830, 130] },
     "GlobalIllumination":   { "Impl": "HybridGIPass",                  "Pos": [830, 340] },
-    "LightingComposite":    { "Impl": "LightingCompositePass",         "Pos": [1110, 190] },
-    "SkyAndCloud":          { "Impl": "SkyAndCloudPass",               "Pos": [1360, 140] },
-    "Translucency":         { "Impl": "TranslucencyPass",              "Pos": [1360, 290] },
-    "ParticleAndBillboard": { "Impl": "ParticleAndBillboardPass",      "Pos": [1360, 440] },
-    "PostProcess":          { "Impl": "ToneMappingPass",               "Pos": [1620, 200] }
+    "GIDenoiser":           { "Impl": "SVGFDenoiserPass",              "Pos": [1100, 340] },
+    "LightingComposite":    { "Impl": "LightingCompositePass",         "Pos": [1370, 190] },
+    "SkyAndCloud":          { "Impl": "SkyAndCloudPass",               "Pos": [1620, 140] },
+    "Translucency":         { "Impl": "TranslucencyPass",              "Pos": [1620, 290] },
+    "ParticleAndBillboard": { "Impl": "ParticleAndBillboardPass",      "Pos": [1620, 440] },
+    "PostProcess":          { "Impl": "ToneMappingPass",               "Pos": [1880, 200] }
   }
 }

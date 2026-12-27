@@ -1,0 +1,88 @@
+// ============================================================================
+// Pure Spatial Joint Bilateral Filter (5x5 Depth + Normal + Luminance)
+// Zero temporal ghosting; ideal for fast camera/object motion comparison.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FBilateralPC
+{
+    uint ViewBufIdx;
+    uint SrcRadIdx;
+    uint DepthIdx;
+    uint GBufferBIdx;
+    uint NearestSamplerIdx;
+    uint OutRadUavIdx;
+    uint StepSize;
+    uint Pad;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FBilateralPC> PC;
+
+float Luminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    uint HalfW = ViewBuf.Load(0u);
+    uint HalfH = ViewBuf.Load(4u);
+    float NearZ = asfloat(ViewBuf.Load(8u));
+    if (DTid.x >= HalfW || DTid.y >= HalfH) return;
+
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+    Texture2D SrcTex   = BindlessTextures[NonUniformResourceIndex(PC.SrcRadIdx)];
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
+    Texture2D GBBTex   = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)];
+    RWTexture2D<float4> OutTex = BindlessStorageImages[NonUniformResourceIndex(PC.OutRadUavIdx)];
+
+    int2 Center = int2(DTid.xy);
+    float2 InvHalf = 1.0 / float2(float(HalfW), float(HalfH));
+    float2 CUV = (float2(Center) + 0.5) * InvHalf;
+
+    float CD = DepthTex.SampleLevel(NearSamp, CUV, 0).r;
+    if (CD <= 1e-6)
+    {
+        OutTex[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float CenterLin = NearZ / max(CD, 1e-6);
+    float3 CenterN  = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, CUV, 0).xy);
+    float4 CenterRad = SrcTex.Load(int3(Center, 0));
+    float CenterLum  = Luminance(CenterRad.rgb);
+
+    int Step = int(PC.StepSize);
+    float4 Sum = float4(0.0, 0.0, 0.0, 0.0);
+    float WSum = 0.0;
+
+    for (int dy = -2; dy <= 2; ++dy)
+    {
+        for (int dx = -2; dx <= 2; ++dx)
+        {
+            int2 Coord = clamp(Center + int2(dx, dy) * Step, int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
+            float2 SUV = (float2(Coord) + 0.5) * InvHalf;
+            float SD = DepthTex.SampleLevel(NearSamp, SUV, 0).r;
+            if (SD <= 1e-6) continue;
+
+            float SLin = NearZ / max(SD, 1e-6);
+            float3 SN  = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, SUV, 0).xy);
+            float4 SRad = SrcTex.Load(int3(Coord, 0));
+
+            float DistSq = float(dx * dx + dy * dy);
+            float WSpat = exp(-DistSq / 4.5);
+            float WDepth = exp(-abs(SLin - CenterLin) / max(CenterLin * 0.08, 4.0));
+            float WNorm  = pow(max(dot(SN, CenterN), 0.0), 32.0);
+            float WLum   = exp(-abs(Luminance(SRad.rgb) - CenterLum) / max(CenterLum * 0.6 + 0.25, 0.25));
+            float W = WSpat * WDepth * WNorm * WLum;
+
+            Sum += SRad * W;
+            WSum += W;
+        }
+    }
+
+    OutTex[DTid.xy] = (WSum > 1e-5) ? (Sum / WSum) : CenterRad;
+}

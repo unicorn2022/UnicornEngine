@@ -15,6 +15,9 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !SSGIPass.Initialize(RHI) ||
         !DDGIPass.Initialize(RHI) ||
         !ReSTIRGIPass.Initialize(RHI) ||
+        !SVGFDenoiserPass.Initialize(RHI) ||
+        !ReLAXDenoiserPass.Initialize(RHI) ||
+        !BilateralDenoiserPass.Initialize(RHI) ||
         !LightingCompositePass.Initialize(RHI) ||
         !SkyAndCloudPass.Initialize(RHI) ||
         !TranslucencyPass.Initialize(RHI) ||
@@ -43,6 +46,8 @@ void FRenderPipeline::ResetHistoryResources()
 {
     SSGIPass.ResetHistoryResources();
     ReSTIRGIPass.ResetHistoryResources();
+    SVGFDenoiserPass.ResetHistoryResources();
+    ReLAXDenoiserPass.ResetHistoryResources();
     for (uint32 i = 0; i < 2; ++i)
     {
         CompositeHistory[i].reset();
@@ -92,6 +97,9 @@ void FRenderPipeline::Shutdown()
     TranslucencyPass.Shutdown();
     SkyAndCloudPass.Shutdown();
     LightingCompositePass.Shutdown();
+    BilateralDenoiserPass.Shutdown();
+    ReLAXDenoiserPass.Shutdown();
+    SVGFDenoiserPass.Shutdown();
     ReSTIRGIPass.Shutdown();
     DDGIPass.Shutdown();
     SSGIPass.Shutdown();
@@ -131,6 +139,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("Shadow",               LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  "CascadedShadowPass",           { "CascadedShadowPass" });
     AddStage("DeferredLighting",     LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
     AddStage("GlobalIllumination",   LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  "HybridGIPass",                  { "HybridGIPass", "SSGIPass", "DDGIPass", "ReSTIRGIPass" });
+    AddStage("GIDenoiser",           LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass" });
     AddStage("LightingComposite",    LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  "LightingCompositePass",         { "LightingCompositePass" });
     AddStage("SkyAndCloud",          LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",         LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  "TranslucencyPass",             { "TranslucencyPass" });
@@ -149,11 +158,12 @@ void FRenderPipeline::ResetDefaultGraph()
         { "Shadow",               { "CascadedShadowPass",            560.0f,  60.0f } },
         { "DeferredLighting",     { "ClusteredDeferredLightingPass", 830.0f, 130.0f } },
         { "GlobalIllumination",   { "HybridGIPass",                  830.0f, 340.0f } },
-        { "LightingComposite",    { "LightingCompositePass",        1110.0f, 190.0f } },
-        { "SkyAndCloud",          { "SkyAndCloudPass",              1360.0f, 140.0f } },
-        { "Translucency",         { "TranslucencyPass",             1360.0f, 290.0f } },
-        { "ParticleAndBillboard", { "ParticleAndBillboardPass",     1360.0f, 440.0f } },
-        { "PostProcess",          { "ToneMappingPass",              1620.0f, 200.0f } }
+        { "GIDenoiser",           { "SVGFDenoiserPass",             1100.0f, 340.0f } },
+        { "LightingComposite",    { "LightingCompositePass",        1370.0f, 190.0f } },
+        { "SkyAndCloud",          { "SkyAndCloudPass",              1620.0f, 140.0f } },
+        { "Translucency",         { "TranslucencyPass",             1620.0f, 290.0f } },
+        { "ParticleAndBillboard", { "ParticleAndBillboardPass",     1620.0f, 440.0f } },
+        { "PostProcess",          { "ToneMappingPass",              1880.0f, 200.0f } }
     };
 }
 
@@ -180,6 +190,9 @@ const FRenderPass* FRenderPipeline::GetPassByTypeName(const FString& StageId, co
     if (TypeName == "DDGIPass")                      return &DDGIPass;
     if (TypeName == "HybridGIPass")                  return &HybridGIPass;
     if (TypeName == "ReSTIRGIPass")                  return &ReSTIRGIPass;
+    if (TypeName == "SVGFDenoiserPass")              return &SVGFDenoiserPass;
+    if (TypeName == "ReLAXDenoiserPass")             return &ReLAXDenoiserPass;
+    if (TypeName == "BilateralDenoiserPass")         return &BilateralDenoiserPass;
     if (TypeName == "LightingCompositePass")         return &LightingCompositePass;
     if (TypeName == "SkyAndCloudPass")               return &SkyAndCloudPass;
     if (TypeName == "TranslucencyPass")              return &TranslucencyPass;
@@ -217,6 +230,7 @@ void FRenderPipeline::BuildFrame(
     const FString ShdImpl   = GraphAsset.GetStageImpl("Shadow", "CascadedShadowPass");
     const FString LitImpl   = GraphAsset.GetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
     const FString GIImpl    = GraphAsset.GetStageImpl("GlobalIllumination", "HybridGIPass");
+    const FString DenoiseImpl = GraphAsset.GetStageImpl("GIDenoiser", "SVGFDenoiserPass");
     const FString CompImpl  = GraphAsset.GetStageImpl("LightingComposite", "LightingCompositePass");
     const FString SkyImpl   = GraphAsset.GetStageImpl("SkyAndCloud", "SkyAndCloudPass");
     const FString TransImpl = GraphAsset.GetStageImpl("Translucency", "TranslucencyPass");
@@ -306,11 +320,27 @@ void FRenderPipeline::BuildFrame(
     FRDGTextureHandle SSGIHandle;
     if (bUseSSGI)
     {
-        SSGIHandle = SSGIPass.AddToRDG(Builder, GBuffer, HiZHandle, PrevCompositeH, View, FrameIndex);
+        SSGIHandle = SSGIPass.AddToRDG(Builder, GBuffer, HiZHandle, PrevCompositeH, View, FrameIndex, /*bRunInternalDenoise=*/false);
     }
     else if (bUseReSTIR)
     {
-        SSGIHandle = ReSTIRGIPass.AddToRDG(Builder, GBuffer, HiZHandle, PrevCompositeH, View, FrameIndex);
+        SSGIHandle = ReSTIRGIPass.AddToRDG(Builder, GBuffer, HiZHandle, PrevCompositeH, View, FrameIndex, /*bRunInternalDenoise=*/false);
+    }
+
+    if (SSGIHandle.IsValid())
+    {
+        if (DenoiseImpl == "SVGFDenoiserPass")
+        {
+            SSGIHandle = SVGFDenoiserPass.AddToRDG(Builder, GBuffer, SSGIHandle, View, FrameIndex);
+        }
+        else if (DenoiseImpl == "ReLAXDenoiserPass")
+        {
+            SSGIHandle = ReLAXDenoiserPass.AddToRDG(Builder, GBuffer, SSGIHandle, View, FrameIndex);
+        }
+        else if (DenoiseImpl == "BilateralDenoiserPass")
+        {
+            SSGIHandle = BilateralDenoiserPass.AddToRDG(Builder, GBuffer, SSGIHandle, View, FrameIndex);
+        }
     }
 
     FRDGTextureHandle DDGIHandle;
@@ -535,6 +565,28 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
                     RHI.GetPassGpuTimeMs("ReSTIRGI_Atrous_0") +
                     RHI.GetPassGpuTimeMs("ReSTIRGI_Atrous_1") +
                     RHI.GetPassGpuTimeMs("ReSTIRGI_Atrous_2");
+            }
+            else if (S.ImplTypeName == "SVGFDenoiserPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("SVGF_Temporal") +
+                    RHI.GetPassGpuTimeMs("SVGF_Atrous_0") +
+                    RHI.GetPassGpuTimeMs("SVGF_Atrous_1") +
+                    RHI.GetPassGpuTimeMs("SVGF_Atrous_2");
+            }
+            else if (S.ImplTypeName == "ReLAXDenoiserPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("ReLAX_Temporal") +
+                    RHI.GetPassGpuTimeMs("ReLAX_Atrous_0") +
+                    RHI.GetPassGpuTimeMs("ReLAX_Atrous_1") +
+                    RHI.GetPassGpuTimeMs("ReLAX_Atrous_2");
+            }
+            else if (S.ImplTypeName == "BilateralDenoiserPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("Bilateral_Pass0") +
+                    RHI.GetPassGpuTimeMs("Bilateral_Pass1");
             }
             else if (S.ImplTypeName == "LightingCompositePass")
             {

@@ -50,6 +50,7 @@ namespace
         if (StageId == "Shadow")              return IM_COL32(138, 104, 42, 255);
         if (StageId == "DeferredLighting")    return IM_COL32(168, 92, 48, 255);
         if (StageId == "GlobalIllumination")  return IM_COL32(44, 146, 128, 255);
+        if (StageId == "GIDenoiser")          return IM_COL32(64, 152, 168, 255);
         if (StageId == "LightingComposite")   return IM_COL32(72, 134, 88, 255);
         if (StageId == "SkyAndCloud")         return IM_COL32(58, 128, 198, 255);
         if (StageId == "Translucency")        return IM_COL32(52, 168, 178, 255);
@@ -308,7 +309,7 @@ void SRenderGraphEditor::Draw(
         return { Min, Max };
     };
 
-    // Fixed 11-stage topology edges (matches design doc Section 10.5)
+    // Fixed 12-stage topology edges
     static const FStageEdge GEdges[] = {
         { "SkeletalSkinning",   "Visibility",           false },
         { "SkeletalSkinning",   "Shadow",               false },
@@ -318,13 +319,14 @@ void SRenderGraphEditor::Draw(
         { "DeferredDecal",      "GlobalIllumination",   false },
         { "Shadow",             "GlobalIllumination",   false },
         { "DeferredLighting",   "LightingComposite",    false },
-        { "GlobalIllumination", "LightingComposite",    false },
+        { "GlobalIllumination", "GIDenoiser",           false },
+        { "GIDenoiser",         "LightingComposite",    false },
         { "LightingComposite",  "SkyAndCloud",          false },
         { "SkyAndCloud",        "Translucency",         false },
         { "Translucency",       "ParticleAndBillboard", false },
         { "ParticleAndBillboard","PostProcess",         false },
         { "DeferredLighting",   "Translucency",         true  },
-        { "GlobalIllumination", "Translucency",         true  },
+        { "GIDenoiser",         "Translucency",         true  },
         { "DeferredLighting",   "ParticleAndBillboard", true  }
     };
 

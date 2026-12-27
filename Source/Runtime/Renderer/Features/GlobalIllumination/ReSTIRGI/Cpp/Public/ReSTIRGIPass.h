@@ -22,7 +22,8 @@ public:
         FRDGTextureHandle HiZHandle,
         FRDGTextureHandle PrevSceneColorHDR,
         const FSceneView& View,
-        uint64 FrameIndex = 0);
+        uint64 FrameIndex = 0,
+        bool bRunInternalDenoise = false);
 
     float RayRadiusCm = 420.0f;
     float ThicknessCm = 55.0f;

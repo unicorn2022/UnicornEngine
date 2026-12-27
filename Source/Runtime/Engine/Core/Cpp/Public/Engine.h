@@ -17,7 +17,8 @@ struct FEngineInitParams
     FString ModelPath;
     FString VisibilityOverride; // "", "forward", "gpudriven"
     FString LightingOverride;   // "", "standard", "clustered"
-    FString GIOverride;         // "", "off", "ssgi", "ddgi", "hybrid"
+    FString GIOverride;         // "", "off", "ssgi", "ddgi", "hybrid", "restir"
+    FString DenoiserOverride;   // "", "off", "svgf", "relax", "bilateral"
     uint32 InstanceCount = 1;
     uint32 LightCount = 16;
     uint32 SmokeFrames = 0;

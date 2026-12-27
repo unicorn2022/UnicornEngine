@@ -1,0 +1,80 @@
+// ============================================================================
+// ReLAX-style Low-Variance Temporal EMA Accumulation (no harsh variance clamp)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FReLAXTemporalPC
+{
+    uint ViewBufIdx;
+    uint RawIdx;
+    uint MotionVecIdx;
+    uint DepthIdx;
+    uint GBufferBIdx;
+    uint PrevRadIdx;
+    uint PrevDepthNormIdx;
+    uint LinearSamplerIdx;
+    uint NearestSamplerIdx;
+    uint OutRadUavIdx;
+    uint OutDepthNormUavIdx;
+    uint bHasHistory;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReLAXTemporalPC> PC;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    uint HalfW = ViewBuf.Load(0u);
+    uint HalfH = ViewBuf.Load(4u);
+    if (DTid.x >= HalfW || DTid.y >= HalfH) return;
+
+    float NearZ = asfloat(ViewBuf.Load(8u));
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
+
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+    SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    Texture2D RawTex   = BindlessTextures[NonUniformResourceIndex(PC.RawIdx)];
+    Texture2D MVTex    = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)];
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
+    Texture2D GBBTex   = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)];
+
+    RWTexture2D<float4> OutRad = BindlessStorageImages[NonUniformResourceIndex(PC.OutRadUavIdx)];
+    RWTexture2D<float4> OutDN  = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthNormUavIdx)];
+
+    float Depth = DepthTex.SampleLevel(NearSamp, UV, 0).r;
+    float3 N = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, UV, 0).xy);
+    float LinearCm = (Depth > 1e-6) ? (NearZ / max(Depth, 1e-6)) : 0.0;
+    OutDN[DTid.xy] = float4(LinearCm, N.x, N.y, N.z);
+
+    float4 Curr = RawTex.Load(int3(DTid.xy, 0));
+    if (Depth <= 1e-6)
+    {
+        OutRad[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float4 OutColor = Curr;
+    if (PC.bHasHistory != 0u)
+    {
+        float2 MV = MVTex.SampleLevel(NearSamp, UV, 0).xy;
+        float2 PrevUV = UV - MV;
+        if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
+        {
+            Texture2D PrevDNTex  = BindlessTextures[NonUniformResourceIndex(PC.PrevDepthNormIdx)];
+            Texture2D PrevRadTex = BindlessTextures[NonUniformResourceIndex(PC.PrevRadIdx)];
+            float4 PrevDN = PrevDNTex.SampleLevel(NearSamp, PrevUV, 0);
+            float DepthDiff = abs(PrevDN.x - LinearCm) / max(LinearCm, 10.0);
+            if (PrevDN.x > 1e-4 && DepthDiff < 0.12 && dot(PrevDN.yzw, N) > 0.85)
+            {
+                float4 PrevRad = PrevRadTex.SampleLevel(LinSamp, PrevUV, 0);
+                // Smooth EMA prevents strobing on small high-intensity emissive lights
+                OutColor = lerp(PrevRad, Curr, 0.08);
+            }
+        }
+    }
+
+    OutRad[DTid.xy] = OutColor;
+}

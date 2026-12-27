@@ -266,7 +266,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     FRDGTextureHandle HiZHandle,
     FRDGTextureHandle PrevSceneColorHDR,
     const FSceneView& View,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    bool bRunInternalDenoise)
 {
     const uint32 FullW = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 FullH = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -448,7 +449,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         ResolveReads.push_back({ PrevFinalH, ERHIAccess::SRVCompute });
     }
     Builder.AddPass("ReSTIRGI_Resolve", ResolveReads, { { CurrFinalH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, GBuffer, CurrResBuf, CurrDNH, PrevDNH, PrevFinalH, CurrFinalH, bCanUseHist, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, GBuffer, CurrResBuf, CurrDNH, PrevDNH, PrevFinalH, CurrFinalH, bCanUseHist, bRunInternalDenoise, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(ResolvePSO);
@@ -457,17 +458,25 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.ViewBufIdx         = ActiveViewBuf->GetBindlessIndex();
         PC.ResBufIdx          = CurrResBuf->GetBindlessIndex();
         PC.CurrDNIdx          = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
-        PC.PrevDNIdx          = bCanUseHist ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : PC.CurrDNIdx;
+        PC.PrevDNIdx          = (bRunInternalDenoise && bCanUseHist) ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : PC.CurrDNIdx;
         PC.MotionVecIdx       = Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex();
-        PC.PrevFinalIdx       = bCanUseHist ? Ctx.GetTexture(PrevFinalH)->GetBindlessIndex() : PC.CurrDNIdx;
+        PC.PrevFinalIdx       = (bRunInternalDenoise && bCanUseHist) ? Ctx.GetTexture(PrevFinalH)->GetBindlessIndex() : PC.CurrDNIdx;
         PC.LinearSamplerIdx   = LinearClampSampler->GetBindlessIndex();
         PC.NearestSamplerIdx  = NearestClampSampler->GetBindlessIndex();
         PC.OutCurrFinalUavIdx = Ctx.GetTexture(CurrFinalH)->GetBindlessUAVIndex();
-        PC.bHasHistory        = bCanUseHist ? 1u : 0u;
+        PC.bHasHistory        = (bRunInternalDenoise && bCanUseHist) ? 1u : 0u;
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     });
+
+    HistoryReadIdx = CurrIdx;
+    bHasHistory = true;
+
+    if (!bRunInternalDenoise)
+    {
+        return CurrFinalH;
+    }
 
     // 5. 3-pass edge-avoiding A-Trous spatial denoise (step = 1, 2, 4)
     auto AddAtrous = [&](const char* Name, FRDGTextureHandle Src, FRDGTextureHandle Dst, uint32 Step)
@@ -492,8 +501,5 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     AddAtrous("ReSTIRGI_Atrous_0", CurrFinalH, DenoiseTmp, 1u);
     AddAtrous("ReSTIRGI_Atrous_1", DenoiseTmp, OutputTex,  2u);
     AddAtrous("ReSTIRGI_Atrous_2", OutputTex,  DenoiseTmp, 4u);
-
-    HistoryReadIdx = CurrIdx;
-    bHasHistory = true;
     return DenoiseTmp;
 }

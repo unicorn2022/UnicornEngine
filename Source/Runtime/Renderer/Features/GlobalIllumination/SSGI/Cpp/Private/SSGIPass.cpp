@@ -257,7 +257,8 @@ FRDGTextureHandle FSSGIPass::AddToRDG(
     FRDGTextureHandle HiZHandle,
     FRDGTextureHandle PrevSceneColorHDR,
     const FSceneView& View,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    bool bRunInternalDenoise)
 {
     const uint32 FullW = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 FullH = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -360,6 +361,12 @@ FRDGTextureHandle FSSGIPass::AddToRDG(
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1u);
     });
+
+    if (!bRunInternalDenoise)
+    {
+        ++FrameCounter;
+        return RawTex;
+    }
 
     // Pass 2: Temporal reprojection & variance clamping
     TArray<FRDGTextureUsage> TempReads = {

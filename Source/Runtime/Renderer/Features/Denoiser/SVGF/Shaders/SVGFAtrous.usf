@@ -1,0 +1,80 @@
+// ============================================================================
+// Standalone SVGF A-Trous Variance-Guided Wavelet Spatial Filter (3 passes)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FSVGFAtrousPC
+{
+    uint ViewBufIdx;
+    uint SrcRadIdx;
+    uint MomentsIdx;
+    uint DepthNormIdx;
+    uint OutRadUavIdx;
+    uint StepSize;
+    uint Pad0;
+    uint Pad1;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FSVGFAtrousPC> PC;
+
+float Luminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    uint HalfW = ViewBuf.Load(0u);
+    uint HalfH = ViewBuf.Load(4u);
+    if (DTid.x >= HalfW || DTid.y >= HalfH) return;
+
+    Texture2D SrcTex = BindlessTextures[NonUniformResourceIndex(PC.SrcRadIdx)];
+    Texture2D MomTex = BindlessTextures[NonUniformResourceIndex(PC.MomentsIdx)];
+    Texture2D DNTex  = BindlessTextures[NonUniformResourceIndex(PC.DepthNormIdx)];
+    RWTexture2D<float4> OutTex = BindlessStorageImages[NonUniformResourceIndex(PC.OutRadUavIdx)];
+
+    int2 Center = int2(DTid.xy);
+    float4 CenterRad = SrcTex.Load(int3(Center, 0));
+    float4 CenterDN  = DNTex.Load(int3(Center, 0));
+    if (CenterDN.x <= 1e-4)
+    {
+        OutTex[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float4 CenterMom = MomTex.Load(int3(Center, 0));
+    float Var = max(CenterMom.y - CenterMom.x * CenterMom.x, 0.0);
+    float PhiLum = max(sqrt(Var) * 4.0, 0.08);
+    float CenterLum = Luminance(CenterRad.rgb);
+
+    static const float Kernel[3] = { 1.0, 0.6667, 0.25 };
+    int Step = int(PC.StepSize);
+
+    float4 Sum = float4(0.0, 0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
+
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 Coord = clamp(Center + int2(dx, dy) * Step, int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
+            float4 SRad = SrcTex.Load(int3(Coord, 0));
+            float4 SDN  = DNTex.Load(int3(Coord, 0));
+            if (SDN.x <= 1e-4) continue;
+
+            float WDepth = exp(-abs(SDN.x - CenterDN.x) / max(CenterDN.x * 0.08, 4.0));
+            float WNorm  = pow(max(dot(SDN.yzw, CenterDN.yzw), 0.0), 32.0);
+            float WLum   = exp(-abs(Luminance(SRad.rgb) - CenterLum) / PhiLum);
+            float WKern  = Kernel[abs(dx)] * Kernel[abs(dy)];
+            float W = WKern * WDepth * WNorm * WLum;
+
+            Sum += SRad * W;
+            WeightSum += W;
+        }
+    }
+
+    OutTex[DTid.xy] = (WeightSum > 1e-5) ? (Sum / WeightSum) : CenterRad;
+}

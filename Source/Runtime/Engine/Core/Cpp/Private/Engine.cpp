@@ -285,6 +285,17 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         else
             Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "HybridGIPass");
     }
+    if (!InitParams.DenoiserOverride.empty())
+    {
+        if (InitParams.DenoiserOverride == "off")
+            Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "NullRenderPass");
+        else if (InitParams.DenoiserOverride == "relax")
+            Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "ReLAXDenoiserPass");
+        else if (InitParams.DenoiserOverride == "bilateral")
+            Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "BilateralDenoiserPass");
+        else
+            Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "SVGFDenoiserPass");
+    }
 
     if (InitParams.PointShadowCount > 0)
     {

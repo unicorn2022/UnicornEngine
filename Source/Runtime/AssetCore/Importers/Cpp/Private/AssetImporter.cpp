@@ -132,7 +132,6 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         aiProcess_GenSmoothNormals |
         aiProcess_CalcTangentSpace |
         aiProcess_JoinIdenticalVertices |
-        aiProcess_ImproveCacheLocality |
         aiProcess_FlipUVs;
 
     const aiScene* Scene = Importer.ReadFile(FilePath.c_str(), Flags);

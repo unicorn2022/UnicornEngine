@@ -16,6 +16,9 @@
 #include "DDGIPass.h"
 #include "HybridGIPass.h"
 #include "ReSTIRGIPass.h"
+#include "SVGFDenoiserPass.h"
+#include "ReLAXDenoiserPass.h"
+#include "BilateralDenoiserPass.h"
 #include "LightingCompositePass.h"
 #include "SkyAndCloudPass.h"
 #include "TranslucencyPass.h"
@@ -77,6 +80,9 @@ public:
     FDDGIPass DDGIPass;
     FHybridGIPass HybridGIPass;
     FReSTIRGIPass ReSTIRGIPass;
+    FSVGFDenoiserPass SVGFDenoiserPass;
+    FReLAXDenoiserPass ReLAXDenoiserPass;
+    FBilateralDenoiserPass BilateralDenoiserPass;
     FLightingCompositePass LightingCompositePass;
     FSkyAndCloudPass SkyAndCloudPass;
     FTranslucencyPass TranslucencyPass;
