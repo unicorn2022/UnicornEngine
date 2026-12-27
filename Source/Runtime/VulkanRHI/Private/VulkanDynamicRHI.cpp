@@ -391,7 +391,13 @@ FRHITextureRef FVulkanViewport::GetCurrentBackBuffer() const
 
 bool FVulkanViewport::AcquireNextImage(VkSemaphore SignalSemaphore, uint32& OutImageIndex)
 {
-    const VkResult Res = vkAcquireNextImageKHR(RHI->Device, Swapchain, UINT64_MAX, SignalSemaphore, VK_NULL_HANDLE, &OutImageIndex);
+    // Use 200ms timeout so window minimize/close never hangs the RHI thread forever
+    constexpr uint64 TimeoutNs = 200'000'000ULL;
+    const VkResult Res = vkAcquireNextImageKHR(RHI->Device, Swapchain, TimeoutNs, SignalSemaphore, VK_NULL_HANDLE, &OutImageIndex);
+    if (Res == VK_TIMEOUT || Res == VK_NOT_READY)
+    {
+        return false;
+    }
     if (Res == VK_ERROR_OUT_OF_DATE_KHR)
     {
         bNeedsResize.store(true, std::memory_order_release);
@@ -1401,6 +1407,7 @@ void FVulkanDynamicRHI::StopRHIThread()
         bStoppingRHI.store(true, std::memory_order_release);
     }
     JobCv.notify_all();
+    FlushCv.notify_all();
     RHIThread.join();
 }
 
@@ -1429,11 +1436,11 @@ void FVulkanDynamicRHI::RHIThreadLoop()
 
         ExecuteJob_RHIThread(Job);
 
-        if (InFlightJobs.fetch_sub(1, std::memory_order_acq_rel) == 1)
         {
             std::lock_guard Lock(JobMutex);
-            FlushCv.notify_all();
+            InFlightJobs.fetch_sub(1, std::memory_order_acq_rel);
         }
+        FlushCv.notify_all();
     }
     UNICORN_LOG(LogVulkanRHI, Display, "RHIThread 已安全退出");
 }
@@ -1449,9 +1456,19 @@ void FVulkanDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet
 
     if (bUseRHIThread)
     {
-        InFlightJobs.fetch_add(1, std::memory_order_acq_rel);
+        // Backpressure: cap in-flight jobs queued for RHIThread to GMaxFramesInFlight
+        // so RenderThread cannot run thousands of frames ahead of Swapchain Present.
         {
-            std::lock_guard Lock(JobMutex);
+            std::unique_lock Lock(JobMutex);
+            FlushCv.wait(Lock, [this]() {
+                return InFlightJobs.load(std::memory_order_acquire) < GMaxFramesInFlight ||
+                       bStoppingRHI.load(std::memory_order_acquire);
+            });
+            if (bStoppingRHI.load(std::memory_order_acquire))
+            {
+                return;
+            }
+            InFlightJobs.fetch_add(1, std::memory_order_acq_rel);
             JobQueue.push(std::move(Job));
         }
         JobCv.notify_one();

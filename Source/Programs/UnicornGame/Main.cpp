@@ -251,6 +251,18 @@ int main(int Argc, char** Argv)
             }
         }
 
+        if (!bRunning)
+        {
+            break;
+        }
+
+        // Skip rendering while window is minimized to prevent stall/swapchain errors
+        if ((SDL_GetWindowFlags(Window) & SDL_WINDOW_MINIMIZED) != 0)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            continue;
+        }
+
         const auto Now = std::chrono::steady_clock::now();
         const float TimeSec = std::chrono::duration<float>(Now - StartTime).count();
 
@@ -315,9 +327,11 @@ int main(int Argc, char** Argv)
     }
 
     // 7. Clean shutdown
+    const auto ShutdownStart = std::chrono::steady_clock::now();
     FRenderThread::Get().Stop();
     VulkanRHI.FlushRHIThread();
     VulkanRHI.WaitIdle();
+    const float ShutdownMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - ShutdownStart).count();
 
     const uint32 RTIdHash = FRenderThread::Get().GetThreadIdHash();
     const uint32 RHIIdHash = VulkanRHI.GetRHIThreadIdHash();
@@ -325,10 +339,11 @@ int main(int Argc, char** Argv)
     const uint64 ValErrors = VulkanRHI.GetValidationErrorCount();
 
     UNICORN_LOG(LogTemp, Display,
-        "三线程汇总 | GT=%u RT=%u RHI=%u | 独立三线程=%s | 已完成帧=%llu | ValidationErrors=%llu",
+        "三线程汇总 | GT=%u RT=%u RHI=%u | 独立三线程=%s | 已完成帧=%llu | 退出耗时=%.2f ms | ValidationErrors=%llu",
         GTIdHash, RTIdHash, RHIIdHash,
         (GTIdHash != RTIdHash && RTIdHash != RHIIdHash && GTIdHash != RHIIdHash) ? "YES" : "NO",
         static_cast<unsigned long long>(Completed),
+        ShutdownMs,
         static_cast<unsigned long long>(ValErrors));
 
     CubePSO.reset();

@@ -108,6 +108,18 @@ FString FNamePool::Resolve(FName Name) const
     return (It != Entries.end()) ? It->second : "<InvalidFName>";
 }
 
+namespace
+{
+    void EnsureConsoleUtf8()
+    {
+        static std::once_flag Once;
+        std::call_once(Once, []() {
+            SetConsoleOutputCP(CP_UTF8);
+            SetConsoleCP(CP_UTF8);
+        });
+    }
+}
+
 // FLogSystem
 void FLogSystem::SetMinVerbosity(ELogVerbosity InMinVerbosity)
 {
@@ -121,6 +133,8 @@ void FLogSystem::LogMessage(const FLogCategoryBase& Category, ELogVerbosity Verb
         return;
     }
 
+    EnsureConsoleUtf8();
+
     char Buffer[2048];
     va_list Args;
     va_start(Args, Format);
@@ -133,12 +147,40 @@ void FLogSystem::LogMessage(const FLogCategoryBase& Category, ELogVerbosity Verb
     std::tm LocalTm{};
     localtime_s(&LocalTm, &TimeT);
 
-    FILE* Out = (Verbosity >= ELogVerbosity::Error) ? stderr : stdout;
-    std::lock_guard Lock(GLogMutex);
-    std::fprintf(Out, "[%02d:%02d:%02d.%03d][%s][%s][%s] %s\n",
+    char FullLine[2304];
+    const int LineLen = std::snprintf(FullLine, sizeof(FullLine),
+        "[%02d:%02d:%02d.%03d][%s][%s][%s] %s\n",
         LocalTm.tm_hour, LocalTm.tm_min, LocalTm.tm_sec, static_cast<int>(Ms.count()),
         GetCurrentThreadName(), Category.CategoryName, VerbosityToString(Verbosity), Buffer);
-    std::fflush(Out);
+
+    if (LineLen > 0)
+    {
+        const size_t SafeLen = std::min(static_cast<size_t>(LineLen), sizeof(FullLine) - 1);
+        const bool bIsError = (Verbosity >= ELogVerbosity::Error);
+        HANDLE ConsoleHandle = GetStdHandle(bIsError ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+        DWORD ConsoleMode = 0;
+
+        std::lock_guard Lock(GLogMutex);
+        if (ConsoleHandle && ConsoleHandle != INVALID_HANDLE_VALUE && GetConsoleMode(ConsoleHandle, &ConsoleMode))
+        {
+            // Interactive Windows console: write UTF-16 directly to bypass legacy CP936/GBK quirks
+            const int WideLen = MultiByteToWideChar(CP_UTF8, 0, FullLine, static_cast<int>(SafeLen), nullptr, 0);
+            if (WideLen > 0)
+            {
+                std::wstring WideLine(static_cast<size_t>(WideLen), L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, FullLine, static_cast<int>(SafeLen), WideLine.data(), WideLen);
+                DWORD Written = 0;
+                WriteConsoleW(ConsoleHandle, WideLine.data(), static_cast<DWORD>(WideLine.size()), &Written, nullptr);
+            }
+        }
+        else
+        {
+            // Redirected pipe/file: emit raw UTF-8 bytes
+            FILE* Out = bIsError ? stderr : stdout;
+            std::fwrite(FullLine, 1, SafeLen, Out);
+            std::fflush(Out);
+        }
+    }
 
     if (Verbosity == ELogVerbosity::Fatal)
     {
