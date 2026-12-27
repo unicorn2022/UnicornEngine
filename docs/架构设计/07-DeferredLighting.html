@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>07 DeferredLighting 延迟光照 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>07 · DeferredLighting 延迟光照阶段（Standard / Clustered）</h1>
+      <p>读取 <code>GBufferA/B/C(HDR Emissive)</code> 与 <code>SceneDepth</code>，执行 Cook-Torrance GGX PBR 直接光着色与 CSM/点光源阴影，支持 <code>Standard</code> 与 <code>Clustered 16×9×24</code>（最多 1,024 动态点光源）切换。</p>
+      <div class="badges"><span class="badge blue">Clustered 16×9×24</span><span class="badge">Cook-Torrance PBR</span><span class="badge warn">≤ 1024 动态点光源</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：Standard vs Clustered 光源评估开销对比</h2>
+      <p>调节场景动态点光源数量，对比 <code>Standard</code>（逐光源全屏 Quad）与 <code>Clustered</code>（3,456 个 3D 视锥簇预剔除后单 Pass 着色）的计算量差异：</p>
+      <div class="demo-box">
+        <canvas id="clusterCanvas" width="840" height="230"></canvas>
+        <div class="controls">
+          <label>动态点光源数 <input type="range" id="lightCnt" min="1" max="1024" value="128" /></label>
+          <span class="stat-pill" id="clStat"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>具体实现思路</h2>
+      <ul>
+        <li><b>3D 簇划分缓存</b>：视口尺寸、NearZ、FarZ 变化时才调度 <code>ClusterBuildAABB.usf</code> 重建 <code>16×9×24 = 3456</code> 个视图空间 AABB。</li>
+        <li><b>对数 Z 切片</b>：<code>slice = floor(log(z / NearZ) / log(FarZ / NearZ) * 24)</code>，保证近景精度。</li>
+        <li><b>HDR Emissive 叠加</b>：直接从 <code>GBufferC.rgb</code> 读取材质自发光并叠加至 <code>SceneColorHDR</code>，无需额外 Pass 即可驱动 HDR Bloom 与 SSGI 反弹。</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/DeferredLighting/
+├── Standard/
+│   ├── Cpp/{Public,Private}/StandardDeferredLightingPass.*
+│   └── Shaders/StandardDeferredLighting.usf
+└── Clustered/
+    ├── Cpp/{Public,Private}/ClusteredDeferredLightingPass.*
+    └── Shaders/
+        ├── ClusterBuildAABB.usf
+        ├── ClusterLightCull.usf
+        └── ClusteredDeferredLighting.usf</pre>
+    </section>
+
+    <div class="page-nav"><a href="06-Shadows.html">← 06 Shadows</a><a href="08-GlobalIllumination.html">08 GlobalIllumination →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("clusterCanvas", 840, 230);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const lEl = document.getElementById("lightCnt");
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const L = +lEl.value;
+    const avgPerCluster = Math.min(L, Math.max(1, Math.round(Math.pow(L, 0.55) * 1.1)));
+    const maxW = w - 240;
+    const stdW = (L / 1024) * maxW;
+    const clW = (avgPerCluster / 1024) * maxW;
+
+    ctx.fillStyle = "#e6edf7"; ctx.font = "600 13px Microsoft YaHei, sans-serif";
+    ctx.fillText("Standard (逐像素/光源多遍累加)", 24, 70);
+    ctx.fillStyle = "#f06a6a"; ctx.beginPath(); ctx.roundRect(24, 82, Math.max(8, stdW), 32, 6); ctx.fill();
+    ctx.fillStyle = "#e6edf7"; ctx.font = "12px Consolas, monospace";
+    ctx.fillText(`${L} 次光照评估/像素`, 34 + stdW, 102);
+
+    ctx.fillStyle = "#e6edf7"; ctx.font = "600 13px Microsoft YaHei, sans-serif";
+    ctx.fillText("Clustered 16×9×24 (单 Pass 查表)", 24, 150);
+    ctx.fillStyle = "#3dd5b0"; ctx.beginPath(); ctx.roundRect(24, 162, Math.max(8, clW), 32, 6); ctx.fill();
+    ctx.fillStyle = "#e6edf7"; ctx.font = "12px Consolas, monospace";
+    ctx.fillText(`~${avgPerCluster} 次光照评估/像素 (估算)`, 34 + clW, 182);
+
+    document.getElementById("clStat").textContent = `估算加速比: ${(L / avgPerCluster).toFixed(1)}×`;
+  }
+  lEl.oninput = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

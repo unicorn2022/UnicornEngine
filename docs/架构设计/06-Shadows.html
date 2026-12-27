@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>06 Shadows 阴影阶段 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>06 · Shadows 阴影阶段（4 级 CSM + 点光源 360° 图集）</h1>
+      <p>方向光采用 <b>4 级联阴影贴图（CSM）</b> 共享 <code>4096×4096</code> 深度图集并做级联过渡混合；局部点光源支持独立阴影开关，按需动态分配 <code>2048×2048</code> 六面体 360° 阴影图集（最多 8 盏）。</p>
+      <div class="badges"><span class="badge blue">4 级 CSM · 4096</span><span class="badge">点光源 360° · 最多 8 盏</span><span class="badge warn">Texel Snap 防闪烁</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：CSM 对数/均匀混合级联分割（PSSM）</h2>
+      <p>调节 PSSM 权重因子 <code>λ</code>，观察 4 级级联切分距离如何平衡近景阴影锐度与远景覆盖范围：</p>
+      <div class="demo-box">
+        <canvas id="csmCanvas" width="840" height="220"></canvas>
+        <div class="controls">
+          <label>PSSM λ <input type="range" id="lambda" min="0" max="1" step="0.05" value="0.75" /></label>
+          <label>FarZ (m) <input type="range" id="farZ" min="40" max="200" value="120" /></label>
+          <span class="stat-pill" id="csmStat"></span>
+        </div>
+      </div>
+      <div class="formula">Split(i) = λ · Near · (Far/Near)^(i/4) + (1-λ) · (Near + (Far-Near)·i/4)</div>
+    </section>
+
+    <section class="card">
+      <h2>具体实现思路</h2>
+      <ul>
+        <li><b>Texel Snapping</b>：每级正交投影中心对齐到阴影贴图纹素网格，消除相机平移时的阴影边缘锯齿闪烁。</li>
+        <li><b>360° 点光源阴影图集</b>：每个开启阴影的点光源动态分配 <code>2048</code> 图集中的 6 个瓦片，Shader 采样时按主轴选择面并执行 9-tap PCF 软化。</li>
+        <li><b>空实现支持</b>：右键“阴影阶段”置空时 <code>SampleCSMShadow</code> 返回 <code>1.0</code>（无阴影直通）。</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/Shadows/
+├── Cpp/{Public,Private}/CascadedShadowPass.*
+└── Shaders/CSMDepth.usf              # 深度预通道 (支持方向光 CSM 与点光源 6 面)</pre>
+    </section>
+
+    <div class="page-nav"><a href="05-Visibility.html">← 05 Visibility</a><a href="07-DeferredLighting.html">07 DeferredLighting →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("csmCanvas", 840, 220);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const lEl = document.getElementById("lambda"), fEl = document.getElementById("farZ");
+  const cols = ["#4fa8ff", "#3dd5b0", "#f5b642", "#f06a6a"];
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const lam = +lEl.value, near = 0.5, far = +fEl.value;
+    const splits = [near];
+    for (let i = 1; i <= 4; i++) {
+      const logS = near * Math.pow(far / near, i / 4);
+      const uniS = near + (far - near) * (i / 4);
+      splits.push(lam * logS + (1 - lam) * uniS);
+    }
+    const barX = 40, barW = w - 80, barY = 76, barH = 54;
+    for (let i = 0; i < 4; i++) {
+      const x0 = barX + (splits[i] / far) * barW;
+      const x1 = barX + (splits[i+1] / far) * barW;
+      ctx.fillStyle = cols[i] + "aa"; ctx.strokeStyle = cols[i]; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.roundRect(x0, barY, Math.max(4, x1 - x0 - 2), barH, 6); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#090c12"; ctx.font = "700 12px Consolas, monospace";
+      if (x1 - x0 > 46) ctx.fillText(`C${i}`, x0 + 8, barY + 24);
+      ctx.fillStyle = "#e6edf7"; ctx.font = "11px Consolas, monospace";
+      ctx.fillText(`${splits[i+1].toFixed(1)}m`, Math.min(w - 50, x1 - 24), barY + barH + 22);
+    }
+    ctx.fillStyle = "#9aa7bd"; ctx.font = "12px Microsoft YaHei, sans-serif";
+    ctx.fillText("相机近裁剪面 → 远裁剪面（每级均分配 2048×2048 子瓦片，共 4096×4096 图集）", barX, 42);
+    document.getElementById("csmStat").textContent = `C0=${splits[1].toFixed(1)}m · C1=${splits[2].toFixed(1)}m · C2=${splits[3].toFixed(1)}m · C3=${splits[4].toFixed(1)}m`;
+  }
+  lEl.oninput = fEl.oninput = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>10 LightingComposite 光照合成 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>10 · LightingComposite 光照合成阶段</h1>
+      <p>合并延迟直接光照（<code>SceneColorHDR</code>）与经 <code>GIDenoiser</code> 降噪后的间接辐照度，并输出双缓冲 <code>CompositeHDR_History[2]</code> 供下一帧 GI 多次反弹使用。</p>
+      <div class="badges"><span class="badge blue">DirectHDR + Indirect GI</span><span class="badge">双缓冲历史反馈</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：5 种混合模式公式</h2>
+      <div class="demo-box">
+        <canvas id="compCanvas" width="840" height="200"></canvas>
+        <div class="controls">
+          <label>GI 强度 <input type="range" id="giInt" min="0" max="2.5" step="0.1" value="1.0" /></label>
+          <label>模式
+            <select id="bMode">
+              <option value="0">0 · Off (仅直接光)</option>
+              <option value="1">1 · SSGI (SkyFallback ↔ SSGI)</option>
+              <option value="2">2 · DDGI (Probe Irradiance)</option>
+              <option value="3" selected>3 · Hybrid (DDGI ↔ SSGI)</option>
+              <option value="4">4 · ReSTIR GI (无蓝天泄漏)</option>
+            </select>
+          </label>
+          <span class="stat-pill" id="compStat"></span>
+        </div>
+      </div>
+      <div class="formula">FinalHDR = DirectHDR.rgb + ((1 - Metallic) · BaseColor · AO) · IndirectIrr · GIIntensity</div>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/LightingComposite/
+├── Cpp/{Public,Private}/LightingCompositePass.*   # EGIBlendMode (0..4)
+└── Shaders/LightingComposite.usf                  # 读取 GBufferC.a 作为 AO</pre>
+    </section>
+
+    <div class="page-nav"><a href="09-GIDenoiser.html">← 09 GIDenoiser</a><a href="11-DeferredDecal.html">11 DeferredDecal →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("compCanvas", 840, 200);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const gEl = document.getElementById("giInt"), mEl = document.getElementById("bMode");
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const gi = +gEl.value, m = +mEl.value;
+    const direct = 0.55;
+    const ind = m === 0 ? 0 : (m === 1 ? 0.35 : (m === 2 ? 0.32 : (m === 3 ? 0.42 : 0.48)));
+    const tot = Math.min(1, direct + ind * gi);
+    const boxes = [
+      { label: "DirectHDR", val: direct, col: "#f5b642", x: 30 },
+      { label: "Indirect GI", val: Math.min(1, ind * gi), col: "#3dd5b0", x: 300 },
+      { label: "CompositeHDR", val: tot, col: "#4fa8ff", x: 570 }
+    ];
+    boxes.forEach(b => {
+      ctx.fillStyle = "#1c2432"; ctx.beginPath(); ctx.roundRect(b.x, 42, 230, 110, 10); ctx.fill();
+      ctx.fillStyle = b.col; ctx.globalAlpha = 0.15 + b.val * 0.85;
+      ctx.beginPath(); ctx.roundRect(b.x + 14, 56, 202, 58, 6); ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = "#e6edf7"; ctx.font = "600 13px Consolas, monospace";
+      ctx.fillText(`${b.label}: ${b.val.toFixed(2)}`, b.x + 16, 136);
+    });
+    ctx.fillStyle = "#9aa7bd"; ctx.font = "22px Consolas, monospace";
+    ctx.fillText("+", 273, 102); ctx.fillText("=", 543, 102);
+    document.getElementById("compStat").textContent = `BlendMode = ${m} · GIIntensity = ${gi.toFixed(1)}`;
+  }
+  gEl.oninput = mEl.onchange = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

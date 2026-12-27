@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>04 AssetCore 资产与 Meshlet · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>04 · AssetCore 资产导入与 Meshlet 烘焙</h1>
+      <p>统一封装 Assimp 多格式导入（OBJ/FBX/glTF/DAE，含 HDR Emissive 与贴图）、meshoptimizer LOD 与 Meshlet 簇展开，以及按模型粒度的 <code>.uasset v5</code> 场景私有缓存。</p>
+      <div class="badges"><span class="badge blue">Assimp</span><span class="badge">meshoptimizer</span><span class="badge warn">.uasset v5</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：Meshlet 簇划分与包围球/法线锥</h2>
+      <p>调节每个 Meshlet 的最大三角形上限（默认 <code>≤ 124</code> 三角形 / <code>≤ 64</code> 顶点），观察网格如何被切分为局部紧凑的 GPU 剔除簇：</p>
+      <div class="demo-box">
+        <canvas id="meshletCanvas" width="840" height="240"></canvas>
+        <div class="controls">
+          <label>簇大小（每簇单元数） <input type="range" id="clusterSz" min="2" max="12" value="5" /></label>
+          <label><input type="checkbox" id="showBounds" checked /> 显示包围球</label>
+          <span class="stat-pill" id="mlStat"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>具体实现思路：分模型 .uasset v5 缓存</h2>
+      <table>
+        <thead><tr><th>字段</th><th>大小/类型</th><th>用途</th></tr></thead>
+        <tbody>
+          <tr><td><code>Magic / Version</code></td><td><code>'UAST' / uint32 (5)</code></td><td>版本升级（如新增 Emissive）后自动失效旧缓存并重烘焙。</td></tr>
+          <tr><td><code>SourceHash / OptionsHash</code></td><td><code>uint64 × 2</code></td><td>同时哈希主模型文件与同名 <code>.mtl/.bin</code> 侧车文件。</td></tr>
+          <tr><td><code>Materials[]</code></td><td>含 <code>EmissiveColor[3]</code>、<code>EmissiveTexturePath</code></td><td>保留 HDR 自发光（如 CornellBox <code>Ke 17 12 4</code>）。</td></tr>
+          <tr><td><code>FMeshlet</code></td><td>精确 <code>64 B</code></td><td>包围球 + 法线锥 + 全局 <code>FirstDrawIndex</code> + <code>MaterialIndex</code>。</td></tr>
+          <tr><td>缓存路径分层</td><td><code>&lt;SceneDir&gt;/Cache/Assets/</code></td><td>场景私有隔离，<code>UnicornEngineScene</code> 的 <code>.gitignore</code> 已忽略。</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/AssetCore/
+├── AssetTypes/Cpp/      # UStaticMesh, UTexture2D, FMeshlet(64B), FMaterialAssetData
+├── Importers/Cpp/       # FAssimpImporter (坐标变换/PBR/Emissive/AlphaMask)
+├── MeshProcessing/Cpp/  # FMeshProcessor (meshoptimizer 顶点优化/LOD/Meshlet)
+└── AssetRegistry/Cpp/   # FAssetArchive (v5 二进制读写与哈希校验)</pre>
+    </section>
+
+    <div class="page-nav"><a href="03-RenderCore.html">← 03 RenderCore</a><a href="05-Visibility.html">05 Visibility →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("meshletCanvas", 840, 240);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const cols = 20, rows = 8;
+  const palette = ["#4fa8ff","#3dd5b0","#f5b642","#f06a6a","#a78bfa","#38bdf8","#fb923c","#34d399"];
+  const csEl = document.getElementById("clusterSz"), bdEl = document.getElementById("showBounds");
+
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const sz = +csEl.value;
+    const cw = 32, ch = 22, ox = 100, oy = 32;
+    const groups = new Map();
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const gx = Math.floor(c / sz), gy = Math.floor(r / Math.max(1, Math.round(sz * 0.6)));
+        const key = `${gx},${gy}`;
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push([c, r]);
+      }
+    }
+    let gi = 0;
+    for (const [, cells] of groups) {
+      const col = palette[gi++ % palette.length];
+      let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+      for (const [c, r] of cells) {
+        const x = ox + c * cw, y = oy + r * ch;
+        minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x + cw); maxY = Math.max(maxY, y + ch);
+        ctx.fillStyle = col + "44"; ctx.strokeStyle = col; ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x+cw, y); ctx.lineTo(x+cw, y+ch); ctx.closePath(); ctx.fill(); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x+cw, y+ch); ctx.lineTo(x, y+ch); ctx.closePath(); ctx.fill(); ctx.stroke();
+      }
+      if (bdEl.checked) {
+        const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+        const rad = Math.hypot(maxX - minX, maxY - minY) / 2 + 2;
+        ctx.strokeStyle = col + "aa"; ctx.setLineDash([4, 3]);
+        ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+    document.getElementById("mlStat").textContent = `总三角形: ${cols*rows*2} · Meshlet 簇数: ${groups.size}`;
+  }
+  csEl.oninput = bdEl.onchange = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

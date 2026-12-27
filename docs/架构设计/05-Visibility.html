@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>05 Visibility 可见性阶段 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>05 · Visibility 可见性阶段（Forward / GPU-Driven）</h1>
+      <p>提供两种可热切换的实现：传统 <code>ForwardVisibilityPass</code>（CPU 视锥 + 直接写 G-Buffer）与 <code>GPUDrivenVisibilityPass</code>（Two-Pass Hi-Z Meshlet 遮挡剔除 + 紧凑 VisibilityBuffer + 解析重心插值 Resolve）。</p>
+      <div class="badges"><span class="badge blue">Two-Pass Hi-Z</span><span class="badge">VisibilityBuffer</span><span class="badge warn">GBufferC = HDR Emissive</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：Two-Pass Hi-Z Meshlet 遮挡剔除</h2>
+      <p>移动遮挡墙与相机视角，实时观察哪些 Meshlet 簇被 <b>视锥剔除</b>、<b>Hi-Z 遮挡剔除</b> 或 <b>保留绘制</b>：</p>
+      <div class="demo-box">
+        <canvas id="cullCanvas" width="840" height="260"></canvas>
+        <div class="controls">
+          <label>遮挡墙高度 <input type="range" id="wallH" min="20" max="150" value="95" /></label>
+          <label>视锥张角(°) <input type="range" id="fov" min="30" max="80" value="55" /></label>
+          <span class="stat-pill" id="cullStat"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>具体实现思路：统一 G-Buffer 布局</h2>
+      <table>
+        <thead><tr><th>目标纹理</th><th>像素格式</th><th>通道定义</th></tr></thead>
+        <tbody>
+          <tr><td><code>GBufferA</code></td><td><code>R8G8B8A8_UNORM</code></td><td><code>RGB</code> = BaseColor/Albedo，<code>A</code> = Metallic</td></tr>
+          <tr><td><code>GBufferB</code></td><td><code>R16G16B16A16_UNORM</code></td><td><code>RG</code> = 八面体法线，<code>B</code> = Roughness，<code>A</code> = Specular</td></tr>
+          <tr><td><code>GBufferC</code></td><td><code>R16G16B16A16_SFLOAT</code></td><td><code>RGB</code> = HDR Emissive 自发光，<code>A</code> = AO</td></tr>
+          <tr><td><code>MotionVector</code></td><td><code>R16G16_SFLOAT</code></td><td><code>RG</code> = 屏幕空间前后帧速度场（供时域 GI/降噪重投影）</td></tr>
+          <tr><td><code>SceneDepth</code></td><td><code>D32_SFLOAT</code></td><td>Reversed-Z 硬件深度缓冲（<code>Near=1, Far=0</code>）</td></tr>
+        </tbody>
+      </table>
+      <p><code>VisibilityResolve.usf</code> 使用 <b>齐次裁剪空间重心坐标</b> 计算插值与解析 UV 导数（<code>dUVdx / dUVdy</code>），即使三角形跨近裁剪面（<code>w ≤ 0</code>）也不会出现透视畸变，同时保留 Bindless 贴图各向异性过滤。</p>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/Visibility/
+├── Forward/
+│   ├── Cpp/{Public,Private}/ForwardVisibilityPass.*
+│   └── Shaders/GBufferBasePass.usf         # 128B PushConst (含 f16 打包 Emissive)
+└── GPUDriven/
+    ├── Cpp/{Public,Private}/GPUDrivenVisibilityPass.*
+    └── Shaders/
+        ├── InstanceCull.usf                # Phase1/Phase2 Two-Pass 剔除
+        ├── HiZBuild.usf                    # Mip0 + Downsample 最小深度金字塔
+        ├── VisibilityRaster.usf            # 仅写 R32_UINT (MeshletInstID + PrimID)
+        └── VisibilityResolve.usf           # 48B 材质读取与 G-Buffer 重建</pre>
+    </section>
+
+    <div class="page-nav"><a href="04-AssetCore.html">← 04 AssetCore</a><a href="06-Shadows.html">06 Shadows →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("cullCanvas", 840, 260);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const wallEl = document.getElementById("wallH"), fovEl = document.getElementById("fov");
+  const objs = [];
+  for (let i = 0; i < 18; i++) {
+    objs.push({ x: 320 + (i % 6) * 78, y: 40 + Math.floor(i / 6) * 82 + ((i % 2) * 14 - 7), r: 16 });
+  }
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const cam = { x: 80, y: h / 2 };
+    const halfFov = (+fovEl.value * Math.PI / 180) * 0.5;
+    const wallX = 270, wh = +wallEl.value;
+    const wallY0 = h / 2 - wh / 2, wallY1 = h / 2 + wh / 2;
+
+    // Frustum cone
+    ctx.fillStyle = "rgba(79,168,255,0.08)";
+    ctx.strokeStyle = "#4fa8ff"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(cam.x, cam.y);
+    ctx.lineTo(cam.x + 740, cam.y - Math.tan(halfFov) * 740);
+    ctx.lineTo(cam.x + 740, cam.y + Math.tan(halfFov) * 740);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+
+    // Shadow behind wall (Hi-Z occluded zone)
+    const sy0 = cam.y + (wallY0 - cam.y) * ((w - cam.x) / (wallX - cam.x));
+    const sy1 = cam.y + (wallY1 - cam.y) * ((w - cam.x) / (wallX - cam.x));
+    ctx.fillStyle = "rgba(245,182,66,0.12)";
+    ctx.beginPath(); ctx.moveTo(wallX, wallY0); ctx.lineTo(w, sy0); ctx.lineTo(w, sy1); ctx.lineTo(wallX, wallY1); ctx.closePath(); ctx.fill();
+
+    // Wall
+    ctx.fillStyle = "#64748b"; ctx.fillRect(wallX - 6, wallY0, 12, wh);
+    // Camera
+    ctx.fillStyle = "#e6edf7"; ctx.beginPath(); ctx.arc(cam.x, cam.y, 7, 0, Math.PI * 2); ctx.fill();
+
+    let vis = 0, frust = 0, occ = 0;
+    for (const o of objs) {
+      const ang = Math.abs(Math.atan2(o.y - cam.y, o.x - cam.x));
+      let st = "vis";
+      if (ang > halfFov) { st = "frust"; frust++; }
+      else {
+        const yAtWall = cam.y + (o.y - cam.y) * ((wallX - cam.x) / (o.x - cam.x));
+        if (o.x > wallX && yAtWall > wallY0 + 2 && yAtWall < wallY1 - 2) { st = "occ"; occ++; }
+        else vis++;
+      }
+      ctx.fillStyle = st === "vis" ? "#3dd5b0" : (st === "occ" ? "#f5b642" : "#475569");
+      ctx.beginPath(); ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#090c12"; ctx.font = "700 10px Consolas, monospace";
+      ctx.fillText(st === "vis" ? "DRAW" : (st === "occ" ? "HiZ" : "FR"), o.x - 11, o.y + 3);
+    }
+    document.getElementById("cullStat").textContent = `保留绘制: ${vis} · Hi-Z 遮挡剔除: ${occ} · 视锥剔除: ${frust}`;
+  }
+  wallEl.oninput = fovEl.oninput = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

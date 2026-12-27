@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>16 后处理 / Engine / 中文编辑器 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>16 · 后处理链（Bloom + ACES）、Engine 与中文编辑器</h1>
+      <p><b>ToneMappingPass</b> 完成 1/4 分辨率可分离 9-tap HDR Bloom 与 ACES 色调映射；<b>Engine</b> 管理 <code>.uscene</code> 序列化与双模式生命周期；<b>UnicornEditor</b> 提供全中文 ImGui Docking 界面、3D Gizmo、动画序列 Sequencer 与 Falcor 风格特效图编辑器。</p>
+      <div class="badges"><span class="badge blue">HDR Bloom + ACES</span><span class="badge">.uscene 场景存取</span><span class="badge warn">ImGui Docking + Gizmo</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：ACES Filmic 色调映射曲线</h2>
+      <p>调节曝光倍率，对比线性截断（Reinhard 简单映射）与 <b>ACES Filmic</b> 高光压缩曲线：</p>
+      <div class="demo-box">
+        <canvas id="acesCanvas" width="840" height="230"></canvas>
+        <div class="controls">
+          <label>曝光 Exposure <input type="range" id="exp" min="0.2" max="3.0" step="0.05" value="1.15" /></label>
+          <span class="stat-pill" id="acesStat"></span>
+        </div>
+      </div>
+      <div class="formula">ACES(x) = saturate((x·(2.51x + 0.03)) / (x·(2.43x + 0.59) + 0.14))</div>
+    </section>
+
+    <section class="card">
+      <h2>Engine 与编辑器核心模块</h2>
+      <table>
+        <thead><tr><th>模块</th><th>关键职责</th></tr></thead>
+        <tbody>
+          <tr><td><code>Engine/World/</code></td><td><code>UWorld</code>、13 类 <code>FSceneNode</code>、<code>FAnimationSequence</code>（<code>.useq</code>）、<code>SceneSerializer.cpp</code>（<code>.uscene</code> 存取）</td></tr>
+          <tr><td><code>Engine/Pipeline/</code></td><td><code>FRenderPipeline</code>（固定 12 阶段调度、热切换、GPU 剖析统计）</td></tr>
+          <tr><td><code>UnicornEditor/Panels/</code></td><td>场景大纲、属性检视器、3D Gizmo（W/E/R）、内存与 GPU 剖析器</td></tr>
+          <tr><td><code>UnicornEditor/Sequencer/</code></td><td>关键帧时间轴（线性/平滑/阶跃插值、拖拽改时、<code>K</code> 热键）</td></tr>
+          <tr><td><code>UnicornEditor/RenderGraphEditor/</code></td><td>右键热切换实现/置空、<code>Ctrl+悬停</code> 资源详情浮窗、输出引脚预览</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/
+├── Runtime/Renderer/Features/PostProcess/   # ToneMappingPass + Bloom.usf + ToneMappingACES.usf
+├── Runtime/Engine/                          # Core / World / Pipeline / PhysicsInterface
+├── Editor/UnicornEditor/                    # Core / Panels / Sequencer / RenderGraphEditor
+└── Programs/                                # UnicornGame / UnicornEditorApp</pre>
+    </section>
+
+    <div class="page-nav"><a href="15-SkeletalSkinning-Vegetation.html">← 15 骨骼蒙皮与植被</a><a href="index.html">返回 00 架构总览 →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("acesCanvas", 840, 230);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const eEl = document.getElementById("exp");
+  const aces = x => Math.max(0, Math.min(1, (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)));
+  const rein = x => x / (1 + x);
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const exp = +eEl.value;
+    const plot = (fn, col) => {
+      ctx.strokeStyle = col; ctx.lineWidth = 2.4; ctx.beginPath();
+      for (let i = 0; i <= 100; i++) {
+        const hdr = (i / 100) * 6.0;
+        const yv = fn(hdr * exp);
+        const x = 44 + (i / 100) * (w - 88), y = h - 32 - yv * (h - 60);
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    };
+    ctx.strokeStyle = "rgba(154,167,189,0.2)";
+    ctx.beginPath(); ctx.moveTo(44, h - 32); ctx.lineTo(w - 44, h - 32); ctx.stroke();
+    plot(rein, "#3dd5b0");
+    plot(aces, "#4fa8ff");
+    ctx.fillStyle = "#4fa8ff"; ctx.fillText("— ACES Filmic", 58, 30);
+    ctx.fillStyle = "#3dd5b0"; ctx.fillText("— Reinhard", 180, 30);
+    document.getElementById("acesStat").textContent = `Exposure=${exp.toFixed(2)} · ACES(1.0)=${aces(exp).toFixed(3)} · ACES(4.0)=${aces(4*exp).toFixed(3)}`;
+  }
+  eEl.oninput = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

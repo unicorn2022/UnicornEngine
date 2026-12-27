@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>03 RenderCore 三线程与 RDG · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>03 · RenderCore：三线程模型、RDG 与双语言 Shader 编译</h1>
+      <p>引擎的核心调度中枢：<code>GameThread / RenderThread / RHIThread</code> 流水线并行、<code>FRDGBuilder</code> 自动依赖屏障与死 Pass 裁剪，以及 HLSL/DXC + Slang 双前端磁盘缓存。</p>
+      <div class="badges"><span class="badge blue">GT / RT / RHI</span><span class="badge">FRDGBuilder</span><span class="badge warn">DXC + Slang</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：三线程流水线与帧槽位背压</h2>
+      <p>调节各线程单帧耗时，观察三线程重叠执行时的吞吐量（FPS）与帧槽位（<code>GMaxFramesInFlight = 2</code>）背压等待：</p>
+      <div class="demo-box">
+        <canvas id="pipeCanvas" width="840" height="230"></canvas>
+        <div class="controls">
+          <label>GT 耗时(ms) <input type="range" id="gtMs" min="2" max="16" value="5" /></label>
+          <label>RT 耗时(ms) <input type="range" id="rtMs" min="2" max="16" value="8" /></label>
+          <label>RHI 耗时(ms) <input type="range" id="rhiMs" min="2" max="16" value="6" /></label>
+          <span class="stat-pill" id="fpsPill"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>具体实现思路</h2>
+      <div class="grid-2">
+        <div>
+          <h3>1. FRDGBuilder 渲染依赖图</h3>
+          <ul>
+            <li><b>虚拟资源句柄</b>：<code>CreateTexture</code> 不立刻分配显存，仅登记描述符与读写状态。</li>
+            <li><b>死 Pass 裁剪</b>：从最终输出与 <code>QueueTextureExtraction</code> 反向 BFS，未被引用的 Pass 自动剔除（纯 SSBO 写入 Pass 需标 <code>bNeverCull=true</code>）。</li>
+            <li><b>自动 Barrier</b>：按每个资源的 <code>ERHIAccess</code> 状态转移自动插入 Vulkan Sync2 屏障。</li>
+            <li><b>跨帧瞬态池</b>：<code>FRDGTexturePool[GMaxFramesInFlight]</code> 按帧槽位隔离，杜绝两帧复用同一块显存导致闪烁。</li>
+          </ul>
+        </div>
+        <div>
+          <h3>2. HLSL/DXC + Slang 双语言 Shader 系统</h3>
+          <ul>
+            <li><b>虚拟路径挂载</b>：<code>/Engine/Common/</code>、<code>/Features/&lt;Name&gt;/</code> 自动映射到各特性 <code>Shaders/</code> 目录。</li>
+            <li><b>统一产物</b>：<code>.usf/.ush</code> 走 DXC，<code>.slang</code> 走 Slang 编译器，统一输出 SPIR-V 与反射元数据。</li>
+            <li><b>内容哈希缓存</b>：编译结果按源码 + 宏 + 依赖头哈希落盘至根目录 <code>cache/Shaders/</code>。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/RenderCore/
+├── RenderGraph/Cpp/      # FRDGBuilder, FRDGTexturePool, FRenderStageRegistry, Default.ugraph
+├── RenderingThread/Cpp/  # FRenderingThread, FRHIThread, 帧槽位命令队列与背压同步
+├── ShaderSystem/Cpp/     # FShaderCompilerManager (DXC + Slang 双后端与磁盘缓存)
+└── Common/Shaders/       # 公共数学/BRDF/八面体法线工具头文件</pre>
+    </section>
+
+    <div class="page-nav"><a href="02-RHI-VulkanRHI.html">← 02 RHI & VulkanRHI</a><a href="04-AssetCore.html">04 AssetCore →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("pipeCanvas", 840, 230);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const gtEl = document.getElementById("gtMs"), rtEl = document.getElementById("rtMs"), rhiEl = document.getElementById("rhiMs");
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const gt = +gtEl.value, rt = +rtEl.value, rhi = +rhiEl.value;
+    const period = Math.max(gt, rt, rhi);
+    const scale = Math.min(20, (w - 150) / (period * 5 + 8));
+    const lanes = [
+      { label: "GameThread", dur: gt, start: 0, col: "#3dd5b0" },
+      { label: "RenderThread", dur: rt, start: gt * 0.55, col: "#4fa8ff" },
+      { label: "RHIThread", dur: rhi, start: gt * 0.55 + rt * 0.55, col: "#a78bfa" }
+    ];
+    for (let li = 0; li < lanes.length; li++) {
+      const y = 42 + li * 56;
+      ctx.fillStyle = "#e6edf7"; ctx.font = "600 12px Consolas, monospace";
+      ctx.fillText(lanes[li].label, 16, y + 22);
+      for (let f = 0; f < 4; f++) {
+        const x = 130 + (lanes[li].start + f * period) * scale;
+        const bw = Math.max(12, lanes[li].dur * scale - 3);
+        ctx.fillStyle = lanes[li].col + (f % 2 === 0 ? "cc" : "88");
+        ctx.beginPath(); ctx.roundRect(x, y, bw, 34, 6); ctx.fill();
+        ctx.fillStyle = "#090c12"; ctx.font = "700 11px Consolas, monospace";
+        ctx.fillText(`F${f+1}`, x + 6, y + 21);
+      }
+    }
+    ctx.fillStyle = "#9aa7bd"; ctx.font = "11.5px Microsoft YaHei, sans-serif";
+    ctx.fillText(`流水线周期 = max(GT=${gt}, RT=${rt}, RHI=${rhi}) = ${period} ms（对比串行总耗时 ${gt+rt+rhi} ms）`, 130, 210);
+    document.getElementById("fpsPill").textContent = `理论吞吐: ${(1000 / period).toFixed(1)} FPS · 加速比 ${((gt+rt+rhi)/period).toFixed(2)}×`;
+  }
+  gtEl.oninput = rtEl.oninput = rhiEl.oninput = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

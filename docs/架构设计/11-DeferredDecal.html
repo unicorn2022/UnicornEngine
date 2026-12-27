@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>11 DeferredDecal 延迟贴花 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>11 · DeferredDecal 延迟贴花阶段</h1>
+      <p>利用 OBB 盒体屏幕空间投影，从 <code>SceneDepth</code> 重建像素世界坐标并反变换至贴花局部空间 <code>[-1,1]³</code>，就地覆写 <code>GBufferA/B</code>（支持纹章圆环 / 焦痕 / 科技网格 / 潮湿水渍）。</p>
+      <div class="badges"><span class="badge blue">OBB 深度投影</span><span class="badge">就地修改 GBufferA/B</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：OBB 贴花盒投影范围</h2>
+      <p>拖动贴花盒高度与旋转角度，观察哪些表面像素落在局部盒体 <code>|p_local| ≤ 1</code> 内并被成功着色：</p>
+      <div class="demo-box">
+        <canvas id="decalCanvas" width="840" height="220"></canvas>
+        <div class="controls">
+          <label>贴花位置 X <input type="range" id="dx" min="180" max="660" value="420" /></label>
+          <label>旋转角度(°) <input type="range" id="rot" min="-35" max="35" value="0" /></label>
+          <label>样式
+            <select id="style"><option>纹章圆环</option><option>焦痕陨坑</option><option>科技网格</option><option>潮湿水渍</option></select>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/DeferredDecal/
+├── Cpp/{Public,Private}/DeferredDecalPass.*
+└── Shaders/DeferredDecal.usf     # InvDecalMatrix 反变换投影与 Alpha 混合</pre>
+    </section>
+
+    <div class="page-nav"><a href="10-LightingComposite.html">← 10 LightingComposite</a><a href="12-SkyAndCloud.html">12 SkyAndCloud →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("decalCanvas", 840, 220);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const dxEl = document.getElementById("dx"), rEl = document.getElementById("rot"), stEl = document.getElementById("style");
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const dx = +dxEl.value, ang = +rEl.value * Math.PI / 180;
+    // Ground + bump
+    ctx.fillStyle = "#334155"; ctx.fillRect(40, 150, w - 80, 40);
+    ctx.fillRect(360, 118, 120, 32);
+    // OBB
+    ctx.save(); ctx.translate(dx, 130); ctx.rotate(ang);
+    ctx.fillStyle = "rgba(158,66,134,0.2)"; ctx.strokeStyle = "#d946ef"; ctx.lineWidth = 2;
+    ctx.fillRect(-85, -45, 170, 90); ctx.strokeRect(-85, -45, 170, 90);
+    ctx.fillStyle = "#f5d0fe"; ctx.font = "11px Consolas, monospace"; ctx.fillText("OBB Decal", -32, -52);
+    ctx.restore();
+    // Highlight projected strip
+    const col = stEl.selectedIndex === 0 ? "#f5b642" : (stEl.selectedIndex === 1 ? "#ef4444" : (stEl.selectedIndex === 2 ? "#38bdf8" : "#3dd5b0"));
+    ctx.fillStyle = col; ctx.fillRect(dx - 82, 148, 164, 5);
+    if (Math.abs(dx - 420) < 120) ctx.fillRect(Math.max(360, dx - 82), 116, Math.min(480, dx + 82) - Math.max(360, dx - 82), 5);
+  }
+  dxEl.oninput = rEl.oninput = stEl.onchange = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

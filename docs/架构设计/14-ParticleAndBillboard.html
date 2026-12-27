@@ -1,0 +1,86 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>14 ParticleAndBillboard 粒子与公告牌 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>14 · ParticleAndBillboard GPU 粒子与公告牌阶段</h1>
+      <p>Compute Shader 驱动持久化 GPU 粒子（<code>MaxParticles=2048</code>、<code>MaxEmitters=16</code>，标记 <code>bNeverCull=true</code>），并与独立程序化公告牌节点（光晕 / 光环信标 / 星芒）共享软粒子深度淡出。</p>
+      <div class="badges"><span class="badge blue">Compute 持久化粒子</span><span class="badge">软粒子深度淡出</span><span class="badge warn">3 种公告牌样式</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：实时粒子模拟与软淡出</h2>
+      <div class="demo-box">
+        <canvas id="partCanvas" width="840" height="230"></canvas>
+        <div class="controls">
+          <label>发射速度 <input type="range" id="spd" min="0.4" max="2.5" step="0.1" value="1.0" /></label>
+          <button type="button" id="pauseBtn">暂停/继续</button>
+          <span class="stat-pill">SoftFade: saturate((SceneDepth - ParticleDepth) / FadeCm)</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/ParticleAndBillboard/
+├── Cpp/{Public,Private}/ParticleAndBillboardPass.*
+└── Shaders/
+    ├── ParticleSimulate.usf      # Compute 更新位置/寿命/湍流
+    └── ParticleRender.usf        # 加法混合软粒子与程序化公告牌</pre>
+    </section>
+
+    <div class="page-nav"><a href="13-Translucency.html">← 13 Translucency</a><a href="15-SkeletalSkinning-Vegetation.html">15 骨骼蒙皮与植被 →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("partCanvas", 840, 230);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const spdEl = document.getElementById("spd");
+  let running = true;
+  document.getElementById("pauseBtn").onclick = () => { running = !running; };
+  const pts = Array.from({ length: 90 }, () => ({
+    x: w * 0.5 + (Math.random() - 0.5) * 240,
+    y: h * 0.85 + Math.random() * 20,
+    vx: (Math.random() - 0.5) * 0.8,
+    vy: -(0.7 + Math.random() * 1.4),
+    life: Math.random()
+  }));
+  function tick() {
+    if (running) {
+      const sp = +spdEl.value;
+      ctx.fillStyle = "rgba(9,12,18,0.28)"; ctx.fillRect(0, 0, w, h);
+      for (const p of pts) {
+        p.x += (p.vx + Math.sin(p.life * 8) * 0.35) * sp;
+        p.y += p.vy * sp;
+        p.life += 0.008 * sp;
+        if (p.life > 1 || p.y < 10) {
+          p.x = w * 0.5 + (Math.random() - 0.5) * 240; p.y = h - 22; p.life = 0;
+        }
+        const a = Math.sin(p.life * Math.PI);
+        ctx.fillStyle = p.life < 0.5 ? `rgba(255,165,65,${a})` : `rgba(180,220,255,${a})`;
+        ctx.beginPath(); ctx.arc(p.x, p.y, 2.2 + a * 3, 0, Math.PI * 2); ctx.fill();
+      }
+      // Billboard beacons
+      [[160, 110, "#38bdf8"], [680, 110, "#fde047"]].forEach(([bx, by, c]) => {
+        const g = ctx.createRadialGradient(bx, by, 2, bx, by, 38);
+        g.addColorStop(0, "#ffffff"); g.addColorStop(0.25, c); g.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = g; ctx.beginPath(); ctx.arc(bx, by, 38, 0, Math.PI * 2); ctx.fill();
+      });
+    }
+    requestAnimationFrame(tick);
+  }
+  tick();
+})();
+</script>
+</body>
+</html>

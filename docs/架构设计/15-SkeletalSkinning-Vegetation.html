@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>15 骨骼蒙皮与风场植被 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>15 · 骨骼蒙皮（SkeletalSkinning）与风场植被（Vegetation）</h1>
+      <p><b>骨骼蒙皮</b> 在 GPU Compute 阶段执行 4-Bone 线性混合蒙皮（LBS），输出蒙皮顶点缓冲供可见性与阴影复用；<b>风场植被</b> 使用 <code>UV.y</code> 作为根尖权重驱动双面蕨类簇随风摆动。</p>
+      <div class="badges"><span class="badge blue">4-Bone LBS Compute</span><span class="badge">UV.y 根尖风场摆动</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：风场摆动波形与骨骼层级运动</h2>
+      <div class="demo-box">
+        <canvas id="vegCanvas" width="840" height="220"></canvas>
+        <div class="controls">
+          <label>风力强度 <input type="range" id="windStr" min="0" max="30" value="14" /></label>
+          <label>风速频率 <input type="range" id="windSpd" min="0.5" max="4" step="0.1" value="1.8" /></label>
+        </div>
+      </div>
+      <div class="formula">Offset = sin(Time · WindSpeed + WorldPos.x · 0.02) · WindStrength · (UV.y)²</div>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/
+├── SkeletalSkinning/
+│   ├── Cpp/{Public,Private}/SkeletalSkinningPass.*
+│   └── Shaders/{SkinningCS,SkeletalGBuffer}.usf
+└── Vegetation/
+    ├── Cpp/{Public,Private}/VegetationPass.*
+    └── Shaders/VegetationGBuffer.usf</pre>
+    </section>
+
+    <div class="page-nav"><a href="14-ParticleAndBillboard.html">← 14 ParticleAndBillboard</a><a href="16-PostProcess-Engine-Editor.html">16 后处理 / Engine / 编辑器 →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("vegCanvas", 840, 220);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const wsEl = document.getElementById("windStr"), spEl = document.getElementById("windSpd");
+  let t = 0;
+  function tick() {
+    t += 0.016 * +spEl.value;
+    const str = +wsEl.value;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#1f2937"; ctx.fillRect(0, h - 26, w, 26);
+    for (let i = 0; i < 14; i++) {
+      const bx = 70 + i * 52, by = h - 26;
+      const sway = Math.sin(t + i * 0.55) * str;
+      ctx.strokeStyle = "#3dd5b0"; ctx.lineWidth = 4;
+      ctx.beginPath(); ctx.moveTo(bx, by);
+      ctx.quadraticCurveTo(bx + sway * 0.4, by - 55, bx + sway, by - 115 - (i % 3) * 14);
+      ctx.stroke();
+    }
+    requestAnimationFrame(tick);
+  }
+  tick();
+})();
+</script>
+</body>
+</html>

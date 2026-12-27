@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>12 SkyAndCloud 大气与体积云 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>12 · SkyAndCloud 大气散射与体积云阶段</h1>
+      <p>结合物理近似的 <b>Rayleigh / Mie 大气散射</b> 天空穹顶、<b>24 步 FBM 体积云光线步进</b>（高度层 1500m–4200m）以及指数高度空气透视雾，响应场景图中的 <code>SkyAtmosphere</code> 节点。</p>
+      <div class="badges"><span class="badge blue">Rayleigh + Mie</span><span class="badge">24 步 FBM 体积云</span><span class="badge warn">空气透视雾</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：太阳高度角与云层覆盖率</h2>
+      <div class="demo-box">
+        <canvas id="skyCanvas" width="840" height="240"></canvas>
+        <div class="controls">
+          <label>太阳高度角(°) <input type="range" id="sunAlt" min="-5" max="80" value="28" /></label>
+          <label>云层覆盖率 <input type="range" id="cov" min="0.1" max="0.9" step="0.05" value="0.48" /></label>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/SkyAndCloud/
+├── Cpp/{Public,Private}/SkyAndCloudPass.*
+└── Shaders/SkyAndCloud.usf     # Rayleigh/Mie 散射 + 24 步 FBM 云层 + 空气透视</pre>
+    </section>
+
+    <div class="page-nav"><a href="11-DeferredDecal.html">← 11 DeferredDecal</a><a href="13-Translucency.html">13 Translucency →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("skyCanvas", 840, 240);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const altEl = document.getElementById("sunAlt"), covEl = document.getElementById("cov");
+  function draw() {
+    const alt = +altEl.value, cov = +covEl.value;
+    const t = Math.max(0, Math.min(1, (alt + 5) / 85));
+    const g = ctx.createLinearGradient(0, 0, 0, h);
+    g.addColorStop(0, t < 0.35 ? "#1b2848" : "#1c4d8d");
+    g.addColorStop(0.75, t < 0.35 ? "#d97746" : "#6ca6df");
+    g.addColorStop(1, t < 0.35 ? "#f6b26b" : "#cfe4f8");
+    ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+    // Sun disc
+    const sx = w * 0.65, sy = h * (0.9 - t * 0.72);
+    const sg = ctx.createRadialGradient(sx, sy, 4, sx, sy, 90);
+    sg.addColorStop(0, "rgba(255,248,210,1)"); sg.addColorStop(0.3, "rgba(255,200,120,0.45)"); sg.addColorStop(1, "rgba(255,180,100,0)");
+    ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(sx, sy, 90, 0, Math.PI * 2); ctx.fill();
+    // Cloud puffs
+    const n = Math.round(cov * 24);
+    for (let i = 0; i < n; i++) {
+      const cx = (i * 137) % w, cy = 40 + ((i * 53) % 70);
+      const r = 24 + (i % 5) * 10;
+      ctx.fillStyle = `rgba(245,248,255,${0.2 + cov * 0.35})`;
+      ctx.beginPath(); ctx.ellipse(cx, cy, r * 1.9, r * 0.7, 0, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = "#1f2937"; ctx.fillRect(0, h - 22, w, 22);
+  }
+  altEl.oninput = covEl.oninput = draw;
+  draw();
+})();
+</script>
+</body>
+</html>

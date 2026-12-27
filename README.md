@@ -77,6 +77,7 @@ StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid -
 
 ## 文档
 
+- [模块交互式架构设计网页](docs/架构设计/index.html)（共 17 页离线可交互 HTML：覆盖全部核心与 12 阶段渲染模块）
 - [架构设计文档 v1.10](docs/EngineArchitectureDesign.md)
 
 ## 当前进度

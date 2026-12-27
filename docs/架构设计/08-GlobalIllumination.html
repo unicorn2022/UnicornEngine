@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>08 GlobalIllumination 全局光照 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>08 · GlobalIllumination 全局光照阶段</h1>
+      <p>内置 4 种可热切换算法：<code>SSGIPass</code>（半分辨率屏幕空间光线步进）、<code>DDGIPass</code>（漫反射探针体积，含无硬光追设备 fallback）、<code>HybridGIPass</code>（默认近远场混合）以及新增的 <b><code>ReSTIRGIPass</code>（时空蓄水池重要性重采样）</b>。</p>
+      <div class="badges"><span class="badge blue">SSGI</span><span class="badge">DDGI</span><span class="badge">Hybrid</span><span class="badge warn">ReSTIR GI (64B Reservoir)</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：康奈尔箱内 4 种 GI 采样机制对比</h2>
+      <p>点击切换算法，直观观察它们在面对 <b>小面积强自发光顶灯</b> 与 <b>红/绿漫反射墙面颜色溢出</b> 时的射线与采样策略差异：</p>
+      <div class="demo-box">
+        <canvas id="giCanvas" width="840" height="280"></canvas>
+        <div class="controls">
+          <button type="button" class="gi-btn active" data-gi="restir">ReSTIR GI (时空重采样)</button>
+          <button type="button" class="gi-btn" data-gi="ssgi">SSGI (半球均匀步进)</button>
+          <button type="button" class="gi-btn" data-gi="ddgi">DDGI (探针体积)</button>
+          <button type="button" class="gi-btn" data-gi="hybrid">Hybrid (SSGI+DDGI)</button>
+          <span class="stat-pill" id="giStat"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>具体实现思路：ReSTIR GI 蓄水池布局（64B/px）</h2>
+      <table>
+        <thead><tr><th>偏移</th><th>字段</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr><td><code>0..11</code></td><td><code>float3 SamplePos</code></td><td>命中点世界坐标（cm）</td></tr>
+          <tr><td><code>12..15</code></td><td><code>float WeightSum</code></td><td>RIS 累计权重 <code>w_sum</code></td></tr>
+          <tr><td><code>16..27</code></td><td><code>float3 SampleNormal</code></td><td>命中点法线（用于几何 Jacobian 变换）</td></tr>
+          <tr><td><code>28..31</code></td><td><code>uint M</code></td><td>累计有效候选数（时域上限 20，空域上限 48）</td></tr>
+          <tr><td><code>32..43</code></td><td><code>float3 SampleRadiance</code></td><td>来自上一帧 <code>CompositeHDR</code> 的出射辐射度</td></tr>
+          <tr><td><code>44..47</code></td><td><code>float W</code></td><td>无偏贡献权重 <code>w_sum / (M · p_hat)</code></td></tr>
+          <tr><td><code>48..59</code></td><td><code>float3 VisiblePos</code></td><td>原始着色点坐标</td></tr>
+          <tr><td><code>60..63</code></td><td><code>uint Valid</code></td><td>有效标志位</td></tr>
+        </tbody>
+      </table>
+      <p><b>解耦设计</b>：<code>SSGIPass</code> 与 <code>ReSTIRGIPass</code> 现仅产出原始半分辨率 GI 辐照度，统一交给下游独立的 <code>GIDenoiser</code> 阶段降噪。</p>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/GlobalIllumination/
+├── SSGI/       # SSGIPass + SSGIRayMarch.usf (4 spp 半分辨率余弦半球步进)
+├── DDGI/       # DDGIPass + DDGIRayTrace / UpdateIrradiance / UpdateVisibility / Evaluate
+├── Hybrid/     # HybridGIPass (组合调度 SSGI + DDGI)
+└── ReSTIRGI/   # ReSTIRGIPass + Initial / Temporal / Spatial(×2) / Resolve / Atrous</pre>
+    </section>
+
+    <div class="page-nav"><a href="07-DeferredLighting.html">← 07 DeferredLighting</a><a href="09-GIDenoiser.html">09 GIDenoiser →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("giCanvas", 840, 280);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  let mode = "restir";
+  const info = {
+    restir: "ReSTIR GI: 4 候选 RIS + 时域/2轮空域复用 → 样本自动聚焦顶部强光源与红绿墙面，显著降低方差",
+    ssgi: "SSGI: 每像素 4 条余弦半球随机步进，命中顶灯概率低，原始噪点较大（需强力降噪）",
+    ddgi: "DDGI: 规则 3D 探针网格平滑插值；无 VK_KHR_ray_query 设备退化为包围盒+天空 fallback",
+    hybrid: "Hybrid: 近场使用 SSGI 屏幕反弹细节，远场/屏幕外用 DDGI 兜底防止漏光"
+  };
+  function drawBox() {
+    const bx = 220, by = 24, bw = 400, bh = 232;
+    ctx.fillStyle = "#141a24"; ctx.fillRect(bx, by, bw, bh);
+    // Left red, right green, top emissive
+    ctx.fillStyle = "#a32828"; ctx.fillRect(bx, by, 14, bh);
+    ctx.fillStyle = "#228b3b"; ctx.fillRect(bx + bw - 14, by, 14, bh);
+    ctx.fillStyle = "#cbd5e1"; ctx.fillRect(bx + 14, by, bw - 28, 10);
+    ctx.fillRect(bx + 14, by + bh - 10, bw - 28, 10);
+    ctx.fillStyle = "#fff2a6"; ctx.fillRect(bx + bw/2 - 44, by + 2, 88, 10);
+    // Tall & short boxes
+    ctx.fillStyle = "#94a3b8"; ctx.fillRect(bx + 110, by + 100, 62, 146);
+    ctx.fillStyle = "#cbd5e1"; ctx.fillRect(bx + 225, by + 168, 68, 78);
+    return { bx, by, bw, bh, ox: bx + 200, oy: by + 244 };
+  }
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const { bx, by, bw, bh, ox, oy } = drawBox();
+    if (mode === "ddgi" || mode === "hybrid") {
+      for (let gy = 0; gy < 4; gy++) for (let gx = 0; gx < 6; gx++) {
+        const px = bx + 48 + gx * 60, py = by + 40 + gy * 52;
+        ctx.fillStyle = "#3dd5b0"; ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fill();
+        ctx.strokeStyle = "rgba(61,213,176,0.25)"; ctx.beginPath(); ctx.arc(px, py, 14, 0, Math.PI * 2); ctx.stroke();
+      }
+    }
+    if (mode === "ssgi" || mode === "hybrid") {
+      const rays = [[-130,-95],[-60,-155],[30,-170],[120,-105]];
+      rays.forEach(([dx,dy]) => {
+        ctx.strokeStyle = "#4fa8ff"; ctx.lineWidth = 1.8; ctx.setLineDash([4,3]);
+        ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(ox+dx, oy+dy); ctx.stroke(); ctx.setLineDash([]);
+      });
+    }
+    if (mode === "restir") {
+      const targets = [[bx+bw/2-20, by+12, "#fff2a6", 3],[bx+bw/2+15, by+12, "#fff2a6", 3],[bx+14, by+120, "#f87171", 2],[bx+bw-14, by+140, "#4ade80", 2]];
+      targets.forEach(([tx,ty,c,lw]) => {
+        ctx.strokeStyle = c; ctx.lineWidth = lw;
+        ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(tx, ty); ctx.stroke();
+        ctx.fillStyle = c; ctx.beginPath(); ctx.arc(tx, ty, 5, 0, Math.PI * 2); ctx.fill();
+      });
+      // Spatial reuse halo
+      ctx.strokeStyle = "#a78bfa"; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.arc(ox, oy - 6, 26, 0, Math.PI * 2); ctx.stroke();
+    }
+    ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(ox, oy - 2, 5, 0, Math.PI * 2); ctx.fill();
+    document.getElementById("giStat").textContent = info[mode];
+  }
+  document.querySelectorAll(".gi-btn").forEach(btn => {
+    btn.onclick = () => {
+      document.querySelectorAll(".gi-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active"); mode = btn.dataset.gi; draw();
+    };
+  });
+  draw();
+})();
+</script>
+</body>
+</html>

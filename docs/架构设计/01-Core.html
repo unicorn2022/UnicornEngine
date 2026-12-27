@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>01 Core 核心基础 · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>01 · Core 核心基础模块</h1>
+      <p>提供与 UE 对齐的基础类型、左手 Z-Up（1 单位 = 1 cm）数学库、<code>FTaskGraph</code> 并发任务图、分级日志、路径分层以及 <code>zh-CN / en-US</code> 本地化系统。</p>
+      <div class="badges"><span class="badge blue">Source/Runtime/Core/</span><span class="badge">左手 Z-Up</span><span class="badge">1u = 1cm</span></div>
+    </div>
+
+    <section class="card">
+      <h2>算法原理交互演示：UE 左手 Z-Up 坐标系与 RH Y-Up 转换</h2>
+      <p>Assimp 读取的 glTF/OBJ 默认是 <b>右手 Y-Up</b>（+X 右、+Y 上、-Z 前），<code>AssetImporter</code> 在导入期执行确定性坐标变换 <code>(x,y,z) → (-z, x, y)</code> 映射至 <b>UE 左手 Z-Up</b>（+X 前、+Y 右、+Z 上）。拖动滑块旋转 3D 坐标轴与视锥方向：</p>
+      <div class="demo-box">
+        <canvas id="coordCanvas" width="840" height="280"></canvas>
+        <div class="controls">
+          <label>Yaw <input type="range" id="yaw" min="-180" max="180" value="35" /></label>
+          <label>Pitch <input type="range" id="pitch" min="-60" max="60" value="22" /></label>
+          <label>转换模式
+            <select id="mode">
+              <option value="ue">UE 左手 Z-Up (+X前 +Y右 +Z上)</option>
+              <option value="rh">原始 glTF 右手 Y-Up (+X右 +Y上 -Z前)</option>
+            </select>
+          </label>
+          <span class="stat-pill" id="coordOut"></span>
+        </div>
+      </div>
+      <div class="formula">ConvertPositionToUE(P) = FVector(-P.z * Scale, P.x * Scale, P.y * Scale)</div>
+    </section>
+
+    <section class="card">
+      <h2>具体实现思路</h2>
+      <table>
+        <thead><tr><th>子系统</th><th>关键实现</th><th>核心设计考量</th></tr></thead>
+        <tbody>
+          <tr><td>数学库 <code>Math/</code></td><td><code>FVector</code>、<code>FVector2D</code>、<code>FRotator</code>、<code>FMatrix</code>、<code>FBox</code></td><td>列主序矩阵、Reversed-Z 透视投影（<code>Near→1, Far→0</code>），与 Vulkan NDC 深度 <code>[0,1]</code> 原生匹配。</td></tr>
+          <tr><td>任务图 <code>Async/</code></td><td><code>FTaskGraph</code>（工作线程数量按 CPU 核心自适应）</td><td>支持并行任务提交与同步等待，避免每帧创建销毁线程。</td></tr>
+          <tr><td>路径分层 <code>Misc/Paths.h</code></td><td><code>ContentDir()</code>、<code>ScenesDir()</code>、<code>CacheDir()</code>、<code>SceneAssetCacheDir()</code></td><td>引擎公共 Shader 缓存放 <code>&lt;Repo&gt;/cache/Shaders/</code>，模型 <code>.uasset</code> 缓存放 <code>&lt;SceneDir&gt;/Cache/Assets/</code>。</td></tr>
+          <tr><td>本地化 <code>Localization/</code></td><td><code>LOCTEXT(Key, Default)</code> + <code>zh-CN.json / en-US.json</code></td><td>启动时加载语言包，支持编辑器顶栏实时切换中英文。</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card">
+      <h2>代码结构</h2>
+      <pre class="tree">Source/Runtime/Core/
+├── Public/
+│   ├── CoreMinimal.h          # 统一类型别名 (int32/uint32/FString/TArray/TMap)
+│   ├── Async/TaskGraph.h      # FTaskGraph 多线程任务队列
+│   ├── Logging/LogMacros.h    # UNICORN_LOG / DEFINE_LOG_CATEGORY
+│   ├── Localization/Text.h    # LOCTEXT / FTextTable
+│   ├── Math/UnicornMath.h     # FVector / FMatrix / FRotator / FBox (Z-Up)
+│   └── Misc/Paths.h           # 引擎目录与场景私有缓存路径
+└── Private/
+    ├── TaskGraph.cpp
+    ├── LogMacros.cpp
+    └── Text.cpp</pre>
+    </section>
+
+    <div class="page-nav"><a href="index.html">← 00 架构总览</a><a href="02-RHI-VulkanRHI.html">02 RHI & VulkanRHI →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("coordCanvas", 840, 280);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  const yawEl = document.getElementById("yaw"), pitchEl = document.getElementById("pitch"), modeEl = document.getElementById("mode");
+  function rot(v, y, p) {
+    const cy = Math.cos(y), sy = Math.sin(y), cp = Math.cos(p), sp = Math.sin(p);
+    const x1 = v[0]*cy - v[1]*sy, y1 = v[0]*sy + v[1]*cy, z1 = v[2];
+    const x2 = x1*cp - z1*sp, z2 = x1*sp + z1*cp;
+    return [x2, y1, z2];
+  }
+  function proj(v, cx, cy, sc) {
+    const d = 4.2 / (4.2 - v[0] * 0.45);
+    return [cx + v[1] * sc * d, cy - v[2] * sc * d];
+  }
+  function drawArrow(p0, p1, col, label) {
+    ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.moveTo(p0[0], p0[1]); ctx.lineTo(p1[0], p1[1]); ctx.stroke();
+    ctx.beginPath(); ctx.arc(p1[0], p1[1], 4, 0, Math.PI * 2); ctx.fill();
+    ctx.font = "600 12px Consolas, monospace"; ctx.fillText(label, p1[0] + 8, p1[1] + 4);
+  }
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const y = +yawEl.value * Math.PI / 180, p = +pitchEl.value * Math.PI / 180;
+    const isUE = modeEl.value === "ue";
+    const cx = w * 0.5, cy = h * 0.56, sc = 92;
+    const o = proj([0,0,0], cx, cy, sc);
+    // Floor grid
+    ctx.strokeStyle = "rgba(154,167,189,0.16)"; ctx.lineWidth = 1;
+    for (let i = -2; i <= 2; i++) {
+      const a = proj(rot([i*0.5, -1, 0], y, p), cx, cy, sc), b = proj(rot([i*0.5, 1, 0], y, p), cx, cy, sc);
+      ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke();
+      const c = proj(rot([-1, i*0.5, 0], y, p), cx, cy, sc), d = proj(rot([1, i*0.5, 0], y, p), cx, cy, sc);
+      ctx.beginPath(); ctx.moveTo(c[0], c[1]); ctx.lineTo(d[0], d[1]); ctx.stroke();
+    }
+    if (isUE) {
+      drawArrow(o, proj(rot([1,0,0], y, p), cx, cy, sc), "#f06a6a", "+X (Forward)");
+      drawArrow(o, proj(rot([0,1,0], y, p), cx, cy, sc), "#3dd5b0", "+Y (Right)");
+      drawArrow(o, proj(rot([0,0,1], y, p), cx, cy, sc), "#4fa8ff", "+Z (Up)");
+      document.getElementById("coordOut").textContent = "UE LH Z-Up: 矩阵列主序 · Reversed-Z [1→0]";
+    } else {
+      drawArrow(o, proj(rot([0,1,0], y, p), cx, cy, sc), "#f06a6a", "+X (Right)");
+      drawArrow(o, proj(rot([0,0,1], y, p), cx, cy, sc), "#3dd5b0", "+Y (Up)");
+      drawArrow(o, proj(rot([-1,0,0], y, p), cx, cy, sc), "#4fa8ff", "-Z (Forward)");
+      document.getElementById("coordOut").textContent = "glTF RH Y-Up: 需经 (-z, x, y) 转换至 UE";
+    }
+  }
+  yawEl.oninput = pitchEl.oninput = modeEl.onchange = draw;
+  draw();
+})();
+</script>
+</body>
+</html>
