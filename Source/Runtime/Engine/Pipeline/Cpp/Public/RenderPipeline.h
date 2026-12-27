@@ -49,7 +49,7 @@ public:
     void BuildFrame(
         FRDGBuilder& Builder,
         const FScene& Scene,
-        const FGPUScene& GPUScene,
+        FGPUScene& GPUScene,
         const FSceneView& View,
         FRDGTextureHandle OutputTarget,
         EPinInspectMode InspectMode = EPinInspectMode::RawPassthrough,

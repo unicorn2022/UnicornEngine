@@ -4,34 +4,83 @@
 #include "RenderPipeline.h"
 #include "RenderGraphEditorPanel.h"
 
+enum class EGizmoMode : uint8
+{
+    Translate = 0,
+    Rotate    = 1,
+    Scale     = 2
+};
+
 struct FViewportPanelResult
 {
     FIntPoint DesiredSize{ 1280, 720 };
     bool bHovered = false;
+    bool bGizmoActive = false;
 };
 
 class SViewportPanel
 {
 public:
+    EGizmoMode GizmoMode = EGizmoMode::Translate;
+
     FViewportPanelResult Draw(
         void* ImGuiViewportTexId,
         const FIntPoint& CurrentRTSize,
         float Fps,
         const FRenderPipeline& Pipeline,
-        FPinInspectSelection& InOutInspect);
+        FPinInspectSelection& InOutInspect,
+        UWorld* World,
+        uint64 SelectedNodeId,
+        const FSceneView& SceneView,
+        bool bAllowGizmo,
+        bool bAllowHotkeys);
+
+private:
+    enum class EGizmoAxis : uint8
+    {
+        None = 0,
+        X, Y, Z,
+        XY, XZ, YZ,
+        Uniform
+    };
+
+    bool DrawAndInteractGizmo(
+        UWorld& World,
+        FSceneNode& Node,
+        const FSceneView& View,
+        float ImgX, float ImgY, float ImgW, float ImgH,
+        bool bViewportHovered,
+        bool bAllowInteract);
+
+    EGizmoAxis ActiveAxis = EGizmoAxis::None;
+    EGizmoAxis HoveredAxis = EGizmoAxis::None;
+    uint64 DragNodeId = 0;
+    FVector DragStartWorldPos = FVector::ZeroVector();
+    FVector DragStartHitPoint = FVector::ZeroVector();
+    FVector DragStartDirOnPlane = FVector::ForwardVector();
+    FTransformComponent DragStartTransform;
+    float DragStartScreenX = 0.0f;
+    float DragStartScreenY = 0.0f;
 };
 
 class SOutlinerPanel
 {
 public:
-    int32 SelectedItemIndex = 0;
+    uint64 SelectedNodeId = 0;
     void Draw(UWorld& World);
+
+private:
+    void DrawNodeTree(UWorld& World, uint64 NodeId, const FString& FilterLower);
+    bool NodeMatchesFilter(const UWorld& World, uint64 NodeId, const FString& FilterLower) const;
+
+    char SearchBuf[128]{};
+    uint64 PendingDeleteNodeId = 0;
 };
 
 class SDetailsPanel
 {
 public:
-    void Draw(UWorld& World, FRenderPipeline& Pipeline);
+    void Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOutSelectedNodeId);
 };
 
 class SProfilerPanel

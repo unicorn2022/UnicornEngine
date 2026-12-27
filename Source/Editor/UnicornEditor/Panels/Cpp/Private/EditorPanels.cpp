@@ -3,13 +3,576 @@
 
 #include <imgui.h>
 #include <cstdio>
+#include <cstring>
+#include <cctype>
+#include <algorithm>
+#include <cmath>
+
+namespace
+{
+    FString ToLowerAscii(const FString& S)
+    {
+        FString Out = S;
+        for (char& C : Out)
+        {
+            C = static_cast<char>(std::tolower(static_cast<unsigned char>(C)));
+        }
+        return Out;
+    }
+
+    const char* NodeTypeBadge(ESceneNodeType T)
+    {
+        switch (T)
+        {
+        case ESceneNodeType::Folder:           return "[组]";
+        case ESceneNodeType::Camera:           return "[机]";
+        case ESceneNodeType::DirectionalLight: return "[日]";
+        case ESceneNodeType::PointLight:       return "[灯]";
+        case ESceneNodeType::StaticMesh:       return "[模]";
+        case ESceneNodeType::PostProcessAndGI: return "[环]";
+        default:                               return "[点]";
+        }
+    }
+
+    ImU32 NodeTypeColor(ESceneNodeType T)
+    {
+        switch (T)
+        {
+        case ESceneNodeType::DirectionalLight: return IM_COL32(255, 220, 120, 255);
+        case ESceneNodeType::PointLight:       return IM_COL32(255, 175, 95, 255);
+        case ESceneNodeType::Camera:           return IM_COL32(130, 210, 255, 255);
+        case ESceneNodeType::StaticMesh:       return IM_COL32(165, 230, 165, 255);
+        case ESceneNodeType::PostProcessAndGI: return IM_COL32(195, 155, 255, 255);
+        default:                               return IM_COL32(195, 202, 215, 255);
+        }
+    }
+
+    const char* NodeTypeFullName(ESceneNodeType T)
+    {
+        switch (T)
+        {
+        case ESceneNodeType::Folder:           return "分组节点 (Folder)";
+        case ESceneNodeType::Camera:           return "摄像机 (Camera)";
+        case ESceneNodeType::DirectionalLight: return "方向光 (DirectionalLight)";
+        case ESceneNodeType::PointLight:       return "点光源 (PointLight)";
+        case ESceneNodeType::StaticMesh:       return "静态网格体 (StaticMesh)";
+        case ESceneNodeType::PostProcessAndGI: return "渲染环境与 GI";
+        default:                               return "场景节点";
+        }
+    }
+
+    bool ProjectWorldToScreen(
+        const FVector& WorldPos,
+        const FMatrix& ViewProj,
+        const ImVec2& ImgPos,
+        const ImVec2& ImgSize,
+        ImVec2& OutScreen)
+    {
+        const FVector4 Clip = ViewProj.TransformFVector4(FVector4(WorldPos, 1.0f));
+        if (Clip.W <= 1e-4f)
+        {
+            return false;
+        }
+        const float NdcX = Clip.X / Clip.W;
+        const float NdcY = Clip.Y / Clip.W;
+        OutScreen.x = ImgPos.x + (NdcX * 0.5f + 0.5f) * ImgSize.x;
+        OutScreen.y = ImgPos.y + (NdcY * 0.5f + 0.5f) * ImgSize.y;
+        return true;
+    }
+
+    void ScreenToWorldRay(
+        const ImVec2& MousePos,
+        const ImVec2& ImgPos,
+        const ImVec2& ImgSize,
+        const FMatrix& InvViewProj,
+        FVector& OutOrigin,
+        FVector& OutDir)
+    {
+        const float UVx = (MousePos.x - ImgPos.x) / std::max(ImgSize.x, 1.0f);
+        const float UVy = (MousePos.y - ImgPos.y) / std::max(ImgSize.y, 1.0f);
+        const float NdcX = UVx * 2.0f - 1.0f;
+        const float NdcY = UVy * 2.0f - 1.0f;
+        // Vulkan Reversed-Z: near plane is z = 1.0, mid plane is z = 0.5
+        const FVector4 PN = InvViewProj.TransformFVector4(FVector4(NdcX, NdcY, 1.0f, 1.0f));
+        const FVector4 PM = InvViewProj.TransformFVector4(FVector4(NdcX, NdcY, 0.5f, 1.0f));
+        OutOrigin = FVector(PN.X, PN.Y, PN.Z) * (1.0f / std::max(std::abs(PN.W), 1e-6f));
+        const FVector Mid = FVector(PM.X, PM.Y, PM.Z) * (1.0f / std::max(std::abs(PM.W), 1e-6f));
+        OutDir = (Mid - OutOrigin).GetSafeNormal();
+    }
+
+    float ClosestParamOnAxisToRay(
+        const FVector& AxisOrigin,
+        const FVector& AxisDir,
+        const FVector& RayOrigin,
+        const FVector& RayDir)
+    {
+        const FVector W0 = AxisOrigin - RayOrigin;
+        const float A = FVector::DotProduct(AxisDir, AxisDir);
+        const float B = FVector::DotProduct(AxisDir, RayDir);
+        const float C = FVector::DotProduct(RayDir, RayDir);
+        const float D = FVector::DotProduct(AxisDir, W0);
+        const float E = FVector::DotProduct(RayDir, W0);
+        const float Denom = A * C - B * B;
+        if (std::abs(Denom) < 1e-5f) return 0.0f;
+        return (B * E - C * D) / Denom;
+    }
+
+    bool IntersectRayPlane(
+        const FVector& RayOrigin,
+        const FVector& RayDir,
+        const FVector& PlanePoint,
+        const FVector& PlaneNormal,
+        FVector& OutHit)
+    {
+        const float Denom = FVector::DotProduct(RayDir, PlaneNormal);
+        if (std::abs(Denom) < 1e-5f) return false;
+        const float T = FVector::DotProduct(PlanePoint - RayOrigin, PlaneNormal) / Denom;
+        if (T < 0.0f) return false;
+        OutHit = RayOrigin + RayDir * T;
+        return true;
+    }
+
+    float DistancePointToSegment(const ImVec2& P, const ImVec2& A, const ImVec2& B)
+    {
+        const float Vx = B.x - A.x;
+        const float Vy = B.y - A.y;
+        const float Wx = P.x - A.x;
+        const float Wy = P.y - A.y;
+        const float LenSq = Vx * Vx + Vy * Vy;
+        const float T = (LenSq > 1e-4f) ? std::clamp((Wx * Vx + Wy * Vy) / LenSq, 0.0f, 1.0f) : 0.0f;
+        const float Dx = P.x - (A.x + Vx * T);
+        const float Dy = P.y - (A.y + Vy * T);
+        return std::sqrt(Dx * Dx + Dy * Dy);
+    }
+
+    bool PointInQuad(const ImVec2& P, const ImVec2& A, const ImVec2& B, const ImVec2& C, const ImVec2& D)
+    {
+        auto Cross = [](const ImVec2& O, const ImVec2& U, const ImVec2& V) {
+            return (U.x - O.x) * (V.y - O.y) - (U.y - O.y) * (V.x - O.x);
+        };
+        const float C0 = Cross(A, B, P);
+        const float C1 = Cross(B, C, P);
+        const float C2 = Cross(C, D, P);
+        const float C3 = Cross(D, A, P);
+        const bool AllPos = (C0 >= 0 && C1 >= 0 && C2 >= 0 && C3 >= 0);
+        const bool AllNeg = (C0 <= 0 && C1 <= 0 && C2 <= 0 && C3 <= 0);
+        return AllPos || AllNeg;
+    }
+
+    FVector WorldPosOfNode(const FSceneNode& N)
+    {
+        return FVector(N.WorldMatrix.M[3][0], N.WorldMatrix.M[3][1], N.WorldMatrix.M[3][2]);
+    }
+}
+
+// ============================================================================
+// SViewportPanel + Interactive 3D Transform Gizmo (UE LH Z-Up)
+// ============================================================================
+bool SViewportPanel::DrawAndInteractGizmo(
+    UWorld& World,
+    FSceneNode& Node,
+    const FSceneView& View,
+    float ImgX, float ImgY, float ImgW, float ImgH,
+    bool bViewportHovered,
+    bool bAllowInteract)
+{
+    if (Node.Type == ESceneNodeType::PostProcessAndGI)
+    {
+        ActiveAxis = EGizmoAxis::None;
+        HoveredAxis = EGizmoAxis::None;
+        return false;
+    }
+
+    const ImVec2 ImgPos(ImgX, ImgY);
+    const ImVec2 ImgSize(ImgW, ImgH);
+    const ImVec2 MousePos = ImGui::GetIO().MousePos;
+    ImDrawList* DL = ImGui::GetWindowDrawList();
+    DL->PushClipRect(ImgPos, ImVec2(ImgPos.x + ImgSize.x, ImgPos.y + ImgSize.y), true);
+
+    const FVector Origin = WorldPosOfNode(Node);
+    const float CamDist = std::max(25.0f, (Origin - View.CameraPosition).Size());
+    const float GizmoLen = std::max(10.0f, CamDist * 0.14f);
+
+    // Visual helper for selected light node
+    if (Node.Type == ESceneNodeType::PointLight)
+    {
+        ImVec2 LightPt;
+        if (ProjectWorldToScreen(Origin, View.ViewProjMatrix, ImgPos, ImgSize, LightPt))
+        {
+            const ImU32 LightCol = IM_COL32(
+                static_cast<int>(std::clamp(Node.LightColor.X, 0.0f, 1.0f) * 255.0f),
+                static_cast<int>(std::clamp(Node.LightColor.Y, 0.0f, 1.0f) * 255.0f),
+                static_cast<int>(std::clamp(Node.LightColor.Z, 0.0f, 1.0f) * 255.0f),
+                240);
+            DL->AddCircleFilled(LightPt, 7.0f, LightCol);
+            DL->AddCircle(LightPt, 11.0f, IM_COL32(255, 255, 255, 200), 16, 1.5f);
+        }
+        // Subtle radius circle on horizontal XY plane
+        constexpr int Segs = 40;
+        for (int i = 0; i < Segs; ++i)
+        {
+            const float A0 = (static_cast<float>(i) / Segs) * 2.0f * UNICORN_PI;
+            const float A1 = (static_cast<float>(i + 1) / Segs) * 2.0f * UNICORN_PI;
+            ImVec2 S0, S1;
+            const FVector P0 = Origin + FVector(std::cos(A0) * Node.LightRadius, std::sin(A0) * Node.LightRadius, 0.0f);
+            const FVector P1 = Origin + FVector(std::cos(A1) * Node.LightRadius, std::sin(A1) * Node.LightRadius, 0.0f);
+            if (ProjectWorldToScreen(P0, View.ViewProjMatrix, ImgPos, ImgSize, S0) &&
+                ProjectWorldToScreen(P1, View.ViewProjMatrix, ImgPos, ImgSize, S1))
+            {
+                DL->AddLine(S0, S1, IM_COL32(255, 210, 110, 95), 1.2f);
+            }
+        }
+    }
+    else if (Node.Type == ESceneNodeType::DirectionalLight)
+    {
+        const FVector Fwd = Node.WorldMatrix.TransformVector(FVector::ForwardVector()).GetSafeNormal();
+        ImVec2 S0, S1;
+        if (ProjectWorldToScreen(Origin, View.ViewProjMatrix, ImgPos, ImgSize, S0) &&
+            ProjectWorldToScreen(Origin + Fwd * (GizmoLen * 1.4f), View.ViewProjMatrix, ImgPos, ImgSize, S1))
+        {
+            DL->AddLine(S0, S1, IM_COL32(255, 235, 110, 220), 2.5f);
+            DL->AddCircleFilled(S1, 5.0f, IM_COL32(255, 235, 110, 255));
+        }
+    }
+
+    ImVec2 OriginScr;
+    if (!ProjectWorldToScreen(Origin, View.ViewProjMatrix, ImgPos, ImgSize, OriginScr))
+    {
+        DL->PopClipRect();
+        return ActiveAxis != EGizmoAxis::None;
+    }
+
+    static const FVector Axes[3] = {
+        FVector(1.0f, 0.0f, 0.0f), // +X Forward (Red)
+        FVector(0.0f, 1.0f, 0.0f), // +Y Right (Green)
+        FVector(0.0f, 0.0f, 1.0f)  // +Z Up (Blue)
+    };
+    static const ImU32 BaseColors[3] = {
+        IM_COL32(235, 78, 78, 255),
+        IM_COL32(78, 215, 98, 255),
+        IM_COL32(78, 152, 245, 255)
+    };
+    static const ImU32 HighlightCol = IM_COL32(255, 235, 75, 255);
+    static const char* AxisNames[3] = { "X", "Y", "Z" };
+
+    // Hit-test when not actively dragging
+    if (ActiveAxis == EGizmoAxis::None)
+    {
+        HoveredAxis = EGizmoAxis::None;
+        if (bAllowInteract && bViewportHovered)
+        {
+            float BestDist = 11.0f;
+            if (GizmoMode == EGizmoMode::Translate || GizmoMode == EGizmoMode::Scale)
+            {
+                if (GizmoMode == EGizmoMode::Scale)
+                {
+                    const float Dc = std::hypot(MousePos.x - OriginScr.x, MousePos.y - OriginScr.y);
+                    if (Dc < 12.0f)
+                    {
+                        HoveredAxis = EGizmoAxis::Uniform;
+                        BestDist = Dc;
+                    }
+                }
+                if (GizmoMode == EGizmoMode::Translate)
+                {
+                    const float P0 = GizmoLen * 0.28f;
+                    const float P1 = GizmoLen * 0.56f;
+                    const EGizmoAxis PlaneAxes[3] = { EGizmoAxis::XY, EGizmoAxis::XZ, EGizmoAxis::YZ };
+                    const int PA[3] = { 0, 0, 1 };
+                    const int PB[3] = { 1, 2, 2 };
+                    for (int p = 0; p < 3; ++p)
+                    {
+                        ImVec2 Q0, Q1, Q2, Q3;
+                        if (ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P0, View.ViewProjMatrix, ImgPos, ImgSize, Q0) &&
+                            ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P0, View.ViewProjMatrix, ImgPos, ImgSize, Q1) &&
+                            ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P1, View.ViewProjMatrix, ImgPos, ImgSize, Q2) &&
+                            ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P1, View.ViewProjMatrix, ImgPos, ImgSize, Q3) &&
+                            PointInQuad(MousePos, Q0, Q1, Q2, Q3))
+                        {
+                            HoveredAxis = PlaneAxes[p];
+                            BestDist = 0.0f;
+                        }
+                    }
+                }
+                if (HoveredAxis == EGizmoAxis::None)
+                {
+                    const EGizmoAxis SingleAxes[3] = { EGizmoAxis::X, EGizmoAxis::Y, EGizmoAxis::Z };
+                    for (int a = 0; a < 3; ++a)
+                    {
+                        ImVec2 Tip;
+                        if (ProjectWorldToScreen(Origin + Axes[a] * GizmoLen, View.ViewProjMatrix, ImgPos, ImgSize, Tip))
+                        {
+                            const float D = DistancePointToSegment(MousePos, OriginScr, Tip);
+                            if (D < BestDist)
+                            {
+                                BestDist = D;
+                                HoveredAxis = SingleAxes[a];
+                            }
+                        }
+                    }
+                }
+            }
+            else if (GizmoMode == EGizmoMode::Rotate)
+            {
+                const float RingR = GizmoLen * 0.88f;
+                const EGizmoAxis RingAxes[3] = { EGizmoAxis::X, EGizmoAxis::Y, EGizmoAxis::Z };
+                constexpr int Segs = 48;
+                for (int a = 0; a < 3; ++a)
+                {
+                    const FVector U = Axes[(a + 1) % 3];
+                    const FVector V = Axes[(a + 2) % 3];
+                    for (int s = 0; s < Segs; ++s)
+                    {
+                        const float A0 = (static_cast<float>(s) / Segs) * 2.0f * UNICORN_PI;
+                        const float A1 = (static_cast<float>(s + 1) / Segs) * 2.0f * UNICORN_PI;
+                        ImVec2 P0, P1;
+                        if (ProjectWorldToScreen(Origin + (U * std::cos(A0) + V * std::sin(A0)) * RingR, View.ViewProjMatrix, ImgPos, ImgSize, P0) &&
+                            ProjectWorldToScreen(Origin + (U * std::cos(A1) + V * std::sin(A1)) * RingR, View.ViewProjMatrix, ImgPos, ImgSize, P1))
+                        {
+                            const float D = DistancePointToSegment(MousePos, P0, P1);
+                            if (D < BestDist)
+                            {
+                                BestDist = D;
+                                HoveredAxis = RingAxes[a];
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (HoveredAxis != EGizmoAxis::None && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
+            {
+                ActiveAxis = HoveredAxis;
+                DragNodeId = Node.Id;
+                DragStartWorldPos = Origin;
+                DragStartTransform = Node.Transform;
+                DragStartScreenX = MousePos.x;
+                DragStartScreenY = MousePos.y;
+
+                FVector RayO, RayD;
+                ScreenToWorldRay(MousePos, ImgPos, ImgSize, View.InvViewProjMatrix, RayO, RayD);
+                if (GizmoMode == EGizmoMode::Translate)
+                {
+                    if (ActiveAxis == EGizmoAxis::X || ActiveAxis == EGizmoAxis::Y || ActiveAxis == EGizmoAxis::Z)
+                    {
+                        const int Idx = (ActiveAxis == EGizmoAxis::X) ? 0 : (ActiveAxis == EGizmoAxis::Y ? 1 : 2);
+                        const float T = ClosestParamOnAxisToRay(Origin, Axes[Idx], RayO, RayD);
+                        DragStartHitPoint = Origin + Axes[Idx] * T;
+                    }
+                    else
+                    {
+                        const FVector Normal = (ActiveAxis == EGizmoAxis::XY) ? Axes[2] : (ActiveAxis == EGizmoAxis::XZ ? Axes[1] : Axes[0]);
+                        if (!IntersectRayPlane(RayO, RayD, Origin, Normal, DragStartHitPoint))
+                            DragStartHitPoint = Origin;
+                    }
+                }
+                else if (GizmoMode == EGizmoMode::Rotate)
+                {
+                    const int Idx = (ActiveAxis == EGizmoAxis::X) ? 0 : (ActiveAxis == EGizmoAxis::Y ? 1 : 2);
+                    FVector Hit;
+                    if (IntersectRayPlane(RayO, RayD, Origin, Axes[Idx], Hit))
+                        DragStartDirOnPlane = (Hit - Origin).GetSafeNormal();
+                    else
+                        DragStartDirOnPlane = Axes[(Idx + 1) % 3];
+                }
+            }
+        }
+    }
+
+    // Handle active drag
+    if (ActiveAxis != EGizmoAxis::None)
+    {
+        if (!ImGui::IsMouseDown(ImGuiMouseButton_Left) || DragNodeId != Node.Id || !bAllowInteract)
+        {
+            ActiveAxis = EGizmoAxis::None;
+        }
+        else
+        {
+            FVector RayO, RayD;
+            ScreenToWorldRay(MousePos, ImgPos, ImgSize, View.InvViewProjMatrix, RayO, RayD);
+            const FMatrix ParentInv = World.GetParentWorldMatrix(Node.Id).Inverted();
+
+            if (GizmoMode == EGizmoMode::Translate)
+            {
+                FVector NewWorldPos = DragStartWorldPos;
+                if (ActiveAxis == EGizmoAxis::X || ActiveAxis == EGizmoAxis::Y || ActiveAxis == EGizmoAxis::Z)
+                {
+                    const int Idx = (ActiveAxis == EGizmoAxis::X) ? 0 : (ActiveAxis == EGizmoAxis::Y ? 1 : 2);
+                    const float T = ClosestParamOnAxisToRay(DragStartWorldPos, Axes[Idx], RayO, RayD);
+                    const FVector Delta = (DragStartWorldPos + Axes[Idx] * T) - DragStartHitPoint;
+                    NewWorldPos = DragStartWorldPos + Delta;
+                }
+                else
+                {
+                    const FVector Normal = (ActiveAxis == EGizmoAxis::XY) ? Axes[2] : (ActiveAxis == EGizmoAxis::XZ ? Axes[1] : Axes[0]);
+                    FVector Hit;
+                    if (IntersectRayPlane(RayO, RayD, DragStartWorldPos, Normal, Hit))
+                    {
+                        NewWorldPos = DragStartWorldPos + (Hit - DragStartHitPoint);
+                    }
+                }
+                Node.Transform.Position = ParentInv.TransformPosition(NewWorldPos);
+                if (Node.Type == ESceneNodeType::Camera)
+                {
+                    World.Camera.Position = NewWorldPos;
+                }
+            }
+            else if (GizmoMode == EGizmoMode::Rotate)
+            {
+                const int Idx = (ActiveAxis == EGizmoAxis::X) ? 0 : (ActiveAxis == EGizmoAxis::Y ? 1 : 2);
+                FVector Hit;
+                if (IntersectRayPlane(RayO, RayD, DragStartWorldPos, Axes[Idx], Hit))
+                {
+                    const FVector CurrDir = (Hit - DragStartWorldPos).GetSafeNormal();
+                    const float SinA = FVector::DotProduct(FVector::CrossProduct(DragStartDirOnPlane, CurrDir), Axes[Idx]);
+                    const float CosA = FVector::DotProduct(DragStartDirOnPlane, CurrDir);
+                    const float DeltaDeg = RadiansToDegrees(std::atan2(SinA, CosA));
+                    if (Idx == 0)      Node.Transform.Rotation.Roll  = DragStartTransform.Rotation.Roll + DeltaDeg;
+                    else if (Idx == 1) Node.Transform.Rotation.Pitch = std::clamp(DragStartTransform.Rotation.Pitch - DeltaDeg, -89.0f, 89.0f);
+                    else               Node.Transform.Rotation.Yaw   = DragStartTransform.Rotation.Yaw + DeltaDeg;
+                }
+            }
+            else if (GizmoMode == EGizmoMode::Scale)
+            {
+                if (ActiveAxis == EGizmoAxis::Uniform)
+                {
+                    const float DeltaPx = (MousePos.x - DragStartScreenX) - (MousePos.y - DragStartScreenY);
+                    const float Factor = std::max(0.05f, 1.0f + DeltaPx * 0.008f);
+                    Node.Transform.Scale = FVector(
+                        std::max(0.01f, DragStartTransform.Scale.X * Factor),
+                        std::max(0.01f, DragStartTransform.Scale.Y * Factor),
+                        std::max(0.01f, DragStartTransform.Scale.Z * Factor));
+                }
+                else
+                {
+                    const int Idx = (ActiveAxis == EGizmoAxis::X) ? 0 : (ActiveAxis == EGizmoAxis::Y ? 1 : 2);
+                    ImVec2 Tip;
+                    float Factor = 1.0f;
+                    if (ProjectWorldToScreen(Origin + Axes[Idx] * GizmoLen, View.ViewProjMatrix, ImgPos, ImgSize, Tip))
+                    {
+                        const float Ax = Tip.x - OriginScr.x;
+                        const float Ay = Tip.y - OriginScr.y;
+                        const float Len = std::max(std::hypot(Ax, Ay), 1.0f);
+                        const float Proj = ((MousePos.x - DragStartScreenX) * Ax + (MousePos.y - DragStartScreenY) * Ay) / Len;
+                        Factor = std::max(0.05f, 1.0f + Proj / Len);
+                    }
+                    if (Idx == 0)      Node.Transform.Scale.X = std::max(0.01f, DragStartTransform.Scale.X * Factor);
+                    else if (Idx == 1) Node.Transform.Scale.Y = std::max(0.01f, DragStartTransform.Scale.Y * Factor);
+                    else               Node.Transform.Scale.Z = std::max(0.01f, DragStartTransform.Scale.Z * Factor);
+                }
+            }
+        }
+    }
+
+    // Draw Gizmo geometry
+    const EGizmoAxis LitAxis = (ActiveAxis != EGizmoAxis::None) ? ActiveAxis : HoveredAxis;
+    if (GizmoMode == EGizmoMode::Translate || GizmoMode == EGizmoMode::Scale)
+    {
+        if (GizmoMode == EGizmoMode::Translate)
+        {
+            const float P0 = GizmoLen * 0.28f;
+            const float P1 = GizmoLen * 0.56f;
+            const EGizmoAxis PlaneAxes[3] = { EGizmoAxis::XY, EGizmoAxis::XZ, EGizmoAxis::YZ };
+            const ImU32 PlaneCols[3] = {
+                IM_COL32(78, 152, 245, 70),
+                IM_COL32(78, 215, 98, 70),
+                IM_COL32(235, 78, 78, 70)
+            };
+            const int PA[3] = { 0, 0, 1 };
+            const int PB[3] = { 1, 2, 2 };
+            for (int p = 0; p < 3; ++p)
+            {
+                ImVec2 Q0, Q1, Q2, Q3;
+                if (ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P0, View.ViewProjMatrix, ImgPos, ImgSize, Q0) &&
+                    ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P0, View.ViewProjMatrix, ImgPos, ImgSize, Q1) &&
+                    ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P1, View.ViewProjMatrix, ImgPos, ImgSize, Q2) &&
+                    ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P1, View.ViewProjMatrix, ImgPos, ImgSize, Q3))
+                {
+                    const bool bLit = (LitAxis == PlaneAxes[p]);
+                    DL->AddQuadFilled(Q0, Q1, Q2, Q3, bLit ? IM_COL32(255, 235, 75, 130) : PlaneCols[p]);
+                    DL->AddQuad(Q0, Q1, Q2, Q3, bLit ? HighlightCol : IM_COL32(220, 225, 235, 140), 1.2f);
+                }
+            }
+        }
+
+        const EGizmoAxis SingleAxes[3] = { EGizmoAxis::X, EGizmoAxis::Y, EGizmoAxis::Z };
+        for (int a = 0; a < 3; ++a)
+        {
+            ImVec2 Tip;
+            if (!ProjectWorldToScreen(Origin + Axes[a] * GizmoLen, View.ViewProjMatrix, ImgPos, ImgSize, Tip)) continue;
+            const bool bLit = (LitAxis == SingleAxes[a]);
+            const ImU32 Col = bLit ? HighlightCol : BaseColors[a];
+            DL->AddLine(OriginScr, Tip, Col, bLit ? 4.2f : 3.0f);
+
+            const float Dx = Tip.x - OriginScr.x;
+            const float Dy = Tip.y - OriginScr.y;
+            const float Len = std::max(std::hypot(Dx, Dy), 1.0f);
+            const float Ux = Dx / Len, Uy = Dy / Len;
+            const float Px = -Uy, Py = Ux;
+
+            if (GizmoMode == EGizmoMode::Translate)
+            {
+                const ImVec2 Base(Tip.x - Ux * 13.0f, Tip.y - Uy * 13.0f);
+                DL->AddTriangleFilled(
+                    Tip,
+                    ImVec2(Base.x + Px * 5.5f, Base.y + Py * 5.5f),
+                    ImVec2(Base.x - Px * 5.5f, Base.y - Py * 5.5f),
+                    Col);
+            }
+            else
+            {
+                DL->AddRectFilled(ImVec2(Tip.x - 5.5f, Tip.y - 5.5f), ImVec2(Tip.x + 5.5f, Tip.y + 5.5f), Col);
+            }
+            DL->AddText(ImVec2(Tip.x + Ux * 8.0f - 4.0f, Tip.y + Uy * 8.0f - 7.0f), Col, AxisNames[a]);
+        }
+
+        if (GizmoMode == EGizmoMode::Scale)
+        {
+            const bool bLit = (LitAxis == EGizmoAxis::Uniform);
+            DL->AddRectFilled(ImVec2(OriginScr.x - 6.0f, OriginScr.y - 6.0f), ImVec2(OriginScr.x + 6.0f, OriginScr.y + 6.0f),
+                bLit ? HighlightCol : IM_COL32(235, 238, 245, 235));
+        }
+    }
+    else if (GizmoMode == EGizmoMode::Rotate)
+    {
+        const float RingR = GizmoLen * 0.88f;
+        const EGizmoAxis RingAxes[3] = { EGizmoAxis::X, EGizmoAxis::Y, EGizmoAxis::Z };
+        constexpr int Segs = 48;
+        for (int a = 0; a < 3; ++a)
+        {
+            const bool bLit = (LitAxis == RingAxes[a]);
+            const ImU32 Col = bLit ? HighlightCol : BaseColors[a];
+            const FVector U = Axes[(a + 1) % 3];
+            const FVector V = Axes[(a + 2) % 3];
+            for (int s = 0; s < Segs; ++s)
+            {
+                const float A0 = (static_cast<float>(s) / Segs) * 2.0f * UNICORN_PI;
+                const float A1 = (static_cast<float>(s + 1) / Segs) * 2.0f * UNICORN_PI;
+                ImVec2 P0, P1;
+                if (ProjectWorldToScreen(Origin + (U * std::cos(A0) + V * std::sin(A0)) * RingR, View.ViewProjMatrix, ImgPos, ImgSize, P0) &&
+                    ProjectWorldToScreen(Origin + (U * std::cos(A1) + V * std::sin(A1)) * RingR, View.ViewProjMatrix, ImgPos, ImgSize, P1))
+                {
+                    DL->AddLine(P0, P1, Col, bLit ? 3.5f : 2.2f);
+                }
+            }
+        }
+    }
+
+    DL->PopClipRect();
+    return (ActiveAxis != EGizmoAxis::None) || (HoveredAxis != EGizmoAxis::None && ImGui::IsMouseDown(ImGuiMouseButton_Left));
+}
 
 FViewportPanelResult SViewportPanel::Draw(
     void* ImGuiViewportTexId,
     const FIntPoint& CurrentRTSize,
     float Fps,
     const FRenderPipeline& Pipeline,
-    FPinInspectSelection& InOutInspect)
+    FPinInspectSelection& InOutInspect,
+    UWorld* World,
+    uint64 SelectedNodeId,
+    const FSceneView& SceneView,
+    bool bAllowGizmo,
+    bool bAllowHotkeys)
 {
     FViewportPanelResult Res;
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -37,7 +600,27 @@ FViewportPanelResult SViewportPanel::Draw(
         }
         Res.bHovered = ImGui::IsWindowHovered();
 
-        // Subtle overlay badge (FPS, resolution, active pipeline, pin inspection clear button)
+        // Hotkeys W/E/R switch Gizmo mode when RMB fly is inactive
+        if (bAllowHotkeys && !IO.WantTextInput)
+        {
+            if (ImGui::IsKeyPressed(ImGuiKey_W)) GizmoMode = EGizmoMode::Translate;
+            if (ImGui::IsKeyPressed(ImGuiKey_E)) GizmoMode = EGizmoMode::Rotate;
+            if (ImGui::IsKeyPressed(ImGuiKey_R)) GizmoMode = EGizmoMode::Scale;
+        }
+
+        // Draw 3D Transform Gizmo for the currently selected Scene Node
+        if (bAllowGizmo && World && SelectedNodeId != 0)
+        {
+            if (FSceneNode* SelNode = World->FindNode(SelectedNodeId))
+            {
+                Res.bGizmoActive = DrawAndInteractGizmo(
+                    *World, *SelNode, SceneView,
+                    ImgPos.x, ImgPos.y, Avail.x, Avail.y,
+                    Res.bHovered, bAllowGizmo);
+            }
+        }
+
+        // Subtle overlay badge (FPS, resolution, active pipeline)
         ImDrawList* DL = ImGui::GetWindowDrawList();
         char Overlay[256]{};
         std::snprintf(Overlay, sizeof(Overlay), "FPS: %.1f | %dx%d | %s + %s",
@@ -50,6 +633,25 @@ FViewportPanelResult SViewportPanel::Draw(
             ImVec2(ImgPos.x + 20.0f + TextSize.x, ImgPos.y + 14.0f + TextSize.y),
             IM_COL32(16, 18, 24, 185), 4.0f);
         DL->AddText(ImVec2(ImgPos.x + 14.0f, ImgPos.y + 11.0f), IM_COL32(232, 238, 246, 255), Overlay);
+
+        // Top-right Gizmo mode selector overlay
+        if (bAllowGizmo && Avail.x > 340.0f)
+        {
+            const float BarW = 240.0f;
+            ImGui::SetCursorScreenPos(ImVec2(ImgPos.x + Avail.x - BarW - 10.0f, ImgPos.y + 8.0f));
+            auto DrawModeBtn = [&](const char* Label, EGizmoMode Mode)
+            {
+                const bool bActive = (GizmoMode == Mode);
+                ImGui::PushStyleColor(ImGuiCol_Button, bActive ? ImVec4(0.18f, 0.52f, 0.85f, 0.92f) : ImVec4(0.12f, 0.14f, 0.18f, 0.82f));
+                if (ImGui::SmallButton(Label)) GizmoMode = Mode;
+                ImGui::PopStyleColor();
+            };
+            DrawModeBtn(LOCTEXT("Gizmo_Translate", "移动 (W)").ToString().c_str(), EGizmoMode::Translate);
+            ImGui::SameLine(0.0f, 4.0f);
+            DrawModeBtn(LOCTEXT("Gizmo_Rotate", "旋转 (E)").ToString().c_str(), EGizmoMode::Rotate);
+            ImGui::SameLine(0.0f, 4.0f);
+            DrawModeBtn(LOCTEXT("Gizmo_Scale", "缩放 (R)").ToString().c_str(), EGizmoMode::Scale);
+        }
 
         if (InOutInspect.IsActive())
         {
@@ -69,6 +671,131 @@ FViewportPanelResult SViewportPanel::Draw(
     return Res;
 }
 
+// ============================================================================
+// SOutlinerPanel (Hierarchical Scene Graph Tree + Add/Delete/Drag-Reparent)
+// ============================================================================
+bool SOutlinerPanel::NodeMatchesFilter(const UWorld& World, uint64 NodeId, const FString& FilterLower) const
+{
+    if (FilterLower.empty()) return true;
+    const FSceneNode* N = World.FindNode(NodeId);
+    if (!N) return false;
+    if (ToLowerAscii(N->Name).find(FilterLower) != FString::npos) return true;
+    for (uint64 ChildId : N->ChildIds)
+    {
+        if (NodeMatchesFilter(World, ChildId, FilterLower)) return true;
+    }
+    return false;
+}
+
+void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& FilterLower)
+{
+    FSceneNode* Node = World.FindNode(NodeId);
+    if (!Node || !NodeMatchesFilter(World, NodeId, FilterLower))
+    {
+        return;
+    }
+
+    ImGui::PushID(static_cast<int>(Node->Id));
+    const bool bHasChildren = !Node->ChildIds.empty();
+    ImGuiTreeNodeFlags Flags =
+        ImGuiTreeNodeFlags_OpenOnArrow |
+        ImGuiTreeNodeFlags_SpanAvailWidth |
+        ImGuiTreeNodeFlags_DefaultOpen;
+    if (!bHasChildren) Flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
+    if (SelectedNodeId == Node->Id) Flags |= ImGuiTreeNodeFlags_Selected;
+
+    // Visibility / enable toggle dot
+    ImGui::Checkbox("##en", &Node->bEnabled);
+    ImGui::SameLine(0.0f, 4.0f);
+
+    const char* Badge = NodeTypeBadge(Node->Type);
+    ImGui::PushStyleColor(ImGuiCol_Text, Node->bEnabled ? NodeTypeColor(Node->Type) : IM_COL32(120, 126, 136, 180));
+    char Label[256]{};
+    std::snprintf(Label, sizeof(Label), "%s %s", Badge, Node->Name.c_str());
+    const bool bOpen = ImGui::TreeNodeEx("##node", Flags, "%s", Label);
+    ImGui::PopStyleColor();
+
+    if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
+    {
+        SelectedNodeId = Node->Id;
+    }
+
+    // Drag source for reparenting
+    if (Node->Type != ESceneNodeType::Camera && Node->Type != ESceneNodeType::PostProcessAndGI)
+    {
+        if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None))
+        {
+            const uint64 PayloadId = Node->Id;
+            ImGui::SetDragDropPayload("UNICORN_SCENE_NODE", &PayloadId, sizeof(PayloadId));
+            ImGui::Text("移动节点: %s", Node->Name.c_str());
+            ImGui::EndDragDropSource();
+        }
+    }
+
+    // Drop target to make dragged node a child of this node
+    if (ImGui::BeginDragDropTarget())
+    {
+        if (const ImGuiPayload* Payload = ImGui::AcceptDragDropPayload("UNICORN_SCENE_NODE"))
+        {
+            const uint64 DraggedId = *static_cast<const uint64*>(Payload->Data);
+            World.ReparentNode(DraggedId, Node->Id);
+        }
+        ImGui::EndDragDropTarget();
+    }
+
+    // Right-click context menu
+    if (ImGui::BeginPopupContextItem("##NodeCtx"))
+    {
+        SelectedNodeId = Node->Id;
+        if (ImGui::MenuItem("在此节点下添加点光源 (带阴影)"))
+        {
+            if (FSceneNode* PL = World.AddPointLightNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 80.0f), Node->Id, true))
+                SelectedNodeId = PL->Id;
+        }
+        if (ImGui::MenuItem("在此节点下添加点光源 (无阴影)"))
+        {
+            if (FSceneNode* PL = World.AddPointLightNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 80.0f), Node->Id, false))
+                SelectedNodeId = PL->Id;
+        }
+        if (ImGui::MenuItem("在此节点下添加分组"))
+        {
+            if (FSceneNode* F = World.CreateNode("新分组", ESceneNodeType::Folder, Node->Id))
+                SelectedNodeId = F->Id;
+        }
+        if (Node->Type != ESceneNodeType::Camera && Node->Type != ESceneNodeType::PostProcessAndGI)
+        {
+            ImGui::Separator();
+            if (ImGui::MenuItem("复制节点"))
+            {
+                if (FSceneNode* Copy = World.DuplicateNode(Node->Id))
+                    SelectedNodeId = Copy->Id;
+            }
+        }
+        if (Node->bRemovable)
+        {
+            ImGui::Separator();
+            if (ImGui::MenuItem("删除节点"))
+            {
+                PendingDeleteNodeId = Node->Id;
+            }
+        }
+        ImGui::EndPopup();
+    }
+
+    if (bHasChildren && bOpen)
+    {
+        // Copy child IDs in case context menu adds/deletes nodes during iteration
+        const TArray<uint64> ChildrenCopy = Node->ChildIds;
+        for (uint64 ChildId : ChildrenCopy)
+        {
+            DrawNodeTree(World, ChildId, FilterLower);
+        }
+        ImGui::TreePop();
+    }
+
+    ImGui::PopID();
+}
+
 void SOutlinerPanel::Draw(UWorld& World)
 {
     const FString Title = LOCTEXT("Panel_Outliner", "场景大纲").ToString() + "###OutlinerPanel";
@@ -78,33 +805,93 @@ void SOutlinerPanel::Draw(UWorld& World)
         return;
     }
 
-    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.56f);
-
-    if (ImGui::Selectable(LOCTEXT("Details_DirLight", "主方向光 (太阳)").ToString().c_str(), SelectedItemIndex == 0))
-        SelectedItemIndex = 0;
-
-    char LightLabel[128]{};
-    std::snprintf(LightLabel, sizeof(LightLabel), "%s (%zu)",
-        LOCTEXT("Details_PointLights", "动态点光源").ToString().c_str(), World.Scene.PointLights.size());
-    if (ImGui::Selectable(LightLabel, SelectedItemIndex == 1))
-        SelectedItemIndex = 1;
-
-    ImGui::Separator();
-    for (size_t i = 0; i < World.Scene.Primitives.size(); ++i)
+    // Default selection to Primary Sun on startup
+    if (SelectedNodeId == 0 || !World.FindNode(SelectedNodeId))
     {
-        auto& P = World.Scene.Primitives[i];
-        if (!P) continue;
-        ImGui::PushID(static_cast<int>(i));
-        ImGui::Checkbox("##vis", &P->bVisible);
-        ImGui::SameLine();
-        if (ImGui::Selectable(P->Name.c_str(), SelectedItemIndex == static_cast<int32>(2 + i)))
-            SelectedItemIndex = static_cast<int32>(2 + i);
-        ImGui::PopID();
+        SelectedNodeId = (World.PrimarySunNodeId != 0) ? World.PrimarySunNodeId :
+                         (!World.Nodes.empty() ? World.Nodes[0]->Id : 0);
     }
+
+    // Top bar: "+ 添加节点" menu + search input
+    if (ImGui::Button(LOCTEXT("Outliner_AddNode", "+ 添加节点").ToString().c_str()))
+    {
+        ImGui::OpenPopup("##AddSceneNodePopup");
+    }
+    if (ImGui::BeginPopup("##AddSceneNodePopup"))
+    {
+        const FVector SpawnPos = World.Camera.Position + FVector(
+            std::cos(DegreesToRadians(World.Camera.YawDeg)) * 220.0f,
+            std::sin(DegreesToRadians(World.Camera.YawDeg)) * 220.0f,
+            40.0f);
+        if (ImGui::MenuItem("点光源 (投射阴影)"))
+        {
+            if (FSceneNode* PL = World.AddPointLightNode(SpawnPos, World.RootLightsFolderId, true))
+                SelectedNodeId = PL->Id;
+        }
+        if (ImGui::MenuItem("点光源 (无阴影)"))
+        {
+            if (FSceneNode* PL = World.AddPointLightNode(SpawnPos, World.RootLightsFolderId, false))
+                SelectedNodeId = PL->Id;
+        }
+        if (ImGui::MenuItem("方向光 (DirectionalLight)"))
+        {
+            if (FSceneNode* DL = World.AddDirectionalLightNode(World.RootLightsFolderId))
+                SelectedNodeId = DL->Id;
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("分组节点 (Folder)"))
+        {
+            if (FSceneNode* F = World.CreateNode("新分组", ESceneNodeType::Folder, 0))
+                SelectedNodeId = F->Id;
+        }
+        ImGui::EndPopup();
+    }
+
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
+    ImGui::InputTextWithHint("##SearchNodes", LOCTEXT("Outliner_Search", "搜索节点...").ToString().c_str(), SearchBuf, sizeof(SearchBuf));
+    ImGui::Separator();
+
+    const FString FilterLower = ToLowerAscii(SearchBuf);
+    const TArray<FSceneNode*> Roots = World.GetRootNodes();
+    for (FSceneNode* Root : Roots)
+    {
+        if (Root) DrawNodeTree(World, Root->Id, FilterLower);
+    }
+
+    // Empty area drop target moves dragged node to root
+    ImVec2 Remain = ImGui::GetContentRegionAvail();
+    if (Remain.y > 16.0f)
+    {
+        ImGui::InvisibleButton("##RootDropZone", ImVec2(std::max(10.0f, Remain.x), Remain.y));
+        if (ImGui::BeginDragDropTarget())
+        {
+            if (const ImGuiPayload* Payload = ImGui::AcceptDragDropPayload("UNICORN_SCENE_NODE"))
+            {
+                const uint64 DraggedId = *static_cast<const uint64*>(Payload->Data);
+                World.ReparentNode(DraggedId, 0);
+            }
+            ImGui::EndDragDropTarget();
+        }
+    }
+
+    if (PendingDeleteNodeId != 0)
+    {
+        const uint64 ToDel = PendingDeleteNodeId;
+        PendingDeleteNodeId = 0;
+        if (World.DeleteNode(ToDel) && SelectedNodeId == ToDel)
+        {
+            SelectedNodeId = World.PrimarySunNodeId;
+        }
+    }
+
     ImGui::End();
 }
 
-void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline)
+// ============================================================================
+// SDetailsPanel (Context-Sensitive Component Inspector for Selected Node)
+// ============================================================================
+void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOutSelectedNodeId)
 {
     const FString Title = LOCTEXT("Panel_Details", "属性检视器").ToString() + "###DetailsPanel";
     if (!ImGui::Begin(Title.c_str()))
@@ -113,65 +900,217 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline)
         return;
     }
 
-    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.56f);
-
-    if (ImGui::CollapsingHeader(LOCTEXT("Details_DirLight", "主方向光 (太阳)").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+    FSceneNode* Node = World.FindNode(InOutSelectedNodeId);
+    if (!Node)
     {
-        float Dir[3] = { World.Scene.DirectionalLight.Direction.X, World.Scene.DirectionalLight.Direction.Y, World.Scene.DirectionalLight.Direction.Z };
-        if (ImGui::SliderFloat3("方向", Dir, -1.0f, 1.0f))
-        {
-            const FVector N = FVector(Dir[0], Dir[1], Dir[2]).GetSafeNormal();
-            if (N.SizeSquared() > 1e-4f) World.Scene.DirectionalLight.Direction = N;
-        }
-        float Col[3] = { World.Scene.DirectionalLight.Color.X, World.Scene.DirectionalLight.Color.Y, World.Scene.DirectionalLight.Color.Z };
-        if (ImGui::ColorEdit3("颜色", Col))
-        {
-            World.Scene.DirectionalLight.Color = FVector(Col[0], Col[1], Col[2]);
-        }
-        ImGui::SliderFloat("强度", &World.Scene.DirectionalLight.Intensity, 0.0f, 15.0f);
+        ImGui::TextDisabled("请在左侧场景大纲中选择一个节点。");
+        ImGui::End();
+        return;
     }
 
-    if (ImGui::CollapsingHeader(LOCTEXT("Details_PointLights", "动态点光源").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
-    {
-        ImGui::Checkbox("启用点光源", &World.bEnablePointLights);
-        ImGui::Checkbox("动态轨道动画", &World.bAnimatePointLights);
-        ImGui::SliderFloat("强度倍率", &World.PointLightIntensityScale, 0.0f, 4.0f);
-        ImGui::TextDisabled("当前光源数量: %zu", World.Scene.PointLights.size());
-    }
+    ImGui::PushItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x * 0.56f));
 
-    if (ImGui::CollapsingHeader(LOCTEXT("Details_GI", "全局光照 (GI)").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+    // Node header: type badge, editable name, enabled toggle, delete button
+    ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(NodeTypeColor(Node->Type)),
+        "%s %s", NodeTypeBadge(Node->Type), NodeTypeFullName(Node->Type));
+
+    char NameBuf[128]{};
+    std::strncpy(NameBuf, Node->Name.c_str(), sizeof(NameBuf) - 1);
+    if (ImGui::InputText("名称", NameBuf, sizeof(NameBuf)))
     {
-        const FString ActiveGI = Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination", "NullRenderPass");
-        ImGui::TextDisabled("当前模式: %s", ActiveGI.c_str());
-        ImGui::TextDisabled("DDGI 后端: %s",
-            Pipeline.DDGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "低频 Probe / Sky 降级");
-        float GIInt = Pipeline.GetGIIntensity();
-        if (ImGui::SliderFloat("GI 强度", &GIInt, 0.0f, 3.0f))
+        Node->Name = NameBuf;
+    }
+    ImGui::Checkbox("启用节点", &Node->bEnabled);
+    if (Node->bRemovable)
+    {
+        ImGui::SameLine();
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.18f, 0.90f));
+        if (ImGui::SmallButton("删除节点"))
         {
-            Pipeline.SetGIIntensity(GIInt);
+            const uint64 ToDel = Node->Id;
+            if (World.DeleteNode(ToDel))
+            {
+                InOutSelectedNodeId = World.PrimarySunNodeId;
+                ImGui::PopStyleColor();
+                ImGui::PopItemWidth();
+                ImGui::End();
+                return;
+            }
         }
-        ImGui::SliderFloat("SSGI 半径 (cm)", &Pipeline.SSGIPass.RayRadiusCm, 60.0f, 800.0f);
-        ImGui::SliderFloat("DDGI 滞后系数", &Pipeline.DDGIPass.Hysteresis, 0.50f, 0.99f);
+        ImGui::PopStyleColor();
     }
 
-    if (ImGui::CollapsingHeader(LOCTEXT("Details_PostProcess", "后处理与曝光").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+    ImGui::Separator();
+
+    // Every node owns a Transform component (skip for pure global PostProcess/GI singleton)
+    if (Node->Type != ESceneNodeType::PostProcessAndGI)
     {
-        float Exp = Pipeline.GetExposure();
-        if (ImGui::SliderFloat("曝光度 (Exposure)", &Exp, 0.2f, 4.0f))
+        if (ImGui::CollapsingHeader(LOCTEXT("Details_Transform", "变换组件 (Transform)").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
         {
-            Pipeline.SetExposure(Exp);
+            float Pos[3] = { Node->Transform.Position.X, Node->Transform.Position.Y, Node->Transform.Position.Z };
+            if (ImGui::DragFloat3("位置 (cm)", Pos, 2.5f))
+            {
+                Node->Transform.Position = FVector(Pos[0], Pos[1], Pos[2]);
+            }
+            float Rot[3] = { Node->Transform.Rotation.Pitch, Node->Transform.Rotation.Yaw, Node->Transform.Rotation.Roll };
+            if (ImGui::DragFloat3("旋转 (°)", Rot, 0.5f, -180.0f, 180.0f))
+            {
+                Node->Transform.Rotation = FRotator(std::clamp(Rot[0], -89.0f, 89.0f), Rot[1], Rot[2]);
+            }
+            if (Node->Type == ESceneNodeType::StaticMesh || Node->Type == ESceneNodeType::Folder)
+            {
+                float Scl[3] = { Node->Transform.Scale.X, Node->Transform.Scale.Y, Node->Transform.Scale.Z };
+                if (ImGui::DragFloat3("缩放", Scl, 0.02f, 0.01f, 100.0f))
+                {
+                    Node->Transform.Scale = FVector(std::max(0.01f, Scl[0]), std::max(0.01f, Scl[1]), std::max(0.01f, Scl[2]));
+                }
+            }
+            if (Node->ParentId != 0)
+            {
+                const FVector WP = WorldPosOfNode(*Node);
+                ImGui::TextDisabled("世界坐标: (%.1f, %.1f, %.1f)", WP.X, WP.Y, WP.Z);
+            }
+            ImGui::TextDisabled("提示: 主视口 W/E/R 切换 Gizmo 模式");
         }
     }
 
-    if (ImGui::CollapsingHeader(LOCTEXT("Details_Camera", "摄像机").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+    // Type-specific component inspector (ONLY shows properties relevant to selected node!)
+    if (Node->Type == ESceneNodeType::DirectionalLight)
     {
-        ImGui::TextDisabled("位置: (%.1f, %.1f, %.1f)", World.Camera.Position.X, World.Camera.Position.Y, World.Camera.Position.Z);
-        ImGui::TextDisabled("朝向: Yaw %.1f° / Pitch %.1f°", World.Camera.YawDeg, World.Camera.PitchDeg);
-        ImGui::SliderFloat("移动速度 (cm/s)", &World.Camera.MoveSpeed, 50.0f, 2000.0f);
-        ImGui::SliderFloat("FOV (°)", &World.Camera.FovDeg, 25.0f, 95.0f);
-        if (ImGui::Button(LOCTEXT("Details_ResetCam", "重置相机视角").ToString().c_str()))
+        if (ImGui::CollapsingHeader("方向光属性", ImGuiTreeNodeFlags_DefaultOpen))
         {
-            World.ResetCameraToDefault();
+            float Col[3] = { Node->LightColor.X, Node->LightColor.Y, Node->LightColor.Z };
+            if (ImGui::ColorEdit3("颜色", Col))
+            {
+                Node->LightColor = FVector(Col[0], Col[1], Col[2]);
+            }
+            ImGui::SliderFloat("强度", &Node->LightIntensity, 0.0f, 20.0f);
+            ImGui::Checkbox("投射阴影 (CSM)", &Node->bCastShadow);
+            const FVector Dir = Node->WorldMatrix.TransformVector(FVector::ForwardVector()).GetSafeNormal();
+            ImGui::TextDisabled("光线方向: (%.2f, %.2f, %.2f)", Dir.X, Dir.Y, Dir.Z);
+            if (World.PrimarySunNodeId != Node->Id)
+            {
+                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "注: 当前主方向光槽位仅驱动首盏启用方向光。");
+            }
+        }
+    }
+    else if (Node->Type == ESceneNodeType::PointLight)
+    {
+        if (ImGui::CollapsingHeader("点光源属性", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            float Col[3] = { Node->LightColor.X, Node->LightColor.Y, Node->LightColor.Z };
+            if (ImGui::ColorEdit3("颜色", Col))
+            {
+                Node->LightColor = FVector(Col[0], Col[1], Col[2]);
+            }
+            ImGui::SliderFloat("强度", &Node->LightIntensity, 0.0f, 25.0f);
+            ImGui::SliderFloat("影响半径 (cm)", &Node->LightRadius, 20.0f, 2500.0f);
+            ImGui::Checkbox("投射阴影 (360°)", &Node->bCastShadow);
+            ImGui::Checkbox("轨道动画", &Node->bOrbitAnimation);
+
+            // Report live local shadow atlas slot usage
+            uint32 ActiveShadowLights = 0;
+            int32 MySlot = -1;
+            for (const auto& Other : World.Nodes)
+            {
+                if (Other && Other->Type == ESceneNodeType::PointLight && Other->bEnabled && Other->bCastShadow && Other->LightIntensity > 0.0f)
+                {
+                    if (Other->Id == Node->Id) MySlot = static_cast<int32>(ActiveShadowLights);
+                    ++ActiveShadowLights;
+                }
+            }
+            if (Node->bCastShadow)
+            {
+                if (MySlot >= 0 && MySlot < static_cast<int32>(FCascadedShadowPass::MaxPointShadowLights))
+                    ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "阴影槽位: #%d / %u (已启用)", MySlot, FCascadedShadowPass::MaxPointShadowLights);
+                else
+                    ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "超出同时阴影上限 (%u 盏)", FCascadedShadowPass::MaxPointShadowLights);
+            }
+            else
+            {
+                ImGui::TextDisabled("当前阴影点光源: %u / %u", std::min(ActiveShadowLights, FCascadedShadowPass::MaxPointShadowLights), FCascadedShadowPass::MaxPointShadowLights);
+            }
+        }
+    }
+    else if (Node->Type == ESceneNodeType::StaticMesh)
+    {
+        if (ImGui::CollapsingHeader("静态网格体属性", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::Checkbox("投射阴影", &Node->bCastShadow);
+            if (Node->PrimitiveIndex >= 0 && static_cast<size_t>(Node->PrimitiveIndex) < World.Scene.Primitives.size())
+            {
+                const auto& P = World.Scene.Primitives[static_cast<size_t>(Node->PrimitiveIndex)];
+                if (P && P->Mesh)
+                {
+                    const auto& RD = P->Mesh->RenderData;
+                    ImGui::TextDisabled("资产名: %s", P->Mesh->Name.c_str());
+                    ImGui::TextDisabled("LOD 数: %zu | 材质数: %zu", RD.LODs.size(), RD.Materials.size());
+                    if (!RD.LODs.empty())
+                    {
+                        ImGui::TextDisabled("顶点: %zu | Meshlets: %zu", RD.LODs[0].Vertices.size(), RD.LODs[0].Meshlets.size());
+                    }
+                }
+            }
+        }
+    }
+    else if (Node->Type == ESceneNodeType::Camera)
+    {
+        if (ImGui::CollapsingHeader("摄像机参数", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::SliderFloat("移动速度 (cm/s)", &World.Camera.MoveSpeed, 50.0f, 2000.0f);
+            ImGui::SliderFloat("FOV (°)", &World.Camera.FovDeg, 25.0f, 95.0f);
+            ImGui::DragFloat("NearZ (cm)", &World.Camera.NearZ, 1.0f, 1.0f, 200.0f);
+            ImGui::DragFloat("FarZ (cm)", &World.Camera.FarZ, 50.0f, 500.0f, 100000.0f);
+            if (ImGui::Button(LOCTEXT("Details_ResetCam", "重置相机视角").ToString().c_str()))
+            {
+                World.ResetCameraToDefault();
+            }
+        }
+    }
+    else if (Node->Type == ESceneNodeType::PostProcessAndGI)
+    {
+        if (ImGui::CollapsingHeader(LOCTEXT("Details_GI", "全局光照 (GI)").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            const FString ActiveGI = Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination", "NullRenderPass");
+            ImGui::TextDisabled("当前模式: %s", ActiveGI.c_str());
+            ImGui::TextDisabled("DDGI 后端: %s",
+                Pipeline.DDGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "低频 Probe / Sky 降级");
+            float GIInt = Pipeline.GetGIIntensity();
+            if (ImGui::SliderFloat("GI 强度", &GIInt, 0.0f, 3.0f))
+            {
+                Pipeline.SetGIIntensity(GIInt);
+            }
+            ImGui::SliderFloat("SSGI 半径 (cm)", &Pipeline.SSGIPass.RayRadiusCm, 60.0f, 800.0f);
+            ImGui::SliderFloat("DDGI 滞后系数", &Pipeline.DDGIPass.Hysteresis, 0.50f, 0.99f);
+        }
+
+        if (ImGui::CollapsingHeader(LOCTEXT("Details_PostProcess", "后处理与曝光").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            float Exp = Pipeline.GetExposure();
+            if (ImGui::SliderFloat("曝光度 (Exposure)", &Exp, 0.2f, 4.0f))
+            {
+                Pipeline.SetExposure(Exp);
+            }
+        }
+
+        if (ImGui::CollapsingHeader("全局光源控制", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::Checkbox("启用所有点光源", &World.bEnablePointLights);
+            ImGui::Checkbox("动态轨道动画", &World.bAnimatePointLights);
+            ImGui::SliderFloat("点光源全局倍率", &World.PointLightIntensityScale, 0.0f, 4.0f);
+            ImGui::TextDisabled("当前活跃点光源: %zu", World.Scene.PointLights.size());
+        }
+    }
+    else if (Node->Type == ESceneNodeType::Folder)
+    {
+        if (ImGui::CollapsingHeader("分组概览", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::TextDisabled("子节点数量: %zu", Node->ChildIds.size());
+            if (ImGui::Button("在此分组添加点光源 (带阴影)"))
+            {
+                if (FSceneNode* PL = World.AddPointLightNode(World.Camera.Position + FVector(0.0f, 180.0f, 40.0f), Node->Id, true))
+                    InOutSelectedNodeId = PL->Id;
+            }
         }
     }
 
@@ -179,6 +1118,9 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline)
     ImGui::End();
 }
 
+// ============================================================================
+// SProfilerPanel
+// ============================================================================
 void SProfilerPanel::Draw(
     const TArray<FStageRuntimeStats>& Stats,
     uint32 ActivePasses,
@@ -192,8 +1134,6 @@ void SProfilerPanel::Draw(
         ImGui::End();
         return;
     }
-
-    ImGui::PushItemWidth(ImGui::GetContentRegionAvail().x * 0.56f);
 
     ImGui::Text("%s: %u   |   %s: %u   |   %s: %.2f MB   |   %s: ",
         LOCTEXT("Profiler_ActivePasses", "活跃 RDG Pass").ToString().c_str(), ActivePasses,

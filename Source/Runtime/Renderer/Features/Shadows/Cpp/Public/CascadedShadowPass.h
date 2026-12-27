@@ -6,7 +6,14 @@
 struct FCascadedShadowData
 {
     FRDGTextureHandle ShadowAtlas;
+    FRDGTextureHandle LocalShadowAtlas;
     FRHIBufferRef ShadowDataBuffer;
+    TArray<int32> PointLightShadowSlots;
+
+    int32 GetPointShadowSlot(uint32 LightIdx) const
+    {
+        return (LightIdx < PointLightShadowSlots.size()) ? PointLightShadowSlots[LightIdx] : -1;
+    }
 };
 
 class FCascadedShadowPass final : public FRenderPass
@@ -14,6 +21,9 @@ class FCascadedShadowPass final : public FRenderPass
 public:
     static constexpr uint32 AtlasResolution = 4096;
     static constexpr uint32 CascadeCount = 4;
+    static constexpr uint32 MaxPointShadowLights = 8;
+    static constexpr uint32 LocalAtlasResolution = 2048;
+    static constexpr uint32 LocalAtlasGrid = 8; // 8x8 = 64 tiles of 256x256 (holds 8x6=48 faces)
 
     FCascadedShadowPass();
 

@@ -22,10 +22,11 @@ public:
     //   5. Visibility Resolve (analytic barycentrics -> standardized GBufferA/B/C + MotionVector)
     FGBufferTargets AddToRDG(
         FRDGBuilder& Builder,
-        const FGPUScene& GPUScene,
+        FGPUScene& GPUScene,
         const FSceneView& View,
         FRDGTextureHandle* OutHiZHandle = nullptr,
-        uint64 FrameIndex = 0);
+        uint64 FrameIndex = 0,
+        const FScene* SceneForSync = nullptr);
 
 private:
     bool EnsureHiZResources(FDynamicRHI& RHI, uint32 ViewportW, uint32 ViewportH);

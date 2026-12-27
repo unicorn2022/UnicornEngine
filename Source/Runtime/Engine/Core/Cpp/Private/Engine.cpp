@@ -255,6 +255,20 @@ int32 UEngine::Run(const FEngineInitParams& Params)
             Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "HybridGIPass");
     }
 
+    if (InitParams.PointShadowCount > 0)
+    {
+        uint32 EnabledCount = 0;
+        for (const auto& N : ActiveWorld->Nodes)
+        {
+            if (N && N->Type == ESceneNodeType::PointLight && EnabledCount < InitParams.PointShadowCount)
+            {
+                N->bCastShadow = true;
+                ++EnabledCount;
+            }
+        }
+        ActiveWorld->UpdateSceneGraphAndSyncScene(0.0f);
+    }
+
     if (!OnPostInitialize())
     {
         OnPreShutdown();
@@ -418,6 +432,7 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
         constexpr float Sensitivity = 0.14f;
         ActiveWorld->Camera.YawDeg += static_cast<float>(Ev.motion.xrel) * Sensitivity;
         ActiveWorld->Camera.PitchDeg = std::clamp(ActiveWorld->Camera.PitchDeg - static_cast<float>(Ev.motion.yrel) * Sensitivity, -85.0f, 85.0f);
+        ActiveWorld->SyncCameraToNode();
     }
     return false;
 }
@@ -433,6 +448,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
     }
     UpdateCameraInput(*ActiveWorld, DeltaSec, true);
+    ActiveWorld->SyncCameraToNode();
     ActiveWorld->Tick(DeltaSec, TimeSec);
 
     const FIntPoint VPSize = VulkanRHI.GetViewport()->GetSize();

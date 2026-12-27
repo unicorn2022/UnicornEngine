@@ -68,6 +68,7 @@ class FGPUScene
 {
 public:
     void UploadFromScene(FDynamicRHI& RHI, const FScene& Scene);
+    void SyncInstanceTransforms(class FRHICommandList& Cmd, const FScene& Scene);
     void Shutdown();
 
     bool IsValid() const
@@ -94,4 +95,8 @@ private:
     uint32 UniqueMeshletCount = 0;
     uint32 MeshletInstanceCount = 0;
     uint64 GpuPersistentBytes = 0;
+    TArray<FGPUSceneInstance> CachedInstances;
+    TArray<const FPrimitiveSceneProxy*> InstanceProxies;
+    TArray<float> CachedLocalRadii;
+    TArray<FVector> CachedLocalCenters;
 };

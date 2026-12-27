@@ -186,6 +186,11 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
     uint InstanceID = Pair.x;
     uint GlobalMeshletID = Pair.y;
 
+    float4 WorldBS = asfloat(InstBuf.Load4(InstanceID * 160u + 128u));
+    if (WorldBS.w < 0.0)
+    {
+        return false; // Hidden scene node
+    }
     float4x4 WorldMat = LoadMat4(InstBuf, InstanceID * 160u);
     uint MLOff = GlobalMeshletID * 64u;
     float4 LocalSphere = asfloat(MLBuf.Load4(MLOff + 0u));

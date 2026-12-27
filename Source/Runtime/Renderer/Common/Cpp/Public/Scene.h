@@ -20,6 +20,8 @@ struct FDirectionalLightData
     FVector Direction = FVector(0.45f, 0.35f, -0.82f).GetSafeNormal(); // Points along light rays
     FVector Color = FVector(1.0f, 0.96f, 0.88f);
     float Intensity = 3.2f;
+    bool bEnabled = true;
+    bool bCastShadow = true;
 };
 
 struct FPointLightData
@@ -28,6 +30,8 @@ struct FPointLightData
     float Radius = 500.0f; // cm
     FVector Color = FVector(1.0f, 1.0f, 1.0f);
     float Intensity = 2.5f;
+    bool bCastShadow = false;
+    int32 ShadowSlot = -1;
 };
 
 struct FSceneView

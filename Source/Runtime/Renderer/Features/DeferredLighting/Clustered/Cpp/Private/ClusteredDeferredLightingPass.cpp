@@ -28,8 +28,10 @@ namespace
         float Radius;
         float Color[3];
         float Intensity;
+        int32 ShadowSlot;
+        uint32 Pad[3];
     };
-    static_assert(sizeof(FGPUPointLight) == 32, "FGPUPointLight must be 32 bytes");
+    static_assert(sizeof(FGPUPointLight) == 48, "FGPUPointLight must be 48 bytes");
 
     struct FClusterBuildPC
     {
@@ -216,6 +218,8 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         PackedLights[i].Color[1] = Src.Color.Y;
         PackedLights[i].Color[2] = Src.Color.Z;
         PackedLights[i].Intensity = Src.Intensity;
+        PackedLights[i].ShadowSlot = ShadowData ? ShadowData->GetPointShadowSlot(i) : -1;
+        PackedLights[i].Pad[0] = 0; PackedLights[i].Pad[1] = 0; PackedLights[i].Pad[2] = 0;
     }
 
     FRHIBufferRef ShadowDataBuf;
@@ -228,6 +232,10 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     if (ShadowData && ShadowData->ShadowAtlas.IsValid() && ShadowData->ShadowDataBuffer)
     {
         ShadeReads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVCompute });
+        if (ShadowData->LocalShadowAtlas.IsValid())
+        {
+            ShadeReads.push_back({ ShadowData->LocalShadowAtlas, ERHIAccess::SRVCompute });
+        }
         ShadowDataBuf = ShadowData->ShadowDataBuffer;
     }
 

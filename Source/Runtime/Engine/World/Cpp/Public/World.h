@@ -14,6 +14,53 @@ struct FCameraState
     float MoveSpeed = 380.0f;
 };
 
+// Every scene node owns a Transform component (UE LH Z-Up, 1 unit = 1 cm)
+struct FTransformComponent
+{
+    FVector Position = FVector::ZeroVector();
+    FRotator Rotation = FRotator(0.0f, 0.0f, 0.0f); // Pitch (+UP), Yaw (+Right/+Y from +X), Roll
+    FVector Scale = FVector::OneVector();
+
+    FMatrix LocalMatrix() const;
+    FVector GetForwardVector() const;
+    void SetFromMatrix(const FMatrix& Mat);
+};
+
+enum class ESceneNodeType : uint8
+{
+    Folder = 0,
+    Camera,
+    DirectionalLight,
+    PointLight,
+    StaticMesh,
+    PostProcessAndGI
+};
+
+struct FSceneNode
+{
+    uint64 Id = 0;
+    FString Name;
+    ESceneNodeType Type = ESceneNodeType::Folder;
+    uint64 ParentId = 0; // 0 = root
+    TArray<uint64> ChildIds;
+    bool bEnabled = true;
+    bool bRemovable = true;
+
+    FTransformComponent Transform;
+    FMatrix WorldMatrix = FMatrix::Identity();
+
+    // Light payload (DirectionalLight / PointLight)
+    FVector LightColor = FVector(1.0f, 0.96f, 0.88f);
+    float LightIntensity = 5.2f;
+    float LightRadius = 450.0f;
+    bool bCastShadow = false;
+    bool bOrbitAnimation = false;
+    uint32 OrbitIndex = 0;
+
+    // StaticMesh payload
+    int32 PrimitiveIndex = -1;
+};
+
 class UWorld
 {
 public:
@@ -27,11 +74,25 @@ public:
 
     void Tick(float DeltaSec, float TimeSec);
     void ResetCameraToDefault();
+    void SyncCameraToNode();
     FSceneView BuildSceneView(const FIntPoint& ViewportSize, float TimeSec);
 
-    // Deep-copy scene state (proxies/lights/camera) for zero-pollution Play-In-Editor
-    TSharedPtr<UWorld> CloneForPIE() const;
+    // Scene Graph node API
+    FSceneNode* FindNode(uint64 NodeId);
+    const FSceneNode* FindNode(uint64 NodeId) const;
+    TArray<FSceneNode*> GetRootNodes() const;
+    FSceneNode* CreateNode(const FString& Name, ESceneNodeType Type, uint64 ParentId = 0);
+    FSceneNode* AddPointLightNode(const FVector& WorldPos, uint64 ParentId = 0, bool bCastShadow = true);
+    FSceneNode* AddDirectionalLightNode(uint64 ParentId = 0);
+    FSceneNode* DuplicateNode(uint64 NodeId);
+    bool DeleteNode(uint64 NodeId);
+    bool ReparentNode(uint64 NodeId, uint64 NewParentId);
+    bool IsDescendantOf(uint64 CandidateId, uint64 AncestorId) const;
+    FMatrix GetParentWorldMatrix(uint64 NodeId) const;
+    void UpdateSceneGraphAndSyncScene(float TimeSec);
 
+    // Deep-copy scene state (nodes/proxies/lights/camera) for zero-pollution Play-In-Editor
+    TSharedPtr<UWorld> CloneForPIE() const;
     void ClearGPUResources();
 
     FScene Scene;
@@ -53,8 +114,23 @@ public:
     FString LoadedModelPath;
     TSharedPtr<UStaticMesh> PrimaryMesh;
 
+    // Scene Graph storage & well-known root IDs
+    TArray<TSharedPtr<FSceneNode>> Nodes;
+    uint64 NextNodeId = 1;
+    uint64 RootLightsFolderId = 0;
+    uint64 RootMeshesFolderId = 0;
+    uint64 CameraNodeId = 0;
+    uint64 EnvironmentNodeId = 0;
+    uint64 PrimarySunNodeId = 0;
+
 private:
+    void BuildDefaultSceneGraph();
+    void UpdateNodeWorldRecursive(uint64 NodeId, const FMatrix& ParentWorld, float TimeSec);
+    void DetachFromParent(FSceneNode& Node);
+    void DeleteSubtreeRecursive(uint64 NodeId);
+
     FMatrix PrevViewProj = FMatrix::Identity();
     bool bHasPrevViewProj = false;
+    uint32 UserLightCounter = 1;
     TArray<float> BaseLightIntensities;
 };

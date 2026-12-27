@@ -118,13 +118,18 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(
     if (ShadowData && ShadowData->ShadowAtlas.IsValid() && ShadowData->ShadowDataBuffer)
     {
         Reads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVGraphics });
+        if (ShadowData->LocalShadowAtlas.IsValid())
+        {
+            Reads.push_back({ ShadowData->LocalShadowAtlas, ERHIAccess::SRVGraphics });
+        }
         ShadowDataBuf = ShadowData->ShadowDataBuffer;
     }
     TArray<FRDGTextureUsage> Writes = {
         { SceneHDR, ERHIAccess::RTV }
     };
 
-    Builder.AddPass("StandardDeferredLightingPass", Reads, Writes, [this, GBuffer, SceneHDR, ShadowDataBuf, &Scene, View, bSuppressDiffuseIBL](FRDGPassExecuteContext& Ctx)
+    TArray<int32> PointSlots = ShadowData ? ShadowData->PointLightShadowSlots : TArray<int32>{};
+    Builder.AddPass("StandardDeferredLightingPass", Reads, Writes, [this, GBuffer, SceneHDR, ShadowDataBuf, PointSlots = std::move(PointSlots), &Scene, View, bSuppressDiffuseIBL](FRDGPassExecuteContext& Ctx)
     {
         if (!DirectionalPSO || !PointLightAdditivePSO || !PointSampler) return;
 
@@ -173,8 +178,13 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(
         if (!Scene.PointLights.empty())
         {
             Cmd.SetGraphicsPipeline(PointLightAdditivePSO);
-            for (const auto& PL : Scene.PointLights)
+            const uint32 BaseSampPacked = (PointSampler->GetBindlessIndex() & 0xFFFFu) | ((bSuppressDiffuseIBL ? 1u : 0u) << 16u);
+            for (size_t i = 0; i < Scene.PointLights.size(); ++i)
             {
+                const auto& PL = Scene.PointLights[i];
+                const int32 SSlot = (i < PointSlots.size()) ? PointSlots[i] : -1;
+                const uint32 EncodedSlot = (SSlot >= 0) ? static_cast<uint32>(SSlot + 1) : 0u;
+                PC.SamplerIdx = BaseSampPacked | ((EncodedSlot & 0xFFu) << 17u);
                 PC.LightPosOrDir[0] = PL.Position.X;
                 PC.LightPosOrDir[1] = PL.Position.Y;
                 PC.LightPosOrDir[2] = PL.Position.Z;

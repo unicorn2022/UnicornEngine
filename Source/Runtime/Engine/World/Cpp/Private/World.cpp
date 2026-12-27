@@ -2,6 +2,57 @@
 #include "AssetArchive.h"
 #include "DynamicRHI.h"
 
+namespace
+{
+    FRotator DirectionToRotator(const FVector& Dir)
+    {
+        const FVector N = Dir.GetSafeNormal();
+        const float YawDeg = RadiansToDegrees(std::atan2(N.Y, N.X));
+        const float PitchDeg = RadiansToDegrees(std::asin(std::clamp(N.Z, -0.9999f, 0.9999f)));
+        return FRotator(PitchDeg, YawDeg, 0.0f);
+    }
+
+    FVector TransformPositionFromMatrix(const FMatrix& M)
+    {
+        return FVector(M.M[3][0], M.M[3][1], M.M[3][2]);
+    }
+}
+
+FMatrix FTransformComponent::LocalMatrix() const
+{
+    const glm::quat QZ = glm::angleAxis(DegreesToRadians(Rotation.Yaw), glm::vec3(0.0f, 0.0f, 1.0f));
+    // Negative pitch around +Y so positive Pitch tilts +X forward upward (+Z)
+    const glm::quat QY = glm::angleAxis(DegreesToRadians(-Rotation.Pitch), glm::vec3(0.0f, 1.0f, 0.0f));
+    const glm::quat QX = glm::angleAxis(DegreesToRadians(Rotation.Roll), glm::vec3(1.0f, 0.0f, 0.0f));
+    const glm::quat Q = QZ * QY * QX;
+    return FMatrix::Translation(Position) *
+           FMatrix::Rotation(FQuat(Q.x, Q.y, Q.z, Q.w)) *
+           FMatrix::Scale(Scale);
+}
+
+FVector FTransformComponent::GetForwardVector() const
+{
+    const float YawRad = DegreesToRadians(Rotation.Yaw);
+    const float PitchRad = DegreesToRadians(Rotation.Pitch);
+    return FVector(
+        std::cos(PitchRad) * std::cos(YawRad),
+        std::cos(PitchRad) * std::sin(YawRad),
+        std::sin(PitchRad)).GetSafeNormal();
+}
+
+void FTransformComponent::SetFromMatrix(const FMatrix& Mat)
+{
+    Position = TransformPositionFromMatrix(Mat);
+    const glm::vec3 C0(Mat.M[0][0], Mat.M[0][1], Mat.M[0][2]);
+    const glm::vec3 C1(Mat.M[1][0], Mat.M[1][1], Mat.M[1][2]);
+    const glm::vec3 C2(Mat.M[2][0], Mat.M[2][1], Mat.M[2][2]);
+    Scale.X = std::max(0.01f, glm::length(C0));
+    Scale.Y = std::max(0.01f, glm::length(C1));
+    Scale.Z = std::max(0.01f, glm::length(C2));
+    const glm::vec3 Fwd = C0 / Scale.X;
+    Rotation = DirectionToRotator(FVector(Fwd.x, Fwd.y, Fwd.z));
+}
+
 UWorld::UWorld()
     : PhysicsScene(std::make_unique<FNullPhysicsScene>())
 {
@@ -76,6 +127,8 @@ bool UWorld::LoadStaticMeshScene(
         : FVector(0.62f, 0.38f, -0.68f).GetSafeNormal();
     Scene.DirectionalLight.Color = FVector(1.0f, 0.96f, 0.88f);
     Scene.DirectionalLight.Intensity = 5.2f;
+    Scene.DirectionalLight.bEnabled = true;
+    Scene.DirectionalLight.bCastShadow = true;
 
     Scene.PointLights.resize(RequestedLights);
     BaseLightIntensities.resize(RequestedLights);
@@ -106,7 +159,7 @@ bool UWorld::LoadStaticMeshScene(
             else if (Hue < 5.0f) Col = FVector(X, 0.2f, 1.0f);
             else Col = FVector(1.0f, 0.2f, X);
         }
-        Scene.PointLights[i] = { SceneCenter, LightRadius, Col, BaseIntensity };
+        Scene.PointLights[i] = { SceneCenter, LightRadius, Col, BaseIntensity, false, -1 };
         BaseLightIntensities[i] = BaseIntensity;
     }
 
@@ -132,38 +185,311 @@ bool UWorld::LoadStaticMeshScene(
     Camera = DefaultCamera;
     bHasPrevViewProj = false;
 
-    Tick(0.0f, 0.0f);
+    BuildDefaultSceneGraph();
+    UpdateSceneGraphAndSyncScene(0.0f);
     return true;
+}
+
+void UWorld::BuildDefaultSceneGraph()
+{
+    Nodes.clear();
+    NextNodeId = 1;
+    UserLightCounter = 1;
+
+    // 1. Camera (root, non-removable)
+    if (FSceneNode* CamNode = CreateNode("主摄像机", ESceneNodeType::Camera, 0))
+    {
+        CameraNodeId = CamNode->Id;
+        CamNode->bRemovable = false;
+        CamNode->Transform.Position = Camera.Position;
+        CamNode->Transform.Rotation = FRotator(Camera.PitchDeg, Camera.YawDeg, 0.0f);
+    }
+
+    // 2. Environment & GI (root, non-removable)
+    if (FSceneNode* EnvNode = CreateNode("渲染环境与全局光照", ESceneNodeType::PostProcessAndGI, 0))
+    {
+        EnvironmentNodeId = EnvNode->Id;
+        EnvNode->bRemovable = false;
+    }
+
+    // 3. Lights folder
+    if (FSceneNode* LightsFolder = CreateNode("光照", ESceneNodeType::Folder, 0))
+    {
+        RootLightsFolderId = LightsFolder->Id;
+        LightsFolder->bRemovable = false;
+
+        if (FSceneNode* Sun = CreateNode("主方向光 (太阳)", ESceneNodeType::DirectionalLight, RootLightsFolderId))
+        {
+            PrimarySunNodeId = Sun->Id;
+            Sun->Transform.Position = FVector(SceneCenter.X, SceneCenter.Y, SceneBounds.Max.Z + 120.0f);
+            Sun->Transform.Rotation = DirectionToRotator(Scene.DirectionalLight.Direction);
+            Sun->LightColor = Scene.DirectionalLight.Color;
+            Sun->LightIntensity = Scene.DirectionalLight.Intensity;
+            Sun->bCastShadow = true;
+        }
+
+        for (size_t i = 0; i < Scene.PointLights.size(); ++i)
+        {
+            char Buf[64]{};
+            std::snprintf(Buf, sizeof(Buf), "点光源_%02zu", i + 1);
+            if (FSceneNode* PL = CreateNode(Buf, ESceneNodeType::PointLight, RootLightsFolderId))
+            {
+                PL->LightColor = Scene.PointLights[i].Color;
+                PL->LightIntensity = Scene.PointLights[i].Intensity;
+                PL->LightRadius = Scene.PointLights[i].Radius;
+                PL->bCastShadow = Scene.PointLights[i].bCastShadow;
+                PL->bOrbitAnimation = true;
+                PL->OrbitIndex = static_cast<uint32>(i);
+            }
+        }
+    }
+
+    // 4. Meshes folder
+    if (FSceneNode* MeshesFolder = CreateNode("场景几何体", ESceneNodeType::Folder, 0))
+    {
+        RootMeshesFolderId = MeshesFolder->Id;
+        MeshesFolder->bRemovable = false;
+        for (size_t i = 0; i < Scene.Primitives.size(); ++i)
+        {
+            const auto& P = Scene.Primitives[i];
+            if (!P) continue;
+            if (FSceneNode* M = CreateNode(P->Name, ESceneNodeType::StaticMesh, RootMeshesFolderId))
+            {
+                M->PrimitiveIndex = static_cast<int32>(i);
+                M->bCastShadow = P->bCastShadow;
+                M->bEnabled = P->bVisible;
+                M->bRemovable = (i != 0);
+                M->Transform.SetFromMatrix(P->LocalToWorld);
+            }
+        }
+    }
+}
+
+FSceneNode* UWorld::FindNode(uint64 NodeId)
+{
+    if (NodeId == 0) return nullptr;
+    for (const auto& N : Nodes)
+    {
+        if (N && N->Id == NodeId) return N.get();
+    }
+    return nullptr;
+}
+
+const FSceneNode* UWorld::FindNode(uint64 NodeId) const
+{
+    if (NodeId == 0) return nullptr;
+    for (const auto& N : Nodes)
+    {
+        if (N && N->Id == NodeId) return N.get();
+    }
+    return nullptr;
+}
+
+TArray<FSceneNode*> UWorld::GetRootNodes() const
+{
+    TArray<FSceneNode*> Roots;
+    for (const auto& N : Nodes)
+    {
+        if (N && N->ParentId == 0) Roots.push_back(N.get());
+    }
+    return Roots;
+}
+
+FSceneNode* UWorld::CreateNode(const FString& Name, ESceneNodeType Type, uint64 ParentId)
+{
+    auto Node = std::make_shared<FSceneNode>();
+    Node->Id = NextNodeId++;
+    Node->Name = Name;
+    Node->Type = Type;
+    Node->ParentId = 0;
+    Nodes.push_back(Node);
+
+    if (ParentId != 0)
+    {
+        if (FSceneNode* Parent = FindNode(ParentId))
+        {
+            Node->ParentId = ParentId;
+            Parent->ChildIds.push_back(Node->Id);
+        }
+    }
+    return Node.get();
+}
+
+FSceneNode* UWorld::AddPointLightNode(const FVector& WorldPos, uint64 ParentId, bool bCastShadow)
+{
+    if (ParentId == 0) ParentId = RootLightsFolderId;
+    char Buf[64]{};
+    std::snprintf(Buf, sizeof(Buf), "新增点光源_%02u", UserLightCounter++);
+    FSceneNode* PL = CreateNode(Buf, ESceneNodeType::PointLight, ParentId);
+    if (!PL) return nullptr;
+    PL->LightColor = FVector(1.0f, 0.88f, 0.68f);
+    PL->LightIntensity = bIsLargeInterior ? 3.2f : 2.5f;
+    PL->LightRadius = bIsLargeInterior ? 520.0f : 380.0f;
+    PL->bCastShadow = bCastShadow;
+    PL->bOrbitAnimation = false;
+    PL->bRemovable = true;
+    const FMatrix ParentInv = GetParentWorldMatrix(PL->Id).Inverted();
+    PL->Transform.Position = ParentInv.TransformPosition(WorldPos);
+    PL->WorldMatrix = GetParentWorldMatrix(PL->Id) * PL->Transform.LocalMatrix();
+    return PL;
+}
+
+FSceneNode* UWorld::AddDirectionalLightNode(uint64 ParentId)
+{
+    if (ParentId == 0) ParentId = RootLightsFolderId;
+    char Buf[64]{};
+    std::snprintf(Buf, sizeof(Buf), "新增方向光_%02u", UserLightCounter++);
+    FSceneNode* DL = CreateNode(Buf, ESceneNodeType::DirectionalLight, ParentId);
+    if (!DL) return nullptr;
+    DL->Transform.Position = SceneCenter + FVector(0.0f, 0.0f, 260.0f);
+    DL->Transform.Rotation = FRotator(-50.0f, 40.0f, 0.0f);
+    DL->LightColor = FVector(0.88f, 0.94f, 1.0f);
+    DL->LightIntensity = 2.0f;
+    DL->bCastShadow = false;
+    DL->bRemovable = true;
+    return DL;
+}
+
+FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
+{
+    const FSceneNode* Src = FindNode(NodeId);
+    if (!Src || Src->Type == ESceneNodeType::Camera || Src->Type == ESceneNodeType::PostProcessAndGI)
+    {
+        return nullptr;
+    }
+    FSceneNode* Copy = CreateNode(Src->Name + "_副本", Src->Type, Src->ParentId);
+    if (!Copy) return nullptr;
+    Copy->bEnabled = Src->bEnabled;
+    Copy->bRemovable = true;
+    Copy->Transform = Src->Transform;
+    Copy->Transform.Position = Copy->Transform.Position + FVector(40.0f, 0.0f, 0.0f);
+    Copy->LightColor = Src->LightColor;
+    Copy->LightIntensity = Src->LightIntensity;
+    Copy->LightRadius = Src->LightRadius;
+    Copy->bCastShadow = Src->bCastShadow;
+    Copy->bOrbitAnimation = false;
+    Copy->PrimitiveIndex = -1; // Only duplicate transform/light nodes without duplicating GPU mesh buffers
+    if (Src->Type == ESceneNodeType::StaticMesh)
+    {
+        Copy->Type = ESceneNodeType::Folder;
+    }
+    return Copy;
+}
+
+void UWorld::DetachFromParent(FSceneNode& Node)
+{
+    if (Node.ParentId == 0) return;
+    if (FSceneNode* OldParent = FindNode(Node.ParentId))
+    {
+        auto& C = OldParent->ChildIds;
+        C.erase(std::remove(C.begin(), C.end(), Node.Id), C.end());
+    }
+    Node.ParentId = 0;
+}
+
+void UWorld::DeleteSubtreeRecursive(uint64 NodeId)
+{
+    FSceneNode* Node = FindNode(NodeId);
+    if (!Node) return;
+    TArray<uint64> ChildrenCopy = Node->ChildIds;
+    for (uint64 ChildId : ChildrenCopy)
+    {
+        DeleteSubtreeRecursive(ChildId);
+    }
+    DetachFromParent(*Node);
+    Nodes.erase(std::remove_if(Nodes.begin(), Nodes.end(),
+        [NodeId](const TSharedPtr<FSceneNode>& P) { return !P || P->Id == NodeId; }), Nodes.end());
+}
+
+bool UWorld::DeleteNode(uint64 NodeId)
+{
+    FSceneNode* Node = FindNode(NodeId);
+    if (!Node || !Node->bRemovable)
+    {
+        return false;
+    }
+    DeleteSubtreeRecursive(NodeId);
+    return true;
+}
+
+bool UWorld::IsDescendantOf(uint64 CandidateId, uint64 AncestorId) const
+{
+    uint64 Cur = CandidateId;
+    uint32 Guard = 0;
+    while (Cur != 0 && Guard++ < 256)
+    {
+        if (Cur == AncestorId) return true;
+        const FSceneNode* N = FindNode(Cur);
+        Cur = N ? N->ParentId : 0;
+    }
+    return false;
+}
+
+bool UWorld::ReparentNode(uint64 NodeId, uint64 NewParentId)
+{
+    if (NodeId == NewParentId) return false;
+    FSceneNode* Node = FindNode(NodeId);
+    if (!Node) return false;
+    if (NewParentId != 0 && (!FindNode(NewParentId) || IsDescendantOf(NewParentId, NodeId)))
+    {
+        return false;
+    }
+    const FMatrix OldWorld = Node->WorldMatrix;
+    DetachFromParent(*Node);
+    if (NewParentId != 0)
+    {
+        FSceneNode* NewParent = FindNode(NewParentId);
+        Node->ParentId = NewParentId;
+        NewParent->ChildIds.push_back(NodeId);
+        const FMatrix Local = NewParent->WorldMatrix.Inverted() * OldWorld;
+        Node->Transform.SetFromMatrix(Local);
+    }
+    else
+    {
+        Node->Transform.SetFromMatrix(OldWorld);
+    }
+    return true;
+}
+
+FMatrix UWorld::GetParentWorldMatrix(uint64 NodeId) const
+{
+    const FSceneNode* N = FindNode(NodeId);
+    if (!N || N->ParentId == 0) return FMatrix::Identity();
+    const FSceneNode* P = FindNode(N->ParentId);
+    return P ? P->WorldMatrix : FMatrix::Identity();
+}
+
+void UWorld::SyncCameraToNode()
+{
+    if (FSceneNode* CamNode = FindNode(CameraNodeId))
+    {
+        CamNode->Transform.Position = Camera.Position;
+        CamNode->Transform.Rotation = FRotator(Camera.PitchDeg, Camera.YawDeg, 0.0f);
+    }
 }
 
 void UWorld::ResetCameraToDefault()
 {
     Camera = DefaultCamera;
+    SyncCameraToNode();
     bHasPrevViewProj = false;
 }
 
-void UWorld::Tick(float DeltaSec, float TimeSec)
+void UWorld::UpdateNodeWorldRecursive(uint64 NodeId, const FMatrix& ParentWorld, float TimeSec)
 {
-    if (PhysicsScene && DeltaSec > 0.0f)
-    {
-        PhysicsScene->StepSimulation(DeltaSec);
-    }
+    FSceneNode* Node = FindNode(NodeId);
+    if (!Node) return;
 
-    const float SceneSpan = std::max(1.0f, static_cast<float>(GridSide));
-    for (size_t i = 0; i < Scene.PointLights.size(); ++i)
+    // Optional procedural orbit animation on default point lights
+    if (Node->Type == ESceneNodeType::PointLight && Node->bOrbitAnimation && bAnimatePointLights)
     {
-        if (i < BaseLightIntensities.size())
-        {
-            Scene.PointLights[i].Intensity = BaseLightIntensities[i] * PointLightIntensityScale;
-        }
-        if (!bAnimatePointLights && TimeSec > 0.0f)
-        {
-            continue;
-        }
-        const float Fi = static_cast<float>(i);
+        const float SceneSpan = std::max(1.0f, static_cast<float>(GridSide));
+        const float Fi = static_cast<float>(Node->OrbitIndex);
+        const float Total = static_cast<float>(std::max<uint32>(1u, RequestedLights));
+        FVector WorldPos = Node->Transform.Position;
         if (bIsLargeInterior)
         {
-            const float T = static_cast<float>(i) / static_cast<float>(std::max<size_t>(1, Scene.PointLights.size()));
+            const float T = Fi / Total;
             float XPos = SceneCenter.X;
             float YPos = SceneCenter.Y;
             if (SceneExtentY > SceneExtentX)
@@ -176,21 +502,114 @@ void UWorld::Tick(float DeltaSec, float TimeSec)
                 XPos = SceneCenter.X + (T - 0.5f) * SceneExtentX * 0.78f;
                 YPos = SceneCenter.Y + std::sin(TimeSec * 0.8f + Fi * 1.1f) * SceneExtentY * 0.22f;
             }
-            const float ZPos = SceneBounds.Min.Z + 220.0f + ((i % 2 == 0) ? 0.0f : 320.0f) + std::sin(TimeSec * 1.5f + Fi) * 35.0f;
-            Scene.PointLights[i].Position = FVector(XPos, YPos, ZPos);
+            const float ZPos = SceneBounds.Min.Z + 220.0f + ((Node->OrbitIndex % 2 == 0) ? 0.0f : 320.0f) + std::sin(TimeSec * 1.5f + Fi) * 35.0f;
+            WorldPos = FVector(XPos, YPos, ZPos);
         }
         else
         {
-            const float RingT = static_cast<float>(i % 4) * 0.22f + 0.35f;
+            const float RingT = static_cast<float>(Node->OrbitIndex % 4) * 0.22f + 0.35f;
             const float OrbitR = SceneRadius * SceneSpan * RingT * 0.72f;
-            const float Speed = 0.55f + static_cast<float>(i % 3) * 0.22f;
-            const float Angle = TimeSec * Speed + Fi * (2.0f * UNICORN_PI / std::max(1.0f, static_cast<float>(Scene.PointLights.size())));
-            Scene.PointLights[i].Position = SceneCenter + FVector(
+            const float Speed = 0.55f + static_cast<float>(Node->OrbitIndex % 3) * 0.22f;
+            const float Angle = TimeSec * Speed + Fi * (2.0f * UNICORN_PI / Total);
+            WorldPos = SceneCenter + FVector(
                 std::cos(Angle) * OrbitR,
                 std::sin(Angle) * OrbitR,
                 SceneRadius * 0.28f + std::sin(TimeSec * 1.6f + Fi * 0.7f) * 55.0f);
         }
+        Node->Transform.Position = ParentWorld.Inverted().TransformPosition(WorldPos);
     }
+
+    Node->WorldMatrix = ParentWorld * Node->Transform.LocalMatrix();
+
+    for (uint64 ChildId : Node->ChildIds)
+    {
+        UpdateNodeWorldRecursive(ChildId, Node->WorldMatrix, TimeSec);
+    }
+}
+
+void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
+{
+    for (FSceneNode* Root : GetRootNodes())
+    {
+        UpdateNodeWorldRecursive(Root->Id, FMatrix::Identity(), TimeSec);
+    }
+
+    // Sync Camera node <-> Camera state (if user edited Camera node in Details/Gizmo)
+    if (const FSceneNode* CamNode = FindNode(CameraNodeId))
+    {
+        Camera.Position = TransformPositionFromMatrix(CamNode->WorldMatrix);
+        Camera.YawDeg = CamNode->Transform.Rotation.Yaw;
+        Camera.PitchDeg = std::clamp(CamNode->Transform.Rotation.Pitch, -85.0f, 85.0f);
+    }
+
+    // Reset directional light to disabled until an enabled DirectionalLight node populates it
+    Scene.DirectionalLight.bEnabled = false;
+    Scene.DirectionalLight.bCastShadow = false;
+    Scene.DirectionalLight.Intensity = 0.0f;
+    bool bSetSun = false;
+
+    Scene.PointLights.clear();
+
+    // Helper checks effective enable state walking ancestors
+    auto IsEffectivelyEnabled = [this](const FSceneNode* N) -> bool
+    {
+        uint32 Guard = 0;
+        while (N && Guard++ < 256)
+        {
+            if (!N->bEnabled) return false;
+            N = (N->ParentId != 0) ? FindNode(N->ParentId) : nullptr;
+        }
+        return true;
+    };
+
+    for (const auto& N : Nodes)
+    {
+        if (!N) continue;
+        const bool bActive = IsEffectivelyEnabled(N.get());
+
+        if (N->Type == ESceneNodeType::DirectionalLight && bActive && !bSetSun)
+        {
+            bSetSun = true;
+            Scene.DirectionalLight.bEnabled = true;
+            Scene.DirectionalLight.bCastShadow = N->bCastShadow;
+            Scene.DirectionalLight.Color = N->LightColor;
+            Scene.DirectionalLight.Intensity = N->LightIntensity;
+            const FVector WorldFwd = N->WorldMatrix.TransformVector(FVector::ForwardVector()).GetSafeNormal();
+            Scene.DirectionalLight.Direction = (WorldFwd.SizeSquared() > 1e-4f) ? WorldFwd : FVector(0.28f, 0.34f, -0.90f).GetSafeNormal();
+        }
+        else if (N->Type == ESceneNodeType::PointLight && bActive)
+        {
+            FPointLightData PL;
+            PL.Position = TransformPositionFromMatrix(N->WorldMatrix);
+            PL.Radius = std::max(10.0f, N->LightRadius);
+            PL.Color = N->LightColor;
+            PL.Intensity = std::max(0.0f, N->LightIntensity * PointLightIntensityScale);
+            PL.bCastShadow = N->bCastShadow;
+            PL.ShadowSlot = -1;
+            Scene.PointLights.push_back(PL);
+        }
+        else if (N->Type == ESceneNodeType::StaticMesh && N->PrimitiveIndex >= 0 &&
+                 static_cast<size_t>(N->PrimitiveIndex) < Scene.Primitives.size())
+        {
+            auto& Proxy = Scene.Primitives[static_cast<size_t>(N->PrimitiveIndex)];
+            if (Proxy)
+            {
+                Proxy->PrevLocalToWorld = Proxy->LocalToWorld;
+                Proxy->LocalToWorld = N->WorldMatrix;
+                Proxy->bVisible = bActive;
+                Proxy->bCastShadow = N->bCastShadow;
+            }
+        }
+    }
+}
+
+void UWorld::Tick(float DeltaSec, float TimeSec)
+{
+    if (PhysicsScene && DeltaSec > 0.0f)
+    {
+        PhysicsScene->StepSimulation(DeltaSec);
+    }
+    UpdateSceneGraphAndSyncScene(TimeSec);
 }
 
 FSceneView UWorld::BuildSceneView(const FIntPoint& ViewportSize, float TimeSec)
@@ -228,6 +647,7 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->Camera = Camera;
     Copy->DefaultCamera = DefaultCamera;
     Copy->SceneBounds = SceneBounds;
+    Copy->Scene.SceneBounds = SceneBounds;
     Copy->SceneCenter = SceneCenter;
     Copy->SceneExtentX = SceneExtentX;
     Copy->SceneExtentY = SceneExtentY;
@@ -242,14 +662,26 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->LoadedModelPath = LoadedModelPath;
     Copy->PrimaryMesh = PrimaryMesh;
     Copy->BaseLightIntensities = BaseLightIntensities;
+    Copy->NextNodeId = NextNodeId;
+    Copy->RootLightsFolderId = RootLightsFolderId;
+    Copy->RootMeshesFolderId = RootMeshesFolderId;
+    Copy->CameraNodeId = CameraNodeId;
+    Copy->EnvironmentNodeId = EnvironmentNodeId;
+    Copy->PrimarySunNodeId = PrimarySunNodeId;
+    Copy->UserLightCounter = UserLightCounter;
+    Copy->Nodes.reserve(Nodes.size());
+    for (const auto& N : Nodes)
+    {
+        if (!N) continue;
+        Copy->Nodes.push_back(std::make_shared<FSceneNode>(*N));
+    }
     Copy->Scene.DirectionalLight = Scene.DirectionalLight;
     Copy->Scene.PointLights = Scene.PointLights;
     Copy->Scene.Primitives.reserve(Scene.Primitives.size());
     for (const auto& P : Scene.Primitives)
     {
         if (!P) continue;
-        auto PCopy = std::make_shared<FPrimitiveSceneProxy>(*P);
-        Copy->Scene.Primitives.push_back(PCopy);
+        Copy->Scene.Primitives.push_back(std::make_shared<FPrimitiveSceneProxy>(*P));
     }
     return Copy;
 }
@@ -257,5 +689,6 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
 void UWorld::ClearGPUResources()
 {
     Scene.Primitives.clear();
+    Nodes.clear();
     PrimaryMesh.reset();
 }

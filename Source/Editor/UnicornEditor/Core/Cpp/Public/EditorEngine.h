@@ -23,7 +23,7 @@ private:
     void ApplyEditorTheme(float DpiScale);
     void RecreateViewportRT(uint32 NewW, uint32 NewH);
     void ReleaseViewportRT();
-    void BuildEditorUI(float DeltaSec);
+    void BuildEditorUI(float DeltaSec, const FSceneView& SceneView);
     void EnterPIE();
     void ExitPIE();
 
@@ -36,6 +36,7 @@ private:
     FIntPoint PendingViewportSize{ 960, 540 };
     bool bViewportRTInitialized = false;
     bool bViewportHovered = false;
+    bool bGizmoActive = false;
     bool bImGuiInitialized = false;
     bool bDockLayoutBuilt = false;
 

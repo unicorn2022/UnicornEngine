@@ -110,6 +110,10 @@ float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal
     }
 
     RWByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
+    if (ShadowBuf.Load(288u) == 0u)
+    {
+        return 1.0;
+    }
     float4 Splits     = asfloat(ShadowBuf.Load4(256u));
     uint AtlasTexIdx  = ShadowBuf.Load(272u);
     uint SamplerIdx   = ShadowBuf.Load(276u);
@@ -142,6 +146,66 @@ float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal
     }
 
     return Shadow;
+}
+
+// Per-point-light 6-face omnidirectional cube atlas shadow test (8x8 grid, 2048x2048 D32F)
+float SamplePointLightShadow(uint ShadowDataBufIdx, int ShadowSlot, float3 WorldPos, float3 LightPos, float3 WorldNormal)
+{
+    if (ShadowDataBufIdx == 0xFFFFFFFFu || ShadowSlot < 0)
+    {
+        return 1.0;
+    }
+
+    RWByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
+    uint LocalAtlasIdx = ShadowBuf.Load(292u);
+    uint LocalCount    = ShadowBuf.Load(296u);
+    float LocalRes     = max(asfloat(ShadowBuf.Load(300u)), 1.0);
+    if (LocalAtlasIdx == 0xFFFFFFFFu || uint(ShadowSlot) >= LocalCount)
+    {
+        return 1.0;
+    }
+
+    float3 D = WorldPos - LightPos;
+    float3 A = abs(D);
+    uint FaceIdx = 0u;
+    if (A.x >= A.y && A.x >= A.z)      FaceIdx = (D.x >= 0.0) ? 0u : 1u;
+    else if (A.y >= A.z)               FaceIdx = (D.y >= 0.0) ? 2u : 3u;
+    else                               FaceIdx = (D.z >= 0.0) ? 4u : 5u;
+
+    uint FlatIdx = uint(ShadowSlot) * 6u + FaceIdx;
+    float4x4 FaceVP = LoadCSMMatrix(ShadowBuf, 304u + FlatIdx * 64u);
+    float3 BiasedPos = WorldPos + WorldNormal * 2.5;
+    float4 Clip = mul(FaceVP, float4(BiasedPos, 1.0));
+    if (Clip.w <= 1e-4)
+    {
+        return 1.0;
+    }
+    float3 NDC = Clip.xyz / Clip.w;
+    float2 FaceUV = NDC.xy * 0.5 + 0.5;
+    if (any(FaceUV < 0.0) || any(FaceUV > 1.0) || NDC.z < 0.0 || NDC.z > 1.0)
+    {
+        return 1.0;
+    }
+
+    uint SamplerIdx = ShadowBuf.Load(276u);
+    Texture2D LocalAtlas = BindlessTextures[NonUniformResourceIndex(LocalAtlasIdx)];
+    SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SamplerIdx)];
+
+    float2 TileCoord = float2(float(FlatIdx % 8u), float(FlatIdx / 8u));
+    float TileScale = 1.0 / 8.0;
+    float EdgePad = 1.5 / LocalRes;
+    float2 TileMin = TileCoord * TileScale + float2(EdgePad, EdgePad);
+    float2 TileMax = (TileCoord + 1.0) * TileScale - float2(EdgePad, EdgePad);
+    float2 BaseUV = clamp(TileCoord * TileScale + FaceUV * TileScale, TileMin, TileMax);
+
+    float DepthBias = 0.0012;
+    float2 Texel = float2(1.0 / LocalRes, 1.0 / LocalRes);
+    float Sum = 0.0;
+    Sum += SampleBilinearShadowTap(LocalAtlas, Samp, BaseUV + float2(-0.5, -0.5) * Texel, TileMin, TileMax, LocalRes, NDC.z, DepthBias);
+    Sum += SampleBilinearShadowTap(LocalAtlas, Samp, BaseUV + float2( 0.5, -0.5) * Texel, TileMin, TileMax, LocalRes, NDC.z, DepthBias);
+    Sum += SampleBilinearShadowTap(LocalAtlas, Samp, BaseUV + float2(-0.5,  0.5) * Texel, TileMin, TileMax, LocalRes, NDC.z, DepthBias);
+    Sum += SampleBilinearShadowTap(LocalAtlas, Samp, BaseUV + float2( 0.5,  0.5) * Texel, TileMin, TileMax, LocalRes, NDC.z, DepthBias);
+    return Sum * 0.25;
 }
 
 #endif

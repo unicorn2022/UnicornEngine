@@ -116,7 +116,7 @@ bool UEditorEngine::InitImGui()
         Builder.AddText(AllLocText.c_str());
     }
     Builder.AddText(
-        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•矢栅锥凑糙盏轨遮挡塔剖矩联渲纹绑偏航俯仰朝向");
+        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•矢栅锥凑糙盏轨遮挡塔剖矩联渲纹绑偏航俯仰朝向组灯日机模环副删槽上限搜索新增分组概览影响半径名称世界提示注首参数");
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -389,7 +389,7 @@ bool UEditorEngine::HandleEvent(const SDL_Event& Ev)
     {
         return UEngine::HandleEvent(Ev);
     }
-    if (Ev.type == SDL_MOUSEBUTTONDOWN && Ev.button.button == SDL_BUTTON_RIGHT && bViewportHovered)
+    if (Ev.type == SDL_MOUSEBUTTONDOWN && Ev.button.button == SDL_BUTTON_RIGHT && bViewportHovered && !bGizmoActive)
     {
         bLookingWithMouse = true;
         SDL_SetRelativeMouseMode(SDL_TRUE);
@@ -404,11 +404,12 @@ bool UEditorEngine::HandleEvent(const SDL_Event& Ev)
         constexpr float Sensitivity = 0.14f;
         ActiveWorld->Camera.YawDeg += static_cast<float>(Ev.motion.xrel) * Sensitivity;
         ActiveWorld->Camera.PitchDeg = std::clamp(ActiveWorld->Camera.PitchDeg - static_cast<float>(Ev.motion.yrel) * Sensitivity, -85.0f, 85.0f);
+        ActiveWorld->SyncCameraToNode();
     }
     return false;
 }
 
-void UEditorEngine::BuildEditorUI(float DeltaSec)
+void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
 {
     if (DeltaSec > 1e-4f)
     {
@@ -504,14 +505,18 @@ void UEditorEngine::BuildEditorUI(float DeltaSec)
 
     CachedStageStats = Pipeline.GatherStageStats(VulkanRHI, ViewportRTSize);
 
-    const auto VPRes = ViewportPanel.Draw(ViewportImGuiDescSet, ViewportRTSize, SmoothedFps, Pipeline, InspectSelection);
+    const auto VPRes = ViewportPanel.Draw(
+        ViewportImGuiDescSet, ViewportRTSize, SmoothedFps, Pipeline, InspectSelection,
+        ActiveWorld.get(), OutlinerPanel.SelectedNodeId, SceneView,
+        !bInPIE, !bLookingWithMouse);
     bViewportHovered = VPRes.bHovered;
+    bGizmoActive = VPRes.bGizmoActive;
     PendingViewportSize = VPRes.DesiredSize;
 
     if (ActiveWorld)
     {
         OutlinerPanel.Draw(*ActiveWorld);
-        DetailsPanel.Draw(*ActiveWorld, Pipeline);
+        DetailsPanel.Draw(*ActiveWorld, Pipeline, OutlinerPanel.SelectedNodeId);
     }
     RenderGraphEditor.Draw(Pipeline, CachedStageStats, ViewportRTSize, InspectSelection);
     ProfilerPanel.Draw(CachedStageStats, LastExecutedPasses, LastCulledPasses,
@@ -539,13 +544,15 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
         ActiveWorld->Camera.YawDeg = ActiveWorld->DefaultCamera.YawDeg + std::sin(TimeSec * 1.3f) * 28.0f;
         ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
     }
-    UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse || bViewportHovered);
+    UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse);
+    ActiveWorld->SyncCameraToNode();
     ActiveWorld->Tick(DeltaSec, TimeSec);
 
-    BuildEditorUI(DeltaSec);
+    const FSceneView SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec);
+    BuildEditorUI(DeltaSec, SceneView);
+    ActiveWorld->UpdateSceneGraphAndSyncScene(TimeSec);
     auto DrawSnap = CloneDrawData(ImGui::GetDrawData());
 
-    const FSceneView SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec);
     const FIntPoint SwapSize = VulkanRHI.GetViewport()->GetSize();
     const TArray<FPointLightData> FramePointLights = ActiveWorld->bEnablePointLights ? ActiveWorld->Scene.PointLights : TArray<FPointLightData>{};
     const FDirectionalLightData FrameDirLight = ActiveWorld->Scene.DirectionalLight;

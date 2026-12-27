@@ -24,6 +24,7 @@ struct FEngineInitParams
     uint32 InitialH = 720;
     bool bStartMaximized = false;
     bool bCameraSweep = false;
+    uint32 PointShadowCount = 0;
 };
 
 class UEngine

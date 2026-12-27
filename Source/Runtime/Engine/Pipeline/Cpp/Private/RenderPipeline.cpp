@@ -178,7 +178,7 @@ const FRenderPass* FRenderPipeline::GetActivePass(const FString& StageId) const
 void FRenderPipeline::BuildFrame(
     FRDGBuilder& Builder,
     const FScene& Scene,
-    const FGPUScene& GPUScene,
+    FGPUScene& GPUScene,
     const FSceneView& View,
     FRDGTextureHandle OutputTarget,
     EPinInspectMode InspectMode,
@@ -217,7 +217,7 @@ void FRenderPipeline::BuildFrame(
 
     FRDGTextureHandle HiZHandle;
     FGBufferTargets GBuffer = bUseGPUDriven
-        ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View, &HiZHandle, FrameIndex)
+        ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View, &HiZHandle, FrameIndex, &Scene)
         : ForwardVisPass.AddToRDG(Builder, Scene, View);
 
     FCascadedShadowData ShadowData;

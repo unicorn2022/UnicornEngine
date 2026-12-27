@@ -297,10 +297,11 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
 
 FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     FRDGBuilder& Builder,
-    const FGPUScene& GPUScene,
+    FGPUScene& GPUScene,
     const FSceneView& View,
     FRDGTextureHandle* OutHiZHandle,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    const FScene* SceneForSync)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -393,12 +394,16 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // ------------------------------------------------------------------------
     Builder.AddPass("GPUDriven_Phase1_CullAndRaster", {},
         { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
-        [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, CamData, View, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+        [this, VisBuffer, Out, &GPUScene, SceneForSync, ActiveCamBuf, CamData, View, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
-        // Upload camera matrices strictly on RHIThread after this frame slot's GPU semaphore completes
+        // Upload camera matrices & live instance transforms strictly on RHIThread after semaphore wait
         Cmd.UpdateBuffer(ActiveCamBuf, &CamData, sizeof(CamData));
+        if (SceneForSync)
+        {
+            GPUScene.SyncInstanceTransforms(Cmd, *SceneForSync);
+        }
 
         // Clear DrawCount and OccludedCount
         Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::IndirectArgs, ERHIAccess::CopyDst);

@@ -68,7 +68,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     for (uint i = 0u; i < LightCount && LocalCount < MAX_LIGHTS_PER_CLUSTER; ++i)
     {
-        float4 PosRad = asfloat(LightBuf.Load4(i * 32u));
+        float4 PosRad = asfloat(LightBuf.Load4(i * 48u));
         float3 ViewPos = mul(ViewMat, float4(PosRad.xyz, 1.0)).xyz;
         if (SphereIntersectsAABB(ViewPos, PosRad.w, AABBMin, AABBMax))
         {

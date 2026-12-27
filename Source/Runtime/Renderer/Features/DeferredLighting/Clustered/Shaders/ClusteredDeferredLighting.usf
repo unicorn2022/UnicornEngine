@@ -119,8 +119,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     for (uint k = 0u; k < Count; ++k)
     {
         uint LightIdx = IdxBuf.Load((Offset + k) * 4u);
-        float4 PosRad = asfloat(LightBuf.Load4(LightIdx * 32u));
-        float4 ColInt = asfloat(LightBuf.Load4(LightIdx * 32u + 16u));
+        float4 PosRad = asfloat(LightBuf.Load4(LightIdx * 48u));
+        float4 ColInt = asfloat(LightBuf.Load4(LightIdx * 48u + 16u));
+        int ShadowSlot = asint(LightBuf.Load(LightIdx * 48u + 32u));
 
         float3 ToLight = PosRad.xyz - WorldPos;
         float Dist = length(ToLight);
@@ -132,7 +133,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float NormD = Dist / max(PosRad.w, 1.0);
         float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
         Atten = (Atten * Atten) / max((Dist * 0.01) * (Dist * 0.01) + 0.25, 0.1);
-        Color += EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, ColInt.rgb * ColInt.w * Atten);
+        float PShadow = SamplePointLightShadow(ShadowDataIdx, ShadowSlot, WorldPos, PosRad.xyz, N);
+        Color += EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, ColInt.rgb * ColInt.w * Atten) * PShadow;
     }
 
     OutHDR[DTid.xy] = float4(Color, 1.0);

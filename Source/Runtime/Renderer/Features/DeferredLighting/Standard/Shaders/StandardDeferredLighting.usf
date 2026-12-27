@@ -42,8 +42,9 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     uint GBufferCIdx = PC.PackGBufferCD & 0xFFFFu;
     uint DepthIdx    = PC.PackGBufferCD >> 16u;
 
-    uint SampIdx     = PC.SamplerIdx & 0xFFFFu;
-    uint bNoDiffIBL  = PC.SamplerIdx >> 16u;
+    uint SampIdx      = PC.SamplerIdx & 0xFFFFu;
+    uint bNoDiffIBL   = (PC.SamplerIdx >> 16u) & 1u;
+    int  ShadowSlot   = int((PC.SamplerIdx >> 17u) & 0xFFu) - 1;
 
     SamplerState S = BindlessSamplers[NonUniformResourceIndex(SampIdx)];
     float Depth = BindlessTextures[NonUniformResourceIndex(DepthIdx)].Sample(S, Input.UV).r;
@@ -104,6 +105,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
         Atten = (Atten * Atten) / max((Dist * 0.01) * (Dist * 0.01) + 0.25, 0.1);
         float3 Direct = EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity * Atten);
-        return float4(Direct, 0.0);
+        float PShadow = SamplePointLightShadow(PC.ShadowDataBufIdx, ShadowSlot, WorldPos, PC.LightPosOrDir, N);
+        return float4(Direct * PShadow, 0.0);
     }
 }

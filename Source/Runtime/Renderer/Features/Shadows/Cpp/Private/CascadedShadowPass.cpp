@@ -12,14 +12,19 @@ namespace
 
     struct FCSMShadowDataGPU
     {
-        float CascadeViewProj[4][16]; // 256B
-        float CascadeSplits[4];       //  16B
-        uint32 ShadowAtlasTexIdx;     //   4B
-        uint32 ShadowSamplerIdx;      //   4B
-        float AtlasResolution;        //   4B
-        float NormalBiasCm;           //   4B
+        float CascadeViewProj[4][16];    //    0..255
+        float CascadeSplits[4];          //  256..271
+        uint32 ShadowAtlasTexIdx;        //  272..275
+        uint32 ShadowSamplerIdx;         //  276..279
+        float AtlasResolution;           //  280..283
+        float NormalBiasCm;              //  284..287
+        uint32 bDirectionalCastShadow;   //  288..291
+        uint32 LocalShadowAtlasTexIdx;   //  292..295
+        uint32 LocalShadowCount;         //  296..299
+        float LocalAtlasResolution;      //  300..303
+        float PointFaceViewProj[48][16]; //  304..3375 (8 point lights * 6 cube faces)
     };
-    static_assert(sizeof(FCSMShadowDataGPU) == 288, "FCSMShadowDataGPU must be 288 bytes");
+    static_assert(sizeof(FCSMShadowDataGPU) == 3376, "FCSMShadowDataGPU must be 3376 bytes");
 
     FMatrix ComputeCascadeViewProj(
         const FSceneView& View,
@@ -44,7 +49,6 @@ namespace
             RayDirs[i] = (WorldMid - WorldNear[i]).GetSafeNormal();
         }
 
-        // Approximate slice bounding sphere in world space (LH Z-Up, cm)
         const FVector CamForward = (RayDirs[0] + RayDirs[1] + RayDirs[2] + RayDirs[3]).GetSafeNormal();
         const float CamNear = std::max(1.0f, View.NearZ);
         const float DN = std::max(0.0f, SplitNear - CamNear);
@@ -73,7 +77,6 @@ namespace
             ? FVector(0.0f, 1.0f, 0.0f)
             : FVector::UpVector();
 
-        // Texel snapping in world-origin-anchored light space to eliminate shadow swimming
         constexpr float BackOffset = 3000.0f;
         const FMatrix LightOriginView = FMatrix::LookAtLH(FVector::ZeroVector(), Dir, UpHint);
         const FVector CenterLS = LightOriginView.TransformPosition(Center);
@@ -88,23 +91,47 @@ namespace
         const FMatrix LightProj = FMatrix::OrthoReversedZ(-Radius, Radius, -Radius, Radius, 10.0f, DepthRange);
         return LightProj * LightView;
     }
+
+    FMatrix ComputePointFaceViewProj(const FVector& LightPos, uint32 FaceIdx)
+    {
+        static const FVector FaceDirs[6] = {
+            {  1.0f,  0.0f,  0.0f }, // +X
+            { -1.0f,  0.0f,  0.0f }, // -X
+            {  0.0f,  1.0f,  0.0f }, // +Y
+            {  0.0f, -1.0f,  0.0f }, // -Y
+            {  0.0f,  0.0f,  1.0f }, // +Z
+            {  0.0f,  0.0f, -1.0f }  // -Z
+        };
+        static const FVector FaceUps[6] = {
+            { 0.0f,  0.0f, 1.0f },
+            { 0.0f,  0.0f, 1.0f },
+            { 0.0f,  0.0f, 1.0f },
+            { 0.0f,  0.0f, 1.0f },
+            { 0.0f, -1.0f, 0.0f },
+            { 0.0f,  1.0f, 0.0f }
+        };
+        const FMatrix View = FMatrix::LookAtLH(LightPos, LightPos + FaceDirs[FaceIdx], FaceUps[FaceIdx]);
+        const FMatrix Proj = FMatrix::PerspectiveReversedZ(DegreesToRadians(90.0f), 1.0f, 8.0f);
+        return Proj * View;
+    }
 }
 
 FCascadedShadowPass::FCascadedShadowPass()
 {
     Desc.TypeName = "CascadedShadowPass";
     Desc.StageId = "ShadowMap";
-    Desc.DisplayName = LOCTEXT("Pass_CSM", "阴影阶段: 4 级级联阴影 (CSM)");
+    Desc.DisplayName = LOCTEXT("Pass_CSM", "阴影阶段: CSM + 点光源阴影图集");
     Desc.Category = LOCTEXT("Cat_Shadow", "阴影");
-    Desc.BriefDescription = LOCTEXT("Pass_CSM_Brief", "基于 4096x4096 4 象限深度图集的主方向光级联阴影，支持 texel-snapping 防抖动、双线性 PCF 与级联平滑混合。");
+    Desc.BriefDescription = LOCTEXT("Pass_CSM_Brief",
+        "4096×4096 主方向光 4 级级联阴影（CSM）与按需分配的 2048×2048 局部点光源 6 面立方体阴影图集（最多 8 盏同时投射阴影）。");
     Desc.Inputs = {
-        { "Scene", LOCTEXT("Pin_Scene", "场景数据"), LOCTEXT("Pin_Scene_D", "可投射阴影的场景代理"), EPassPinDirection::Input, EPassResourceKind::Buffer }
+        { "Scene", LOCTEXT("Pin_Scene", "场景数据"), LOCTEXT("Pin_Scene_D", "可投射阴影的场景代理与光源"), EPassPinDirection::Input, EPassResourceKind::Buffer }
     };
     Desc.Outputs = {
-        { "ShadowAtlas", LOCTEXT("Pin_ShadowAtlas", "CSM 阴影图集 (D32F)"), LOCTEXT("Pin_ShadowAtlas_D", "4096x4096 4 级联深度图集"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT }
+        { "ShadowAtlas", LOCTEXT("Pin_ShadowAtlas", "CSM 阴影图集 (D32F)"), LOCTEXT("Pin_ShadowAtlas_D", "4096×4096 4 级联深度图集"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT }
     };
     Desc.PrivateResources = {
-        { "ShadowDataBuffers[2]", LOCTEXT("Res_CSMData", "双缓冲级联矩阵缓冲"), EPassResourceKind::Buffer, "2x288B SSBO", 0, 576, true }
+        { "ShadowDataBuffers[2]", LOCTEXT("Res_CSMData", "双缓冲阴影矩阵缓冲"), EPassResourceKind::Buffer, "2×3376B SSBO", 0, 2 * sizeof(FCSMShadowDataGPU), true }
     };
 }
 
@@ -112,8 +139,8 @@ FPassMemoryFootprint FCascadedShadowPass::GetMemoryFootprint(const FIntPoint& /*
 {
     FPassMemoryFootprint FP;
     FP.CpuPersistentBytes = 0;
-    FP.GpuPersistentBytes = 576;
-    FP.GpuTransientEstBytes = static_cast<uint64>(AtlasResolution) * AtlasResolution * 4; // 16 MB D32F
+    FP.GpuPersistentBytes = 2ull * sizeof(FCSMShadowDataGPU);
+    FP.GpuTransientEstBytes = static_cast<uint64>(AtlasResolution) * AtlasResolution * 4ull; // 16 MB D32F
     return FP;
 }
 
@@ -182,73 +209,173 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
     FCascadedShadowData Out;
     Out.ShadowAtlas = AtlasHandle;
     Out.ShadowDataBuffer = ActiveShadowBuf;
+    Out.PointLightShadowSlots.assign(Scene.PointLights.size(), -1);
 
+    const bool bDirShadow = Scene.DirectionalLight.bEnabled && Scene.DirectionalLight.bCastShadow;
     const float Splits[4] = { 550.0f, 1500.0f, 3800.0f, 10000.0f };
     FMatrix CascadeVPs[4];
-    float PrevSplit = View.NearZ;
     const uint32 QuadrantRes = AtlasResolution / 2u;
-    for (uint32 c = 0; c < CascadeCount; ++c)
+    if (bDirShadow)
     {
-        CascadeVPs[c] = ComputeCascadeViewProj(View, Scene.DirectionalLight.Direction, PrevSplit, Splits[c], QuadrantRes);
-        PrevSplit = Splits[c];
+        float PrevSplit = View.NearZ;
+        for (uint32 c = 0; c < CascadeCount; ++c)
+        {
+            CascadeVPs[c] = ComputeCascadeViewProj(View, Scene.DirectionalLight.Direction, PrevSplit, Splits[c], QuadrantRes);
+            PrevSplit = Splits[c];
+        }
     }
 
-    Builder.AddPass("CascadedShadowPass", {},
-        { { AtlasHandle, ERHIAccess::DSVWrite } },
-        [this, AtlasHandle, ActiveShadowBuf, CascadeVPs, Splits, &Scene, QuadrantRes](FRDGPassExecuteContext& Ctx)
+    // Collect up to MaxPointShadowLights point lights requesting dynamic shadows
+    TArray<FVector> ShadowLightPositions;
+    for (size_t i = 0; i < Scene.PointLights.size() && ShadowLightPositions.size() < MaxPointShadowLights; ++i)
+    {
+        if (Scene.PointLights[i].bCastShadow && Scene.PointLights[i].Intensity > 0.0f)
+        {
+            Out.PointLightShadowSlots[i] = static_cast<int32>(ShadowLightPositions.size());
+            ShadowLightPositions.push_back(Scene.PointLights[i].Position);
+        }
+    }
+    const uint32 LocalShadowCount = static_cast<uint32>(ShadowLightPositions.size());
+
+    TArray<FMatrix> LocalFaceVPs;
+    LocalFaceVPs.reserve(static_cast<size_t>(LocalShadowCount) * 6u);
+    for (uint32 l = 0; l < LocalShadowCount; ++l)
+    {
+        for (uint32 f = 0; f < 6u; ++f)
+        {
+            LocalFaceVPs.push_back(ComputePointFaceViewProj(ShadowLightPositions[l], f));
+        }
+    }
+
+    if (LocalShadowCount > 0)
+    {
+        Out.LocalShadowAtlas = Builder.CreateTexture("Local_ShadowAtlas",
+            { LocalAtlasResolution, LocalAtlasResolution, 1, 1, EPixelFormat::D32_SFLOAT,
+              ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
+    }
+
+    FRDGTextureHandle LocalAtlasHandle = Out.LocalShadowAtlas;
+    TArray<FRDGTextureUsage> Writes = { { AtlasHandle, ERHIAccess::DSVWrite } };
+    if (LocalAtlasHandle.IsValid())
+    {
+        Writes.push_back({ LocalAtlasHandle, ERHIAccess::DSVWrite });
+    }
+
+    Builder.AddPass("CascadedShadowPass", {}, Writes,
+        [this, AtlasHandle, LocalAtlasHandle, ActiveShadowBuf, CascadeVPs, Splits, bDirShadow,
+         LocalShadowCount, LocalFaceVPs = std::move(LocalFaceVPs), &Scene, QuadrantRes](FRDGPassExecuteContext& Ctx)
     {
         if (!DepthPSO || !ActiveShadowBuf) return;
         auto AtlasTex = Ctx.GetTexture(AtlasHandle);
+        auto LocalTex = LocalAtlasHandle.IsValid() ? Ctx.GetTexture(LocalAtlasHandle) : nullptr;
 
-        // Update GPU cascade metadata with resolved bindless texture slot
         FCSMShadowDataGPU GPUData{};
         for (uint32 c = 0; c < CascadeCount; ++c)
         {
-            std::memcpy(GPUData.CascadeViewProj[c], CascadeVPs[c].Data(), sizeof(GPUData.CascadeViewProj[c]));
+            if (bDirShadow)
+            {
+                std::memcpy(GPUData.CascadeViewProj[c], CascadeVPs[c].Data(), sizeof(GPUData.CascadeViewProj[c]));
+            }
             GPUData.CascadeSplits[c] = Splits[c];
         }
-        GPUData.ShadowAtlasTexIdx = AtlasTex->GetBindlessIndex();
-        GPUData.ShadowSamplerIdx  = NearestClampSampler->GetBindlessIndex();
-        GPUData.AtlasResolution   = static_cast<float>(AtlasResolution);
-        GPUData.NormalBiasCm      = 1.5f;
+        GPUData.ShadowAtlasTexIdx      = AtlasTex->GetBindlessIndex();
+        GPUData.ShadowSamplerIdx       = NearestClampSampler->GetBindlessIndex();
+        GPUData.AtlasResolution        = static_cast<float>(AtlasResolution);
+        GPUData.NormalBiasCm           = 1.5f;
+        GPUData.bDirectionalCastShadow = bDirShadow ? 1u : 0u;
+        GPUData.LocalShadowAtlasTexIdx = LocalTex ? LocalTex->GetBindlessIndex() : UINT32_MAX;
+        GPUData.LocalShadowCount       = LocalShadowCount;
+        GPUData.LocalAtlasResolution   = static_cast<float>(LocalAtlasResolution);
+        for (size_t k = 0; k < LocalFaceVPs.size() && k < 48; ++k)
+        {
+            std::memcpy(GPUData.PointFaceViewProj[k], LocalFaceVPs[k].Data(), sizeof(GPUData.PointFaceViewProj[k]));
+        }
         Ctx.RHICmdList.UpdateBuffer(ActiveShadowBuf, &GPUData, sizeof(GPUData));
 
-        FRHIRenderingInfo Info;
-        Info.RenderArea = { static_cast<int32>(AtlasResolution), static_cast<int32>(AtlasResolution) };
-        Info.DepthAttachment = { AtlasTex, ELoadOp::Clear, EStoreOp::Store, 0.0f };
-
         auto& Cmd = Ctx.RHICmdList;
-        Cmd.BeginRendering(Info);
-        Cmd.SetGraphicsPipeline(DepthPSO);
 
-        for (uint32 c = 0; c < CascadeCount; ++c)
+        // 1. Directional CSM Atlas
         {
-            const uint32 QX = (c & 1u) * QuadrantRes;
-            const uint32 QY = ((c >> 1u) & 1u) * QuadrantRes;
-            Cmd.SetViewport(static_cast<float>(QX), static_cast<float>(QY),
-                            static_cast<float>(QuadrantRes), static_cast<float>(QuadrantRes));
-            Cmd.SetScissor(static_cast<int32>(QX), static_cast<int32>(QY), QuadrantRes, QuadrantRes);
-
-            for (const auto& Proxy : Scene.Primitives)
+            FRHIRenderingInfo Info;
+            Info.RenderArea = { static_cast<int32>(AtlasResolution), static_cast<int32>(AtlasResolution) };
+            Info.DepthAttachment = { AtlasTex, ELoadOp::Clear, EStoreOp::Store, 0.0f };
+            Cmd.BeginRendering(Info);
+            if (bDirShadow)
             {
-                if (!Proxy || !Proxy->bVisible || !Proxy->bCastShadow ||
-                    !Proxy->Mesh || !Proxy->Mesh->VertexBuffer || !Proxy->Mesh->IndexBuffer)
+                Cmd.SetGraphicsPipeline(DepthPSO);
+                for (uint32 c = 0; c < CascadeCount; ++c)
                 {
-                    continue;
-                }
-                const auto& LOD0 = Proxy->Mesh->RenderData.LODs[0];
-                const FMatrix LightMVP = CascadeVPs[c] * Proxy->LocalToWorld;
-                FCSMDepthPC PC{};
-                std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
+                    const uint32 QX = (c & 1u) * QuadrantRes;
+                    const uint32 QY = ((c >> 1u) & 1u) * QuadrantRes;
+                    Cmd.SetViewport(static_cast<float>(QX), static_cast<float>(QY),
+                                    static_cast<float>(QuadrantRes), static_cast<float>(QuadrantRes));
+                    Cmd.SetScissor(static_cast<int32>(QX), static_cast<int32>(QY), QuadrantRes, QuadrantRes);
 
-                Cmd.BindVertexBuffer(Proxy->Mesh->VertexBuffer, 0);
-                Cmd.BindIndexBuffer(Proxy->Mesh->IndexBuffer, 0, true);
-                Cmd.SetPushConstants(&PC, sizeof(PC));
-                Cmd.DrawIndexed(static_cast<uint32>(LOD0.Indices.size()), 1, 0);
+                    for (const auto& Proxy : Scene.Primitives)
+                    {
+                        if (!Proxy || !Proxy->bVisible || !Proxy->bCastShadow ||
+                            !Proxy->Mesh || !Proxy->Mesh->VertexBuffer || !Proxy->Mesh->IndexBuffer)
+                        {
+                            continue;
+                        }
+                        const auto& LOD0 = Proxy->Mesh->RenderData.LODs[0];
+                        const FMatrix LightMVP = CascadeVPs[c] * Proxy->LocalToWorld;
+                        FCSMDepthPC PC{};
+                        std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
+
+                        Cmd.BindVertexBuffer(Proxy->Mesh->VertexBuffer, 0);
+                        Cmd.BindIndexBuffer(Proxy->Mesh->IndexBuffer, 0, true);
+                        Cmd.SetPushConstants(&PC, sizeof(PC));
+                        Cmd.DrawIndexed(static_cast<uint32>(LOD0.Indices.size()), 1, 0);
+                    }
+                }
             }
+            Cmd.EndRendering();
         }
 
-        Cmd.EndRendering();
+        // 2. Local Point Light 6-Face Cube Shadow Atlas (on-demand)
+        if (LocalTex && LocalShadowCount > 0)
+        {
+            const uint32 TileRes = LocalAtlasResolution / LocalAtlasGrid; // 256
+            FRHIRenderingInfo Info;
+            Info.RenderArea = { static_cast<int32>(LocalAtlasResolution), static_cast<int32>(LocalAtlasResolution) };
+            Info.DepthAttachment = { LocalTex, ELoadOp::Clear, EStoreOp::Store, 0.0f };
+            Cmd.BeginRendering(Info);
+            Cmd.SetGraphicsPipeline(DepthPSO);
+
+            for (uint32 l = 0; l < LocalShadowCount; ++l)
+            {
+                for (uint32 f = 0; f < 6u; ++f)
+                {
+                    const uint32 FlatIdx = l * 6u + f;
+                    const uint32 TX = (FlatIdx % LocalAtlasGrid) * TileRes;
+                    const uint32 TY = (FlatIdx / LocalAtlasGrid) * TileRes;
+                    Cmd.SetViewport(static_cast<float>(TX), static_cast<float>(TY),
+                                    static_cast<float>(TileRes), static_cast<float>(TileRes));
+                    Cmd.SetScissor(static_cast<int32>(TX), static_cast<int32>(TY), TileRes, TileRes);
+
+                    for (const auto& Proxy : Scene.Primitives)
+                    {
+                        if (!Proxy || !Proxy->bVisible || !Proxy->bCastShadow ||
+                            !Proxy->Mesh || !Proxy->Mesh->VertexBuffer || !Proxy->Mesh->IndexBuffer)
+                        {
+                            continue;
+                        }
+                        const auto& LOD0 = Proxy->Mesh->RenderData.LODs[0];
+                        const FMatrix LightMVP = LocalFaceVPs[FlatIdx] * Proxy->LocalToWorld;
+                        FCSMDepthPC PC{};
+                        std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
+
+                        Cmd.BindVertexBuffer(Proxy->Mesh->VertexBuffer, 0);
+                        Cmd.BindIndexBuffer(Proxy->Mesh->IndexBuffer, 0, true);
+                        Cmd.SetPushConstants(&PC, sizeof(PC));
+                        Cmd.DrawIndexed(static_cast<uint32>(LOD0.Indices.size()), 1, 0);
+                    }
+                }
+            }
+
+            Cmd.EndRendering();
+        }
     });
 
     return Out;

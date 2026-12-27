@@ -32,6 +32,9 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
     TArray<FGPUMaterialData> Materials;
     TArray<FGPUSceneInstance> Instances;
     TArray<FGPUMeshletInstance> MeshletInstances;
+    CachedLocalCenters.clear();
+    CachedLocalRadii.clear();
+    InstanceProxies.clear();
 
     // Deduplicate vertices, meshlet draw indices, meshlet descriptors & materials per unique UStaticMesh
     TMap<const UStaticMesh*, FUploadedModelRange> ModelCache;
@@ -145,6 +148,9 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         Inst.MeshletCount = Range.MeshletCount;
         Inst.MaterialBase = Range.MaterialBase;
         Instances.push_back(Inst);
+        InstanceProxies.push_back(Proxy.get());
+        CachedLocalCenters.push_back(LocalCenter);
+        CachedLocalRadii.push_back(LocalRadius);
 
         // Emit one culling work item per (Instance, Meshlet) pair
         MeshletInstances.reserve(MeshletInstances.size() + Range.MeshletCount);
@@ -186,9 +192,10 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
     InstanceBuffer = RHI.CreateBuffer(
         { InstBytes, sizeof(FGPUSceneInstance),
-          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress,
+          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress | EBufferUsageFlags::CpuVisible,
           "GPUScene_Instances" },
         Instances.data());
+    CachedInstances = Instances;
 
     MeshletInstanceBuffer = RHI.CreateBuffer(
         { MLInstBytes, sizeof(FGPUMeshletInstance),
@@ -215,8 +222,59 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         static_cast<double>(GpuPersistentBytes) / 1024.0);
 }
 
+void FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene)
+{
+    if (!InstanceBuffer || CachedInstances.empty() || Scene.Primitives.size() < CachedInstances.size())
+    {
+        return;
+    }
+
+    bool bDirty = false;
+    for (size_t i = 0; i < CachedInstances.size(); ++i)
+    {
+        const auto& Proxy = Scene.Primitives[i];
+        if (!Proxy) continue;
+        auto& Inst = CachedInstances[i];
+
+        if (!Proxy->bVisible)
+        {
+            if (Inst.WorldBoundsSphere[3] >= 0.0f)
+            {
+                std::memset(Inst.WorldMatrix, 0, sizeof(Inst.WorldMatrix));
+                Inst.WorldBoundsSphere[3] = -1.0f;
+                bDirty = true;
+            }
+            continue;
+        }
+
+        const bool bMatChanged = std::memcmp(Inst.WorldMatrix, Proxy->LocalToWorld.Data(), sizeof(Inst.WorldMatrix)) != 0;
+        const bool bWasHidden = (Inst.WorldBoundsSphere[3] < 0.0f);
+        if (bMatChanged || bWasHidden)
+        {
+            std::memcpy(Inst.PrevWorldMatrix, bWasHidden ? Proxy->LocalToWorld.Data() : Inst.WorldMatrix, sizeof(Inst.PrevWorldMatrix));
+            std::memcpy(Inst.WorldMatrix, Proxy->LocalToWorld.Data(), sizeof(Inst.WorldMatrix));
+            const FVector WC = Proxy->LocalToWorld.TransformPosition(CachedLocalCenters[i]);
+            const float WR = CachedLocalRadii[i] * ComputeMaxScale(Proxy->LocalToWorld) * 1.05f;
+            Inst.WorldBoundsSphere[0] = WC.X;
+            Inst.WorldBoundsSphere[1] = WC.Y;
+            Inst.WorldBoundsSphere[2] = WC.Z;
+            Inst.WorldBoundsSphere[3] = WR;
+            bDirty = true;
+        }
+    }
+
+    if (bDirty)
+    {
+        Cmd.UpdateBuffer(InstanceBuffer, CachedInstances.data(), CachedInstances.size() * sizeof(FGPUSceneInstance));
+    }
+}
+
 void FGPUScene::Shutdown()
 {
+    CachedInstances.clear();
+    InstanceProxies.clear();
+    CachedLocalCenters.clear();
+    CachedLocalRadii.clear();
     MeshletInstanceBuffer.reset();
     MeshletBuffer.reset();
     InstanceBuffer.reset();
