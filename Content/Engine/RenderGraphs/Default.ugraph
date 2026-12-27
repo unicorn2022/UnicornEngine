@@ -2,7 +2,7 @@
   "GraphVersion": 1,
   "Name": "Default",
   "Stages": {
-    "SkeletalSkinning":     { "Impl": "NullRenderPass",                "Pos": [40, 230] },
+    "SkeletalSkinning":     { "Impl": "SkeletalSkinningPass",          "Pos": [40, 230] },
     "Visibility":           { "Impl": "GPUDrivenVisibilityPass",       "Pos": [290, 200] },
     "DeferredDecal":        { "Impl": "DeferredDecalPass",             "Pos": [560, 220] },
     "Shadow":               { "Impl": "CascadedShadowPass",            "Pos": [560, 60] },

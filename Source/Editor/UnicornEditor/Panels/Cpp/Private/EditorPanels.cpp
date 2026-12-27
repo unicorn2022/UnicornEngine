@@ -35,6 +35,8 @@ namespace
         case ESceneNodeType::Billboard:        return "[牌]";
         case ESceneNodeType::Decal:            return "[贴]";
         case ESceneNodeType::TranslucentMesh:  return "[透]";
+        case ESceneNodeType::SkeletalMesh:     return "[骨]";
+        case ESceneNodeType::Vegetation:       return "[植]";
         default:                               return "[点]";
         }
     }
@@ -53,6 +55,8 @@ namespace
         case ESceneNodeType::Billboard:        return IM_COL32(95, 235, 210, 255);
         case ESceneNodeType::Decal:            return IM_COL32(226, 128, 210, 255);
         case ESceneNodeType::TranslucentMesh:  return IM_COL32(98, 212, 235, 255);
+        case ESceneNodeType::SkeletalMesh:     return IM_COL32(238, 128, 118, 255);
+        case ESceneNodeType::Vegetation:       return IM_COL32(110, 218, 122, 255);
         default:                               return IM_COL32(195, 202, 215, 255);
         }
     }
@@ -72,6 +76,8 @@ namespace
         case ESceneNodeType::Billboard:        return "公告牌 (Billboard)";
         case ESceneNodeType::Decal:            return "延迟贴花 (Decal)";
         case ESceneNodeType::TranslucentMesh:  return "半透明物体 (TranslucentMesh)";
+        case ESceneNodeType::SkeletalMesh:     return "骨骼角色 (SkeletalMesh)";
+        case ESceneNodeType::Vegetation:       return "植被簇 (Vegetation)";
         default:                               return "场景节点";
         }
     }
@@ -850,6 +856,16 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
             if (FSceneNode* T = World.AddTranslucentNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 60.0f), Node->Id))
                 SelectedNodeId = T->Id;
         }
+        if (ImGui::MenuItem("在此节点下添加骨骼角色"))
+        {
+            if (FSceneNode* Sk = World.AddSkeletalMeshNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 0.0f), Node->Id))
+                SelectedNodeId = Sk->Id;
+        }
+        if (ImGui::MenuItem("在此节点下添加植被簇"))
+        {
+            if (FSceneNode* V = World.AddVegetationNode(WorldPosOfNode(*Node) + FVector(0.0f, 120.0f, 0.0f), Node->Id))
+                SelectedNodeId = V->Id;
+        }
         if (ImGui::MenuItem("在此节点下添加分组"))
         {
             if (FSceneNode* F = World.CreateNode("新分组", ESceneNodeType::Folder, Node->Id))
@@ -951,6 +967,16 @@ void SOutlinerPanel::Draw(UWorld& World)
         {
             if (FSceneNode* T = World.AddTranslucentNode(SpawnPos, World.RootEffectsFolderId))
                 SelectedNodeId = T->Id;
+        }
+        if (ImGui::MenuItem("骨骼角色 (SkeletalMesh)"))
+        {
+            if (FSceneNode* Sk = World.AddSkeletalMeshNode(FVector(SpawnPos.X, SpawnPos.Y, World.SceneBounds.Min.Z), World.RootEffectsFolderId))
+                SelectedNodeId = Sk->Id;
+        }
+        if (ImGui::MenuItem("植被簇 (Vegetation)"))
+        {
+            if (FSceneNode* V = World.AddVegetationNode(FVector(SpawnPos.X, SpawnPos.Y, World.SceneBounds.Min.Z), World.RootEffectsFolderId))
+                SelectedNodeId = V->Id;
         }
         if (ImGui::MenuItem("大气与体积云 (SkyAtmosphere)"))
         {
@@ -1081,7 +1107,9 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
                 Node->Type == ESceneNodeType::ParticleEmitter ||
                 Node->Type == ESceneNodeType::Billboard ||
                 Node->Type == ESceneNodeType::Decal ||
-                Node->Type == ESceneNodeType::TranslucentMesh)
+                Node->Type == ESceneNodeType::TranslucentMesh ||
+                Node->Type == ESceneNodeType::SkeletalMesh ||
+                Node->Type == ESceneNodeType::Vegetation)
             {
                 float Scl[3] = { Node->Transform.Scale.X, Node->Transform.Scale.Y, Node->Transform.Scale.Z };
                 if (ImGui::DragFloat3("缩放", Scl, 0.02f, 0.01f, 100.0f))
@@ -1230,6 +1258,9 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             {
                 Pipeline.SetExposure(Exp);
             }
+            ImGui::Checkbox("启用 HDR Bloom", &Pipeline.ToneMapPass.bEnableBloom);
+            ImGui::SliderFloat("Bloom 阈值", &Pipeline.ToneMapPass.BloomThreshold, 0.2f, 4.0f);
+            ImGui::SliderFloat("Bloom 强度", &Pipeline.ToneMapPass.BloomIntensity, 0.0f, 1.2f);
         }
 
         if (ImGui::CollapsingHeader("全局光源控制", ImGuiTreeNodeFlags_DefaultOpen))
@@ -1338,6 +1369,39 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             ImGui::SliderFloat("粗糙度", &Node->TranslucentRoughness, 0.04f, 1.0f);
             ImGui::SliderFloat("折射率 (IOR)", &Node->TranslucentIOR, 1.0f, 2.5f);
             ImGui::SliderFloat("自发光强度", &Node->TranslucentEmissive, 0.0f, 4.0f);
+        }
+    }
+    else if (Node->Type == ESceneNodeType::SkeletalMesh)
+    {
+        if (ImGui::CollapsingHeader("骨骼角色属性", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            int ClipIdx = static_cast<int>(Node->SkelAnimClip);
+            const char* ClipItems[] = { "待机呼吸 (IdleBreathing)", "行走摆臂 (WalkCycle)", "挥手致意 (WaveGreeting)" };
+            if (ImGui::Combo("动画片段", &ClipIdx, ClipItems, 3))
+            {
+                Node->SkelAnimClip = static_cast<ESkeletalAnimClip>(ClipIdx);
+            }
+            ImGui::SliderFloat("播放速度", &Node->SkelAnimSpeed, 0.0f, 4.0f);
+            float Col[3] = { Node->SkelColor.X, Node->SkelColor.Y, Node->SkelColor.Z };
+            if (ImGui::ColorEdit3("基础色", Col))
+                Node->SkelColor = FVector(Col[0], Col[1], Col[2]);
+            ImGui::SliderFloat("金属度", &Node->SkelMetallic, 0.0f, 1.0f);
+            ImGui::SliderFloat("粗糙度", &Node->SkelRoughness, 0.05f, 1.0f);
+        }
+    }
+    else if (Node->Type == ESceneNodeType::Vegetation)
+    {
+        if (ImGui::CollapsingHeader("植被风场属性", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::SliderFloat("风力强度 (cm)", &Node->VegWindStrength, 0.0f, 45.0f);
+            ImGui::SliderFloat("风速频率", &Node->VegWindSpeed, 0.0f, 6.0f);
+            float ColA[3] = { Node->VegBaseColor.X, Node->VegBaseColor.Y, Node->VegBaseColor.Z };
+            if (ImGui::ColorEdit3("基部颜色", ColA))
+                Node->VegBaseColor = FVector(ColA[0], ColA[1], ColA[2]);
+            float ColB[3] = { Node->VegTipColor.X, Node->VegTipColor.Y, Node->VegTipColor.Z };
+            if (ImGui::ColorEdit3("叶尖颜色", ColB))
+                Node->VegTipColor = FVector(ColB[0], ColB[1], ColB[2]);
+            ImGui::SliderFloat("粗糙度", &Node->VegRoughness, 0.05f, 1.0f);
         }
     }
     else if (Node->Type == ESceneNodeType::Folder)

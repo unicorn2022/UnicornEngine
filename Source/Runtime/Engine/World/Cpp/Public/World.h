@@ -27,7 +27,9 @@ enum class ESceneNodeType : uint8
     ParticleEmitter,
     Billboard,
     Decal,
-    TranslucentMesh
+    TranslucentMesh,
+    SkeletalMesh,
+    Vegetation
 };
 
 struct FSceneNode
@@ -90,6 +92,20 @@ struct FSceneNode
     float TranslucentIOR = 1.45f;
     float TranslucentEmissive = 0.35f;
     ETranslucentShape TranslucentShape = ETranslucentShape::CrystalSphere;
+
+    // SkeletalMesh payload
+    FVector SkelColor = FVector(0.76f, 0.78f, 0.84f);
+    float SkelMetallic = 0.65f;
+    float SkelRoughness = 0.32f;
+    float SkelAnimSpeed = 1.0f;
+    ESkeletalAnimClip SkelAnimClip = ESkeletalAnimClip::WaveGreeting;
+
+    // Vegetation payload
+    FVector VegBaseColor = FVector(0.14f, 0.36f, 0.12f);
+    FVector VegTipColor = FVector(0.38f, 0.68f, 0.20f);
+    float VegWindStrength = 14.0f;
+    float VegWindSpeed = 1.8f;
+    float VegRoughness = 0.52f;
 };
 
 class UWorld
@@ -120,6 +136,8 @@ public:
     FSceneNode* AddBillboardNode(const FVector& WorldPos, uint64 ParentId = 0, EBillboardStyle Style = EBillboardStyle::RingBeacon);
     FSceneNode* AddDecalNode(const FVector& WorldPos, uint64 ParentId = 0, EDecalStyle Style = EDecalStyle::EmblemRing);
     FSceneNode* AddTranslucentNode(const FVector& WorldPos, uint64 ParentId = 0, ETranslucentShape Shape = ETranslucentShape::CrystalSphere);
+    FSceneNode* AddSkeletalMeshNode(const FVector& WorldPos, uint64 ParentId = 0);
+    FSceneNode* AddVegetationNode(const FVector& WorldPos, uint64 ParentId = 0);
     FSceneNode* DuplicateNode(uint64 NodeId);
     bool DeleteNode(uint64 NodeId);
     bool ReparentNode(uint64 NodeId, uint64 NewParentId);

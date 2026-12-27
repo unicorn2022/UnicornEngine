@@ -17,9 +17,15 @@ public:
     void AddToRDG(FRDGBuilder& Builder, FRDGTextureHandle SceneColorHDR, FRDGTextureHandle OutputTarget, const FSceneView& View);
 
     float Exposure = 1.25f;
+    bool bEnableBloom = true;
+    float BloomThreshold = 1.15f;
+    float BloomIntensity = 0.28f;
 
 private:
     FRenderPassDesc Desc;
     FRHISamplerRef LinearSampler;
     FRHIGraphicsPipelineStateRef ToneMapPSO;
+    FRHIComputePipelineStateRef BloomExtractPSO;
+    FRHIComputePipelineStateRef BloomBlurHPSO;
+    FRHIComputePipelineStateRef BloomBlurVPSO;
 };

@@ -1,0 +1,60 @@
+// ============================================================================
+// Skeletal Mesh G-Buffer Draw Shader
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FSkeletalDrawPC
+{
+    float4x4 MVP;
+    float4 NormalRow0; // xyz = row0, w = Metallic
+    float4 NormalRow1; // xyz = row1, w = Roughness
+    float4 NormalRow2; // xyz = row2
+    float4 BaseColor;  // rgb = color
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FSkeletalDrawPC> PC;
+
+struct FVSInput
+{
+    [[vk::location(0)]] float3 Position : POSITION;
+    [[vk::location(1)]] float3 Normal   : NORMAL;
+    [[vk::location(2)]] float2 UV       : TEXCOORD0;
+};
+
+struct FVSOutput
+{
+    float4 Position    : SV_POSITION;
+    float3 WorldNormal : TEXCOORD0;
+};
+
+struct FGBufferOutput
+{
+    float4 GBufferA     : SV_TARGET0;
+    float4 GBufferB     : SV_TARGET1;
+    float4 GBufferC     : SV_TARGET2;
+    float2 MotionVector : SV_TARGET3;
+};
+
+FVSOutput MainVS(FVSInput Input)
+{
+    FVSOutput Out;
+    Out.Position = mul(PC.MVP, float4(Input.Position, 1.0));
+    float3 WN = float3(
+        dot(PC.NormalRow0.xyz, Input.Normal),
+        dot(PC.NormalRow1.xyz, Input.Normal),
+        dot(PC.NormalRow2.xyz, Input.Normal)
+    );
+    Out.WorldNormal = normalize(WN);
+    return Out;
+}
+
+FGBufferOutput MainPS(FVSOutput Input)
+{
+    FGBufferOutput Out;
+    Out.GBufferA = float4(PC.BaseColor.rgb, PC.NormalRow0.w);
+    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.NormalRow1.w, 0.5);
+    Out.GBufferC = float4(1.0, 1.0 / 255.0, 0.0, 0.0);
+    Out.MotionVector = float2(0.0, 0.0);
+    return Out;
+}

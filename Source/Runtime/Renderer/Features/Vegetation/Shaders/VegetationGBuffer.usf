@@ -1,0 +1,68 @@
+// ============================================================================
+// Wind-Animated Foliage / Vegetation G-Buffer Shader
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FVegetationPC
+{
+    float4x4 MVP;
+    float4 BaseColorAndTime;
+    float4 TipColorAndWindS;
+    float4 WindParams; // x = WindSpeed, y = Roughness, z = InstancePhase
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FVegetationPC> PC;
+
+struct FVSInput
+{
+    [[vk::location(0)]] float3 Position : POSITION;
+    [[vk::location(1)]] float3 Normal   : NORMAL;
+    [[vk::location(2)]] float2 UV       : TEXCOORD0;
+};
+
+struct FVSOutput
+{
+    float4 Position    : SV_POSITION;
+    float3 WorldNormal : TEXCOORD0;
+    float  Weight      : TEXCOORD1;
+};
+
+struct FGBufferOutput
+{
+    float4 GBufferA     : SV_TARGET0;
+    float4 GBufferB     : SV_TARGET1;
+    float4 GBufferC     : SV_TARGET2;
+    float2 MotionVector : SV_TARGET3;
+};
+
+FVSOutput MainVS(FVSInput Input)
+{
+    FVSOutput Out;
+    float T = PC.BaseColorAndTime.w * PC.WindParams.x + PC.WindParams.z;
+    float W = Input.UV.y * Input.UV.y;
+
+    // Primary wind gust + high-frequency tip flutter
+    float SwayX = (sin(T + Input.Position.y * 0.03) * 0.75 + sin(T * 2.7 + Input.Position.x * 0.08) * 0.25) * PC.TipColorAndWindS.w * W;
+    float SwayY = cos(T * 0.85 + Input.Position.x * 0.03) * PC.TipColorAndWindS.w * 0.45 * W;
+    float3 Displaced = Input.Position + float3(SwayX, SwayY, 0.0);
+
+    Out.Position    = mul(PC.MVP, float4(Displaced, 1.0));
+    Out.WorldNormal = normalize(Input.Normal + float3(SwayX * 0.015, SwayY * 0.015, 0.0));
+    Out.Weight      = Input.UV.y;
+    return Out;
+}
+
+FGBufferOutput MainPS(FVSOutput Input)
+{
+    FGBufferOutput Out;
+    // Root-to-tip color gradient + subtle SSS-like tip brightening
+    float3 Albedo = lerp(PC.BaseColorAndTime.rgb, PC.TipColorAndWindS.rgb, saturate(Input.Weight));
+    Albedo *= (0.88 + 0.25 * Input.Weight);
+
+    Out.GBufferA = float4(Albedo, 0.0);
+    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.WindParams.y, 0.45);
+    Out.GBufferC = float4(lerp(0.65, 1.0, Input.Weight), 1.0 / 255.0, 0.0, 0.0);
+    Out.MotionVector = float2(0.0, 0.0);
+    return Out;
+}

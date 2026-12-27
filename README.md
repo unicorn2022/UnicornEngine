@@ -68,4 +68,4 @@ StartUnicornEditor.bat --model path\to\scene.gltf --visibility gpudriven --light
 - ✅ **编辑器场景图与动画序列**：层级场景大纲、每节点 `FTransformComponent` 与 3D Gizmo、上下文属性检视器、任意光源独立阴影开关、可视化 `SSequencerPanel` 关键帧时间轴（默认点光源全烘焙为无缝循环轨道）
 - ✅ **Milestone 6-1**：`FSkyAndCloudPass`（Rayleigh/Mie 物理大气散射 + 24 步 FBM 体积云光线步进 + 空气透视雾）与 `FParticleAndBillboardPass`（多发射器 Compute 驱动持久化 GPU 粒子 + 独立程序化公告牌节点，支持光晕/光环信标/星芒样式与软粒子淡出）
 - ✅ **Milestone 6-2**：`FDeferredDecalPass`（OBB 屏幕空间投影延迟贴花，支持纹章圆环/焦痕/科技网格/潮湿水渍覆盖 `GBufferA/B`）与 `FTranslucencyPass`（从远到近排序前向 Alpha 混合半透明 PBR，支持 IOR 菲涅尔反射与水晶球/玻璃幕板/能量块），均已接入独立场景图节点、3D Gizmo 与关键帧动画
-- 🚧 **Milestone 6 后续规划**：骨骼动画 Compute Skinning、植被风场/SSS、TAA/Bloom 后处理增强
+- ✅ **Milestone 6-3**：`FSkeletalSkinningPass`（GPU Compute 4-Bone 线性混合蒙皮，支持待机呼吸/行走摆臂/挥手致意动画）、`FVegetationPass`（双面风场摆动蕨类植被簇与根尖渐变着色）及 `FToneMappingPass` 升级（1/4 分辨率可分离 9-tap HDR Bloom + ACES），至此 **`Default.ugraph` 全部 11/11 固定渲染阶段默认激活**

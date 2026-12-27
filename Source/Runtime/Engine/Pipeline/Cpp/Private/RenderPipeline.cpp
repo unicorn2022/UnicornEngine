@@ -4,7 +4,9 @@
 
 bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputFormat)
 {
-    if (!ForwardVisPass.Initialize(RHI) ||
+    if (!SkeletalSkinningPass.Initialize(RHI) ||
+        !VegetationPass.Initialize(RHI) ||
+        !ForwardVisPass.Initialize(RHI) ||
         !GPUDrivenVisPass.Initialize(RHI) ||
         !DeferredDecalPass.Initialize(RHI) ||
         !CascadedShadowPass.Initialize(RHI) ||
@@ -96,6 +98,8 @@ void FRenderPipeline::Shutdown()
     DeferredDecalPass.Shutdown();
     GPUDrivenVisPass.Shutdown();
     ForwardVisPass.Shutdown();
+    VegetationPass.Shutdown();
+    SkeletalSkinningPass.Shutdown();
     NullPasses.clear();
     bInitialized = false;
 }
@@ -118,7 +122,7 @@ void FRenderPipeline::RegisterAllStages()
         NullPasses.emplace(Id, std::make_unique<FNullRenderPass>(Id));
     };
 
-    AddStage("SkeletalSkinning",     LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  "NullRenderPass",               {});
+    AddStage("SkeletalSkinning",     LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  "SkeletalSkinningPass",         { "SkeletalSkinningPass" });
     AddStage("Visibility",           LOCTEXT("Stage_Visibility", "可见性阶段"),           false, "GPUDrivenVisibilityPass",      { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" });
     AddStage("DeferredDecal",        LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  "DeferredDecalPass",            { "DeferredDecalPass" });
     AddStage("Shadow",               LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  "CascadedShadowPass",           { "CascadedShadowPass" });
@@ -136,7 +140,7 @@ void FRenderPipeline::ResetDefaultGraph()
     GraphAsset.GraphVersion = 1;
     GraphAsset.Name = "Default";
     GraphAsset.Stages = {
-        { "SkeletalSkinning",     { "NullRenderPass",                40.0f,  230.0f } },
+        { "SkeletalSkinning",     { "SkeletalSkinningPass",           40.0f,  230.0f } },
         { "Visibility",           { "GPUDrivenVisibilityPass",       290.0f, 200.0f } },
         { "DeferredDecal",        { "DeferredDecalPass",            560.0f, 220.0f } },
         { "Shadow",               { "CascadedShadowPass",            560.0f,  60.0f } },
@@ -162,6 +166,7 @@ bool FRenderPipeline::SaveGraphAsset(const FString& FilePath) const
 
 const FRenderPass* FRenderPipeline::GetPassByTypeName(const FString& StageId, const FString& TypeName) const
 {
+    if (TypeName == "SkeletalSkinningPass")          return &SkeletalSkinningPass;
     if (TypeName == "ForwardVisibilityPass")         return &ForwardVisPass;
     if (TypeName == "GPUDrivenVisibilityPass")       return &GPUDrivenVisPass;
     if (TypeName == "DeferredDecalPass")             return &DeferredDecalPass;
@@ -202,6 +207,7 @@ void FRenderPipeline::BuildFrame(
         return;
     }
 
+    const FString SkinImpl  = GraphAsset.GetStageImpl("SkeletalSkinning", "SkeletalSkinningPass");
     const FString VisImpl   = GraphAsset.GetStageImpl("Visibility", "GPUDrivenVisibilityPass");
     const FString DecalImpl = GraphAsset.GetStageImpl("DeferredDecal", "DeferredDecalPass");
     const FString ShdImpl   = GraphAsset.GetStageImpl("Shadow", "CascadedShadowPass");
@@ -213,6 +219,7 @@ void FRenderPipeline::BuildFrame(
     const FString PartImpl  = GraphAsset.GetStageImpl("ParticleAndBillboard", "ParticleAndBillboardPass");
     const FString PPImpl    = GraphAsset.GetStageImpl("PostProcess", "ToneMappingPass");
 
+    const bool bUseSkinning    = (SkinImpl == "SkeletalSkinningPass");
     const bool bUseGPUDriven   = (VisImpl != "ForwardVisibilityPass") && GPUScene.IsValid();
     const bool bUseDecal       = (DecalImpl == "DeferredDecalPass");
     const bool bUseShadow      = (ShdImpl == "CascadedShadowPass");
@@ -235,10 +242,21 @@ void FRenderPipeline::BuildFrame(
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
 
+    if (bUseSkinning)
+    {
+        SkeletalSkinningPass.AddSkinningComputeToRDG(Builder, Scene, View, FrameIndex);
+    }
+
     FRDGTextureHandle HiZHandle;
     FGBufferTargets GBuffer = bUseGPUDriven
         ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View, &HiZHandle, FrameIndex, &Scene)
         : ForwardVisPass.AddToRDG(Builder, Scene, View);
+
+    if (bUseSkinning)
+    {
+        SkeletalSkinningPass.AddGBufferDrawToRDG(Builder, GBuffer, Scene, View, FrameIndex);
+    }
+    VegetationPass.AddToRDG(Builder, GBuffer, Scene, View, FrameIndex);
 
     if (bUseDecal)
     {
@@ -427,7 +445,14 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
 
         if (!S.bIsNull)
         {
-            if (S.ImplTypeName == "ForwardVisibilityPass")
+            if (S.ImplTypeName == "SkeletalSkinningPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("Skeletal_ComputeSkinning") +
+                    RHI.GetPassGpuTimeMs("Skeletal_GBufferDraw") +
+                    RHI.GetPassGpuTimeMs("Vegetation_GBufferDraw");
+            }
+            else if (S.ImplTypeName == "ForwardVisibilityPass")
             {
                 S.GpuTimeMs = RHI.GetPassGpuTimeMs("ForwardVisibilityPass");
             }
@@ -510,7 +535,11 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
             }
             else if (S.ImplTypeName == "ToneMappingPass")
             {
-                S.GpuTimeMs = RHI.GetPassGpuTimeMs("ToneMappingPass");
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("Bloom_Extract") +
+                    RHI.GetPassGpuTimeMs("Bloom_BlurH") +
+                    RHI.GetPassGpuTimeMs("Bloom_BlurV") +
+                    RHI.GetPassGpuTimeMs("ToneMappingPass");
             }
         }
         Out.push_back(std::move(S));

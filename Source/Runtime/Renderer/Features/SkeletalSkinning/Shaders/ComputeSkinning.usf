@@ -1,0 +1,79 @@
+// ============================================================================
+// GPU Compute 4-Bone Linear Blend Skinning (LBS)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FComputeSkinningPC
+{
+    uint RestVBBufIdx;
+    uint SkinnedVBBufIdx;
+    uint BoneBufIdx;
+    uint VertsPerChar;
+    uint InstanceCount;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FComputeSkinningPC> PC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+[numthreads(64, 1, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint TotalVerts = PC.VertsPerChar * PC.InstanceCount;
+    uint GlobalIdx = DTid.x;
+    if (GlobalIdx >= TotalVerts)
+    {
+        return;
+    }
+
+    uint InstanceIdx = GlobalIdx / PC.VertsPerChar;
+    uint LocalVertIdx = GlobalIdx % PC.VertsPerChar;
+
+    RWByteAddressBuffer RestVB    = BindlessBuffers[NonUniformResourceIndex(PC.RestVBBufIdx)];
+    RWByteAddressBuffer SkinnedVB = BindlessBuffers[NonUniformResourceIndex(PC.SkinnedVBBufIdx)];
+    RWByteAddressBuffer Bones     = BindlessBuffers[NonUniformResourceIndex(PC.BoneBufIdx)];
+
+    uint RestOff = LocalVertIdx * 64u;
+    float3 Pos  = asfloat(RestVB.Load4(RestOff + 0u)).xyz;
+    float3 Norm = asfloat(RestVB.Load4(RestOff + 16u)).xyz;
+    uint4  BIdx = RestVB.Load4(RestOff + 32u);
+    float4 BWgt = asfloat(RestVB.Load4(RestOff + 48u));
+
+    uint BoneBaseOff = InstanceIdx * 8u * 64u;
+    float3 SkPos  = float3(0.0, 0.0, 0.0);
+    float3 SkNorm = float3(0.0, 0.0, 0.0);
+
+    [unroll]
+    for (int i = 0; i < 4; ++i)
+    {
+        float W = BWgt[i];
+        if (W > 1e-4)
+        {
+            float4x4 M = LoadMat4(Bones, BoneBaseOff + BIdx[i] * 64u);
+            SkPos  += mul(M, float4(Pos, 1.0)).xyz * W;
+            SkNorm += mul((float3x3)M, Norm) * W;
+        }
+    }
+    SkNorm = normalize(SkNorm);
+
+    // Output stride = 32B: Pos(0..11), Norm(12..23), UV(24..31)
+    uint OutOff = GlobalIdx * 32u;
+    SkinnedVB.Store4(OutOff + 0u,  asuint(float4(SkPos, SkNorm.x)));
+    SkinnedVB.Store4(OutOff + 16u, asuint(float4(SkNorm.yz, 0.0, 0.0)));
+}

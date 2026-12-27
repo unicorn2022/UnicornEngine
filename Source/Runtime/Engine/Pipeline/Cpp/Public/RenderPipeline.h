@@ -2,6 +2,8 @@
 
 #include "RenderPass.h"
 #include "GPUScene.h"
+#include "SkeletalSkinningPass.h"
+#include "VegetationPass.h"
 #include "ForwardVisibilityPass.h"
 #include "GPUDrivenVisibilityPass.h"
 #include "DeferredDecalPass.h"
@@ -62,6 +64,8 @@ public:
 
     TArray<FStageRuntimeStats> GatherStageStats(const class FDynamicRHI& RHI, const FIntPoint& ViewportSize) const;
 
+    FSkeletalSkinningPass SkeletalSkinningPass;
+    FVegetationPass VegetationPass;
     FForwardVisibilityPass ForwardVisPass;
     FGPUDrivenVisibilityPass GPUDrivenVisPass;
     FDeferredDecalPass DeferredDecalPass;

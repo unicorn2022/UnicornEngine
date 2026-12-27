@@ -337,6 +337,32 @@ void UWorld::BuildDefaultSceneGraph()
             T2->TranslucentShape = ETranslucentShape::GlassPanel;
             T2->bRemovable = true;
         }
+
+        // Default skeletal mesh character (facing camera down Sponza atrium)
+        if (FSceneNode* Sk = CreateNode("中庭机械守卫 (骨骼动画)", ESceneNodeType::SkeletalMesh, RootEffectsFolderId))
+        {
+            Sk->Transform.Position = FVector(SceneCenter.X + (bIsLargeInterior ? 80.0f : 0.0f), SceneCenter.Y + (bIsLargeInterior ? -180.0f : -120.0f), SceneBounds.Min.Z);
+            Sk->Transform.Rotation = FRotator(0.0f, -90.0f, 0.0f);
+            Sk->SkelColor = FVector(0.76f, 0.78f, 0.86f);
+            Sk->SkelMetallic = 0.72f;
+            Sk->SkelRoughness = 0.28f;
+            Sk->SkelAnimSpeed = 1.15f;
+            Sk->SkelAnimClip = ESkeletalAnimClip::WaveGreeting;
+            Sk->bRemovable = true;
+        }
+
+        // Default wind-animated vegetation clusters
+        if (FSceneNode* V1 = CreateNode("中庭蕨类植被_01", ESceneNodeType::Vegetation, RootEffectsFolderId))
+        {
+            V1->Transform.Position = FVector(SceneCenter.X + (bIsLargeInterior ? -155.0f : -140.0f), SceneCenter.Y + (bIsLargeInterior ? -380.0f : 60.0f), SceneBounds.Min.Z);
+            V1->bRemovable = true;
+        }
+        if (FSceneNode* V2 = CreateNode("中庭蕨类植被_02", ESceneNodeType::Vegetation, RootEffectsFolderId))
+        {
+            V2->Transform.Position = FVector(SceneCenter.X + (bIsLargeInterior ? 285.0f : 140.0f), SceneCenter.Y + (bIsLargeInterior ? -280.0f : -60.0f), SceneBounds.Min.Z);
+            V2->Transform.Scale = FVector(1.15f, 1.15f, 1.25f);
+            V2->bRemovable = true;
+        }
     }
 
     // 5. Bake all default point light animations into the Animation Sequence so every moving node has a visible track
@@ -590,6 +616,36 @@ FSceneNode* UWorld::AddTranslucentNode(const FVector& WorldPos, uint64 ParentId,
     return T;
 }
 
+FSceneNode* UWorld::AddSkeletalMeshNode(const FVector& WorldPos, uint64 ParentId)
+{
+    if (ParentId == 0) ParentId = RootEffectsFolderId;
+    char Buf[64]{};
+    std::snprintf(Buf, sizeof(Buf), "骨骼角色_%02u", UserEffectCounter++);
+    FSceneNode* Sk = CreateNode(Buf, ESceneNodeType::SkeletalMesh, ParentId);
+    if (!Sk) return nullptr;
+    const FMatrix ParentInv = GetParentWorldMatrix(Sk->Id).Inverted();
+    Sk->Transform.Position = ParentInv.TransformPosition(WorldPos);
+    Sk->WorldMatrix = GetParentWorldMatrix(Sk->Id) * Sk->Transform.LocalMatrix();
+    Sk->Transform.Rotation = FRotator(0.0f, -90.0f, 0.0f);
+    Sk->SkelAnimClip = ESkeletalAnimClip::WalkCycle;
+    Sk->bRemovable = true;
+    return Sk;
+}
+
+FSceneNode* UWorld::AddVegetationNode(const FVector& WorldPos, uint64 ParentId)
+{
+    if (ParentId == 0) ParentId = RootEffectsFolderId;
+    char Buf[64]{};
+    std::snprintf(Buf, sizeof(Buf), "植被簇_%02u", UserEffectCounter++);
+    FSceneNode* V = CreateNode(Buf, ESceneNodeType::Vegetation, ParentId);
+    if (!V) return nullptr;
+    const FMatrix ParentInv = GetParentWorldMatrix(V->Id).Inverted();
+    V->Transform.Position = ParentInv.TransformPosition(WorldPos);
+    V->WorldMatrix = GetParentWorldMatrix(V->Id) * V->Transform.LocalMatrix();
+    V->bRemovable = true;
+    return V;
+}
+
 FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
 {
     const FSceneNode* Src = FindNode(NodeId);
@@ -636,6 +692,16 @@ FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
     Copy->TranslucentIOR = Src->TranslucentIOR;
     Copy->TranslucentEmissive = Src->TranslucentEmissive;
     Copy->TranslucentShape = Src->TranslucentShape;
+    Copy->SkelColor = Src->SkelColor;
+    Copy->SkelMetallic = Src->SkelMetallic;
+    Copy->SkelRoughness = Src->SkelRoughness;
+    Copy->SkelAnimSpeed = Src->SkelAnimSpeed;
+    Copy->SkelAnimClip = Src->SkelAnimClip;
+    Copy->VegBaseColor = Src->VegBaseColor;
+    Copy->VegTipColor = Src->VegTipColor;
+    Copy->VegWindStrength = Src->VegWindStrength;
+    Copy->VegWindSpeed = Src->VegWindSpeed;
+    Copy->VegRoughness = Src->VegRoughness;
     Copy->PrimitiveIndex = -1; // Only duplicate transform/light/effect nodes without duplicating GPU mesh buffers
     if (Src->Type == ESceneNodeType::StaticMesh)
     {
@@ -785,6 +851,8 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
     Scene.Billboards.clear();
     Scene.Decals.clear();
     Scene.TranslucentObjects.clear();
+    Scene.SkeletalMeshes.clear();
+    Scene.VegetationClusters.clear();
     bool bSetSky = false;
 
     // Helper checks effective enable state walking ancestors
@@ -906,6 +974,28 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
             T.Shape = N->TranslucentShape;
             Scene.TranslucentObjects.push_back(T);
         }
+        else if (N->Type == ESceneNodeType::SkeletalMesh && bActive)
+        {
+            FSkeletalMeshData Sk;
+            Sk.LocalToWorld = N->WorldMatrix;
+            Sk.BaseColor = N->SkelColor;
+            Sk.Metallic = std::clamp(N->SkelMetallic, 0.0f, 1.0f);
+            Sk.Roughness = std::clamp(N->SkelRoughness, 0.05f, 1.0f);
+            Sk.AnimSpeed = std::clamp(N->SkelAnimSpeed, 0.0f, 5.0f);
+            Sk.AnimClip = N->SkelAnimClip;
+            Scene.SkeletalMeshes.push_back(Sk);
+        }
+        else if (N->Type == ESceneNodeType::Vegetation && bActive)
+        {
+            FVegetationClusterData V;
+            V.LocalToWorld = N->WorldMatrix;
+            V.BaseColor = N->VegBaseColor;
+            V.TipColor = N->VegTipColor;
+            V.WindStrength = std::clamp(N->VegWindStrength, 0.0f, 60.0f);
+            V.WindSpeed = std::clamp(N->VegWindSpeed, 0.0f, 6.0f);
+            V.Roughness = std::clamp(N->VegRoughness, 0.05f, 1.0f);
+            Scene.VegetationClusters.push_back(V);
+        }
     }
 }
 
@@ -997,6 +1087,8 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->Scene.Billboards = Scene.Billboards;
     Copy->Scene.Decals = Scene.Decals;
     Copy->Scene.TranslucentObjects = Scene.TranslucentObjects;
+    Copy->Scene.SkeletalMeshes = Scene.SkeletalMeshes;
+    Copy->Scene.VegetationClusters = Scene.VegetationClusters;
     Copy->Scene.Primitives.reserve(Scene.Primitives.size());
     for (const auto& P : Scene.Primitives)
     {

@@ -77,7 +77,7 @@ int main()
         check(Asset.GetStageImpl("SkyAndCloud") == "SkyAndCloudPass");
         check(Asset.GetStageImpl("Translucency") == "TranslucencyPass");
         check(Asset.GetStageImpl("ParticleAndBillboard") == "ParticleAndBillboardPass");
-        check(Asset.GetStageImpl("SkeletalSkinning") == "NullRenderPass");
+        check(Asset.GetStageImpl("SkeletalSkinning") == "SkeletalSkinningPass");
         UNICORN_LOG(LogRDG, Display, "[PASS] FRenderStageRegistry / FNullRenderPass / Default.ugraph 测试");
     }
 

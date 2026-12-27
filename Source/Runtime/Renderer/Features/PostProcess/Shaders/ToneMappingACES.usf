@@ -1,14 +1,18 @@
 // ============================================================================
-// ACES Filmic Tone Mapping Pass
+// HDR Bloom Composite + ACES Filmic Tone Mapping Pass
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 
 struct FToneMapPC
 {
     uint HDRTexIdx;
+    uint BloomTexIdx;
     uint SamplerIdx;
     float Exposure;
-    float Padding;
+    float BloomIntensity;
+    uint bUseBloom;
+    uint Pad0;
+    uint Pad1;
 };
 
 [[vk::push_constant]]
@@ -41,7 +45,12 @@ float3 ACESFilm(float3 X)
 float4 MainPS(FVSOutput Input) : SV_TARGET
 {
     SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
-    float3 HDR = BindlessTextures[NonUniformResourceIndex(PC.HDRTexIdx)].Sample(S, Input.UV).rgb * PC.Exposure;
+    float3 HDR = BindlessTextures[NonUniformResourceIndex(PC.HDRTexIdx)].Sample(S, Input.UV).rgb;
+    if (PC.bUseBloom != 0u)
+    {
+        float3 Bloom = BindlessTextures[NonUniformResourceIndex(PC.BloomTexIdx)].Sample(S, Input.UV).rgb;
+        HDR += Bloom * PC.BloomIntensity;
+    }
     // Output stays linear because Swapchain is B8G8R8A8_SRGB (hardware linear->sRGB encode)
-    return float4(ACESFilm(HDR), 1.0);
+    return float4(ACESFilm(HDR * PC.Exposure), 1.0);
 }

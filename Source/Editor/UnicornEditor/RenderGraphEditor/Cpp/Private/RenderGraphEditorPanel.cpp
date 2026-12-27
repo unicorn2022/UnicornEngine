@@ -44,6 +44,7 @@ namespace
     ImU32 StageHeaderColor(const FString& StageId, bool bIsNull)
     {
         if (bIsNull) return IM_COL32(68, 72, 80, 160);
+        if (StageId == "SkeletalSkinning")    return IM_COL32(198, 92, 82, 255);
         if (StageId == "Visibility")          return IM_COL32(42, 108, 168, 255);
         if (StageId == "DeferredDecal")       return IM_COL32(158, 66, 134, 255);
         if (StageId == "Shadow")              return IM_COL32(138, 104, 42, 255);

@@ -24,6 +24,8 @@ namespace
         case ESceneNodeType::Billboard:        return "[牌]";
         case ESceneNodeType::Decal:            return "[贴]";
         case ESceneNodeType::TranslucentMesh:  return "[透]";
+        case ESceneNodeType::SkeletalMesh:     return "[骨]";
+        case ESceneNodeType::Vegetation:       return "[植]";
         default:                               return "[点]";
         }
     }

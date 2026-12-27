@@ -1,0 +1,70 @@
+// ============================================================================
+// Quarter-Resolution HDR Bloom (Extract + Separable 9-Tap Gaussian Blur)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FBloomPC
+{
+    uint SrcTexIdx;
+    uint DstUavIdx;
+    uint SamplerIdx;
+    uint DstWidth;
+    uint DstHeight;
+    float Threshold;
+    float Pad0;
+    float Pad1;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FBloomPC> PC;
+
+[numthreads(8, 8, 1)]
+void BloomExtractCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.DstWidth || DTid.y >= PC.DstHeight) return;
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.DstWidth), float(PC.DstHeight));
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    float3 HDR = BindlessTextures[NonUniformResourceIndex(PC.SrcTexIdx)].SampleLevel(LinSamp, UV, 0).rgb;
+
+    float Luma = dot(HDR, float3(0.2126, 0.7152, 0.0722));
+    float SoftKnee = max(PC.Threshold * 0.5, 0.05);
+    float Contrib = smoothstep(PC.Threshold - SoftKnee, PC.Threshold + SoftKnee, Luma);
+    float3 Bright = HDR * Contrib;
+
+    BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(min(Bright, float3(12.0, 12.0, 12.0)), 1.0);
+}
+
+static const float GWeights[5] = { 0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216 };
+
+float3 SeparableBlur(uint2 Pix, float2 Dir)
+{
+    float2 InvSize = 1.0 / max(float2(float(PC.DstWidth), float(PC.DstHeight)), float2(1.0, 1.0));
+    float2 UV = (float2(Pix) + 0.5) * InvSize;
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    Texture2D SrcTex = BindlessTextures[NonUniformResourceIndex(PC.SrcTexIdx)];
+
+    float3 Sum = SrcTex.SampleLevel(LinSamp, UV, 0).rgb * GWeights[0];
+    [unroll]
+    for (int i = 1; i < 5; ++i)
+    {
+        float2 Off = Dir * (float(i) * InvSize * 1.5);
+        Sum += SrcTex.SampleLevel(LinSamp, UV + Off, 0).rgb * GWeights[i];
+        Sum += SrcTex.SampleLevel(LinSamp, UV - Off, 0).rgb * GWeights[i];
+    }
+    return Sum;
+}
+
+[numthreads(8, 8, 1)]
+void BloomBlurHCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.DstWidth || DTid.y >= PC.DstHeight) return;
+    BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(SeparableBlur(DTid.xy, float2(1.0, 0.0)), 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void BloomBlurVCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.DstWidth || DTid.y >= PC.DstHeight) return;
+    BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(SeparableBlur(DTid.xy, float2(0.0, 1.0)), 1.0);
+}

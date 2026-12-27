@@ -111,6 +111,33 @@ struct FTranslucentObjectData
     ETranslucentShape Shape = ETranslucentShape::CrystalSphere;
 };
 
+enum class ESkeletalAnimClip : uint32
+{
+    IdleBreathing = 0,
+    WalkCycle     = 1,
+    WaveGreeting  = 2
+};
+
+struct FSkeletalMeshData
+{
+    FMatrix LocalToWorld = FMatrix::Identity();
+    FVector BaseColor = FVector(0.76f, 0.78f, 0.84f);
+    float Metallic = 0.65f;
+    float Roughness = 0.32f;
+    float AnimSpeed = 1.0f;
+    ESkeletalAnimClip AnimClip = ESkeletalAnimClip::WaveGreeting;
+};
+
+struct FVegetationClusterData
+{
+    FMatrix LocalToWorld = FMatrix::Identity();
+    FVector BaseColor = FVector(0.14f, 0.36f, 0.12f);
+    FVector TipColor = FVector(0.38f, 0.68f, 0.20f);
+    float WindStrength = 14.0f;
+    float WindSpeed = 1.8f;
+    float Roughness = 0.52f;
+};
+
 struct FSceneView
 {
     FIntPoint ViewportSize{ 1280, 720 };
@@ -145,5 +172,7 @@ public:
     TArray<FBillboardData> Billboards;
     TArray<FDecalData> Decals;
     TArray<FTranslucentObjectData> TranslucentObjects;
+    TArray<FSkeletalMeshData> SkeletalMeshes;
+    TArray<FVegetationClusterData> VegetationClusters;
     FBox SceneBounds;
 };
