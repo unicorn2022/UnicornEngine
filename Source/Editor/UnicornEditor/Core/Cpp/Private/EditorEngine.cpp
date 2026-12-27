@@ -112,7 +112,29 @@ bool UEditorEngine::InitImGui()
         Builder.AddText(AllLocText.c_str());
     }
     Builder.AddText(
-        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•◆矢栅锥凑糙盏轨遮挡塔剖矩联渲纹绑偏航俯仰朝向组灯日机模环副删槽上限搜索新增分组概览影响半径名称世界提示注首参数序轨键插值阶跃暂停循环倍速覆盖跳转时长剪辑刻帧暂无线性平滑自动移除个见面板无量率密度风速雾浓度尺寸模拟软淡出物理散射步进公告牌火烬微尘标芒信射范主辅样式框宽高柔和辉章焦痕裂缝湿水渍晶球幕板能块折率自发骨植待机呼吸行走摆臂挥手致意片段力频率基叶尖阈值泛光");
+        "°，×±·—“”•…←↑→↓◆、。一三上下不与世两个中临为主久乒乓于云产亮仅介从代令仰件任传估位低体何作使例供侧保信俯倍值偏停像光入全八公关内再写冲准凑几出击分切划列创初删到制刻前剔剖剪副力功加动化半单占卫历原参及双反发取变叠口只可史右叶合同名后向含启吸告呼命和响器噪四回围图圆在地场坐块型域基塔境增声处备复外多大天太失始子字存守完实宽密寸对导射将小尔尖尘尺局层屏属峰左差已带帧常幕平并序度庭延建开异式引弹强当形彩影径待循微心态性总恢悬情意成或所手扑执找技投折拓拟择持指按挡挥换据排探接控推提插搜摄摆播支放效散数整文斯新方旋无日时明星映显晕景晶暂曝最有朝未本机材条板析果染柔查栅标树样格框案械检植概槽模止此步段气水汇法泛波注活流测浓浮涅淡深混添渍渲湿源滑滞滤漏漫潮火灯点烬焦照片牌物特状独率环现玻球理璃生用由画界痕的皮盏盖盘直相看着瞬矢矩础硬示离私种科积称移程空立章端简算管簇类粒粗糙系素索紧级纲纹线组终经绑结绘统缓编缘缝缩网置耗联背能脚臂自至致航色节芒花范荐菲蒙蔽蕨融行补表被裁裂覆见视览角解触言计认设证试该详语误请读调败质贴资走超跃路跳轨转轮软轻载辅辉辐辑输辨边过运近进远迟追退选透通速遍道遮部配重量金针链销错锥键长闭间阈防阳阴阵阶降限除随集零雾需青静面顶预频颜风馈首驱验骨骼高默齐（），：");
+    // Automatically collect all scene node names & animation sequence names
+    if (EditorWorld)
+    {
+        for (const auto& N : EditorWorld->Nodes)
+        {
+            if (N && !N->Name.empty())
+            {
+                Builder.AddText(N->Name.c_str());
+            }
+        }
+        if (!EditorWorld->AnimationSequence.Name.empty())
+        {
+            Builder.AddText(EditorWorld->AnimationSequence.Name.c_str());
+        }
+        for (const auto& Tr : EditorWorld->AnimationSequence.Tracks)
+        {
+            if (!Tr.CachedNodeName.empty())
+            {
+                Builder.AddText(Tr.CachedNodeName.c_str());
+            }
+        }
+    }
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
