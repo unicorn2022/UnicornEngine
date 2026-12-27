@@ -77,13 +77,12 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
 
     if (PC.Radius <= 0.0)
     {
-        // Directional key light (with CSM 4-cascade soft shadow) + sky hemisphere ambient
+        // Directional key light (with CSM 4-cascade soft shadow) + analytical hemisphere diffuse/specular IBL
         float3 L = normalize(PC.LightPosOrDir);
         float ViewDepthCm = PC.NearZ / max(Depth, 1e-6);
         float Shadow = SampleCSMShadow(PC.ShadowDataBufIdx, WorldPos, N, ViewDepthCm);
         float3 Direct = EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity) * Shadow;
-        float Hemi = N.z * 0.5 + 0.5;
-        float3 Ambient = lerp(float3(0.07, 0.08, 0.11), float3(0.20, 0.24, 0.30), Hemi) * BaseColor * AO;
+        float3 Ambient = EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
         return float4(Direct + Ambient, 1.0);
     }
     else

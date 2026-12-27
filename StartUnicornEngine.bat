@@ -24,6 +24,7 @@ if not exist "%EXE_PATH%" (
     )
     echo [UnicornEngine] 正在自动配置并编译 UnicornGame...
     call "%VCVARS%" >nul
+    set "VSLANG=1033"
     "%CMAKE_EXE%" -S "%~dp0" -B "%~dp0build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded -DFETCHCONTENT_UPDATES_DISCONNECTED=ON -DCMAKE_MAKE_PROGRAM="%NINJA_EXE%"
     if errorlevel 1 (
         echo [UnicornEngine] CMake 配置失败。

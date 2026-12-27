@@ -93,12 +93,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
     float ViewDepthCm = NearZ / max(Depth, 1e-6);
 
-    // 1. Directional light (CSM 4-cascade soft shadow) + hemisphere ambient
+    // 1. Directional light (CSM 4-cascade soft shadow) + analytical hemisphere diffuse/specular IBL
     float3 LDir = normalize(DirLightDir);
     float Shadow = SampleCSMShadow(ShadowDataIdx, WorldPos, N, ViewDepthCm);
     float3 Color = EvaluateDirectPBR(N, V, LDir, BaseColor, Metallic, Roughness, DirLightColor * DirLightInt) * Shadow;
-    float Hemi = N.z * 0.5 + 0.5;
-    Color += lerp(float3(0.07, 0.08, 0.11), float3(0.20, 0.24, 0.30), Hemi) * BaseColor * AO;
+    Color += EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
 
     // 2. Lookup 3D cluster & accumulate local dynamic lights in a single pass
     float LogZ = log(max(ViewDepthCm, NearZ) / NearZ) / log(FarZ / NearZ);

@@ -6,8 +6,8 @@ namespace
 {
     struct FCullPushConstants
     {
-        float ViewProj[16];
-        float CameraPos[3];
+        uint32 CameraBufferIdx;
+        uint32 bUsePrevVPForHiZ;
         uint32 bEnableConeCull;
         uint32 InstanceBufferIdx;
         uint32 MeshletBufferIdx;
@@ -21,8 +21,9 @@ namespace
         uint32 MeshletInstanceCount;
         uint32 PackHiZWH;
         uint32 PackHiZMipUse;
+        uint32 Pad;
     };
-    static_assert(sizeof(FCullPushConstants) == 128, "FCullPushConstants must be 128 bytes");
+    static_assert(sizeof(FCullPushConstants) == 64, "FCullPushConstants must be 64 bytes");
 
     struct FHiZPushConstants
     {
@@ -111,7 +112,7 @@ FPassMemoryFootprint FGPUDrivenVisibilityPass::GetMemoryFootprint(const FIntPoin
 bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
 {
     NearestClampSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
-    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 4.0f });
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
 
@@ -392,7 +393,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // ------------------------------------------------------------------------
     Builder.AddPass("GPUDriven_Phase1_CullAndRaster", {},
         { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
-        [this, VisBuffer, Out, &GPUScene, View, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+        [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, View, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
@@ -407,10 +408,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.TransitionBuffer(OccludedCountBuffer, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
 
         FCullPushConstants CullPC{};
-        std::memcpy(CullPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CullPC.ViewProj));
-        CullPC.CameraPos[0] = View.CameraPosition.X;
-        CullPC.CameraPos[1] = View.CameraPosition.Y;
-        CullPC.CameraPos[2] = View.CameraPosition.Z;
+        CullPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
+        CullPC.bUsePrevVPForHiZ         = 1u; // Phase 1 tests against previous frame's Hi-Z using PrevViewProj
         CullPC.bEnableConeCull          = 0u; // Disabled to match CullMode::None double-sided geometry
         CullPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
         CullPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
@@ -476,7 +475,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     Builder.AddPass("GPUDriven_Phase2_Disocclusion",
         { { CurrHiZHandle, ERHIAccess::SRVCompute } },
         { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
-        [this, VisBuffer, Out, CurrHiZHandle, &GPUScene, View, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+        [this, VisBuffer, Out, CurrHiZHandle, &GPUScene, ActiveCamBuf, View, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
@@ -488,10 +487,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
 
         FCullPushConstants CullPC{};
-        std::memcpy(CullPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CullPC.ViewProj));
-        CullPC.CameraPos[0] = View.CameraPosition.X;
-        CullPC.CameraPos[1] = View.CameraPosition.Y;
-        CullPC.CameraPos[2] = View.CameraPosition.Z;
+        CullPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
+        CullPC.bUsePrevVPForHiZ         = 0u; // Phase 2 tests against current frame's Hi-Z using CurrViewProj
         CullPC.bEnableConeCull          = 0u;
         CullPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
         CullPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();

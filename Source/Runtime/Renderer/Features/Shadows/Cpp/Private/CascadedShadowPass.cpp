@@ -73,15 +73,15 @@ namespace
             ? FVector(0.0f, 1.0f, 0.0f)
             : FVector::UpVector();
 
-        // Texel snapping in light space to eliminate shadow swimming
+        // Texel snapping in world-origin-anchored light space to eliminate shadow swimming
         constexpr float BackOffset = 500.0f;
-        const FMatrix LightViewRaw = FMatrix::LookAtLH(Center - Dir * (Radius + BackOffset), Center, UpHint);
-        const FVector CenterLS = LightViewRaw.TransformPosition(Center);
+        const FMatrix LightOriginView = FMatrix::LookAtLH(FVector::ZeroVector(), Dir, UpHint);
+        const FVector CenterLS = LightOriginView.TransformPosition(Center);
         const float TexelWorld = (Radius * 2.0f) / static_cast<float>(QuadrantRes);
         const float SnappedX = std::floor(CenterLS.X / TexelWorld) * TexelWorld;
         const float SnappedY = std::floor(CenterLS.Y / TexelWorld) * TexelWorld;
-        const FMatrix InvLightView = LightViewRaw.Inverted();
-        const FVector SnappedCenter = InvLightView.TransformPosition(FVector(SnappedX, SnappedY, CenterLS.Z));
+        const FMatrix InvLightOriginView = LightOriginView.Inverted();
+        const FVector SnappedCenter = InvLightOriginView.TransformPosition(FVector(SnappedX, SnappedY, CenterLS.Z));
 
         const float DepthRange = Radius * 2.0f + BackOffset * 2.0f;
         const FMatrix LightView = FMatrix::LookAtLH(SnappedCenter - Dir * (Radius + BackOffset), SnappedCenter, UpHint);

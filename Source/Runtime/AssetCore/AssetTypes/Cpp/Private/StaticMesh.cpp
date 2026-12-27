@@ -50,7 +50,7 @@ void UStaticMesh::UploadToGPU(FDynamicRHI& RHI)
         TDesc.Width = Img->Width;
         TDesc.Height = Img->Height;
         TDesc.Depth = 1;
-        TDesc.MipLevels = 1;
+        TDesc.MipLevels = 1u + static_cast<uint32>(std::floor(std::log2(static_cast<double>(std::max(Img->Width, Img->Height)))));
         TDesc.Format = bSRGB ? EPixelFormat::R8G8B8A8_SRGB : EPixelFormat::R8G8B8A8_UNORM;
         TDesc.Usage = ETextureUsageFlags::Sampled;
         TDesc.DebugName = std::filesystem::path(TexPath).filename().string();

@@ -5,8 +5,8 @@
 
 struct FCullPushConstants
 {
-    float4x4 ViewProj;
-    float3 CameraPos;
+    uint CameraBufferIdx;
+    uint bUsePrevVPForHiZ;
     uint bEnableConeCull;
     uint InstanceBufferIdx;
     uint MeshletBufferIdx;
@@ -20,6 +20,7 @@ struct FCullPushConstants
     uint MeshletInstanceCount;
     uint PackHiZWH;       // low16=HiZWidth, high16=HiZHeight
     uint PackHiZMipUse;   // low16=HiZMipCount, high16=bUseHiZ
+    uint Pad;
 };
 
 [[vk::push_constant]]
@@ -47,7 +48,13 @@ float ComputeMaxScale(float4x4 M)
     return max(max(Sx, Sy), max(Sz, 1e-4));
 }
 
-bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOutOccludedByHiZ)
+bool TestSphereVisible(
+    float3 Center,
+    float Radius,
+    float4x4 CurrViewProj,
+    float4x4 HiZViewProj,
+    bool bCheckHiZ,
+    out bool bOutOccludedByHiZ)
 {
     bOutOccludedByHiZ = false;
 
@@ -63,7 +70,7 @@ bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOu
             (i & 1) != 0 ? Radius : -Radius,
             (i & 2) != 0 ? Radius : -Radius,
             (i & 4) != 0 ? Radius : -Radius);
-        float4 Clip = mul(PC.ViewProj, float4(Corner, 1.0));
+        float4 Clip = mul(CurrViewProj, float4(Corner, 1.0));
         if (Clip.w <= 1e-4)
         {
             bAnyBehindNear = true;
@@ -87,12 +94,53 @@ bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOu
 
     if (bCheckHiZ)
     {
+        float2 HMinNDC = MinNDC;
+        float2 HMaxNDC = MaxNDC;
+        float HMaxClipZ = MaxClipZ;
+
+        if (PC.bUsePrevVPForHiZ != 0u)
+        {
+            HMinNDC = float2(1e10, 1e10);
+            HMaxNDC = float2(-1e10, -1e10);
+            HMaxClipZ = 0.0;
+            bool bPrevBehindNear = false;
+            [unroll]
+            for (uint j = 0; j < 8; ++j)
+            {
+                float3 Corner = Center + float3(
+                    (j & 1) != 0 ? Radius : -Radius,
+                    (j & 2) != 0 ? Radius : -Radius,
+                    (j & 4) != 0 ? Radius : -Radius);
+                float4 Clip = mul(HiZViewProj, float4(Corner, 1.0));
+                if (Clip.w <= 1e-4)
+                {
+                    bPrevBehindNear = true;
+                    continue;
+                }
+                float3 NDC = Clip.xyz / Clip.w;
+                HMinNDC = min(HMinNDC, NDC.xy);
+                HMaxNDC = max(HMaxNDC, NDC.xy);
+                HMaxClipZ = max(HMaxClipZ, NDC.z);
+            }
+
+            // Conservative pass-through if cluster crossed near plane or entered screen since last frame
+            if (bPrevBehindNear || HMinNDC.x < -1.0 || HMaxNDC.x > 1.0 || HMinNDC.y < -1.0 || HMaxNDC.y > 1.0)
+            {
+                return true;
+            }
+        }
+
+        if (HMaxClipZ >= 0.999)
+        {
+            return true;
+        }
+
         uint HiZWidth    = PC.PackHiZWH & 0xFFFFu;
         uint HiZHeight   = PC.PackHiZWH >> 16u;
         uint HiZMipCount = PC.PackHiZMipUse & 0xFFFFu;
 
-        float2 MinUV = saturate(MinNDC * 0.5 + 0.5);
-        float2 MaxUV = saturate(MaxNDC * 0.5 + 0.5);
+        float2 MinUV = saturate(HMinNDC * 0.5 + 0.5);
+        float2 MaxUV = saturate(HMaxNDC * 0.5 + 0.5);
         float2 RectPixels = (MaxUV - MinUV) * float2(HiZWidth, HiZHeight);
         float MaxDim = max(max(RectPixels.x, RectPixels.y), 1.0);
         float MipLevel = clamp(ceil(log2(MaxDim)), 0.0, float(HiZMipCount - 1u));
@@ -105,7 +153,7 @@ bool TestSphereVisible(float3 Center, float Radius, bool bCheckHiZ, out bool bOu
         float D3 = HiZTex.SampleLevel(Samp, float2(MaxUV.x, MaxUV.y), MipLevel).r;
         float FarthestHiZ = min(min(D0, D1), min(D2, D3));
 
-        if (MaxClipZ + 0.0005 < FarthestHiZ)
+        if (HMaxClipZ + 0.002 < FarthestHiZ)
         {
             bOutOccludedByHiZ = true;
             return false;
@@ -119,9 +167,15 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
 {
     bOutOccludedByHiZ = false;
 
+    RWByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
     RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
     RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
     RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+
+    float4x4 CurrViewProj = LoadMat4(CamBuf, 0u);
+    float4x4 PrevViewProj = LoadMat4(CamBuf, 64u);
+    float3 CameraPos      = asfloat(CamBuf.Load3(128u));
+    float4x4 HiZViewProj  = (PC.bUsePrevVPForHiZ != 0u) ? PrevViewProj : CurrViewProj;
 
     uint2 Pair = MLInstBuf.Load2(MeshletInstID * 8u);
     uint InstanceID = Pair.x;
@@ -143,14 +197,14 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
             float3 LocalAxis = asfloat(MLBuf.Load3(MLOff + 32u));
             float3 WorldApex = mul(WorldMat, float4(ApexCutoff.xyz, 1.0)).xyz;
             float3 WorldAxis = normalize(mul((float3x3)WorldMat, LocalAxis));
-            if (dot(normalize(WorldApex - PC.CameraPos), WorldAxis) >= ApexCutoff.w)
+            if (dot(normalize(WorldApex - CameraPos), WorldAxis) >= ApexCutoff.w)
             {
                 return false;
             }
         }
     }
 
-    return TestSphereVisible(WorldCenter, WorldRadius, bCheckHiZ, bOutOccludedByHiZ);
+    return TestSphereVisible(WorldCenter, WorldRadius, CurrViewProj, HiZViewProj, bCheckHiZ, bOutOccludedByHiZ);
 }
 
 void EmitMeshletDrawCommand(uint MeshletInstID)

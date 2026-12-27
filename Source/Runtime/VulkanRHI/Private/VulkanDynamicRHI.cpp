@@ -1217,12 +1217,32 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
     if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::TransferDst))  Usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if (InitialData)                                                   Usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
+    uint32 ActualMips = Desc.MipLevels;
+    const bool bGenerateMips = (InitialData && DataSizeBytes > 0 && Desc.MipLevels > 1 && !bDepth);
+    if (bGenerateMips)
+    {
+        VkFormatProperties FmtProps{};
+        vkGetPhysicalDeviceFormatProperties(PhysicalDevice, VkFmt, &FmtProps);
+        const VkFormatFeatureFlags Required =
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_BLIT_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((FmtProps.optimalTilingFeatures & Required) == Required)
+        {
+            Usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        }
+        else
+        {
+            ActualMips = 1;
+        }
+    }
+
     VkImageCreateInfo ImgInfo{};
     ImgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ImgInfo.imageType = VK_IMAGE_TYPE_2D;
     ImgInfo.format = VkFmt;
     ImgInfo.extent = { Desc.Width, Desc.Height, 1 };
-    ImgInfo.mipLevels = Desc.MipLevels;
+    ImgInfo.mipLevels = ActualMips;
     ImgInfo.arrayLayers = 1;
     ImgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     ImgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
@@ -1236,6 +1256,7 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
     auto Out = std::make_shared<FVulkanTexture>();
     Out->Allocator = Allocator;
     Out->Desc = Desc;
+    Out->Desc.MipLevels = ActualMips;
     Out->bOwnsImage = true;
 
     check(vmaCreateImage(Allocator, &ImgInfo, &VmaInfo, &Out->Image, &Out->Allocation, nullptr) == VK_SUCCESS);
@@ -1247,7 +1268,7 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
     ViewInfo.format = VkFmt;
     ViewInfo.subresourceRange = {
         bDepth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
-        0, Desc.MipLevels, 0, 1
+        0, ActualMips, 0, 1
     };
     check(vkCreateImageView(Device, &ViewInfo, nullptr, &Out->ImageView) == VK_SUCCESS);
 
@@ -1268,7 +1289,7 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
             ToDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
             ToDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             ToDst.image = Out->Image;
-            ToDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, Desc.MipLevels, 0, 1 };
+            ToDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, ActualMips, 0, 1 };
 
             VkDependencyInfo Dep{};
             Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
@@ -1281,16 +1302,65 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
             Region.imageExtent = { Desc.Width, Desc.Height, 1 };
             vkCmdCopyBufferToImage(Cmd, Staging->Buffer, Out->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Region);
 
+            int32 MipW = static_cast<int32>(Desc.Width);
+            int32 MipH = static_cast<int32>(Desc.Height);
+            for (uint32 i = 1; i < ActualMips; ++i)
+            {
+                const int32 NextW = std::max(1, MipW / 2);
+                const int32 NextH = std::max(1, MipH / 2);
+
+                VkImageMemoryBarrier2 ToSrc{};
+                ToSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                ToSrc.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                ToSrc.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                ToSrc.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                ToSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                ToSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                ToSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                ToSrc.image = Out->Image;
+                ToSrc.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, 1 };
+                Dep.pImageMemoryBarriers = &ToSrc;
+                vkCmdPipelineBarrier2(Cmd, &Dep);
+
+                VkImageBlit Blit{};
+                Blit.srcOffsets[0] = { 0, 0, 0 };
+                Blit.srcOffsets[1] = { MipW, MipH, 1 };
+                Blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1 };
+                Blit.dstOffsets[0] = { 0, 0, 0 };
+                Blit.dstOffsets[1] = { NextW, NextH, 1 };
+                Blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1 };
+                vkCmdBlitImage(Cmd,
+                    Out->Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    Out->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1, &Blit, VK_FILTER_LINEAR);
+
+                VkImageMemoryBarrier2 PrevToRead{};
+                PrevToRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                PrevToRead.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                PrevToRead.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                PrevToRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                PrevToRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                PrevToRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                PrevToRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                PrevToRead.image = Out->Image;
+                PrevToRead.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, 1 };
+                Dep.pImageMemoryBarriers = &PrevToRead;
+                vkCmdPipelineBarrier2(Cmd, &Dep);
+
+                MipW = NextW;
+                MipH = NextH;
+            }
+
             VkImageMemoryBarrier2 ToRead{};
             ToRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
             ToRead.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
             ToRead.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            ToRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            ToRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
             ToRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
             ToRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
             ToRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
             ToRead.image = Out->Image;
-            ToRead.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, Desc.MipLevels, 0, 1 };
+            ToRead.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, ActualMips - 1, 1, 0, 1 };
 
             Dep.pImageMemoryBarriers = &ToRead;
             vkCmdPipelineBarrier2(Cmd, &Dep);
@@ -1343,7 +1413,7 @@ FRHISamplerRef FVulkanDynamicRHI::CreateSampler(const FRHISamplerDesc& Desc)
     Info.addressModeV = M;
     Info.addressModeW = M;
     Info.anisotropyEnable = Desc.MaxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
-    Info.maxAnisotropy = Desc.MaxAnisotropy;
+    Info.maxAnisotropy = std::clamp(Desc.MaxAnisotropy, 1.0f, 16.0f);
     Info.maxLod = VK_LOD_CLAMP_NONE;
 
     auto Out = std::make_shared<FVulkanSampler>();

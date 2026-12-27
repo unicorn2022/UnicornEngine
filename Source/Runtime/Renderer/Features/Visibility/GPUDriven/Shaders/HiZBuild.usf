@@ -37,6 +37,23 @@ void HiZMip0CS(uint3 DTid : SV_DispatchThreadID)
     float D3 = DepthTex.Load(int3(clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord), 0)).r;
 
     float MinDepth = min(min(D0, D1), min(D2, D3));
+    if ((PC.SrcWidth & 1u) != 0u)
+    {
+        float E0 = DepthTex.Load(int3(clamp(BaseCoord + int2(2, 0), int2(0, 0), MaxCoord), 0)).r;
+        float E1 = DepthTex.Load(int3(clamp(BaseCoord + int2(2, 1), int2(0, 0), MaxCoord), 0)).r;
+        MinDepth = min(MinDepth, min(E0, E1));
+    }
+    if ((PC.SrcHeight & 1u) != 0u)
+    {
+        float E2 = DepthTex.Load(int3(clamp(BaseCoord + int2(0, 2), int2(0, 0), MaxCoord), 0)).r;
+        float E3 = DepthTex.Load(int3(clamp(BaseCoord + int2(1, 2), int2(0, 0), MaxCoord), 0)).r;
+        MinDepth = min(MinDepth, min(E2, E3));
+        if ((PC.SrcWidth & 1u) != 0u)
+        {
+            float E4 = DepthTex.Load(int3(clamp(BaseCoord + int2(2, 2), int2(0, 0), MaxCoord), 0)).r;
+            MinDepth = min(MinDepth, E4);
+        }
+    }
     BindlessStorageImagesF[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = MinDepth;
 }
 
@@ -58,5 +75,22 @@ void HiZDownsampleCS(uint3 DTid : SV_DispatchThreadID)
     float D3 = SrcMip[clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord)];
 
     float MinDepth = min(min(D0, D1), min(D2, D3));
+    if ((PC.SrcWidth & 1u) != 0u)
+    {
+        float E0 = SrcMip[clamp(BaseCoord + int2(2, 0), int2(0, 0), MaxCoord)];
+        float E1 = SrcMip[clamp(BaseCoord + int2(2, 1), int2(0, 0), MaxCoord)];
+        MinDepth = min(MinDepth, min(E0, E1));
+    }
+    if ((PC.SrcHeight & 1u) != 0u)
+    {
+        float E2 = SrcMip[clamp(BaseCoord + int2(0, 2), int2(0, 0), MaxCoord)];
+        float E3 = SrcMip[clamp(BaseCoord + int2(1, 2), int2(0, 0), MaxCoord)];
+        MinDepth = min(MinDepth, min(E2, E3));
+        if ((PC.SrcWidth & 1u) != 0u)
+        {
+            float E4 = SrcMip[clamp(BaseCoord + int2(2, 2), int2(0, 0), MaxCoord)];
+            MinDepth = min(MinDepth, E4);
+        }
+    }
     BindlessStorageImagesF[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = MinDepth;
 }

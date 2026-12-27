@@ -132,12 +132,8 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         aiProcess_GenSmoothNormals |
         aiProcess_CalcTangentSpace |
         aiProcess_JoinIdenticalVertices |
-        aiProcess_ImproveCacheLocality;
-    // glTF uses top-left UV origin matching Vulkan/stb_image; OBJ/FBX/DAE typically use bottom-left
-    if (Ext != ".gltf" && Ext != ".glb")
-    {
-        Flags |= aiProcess_FlipUVs;
-    }
+        aiProcess_ImproveCacheLocality |
+        aiProcess_FlipUVs;
 
     const aiScene* Scene = Importer.ReadFile(FilePath.c_str(), Flags);
     if (!Scene || !Scene->mRootNode || (Scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE))

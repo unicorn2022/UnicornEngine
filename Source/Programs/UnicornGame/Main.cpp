@@ -276,10 +276,10 @@ int main(int Argc, char** Argv)
     RenderScene.DirectionalLight.Color = FVector(1.0f, 0.96f, 0.88f);
     RenderScene.DirectionalLight.Intensity = 5.2f;
 
-    // Procedural colored dynamic point lights (balanced so key sun CSM shadow reads clearly)
+    // Procedural dynamic point lights (warm torch/amber palette for Sponza interior, rainbow for small tests)
     RenderScene.PointLights.resize(RequestedLights);
     const float LightIntensity = bIsLargeInterior
-        ? std::clamp(22.0f / static_cast<float>(std::max(1u, RequestedLights)), 0.8f, 3.2f)
+        ? std::clamp(16.0f / static_cast<float>(std::max(1u, RequestedLights)), 0.5f, 2.2f)
         : std::clamp(10.0f / static_cast<float>(std::max(1u, RequestedLights)), 0.35f, 1.6f);
     const float LightRadius = bIsLargeInterior
         ? std::max(380.0f, ExtentX * 0.24f)
@@ -287,15 +287,23 @@ int main(int Argc, char** Argv)
     for (uint32 i = 0; i < RequestedLights; ++i)
     {
         const float T = static_cast<float>(i) / static_cast<float>(std::max(1u, RequestedLights));
-        const float Hue = std::fmod(T * 6.0f, 6.0f);
-        const float X = 1.0f - std::abs(std::fmod(Hue, 2.0f) - 1.0f);
         FVector Col(1.0f, 1.0f, 1.0f);
-        if (Hue < 1.0f) Col = FVector(1.0f, X, 0.2f);
-        else if (Hue < 2.0f) Col = FVector(X, 1.0f, 0.2f);
-        else if (Hue < 3.0f) Col = FVector(0.2f, 1.0f, X);
-        else if (Hue < 4.0f) Col = FVector(0.2f, X, 1.0f);
-        else if (Hue < 5.0f) Col = FVector(X, 0.2f, 1.0f);
-        else Col = FVector(1.0f, 0.2f, X);
+        if (bIsLargeInterior)
+        {
+            const float WarmT = 0.5f + 0.5f * std::sin(T * 2.0f * UNICORN_PI * 2.0f);
+            Col = FVector(1.0f, 0.70f + 0.18f * WarmT, 0.36f + 0.32f * WarmT);
+        }
+        else
+        {
+            const float Hue = std::fmod(T * 6.0f, 6.0f);
+            const float X = 1.0f - std::abs(std::fmod(Hue, 2.0f) - 1.0f);
+            if (Hue < 1.0f) Col = FVector(1.0f, X, 0.2f);
+            else if (Hue < 2.0f) Col = FVector(X, 1.0f, 0.2f);
+            else if (Hue < 3.0f) Col = FVector(0.2f, 1.0f, X);
+            else if (Hue < 4.0f) Col = FVector(0.2f, X, 1.0f);
+            else if (Hue < 5.0f) Col = FVector(X, 0.2f, 1.0f);
+            else Col = FVector(1.0f, 0.2f, X);
+        }
 
         RenderScene.PointLights[i] = { Center, LightRadius, Col, LightIntensity };
     }

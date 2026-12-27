@@ -1,0 +1,32 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Build UnicornGame",
+      "type": "shell",
+      "command": "cmd",
+      "args": [
+        "/c",
+        "call \"D:\\Program\\VS\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul && set VSLANG=1033 && \"D:\\Program\\VS\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe\" --build \"${workspaceFolder}/build\" --target UnicornGame"
+      ],
+      "group": {
+        "kind": "build",
+        "isDefault": true
+      },
+      "problemMatcher": ["$msCompile"],
+      "detail": "使用 MSVC x64 + Ninja 增量编译 UnicornGame（RelWithDebInfo）"
+    },
+    {
+      "label": "Configure & Build (MSVC + Ninja)",
+      "type": "shell",
+      "command": "cmd",
+      "args": [
+        "/c",
+        "call \"D:\\Program\\VS\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul && set VSLANG=1033 && \"D:\\Program\\VS\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe\" --preset windows-msvc-ninja && \"D:\\Program\\VS\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe\" --build \"${workspaceFolder}/build\" --target UnicornGame CoreTests RDGTests AssetTests"
+      ],
+      "group": "build",
+      "problemMatcher": ["$msCompile"],
+      "detail": "重新配置 windows-msvc-ninja 预设并编译 UnicornGame 与单元测试"
+    }
+  ]
+}

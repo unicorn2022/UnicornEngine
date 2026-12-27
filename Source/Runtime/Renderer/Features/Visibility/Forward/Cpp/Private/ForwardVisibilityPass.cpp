@@ -55,7 +55,7 @@ FPassMemoryFootprint FForwardVisibilityPass::GetMemoryFootprint(const FIntPoint&
 
 bool FForwardVisibilityPass::Initialize(FDynamicRHI& RHI)
 {
-    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 4.0f });
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
     FShaderCompileRequest VSReq{ "/Features/Visibility/Forward/GBufferBasePass.usf", "MainVS", EShaderFrequency::Vertex };
