@@ -256,7 +256,8 @@ FRDGTextureHandle FSSGIPass::AddToRDG(
     const FGBufferTargets& GBuffer,
     FRDGTextureHandle HiZHandle,
     FRDGTextureHandle PrevSceneColorHDR,
-    const FSceneView& View)
+    const FSceneView& View,
+    uint64 FrameIndex)
 {
     const uint32 FullW = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 FullH = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -280,8 +281,8 @@ FRDGTextureHandle FSSGIPass::AddToRDG(
     const uint32 CurrIdx = 1u - HistoryReadIdx;
     const bool bUsePrev = bHasHistory && bHistoryInitialized[PrevIdx];
 
-    const uint32 Slot = FrameSlot;
-    FrameSlot = (FrameSlot + 1u) % GMaxFramesInFlight;
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FrameSlot = Slot;
     FRHIBufferRef ActiveViewBuf = ViewBuffers[Slot];
 
     FSSGIViewUniformGPU ViewGPU{};
@@ -303,7 +304,6 @@ FRDGTextureHandle FSSGIPass::AddToRDG(
     ViewGPU.ThicknessCm = std::max(5.0f, ThicknessCm);
     ViewGPU.bHasHiZ = HiZHandle.IsValid() ? 1u : 0u;
     ViewGPU.bHasPrevColor = PrevSceneColorHDR.IsValid() ? 1u : 0u;
-    ActiveViewBuf->UpdateData(&ViewGPU, sizeof(ViewGPU));
 
     FRDGTextureHandle RawTex = Builder.CreateTexture("SSGI_Raw", HalfDesc);
     FRDGTextureHandle TmpTex1 = Builder.CreateTexture("SSGI_DenoiseTmp1", HalfDesc);
@@ -342,9 +342,10 @@ FRDGTextureHandle FSSGIPass::AddToRDG(
     if (PrevSceneColorHDR.IsValid()) RayReads.push_back({ PrevSceneColorHDR, ERHIAccess::SRVCompute });
 
     Builder.AddPass("SSGI_RayMarch", RayReads, { { RawTex, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, GBuffer, HiZHandle, PrevSceneColorHDR, RawTex, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, ViewGPU, GBuffer, HiZHandle, PrevSceneColorHDR, RawTex, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
+        Cmd.UpdateBuffer(ActiveViewBuf, &ViewGPU, sizeof(ViewGPU));
         Cmd.SetComputePipeline(RayMarchPSO);
         FSSGIRayMarchPC PC{};
         PC.ViewBufIdx        = ActiveViewBuf->GetBindlessIndex();

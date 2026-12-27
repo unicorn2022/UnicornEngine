@@ -169,10 +169,10 @@ void FCascadedShadowPass::Shutdown()
     NearestClampSampler.reset();
 }
 
-FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FScene& Scene, const FSceneView& View)
+FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FScene& Scene, const FSceneView& View, uint64 FrameIndex)
 {
-    const uint32 Slot = FrameSlot;
-    FrameSlot = (FrameSlot + 1u) % GMaxFramesInFlight;
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FrameSlot = Slot;
     FRHIBufferRef ActiveShadowBuf = ShadowDataBuffers[Slot];
 
     FRDGTextureHandle AtlasHandle = Builder.CreateTexture("CSM_ShadowAtlas",
@@ -211,7 +211,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
         GPUData.ShadowSamplerIdx  = NearestClampSampler->GetBindlessIndex();
         GPUData.AtlasResolution   = static_cast<float>(AtlasResolution);
         GPUData.NormalBiasCm      = 1.5f;
-        ActiveShadowBuf->UpdateData(&GPUData, sizeof(GPUData));
+        Ctx.RHICmdList.UpdateBuffer(ActiveShadowBuf, &GPUData, sizeof(GPUData));
 
         FRHIRenderingInfo Info;
         Info.RenderArea = { static_cast<int32>(AtlasResolution), static_cast<int32>(AtlasResolution) };

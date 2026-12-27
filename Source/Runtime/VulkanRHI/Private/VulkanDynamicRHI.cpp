@@ -89,7 +89,9 @@ namespace
                      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
                      VK_IMAGE_LAYOUT_UNDEFINED };
         default:
-            return { VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, 0, VK_IMAGE_LAYOUT_UNDEFINED };
+            return { VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                     VK_IMAGE_LAYOUT_UNDEFINED };
         }
     }
 
@@ -165,6 +167,10 @@ void FVulkanBuffer::UpdateData(const void* Data, uint64 InSizeBytes, uint64 Offs
         static_cast<unsigned long long>(InSizeBytes),
         static_cast<unsigned long long>(SizeBytes));
     std::memcpy(static_cast<uint8*>(MappedPtr) + Offset, Data, static_cast<size_t>(InSizeBytes));
+    if (Allocator && Allocation)
+    {
+        vmaFlushAllocation(Allocator, Allocation, Offset, InSizeBytes);
+    }
 }
 
 FVulkanTexture::~FVulkanTexture()
@@ -2164,6 +2170,14 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
         {
             auto Buf = std::static_pointer_cast<FVulkanBuffer>(E.Buffer);
             vkCmdFillBuffer(Cmd, Buf->Buffer, E.Offset, E.SizeBytes == 0 ? VK_WHOLE_SIZE : E.SizeBytes, E.FillValue);
+            break;
+        }
+        case ERHICommandType::UpdateBuffer:
+        {
+            if (E.Buffer && !E.UpdateBytes.empty())
+            {
+                E.Buffer->UpdateData(E.UpdateBytes.data(), E.UpdateBytes.size(), E.Offset);
+            }
             break;
         }
         case ERHICommandType::BeginTimestamp:

@@ -24,7 +24,8 @@ public:
         FRDGBuilder& Builder,
         const FGPUScene& GPUScene,
         const FSceneView& View,
-        FRDGTextureHandle* OutHiZHandle = nullptr);
+        FRDGTextureHandle* OutHiZHandle = nullptr,
+        uint64 FrameIndex = 0);
 
 private:
     bool EnsureHiZResources(FDynamicRHI& RHI, uint32 ViewportW, uint32 ViewportH);

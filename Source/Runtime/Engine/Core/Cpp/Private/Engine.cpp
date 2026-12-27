@@ -49,6 +49,24 @@ EPixelFormat UEngine::GetPipelineOutputFormat() const
     return VulkanRHI.GetViewport()->GetCurrentBackBuffer()->GetDesc().Format;
 }
 
+void UEngine::ResetAllTransientPools()
+{
+    for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+    {
+        TransientPools[i].ResetAll();
+    }
+}
+
+uint64 UEngine::GetTransientPoolPeakBytes() const
+{
+    uint64 Total = 0;
+    for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+    {
+        Total += TransientPools[i].GetTransientPeakBytes();
+    }
+    return Total;
+}
+
 bool UEngine::HandleEvent(const SDL_Event& Ev)
 {
     if (Ev.type == SDL_QUIT || (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_ESCAPE))
@@ -67,7 +85,7 @@ bool UEngine::HandleEvent(const SDL_Event& Ev)
             if (DrawW != CurSize.X || DrawH != CurSize.Y)
             {
                 FRenderThread::Get().Flush();
-                TransientPool.ResetAll();
+                ResetAllTransientPools();
                 VulkanRHI.GetViewport()->Resize(static_cast<uint32>(DrawW), static_cast<uint32>(DrawH));
             }
         }
@@ -310,12 +328,12 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         GPUScene.GetTotalMeshletInstances(),
         InitParams.LightCount,
         LastExecutedPasses, LastCulledPasses,
-        static_cast<double>(TransientPool.GetTransientPeakBytes()) / (1024.0 * 1024.0),
+        static_cast<double>(GetTransientPoolPeakBytes()) / (1024.0 * 1024.0),
         ShutdownMs,
         static_cast<unsigned long long>(ValErrors));
 
     OnPreShutdown();
-    TransientPool.ResetAll();
+    ResetAllTransientPools();
     Pipeline.Shutdown();
     GPUScene.Shutdown();
     if (ActiveWorld) ActiveWorld->ClearGPUResources();
@@ -407,6 +425,13 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
 void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex)
 {
     if (!ActiveWorld) return;
+    if (InitParams.bCameraSweep)
+    {
+        ActiveWorld->Camera.Position.X = ActiveWorld->DefaultCamera.Position.X + std::sin(TimeSec * 1.6f) * 140.0f;
+        ActiveWorld->Camera.Position.Y = ActiveWorld->DefaultCamera.Position.Y + std::sin(TimeSec * 0.9f) * 260.0f;
+        ActiveWorld->Camera.YawDeg = ActiveWorld->DefaultCamera.YawDeg + std::sin(TimeSec * 1.3f) * 28.0f;
+        ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
+    }
     UpdateCameraInput(*ActiveWorld, DeltaSec, true);
     ActiveWorld->Tick(DeltaSec, TimeSec);
 
@@ -427,11 +452,11 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         RTScene.SceneBounds = FrameSceneBounds;
 
         auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
-        FRDGBuilder Builder(&TransientPool, /*bEnableTimestamps=*/true);
+        FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
         FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
         Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
 
-        Pipeline.BuildFrame(Builder, RTScene, GPUScene, View, BackBufferHandle);
+        Pipeline.BuildFrame(Builder, RTScene, GPUScene, View, BackBufferHandle, EPinInspectMode::RawPassthrough, "", FrameIndex);
 
         Builder.Compile();
         RHICmdList.BeginFrame(FrameIndex);

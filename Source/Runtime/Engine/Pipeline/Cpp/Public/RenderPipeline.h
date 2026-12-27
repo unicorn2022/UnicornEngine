@@ -53,7 +53,8 @@ public:
         const FSceneView& View,
         FRDGTextureHandle OutputTarget,
         EPinInspectMode InspectMode = EPinInspectMode::RawPassthrough,
-        const FString& InspectPinName = "");
+        const FString& InspectPinName = "",
+        uint64 FrameIndex = 0);
 
     TArray<FStageRuntimeStats> GatherStageStats(const class FDynamicRHI& RHI, const FIntPoint& ViewportSize) const;
 

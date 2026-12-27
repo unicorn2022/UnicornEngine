@@ -23,6 +23,7 @@ struct FEngineInitParams
     uint32 InitialW = 1280;
     uint32 InitialH = 720;
     bool bStartMaximized = false;
+    bool bCameraSweep = false;
 };
 
 class UEngine
@@ -42,6 +43,8 @@ protected:
     float GetWindowDpiScale() const;
 
     static void ApplyWindowIcon(SDL_Window* Window);
+    void ResetAllTransientPools();
+    uint64 GetTransientPoolPeakBytes() const;
 
     FEngineInitParams InitParams;
     SDL_Window* Window = nullptr;
@@ -49,7 +52,7 @@ protected:
     FGPUScene GPUScene;
     TSharedPtr<UWorld> ActiveWorld;
     FRenderPipeline Pipeline;
-    FRDGTexturePool TransientPool;
+    FRDGTexturePool TransientPools[GMaxFramesInFlight];
     FFrameEndSync FrameEndSync;
 
     uint32 GTIdHash = 0;

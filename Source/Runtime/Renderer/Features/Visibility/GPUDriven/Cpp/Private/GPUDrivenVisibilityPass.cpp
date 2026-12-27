@@ -243,7 +243,7 @@ bool FGPUDrivenVisibilityPass::EnsureHiZResources(FDynamicRHI& RHI, uint32 Viewp
     HiZWidth = std::max(1u, ViewportW / 2);
     HiZHeight = std::max(1u, ViewportH / 2);
     const uint32 MaxDim = std::max(HiZWidth, HiZHeight);
-    HiZMipCount = std::min(8u, 1u + static_cast<uint32>(std::floor(std::log2(static_cast<double>(MaxDim)))));
+    HiZMipCount = std::min(12u, 1u + static_cast<uint32>(std::floor(std::log2(static_cast<double>(MaxDim)))));
 
     for (uint32 i = 0; i < 2; ++i)
     {
@@ -299,7 +299,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     FRDGBuilder& Builder,
     const FGPUScene& GPUScene,
     const FSceneView& View,
-    FRDGTextureHandle* OutHiZHandle)
+    FRDGTextureHandle* OutHiZHandle,
+    uint64 FrameIndex)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -321,9 +322,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     const uint32 ClusterInstCount = GPUScene.GetTotalMeshletInstances();
     EnsureCullBuffers(*GDynamicRHI, ClusterInstCount);
 
-    // Update ring-buffered camera matrix SSBO for VisibilityResolve (ViewProj + PrevViewProj + CameraPos)
-    const uint32 CamSlot = CameraSlotIndex;
-    CameraSlotIndex = (CameraSlotIndex + 1u) % GMaxFramesInFlight;
+    // Lock camera matrix SSBO slot to FrameSyncs[FrameIndex % GMaxFramesInFlight]
+    const uint32 CamSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    CameraSlotIndex = CamSlot;
     FRHIBufferRef ActiveCamBuf = CameraMatrixBuffers[CamSlot];
     FCameraMatricesGPU CamData{};
     std::memcpy(CamData.ViewProj, View.ViewProjMatrix.Data(), sizeof(CamData.ViewProj));
@@ -331,7 +332,6 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     CamData.CameraPos[0] = View.CameraPosition.X;
     CamData.CameraPos[1] = View.CameraPosition.Y;
     CamData.CameraPos[2] = View.CameraPosition.Z;
-    ActiveCamBuf->UpdateData(&CamData, sizeof(CamData));
 
     FRDGTextureHandle VisBuffer = Builder.CreateTexture("VisibilityBuffer",
         { W, H, 1, 1, EPixelFormat::R32_UINT, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Storage });
@@ -393,9 +393,12 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // ------------------------------------------------------------------------
     Builder.AddPass("GPUDriven_Phase1_CullAndRaster", {},
         { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
-        [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, View, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+        [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, CamData, View, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
+
+        // Upload camera matrices strictly on RHIThread after this frame slot's GPU semaphore completes
+        Cmd.UpdateBuffer(ActiveCamBuf, &CamData, sizeof(CamData));
 
         // Clear DrawCount and OccludedCount
         Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::IndirectArgs, ERHIAccess::CopyDst);

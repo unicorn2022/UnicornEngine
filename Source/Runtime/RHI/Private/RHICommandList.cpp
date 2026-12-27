@@ -157,6 +157,21 @@ void FRHICommandList::FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uin
     E.FillValue = Value;
 }
 
+void FRHICommandList::UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data, uint64 SizeBytes, uint64 Offset)
+{
+    if (!Buffer || !Data || SizeBytes == 0)
+    {
+        return;
+    }
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::UpdateBuffer;
+    E.Buffer = Buffer;
+    E.Offset = Offset;
+    E.SizeBytes = SizeBytes;
+    E.UpdateBytes.resize(static_cast<size_t>(SizeBytes));
+    std::memcpy(E.UpdateBytes.data(), Data, static_cast<size_t>(SizeBytes));
+}
+
 void FRHICommandList::BeginGpuTimestamp(FStringView PassName)
 {
     auto& E = CurrentPacket->Commands.emplace_back();

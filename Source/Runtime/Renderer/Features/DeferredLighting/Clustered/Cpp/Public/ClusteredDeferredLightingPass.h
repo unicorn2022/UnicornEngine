@@ -29,7 +29,8 @@ public:
         const FScene& Scene,
         const FSceneView& View,
         const FCascadedShadowData* ShadowData = nullptr,
-        bool bSuppressDiffuseIBL = false);
+        bool bSuppressDiffuseIBL = false,
+        uint64 FrameIndex = 0);
 
     uint32 GetAABBCacheRebuildCount() const { return AABBCacheRebuildCount; }
 

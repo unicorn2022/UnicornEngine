@@ -143,6 +143,11 @@ bool TestSphereVisible(
         float2 MaxUV = saturate(HMaxNDC * 0.5 + 0.5);
         float2 RectPixels = (MaxUV - MinUV) * float2(HiZWidth, HiZHeight);
         float MaxDim = max(max(RectPixels.x, RectPixels.y), 1.0);
+        if (ceil(log2(MaxDim)) > float(HiZMipCount - 1u) ||
+            (MaxUV.x - MinUV.x) > 0.5 || (MaxUV.y - MinUV.y) > 0.5)
+        {
+            return true;
+        }
         float MipLevel = clamp(ceil(log2(MaxDim)), 0.0, float(HiZMipCount - 1u));
 
         Texture2D HiZTex = BindlessTextures[NonUniformResourceIndex(PC.HiZTexIdx)];

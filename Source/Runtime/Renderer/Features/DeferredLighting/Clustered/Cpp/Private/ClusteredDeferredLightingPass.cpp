@@ -187,7 +187,8 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     const FScene& Scene,
     const FSceneView& View,
     const FCascadedShadowData* ShadowData,
-    bool bSuppressDiffuseIBL)
+    bool bSuppressDiffuseIBL,
+    uint64 FrameIndex)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -196,29 +197,25 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
           ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled | ETextureUsageFlags::RenderTarget });
 
-    const uint32 Slot = FrameSlot;
-    FrameSlot = (FrameSlot + 1u) % GMaxFramesInFlight;
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FrameSlot = Slot;
     FRHIBufferRef ActiveViewBuf = ClusterViewBuffers[Slot];
     FRHIBufferRef ActiveLightBuf = PointLightBuffers[Slot];
 
-    // Upload point lights to ring-buffered SSBO
+    // Pack point lights for GPU-synchronized upload on RHIThread
     const uint32 LightCount = static_cast<uint32>(std::min<size_t>(Scene.PointLights.size(), MaxPointLights));
-    if (LightCount > 0)
+    TArray<FGPUPointLight> PackedLights(LightCount);
+    for (uint32 i = 0; i < LightCount; ++i)
     {
-        TArray<FGPUPointLight> PackedLights(LightCount);
-        for (uint32 i = 0; i < LightCount; ++i)
-        {
-            const auto& Src = Scene.PointLights[i];
-            PackedLights[i].Position[0] = Src.Position.X;
-            PackedLights[i].Position[1] = Src.Position.Y;
-            PackedLights[i].Position[2] = Src.Position.Z;
-            PackedLights[i].Radius = Src.Radius;
-            PackedLights[i].Color[0] = Src.Color.X;
-            PackedLights[i].Color[1] = Src.Color.Y;
-            PackedLights[i].Color[2] = Src.Color.Z;
-            PackedLights[i].Intensity = Src.Intensity;
-        }
-        ActiveLightBuf->UpdateData(PackedLights.data(), LightCount * sizeof(FGPUPointLight));
+        const auto& Src = Scene.PointLights[i];
+        PackedLights[i].Position[0] = Src.Position.X;
+        PackedLights[i].Position[1] = Src.Position.Y;
+        PackedLights[i].Position[2] = Src.Position.Z;
+        PackedLights[i].Radius = Src.Radius;
+        PackedLights[i].Color[0] = Src.Color.X;
+        PackedLights[i].Color[1] = Src.Color.Y;
+        PackedLights[i].Color[2] = Src.Color.Z;
+        PackedLights[i].Intensity = Src.Intensity;
     }
 
     FRHIBufferRef ShadowDataBuf;
@@ -257,7 +254,6 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     ViewGPU.ViewportHeight = H;
     ViewGPU.PointLightCount = LightCount;
     ViewGPU.ShadowDataBufIdx = ShadowDataBuf ? ShadowDataBuf->GetBindlessIndex() : UINT32_MAX;
-    ActiveViewBuf->UpdateData(&ViewGPU, sizeof(ViewGPU));
 
     const uint32 ClusterGroups = (TotalClusters + 63u) / 64u;
 
@@ -290,9 +286,10 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         // Pass 1: Build 16x9x24 Cluster View-Space AABBs (cached across frames)
         // ------------------------------------------------------------------------
         Builder.AddPass("Clustered_BuildAABB", {}, {},
-            [this, ActiveViewBuf, ClusterGroups](FRDGPassExecuteContext& Ctx)
+            [this, ActiveViewBuf, ViewGPU, ClusterGroups](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
+            Cmd.UpdateBuffer(ActiveViewBuf, &ViewGPU, sizeof(ViewGPU));
             Cmd.TransitionBuffer(ClusterAABBBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
             Cmd.SetComputePipeline(BuildAABBPSO);
             FClusterBuildPC PC{
@@ -309,9 +306,17 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     // Pass 2: Parallel Cluster Light Culling
     // ------------------------------------------------------------------------
     Builder.AddPass("Clustered_LightCull", {}, {},
-        [this, ActiveViewBuf, ActiveLightBuf, ClusterGroups, bNeedRebuildAABB](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, ViewGPU, ActiveLightBuf, PackedLights = std::move(PackedLights), ClusterGroups, bNeedRebuildAABB](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
+        if (!bNeedRebuildAABB)
+        {
+            Cmd.UpdateBuffer(ActiveViewBuf, &ViewGPU, sizeof(ViewGPU));
+        }
+        if (!PackedLights.empty())
+        {
+            Cmd.UpdateBuffer(ActiveLightBuf, PackedLights.data(), PackedLights.size() * sizeof(FGPUPointLight));
+        }
         if (bNeedRebuildAABB)
         {
             Cmd.TransitionBuffer(ClusterAABBBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);

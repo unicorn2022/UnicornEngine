@@ -320,7 +320,7 @@ void UEditorEngine::RecreateViewportRT(uint32 NewW, uint32 NewH)
     VulkanRHI.FlushRHIThread();
     VulkanRHI.WaitIdle();
     ReleaseViewportRT();
-    TransientPool.ResetAll();
+    ResetAllTransientPools();
     Pipeline.ResetHistoryResources();
     VulkanRHI.FlushDeferredDeletions(true);
 
@@ -515,7 +515,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec)
     }
     RenderGraphEditor.Draw(Pipeline, CachedStageStats, ViewportRTSize, InspectSelection);
     ProfilerPanel.Draw(CachedStageStats, LastExecutedPasses, LastCulledPasses,
-        TransientPool.GetTransientPeakBytes(), VulkanRHI.GetValidationErrorCount());
+        GetTransientPoolPeakBytes(), VulkanRHI.GetValidationErrorCount());
 
     ImGui::Render();
 }
@@ -532,6 +532,13 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
         RecreateViewportRT(static_cast<uint32>(PendingViewportSize.X), static_cast<uint32>(PendingViewportSize.Y));
     }
 
+    if (InitParams.bCameraSweep)
+    {
+        ActiveWorld->Camera.Position.X = ActiveWorld->DefaultCamera.Position.X + std::sin(TimeSec * 1.6f) * 140.0f;
+        ActiveWorld->Camera.Position.Y = ActiveWorld->DefaultCamera.Position.Y + std::sin(TimeSec * 0.9f) * 260.0f;
+        ActiveWorld->Camera.YawDeg = ActiveWorld->DefaultCamera.YawDeg + std::sin(TimeSec * 1.3f) * 28.0f;
+        ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
+    }
     UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse || bViewportHovered);
     ActiveWorld->Tick(DeltaSec, TimeSec);
 
@@ -560,7 +567,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
         RTScene.SceneBounds = FrameSceneBounds;
 
         auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
-        FRDGBuilder Builder(&TransientPool, /*bEnableTimestamps=*/true);
+        FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
 
         FRDGTextureHandle VPHandle = Builder.RegisterExternalTexture("Editor_ViewportRT", FrameViewportRT, PrevVPAccess);
         Builder.QueueTextureExtraction(VPHandle, ERHIAccess::SRVGraphics);
@@ -568,7 +575,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
         FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
         Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
 
-        Pipeline.BuildFrame(Builder, RTScene, GPUScene, SceneView, VPHandle, FrameInspect.Mode, FrameInspect.PinName);
+        Pipeline.BuildFrame(Builder, RTScene, GPUScene, SceneView, VPHandle, FrameInspect.Mode, FrameInspect.PinName, FrameIndex);
 
         Builder.AddPass("EditorImGuiComposite",
             { { VPHandle, ERHIAccess::SRVGraphics } },

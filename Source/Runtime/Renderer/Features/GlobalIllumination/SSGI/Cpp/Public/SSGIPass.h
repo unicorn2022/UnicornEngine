@@ -20,7 +20,8 @@ public:
         const FGBufferTargets& GBuffer,
         FRDGTextureHandle HiZHandle,
         FRDGTextureHandle PrevSceneColorHDR,
-        const FSceneView& View);
+        const FSceneView& View,
+        uint64 FrameIndex = 0);
 
     float RayRadiusCm = 280.0f;
     float ThicknessCm = 45.0f;

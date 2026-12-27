@@ -37,7 +37,8 @@ public:
         const FSceneView& View,
         const FCascadedShadowData* ShadowData,
         const FBox& SceneBounds,
-        FRDGTextureHandle* OutIrradianceAtlas = nullptr);
+        FRDGTextureHandle* OutIrradianceAtlas = nullptr,
+        uint64 FrameIndex = 0);
 
     float Hysteresis = 0.94f;
     float NormalBiasCm = 14.0f;

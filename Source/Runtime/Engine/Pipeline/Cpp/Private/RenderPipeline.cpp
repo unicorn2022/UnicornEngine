@@ -182,7 +182,8 @@ void FRenderPipeline::BuildFrame(
     const FSceneView& View,
     FRDGTextureHandle OutputTarget,
     EPinInspectMode InspectMode,
-    const FString& InspectPinName)
+    const FString& InspectPinName,
+    uint64 FrameIndex)
 {
     if (!bInitialized)
     {
@@ -216,19 +217,19 @@ void FRenderPipeline::BuildFrame(
 
     FRDGTextureHandle HiZHandle;
     FGBufferTargets GBuffer = bUseGPUDriven
-        ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View, &HiZHandle)
+        ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View, &HiZHandle, FrameIndex)
         : ForwardVisPass.AddToRDG(Builder, Scene, View);
 
     FCascadedShadowData ShadowData;
     const FCascadedShadowData* ShadowPtr = nullptr;
     if (bUseShadow)
     {
-        ShadowData = CascadedShadowPass.AddToRDG(Builder, Scene, View);
+        ShadowData = CascadedShadowPass.AddToRDG(Builder, Scene, View, FrameIndex);
         ShadowPtr = &ShadowData;
     }
 
     FRDGTextureHandle DirectHDR = bUseClustered
-        ? ClusteredDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, bSuppressDiffuseIBL)
+        ? ClusteredDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, bSuppressDiffuseIBL, FrameIndex)
         : StdDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, bSuppressDiffuseIBL);
 
     FRDGTextureHandle PrevCompositeH;
@@ -256,14 +257,14 @@ void FRenderPipeline::BuildFrame(
     FRDGTextureHandle SSGIHandle;
     if (bUseSSGI)
     {
-        SSGIHandle = SSGIPass.AddToRDG(Builder, GBuffer, HiZHandle, PrevCompositeH, View);
+        SSGIHandle = SSGIPass.AddToRDG(Builder, GBuffer, HiZHandle, PrevCompositeH, View, FrameIndex);
     }
 
     FRDGTextureHandle DDGIHandle;
     FRDGTextureHandle DDGIAtlasHandle;
     if (bUseDDGI)
     {
-        DDGIHandle = DDGIPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, Scene.SceneBounds, &DDGIAtlasHandle);
+        DDGIHandle = DDGIPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, Scene.SceneBounds, &DDGIAtlasHandle, FrameIndex);
     }
 
     FRDGTextureHandle FinalHDR = DirectHDR;

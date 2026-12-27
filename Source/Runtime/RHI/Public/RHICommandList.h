@@ -44,6 +44,7 @@ enum class ERHICommandType : uint8
     DrawIndexedIndirectCount,
     Dispatch,
     FillBuffer,
+    UpdateBuffer,
     BeginTimestamp,
     EndTimestamp,
     ExecuteCustomNative
@@ -78,6 +79,8 @@ struct FRHICommandPacket
         // Push constants (inline copy up to 128B)
         uint8 PushData[GMaxPushConstantSize]{};
         uint32 PushSize = 0;
+        // Host-mapped buffer update bytes (executed strictly after frame-slot semaphore wait on RHIThread)
+        TArray<uint8> UpdateBytes;
         // Draw / DrawIndexed / Dispatch
         uint32 VertexCount = 0;
         uint32 IndexCount = 0;
@@ -127,6 +130,11 @@ public:
     void DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, const FRHIBufferRef& CountBuffer, uint64 CountOffset, uint32 MaxDrawCount, uint32 Stride);
     void Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 GroupCountZ);
     void FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value);
+    void UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data, uint64 SizeBytes, uint64 Offset = 0);
+    uint32 GetFrameSlot() const
+    {
+        return static_cast<uint32>((CurrentPacket ? CurrentPacket->FrameNumber : 0ull) % GMaxFramesInFlight);
+    }
     void BeginGpuTimestamp(FStringView PassName);
     void EndGpuTimestamp(FStringView PassName);
     void ExecuteCustomNative(std::function<void(void*)> Callback);

@@ -240,7 +240,8 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     const FSceneView& View,
     const FCascadedShadowData* ShadowData,
     const FBox& SceneBounds,
-    FRDGTextureHandle* OutIrradianceAtlas)
+    FRDGTextureHandle* OutIrradianceAtlas,
+    uint64 FrameIndex)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -254,29 +255,25 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         return OutDDGI;
     }
 
-    const uint32 Slot = FrameSlot;
-    FrameSlot = (FrameSlot + 1u) % GMaxFramesInFlight;
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FrameSlot = Slot;
     FRHIBufferRef ActiveVolBuf = VolumeUniformBuffers[Slot];
     FRHIBufferRef ActiveLightBuf = PointLightBuffers[Slot];
 
-    // Upload capped dynamic point light list for probe evaluation
+    // Pack capped dynamic point light list for GPU-synchronized upload on RHIThread
     const uint32 LightCount = static_cast<uint32>(std::min<size_t>(Scene.PointLights.size(), MaxDDGIPointLights));
-    if (LightCount > 0)
+    TArray<FDDGIPointLightGPU> Packed(LightCount);
+    for (uint32 i = 0; i < LightCount; ++i)
     {
-        TArray<FDDGIPointLightGPU> Packed(LightCount);
-        for (uint32 i = 0; i < LightCount; ++i)
-        {
-            const auto& Src = Scene.PointLights[i];
-            Packed[i].Position[0] = Src.Position.X;
-            Packed[i].Position[1] = Src.Position.Y;
-            Packed[i].Position[2] = Src.Position.Z;
-            Packed[i].Radius = Src.Radius;
-            Packed[i].Color[0] = Src.Color.X;
-            Packed[i].Color[1] = Src.Color.Y;
-            Packed[i].Color[2] = Src.Color.Z;
-            Packed[i].Intensity = Src.Intensity;
-        }
-        ActiveLightBuf->UpdateData(Packed.data(), LightCount * sizeof(FDDGIPointLightGPU));
+        const auto& Src = Scene.PointLights[i];
+        Packed[i].Position[0] = Src.Position.X;
+        Packed[i].Position[1] = Src.Position.Y;
+        Packed[i].Position[2] = Src.Position.Z;
+        Packed[i].Radius = Src.Radius;
+        Packed[i].Color[0] = Src.Color.X;
+        Packed[i].Color[1] = Src.Color.Y;
+        Packed[i].Color[2] = Src.Color.Z;
+        Packed[i].Intensity = Src.Intensity;
     }
 
     // Fit DDGI volume cleanly to scene bounds (+5% padding)
@@ -330,7 +327,6 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     Vol.ViewportWidth = W;
     Vol.ViewportHeight = H;
     Vol.bHasPrevAtlas = bUsePrev ? 1u : 0u;
-    ActiveVolBuf->UpdateData(&Vol, sizeof(Vol));
 
     FRDGTextureHandle CurrIrrH = Builder.RegisterExternalTexture(
         "DDGI_IrrAtlas_Curr", IrradianceAtlas[CurrIdx], bAtlasInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
@@ -365,9 +361,14 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     }
 
     Builder.AddPass("DDGI_RayTrace", TraceReads, {},
-        [this, ActiveVolBuf, PrevIrrH, bUsePrev](FRDGPassExecuteContext& Ctx)
+        [this, ActiveVolBuf, Vol, ActiveLightBuf, Packed = std::move(Packed), PrevIrrH, bUsePrev](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
+        Cmd.UpdateBuffer(ActiveVolBuf, &Vol, sizeof(Vol));
+        if (!Packed.empty())
+        {
+            Cmd.UpdateBuffer(ActiveLightBuf, Packed.data(), Packed.size() * sizeof(FDDGIPointLightGPU));
+        }
         Cmd.TransitionBuffer(RayRadianceBuffer, ERHIAccess::SRVCompute, ERHIAccess::UAVCompute);
         Cmd.SetComputePipeline(RayTracePSO);
         FDDGIRayTracePC PC{};
