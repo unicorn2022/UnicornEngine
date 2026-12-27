@@ -8,6 +8,8 @@
 #include "ShaderCompiler.h"
 
 #include <SDL.h>
+#include <SDL_syswm.h>
+#include <windows.h>
 
 namespace
 {
@@ -144,6 +146,21 @@ int main(int Argc, char** Argv)
         UNICORN_LOG(LogTemp, Error, "SDL_CreateWindow 失败: %s", SDL_GetError());
         SDL_Quit();
         return 1;
+    }
+
+    // Apply embedded UnicornEngine icon (resource ID 101) to window title bar & taskbar
+    {
+        SDL_SysWMinfo WmInfo{};
+        SDL_VERSION(&WmInfo.version);
+        if (SDL_GetWindowWMInfo(Window, &WmInfo) && WmInfo.subsystem == SDL_SYSWM_WINDOWS)
+        {
+            HWND Hwnd = WmInfo.info.win.window;
+            HINSTANCE HInst = GetModuleHandleW(nullptr);
+            HICON BigIcon = static_cast<HICON>(LoadImageW(HInst, MAKEINTRESOURCEW(101), IMAGE_ICON, 256, 256, LR_DEFAULTCOLOR));
+            HICON SmallIcon = static_cast<HICON>(LoadImageW(HInst, MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR));
+            if (BigIcon)   SendMessageW(Hwnd, WM_SETICON, ICON_BIG,   reinterpret_cast<LPARAM>(BigIcon));
+            if (SmallIcon) SendMessageW(Hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(SmallIcon));
+        }
     }
 
     // 3. Vulkan 1.3 RHI + RHIThread

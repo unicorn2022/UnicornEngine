@@ -1,4 +1,4 @@
-add_executable(UnicornGame Main.cpp)
+add_executable(UnicornGame Main.cpp UnicornGame.rc)
 
 target_compile_definitions(UnicornGame PRIVATE WITH_EDITOR=0)
 
