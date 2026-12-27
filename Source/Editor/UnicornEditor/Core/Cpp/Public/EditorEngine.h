@@ -3,6 +3,7 @@
 #include "Engine.h"
 #include "EditorPanels.h"
 #include "RenderGraphEditorPanel.h"
+#include "SequencerPanel.h"
 
 struct VkDescriptorPool_T;
 struct VkDescriptorSet_T;
@@ -45,6 +46,7 @@ private:
     bool bInPIE = false;
 
     SRenderGraphEditor RenderGraphEditor;
+    SSequencerPanel SequencerPanel;
     SViewportPanel ViewportPanel;
     SOutlinerPanel OutlinerPanel;
     SDetailsPanel DetailsPanel;

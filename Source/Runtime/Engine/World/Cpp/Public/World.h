@@ -2,6 +2,7 @@
 
 #include "Scene.h"
 #include "PhysicsScene.h"
+#include "AnimationSequence.h"
 
 struct FCameraState
 {
@@ -12,18 +13,6 @@ struct FCameraState
     float NearZ = 10.0f;
     float FarZ = 12000.0f;
     float MoveSpeed = 380.0f;
-};
-
-// Every scene node owns a Transform component (UE LH Z-Up, 1 unit = 1 cm)
-struct FTransformComponent
-{
-    FVector Position = FVector::ZeroVector();
-    FRotator Rotation = FRotator(0.0f, 0.0f, 0.0f); // Pitch (+UP), Yaw (+Right/+Y from +X), Roll
-    FVector Scale = FVector::OneVector();
-
-    FMatrix LocalMatrix() const;
-    FVector GetForwardVector() const;
-    void SetFromMatrix(const FMatrix& Mat);
 };
 
 enum class ESceneNodeType : uint8
@@ -122,6 +111,9 @@ public:
     uint64 CameraNodeId = 0;
     uint64 EnvironmentNodeId = 0;
     uint64 PrimarySunNodeId = 0;
+
+    // Transform Animation Sequence (keyframe timeline driving node Position / Rotation / Scale)
+    FAnimationSequence AnimationSequence;
 
 private:
     void BuildDefaultSceneGraph();

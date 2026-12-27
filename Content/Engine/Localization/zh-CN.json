@@ -72,5 +72,15 @@
   "Profiler_Time": "GPU 耗时 (ms)",
   "Profiler_VRAM": "持久化显存",
   "Pin_MV": "运动向量",
-  "Pin_MV_D": "屏幕空间速度场"
+  "Pin_MV_D": "屏幕空间速度场",
+  "Panel_Sequencer": "动画序列",
+  "Seq_Play": "播放",
+  "Seq_Pause": "暂停",
+  "Seq_Stop": "停止",
+  "Seq_Loop": "循环",
+  "Seq_AutoKey": "自动关键帧",
+  "Seq_AddTrack": "+ 添加选中节点轨道",
+  "Seq_AddKey": "◆ 插入关键帧 (K)",
+  "Seq_Save": "保存序列",
+  "Seq_Reload": "加载序列"
 }

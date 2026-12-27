@@ -116,7 +116,7 @@ bool UEditorEngine::InitImGui()
         Builder.AddText(AllLocText.c_str());
     }
     Builder.AddText(
-        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•矢栅锥凑糙盏轨遮挡塔剖矩联渲纹绑偏航俯仰朝向组灯日机模环副删槽上限搜索新增分组概览影响半径名称世界提示注首参数");
+        "曝光度辑瞬骼剔簇延迟光照阴影体积云植被粒子贴花半透明骨骼蒙皮合成后处理剖析拓扑节点切换预览重置恢复保存加载默认管线渲染器视口大纲检视属性坐标旋转缩放摄像机移动速度方向强度颜色倍率启用动画开启关闭空实现直通验证错误耗时内存显存持久临时峰值活跃裁剪路径模型光源场景编辑运行停止语言文件退出主方向光太阳动态点光源当前光源数量右键悬停查看详情点击青色圆点输出异常°，×—…·±→←↑↓•◆矢栅锥凑糙盏轨遮挡塔剖矩联渲纹绑偏航俯仰朝向组灯日机模环副删槽上限搜索新增分组概览影响半径名称世界提示注首参数序轨键插值阶跃暂停循环倍速覆盖跳转时长剪辑刻帧暂无线性平滑自动移除");
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -498,12 +498,25 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Viewport", "主视口").ToString() + "###ViewportPanel").c_str(), MainID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Details", "属性检视器").ToString() + "###DetailsPanel").c_str(), RightID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_RenderGraph", "特效图编辑器").ToString() + "###RenderGraphPanel").c_str(), BottomID);
+        ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Sequencer", "动画序列").ToString() + "###SequencerPanel").c_str(), BottomID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Profiler", "内存与 GPU 剖析器").ToString() + "###ProfilerPanel").c_str(), BottomRightID);
         ImGui::DockBuilderFinish(DockID);
     }
     ImGui::End();
 
     CachedStageStats = Pipeline.GatherStageStats(VulkanRHI, ViewportRTSize);
+
+    const uint64 TrackedNodeId = OutlinerPanel.SelectedNodeId;
+    bool bHadBeforeTransform = false;
+    FTransformComponent BeforeTransform;
+    if (ActiveWorld && !ActiveWorld->AnimationSequence.bPlaying && TrackedNodeId != 0)
+    {
+        if (const FSceneNode* N = ActiveWorld->FindNode(TrackedNodeId))
+        {
+            bHadBeforeTransform = true;
+            BeforeTransform = N->Transform;
+        }
+    }
 
     const auto VPRes = ViewportPanel.Draw(
         ViewportImGuiDescSet, ViewportRTSize, SmoothedFps, Pipeline, InspectSelection,
@@ -517,6 +530,44 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
     {
         OutlinerPanel.Draw(*ActiveWorld);
         DetailsPanel.Draw(*ActiveWorld, Pipeline, OutlinerPanel.SelectedNodeId);
+        const auto SeqRes = SequencerPanel.Draw(*ActiveWorld, OutlinerPanel.SelectedNodeId, DeltaSec);
+
+        // Global 'K' hotkey inserts/updates a Transform keyframe on the selected node
+        const ImGuiIO& IO = ImGui::GetIO();
+        if (!IO.WantTextInput && !bLookingWithMouse && ImGui::IsKeyPressed(ImGuiKey_K))
+        {
+            if (FSceneNode* SelNode = ActiveWorld->FindNode(OutlinerPanel.SelectedNodeId))
+            {
+                if (SelNode->Type != ESceneNodeType::PostProcessAndGI)
+                {
+                    if (FTransformTrack* Tr = ActiveWorld->AnimationSequence.FindOrAddTrack(SelNode->Id, SelNode->Name))
+                    {
+                        Tr->AddOrUpdateKeyframe(ActiveWorld->AnimationSequence.CurrentTime, SelNode->Transform, EKeyInterpMode::SmoothStep);
+                    }
+                }
+            }
+        }
+
+        if (SeqRes.bSequenceModifiedOrScrubbed)
+        {
+            ActiveWorld->AnimationSequence.EvaluateAndApply(*ActiveWorld, ActiveWorld->AnimationSequence.CurrentTime);
+        }
+        else if (ActiveWorld->AnimationSequence.bAutoKey &&
+                 !ActiveWorld->AnimationSequence.bPlaying &&
+                 bHadBeforeTransform &&
+                 TrackedNodeId == OutlinerPanel.SelectedNodeId)
+        {
+            if (FSceneNode* N = ActiveWorld->FindNode(TrackedNodeId))
+            {
+                if (!N->Transform.NearlyEquals(BeforeTransform))
+                {
+                    if (FTransformTrack* Tr = ActiveWorld->AnimationSequence.FindTrack(TrackedNodeId))
+                    {
+                        Tr->AddOrUpdateKeyframe(ActiveWorld->AnimationSequence.CurrentTime, N->Transform, EKeyInterpMode::SmoothStep);
+                    }
+                }
+            }
+        }
     }
     RenderGraphEditor.Draw(Pipeline, CachedStageStats, ViewportRTSize, InspectSelection);
     ProfilerPanel.Draw(CachedStageStats, LastExecutedPasses, LastCulledPasses,

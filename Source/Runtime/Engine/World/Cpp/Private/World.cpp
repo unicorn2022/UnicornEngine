@@ -18,41 +18,6 @@ namespace
     }
 }
 
-FMatrix FTransformComponent::LocalMatrix() const
-{
-    const glm::quat QZ = glm::angleAxis(DegreesToRadians(Rotation.Yaw), glm::vec3(0.0f, 0.0f, 1.0f));
-    // Negative pitch around +Y so positive Pitch tilts +X forward upward (+Z)
-    const glm::quat QY = glm::angleAxis(DegreesToRadians(-Rotation.Pitch), glm::vec3(0.0f, 1.0f, 0.0f));
-    const glm::quat QX = glm::angleAxis(DegreesToRadians(Rotation.Roll), glm::vec3(1.0f, 0.0f, 0.0f));
-    const glm::quat Q = QZ * QY * QX;
-    return FMatrix::Translation(Position) *
-           FMatrix::Rotation(FQuat(Q.x, Q.y, Q.z, Q.w)) *
-           FMatrix::Scale(Scale);
-}
-
-FVector FTransformComponent::GetForwardVector() const
-{
-    const float YawRad = DegreesToRadians(Rotation.Yaw);
-    const float PitchRad = DegreesToRadians(Rotation.Pitch);
-    return FVector(
-        std::cos(PitchRad) * std::cos(YawRad),
-        std::cos(PitchRad) * std::sin(YawRad),
-        std::sin(PitchRad)).GetSafeNormal();
-}
-
-void FTransformComponent::SetFromMatrix(const FMatrix& Mat)
-{
-    Position = TransformPositionFromMatrix(Mat);
-    const glm::vec3 C0(Mat.M[0][0], Mat.M[0][1], Mat.M[0][2]);
-    const glm::vec3 C1(Mat.M[1][0], Mat.M[1][1], Mat.M[1][2]);
-    const glm::vec3 C2(Mat.M[2][0], Mat.M[2][1], Mat.M[2][2]);
-    Scale.X = std::max(0.01f, glm::length(C0));
-    Scale.Y = std::max(0.01f, glm::length(C1));
-    Scale.Z = std::max(0.01f, glm::length(C2));
-    const glm::vec3 Fwd = C0 / Scale.X;
-    Rotation = DirectionToRotator(FVector(Fwd.x, Fwd.y, Fwd.z));
-}
-
 UWorld::UWorld()
     : PhysicsScene(std::make_unique<FNullPhysicsScene>())
 {
@@ -263,6 +228,43 @@ void UWorld::BuildDefaultSceneGraph()
             }
         }
     }
+
+    // 5. Seed a default Transform animation sequence gliding 点光源_01 through the atrium
+    AnimationSequence = FAnimationSequence{};
+    for (const auto& N : Nodes)
+    {
+        if (N && N->Type == ESceneNodeType::PointLight && N->Name == "点光源_01")
+        {
+            N->bOrbitAnimation = false;
+            const float BaseZ = SceneBounds.Min.Z + (bIsLargeInterior ? 240.0f : SceneRadius * 0.45f);
+            FTransformTrack* Track = AnimationSequence.FindOrAddTrack(N->Id, N->Name);
+            const float Times[4] = { 0.0f, 3.3f, 6.6f, 10.0f };
+            for (int k = 0; k < 4; ++k)
+            {
+                FTransformComponent T;
+                const float Alpha = static_cast<float>(k) / 3.0f;
+                if (SceneExtentY > SceneExtentX)
+                {
+                    T.Position = FVector(
+                        SceneCenter.X + ((k % 2 == 0) ? -120.0f : 120.0f),
+                        SceneCenter.Y + (Alpha - 0.5f) * SceneExtentY * 0.68f,
+                        BaseZ + ((k == 1 || k == 2) ? 140.0f : 0.0f));
+                }
+                else
+                {
+                    T.Position = FVector(
+                        SceneCenter.X + (Alpha - 0.5f) * SceneExtentX * 0.68f,
+                        SceneCenter.Y + ((k % 2 == 0) ? -120.0f : 120.0f),
+                        BaseZ + ((k == 1 || k == 2) ? 140.0f : 0.0f));
+                }
+                T.Rotation = FRotator(0.0f, Alpha * 180.0f, 0.0f);
+                T.Scale = FVector::OneVector();
+                Track->AddOrUpdateKeyframe(Times[k], T, EKeyInterpMode::SmoothStep);
+            }
+            N->Transform = Track->Evaluate(0.0f);
+            break;
+        }
+    }
 }
 
 FSceneNode* UWorld::FindNode(uint64 NodeId)
@@ -397,6 +399,7 @@ void UWorld::DeleteSubtreeRecursive(uint64 NodeId)
         DeleteSubtreeRecursive(ChildId);
     }
     DetachFromParent(*Node);
+    AnimationSequence.RemoveTrack(NodeId);
     Nodes.erase(std::remove_if(Nodes.begin(), Nodes.end(),
         [NodeId](const TSharedPtr<FSceneNode>& P) { return !P || P->Id == NodeId; }), Nodes.end());
 }
@@ -609,6 +612,10 @@ void UWorld::Tick(float DeltaSec, float TimeSec)
     {
         PhysicsScene->StepSimulation(DeltaSec);
     }
+    if (AnimationSequence.bPlaying)
+    {
+        AnimationSequence.AdvanceAndEvaluate(*this, DeltaSec);
+    }
     UpdateSceneGraphAndSyncScene(TimeSec);
 }
 
@@ -669,6 +676,9 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->EnvironmentNodeId = EnvironmentNodeId;
     Copy->PrimarySunNodeId = PrimarySunNodeId;
     Copy->UserLightCounter = UserLightCounter;
+    Copy->AnimationSequence = AnimationSequence;
+    Copy->AnimationSequence.CurrentTime = 0.0f;
+    Copy->AnimationSequence.bPlaying = !Copy->AnimationSequence.Tracks.empty();
     Copy->Nodes.reserve(Nodes.size());
     for (const auto& N : Nodes)
     {

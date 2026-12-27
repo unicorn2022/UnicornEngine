@@ -269,6 +269,11 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         ActiveWorld->UpdateSceneGraphAndSyncScene(0.0f);
     }
 
+    if (InitParams.bPlaySequence)
+    {
+        ActiveWorld->AnimationSequence.bPlaying = true;
+    }
+
     if (!OnPostInitialize())
     {
         OnPreShutdown();

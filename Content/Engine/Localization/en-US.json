@@ -72,5 +72,15 @@
   "Profiler_Time": "GPU Time (ms)",
   "Profiler_VRAM": "Persistent VRAM",
   "Pin_MV": "Motion Vector",
-  "Pin_MV_D": "Screen-space velocity field"
+  "Pin_MV_D": "Screen-space velocity field",
+  "Panel_Sequencer": "Sequencer",
+  "Seq_Play": "Play",
+  "Seq_Pause": "Pause",
+  "Seq_Stop": "Stop",
+  "Seq_Loop": "Loop",
+  "Seq_AutoKey": "Auto Key",
+  "Seq_AddTrack": "+ Add Selected Track",
+  "Seq_AddKey": "◆ Add Keyframe (K)",
+  "Seq_Save": "Save Sequence",
+  "Seq_Reload": "Reload Sequence"
 }

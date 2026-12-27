@@ -9,6 +9,7 @@ namespace
         for (int i = 1; i < Argc; ++i)
         {
             if (std::strcmp(Argv[i], "--camera-sweep") == 0) { P.bCameraSweep = true; continue; }
+            if (std::strcmp(Argv[i], "--play-sequence") == 0) { P.bPlaySequence = true; continue; }
             if (i + 1 >= Argc) break;
             if (std::strcmp(Argv[i], "--smoke-frames") == 0) P.SmokeFrames = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
             else if (std::strcmp(Argv[i], "--model") == 0) P.ModelPath = Argv[++i];

@@ -971,6 +971,13 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
                 ImGui::TextDisabled("世界坐标: (%.1f, %.1f, %.1f)", WP.X, WP.Y, WP.Z);
             }
             ImGui::TextDisabled("提示: 主视口 W/E/R 切换 Gizmo 模式");
+            if (ImGui::SmallButton("◆ 在当前时间插入关键帧"))
+            {
+                if (FTransformTrack* Tr = World.AnimationSequence.FindOrAddTrack(Node->Id, Node->Name))
+                {
+                    Tr->AddOrUpdateKeyframe(World.AnimationSequence.CurrentTime, Node->Transform, EKeyInterpMode::SmoothStep);
+                }
+            }
         }
     }
 
