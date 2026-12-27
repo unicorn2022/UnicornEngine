@@ -54,7 +54,7 @@ FGBufferOutput MainPS(FVSOutput Input)
     FGBufferOutput Out;
     Out.GBufferA = float4(PC.BaseColor.rgb, PC.NormalRow0.w);
     Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.NormalRow1.w, 0.5);
-    Out.GBufferC = float4(1.0, 1.0 / 255.0, 0.0, 0.0);
+    Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
     Out.MotionVector = float2(0.0, 0.0);
     return Out;
 }

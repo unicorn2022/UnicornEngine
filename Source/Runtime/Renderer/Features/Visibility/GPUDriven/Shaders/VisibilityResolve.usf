@@ -83,7 +83,7 @@ FGBufferOutput MainPS(FVSOutput Input)
     FGBufferOutput Out;
     Out.GBufferA = float4(0.0, 0.0, 0.0, 0.0);
     Out.GBufferB = float4(0.5, 0.5, 0.5, 0.5);
-    Out.GBufferC = float4(1.0, 0.0, 0.0, 0.0);
+    Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
     Out.MotionVector = float2(0.0, 0.0);
 
     int2 PixelCoord = int2(Input.Position.xy);
@@ -167,15 +167,16 @@ FGBufferOutput MainPS(FVSOutput Input)
     float2 CurrUV = (CurrClip.xy / max(CurrClip.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
 
-    // Load material (32B layout)
-    uint MatOff = MaterialIndex * 32u;
+    // Load material (48B layout)
+    uint MatOff = MaterialIndex * 48u;
     float3 BaseColor    = asfloat(MatBuf.Load3(MatOff + 0u));
     float  Metallic     = asfloat(MatBuf.Load(MatOff + 16u));
     float  Roughness    = asfloat(MatBuf.Load(MatOff + 20u));
-    float  ShadingModel = asfloat(MatBuf.Load(MatOff + 24u));
     uint   PackTex      = MatBuf.Load(MatOff + 28u);
     uint   AlbedoTexIdx = PackTex & 0xFFFFu;
     uint   MRTexIdx     = PackTex >> 16u;
+    float3 Emissive     = asfloat(MatBuf.Load3(MatOff + 32u));
+    uint   EmissiveTexIdx = MatBuf.Load(MatOff + 44u) & 0xFFFFu;
 
     float2 dUVdx = clamp(UVdx - UV, -0.25, 0.25);
     float2 dUVdy = clamp(UVdy - UV, -0.25, 0.25);
@@ -201,9 +202,14 @@ FGBufferOutput MainPS(FVSOutput Input)
         Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
     }
 
+    if (EmissiveTexIdx != 0xFFFFu)
+    {
+        Emissive *= BindlessTextures[NonUniformResourceIndex(EmissiveTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb;
+    }
+
     Out.GBufferA = float4(Albedo, Metallic);
     Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, 0.5);
-    Out.GBufferC = float4(1.0, ShadingModel, 0.0, 0.0);
+    Out.GBufferC = float4(Emissive, 1.0);
     Out.MotionVector = CurrUV - PrevUV;
     return Out;
 }

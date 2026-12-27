@@ -7,14 +7,16 @@
 struct FGBufferPushConstants
 {
     float4x4 MVP;
-    float3 BaseColor;
-    uint PackTexIndices;
     float3 NormalRow0;
-    float Metallic;
+    uint PackBaseColor;
     float3 NormalRow1;
-    float Roughness;
+    uint PackMR;
     float3 NormalRow2;
+    uint PackTexIndices;
+    uint PackEmissiveRG;
+    uint PackEmissiveBTex;
     uint PackSamplerFlags;
+    uint Pad;
 };
 
 [[vk::push_constant]]
@@ -65,8 +67,22 @@ FGBufferOutput MainPS(FVSOutput Input)
     bool bAlphaMasked = ((PC.PackSamplerFlags >> 16u) & 1u) != 0u;
     float Cutoff      = float(PC.PackSamplerFlags >> 17u) / 32767.0;
 
+    float3 BaseColor = float3(
+        float(PC.PackBaseColor & 0xFFu) / 255.0,
+        float((PC.PackBaseColor >> 8u) & 0xFFu) / 255.0,
+        float((PC.PackBaseColor >> 16u) & 0xFFu) / 255.0
+    );
+    float Metallic  = float(PC.PackMR & 0xFFFFu) / 65535.0;
+    float Roughness = float(PC.PackMR >> 16u) / 65535.0;
+    float3 Emissive = float3(
+        f16tof32(PC.PackEmissiveRG & 0xFFFFu),
+        f16tof32(PC.PackEmissiveRG >> 16u),
+        f16tof32(PC.PackEmissiveBTex & 0xFFFFu)
+    );
+    uint EmissiveTexIdx = PC.PackEmissiveBTex >> 16u;
+
     SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SamplerIdx)];
-    float3 Albedo = PC.BaseColor;
+    float3 Albedo = BaseColor;
     if (AlbedoTexIdx != 0xFFFFu)
     {
         float4 Sampled = BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].Sample(Samp, Input.UV);
@@ -83,8 +99,6 @@ FGBufferOutput MainPS(FVSOutput Input)
         Albedo *= lerp(1.0, 0.86, GridLine * 0.65);
     }
 
-    float Metallic = PC.Metallic;
-    float Roughness = PC.Roughness;
     if (MRTexIdx != 0xFFFFu)
     {
         float4 MR = BindlessTextures[NonUniformResourceIndex(MRTexIdx)].Sample(Samp, Input.UV);
@@ -92,9 +106,14 @@ FGBufferOutput MainPS(FVSOutput Input)
         Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
     }
 
+    if (EmissiveTexIdx != 0xFFFFu)
+    {
+        Emissive *= BindlessTextures[NonUniformResourceIndex(EmissiveTexIdx)].Sample(Samp, Input.UV).rgb;
+    }
+
     Out.GBufferA = float4(Albedo, Metallic);
     Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), Roughness, 0.5);
-    Out.GBufferC = float4(1.0, 1.0 / 255.0, 0.0, 0.0);
+    Out.GBufferC = float4(Emissive, 1.0);
     Out.MotionVector = float2(0.0, 0.0);
     return Out;
 }

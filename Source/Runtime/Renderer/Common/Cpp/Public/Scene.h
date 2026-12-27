@@ -156,7 +156,7 @@ struct FGBufferTargets
 {
     FRDGTextureHandle GBufferA;     // R8G8B8A8_UNORM: RGB=BaseColor, A=Metallic
     FRDGTextureHandle GBufferB;     // R16G16B16A16_UNORM: RG=OctNormal, B=Roughness, A=Specular
-    FRDGTextureHandle GBufferC;     // R8G8B8A8_UNORM: R=AO, G=ShadingModelID, BA=CustomData
+    FRDGTextureHandle GBufferC;     // R16G16B16A16_SFLOAT: RGB=HDR Emissive, A=AO
     FRDGTextureHandle SceneDepth;   // D32_SFLOAT (Reversed-Z)
     FRDGTextureHandle MotionVector; // R16G16_SFLOAT: Screen-space velocity
 };

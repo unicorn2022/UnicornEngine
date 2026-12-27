@@ -39,7 +39,7 @@ struct FGPUMeshletInstance
 };
 static_assert(sizeof(FGPUMeshletInstance) == 8, "FGPUMeshletInstance must be 8 bytes");
 
-// 32 bytes GPU material record matching HLSL scalar layout
+// 48 bytes GPU material record matching HLSL scalar layout
 struct FGPUMaterialData
 {
     float BaseColor[3]{ 0.78f, 0.78f, 0.80f }; //  0..11
@@ -48,8 +48,10 @@ struct FGPUMaterialData
     float Roughness = 0.55f;                   // 20..23
     float ShadingModelId = 1.0f / 255.0f;      // 24..27
     uint32 PackTexIndices = 0xFFFFFFFFu;       // 28..31 (low16=Albedo, high16=MetallicRoughness)
+    float EmissiveColor[3]{ 0.0f, 0.0f, 0.0f }; // 32..43 (linear HDR emissive)
+    uint32 EmissiveTexIdx = 0xFFFFu;           // 44..47 (low16=Emissive texture Bindless index)
 };
-static_assert(sizeof(FGPUMaterialData) == 32, "FGPUMaterialData must be 32 bytes");
+static_assert(sizeof(FGPUMaterialData) == 48, "FGPUMaterialData must be 48 bytes");
 
 // 20 bytes matching VkDrawIndexedIndirectCommand
 struct FGPUDrawIndexedIndirectCommand

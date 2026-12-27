@@ -99,6 +99,15 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                         MRIdx = Mesh->MaterialMetallicRoughnessTextures[i]->GetBindlessIndex() & 0xFFFFu;
                     }
                     GM.PackTexIndices = AlbedoIdx | (MRIdx << 16u);
+                    GM.EmissiveColor[0] = SrcMats[i].EmissiveColor[0];
+                    GM.EmissiveColor[1] = SrcMats[i].EmissiveColor[1];
+                    GM.EmissiveColor[2] = SrcMats[i].EmissiveColor[2];
+                    uint32 EmIdx = 0xFFFFu;
+                    if (i < Mesh->MaterialEmissiveTextures.size() && Mesh->MaterialEmissiveTextures[i])
+                    {
+                        EmIdx = Mesh->MaterialEmissiveTextures[i]->GetBindlessIndex() & 0xFFFFu;
+                    }
+                    GM.EmissiveTexIdx = EmIdx;
                     Materials.push_back(GM);
                 }
             }

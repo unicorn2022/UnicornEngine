@@ -27,6 +27,8 @@ void UStaticMesh::UploadToGPU(FDynamicRHI& RHI)
     MaterialAlbedoTextures.resize(RenderData.Materials.size());
     MaterialMetallicRoughnessTextures.clear();
     MaterialMetallicRoughnessTextures.resize(RenderData.Materials.size());
+    MaterialEmissiveTextures.clear();
+    MaterialEmissiveTextures.resize(RenderData.Materials.size());
 
     TMap<FString, FRHITextureRef> TexCache;
     auto LoadOrGet = [&](const FString& TexPath, bool bSRGB, uint32& OutCounter) -> FRHITextureRef
@@ -63,15 +65,17 @@ void UStaticMesh::UploadToGPU(FDynamicRHI& RHI)
 
     uint32 LoadedAlbedoCount = 0;
     uint32 LoadedMRCount = 0;
+    uint32 LoadedEmissiveCount = 0;
     for (size_t i = 0; i < RenderData.Materials.size(); ++i)
     {
         MaterialAlbedoTextures[i] = LoadOrGet(RenderData.Materials[i].AlbedoTexturePath, /*bSRGB=*/true, LoadedAlbedoCount);
         MaterialMetallicRoughnessTextures[i] = LoadOrGet(RenderData.Materials[i].MetallicRoughnessTexturePath, /*bSRGB=*/false, LoadedMRCount);
+        MaterialEmissiveTextures[i] = LoadOrGet(RenderData.Materials[i].EmissiveTexturePath, /*bSRGB=*/true, LoadedEmissiveCount);
     }
 
-    if (LoadedAlbedoCount > 0 || LoadedMRCount > 0)
+    if (LoadedAlbedoCount > 0 || LoadedMRCount > 0 || LoadedEmissiveCount > 0)
     {
-        UNICORN_LOG(LogAssetCore, Display, "模型 [%s] 已上传 %u 张 Albedo + %u 张 MetallicRoughness 贴图至 Bindless 堆（共 %zu 个材质）",
-            Name.c_str(), LoadedAlbedoCount, LoadedMRCount, RenderData.Materials.size());
+        UNICORN_LOG(LogAssetCore, Display, "模型 [%s] 已上传 %u 张 Albedo + %u 张 MetallicRoughness + %u 张 Emissive 贴图至 Bindless 堆（共 %zu 个材质）",
+            Name.c_str(), LoadedAlbedoCount, LoadedMRCount, LoadedEmissiveCount, RenderData.Materials.size());
     }
 }

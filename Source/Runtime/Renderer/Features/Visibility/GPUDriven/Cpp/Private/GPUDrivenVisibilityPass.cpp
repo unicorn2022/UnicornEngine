@@ -86,7 +86,7 @@ FGPUDrivenVisibilityPass::FGPUDrivenVisibilityPass()
     Desc.Outputs = {
         { "GBufferA",     LOCTEXT("Pin_GBA", "基础色/金属度 (GBufferA)"), LOCTEXT("Pin_GBA_D", "RGB=基础色, A=金属度"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
         { "GBufferB",     LOCTEXT("Pin_GBB", "法线/粗糙度 (GBufferB)"),   LOCTEXT("Pin_GBB_D", "RG=八面体法线, B=粗糙度, A=高光"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM },
-        { "GBufferC",     LOCTEXT("Pin_GBC", "AO/着色模型 (GBufferC)"),   LOCTEXT("Pin_GBC_D", "R=AO, G=着色模型 ID"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
+        { "GBufferC",     LOCTEXT("Pin_GBC", "自发光/AO (GBufferC)"),   LOCTEXT("Pin_GBC_D", "RGB=HDR 自发光, A=AO"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
         { "SceneDepth",   LOCTEXT("Pin_Depth", "场景深度 (D32F)"),        LOCTEXT("Pin_Depth_D", "反向 Z 硬件深度缓冲"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
         { "MotionVector", LOCTEXT("Pin_MV", "运动向量"),                  LOCTEXT("Pin_MV_D", "屏幕空间速度场"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16_SFLOAT },
         { "HiZPyramid",   LOCTEXT("Pin_HiZ", "Hi-Z 深度金字塔"),          LOCTEXT("Pin_HiZ_D", "反向 Z 最小深度金字塔"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R32_SFLOAT }
@@ -168,7 +168,7 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
         PDesc.ColorAttachmentFormats = {
             EPixelFormat::R8G8B8A8_UNORM,      // GBufferA
             EPixelFormat::R16G16B16A16_UNORM,  // GBufferB
-            EPixelFormat::R8G8B8A8_UNORM,      // GBufferC
+            EPixelFormat::R16G16B16A16_SFLOAT, // GBufferC
             EPixelFormat::R16G16_SFLOAT        // MotionVector
         };
         PDesc.DepthAttachmentFormat = EPixelFormat::Unknown;
@@ -310,7 +310,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     FGBufferTargets Out;
     Out.GBufferA     = Builder.CreateTexture("GBufferA",     { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags | ETextureUsageFlags::Storage });
     Out.GBufferB     = Builder.CreateTexture("GBufferB",     { W, H, 1, 1, EPixelFormat::R16G16B16A16_UNORM, RTFlags | ETextureUsageFlags::Storage });
-    Out.GBufferC     = Builder.CreateTexture("GBufferC",     { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags });
+    Out.GBufferC     = Builder.CreateTexture("GBufferC",     { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, RTFlags });
     Out.MotionVector = Builder.CreateTexture("MotionVector", { W, H, 1, 1, EPixelFormat::R16G16_SFLOAT,      RTFlags });
     Out.SceneDepth   = Builder.CreateTexture("SceneDepth",   { W, H, 1, 1, EPixelFormat::D32_SFLOAT,         ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
 
@@ -572,7 +572,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Info.ColorAttachments = {
             { Ctx.GetTexture(Out.GBufferA),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) },
             { Ctx.GetTexture(Out.GBufferB),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.5f, 0.5f, 0.5f, 0.5f) },
-            { Ctx.GetTexture(Out.GBufferC),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(1, 0, 0, 0) },
+            { Ctx.GetTexture(Out.GBufferC),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 1) },
             { Ctx.GetTexture(Out.MotionVector), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
         };
 

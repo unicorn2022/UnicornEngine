@@ -62,7 +62,7 @@ FGBufferOutput MainPS(FVSOutput Input)
 
     Out.GBufferA = float4(Albedo, 0.0);
     Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.WindParams.y, 0.45);
-    Out.GBufferC = float4(lerp(0.65, 1.0, Input.Weight), 1.0 / 255.0, 0.0, 0.0);
+    Out.GBufferC = float4(0.0, 0.0, 0.0, lerp(0.65, 1.0, Input.Weight));
     Out.MotionVector = float2(0.0, 0.0);
     return Out;
 }

@@ -175,8 +175,10 @@ bool FAssetArchive::SaveStaticMesh(const UStaticMesh& Mesh, const FString& FileP
         WritePOD(Out, M.BaseColor);
         WritePOD(Out, M.Metallic);
         WritePOD(Out, M.Roughness);
+        WritePOD(Out, M.EmissiveColor);
         WriteString(Out, M.AlbedoTexturePath);
         WriteString(Out, M.MetallicRoughnessTexturePath);
+        WriteString(Out, M.EmissiveTexturePath);
         const uint8 AlphaMaskByte = M.bAlphaMasked ? 1u : 0u;
         WritePOD(Out, AlphaMaskByte);
         WritePOD(Out, M.AlphaCutoff);
@@ -247,8 +249,10 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, u
         auto& M = Mesh->RenderData.Materials[i];
         uint8 AlphaMaskByte = 0u;
         if (!ReadString(In, M.Name) || !ReadPOD(In, M.BaseColor) || !ReadPOD(In, M.Metallic) ||
-            !ReadPOD(In, M.Roughness) || !ReadString(In, M.AlbedoTexturePath) ||
+            !ReadPOD(In, M.Roughness) || !ReadPOD(In, M.EmissiveColor) ||
+            !ReadString(In, M.AlbedoTexturePath) ||
             !ReadString(In, M.MetallicRoughnessTexturePath) ||
+            !ReadString(In, M.EmissiveTexturePath) ||
             !ReadPOD(In, AlphaMaskByte) || !ReadPOD(In, M.AlphaCutoff))
         {
             return nullptr;

@@ -69,7 +69,8 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     float Metallic   = GBA.a;
     float3 N         = DecodeOctNormal(GBB.xy);
     float Roughness  = max(GBB.z, 0.05);
-    float AO         = GBC.r;
+    float3 Emissive  = GBC.rgb;
+    float AO         = GBC.a;
 
     float3 WorldPos = ReconstructWorldPos(Input.UV, Depth, PC.InvViewProj);
     float3 V = normalize(PC.CameraPos - WorldPos);
@@ -89,7 +90,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         float3 Ambient = (bNoDiffIBL != 0u)
             ? EvaluateHemisphereSpecularIBL(N, V, BaseColor, Metallic, Roughness, AO)
             : EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
-        return float4(Direct + Ambient, 1.0);
+        return float4(Direct + Ambient + Emissive, 1.0);
     }
     else
     {

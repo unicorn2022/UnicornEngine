@@ -7,17 +7,46 @@ namespace
     // 128 bytes exact match for PushConstant limit
     struct FGBufferPushConstants
     {
-        float MVP[16];            // 64B
-        float BaseColor[3];       // 12B
-        uint32 PackTexIndices;    //  4B (low16=Albedo, high16=MetallicRoughness)
-        float NormalRow0[3];      // 12B
-        float Metallic;           //  4B
-        float NormalRow1[3];      // 12B
-        float Roughness;          //  4B
-        float NormalRow2[3];      // 12B
-        uint32 PackSamplerFlags;  //  4B (bits 0..15=Sampler, bit16=AlphaMasked, bits 17..31=Cutoff*32767)
+        float MVP[16];            //  64B
+        float NormalRow0[3];      //  12B
+        uint32 PackBaseColor;     //   4B (RGBA8 UNORM)
+        float NormalRow1[3];      //  12B
+        uint32 PackMR;            //   4B (low16=Metallic, high16=Roughness)
+        float NormalRow2[3];      //  12B
+        uint32 PackTexIndices;    //   4B (low16=Albedo, high16=MetallicRoughness)
+        uint32 PackEmissiveRG;    //   4B (low16=f16(Em.r), high16=f16(Em.g))
+        uint32 PackEmissiveBTex;  //   4B (low16=f16(Em.b), high16=EmissiveTexIdx)
+        uint32 PackSamplerFlags;  //   4B (bits 0..15=Sampler, bit16=AlphaMasked, bits 17..31=Cutoff*32767)
+        uint32 Pad;               //   4B
     };
     static_assert(sizeof(FGBufferPushConstants) == 128, "FGBufferPushConstants must be 128 bytes!");
+
+    uint16 FloatToHalf(float Value)
+    {
+        uint32 Bits = 0;
+        std::memcpy(&Bits, &Value, sizeof(Bits));
+        const uint32 Sign = (Bits >> 16u) & 0x8000u;
+        int32 Exp = static_cast<int32>((Bits >> 23u) & 0xFFu) - 127 + 15;
+        uint32 Mant = Bits & 0x7FFFFFu;
+        if (Exp <= 0)
+        {
+            return static_cast<uint16>(Sign);
+        }
+        if (Exp >= 31)
+        {
+            return static_cast<uint16>(Sign | 0x7BFFu);
+        }
+        return static_cast<uint16>(Sign | (static_cast<uint32>(Exp) << 10u) | (Mant >> 13u));
+    }
+
+    uint32 PackUnormRGBA8(float R, float G, float B, float A = 1.0f)
+    {
+        const uint32 R8 = static_cast<uint32>(std::clamp(R, 0.0f, 1.0f) * 255.0f + 0.5f);
+        const uint32 G8 = static_cast<uint32>(std::clamp(G, 0.0f, 1.0f) * 255.0f + 0.5f);
+        const uint32 B8 = static_cast<uint32>(std::clamp(B, 0.0f, 1.0f) * 255.0f + 0.5f);
+        const uint32 A8 = static_cast<uint32>(std::clamp(A, 0.0f, 1.0f) * 255.0f + 0.5f);
+        return R8 | (G8 << 8u) | (B8 << 16u) | (A8 << 24u);
+    }
 }
 
 FForwardVisibilityPass::FForwardVisibilityPass()
@@ -33,7 +62,7 @@ FForwardVisibilityPass::FForwardVisibilityPass()
     Desc.Outputs = {
         { "GBufferA",     LOCTEXT("Pin_GBA", "基础色/金属度 (GBufferA)"), LOCTEXT("Pin_GBA_D", "RGB=基础色, A=金属度"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
         { "GBufferB",     LOCTEXT("Pin_GBB", "法线/粗糙度 (GBufferB)"),   LOCTEXT("Pin_GBB_D", "RG=八面体法线, B=粗糙度, A=高光"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM },
-        { "GBufferC",     LOCTEXT("Pin_GBC", "AO/着色模型 (GBufferC)"),   LOCTEXT("Pin_GBC_D", "R=AO, G=着色模型 ID"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
+        { "GBufferC",     LOCTEXT("Pin_GBC", "自发光/AO (GBufferC)"),   LOCTEXT("Pin_GBC_D", "RGB=HDR 自发光, A=AO"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
         { "SceneDepth",   LOCTEXT("Pin_Depth", "场景深度 (D32F)"),        LOCTEXT("Pin_Depth_D", "反向 Z 硬件深度缓冲"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
         { "MotionVector", LOCTEXT("Pin_MV", "运动向量"),                  LOCTEXT("Pin_MV_D", "屏幕空间速度场"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16_SFLOAT }
     };
@@ -48,8 +77,8 @@ FPassMemoryFootprint FForwardVisibilityPass::GetMemoryFootprint(const FIntPoint&
     FPassMemoryFootprint FP;
     FP.CpuPersistentBytes = 2 * 1024 * 1024;
     FP.GpuPersistentBytes = 0;
-    // GBufferA(4) + GBufferB(8) + GBufferC(4) + Depth(4) + MV(4) = 24 B/pixel
-    FP.GpuTransientEstBytes = Pixels * 24;
+    // GBufferA(4) + GBufferB(8) + GBufferC(8) + Depth(4) + MV(4) = 28 B/pixel
+    FP.GpuTransientEstBytes = Pixels * 28;
     return FP;
 }
 
@@ -82,7 +111,7 @@ bool FForwardVisibilityPass::Initialize(FDynamicRHI& RHI)
     PDesc.ColorAttachmentFormats = {
         EPixelFormat::R8G8B8A8_UNORM,      // GBufferA
         EPixelFormat::R16G16B16A16_UNORM,  // GBufferB
-        EPixelFormat::R8G8B8A8_UNORM,      // GBufferC
+        EPixelFormat::R16G16B16A16_SFLOAT, // GBufferC
         EPixelFormat::R16G16_SFLOAT        // MotionVector
     };
     PDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
@@ -111,7 +140,7 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
     FGBufferTargets Out;
     Out.GBufferA     = Builder.CreateTexture("GBufferA",     { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags | ETextureUsageFlags::Storage });
     Out.GBufferB     = Builder.CreateTexture("GBufferB",     { W, H, 1, 1, EPixelFormat::R16G16B16A16_UNORM, RTFlags | ETextureUsageFlags::Storage });
-    Out.GBufferC     = Builder.CreateTexture("GBufferC",     { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags });
+    Out.GBufferC     = Builder.CreateTexture("GBufferC",     { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, RTFlags });
     Out.MotionVector = Builder.CreateTexture("MotionVector", { W, H, 1, 1, EPixelFormat::R16G16_SFLOAT,      RTFlags });
     Out.SceneDepth   = Builder.CreateTexture("SceneDepth",   { W, H, 1, 1, EPixelFormat::D32_SFLOAT,         ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
 
@@ -132,7 +161,7 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
         Info.ColorAttachments = {
             { Ctx.GetTexture(Out.GBufferA),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) },
             { Ctx.GetTexture(Out.GBufferB),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.5f, 0.5f, 0.5f, 0.5f) },
-            { Ctx.GetTexture(Out.GBufferC),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(1, 0, 0, 0) },
+            { Ctx.GetTexture(Out.GBufferC),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 1) },
             { Ctx.GetTexture(Out.MotionVector), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
         };
         Info.DepthAttachment = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Clear, EStoreOp::Store, 0.0f };
@@ -166,16 +195,19 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                 const auto& Mats = Proxy->Mesh->RenderData.Materials;
                 uint32 AlbedoIdx = 0xFFFFu;
                 uint32 MRIdx = 0xFFFFu;
+                uint32 EmissiveIdx = 0xFFFFu;
+                float BaseR = 0.78f, BaseG = 0.78f, BaseB = 0.80f;
+                float Metallic = 0.0f, Roughness = 0.55f;
+                float EmR = 0.0f, EmG = 0.0f, EmB = 0.0f;
                 bool bAlphaMasked = false;
                 float Cutoff = 0.5f;
                 if (Sec.MaterialIndex < Mats.size())
                 {
                     const auto& M = Mats[Sec.MaterialIndex];
-                    PC.BaseColor[0] = M.BaseColor[0];
-                    PC.BaseColor[1] = M.BaseColor[1];
-                    PC.BaseColor[2] = M.BaseColor[2];
-                    PC.Metallic = M.Metallic;
-                    PC.Roughness = M.Roughness;
+                    BaseR = M.BaseColor[0]; BaseG = M.BaseColor[1]; BaseB = M.BaseColor[2];
+                    Metallic = M.Metallic;
+                    Roughness = M.Roughness;
+                    EmR = M.EmissiveColor[0]; EmG = M.EmissiveColor[1]; EmB = M.EmissiveColor[2];
                     bAlphaMasked = M.bAlphaMasked;
                     Cutoff = M.AlphaCutoff;
                     if (Sec.MaterialIndex < Proxy->Mesh->MaterialAlbedoTextures.size() &&
@@ -188,17 +220,23 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                     {
                         MRIdx = Proxy->Mesh->MaterialMetallicRoughnessTextures[Sec.MaterialIndex]->GetBindlessIndex() & 0xFFFFu;
                     }
+                    if (Sec.MaterialIndex < Proxy->Mesh->MaterialEmissiveTextures.size() &&
+                        Proxy->Mesh->MaterialEmissiveTextures[Sec.MaterialIndex])
+                    {
+                        EmissiveIdx = Proxy->Mesh->MaterialEmissiveTextures[Sec.MaterialIndex]->GetBindlessIndex() & 0xFFFFu;
+                    }
                 }
-                else
-                {
-                    PC.BaseColor[0] = 0.78f; PC.BaseColor[1] = 0.78f; PC.BaseColor[2] = 0.80f;
-                    PC.Metallic = 0.0f;
-                    PC.Roughness = 0.55f;
-                }
+                PC.PackBaseColor = PackUnormRGBA8(BaseR, BaseG, BaseB, 1.0f);
+                const uint32 M16 = static_cast<uint32>(std::clamp(Metallic, 0.0f, 1.0f) * 65535.0f + 0.5f);
+                const uint32 R16 = static_cast<uint32>(std::clamp(Roughness, 0.0f, 1.0f) * 65535.0f + 0.5f);
+                PC.PackMR = M16 | (R16 << 16u);
                 const uint32 SampIdx = LinearRepeatSampler ? (LinearRepeatSampler->GetBindlessIndex() & 0xFFFFu) : 0u;
                 const uint32 Cutoff15 = static_cast<uint32>(std::clamp(Cutoff, 0.0f, 1.0f) * 32767.0f) & 0x7FFFu;
                 PC.PackTexIndices = AlbedoIdx | (MRIdx << 16u);
+                PC.PackEmissiveRG = static_cast<uint32>(FloatToHalf(EmR)) | (static_cast<uint32>(FloatToHalf(EmG)) << 16u);
+                PC.PackEmissiveBTex = static_cast<uint32>(FloatToHalf(EmB)) | (EmissiveIdx << 16u);
                 PC.PackSamplerFlags = SampIdx | (bAlphaMasked ? (1u << 16u) : 0u) | (Cutoff15 << 17u);
+                PC.Pad = 0u;
 
                 Cmd.SetPushConstants(&PC, sizeof(PC));
                 Cmd.DrawIndexed(Sec.IndexCount, 1, Sec.FirstIndex);

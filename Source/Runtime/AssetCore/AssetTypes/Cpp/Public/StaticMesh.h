@@ -54,8 +54,10 @@ struct FMaterialAssetData
     float BaseColor[4]{ 0.78f, 0.78f, 0.80f, 1.0f };
     float Metallic = 0.0f;
     float Roughness = 0.55f;
+    float EmissiveColor[3]{ 0.0f, 0.0f, 0.0f };
     FString AlbedoTexturePath;
     FString MetallicRoughnessTexturePath;
+    FString EmissiveTexturePath;
     bool bAlphaMasked = false;
     float AlphaCutoff = 0.5f;
 };
@@ -79,6 +81,7 @@ public:
     FRHIBufferRef IndexBuffer;
     TArray<FRHITextureRef> MaterialAlbedoTextures;
     TArray<FRHITextureRef> MaterialMetallicRoughnessTextures;
+    TArray<FRHITextureRef> MaterialEmissiveTextures;
 
     bool IsValid() const { return !RenderData.LODs.empty() && !RenderData.LODs[0].Vertices.empty(); }
     void UploadToGPU(class FDynamicRHI& RHI);

@@ -112,7 +112,7 @@ bool FVegetationPass::Initialize(FDynamicRHI& RHI)
     PDesc.ColorAttachmentFormats = {
         EPixelFormat::R8G8B8A8_UNORM,     // GBufferA
         EPixelFormat::R16G16B16A16_UNORM, // GBufferB
-        EPixelFormat::R8G8B8A8_UNORM,     // GBufferC
+        EPixelFormat::R16G16B16A16_SFLOAT, // GBufferC
         EPixelFormat::R16G16_SFLOAT       // MotionVector
     };
     PDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
@@ -169,7 +169,7 @@ void FVegetationPass::AddToRDG(
         Info.ColorAttachments = {
             { Ctx.GetTexture(GBuffer.GBufferA),     ELoadOp::Load, EStoreOp::Store, FLinearColor(0, 0, 0, 0) },
             { Ctx.GetTexture(GBuffer.GBufferB),     ELoadOp::Load, EStoreOp::Store, FLinearColor(0.5f, 0.5f, 0.5f, 0.5f) },
-            { Ctx.GetTexture(GBuffer.GBufferC),     ELoadOp::Load, EStoreOp::Store, FLinearColor(1, 0, 0, 0) },
+            { Ctx.GetTexture(GBuffer.GBufferC),     ELoadOp::Load, EStoreOp::Store, FLinearColor(0, 0, 0, 1) },
             { Ctx.GetTexture(GBuffer.MotionVector), ELoadOp::Load, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
         };
         Info.DepthAttachment = { Ctx.GetTexture(GBuffer.SceneDepth), ELoadOp::Load, EStoreOp::Store, 0.0f };

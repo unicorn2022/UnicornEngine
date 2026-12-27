@@ -55,7 +55,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 BaseColor = GBA.rgb;
     float Metallic   = GBA.a;
     float3 N         = DecodeOctNormal(GBB.xy);
-    float AO         = GBC.r;
+    float AO         = GBC.a;
     float3 KD        = (1.0 - Metallic) * BaseColor * AO;
 
     float3 SkyFallback = EvaluateHemisphereDiffuseIrradiance(N);

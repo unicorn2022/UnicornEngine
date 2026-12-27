@@ -207,6 +207,34 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
             MatData.Roughness = 1.0f;
         }
 
+        aiColor4D Emissive(0.0f, 0.0f, 0.0f, 1.0f);
+        if (aiGetMaterialColor(Mat, AI_MATKEY_COLOR_EMISSIVE, &Emissive) == AI_SUCCESS)
+        {
+            MatData.EmissiveColor[0] = std::max(0.0f, Emissive.r);
+            MatData.EmissiveColor[1] = std::max(0.0f, Emissive.g);
+            MatData.EmissiveColor[2] = std::max(0.0f, Emissive.b);
+        }
+        float EmissiveIntensity = 1.0f;
+        if (Mat->Get(AI_MATKEY_EMISSIVE_INTENSITY, EmissiveIntensity) == AI_SUCCESS && EmissiveIntensity > 0.0f)
+        {
+            MatData.EmissiveColor[0] *= EmissiveIntensity;
+            MatData.EmissiveColor[1] *= EmissiveIntensity;
+            MatData.EmissiveColor[2] *= EmissiveIntensity;
+        }
+        aiString EmissiveTexPath;
+        if (Mat->GetTexture(aiTextureType_EMISSIVE, 0, &EmissiveTexPath) == AI_SUCCESS &&
+            EmissiveTexPath.length > 0)
+        {
+            MatData.EmissiveTexturePath = (BaseDir / EmissiveTexPath.C_Str()).generic_string();
+            const float MaxEm = std::max({ MatData.EmissiveColor[0], MatData.EmissiveColor[1], MatData.EmissiveColor[2] });
+            if (MaxEm <= 1e-5f)
+            {
+                MatData.EmissiveColor[0] = 1.0f;
+                MatData.EmissiveColor[1] = 1.0f;
+                MatData.EmissiveColor[2] = 1.0f;
+            }
+        }
+
         aiString AlphaMode;
         if (Mat->Get(AI_MATKEY_GLTF_ALPHAMODE, AlphaMode) == AI_SUCCESS &&
             std::strcmp(AlphaMode.C_Str(), "MASK") == 0)
