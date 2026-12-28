@@ -97,7 +97,7 @@ bool FReLAXDenoiserPass::Initialize(FDynamicRHI& RHI)
         FRHIBufferDesc UDesc;
         UDesc.SizeBytes = sizeof(FReLAXViewGPU);
         UDesc.Stride = 16;
-        UDesc.Usage = EBufferUsageFlags::StorageBuffer;
+        UDesc.Usage = EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible;
         UDesc.DebugName = "ReLAXDenoiser_View_" + std::to_string(i);
         ViewBuffers[i] = RHI.CreateBuffer(UDesc, nullptr);
     }

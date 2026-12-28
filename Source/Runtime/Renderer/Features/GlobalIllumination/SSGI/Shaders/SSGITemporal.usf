@@ -60,7 +60,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float Depth = DepthTex.SampleLevel(NearSamp, UV, 0).r;
     float3 N = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, UV, 0).xy);
-    float LinearCm = (Depth > 1e-6) ? (NearZ / max(Depth, 1e-6)) : 0.0;
+    float LinearCm = (Depth > 1e-6) ? min(NearZ / max(Depth, 1e-6), 60000.0) : 0.0;
     OutDN[DTid.xy] = float4(LinearCm, N.x, N.y, N.z);
 
     float4 Curr = RawTex.Load(int3(DTid.xy, 0));

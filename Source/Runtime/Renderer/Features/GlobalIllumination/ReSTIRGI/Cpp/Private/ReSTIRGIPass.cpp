@@ -165,7 +165,7 @@ bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
         FRHIBufferDesc UDesc;
         UDesc.SizeBytes = sizeof(FReSTIRViewUniformGPU);
         UDesc.Stride = 16;
-        UDesc.Usage = EBufferUsageFlags::StorageBuffer;
+        UDesc.Usage = EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible;
         UDesc.DebugName = "ReSTIRGI_ViewUniform_" + std::to_string(i);
         ViewBuffers[i] = RHI.CreateBuffer(UDesc, nullptr);
     }

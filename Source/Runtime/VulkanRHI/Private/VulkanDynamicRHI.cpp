@@ -158,8 +158,13 @@ FVulkanBuffer::~FVulkanBuffer()
 
 void FVulkanBuffer::UpdateData(const void* Data, uint64 InSizeBytes, uint64 Offset)
 {
-    if (!Data || InSizeBytes == 0 || !MappedPtr)
+    if (!Data || InSizeBytes == 0)
     {
+        return;
+    }
+    if (!MappedPtr)
+    {
+        UNICORN_LOG(LogVulkanRHI, Error, "FVulkanBuffer::UpdateData 失败：缓冲 [%s] 未映射 (缺少 EBufferUsageFlags::CpuVisible)", DebugName.c_str());
         return;
     }
     checkf(Offset + InSizeBytes <= SizeBytes, "FVulkanBuffer::UpdateData overflow (%llu + %llu > %llu)",
