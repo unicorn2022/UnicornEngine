@@ -1,0 +1,212 @@
+// ============================================================================
+// Standalone Temporal Anti-Aliasing (TAA) Resolve + Lightweight RCAS Sharpen
+// - 3x3 Closest Depth velocity dilation (Reversed-Z)
+// - 5-tap Catmull-Rom bicubic history sampling
+// - Karis reversible tonemap + YCoCg variance clipping (Ray-AABB)
+// - Unsharpened history feedback + separate RCAS sharpen pass
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FTAAResolvePC
+{
+    uint ViewBufIdx;
+    uint CurrHDRIdx;
+    uint HistoryHDRIdx;
+    uint MotionVecIdx;
+    uint DepthIdx;
+    uint OutHistoryUavIdx;
+    uint LinearSamplerIdx;
+    uint NearestSamplerIdx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+    uint bHasHistory;
+    float HistoryWeight;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FTAAResolvePC> ResolvePC;
+
+float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+float Luminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 TonemapKaris(float3 C)
+{
+    C = max(C, 0.0);
+    return C / (1.0 + Luminance(C));
+}
+
+float3 InvTonemapKaris(float3 C)
+{
+    C = max(C, 0.0);
+    return C / max(1.0 - Luminance(C), 1e-4);
+}
+
+float3 RGBToYCoCg(float3 RGB)
+{
+    float Y  = dot(RGB, float3( 0.25,  0.50,  0.25));
+    float Co = dot(RGB, float3( 0.50,  0.00, -0.50));
+    float Cg = dot(RGB, float3(-0.25,  0.50, -0.25));
+    return float3(Y, Co, Cg);
+}
+
+float3 YCoCgToRGB(float3 YCoCg)
+{
+    float Y  = YCoCg.x;
+    float Co = YCoCg.y;
+    float Cg = YCoCg.z;
+    return float3(Y + Co - Cg, Y + Cg, Y - Co - Cg);
+}
+
+float3 ClipAABB(float3 BoxMin, float3 BoxMax, float3 History)
+{
+    float3 Center = 0.5 * (BoxMax + BoxMin);
+    float3 Extents = 0.5 * (BoxMax - BoxMin) + 1e-5;
+    float3 Offset = History - Center;
+    float3 Unit = abs(Offset / Extents);
+    float MaxUnit = max(Unit.x, max(Unit.y, Unit.z));
+    return (MaxUnit > 1.0) ? (Center + Offset / MaxUnit) : History;
+}
+
+float3 SampleTextureCatmullRom5Tap(Texture2D Tex, SamplerState LinSamp, float2 UV, float2 TexSize)
+{
+    float2 SamplePos = UV * TexSize;
+    float2 TexPos1 = floor(SamplePos - 0.5) + 0.5;
+    float2 F = SamplePos - TexPos1;
+
+    float2 W0 = F * (-0.5 + F * (1.0 - 0.5 * F));
+    float2 W1 = 1.0 + F * F * (-2.5 + 1.5 * F);
+    float2 W2 = F * (0.5 + F * (2.0 - 1.5 * F));
+    float2 W3 = F * F * (-0.5 + 0.5 * F);
+
+    float2 W12 = W1 + W2;
+    float2 Offset12 = W2 / max(W12, 1e-5);
+
+    float2 InvSize = 1.0 / TexSize;
+    float2 TexPos0  = (TexPos1 - 1.0) * InvSize;
+    float2 TexPos3  = (TexPos1 + 2.0) * InvSize;
+    float2 TexPos12 = (TexPos1 + Offset12) * InvSize;
+
+    float3 Result = 0.0;
+    Result += Tex.SampleLevel(LinSamp, float2(TexPos12.x, TexPos0.y),  0).rgb * (W12.x * W0.y);
+    Result += Tex.SampleLevel(LinSamp, float2(TexPos0.x,  TexPos12.y), 0).rgb * (W0.x  * W12.y);
+    Result += Tex.SampleLevel(LinSamp, float2(TexPos12.x, TexPos12.y), 0).rgb * (W12.x * W12.y);
+    Result += Tex.SampleLevel(LinSamp, float2(TexPos3.x,  TexPos12.y), 0).rgb * (W3.x  * W12.y);
+    Result += Tex.SampleLevel(LinSamp, float2(TexPos12.x, TexPos3.y),  0).rgb * (W12.x * W3.y);
+
+    float WeightSum = W12.x * W0.y + W0.x * W12.y + W12.x * W12.y + W3.x * W12.y + W12.x * W3.y;
+    return max(Result / max(WeightSum, 1e-5), 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void ResolveCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= ResolvePC.ViewportWidth || DTid.y >= ResolvePC.ViewportHeight)
+    {
+        return;
+    }
+
+    int2 Coord = int2(DTid.xy);
+    int2 MaxCoord = int2(int(ResolvePC.ViewportWidth) - 1, int(ResolvePC.ViewportHeight) - 1);
+    float2 TexSize = float2(float(ResolvePC.ViewportWidth), float(ResolvePC.ViewportHeight));
+    float2 UV = (float2(DTid.xy) + 0.5) / TexSize;
+
+    Texture2D CurrTex    = BindlessTextures[NonUniformResourceIndex(ResolvePC.CurrHDRIdx)];
+    Texture2D HistTex    = BindlessTextures[NonUniformResourceIndex(ResolvePC.HistoryHDRIdx)];
+    Texture2D MVTex      = BindlessTextures[NonUniformResourceIndex(ResolvePC.MotionVecIdx)];
+    Texture2D DepthTex   = BindlessTextures[NonUniformResourceIndex(ResolvePC.DepthIdx)];
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(ResolvePC.LinearSamplerIdx)];
+    RWTexture2D<float4> OutHist = BindlessStorageImages[NonUniformResourceIndex(ResolvePC.OutHistoryUavIdx)];
+
+    // 3x3 Closest Depth velocity dilation (Reversed-Z: largest depth is closest)
+    float BestDepth = -1.0;
+    int2 BestCoord = Coord;
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 C = clamp(Coord + int2(dx, dy), int2(0, 0), MaxCoord);
+            float D = DepthTex.Load(int3(C, 0)).r;
+            if (D > BestDepth)
+            {
+                BestDepth = D;
+                BestCoord = C;
+            }
+        }
+    }
+
+    float2 MV;
+    if (BestDepth > 1e-6)
+    {
+        MV = MVTex.Load(int3(BestCoord, 0)).xy;
+    }
+    else
+    {
+        RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
+        float4x4 InvVPUnjit  = LoadMat4(ViewBuf, 0u);
+        float4x4 PrevVPUnjit = LoadMat4(ViewBuf, 64u);
+        float3 FarWorld = ReconstructWorldPos(UV, 1e-4, InvVPUnjit);
+        float4 PrevClip = mul(PrevVPUnjit, float4(FarWorld, 1.0));
+        float2 PrevUVSky = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
+        MV = UV - PrevUVSky;
+    }
+
+    float3 CurrHDR = max(CurrTex.Load(int3(Coord, 0)).rgb, 0.0);
+    float2 PrevUV = UV - MV;
+
+    bool bValid = (ResolvePC.bHasHistory != 0u) && all(PrevUV > 0.0) && all(PrevUV < 1.0);
+    if (!bValid)
+    {
+        OutHist[Coord] = float4(CurrHDR, 1.0);
+        return;
+    }
+
+    // 3x3 neighborhood moments in reversible Karis tonemapped YCoCg space
+    float3 M1 = 0.0;
+    float3 M2 = 0.0;
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 C = clamp(Coord + int2(dx, dy), int2(0, 0), MaxCoord);
+            float3 S = RGBToYCoCg(TonemapKaris(CurrTex.Load(int3(C, 0)).rgb));
+            M1 += S;
+            M2 += S * S;
+        }
+    }
+    float3 Mean = M1 / 9.0;
+    float3 Var = max(M2 / 9.0 - Mean * Mean, 0.0);
+    float3 StdDev = sqrt(Var);
+
+    // Slightly tighten clip box under fast motion to suppress ghosting
+    float MotionPx = length(MV * TexSize);
+    float Gamma = lerp(1.25, 0.85, saturate(MotionPx * 0.12));
+    float3 BoxMin = Mean - Gamma * StdDev;
+    float3 BoxMax = Mean + Gamma * StdDev;
+
+    float3 HistHDR = SampleTextureCatmullRom5Tap(HistTex, LinSamp, PrevUV, TexSize);
+    float3 HistYCoCg = RGBToYCoCg(TonemapKaris(HistHDR));
+    HistYCoCg = ClipAABB(BoxMin, BoxMax, HistYCoCg);
+
+    float3 CurrYCoCg = RGBToYCoCg(TonemapKaris(CurrHDR));
+    float HistW = clamp(ResolvePC.HistoryWeight, 0.0, 0.98) * lerp(1.0, 0.65, saturate(MotionPx * 0.08));
+    float3 BlendedYCoCg = lerp(CurrYCoCg, HistYCoCg, HistW);
+    float3 BlendedHDR = InvTonemapKaris(max(YCoCgToRGB(BlendedYCoCg), 0.0));
+
+    OutHist[Coord] = float4(max(BlendedHDR, 0.0), 1.0);
+}

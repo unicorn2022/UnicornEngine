@@ -2,6 +2,7 @@
 // Forward Visibility Stage -> Standardized G-Buffer Base Pass
 // Supports Bindless Albedo, MetallicRoughness (glTF G=Rough, B=Metal), & Alpha Mask
 // ============================================================================
+#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 
 struct FGBufferPushConstants
@@ -16,7 +17,7 @@ struct FGBufferPushConstants
     uint PackEmissiveRG;
     uint PackEmissiveBTex;
     uint PackSamplerFlags;
-    uint Pad;
+    uint PackDrawMat;
 };
 
 [[vk::push_constant]]
@@ -31,9 +32,11 @@ struct FVSInput
 
 struct FVSOutput
 {
-    float4 Position    : SV_POSITION;
-    [[vk::location(0)]] float3 WorldNormal : NORMAL;
-    [[vk::location(1)]] float2 UV          : TEXCOORD0;
+    float4 Position      : SV_POSITION;
+    [[vk::location(0)]] float3 WorldNormal   : NORMAL;
+    [[vk::location(1)]] float2 UV            : TEXCOORD0;
+    [[vk::location(2)]] float4 CurrClipUnjit : TEXCOORD1;
+    [[vk::location(3)]] float4 PrevClipUnjit : TEXCOORD2;
 };
 
 struct FGBufferOutput
@@ -44,10 +47,32 @@ struct FGBufferOutput
     float2 MotionVector : SV_TARGET3;
 };
 
+float4x4 LoadMat4RO(ByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
 FVSOutput MainVS(FVSInput Input)
 {
     FVSOutput Out;
     Out.Position = mul(PC.MVP, float4(Input.Position, 1.0));
+    uint DrawBufIdx = PC.PackDrawMat >> 16u;
+    uint DrawIdx    = PC.PackDrawMat & 0xFFFFu;
+    ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
+    uint BaseOff = DrawIdx * 128u;
+    float4x4 CurrMVPUnjit = LoadMat4RO(MatBuf, BaseOff);
+    float4x4 PrevMVPUnjit = LoadMat4RO(MatBuf, BaseOff + 64u);
+    Out.CurrClipUnjit = mul(CurrMVPUnjit, float4(Input.Position, 1.0));
+    Out.PrevClipUnjit = mul(PrevMVPUnjit, float4(Input.Position, 1.0));
     float3 WN = float3(
         dot(PC.NormalRow0, Input.Normal),
         dot(PC.NormalRow1, Input.Normal),
@@ -111,9 +136,12 @@ FGBufferOutput MainPS(FVSOutput Input)
         Emissive *= BindlessTextures[NonUniformResourceIndex(EmissiveTexIdx)].Sample(Samp, Input.UV).rgb;
     }
 
+    float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
+    float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
+
     Out.GBufferA = float4(Albedo, Metallic);
     Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), Roughness, 0.5);
     Out.GBufferC = float4(Emissive, 1.0);
-    Out.MotionVector = float2(0.0, 0.0);
+    Out.MotionVector = CurrUV - PrevUV;
     return Out;
 }

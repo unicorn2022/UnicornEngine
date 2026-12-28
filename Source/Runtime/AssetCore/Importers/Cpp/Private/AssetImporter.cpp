@@ -12,6 +12,8 @@
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include <stb_image_write.h>
 
 DEFINE_LOG_CATEGORY(LogAssetCore);
 
@@ -681,4 +683,26 @@ TSharedPtr<UTexture2D> FTextureImporter::CreateSolidColorTexture(uint8 R, uint8 
     Tex->bSRGB = bSRGB;
     Tex->PixelsRGBA8 = { R, G, B, A };
     return Tex;
+}
+
+bool FTextureImporter::SavePNG(const FString& FilePath, uint32 Width, uint32 Height, const uint8* RGBA8Data)
+{
+    if (!RGBA8Data || Width == 0 || Height == 0 || FilePath.empty())
+    {
+        return false;
+    }
+    std::error_code Ec;
+    const std::filesystem::path P(FilePath);
+    if (P.has_parent_path())
+    {
+        std::filesystem::create_directories(P.parent_path(), Ec);
+    }
+    const int Ok = stbi_write_png(
+        FilePath.c_str(),
+        static_cast<int>(Width),
+        static_cast<int>(Height),
+        4,
+        RGBA8Data,
+        static_cast<int>(Width * 4u));
+    return Ok != 0;
 }

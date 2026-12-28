@@ -23,6 +23,7 @@
 #include "SkyAndCloudPass.h"
 #include "TranslucencyPass.h"
 #include "ParticleAndBillboardPass.h"
+#include "TAAPass.h"
 
 struct FStageRuntimeStats
 {
@@ -87,6 +88,7 @@ public:
     FSkyAndCloudPass SkyAndCloudPass;
     FTranslucencyPass TranslucencyPass;
     FParticleAndBillboardPass ParticleAndBillboardPass;
+    FTAAPass TAAPass;
     FToneMappingPass ToneMapPass;
     FPinInspectPass PinInspectPass;
 

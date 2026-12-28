@@ -106,5 +106,12 @@
   "Import_CancelBtn": "取消导入",
   "Import_Elapsed": "总耗时",
   "Viewport_CamSpeed_Fmt": "速度 %.0f cm/s",
-  "Viewport_CamSpeed_Tip": "鼠标滚轮调节相机移动速度 (最小 50 cm/s，无上限)\n支持拖拽或双击输入"
+  "Viewport_CamSpeed_Tip": "鼠标滚轮调节相机移动速度 (最小 50 cm/s，无上限)\n支持拖拽或双击输入",
+  "Stage_TemporalAA": "时域抗锯齿阶段",
+  "Pass_TAA": "时域抗锯齿阶段: TAA + RCAS",
+  "Pass_TAA_Brief": "基于 Halton(2,3) 亚像素抖动与无抖动全场景运动向量，在可逆 Karis 色调 YCoCg 空间执行 5-tap Catmull-Rom 历史重投影与方差裁剪，并内置轻量化 RCAS 锐化。",
+  "Cat_TemporalAA": "时域抗锯齿",
+  "Pin_TAAHDR": "TAA 抗锯齿 HDR",
+  "Pin_TAAHDR_D": "时域稳定且经 RCAS 锐化的 HDR 画面",
+  "Res_TAAHist": "双缓冲 TAA 历史帧"
 }

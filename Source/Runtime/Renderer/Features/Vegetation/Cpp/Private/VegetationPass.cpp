@@ -123,11 +123,33 @@ bool FVegetationPass::Initialize(FDynamicRHI& RHI)
     PDesc.DebugName = "VegetationGBufferPSO";
     GBufferPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
-    return GBufferPSO && BuildProceduralFoliage(RHI);
+    struct FVegetationDrawMatricesGPU
+    {
+        float CurrMVPUnjit[16];
+        float PrevMVPUnjit[16];
+        float PrevTime;
+        float Pad[3];
+    };
+    static_assert(sizeof(FVegetationDrawMatricesGPU) == 144, "FVegetationDrawMatricesGPU must be 144 bytes");
+
+    for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+    {
+        DrawMatrixBuffers[i] = RHI.CreateBuffer({
+            MaxClusters * sizeof(FVegetationDrawMatricesGPU), sizeof(FVegetationDrawMatricesGPU),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("Vegetation_DrawMatrices_") + std::to_string(i)
+        });
+    }
+
+    return GBufferPSO && BuildProceduralFoliage(RHI) && DrawMatrixBuffers[0];
 }
 
 void FVegetationPass::Shutdown()
 {
+    for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+    {
+        DrawMatrixBuffers[i].reset();
+    }
     IndexBuffer.reset();
     VertexBuffer.reset();
     GBufferPSO.reset();
@@ -139,7 +161,7 @@ void FVegetationPass::AddToRDG(
     const FGBufferTargets& GBuffer,
     const FScene& Scene,
     const FSceneView& View,
-    uint64 /*FrameIndex*/)
+    uint64 FrameIndex)
 {
     if (!GBufferPSO || !VertexBuffer || !IndexBuffer || Scene.VegetationClusters.empty())
     {
@@ -149,6 +171,27 @@ void FVegetationPass::AddToRDG(
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
     const TArray<FVegetationClusterData> Clusters = Scene.VegetationClusters;
+    const uint32 Count = static_cast<uint32>(std::min<size_t>(Clusters.size(), MaxClusters));
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FRHIBufferRef ActiveMatBuf = DrawMatrixBuffers[Slot];
+
+    struct FVegetationDrawMatricesGPU
+    {
+        float CurrMVPUnjit[16];
+        float PrevMVPUnjit[16];
+        float PrevTime;
+        float Pad[3];
+    };
+    TArray<FVegetationDrawMatricesGPU> DrawMats(Count);
+    for (uint32 i = 0; i < Count; ++i)
+    {
+        const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * Clusters[i].LocalToWorld;
+        const FMatrix PrevUnjit = View.PrevViewProjMatrixUnjittered * Clusters[i].PrevLocalToWorld;
+        std::memcpy(DrawMats[i].CurrMVPUnjit, CurrUnjit.Data(), 64);
+        std::memcpy(DrawMats[i].PrevMVPUnjit, PrevUnjit.Data(), 64);
+        DrawMats[i].PrevTime = View.PrevTimeSeconds;
+        DrawMats[i].Pad[0] = DrawMats[i].Pad[1] = DrawMats[i].Pad[2] = 0.0f;
+    }
 
     TArray<FRDGTextureUsage> Writes = {
         { GBuffer.GBufferA,     ERHIAccess::RTV },
@@ -159,10 +202,15 @@ void FVegetationPass::AddToRDG(
     };
 
     Builder.AddPass("Vegetation_GBufferDraw", {}, Writes,
-        [this, GBuffer, Clusters, View, W, H](FRDGPassExecuteContext& Ctx)
+        [this, GBuffer, Clusters, Count, ActiveMatBuf, DrawMats = std::move(DrawMats), View, W, H](FRDGPassExecuteContext& Ctx)
     {
         if (!GBufferPSO || !VertexBuffer || !IndexBuffer) return;
         auto& Cmd = Ctx.RHICmdList;
+
+        if (ActiveMatBuf && !DrawMats.empty())
+        {
+            Cmd.UpdateBuffer(ActiveMatBuf, DrawMats.data(), DrawMats.size() * sizeof(FVegetationDrawMatricesGPU));
+        }
 
         FRHIRenderingInfo Info;
         Info.RenderArea = { static_cast<int32>(W), static_cast<int32>(H) };
@@ -181,7 +229,8 @@ void FVegetationPass::AddToRDG(
         Cmd.BindVertexBuffer(VertexBuffer, 0);
         Cmd.BindIndexBuffer(IndexBuffer, 0, true);
 
-        for (size_t i = 0; i < Clusters.size(); ++i)
+        const uint32 DrawBufIdx = ActiveMatBuf ? ActiveMatBuf->GetBindlessIndex() : 0u;
+        for (uint32 i = 0; i < Count; ++i)
         {
             const auto& V = Clusters[i];
             const FMatrix MVP = View.ViewProjMatrix * V.LocalToWorld;
@@ -198,7 +247,8 @@ void FVegetationPass::AddToRDG(
             PC.WindParams[0] = V.WindSpeed;
             PC.WindParams[1] = V.Roughness;
             PC.WindParams[2] = static_cast<float>(i) * 1.73f;
-            PC.WindParams[3] = 0.0f;
+            const uint32 PackedDraw = (DrawBufIdx << 16u) | (i & 0xFFFFu);
+            std::memcpy(&PC.WindParams[3], &PackedDraw, sizeof(uint32));
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.DrawIndexed(IndexCount, 1u, 0u, 0, 0u);
         }

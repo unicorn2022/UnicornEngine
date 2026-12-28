@@ -6,6 +6,7 @@ out/
 Intermediate/
 ThirdParty/
 cache/
+Tests/regression/output/
 .vs/
 CMakeUserPresets.json
 

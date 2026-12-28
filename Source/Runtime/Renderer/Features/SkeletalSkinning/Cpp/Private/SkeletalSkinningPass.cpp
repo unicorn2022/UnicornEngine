@@ -238,6 +238,13 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
     PDesc.DebugName = "SkeletalGBufferPSO";
     GBufferPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
+    struct FSkeletalDrawMatricesGPU
+    {
+        float CurrMVPUnjit[16];
+        float PrevMVPUnjit[16];
+    };
+    static_assert(sizeof(FSkeletalDrawMatricesGPU) == 128, "FSkeletalDrawMatricesGPU must be 128 bytes");
+
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         BoneBuffers[i] = RHI.CreateBuffer({
@@ -245,16 +252,22 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("Skeletal_Bones_") + std::to_string(i)
         });
+        DrawMatrixBuffers[i] = RHI.CreateBuffer({
+            MaxInstances * sizeof(FSkeletalDrawMatricesGPU), sizeof(FSkeletalDrawMatricesGPU),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("Skeletal_DrawMatrices_") + std::to_string(i)
+        });
     }
 
     bSkinnedBufInitialized = false;
-    return SkinningPSO && GBufferPSO && BuildProceduralCharacter(RHI) && BoneBuffers[0];
+    return SkinningPSO && GBufferPSO && BuildProceduralCharacter(RHI) && BoneBuffers[0] && DrawMatrixBuffers[0];
 }
 
 void FSkeletalSkinningPass::Shutdown()
 {
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
+        DrawMatrixBuffers[i].reset();
         BoneBuffers[i].reset();
     }
     IndexBuffer.reset();
@@ -364,7 +377,7 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
     const FGBufferTargets& GBuffer,
     const FScene& Scene,
     const FSceneView& View,
-    uint64 /*FrameIndex*/)
+    uint64 FrameIndex)
 {
     if (!GBufferPSO || !SkinnedVertexBuffer || !IndexBuffer || Scene.SkeletalMeshes.empty())
     {
@@ -375,6 +388,22 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
     const uint32 InstanceCount = static_cast<uint32>(std::min<size_t>(Scene.SkeletalMeshes.size(), MaxInstances));
     const TArray<FSkeletalMeshData> Instances = Scene.SkeletalMeshes;
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FRHIBufferRef ActiveMatBuf = DrawMatrixBuffers[Slot];
+
+    struct FSkeletalDrawMatricesGPU
+    {
+        float CurrMVPUnjit[16];
+        float PrevMVPUnjit[16];
+    };
+    TArray<FSkeletalDrawMatricesGPU> DrawMats(InstanceCount);
+    for (uint32 i = 0; i < InstanceCount; ++i)
+    {
+        const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * Instances[i].LocalToWorld;
+        const FMatrix PrevUnjit = View.PrevViewProjMatrixUnjittered * Instances[i].PrevLocalToWorld;
+        std::memcpy(DrawMats[i].CurrMVPUnjit, CurrUnjit.Data(), 64);
+        std::memcpy(DrawMats[i].PrevMVPUnjit, PrevUnjit.Data(), 64);
+    }
 
     TArray<FRDGTextureUsage> Writes = {
         { GBuffer.GBufferA,     ERHIAccess::RTV },
@@ -385,10 +414,15 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
     };
 
     Builder.AddPass("Skeletal_GBufferDraw", {}, Writes,
-        [this, GBuffer, Instances, InstanceCount, View, W, H](FRDGPassExecuteContext& Ctx)
+        [this, GBuffer, Instances, InstanceCount, ActiveMatBuf, DrawMats = std::move(DrawMats), View, W, H](FRDGPassExecuteContext& Ctx)
     {
         if (!GBufferPSO || !SkinnedVertexBuffer || !IndexBuffer) return;
         auto& Cmd = Ctx.RHICmdList;
+
+        if (ActiveMatBuf && !DrawMats.empty())
+        {
+            Cmd.UpdateBuffer(ActiveMatBuf, DrawMats.data(), DrawMats.size() * sizeof(FSkeletalDrawMatricesGPU));
+        }
 
         FRHIRenderingInfo Info;
         Info.RenderArea = { static_cast<int32>(W), static_cast<int32>(H) };
@@ -406,6 +440,7 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
         Cmd.SetGraphicsPipeline(GBufferPSO);
         Cmd.BindIndexBuffer(IndexBuffer, 0, true);
 
+        const uint32 DrawBufIdx = ActiveMatBuf ? ActiveMatBuf->GetBindlessIndex() : 0u;
         for (uint32 i = 0; i < InstanceCount; ++i)
         {
             const auto& Sk = Instances[i];
@@ -417,7 +452,9 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
             std::memcpy(PC.MVP, MVP.Data(), sizeof(PC.MVP));
             PC.NormalRow0[0] = Sk.LocalToWorld.M[0][0]; PC.NormalRow0[1] = Sk.LocalToWorld.M[1][0]; PC.NormalRow0[2] = Sk.LocalToWorld.M[2][0]; PC.NormalRow0[3] = Sk.Metallic;
             PC.NormalRow1[0] = Sk.LocalToWorld.M[0][1]; PC.NormalRow1[1] = Sk.LocalToWorld.M[1][1]; PC.NormalRow1[2] = Sk.LocalToWorld.M[2][1]; PC.NormalRow1[3] = Sk.Roughness;
-            PC.NormalRow2[0] = Sk.LocalToWorld.M[0][2]; PC.NormalRow2[1] = Sk.LocalToWorld.M[1][2]; PC.NormalRow2[2] = Sk.LocalToWorld.M[2][2]; PC.NormalRow2[3] = 0.0f;
+            PC.NormalRow2[0] = Sk.LocalToWorld.M[0][2]; PC.NormalRow2[1] = Sk.LocalToWorld.M[1][2]; PC.NormalRow2[2] = Sk.LocalToWorld.M[2][2];
+            const uint32 PackedDraw = (DrawBufIdx << 16u) | (i & 0xFFFFu);
+            std::memcpy(&PC.NormalRow2[3], &PackedDraw, sizeof(uint32));
             PC.BaseColor[0]  = Sk.BaseColor.X; PC.BaseColor[1] = Sk.BaseColor.Y; PC.BaseColor[2] = Sk.BaseColor.Z; PC.BaseColor[3] = 1.0f;
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.DrawIndexed(IndicesPerChar, 1u, 0u, 0, 0u);

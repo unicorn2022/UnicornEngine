@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""
+UnicornEngine automated visual regression suite (M9).
+Renders deterministic camera presets via UnicornGame.exe, verifies zero
+Vulkan Validation Errors (including Synchronization Validation when enabled),
+computes SSIM / PSNR against golden references, and writes a Markdown report
+plus amplified diff heatmaps on failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+
+@dataclass
+class RegressionCase:
+    name: str
+    preset: int
+    scene: str
+    extra_args: list[str]
+    compare_golden: bool = True
+    frames: int = 24
+    width: int = 1280
+    height: int = 720
+
+
+DEFAULT_CASES = [
+    RegressionCase("sponza_preset0_atrium_gi", 0, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
+    RegressionCase("sponza_preset1_sky_cloud", 1, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
+    RegressionCase("sponza_preset2_shadows", 2, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
+    RegressionCase("sponza_preset3_dynamic_fx", 3, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
+    RegressionCase(
+        "sponza_preset0_taa_off_smoke",
+        0,
+        "Content/Scenes/Sponza/Sponza.uscene",
+        ["--taa", "off"],
+        compare_golden=False,
+        frames=8,
+    ),
+]
+
+
+def _gaussian_kernel_1d(size: int = 11, sigma: float = 1.5) -> np.ndarray:
+    coords = np.arange(size, dtype=np.float64) - (size - 1) * 0.5
+    kernel = np.exp(-(coords * coords) / (2.0 * sigma * sigma))
+    return kernel / kernel.sum()
+
+
+def _conv2d_separable(img: np.ndarray, kernel: np.ndarray) -> np.ndarray:
+    pad = len(kernel) // 2
+    padded = np.pad(img, ((pad, pad), (pad, pad)), mode="reflect")
+    horiz = np.zeros_like(img, dtype=np.float64)
+    for k_idx, w in enumerate(kernel):
+        horiz += w * padded[pad : pad + img.shape[0], k_idx : k_idx + img.shape[1]]
+    padded_h = np.pad(horiz, ((pad, pad), (0, 0)), mode="reflect")
+    out = np.zeros_like(img, dtype=np.float64)
+    for k_idx, w in enumerate(kernel):
+        out += w * padded_h[k_idx : k_idx + img.shape[0], :]
+    return out
+
+
+def compute_ssim(img_a: np.ndarray, img_b: np.ndarray) -> float:
+    # Luminance in [0, 255]
+    a = 0.2126 * img_a[..., 0] + 0.7152 * img_a[..., 1] + 0.0722 * img_a[..., 2]
+    b = 0.2126 * img_b[..., 0] + 0.7152 * img_b[..., 1] + 0.0722 * img_b[..., 2]
+    a = a.astype(np.float64)
+    b = b.astype(np.float64)
+
+    kernel = _gaussian_kernel_1d(11, 1.5)
+    mu_a = _conv2d_separable(a, kernel)
+    mu_b = _conv2d_separable(b, kernel)
+
+    mu_a2 = mu_a * mu_a
+    mu_b2 = mu_b * mu_b
+    mu_ab = mu_a * mu_b
+
+    sigma_a2 = _conv2d_separable(a * a, kernel) - mu_a2
+    sigma_b2 = _conv2d_separable(b * b, kernel) - mu_b2
+    sigma_ab = _conv2d_separable(a * b, kernel) - mu_ab
+
+    c1 = (0.01 * 255.0) ** 2
+    c2 = (0.03 * 255.0) ** 2
+    ssim_map = ((2.0 * mu_ab + c1) * (2.0 * sigma_ab + c2)) / (
+        (mu_a2 + mu_b2 + c1) * (sigma_a2 + sigma_b2 + c2) + 1e-12
+    )
+    return float(np.mean(ssim_map))
+
+
+def compute_psnr(img_a: np.ndarray, img_b: np.ndarray) -> float:
+    diff = img_a.astype(np.float64) - img_b.astype(np.float64)
+    mse = float(np.mean(diff * diff))
+    if mse <= 1e-12:
+        return 99.99
+    return float(20.0 * np.log10(255.0 / np.sqrt(mse)))
+
+
+def save_diff_heatmap(img_a: np.ndarray, img_b: np.ndarray, out_path: Path, gain: float = 8.0) -> None:
+    diff = np.abs(img_a.astype(np.float32) - img_b.astype(np.float32)).mean(axis=2)
+    amp = np.clip((diff * gain) / 255.0, 0.0, 1.0)
+    heat = np.zeros((diff.shape[0], diff.shape[1], 3), dtype=np.uint8)
+    heat[..., 0] = np.clip(amp * 2.0 * 255.0, 0, 255).astype(np.uint8)
+    heat[..., 1] = np.clip((1.0 - np.abs(amp - 0.5) * 2.0) * 255.0, 0, 255).astype(np.uint8)
+    heat[..., 2] = np.clip((1.0 - amp * 2.0) * 255.0, 0, 255).astype(np.uint8)
+    Image.fromarray(heat, mode="RGB").save(out_path)
+
+
+def find_game_exe(repo_root: Path, explicit: str | None) -> Path:
+    if explicit:
+        return Path(explicit).resolve()
+    candidates = [
+        repo_root / "build-vs/bin/RelWithDebInfo/UnicornGame.exe",
+        repo_root / "build-vs/bin/Release/UnicornGame.exe",
+        repo_root / "build/bin/UnicornGame.exe",
+        repo_root / "build/bin/UnicornGame",
+    ]
+    for c in candidates:
+        if c.exists():
+            return c
+    raise FileNotFoundError("Could not locate UnicornGame executable. Pass --exe <path>.")
+
+
+def parse_validation_errors(output: str) -> int:
+    matches = re.findall(r"ValidationErrors=(\d+)", output)
+    if not matches:
+        return -1
+    return int(matches[-1])
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="UnicornEngine visual regression runner")
+    parser.add_argument("--exe", default=None, help="Path to UnicornGame executable")
+    parser.add_argument("--golden-dir", default="Tests/regression/golden", help="Golden PNG directory")
+    parser.add_argument("--output-dir", default="Tests/regression/output", help="Output PNG & report directory")
+    parser.add_argument("--update-golden", action="store_true", help="Render and overwrite golden reference PNGs")
+    parser.add_argument("--ssim-threshold", type=float, default=0.985, help="Minimum passing SSIM")
+    args = parser.parse_args()
+
+    repo_root = Path(__file__).resolve().parent.parent
+    exe = find_game_exe(repo_root, args.exe)
+    golden_dir = (repo_root / args.golden_dir).resolve()
+    output_dir = (repo_root / args.output_dir).resolve()
+    golden_dir.mkdir(parents=True, exist_ok=True)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    env.setdefault("UNICORN_SYNC_VALIDATION", "1")
+    vk_sdk = env.get("VULKAN_SDK")
+    if vk_sdk:
+        layer_bin = Path(vk_sdk) / "Bin"
+        if layer_bin.exists():
+            env.setdefault("VK_ADD_LAYER_PATH", str(layer_bin))
+
+    t_start = time.monotonic()
+    rows: list[str] = []
+    all_passed = True
+
+    print(f"[Regression] Executable: {exe}")
+    print(f"[Regression] Mode: {'UPDATE GOLDEN' if args.update_golden else 'VERIFY'} | SSIM >= {args.ssim_threshold:.3f}")
+
+    for case in DEFAULT_CASES:
+        target_png = (golden_dir if (args.update_golden and case.compare_golden) else output_dir) / f"{case.name}.png"
+        scene_path = (repo_root / case.scene).resolve()
+        cmd = [
+            str(exe),
+            "--scene",
+            str(scene_path),
+            "--camera-preset",
+            str(case.preset),
+            "--width",
+            str(case.width),
+            "--height",
+            str(case.height),
+            "--smoke-frames",
+            str(case.frames),
+            "--dump-frame",
+            str(target_png),
+            *case.extra_args,
+        ]
+        t0 = time.monotonic()
+        proc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        dt = time.monotonic() - t0
+        combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        val_errors = parse_validation_errors(combined)
+        case_ok = (proc.returncode == 0) and (val_errors == 0) and target_png.exists()
+
+        ssim_str = "-"
+        psnr_str = "-"
+        note = ""
+        if case_ok and case.compare_golden and not args.update_golden:
+            golden_png = golden_dir / f"{case.name}.png"
+            if not golden_png.exists():
+                case_ok = False
+                note = "missing golden"
+            else:
+                img_ref = np.asarray(Image.open(golden_png).convert("RGB"))
+                img_cur = np.asarray(Image.open(target_png).convert("RGB"))
+                if img_ref.shape != img_cur.shape:
+                    case_ok = False
+                    note = f"size mismatch {img_cur.shape} != {img_ref.shape}"
+                else:
+                    ssim = compute_ssim(img_ref, img_cur)
+                    psnr = compute_psnr(img_ref, img_cur)
+                    ssim_str = f"{ssim:.5f}"
+                    psnr_str = f"{psnr:.2f} dB"
+                    if ssim < args.ssim_threshold:
+                        case_ok = False
+                        diff_png = output_dir / f"{case.name}_diff.png"
+                        save_diff_heatmap(img_ref, img_cur, diff_png)
+                        note = f"diff saved: {diff_png.name}"
+        elif not case_ok:
+            note = f"exit={proc.returncode}, val={val_errors}"
+
+        status = "PASS" if case_ok else "FAIL"
+        all_passed = all_passed and case_ok
+        print(f"  [{status}] {case.name:<30} {dt:5.2f}s | ValErr={val_errors} | SSIM={ssim_str} | PSNR={psnr_str} {note}")
+        rows.append(f"| `{case.name}` | {status} | {dt:.2f}s | {val_errors} | {ssim_str} | {psnr_str} | {note} |")
+
+    total_sec = time.monotonic() - t_start
+    report_path = output_dir / "regression_report.md"
+    report = [
+        "# UnicornEngine Visual Regression Report",
+        "",
+        f"- **Mode**: `{'update-golden' if args.update_golden else 'verify'}`",
+        f"- **Total Time**: `{total_sec:.2f}s`",
+        f"- **SSIM Threshold**: `{args.ssim_threshold:.3f}`",
+        f"- **Overall**: `{'PASS' if all_passed else 'FAIL'}`",
+        "",
+        "| Case | Status | Time | ValidationErrors | SSIM | PSNR | Note |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
+        *rows,
+        "",
+    ]
+    report_path.write_text("\n".join(report), encoding="utf-8")
+    print(f"[Regression] Report: {report_path} (Total {total_sec:.2f}s)")
+    return 0 if all_passed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

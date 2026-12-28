@@ -160,6 +160,7 @@ public:
 
     FRHIBufferRef CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData = nullptr) override;
     FRHITextureRef CreateTexture2D(const FRHITextureDesc& Desc, const void* InitialData = nullptr, uint64 DataSizeBytes = 0) override;
+    bool ReadbackTexture2D(const FRHITextureRef& Texture, TArray<uint8>& OutRGBA8, ERHIAccess CurrentAccess = ERHIAccess::SRVGraphics) override;
     FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) override;
     FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) override;
     FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) override;

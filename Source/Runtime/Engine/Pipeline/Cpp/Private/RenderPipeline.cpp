@@ -22,6 +22,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !SkyAndCloudPass.Initialize(RHI) ||
         !TranslucencyPass.Initialize(RHI) ||
         !ParticleAndBillboardPass.Initialize(RHI) ||
+        !TAAPass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
     {
@@ -37,6 +38,17 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
     {
         ResetDefaultGraph();
     }
+    else if (GraphAsset.Stages.find("TemporalAA") == GraphAsset.Stages.end())
+    {
+        GraphAsset.SetStageImpl("TemporalAA", "TAAPass");
+        GraphAsset.Stages["TemporalAA"].PosX = 1880.0f;
+        GraphAsset.Stages["TemporalAA"].PosY = 200.0f;
+        auto ItPP = GraphAsset.Stages.find("PostProcess");
+        if (ItPP != GraphAsset.Stages.end() && ItPP->second.PosX < 2100.0f)
+        {
+            ItPP->second.PosX = 2140.0f;
+        }
+    }
 
     bInitialized = true;
     return true;
@@ -48,6 +60,7 @@ void FRenderPipeline::ResetHistoryResources()
     ReSTIRGIPass.ResetHistoryResources();
     SVGFDenoiserPass.ResetHistoryResources();
     ReLAXDenoiserPass.ResetHistoryResources();
+    TAAPass.ResetHistoryResources();
     for (uint32 i = 0; i < 2; ++i)
     {
         CompositeHistory[i].reset();
@@ -93,6 +106,7 @@ void FRenderPipeline::Shutdown()
     ResetHistoryResources();
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
+    TAAPass.Shutdown();
     ParticleAndBillboardPass.Shutdown();
     TranslucencyPass.Shutdown();
     SkyAndCloudPass.Shutdown();
@@ -144,6 +158,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("SkyAndCloud",          LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",         LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  "TranslucencyPass",             { "TranslucencyPass" });
     AddStage("ParticleAndBillboard", LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
+    AddStage("TemporalAA",           LOCTEXT("Stage_TemporalAA", "时域抗锯齿阶段"),       true,  "TAAPass",                      { "TAAPass" });
     AddStage("PostProcess",          LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  "ToneMappingPass",              { "ToneMappingPass" });
 }
 
@@ -163,7 +178,8 @@ void FRenderPipeline::ResetDefaultGraph()
         { "SkyAndCloud",          { "SkyAndCloudPass",              1620.0f, 140.0f } },
         { "Translucency",         { "TranslucencyPass",             1620.0f, 290.0f } },
         { "ParticleAndBillboard", { "ParticleAndBillboardPass",     1620.0f, 440.0f } },
-        { "PostProcess",          { "ToneMappingPass",              1880.0f, 200.0f } }
+        { "TemporalAA",           { "TAAPass",                      1880.0f, 200.0f } },
+        { "PostProcess",          { "ToneMappingPass",              2140.0f, 200.0f } }
     });
 }
 
@@ -197,6 +213,7 @@ const FRenderPass* FRenderPipeline::GetPassByTypeName(const FString& StageId, co
     if (TypeName == "SkyAndCloudPass")               return &SkyAndCloudPass;
     if (TypeName == "TranslucencyPass")              return &TranslucencyPass;
     if (TypeName == "ParticleAndBillboardPass")      return &ParticleAndBillboardPass;
+    if (TypeName == "TAAPass")                       return &TAAPass;
     if (TypeName == "ToneMappingPass")               return &ToneMapPass;
 
     const auto It = NullPasses.find(StageId);
@@ -243,6 +260,7 @@ void FRenderPipeline::BuildFrame(
     const FString SkyImpl     = GetSnapImpl("SkyAndCloud", "SkyAndCloudPass");
     const FString TransImpl   = GetSnapImpl("Translucency", "TranslucencyPass");
     const FString PartImpl    = GetSnapImpl("ParticleAndBillboard", "ParticleAndBillboardPass");
+    const FString TAAImpl     = GetSnapImpl("TemporalAA", "TAAPass");
     const FString PPImpl      = GetSnapImpl("PostProcess", "ToneMappingPass");
 
     const bool bUseSkinning    = (SkinImpl == "SkeletalSkinningPass");
@@ -254,6 +272,7 @@ void FRenderPipeline::BuildFrame(
     const bool bUseSkyCloud    = (SkyImpl == "SkyAndCloudPass");
     const bool bUseTranslucency= (TransImpl == "TranslucencyPass");
     const bool bUseParticles   = (PartImpl == "ParticleAndBillboardPass");
+    const bool bUseTAA         = (TAAImpl == "TAAPass");
     const bool bUseToneMap     = (PPImpl == "ToneMappingPass");
 
     EGIBlendMode GIMode = EGIBlendMode::Off;
@@ -278,7 +297,7 @@ void FRenderPipeline::BuildFrame(
     FRDGTextureHandle HiZHandle;
     FGBufferTargets GBuffer = bUseGPUDriven
         ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View, &HiZHandle, FrameIndex, &Scene)
-        : ForwardVisPass.AddToRDG(Builder, Scene, View);
+        : ForwardVisPass.AddToRDG(Builder, Scene, View, FrameIndex);
 
     if (bUseSkinning)
     {
@@ -382,6 +401,13 @@ void FRenderPipeline::BuildFrame(
         ParticleAndBillboardPass.AddToRDG(Builder, FinalHDR, GBuffer.SceneDepth, Scene, View, FrameIndex);
     }
 
+    FRDGTextureHandle TAAHDR;
+    if (bUseTAA)
+    {
+        TAAHDR = TAAPass.AddToRDG(Builder, FinalHDR, GBuffer, View, FrameIndex);
+        FinalHDR = TAAHDR;
+    }
+
     // Pin inspection routing (when user clicks an output pin in the Render Graph Editor)
     if (!InspectPinName.empty())
     {
@@ -401,6 +427,11 @@ void FRenderPipeline::BuildFrame(
         {
             Src = GBuffer.SceneDepth;
             Mode = EPinInspectMode::SceneDepth;
+        }
+        else if (InspectPinName == "MotionVector")
+        {
+            Src = GBuffer.MotionVector;
+            Mode = EPinInspectMode::MotionVector;
         }
         else if (InspectPinName == "HiZPyramid" && HiZHandle.IsValid())
         {
@@ -450,6 +481,11 @@ void FRenderPipeline::BuildFrame(
         else if (InspectPinName == "TranslucentHDR" || InspectPinName == "ParticleHDR")
         {
             Src = FinalHDR;
+            Mode = EPinInspectMode::HDRACES;
+        }
+        else if (InspectPinName == "TemporalAAHDR")
+        {
+            Src = TAAHDR.IsValid() ? TAAHDR : FinalHDR;
             Mode = EPinInspectMode::HDRACES;
         }
 
@@ -614,6 +650,12 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
                     RHI.GetPassGpuTimeMs("Particle_Simulate") +
                     RHI.GetPassGpuTimeMs("Particle_RenderBillboards") +
                     RHI.GetPassGpuTimeMs("Billboard_Render");
+            }
+            else if (S.ImplTypeName == "TAAPass")
+            {
+                S.GpuTimeMs =
+                    RHI.GetPassGpuTimeMs("TAA_Resolve") +
+                    RHI.GetPassGpuTimeMs("TAA_RCAS");
             }
             else if (S.ImplTypeName == "ToneMappingPass")
             {

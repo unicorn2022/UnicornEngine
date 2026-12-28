@@ -55,6 +55,7 @@ namespace
         if (StageId == "SkyAndCloud")         return IM_COL32(58, 128, 198, 255);
         if (StageId == "Translucency")        return IM_COL32(52, 168, 178, 255);
         if (StageId == "ParticleAndBillboard")return IM_COL32(192, 118, 52, 255);
+        if (StageId == "TemporalAA")          return IM_COL32(84, 154, 198, 255);
         if (StageId == "PostProcess")         return IM_COL32(118, 74, 158, 255);
         return IM_COL32(62, 122, 108, 255);
     }
@@ -64,6 +65,7 @@ namespace
         if (PinName == "GBufferA")      return EPinInspectMode::Albedo;
         if (PinName == "GBufferB")      return EPinInspectMode::WorldNormal;
         if (PinName == "SceneDepth")    return EPinInspectMode::SceneDepth;
+        if (PinName == "MotionVector")  return EPinInspectMode::MotionVector;
         if (PinName == "HiZPyramid")    return EPinInspectMode::HiZPyramid;
         if (PinName == "ShadowAtlas")    return EPinInspectMode::ShadowAtlas;
         if (PinName == "SceneColorHDR")  return EPinInspectMode::HDRACES;
@@ -75,6 +77,7 @@ namespace
         if (PinName == "SkyAndCloudHDR") return EPinInspectMode::HDRACES;
         if (PinName == "TranslucentHDR") return EPinInspectMode::HDRACES;
         if (PinName == "ParticleHDR")    return EPinInspectMode::HDRACES;
+        if (PinName == "TemporalAAHDR")  return EPinInspectMode::HDRACES;
         return EPinInspectMode::RawPassthrough;
     }
 
@@ -82,11 +85,12 @@ namespace
     {
         return PinName == "GBufferA" || PinName == "GBufferB" ||
                PinName == "SceneDepth" || PinName == "HiZPyramid" ||
-               PinName == "ShadowAtlas" || PinName == "SceneColorHDR" ||
+               PinName == "MotionVector" || PinName == "ShadowAtlas" || PinName == "SceneColorHDR" ||
                PinName == "SSGIIrradiance" || PinName == "DDGIIrradiance" ||
                PinName == "GIIrradiance" || PinName == "DDGIAtlas" ||
                PinName == "CompositeHDR" || PinName == "SkyAndCloudHDR" ||
-               PinName == "TranslucentHDR" || PinName == "ParticleHDR";
+               PinName == "TranslucentHDR" || PinName == "ParticleHDR" ||
+               PinName == "TemporalAAHDR";
     }
 
     void DrawDashedRect(ImDrawList* DL, ImVec2 P0, ImVec2 P1, ImU32 Color, float Rounding, float Thickness, float DashLen = 7.0f)
@@ -324,7 +328,9 @@ void SRenderGraphEditor::Draw(
         { "LightingComposite",  "SkyAndCloud",          false },
         { "SkyAndCloud",        "Translucency",         false },
         { "Translucency",       "ParticleAndBillboard", false },
-        { "ParticleAndBillboard","PostProcess",         false },
+        { "ParticleAndBillboard","TemporalAA",          false },
+        { "TemporalAA",          "PostProcess",         false },
+        { "Visibility",          "TemporalAA",          true  },
         { "DeferredLighting",   "Translucency",         true  },
         { "GIDenoiser",         "Translucency",         true  },
         { "DeferredLighting",   "ParticleAndBillboard", true  }

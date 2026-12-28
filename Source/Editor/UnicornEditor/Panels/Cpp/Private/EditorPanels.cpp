@@ -220,7 +220,7 @@ bool SViewportPanel::DrawAndInteractGizmo(
     if (Node.Type == ESceneNodeType::PointLight)
     {
         ImVec2 LightPt;
-        if (ProjectWorldToScreen(Origin, View.ViewProjMatrix, ImgPos, ImgSize, LightPt))
+        if (ProjectWorldToScreen(Origin, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, LightPt))
         {
             const ImU32 LightCol = IM_COL32(
                 static_cast<int>(std::clamp(Node.LightColor.X, 0.0f, 1.0f) * 255.0f),
@@ -239,8 +239,8 @@ bool SViewportPanel::DrawAndInteractGizmo(
             ImVec2 S0, S1;
             const FVector P0 = Origin + FVector(std::cos(A0) * Node.LightRadius, std::sin(A0) * Node.LightRadius, 0.0f);
             const FVector P1 = Origin + FVector(std::cos(A1) * Node.LightRadius, std::sin(A1) * Node.LightRadius, 0.0f);
-            if (ProjectWorldToScreen(P0, View.ViewProjMatrix, ImgPos, ImgSize, S0) &&
-                ProjectWorldToScreen(P1, View.ViewProjMatrix, ImgPos, ImgSize, S1))
+            if (ProjectWorldToScreen(P0, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, S0) &&
+                ProjectWorldToScreen(P1, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, S1))
             {
                 DL->AddLine(S0, S1, IM_COL32(255, 210, 110, 95), 1.2f);
             }
@@ -250,8 +250,8 @@ bool SViewportPanel::DrawAndInteractGizmo(
     {
         const FVector Fwd = Node.WorldMatrix.TransformVector(FVector::ForwardVector()).GetSafeNormal();
         ImVec2 S0, S1;
-        if (ProjectWorldToScreen(Origin, View.ViewProjMatrix, ImgPos, ImgSize, S0) &&
-            ProjectWorldToScreen(Origin + Fwd * (GizmoLen * 1.4f), View.ViewProjMatrix, ImgPos, ImgSize, S1))
+        if (ProjectWorldToScreen(Origin, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, S0) &&
+            ProjectWorldToScreen(Origin + Fwd * (GizmoLen * 1.4f), View.ViewProjMatrixUnjittered, ImgPos, ImgSize, S1))
         {
             DL->AddLine(S0, S1, IM_COL32(255, 235, 110, 220), 2.5f);
             DL->AddCircleFilled(S1, 5.0f, IM_COL32(255, 235, 110, 255));
@@ -275,8 +275,8 @@ bool SViewportPanel::DrawAndInteractGizmo(
         for (int i = 0; i < 12; ++i)
         {
             ImVec2 P0, P1;
-            if (ProjectWorldToScreen(C[E[i][0]], View.ViewProjMatrix, ImgPos, ImgSize, P0) &&
-                ProjectWorldToScreen(C[E[i][1]], View.ViewProjMatrix, ImgPos, ImgSize, P1))
+            if (ProjectWorldToScreen(C[E[i][0]], View.ViewProjMatrixUnjittered, ImgPos, ImgSize, P0) &&
+                ProjectWorldToScreen(C[E[i][1]], View.ViewProjMatrixUnjittered, ImgPos, ImgSize, P1))
             {
                 DL->AddLine(P0, P1, IM_COL32(255, 165, 92, 165), 1.3f);
             }
@@ -285,7 +285,7 @@ bool SViewportPanel::DrawAndInteractGizmo(
     else if (Node.Type == ESceneNodeType::Billboard)
     {
         ImVec2 BBPt;
-        if (ProjectWorldToScreen(Origin, View.ViewProjMatrix, ImgPos, ImgSize, BBPt))
+        if (ProjectWorldToScreen(Origin, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, BBPt))
         {
             constexpr float R = 13.0f;
             ImVec2 Pts[4] = {
@@ -308,8 +308,8 @@ bool SViewportPanel::DrawAndInteractGizmo(
         for (int i = 0; i < 12; ++i)
         {
             ImVec2 P0, P1;
-            if (ProjectWorldToScreen(BoxWorld.TransformPosition(LocalC[E[i][0]]), View.ViewProjMatrix, ImgPos, ImgSize, P0) &&
-                ProjectWorldToScreen(BoxWorld.TransformPosition(LocalC[E[i][1]]), View.ViewProjMatrix, ImgPos, ImgSize, P1))
+            if (ProjectWorldToScreen(BoxWorld.TransformPosition(LocalC[E[i][0]]), View.ViewProjMatrixUnjittered, ImgPos, ImgSize, P0) &&
+                ProjectWorldToScreen(BoxWorld.TransformPosition(LocalC[E[i][1]]), View.ViewProjMatrixUnjittered, ImgPos, ImgSize, P1))
             {
                 DL->AddLine(P0, P1, IM_COL32(226, 128, 210, 175), 1.4f);
             }
@@ -317,7 +317,7 @@ bool SViewportPanel::DrawAndInteractGizmo(
     }
 
     ImVec2 OriginScr;
-    if (!ProjectWorldToScreen(Origin, View.ViewProjMatrix, ImgPos, ImgSize, OriginScr))
+    if (!ProjectWorldToScreen(Origin, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, OriginScr))
     {
         DL->PopClipRect();
         return ActiveAxis != EGizmoAxis::None;
@@ -364,10 +364,10 @@ bool SViewportPanel::DrawAndInteractGizmo(
                     for (int p = 0; p < 3; ++p)
                     {
                         ImVec2 Q0, Q1, Q2, Q3;
-                        if (ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P0, View.ViewProjMatrix, ImgPos, ImgSize, Q0) &&
-                            ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P0, View.ViewProjMatrix, ImgPos, ImgSize, Q1) &&
-                            ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P1, View.ViewProjMatrix, ImgPos, ImgSize, Q2) &&
-                            ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P1, View.ViewProjMatrix, ImgPos, ImgSize, Q3) &&
+                        if (ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P0, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Q0) &&
+                            ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P0, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Q1) &&
+                            ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P1, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Q2) &&
+                            ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P1, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Q3) &&
                             PointInQuad(MousePos, Q0, Q1, Q2, Q3))
                         {
                             HoveredAxis = PlaneAxes[p];
@@ -381,7 +381,7 @@ bool SViewportPanel::DrawAndInteractGizmo(
                     for (int a = 0; a < 3; ++a)
                     {
                         ImVec2 Tip;
-                        if (ProjectWorldToScreen(Origin + Axes[a] * GizmoLen, View.ViewProjMatrix, ImgPos, ImgSize, Tip))
+                        if (ProjectWorldToScreen(Origin + Axes[a] * GizmoLen, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Tip))
                         {
                             const float D = DistancePointToSegment(MousePos, OriginScr, Tip);
                             if (D < BestDist)
@@ -407,8 +407,8 @@ bool SViewportPanel::DrawAndInteractGizmo(
                         const float A0 = (static_cast<float>(s) / Segs) * 2.0f * UNICORN_PI;
                         const float A1 = (static_cast<float>(s + 1) / Segs) * 2.0f * UNICORN_PI;
                         ImVec2 P0, P1;
-                        if (ProjectWorldToScreen(Origin + (U * std::cos(A0) + V * std::sin(A0)) * RingR, View.ViewProjMatrix, ImgPos, ImgSize, P0) &&
-                            ProjectWorldToScreen(Origin + (U * std::cos(A1) + V * std::sin(A1)) * RingR, View.ViewProjMatrix, ImgPos, ImgSize, P1))
+                        if (ProjectWorldToScreen(Origin + (U * std::cos(A0) + V * std::sin(A0)) * RingR, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, P0) &&
+                            ProjectWorldToScreen(Origin + (U * std::cos(A1) + V * std::sin(A1)) * RingR, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, P1))
                         {
                             const float D = DistancePointToSegment(MousePos, P0, P1);
                             if (D < BestDist)
@@ -431,7 +431,7 @@ bool SViewportPanel::DrawAndInteractGizmo(
                 DragStartScreenY = MousePos.y;
 
                 FVector RayO, RayD;
-                ScreenToWorldRay(MousePos, ImgPos, ImgSize, View.InvViewProjMatrix, RayO, RayD);
+                ScreenToWorldRay(MousePos, ImgPos, ImgSize, View.InvViewProjMatrixUnjittered, RayO, RayD);
                 if (GizmoMode == EGizmoMode::Translate)
                 {
                     if (ActiveAxis == EGizmoAxis::X || ActiveAxis == EGizmoAxis::Y || ActiveAxis == EGizmoAxis::Z)
@@ -470,7 +470,7 @@ bool SViewportPanel::DrawAndInteractGizmo(
         else
         {
             FVector RayO, RayD;
-            ScreenToWorldRay(MousePos, ImgPos, ImgSize, View.InvViewProjMatrix, RayO, RayD);
+            ScreenToWorldRay(MousePos, ImgPos, ImgSize, View.InvViewProjMatrixUnjittered, RayO, RayD);
             const FMatrix ParentInv = World.GetParentWorldMatrix(Node.Id).Inverted();
 
             if (GizmoMode == EGizmoMode::Translate)
@@ -529,7 +529,7 @@ bool SViewportPanel::DrawAndInteractGizmo(
                     const int Idx = (ActiveAxis == EGizmoAxis::X) ? 0 : (ActiveAxis == EGizmoAxis::Y ? 1 : 2);
                     ImVec2 Tip;
                     float Factor = 1.0f;
-                    if (ProjectWorldToScreen(Origin + Axes[Idx] * GizmoLen, View.ViewProjMatrix, ImgPos, ImgSize, Tip))
+                    if (ProjectWorldToScreen(Origin + Axes[Idx] * GizmoLen, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Tip))
                     {
                         const float Ax = Tip.x - OriginScr.x;
                         const float Ay = Tip.y - OriginScr.y;
@@ -564,10 +564,10 @@ bool SViewportPanel::DrawAndInteractGizmo(
             for (int p = 0; p < 3; ++p)
             {
                 ImVec2 Q0, Q1, Q2, Q3;
-                if (ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P0, View.ViewProjMatrix, ImgPos, ImgSize, Q0) &&
-                    ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P0, View.ViewProjMatrix, ImgPos, ImgSize, Q1) &&
-                    ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P1, View.ViewProjMatrix, ImgPos, ImgSize, Q2) &&
-                    ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P1, View.ViewProjMatrix, ImgPos, ImgSize, Q3))
+                if (ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P0, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Q0) &&
+                    ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P0, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Q1) &&
+                    ProjectWorldToScreen(Origin + Axes[PA[p]] * P1 + Axes[PB[p]] * P1, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Q2) &&
+                    ProjectWorldToScreen(Origin + Axes[PA[p]] * P0 + Axes[PB[p]] * P1, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Q3))
                 {
                     const bool bLit = (LitAxis == PlaneAxes[p]);
                     DL->AddQuadFilled(Q0, Q1, Q2, Q3, bLit ? IM_COL32(255, 235, 75, 130) : PlaneCols[p]);
@@ -580,7 +580,7 @@ bool SViewportPanel::DrawAndInteractGizmo(
         for (int a = 0; a < 3; ++a)
         {
             ImVec2 Tip;
-            if (!ProjectWorldToScreen(Origin + Axes[a] * GizmoLen, View.ViewProjMatrix, ImgPos, ImgSize, Tip)) continue;
+            if (!ProjectWorldToScreen(Origin + Axes[a] * GizmoLen, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, Tip)) continue;
             const bool bLit = (LitAxis == SingleAxes[a]);
             const ImU32 Col = bLit ? HighlightCol : BaseColors[a];
             DL->AddLine(OriginScr, Tip, Col, bLit ? 4.2f : 3.0f);
@@ -630,8 +630,8 @@ bool SViewportPanel::DrawAndInteractGizmo(
                 const float A0 = (static_cast<float>(s) / Segs) * 2.0f * UNICORN_PI;
                 const float A1 = (static_cast<float>(s + 1) / Segs) * 2.0f * UNICORN_PI;
                 ImVec2 P0, P1;
-                if (ProjectWorldToScreen(Origin + (U * std::cos(A0) + V * std::sin(A0)) * RingR, View.ViewProjMatrix, ImgPos, ImgSize, P0) &&
-                    ProjectWorldToScreen(Origin + (U * std::cos(A1) + V * std::sin(A1)) * RingR, View.ViewProjMatrix, ImgPos, ImgSize, P1))
+                if (ProjectWorldToScreen(Origin + (U * std::cos(A0) + V * std::sin(A0)) * RingR, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, P0) &&
+                    ProjectWorldToScreen(Origin + (U * std::cos(A1) + V * std::sin(A1)) * RingR, View.ViewProjMatrixUnjittered, ImgPos, ImgSize, P1))
                 {
                     DL->AddLine(P0, P1, Col, bLit ? 3.5f : 2.2f);
                 }
@@ -1314,6 +1314,10 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
 
         if (ImGui::CollapsingHeader(LOCTEXT("Details_PostProcess", "后处理与曝光").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
         {
+            const FString ActiveTAA = Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "NullRenderPass");
+            ImGui::TextDisabled("TAA 阶段: %s", ActiveTAA.c_str());
+            ImGui::SliderFloat("TAA 历史权重", &Pipeline.TAAPass.HistoryWeight, 0.0f, 0.98f);
+            ImGui::SliderFloat("TAA RCAS 锐化", &Pipeline.TAAPass.Sharpness, 0.0f, 1.0f);
             float Exp = Pipeline.GetExposure();
             if (ImGui::SliderFloat("曝光度 (Exposure)", &Exp, 0.2f, 4.0f))
             {

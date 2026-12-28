@@ -59,6 +59,8 @@ struct FSceneNode
 
     FTransformComponent Transform;
     FMatrix WorldMatrix = FMatrix::Identity();
+    FMatrix PrevWorldMatrix = FMatrix::Identity();
+    bool bHasPrevWorldMatrix = false;
 
     // Light payload (DirectionalLight / PointLight)
     FVector LightColor = FVector(1.0f, 0.96f, 0.88f);
@@ -155,8 +157,9 @@ public:
 
     void Tick(float DeltaSec, float TimeSec);
     void ResetCameraToDefault();
+    void ApplyCameraPreset(int32 PresetIndex);
     void SyncCameraToNode();
-    FSceneView BuildSceneView(const FIntPoint& ViewportSize, float TimeSec);
+    FSceneView BuildSceneView(const FIntPoint& ViewportSize, float TimeSec, bool bEnableJitter = false);
 
     // Scene Graph node API
     FSceneNode* FindNode(uint64 NodeId);
@@ -177,7 +180,7 @@ public:
     bool ReparentNode(uint64 NodeId, uint64 NewParentId);
     bool IsDescendantOf(uint64 CandidateId, uint64 AncestorId) const;
     FMatrix GetParentWorldMatrix(uint64 NodeId) const;
-    void UpdateSceneGraphAndSyncScene(float TimeSec);
+    void UpdateSceneGraphAndSyncScene(float TimeSec, bool bAdvancePrevTransforms = true);
 
     // Deep-copy scene state (nodes/proxies/lights/camera) for zero-pollution Play-In-Editor
     TSharedPtr<UWorld> CloneForPIE() const;
@@ -220,11 +223,15 @@ public:
 private:
     void BuildDefaultSceneGraph();
     void BakeDefaultLightTrack(FSceneNode& Node, uint32 Index, uint32 Total);
-    void UpdateNodeWorldRecursive(uint64 NodeId, const FMatrix& ParentWorld, float TimeSec);
+    void UpdateNodeWorldRecursive(uint64 NodeId, const FMatrix& ParentWorld, float TimeSec, bool bAdvancePrevTransforms);
     void DetachFromParent(FSceneNode& Node);
     void DeleteSubtreeRecursive(uint64 NodeId);
 
     FMatrix PrevViewProj = FMatrix::Identity();
+    FMatrix PrevViewProjUnjittered = FMatrix::Identity();
+    FVector2D PrevJitterOffset{ 0.0f, 0.0f };
+    float PrevTimeSeconds = 0.0f;
+    uint32 JitterIndex = 0;
     bool bHasPrevViewProj = false;
     uint32 UserLightCounter = 1;
     uint32 UserEffectCounter = 1;

@@ -1,6 +1,7 @@
 // ============================================================================
 // Wind-Animated Foliage / Vegetation G-Buffer Shader
 // ============================================================================
+#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 
 struct FVegetationPC
@@ -8,7 +9,7 @@ struct FVegetationPC
     float4x4 MVP;
     float4 BaseColorAndTime;
     float4 TipColorAndWindS;
-    float4 WindParams; // x = WindSpeed, y = Roughness, z = InstancePhase
+    float4 WindParams; // x = WindSpeed, y = Roughness, z = InstancePhase, w = packed (DrawBufIdx << 16) | ClusterIdx
 };
 
 [[vk::push_constant]]
@@ -23,9 +24,11 @@ struct FVSInput
 
 struct FVSOutput
 {
-    float4 Position    : SV_POSITION;
-    float3 WorldNormal : TEXCOORD0;
-    float  Weight      : TEXCOORD1;
+    float4 Position      : SV_POSITION;
+    [[vk::location(0)]] float3 WorldNormal   : TEXCOORD0;
+    [[vk::location(1)]] float  Weight        : TEXCOORD1;
+    [[vk::location(2)]] float4 CurrClipUnjit : TEXCOORD2;
+    [[vk::location(3)]] float4 PrevClipUnjit : TEXCOORD3;
 };
 
 struct FGBufferOutput
@@ -36,20 +39,52 @@ struct FGBufferOutput
     float2 MotionVector : SV_TARGET3;
 };
 
+float4x4 LoadMat4RO(ByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
+float3 ComputeWindDisplaced(float3 BasePos, float WeightUV, float TimeSec, out float OutSwayX, out float OutSwayY)
+{
+    float T = TimeSec * PC.WindParams.x + PC.WindParams.z;
+    float W = WeightUV * WeightUV;
+    OutSwayX = (sin(T + BasePos.y * 0.03) * 0.75 + sin(T * 2.7 + BasePos.x * 0.08) * 0.25) * PC.TipColorAndWindS.w * W;
+    OutSwayY = cos(T * 0.85 + BasePos.x * 0.03) * PC.TipColorAndWindS.w * 0.45 * W;
+    return BasePos + float3(OutSwayX, OutSwayY, 0.0);
+}
+
 FVSOutput MainVS(FVSInput Input)
 {
     FVSOutput Out;
-    float T = PC.BaseColorAndTime.w * PC.WindParams.x + PC.WindParams.z;
-    float W = Input.UV.y * Input.UV.y;
+    float SwayX = 0.0, SwayY = 0.0;
+    float3 Displaced = ComputeWindDisplaced(Input.Position, Input.UV.y, PC.BaseColorAndTime.w, SwayX, SwayY);
 
-    // Primary wind gust + high-frequency tip flutter
-    float SwayX = (sin(T + Input.Position.y * 0.03) * 0.75 + sin(T * 2.7 + Input.Position.x * 0.08) * 0.25) * PC.TipColorAndWindS.w * W;
-    float SwayY = cos(T * 0.85 + Input.Position.x * 0.03) * PC.TipColorAndWindS.w * 0.45 * W;
-    float3 Displaced = Input.Position + float3(SwayX, SwayY, 0.0);
+    uint PackedDraw = asuint(PC.WindParams.w);
+    uint DrawBufIdx = PackedDraw >> 16u;
+    uint ClusterIdx = PackedDraw & 0xFFFFu;
+    ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
+    uint BaseOff = ClusterIdx * 144u;
+    float4x4 CurrMVPUnjit = LoadMat4RO(MatBuf, BaseOff);
+    float4x4 PrevMVPUnjit = LoadMat4RO(MatBuf, BaseOff + 64u);
+    float PrevTime = asfloat(MatBuf.Load(BaseOff + 128u));
 
-    Out.Position    = mul(PC.MVP, float4(Displaced, 1.0));
-    Out.WorldNormal = normalize(Input.Normal + float3(SwayX * 0.015, SwayY * 0.015, 0.0));
-    Out.Weight      = Input.UV.y;
+    float PrevSwayX = 0.0, PrevSwayY = 0.0;
+    float3 PrevDisplaced = ComputeWindDisplaced(Input.Position, Input.UV.y, PrevTime, PrevSwayX, PrevSwayY);
+
+    Out.Position      = mul(PC.MVP, float4(Displaced, 1.0));
+    Out.CurrClipUnjit = mul(CurrMVPUnjit, float4(Displaced, 1.0));
+    Out.PrevClipUnjit = mul(PrevMVPUnjit, float4(PrevDisplaced, 1.0));
+    Out.WorldNormal   = normalize(Input.Normal + float3(SwayX * 0.015, SwayY * 0.015, 0.0));
+    Out.Weight        = Input.UV.y;
     return Out;
 }
 
@@ -60,9 +95,12 @@ FGBufferOutput MainPS(FVSOutput Input)
     float3 Albedo = lerp(PC.BaseColorAndTime.rgb, PC.TipColorAndWindS.rgb, saturate(Input.Weight));
     Albedo *= (0.88 + 0.25 * Input.Weight);
 
+    float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
+    float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
+
     Out.GBufferA = float4(Albedo, 0.0);
     Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.WindParams.y, 0.45);
     Out.GBufferC = float4(0.0, 0.0, 0.0, lerp(0.65, 1.0, Input.Weight));
-    Out.MotionVector = float2(0.0, 0.0);
+    Out.MotionVector = CurrUV - PrevUV;
     return Out;
 }

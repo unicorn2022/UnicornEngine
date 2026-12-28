@@ -97,6 +97,40 @@ int main()
         UNICORN_LOG(LogCore, Display, "[PASS] FLocalizationManager 中英文热切换与回退测试");
     }
 
+    // 5. Test Halton(2,3) jitter bounds and projection NDC offset
+    {
+        auto Halton = [](uint32 Index, uint32 Base) -> float
+        {
+            float F = 1.0f, R = 0.0f;
+            while (Index > 0u)
+            {
+                F /= static_cast<float>(Base);
+                R += F * static_cast<float>(Index % Base);
+                Index /= Base;
+            }
+            return R;
+        };
+
+        const float W = 1280.0f, H = 720.0f;
+        const FMatrix View = FMatrix::LookAtLH(FVector(0, 0, 0), FVector(100, 0, 0), FVector::UpVector());
+        const FMatrix BaseProj = FMatrix::PerspectiveReversedZ(DegreesToRadians(52.0f), W / H, 10.0f);
+        for (uint32 i = 1; i <= 16; ++i)
+        {
+            const float Jx = (2.0f * (Halton(i, 2u) - 0.5f)) / W;
+            const float Jy = (2.0f * (Halton(i, 3u) - 0.5f)) / H;
+            check(std::fabs(Jx) <= (1.0f / W) + 1e-6f);
+            check(std::fabs(Jy) <= (1.0f / H) + 1e-6f);
+
+            FMatrix JProj = BaseProj;
+            JProj.M[2][0] += Jx;
+            JProj.M[2][1] += Jy;
+            const FVector4 Clip = (JProj * View).TransformFVector4(FVector4(100.0f, 0.0f, 0.0f, 1.0f));
+            checkf(ApproxEq(Clip.X / Clip.W, Jx, 1e-5f), "Expected jitter NdcX=%f, got %f", Jx, Clip.X / Clip.W);
+            checkf(ApproxEq(Clip.Y / Clip.W, Jy, 1e-5f), "Expected jitter NdcY=%f, got %f", Jy, Clip.Y / Clip.W);
+        }
+        UNICORN_LOG(LogCore, Display, "[PASS] Halton(2,3) 相机抖动范围与投影 NDC 偏移测试");
+    }
+
     UNICORN_LOG(LogCore, Display, "CoreTests 全部通过！");
     return 0;
 }

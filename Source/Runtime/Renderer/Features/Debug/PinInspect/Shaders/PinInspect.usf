@@ -78,6 +78,11 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     }
     case 8u: // HDR preview (ACES)
         return float4(ACESFilm(Val.rgb * PC.Exposure), 1.0);
+    case 9u: // Motion Vector (screen-space delta UV)
+    {
+        float2 mv = Val.xy * 40.0;
+        return float4(abs(mv.x), abs(mv.y), saturate(length(mv)), 1.0);
+    }
     case 0u: // Raw / Passthrough
     default:
         return float4(Val.rgb, 1.0);

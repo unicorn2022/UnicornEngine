@@ -1,4 +1,5 @@
 #include "Engine.h"
+#include "AssetImporter.h"
 #include "HAL/TaskGraph.h"
 #include "Localization/LocalizationManager.h"
 #include "ShaderCompiler.h"
@@ -296,6 +297,24 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         else
             Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "SVGFDenoiserPass");
     }
+    if (!InitParams.TAAOverride.empty())
+    {
+        if (InitParams.TAAOverride == "off")
+            Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", "NullRenderPass");
+        else
+            Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", "TAAPass");
+    }
+
+    if (InitParams.CameraPreset >= 0)
+    {
+        ActiveWorld->ApplyCameraPreset(InitParams.CameraPreset);
+        ActiveWorld->UpdateSceneGraphAndSyncScene(0.0f, /*bAdvancePrevTransforms=*/false);
+    }
+
+    if (!InitParams.DumpFramePath.empty() && InitParams.SmokeFrames == 0)
+    {
+        InitParams.SmokeFrames = 24;
+    }
 
     if (InitParams.PointShadowCount > 0)
     {
@@ -352,9 +371,15 @@ int32 UEngine::Run(const FEngineInitParams& Params)
             continue;
         }
 
+        const bool bDeterministicStep = !InitParams.DumpFramePath.empty();
+        const float FixedDt = 1.0f / 60.0f;
         const auto Now = std::chrono::steady_clock::now();
-        const float TimeSec = std::chrono::duration<float>(Now - StartTime).count();
-        const float DeltaSec = std::min(0.1f, std::chrono::duration<float>(Now - LastFrameTime).count());
+        const float TimeSec = bDeterministicStep
+            ? (static_cast<float>(FrameIndex) * FixedDt)
+            : std::chrono::duration<float>(Now - StartTime).count();
+        const float DeltaSec = bDeterministicStep
+            ? FixedDt
+            : std::min(0.1f, std::chrono::duration<float>(Now - LastFrameTime).count());
         LastFrameTime = Now;
 
         TickAndRenderFrame(DeltaSec, TimeSec, FrameIndex++);
@@ -370,6 +395,32 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     VulkanRHI.FlushRHIThread();
     VulkanRHI.WaitIdle();
     const float ShutdownMs = std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - ShutdownStart).count();
+
+    if (!InitParams.DumpFramePath.empty())
+    {
+        FRHITextureRef Target = GetDumpFrameTarget();
+        TArray<uint8> RGBA8;
+        bool bSaved = false;
+        if (Target && VulkanRHI.ReadbackTexture2D(Target, RGBA8, ERHIAccess::SRVGraphics))
+        {
+            bSaved = FTextureImporter::SavePNG(
+                InitParams.DumpFramePath,
+                Target->GetDesc().Width,
+                Target->GetDesc().Height,
+                RGBA8.data());
+        }
+        if (bSaved)
+        {
+            UNICORN_LOG(LogTemp, Display, "已导出回归截图: %s (%ux%u)",
+                InitParams.DumpFramePath.c_str(),
+                Target->GetDesc().Width,
+                Target->GetDesc().Height);
+        }
+        else
+        {
+            UNICORN_LOG(LogTemp, Error, "导出回归截图失败: %s", InitParams.DumpFramePath.c_str());
+        }
+    }
 
     const uint32 RTIdHash = FRenderThread::Get().GetThreadIdHash();
     const uint32 RHIIdHash = VulkanRHI.GetRHIThreadIdHash();
@@ -496,6 +547,41 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
     return false;
 }
 
+EPixelFormat UGameEngine::GetPipelineOutputFormat() const
+{
+    if (!InitParams.DumpFramePath.empty())
+    {
+        return EPixelFormat::R8G8B8A8_SRGB;
+    }
+    return UEngine::GetPipelineOutputFormat();
+}
+
+bool UGameEngine::OnPostInitialize()
+{
+    if (!InitParams.DumpFramePath.empty())
+    {
+        const FIntPoint VPSize = VulkanRHI.GetViewport()->GetSize();
+        FRHITextureDesc D;
+        D.Width = static_cast<uint32>(std::max(1, VPSize.X));
+        D.Height = static_cast<uint32>(std::max(1, VPSize.Y));
+        D.Depth = 1;
+        D.MipLevels = 1;
+        D.Format = EPixelFormat::R8G8B8A8_SRGB;
+        D.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled | ETextureUsageFlags::TransferSrc;
+        D.DebugName = "Game_DumpFrameTarget";
+        DumpTarget = VulkanRHI.CreateTexture2D(D);
+        bDumpTargetInitialized = false;
+        return DumpTarget != nullptr;
+    }
+    return true;
+}
+
+void UGameEngine::OnPreShutdown()
+{
+    DumpTarget.reset();
+    bDumpTargetInitialized = false;
+}
+
 void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex)
 {
     if (!ActiveWorld) return;
@@ -510,20 +596,40 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     ActiveWorld->SyncCameraToNode();
     ActiveWorld->Tick(DeltaSec, TimeSec);
 
-    const FIntPoint VPSize = VulkanRHI.GetViewport()->GetSize();
-    const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec);
+    const bool bUseOffscreenDump = !InitParams.DumpFramePath.empty() && (DumpTarget != nullptr);
+    const FIntPoint VPSize = bUseOffscreenDump
+        ? FIntPoint(static_cast<int32>(DumpTarget->GetDesc().Width), static_cast<int32>(DumpTarget->GetDesc().Height))
+        : VulkanRHI.GetViewport()->GetSize();
+    const bool bEnableJitter = (Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass") == "TAAPass");
+    const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec, bEnableJitter);
     FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
     FrameScene.SceneBounds = ActiveWorld->SceneBounds;
 
-    ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
-        [this, FrameScene = std::move(FrameScene), View, FrameIndex](FRHICommandListImmediate& RHICmdList)
+    const FRHITextureRef FrameDumpTarget = DumpTarget;
+    const ERHIAccess PrevDumpAccess = bDumpTargetInitialized ? ERHIAccess::SRVGraphics : ERHIAccess::Unknown;
+    if (bUseOffscreenDump)
     {
-        auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
-        FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
-        FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
-        Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
+        bDumpTargetInitialized = true;
+    }
 
-        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, BackBufferHandle, EPinInspectMode::RawPassthrough, "", FrameIndex);
+    ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
+        [this, FrameScene = std::move(FrameScene), View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess](FRHICommandListImmediate& RHICmdList)
+    {
+        FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
+        FRDGTextureHandle TargetHandle;
+        if (bUseOffscreenDump)
+        {
+            TargetHandle = Builder.RegisterExternalTexture("Game_DumpFrameTarget", FrameDumpTarget, PrevDumpAccess);
+            Builder.QueueTextureExtraction(TargetHandle, ERHIAccess::SRVGraphics);
+        }
+        else
+        {
+            auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
+            TargetHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
+            Builder.QueueTextureExtraction(TargetHandle, ERHIAccess::Present);
+        }
+
+        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, "", FrameIndex);
 
         Builder.Compile();
         RHICmdList.BeginFrame(FrameIndex);
@@ -531,7 +637,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         LastCulledPasses = Builder.GetCulledPassCount();
         LastExecutedPasses = Builder.GetExecutedPassCount();
 
-        VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
+        VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/!bUseOffscreenDump);
     });
 
     FrameEndSync.Sync();

@@ -40,6 +40,7 @@ private:
     FRHIBufferRef SkinnedVertexBuffer;
     FRHIBufferRef IndexBuffer;
     FRHIBufferRef BoneBuffers[GMaxFramesInFlight];
+    FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];
     uint32 VertsPerChar = 0;
     uint32 IndicesPerChar = 0;
     bool bSkinnedBufInitialized = false;

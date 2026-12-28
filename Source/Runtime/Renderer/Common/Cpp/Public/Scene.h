@@ -121,6 +121,7 @@ enum class ESkeletalAnimClip : uint32
 struct FSkeletalMeshData
 {
     FMatrix LocalToWorld = FMatrix::Identity();
+    FMatrix PrevLocalToWorld = FMatrix::Identity();
     FVector BaseColor = FVector(0.76f, 0.78f, 0.84f);
     float Metallic = 0.65f;
     float Roughness = 0.32f;
@@ -131,6 +132,7 @@ struct FSkeletalMeshData
 struct FVegetationClusterData
 {
     FMatrix LocalToWorld = FMatrix::Identity();
+    FMatrix PrevLocalToWorld = FMatrix::Identity();
     FVector BaseColor = FVector(0.14f, 0.36f, 0.12f);
     FVector TipColor = FVector(0.38f, 0.68f, 0.20f);
     float WindStrength = 14.0f;
@@ -147,9 +149,16 @@ struct FSceneView
     FMatrix ViewProjMatrix = FMatrix::Identity();
     FMatrix InvViewProjMatrix = FMatrix::Identity();
     FMatrix PrevViewProjMatrix = FMatrix::Identity();
+    FMatrix ViewProjMatrixUnjittered = FMatrix::Identity();
+    FMatrix InvViewProjMatrixUnjittered = FMatrix::Identity();
+    FMatrix PrevViewProjMatrixUnjittered = FMatrix::Identity();
+    FVector2D JitterOffset{ 0.0f, 0.0f };     // Current frame NDC offset
+    FVector2D PrevJitterOffset{ 0.0f, 0.0f }; // Previous frame NDC offset
     float NearZ = 10.0f;
     float FarZ = 12000.0f;
     float TimeSeconds = 0.0f;
+    float PrevTimeSeconds = 0.0f;
+    uint32 JitterFrameIndex = 0;
 };
 
 struct FGBufferTargets

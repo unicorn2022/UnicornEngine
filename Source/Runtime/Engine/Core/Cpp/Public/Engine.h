@@ -19,6 +19,9 @@ struct FEngineInitParams
     FString LightingOverride;   // "", "standard", "clustered"
     FString GIOverride;         // "", "off", "ssgi", "ddgi", "hybrid", "restir"
     FString DenoiserOverride;   // "", "off", "svgf", "relax", "bilateral"
+    FString TAAOverride;        // "", "on", "off"
+    FString DumpFramePath;      // Optional PNG output path for visual regression
+    int32 CameraPreset = -1;    // Optional camera preset index (0..3)
     uint32 InstanceCount = 1;
     uint32 LightCount = 16;
     uint32 SmokeFrames = 0;
@@ -44,6 +47,7 @@ protected:
     virtual bool HandleEvent(const union SDL_Event& Ev);
     virtual void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) = 0;
     virtual EPixelFormat GetPipelineOutputFormat() const;
+    virtual FRHITextureRef GetDumpFrameTarget() const { return nullptr; }
     virtual void UpdateCameraInput(UWorld& World, float DeltaSec, bool bAllowWASD);
     float GetWindowDpiScale() const;
 
@@ -70,6 +74,14 @@ protected:
 class UGameEngine : public UEngine
 {
 protected:
+    bool OnPostInitialize() override;
+    void OnPreShutdown() override;
     bool HandleEvent(const union SDL_Event& Ev) override;
     void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) override;
+    EPixelFormat GetPipelineOutputFormat() const override;
+    FRHITextureRef GetDumpFrameTarget() const override { return DumpTarget; }
+
+private:
+    FRHITextureRef DumpTarget;
+    bool bDumpTargetInitialized = false;
 };

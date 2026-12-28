@@ -20,6 +20,7 @@ public:
     // Resource creation
     virtual FRHIBufferRef CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData = nullptr) = 0;
     virtual FRHITextureRef CreateTexture2D(const FRHITextureDesc& Desc, const void* InitialData = nullptr, uint64 DataSizeBytes = 0) = 0;
+    virtual bool ReadbackTexture2D(const FRHITextureRef& /*Texture*/, TArray<uint8>& /*OutRGBA8*/, ERHIAccess /*CurrentAccess*/ = ERHIAccess::SRVGraphics) { return false; }
     virtual FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) = 0;
     virtual FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) = 0;
     virtual FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) = 0;

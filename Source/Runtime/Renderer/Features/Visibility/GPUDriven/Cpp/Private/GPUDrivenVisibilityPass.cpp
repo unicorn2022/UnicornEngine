@@ -64,12 +64,15 @@ namespace
 
     struct FCameraMatricesGPU
     {
-        float ViewProj[16];
-        float PrevViewProj[16];
-        float CameraPos[3];
-        float Pad;
+        float ViewProj[16];              //   0..63  (jittered for raster/resolve barycentrics)
+        float PrevViewProj[16];          //  64..127
+        float CameraPos[3];              // 128..139
+        float Pad;                       // 140..143
+        float ViewProjUnjittered[16];    // 144..207
+        float PrevViewProjUnjittered[16];// 208..271
+        float InvViewProjUnjittered[16]; // 272..335
     };
-    static_assert(sizeof(FCameraMatricesGPU) == 144, "FCameraMatricesGPU must be 144 bytes");
+    static_assert(sizeof(FCameraMatricesGPU) == 336, "FCameraMatricesGPU must be 336 bytes");
 }
 
 FGPUDrivenVisibilityPass::FGPUDrivenVisibilityPass()
@@ -333,6 +336,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     CamData.CameraPos[0] = View.CameraPosition.X;
     CamData.CameraPos[1] = View.CameraPosition.Y;
     CamData.CameraPos[2] = View.CameraPosition.Z;
+    std::memcpy(CamData.ViewProjUnjittered, View.ViewProjMatrixUnjittered.Data(), sizeof(CamData.ViewProjUnjittered));
+    std::memcpy(CamData.PrevViewProjUnjittered, View.PrevViewProjMatrixUnjittered.Data(), sizeof(CamData.PrevViewProjUnjittered));
+    std::memcpy(CamData.InvViewProjUnjittered, View.InvViewProjMatrixUnjittered.Data(), sizeof(CamData.InvViewProjUnjittered));
 
     FRDGTextureHandle VisBuffer = Builder.CreateTexture("VisibilityBuffer",
         { W, H, 1, 1, EPixelFormat::R32_UINT, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Storage });

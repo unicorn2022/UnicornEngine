@@ -420,4 +420,5 @@ class FTextureImporter
 public:
     static TSharedPtr<UTexture2D> LoadTextureRGBA8(const FString& FilePath, bool bSRGB = true);
     static TSharedPtr<UTexture2D> CreateSolidColorTexture(uint8 R, uint8 G, uint8 B, uint8 A = 255, bool bSRGB = true);
+    static bool SavePNG(const FString& FilePath, uint32 Width, uint32 Height, const uint8* RGBA8Data);
 };

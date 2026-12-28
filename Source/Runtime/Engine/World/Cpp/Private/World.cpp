@@ -882,27 +882,97 @@ void UWorld::ResetCameraToDefault()
     Camera.MoveSpeed = PreservedMoveSpeed;
     SyncCameraToNode();
     bHasPrevViewProj = false;
+    JitterIndex = 0;
 }
 
-void UWorld::UpdateNodeWorldRecursive(uint64 NodeId, const FMatrix& ParentWorld, float TimeSec)
+void UWorld::ApplyCameraPreset(int32 PresetIndex)
+{
+    const float PreservedMoveSpeed = std::max(Camera.MoveSpeed, FCameraState::MinMoveSpeed);
+    if (bIsLargeInterior)
+    {
+        switch (PresetIndex)
+        {
+        case 0: // Atrium GI overview
+            Camera.Position = FVector(80.0f, -794.3f, 133.9f);
+            Camera.YawDeg = 90.0f;
+            Camera.PitchDeg = 4.0f;
+            Camera.FovDeg = 52.0f;
+            break;
+        case 1: // Looking up at atrium sky & volumetric clouds
+            Camera.Position = FVector(30.0f, -350.0f, 120.0f);
+            Camera.YawDeg = 90.0f;
+            Camera.PitchDeg = 38.0f;
+            Camera.FovDeg = 55.0f;
+            break;
+        case 2: // Colonnade shadows & stone floor close-up
+            Camera.Position = FVector(140.0f, 260.0f, 145.0f);
+            Camera.YawDeg = -112.0f;
+            Camera.PitchDeg = -12.0f;
+            Camera.FovDeg = 52.0f;
+            break;
+        case 3: // Dynamic effects / skeletal / crystal / vegetation
+        default:
+            Camera.Position = FVector(-120.0f, -610.0f, 95.0f);
+            Camera.YawDeg = 62.0f;
+            Camera.PitchDeg = -5.0f;
+            Camera.FovDeg = 50.0f;
+            break;
+        }
+    }
+    else
+    {
+        static constexpr float AzimuthDeg[4]   = { -150.0f, -60.0f, 30.0f, 120.0f };
+        static constexpr float ElevationDeg[4] = { 22.0f, 34.0f, 18.0f, 28.0f };
+        static constexpr float DistScale[4]    = { 1.35f, 1.55f, 1.15f, 1.40f };
+        const int32 Idx = std::clamp(PresetIndex, 0, 3);
+        const float Az = DegreesToRadians(AzimuthDeg[Idx]);
+        const float El = DegreesToRadians(ElevationDeg[Idx]);
+        const float Dist = std::max(120.0f, SceneRadius * DistScale[Idx]);
+        Camera.Position = SceneCenter + FVector(
+            std::cos(El) * std::cos(Az) * Dist,
+            std::cos(El) * std::sin(Az) * Dist,
+            std::sin(El) * Dist);
+        const FVector ToCenter = (SceneCenter - Camera.Position).GetSafeNormal();
+        Camera.YawDeg = RadiansToDegrees(std::atan2(ToCenter.Y, ToCenter.X));
+        Camera.PitchDeg = RadiansToDegrees(std::asin(std::clamp(ToCenter.Z, -0.99f, 0.99f)));
+        Camera.FovDeg = 52.0f;
+    }
+    Camera.MoveSpeed = PreservedMoveSpeed;
+    SyncCameraToNode();
+    bHasPrevViewProj = false;
+    JitterIndex = 0;
+}
+
+void UWorld::UpdateNodeWorldRecursive(uint64 NodeId, const FMatrix& ParentWorld, float TimeSec, bool bAdvancePrevTransforms)
 {
     (void)TimeSec;
     FSceneNode* Node = FindNode(NodeId);
     if (!Node) return;
 
+    if (bAdvancePrevTransforms && Node->bHasPrevWorldMatrix)
+    {
+        Node->PrevWorldMatrix = Node->WorldMatrix;
+    }
+
     Node->WorldMatrix = ParentWorld * Node->Transform.LocalMatrix();
+
+    if (!Node->bHasPrevWorldMatrix)
+    {
+        Node->PrevWorldMatrix = Node->WorldMatrix;
+        Node->bHasPrevWorldMatrix = true;
+    }
 
     for (uint64 ChildId : Node->ChildIds)
     {
-        UpdateNodeWorldRecursive(ChildId, Node->WorldMatrix, TimeSec);
+        UpdateNodeWorldRecursive(ChildId, Node->WorldMatrix, TimeSec, bAdvancePrevTransforms);
     }
 }
 
-void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
+void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec, bool bAdvancePrevTransforms)
 {
     for (FSceneNode* Root : GetRootNodes())
     {
-        UpdateNodeWorldRecursive(Root->Id, FMatrix::Identity(), TimeSec);
+        UpdateNodeWorldRecursive(Root->Id, FMatrix::Identity(), TimeSec, bAdvancePrevTransforms);
     }
 
     // Sync Camera node <-> Camera state (if user edited Camera node in Details/Gizmo)
@@ -973,7 +1043,7 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
             auto& Proxy = Scene.Primitives[static_cast<size_t>(N->PrimitiveIndex)];
             if (Proxy)
             {
-                Proxy->PrevLocalToWorld = Proxy->LocalToWorld;
+                Proxy->PrevLocalToWorld = N->PrevWorldMatrix;
                 Proxy->LocalToWorld = N->WorldMatrix;
                 Proxy->bVisible = bActive;
                 Proxy->bCastShadow = N->bCastShadow;
@@ -1052,6 +1122,7 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
         {
             FSkeletalMeshData Sk;
             Sk.LocalToWorld = N->WorldMatrix;
+            Sk.PrevLocalToWorld = N->PrevWorldMatrix;
             Sk.BaseColor = N->SkelColor;
             Sk.Metallic = std::clamp(N->SkelMetallic, 0.0f, 1.0f);
             Sk.Roughness = std::clamp(N->SkelRoughness, 0.05f, 1.0f);
@@ -1063,6 +1134,7 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec)
         {
             FVegetationClusterData V;
             V.LocalToWorld = N->WorldMatrix;
+            V.PrevLocalToWorld = N->PrevWorldMatrix;
             V.BaseColor = N->VegBaseColor;
             V.TipColor = N->VegTipColor;
             V.WindStrength = std::clamp(N->VegWindStrength, 0.0f, 60.0f);
@@ -1086,7 +1158,23 @@ void UWorld::Tick(float DeltaSec, float TimeSec)
     UpdateSceneGraphAndSyncScene(TimeSec);
 }
 
-FSceneView UWorld::BuildSceneView(const FIntPoint& ViewportSize, float TimeSec)
+namespace
+{
+    float HaltonSequence(uint32 Index, uint32 Base)
+    {
+        float F = 1.0f;
+        float R = 0.0f;
+        while (Index > 0u)
+        {
+            F /= static_cast<float>(Base);
+            R += F * static_cast<float>(Index % Base);
+            Index /= Base;
+        }
+        return R;
+    }
+}
+
+FSceneView UWorld::BuildSceneView(const FIntPoint& ViewportSize, float TimeSec, bool bEnableJitter)
 {
     const float W = static_cast<float>(std::max(1, ViewportSize.X));
     const float H = static_cast<float>(std::max(1, ViewportSize.Y));
@@ -1105,12 +1193,42 @@ FSceneView UWorld::BuildSceneView(const FIntPoint& ViewportSize, float TimeSec)
     View.NearZ = std::max(1.0f, Camera.NearZ);
     View.FarZ = std::max(View.NearZ + 100.0f, Camera.FarZ);
     View.ViewMatrix = FMatrix::LookAtLH(Camera.Position, Camera.Position + Fwd * 100.0f, FVector::UpVector());
-    View.ProjMatrix = FMatrix::PerspectiveReversedZ(DegreesToRadians(Camera.FovDeg), Aspect, View.NearZ);
-    View.ViewProjMatrix = View.ProjMatrix * View.ViewMatrix;
+
+    const FMatrix UnjitteredProj = FMatrix::PerspectiveReversedZ(DegreesToRadians(Camera.FovDeg), Aspect, View.NearZ);
+    View.ViewProjMatrixUnjittered = UnjitteredProj * View.ViewMatrix;
+    View.InvViewProjMatrixUnjittered = View.ViewProjMatrixUnjittered.Inverted();
+
+    FMatrix JitteredProj = UnjitteredProj;
+    if (bEnableJitter)
+    {
+        const uint32 SampleIdx = (JitterIndex % 16u) + 1u;
+        const float Hx = HaltonSequence(SampleIdx, 2u) - 0.5f;
+        const float Hy = HaltonSequence(SampleIdx, 3u) - 0.5f;
+        View.JitterOffset = FVector2D((2.0f * Hx) / W, (2.0f * Hy) / H);
+        // Column-major glm::mat4: M[2][0]/M[2][1] multiply z_view (= w_clip) to shift NDC X/Y
+        JitteredProj.M[2][0] += View.JitterOffset.X;
+        JitteredProj.M[2][1] += View.JitterOffset.Y;
+        View.JitterFrameIndex = JitterIndex++;
+    }
+    else
+    {
+        View.JitterOffset = FVector2D(0.0f, 0.0f);
+        View.JitterFrameIndex = 0u;
+    }
+
+    View.ProjMatrix = JitteredProj;
+    View.ViewProjMatrix = JitteredProj * View.ViewMatrix;
     View.InvViewProjMatrix = View.ViewProjMatrix.Inverted();
     View.PrevViewProjMatrix = bHasPrevViewProj ? PrevViewProj : View.ViewProjMatrix;
+    View.PrevViewProjMatrixUnjittered = bHasPrevViewProj ? PrevViewProjUnjittered : View.ViewProjMatrixUnjittered;
+    View.PrevJitterOffset = bHasPrevViewProj ? PrevJitterOffset : View.JitterOffset;
     View.TimeSeconds = TimeSec;
+    View.PrevTimeSeconds = bHasPrevViewProj ? PrevTimeSeconds : TimeSec;
+
     PrevViewProj = View.ViewProjMatrix;
+    PrevViewProjUnjittered = View.ViewProjMatrixUnjittered;
+    PrevJitterOffset = View.JitterOffset;
+    PrevTimeSeconds = TimeSec;
     bHasPrevViewProj = true;
     return View;
 }

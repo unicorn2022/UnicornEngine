@@ -466,7 +466,7 @@ void UEditorEngine::RecreateViewportRT(uint32 NewW, uint32 NewH)
     D.Depth = 1;
     D.MipLevels = 1;
     D.Format = EPixelFormat::R8G8B8A8_SRGB;
-    D.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled;
+    D.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled | ETextureUsageFlags::TransferSrc;
     D.DebugName = "Editor_ViewportRT";
     ViewportRT = VulkanRHI.CreateTexture2D(D);
     ViewportRTSize = { static_cast<int32>(NewW), static_cast<int32>(NewH) };
@@ -1041,13 +1041,14 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
         UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse);
         ActiveWorld->SyncCameraToNode();
         ActiveWorld->Tick(DeltaSec, TimeSec);
-        SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec);
+        const bool bEnableJitter = (Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass") == "TAAPass");
+        SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec, bEnableJitter);
     }
 
     BuildEditorUI(DeltaSec, SceneView);
     if (!bImporting && ActiveWorld)
     {
-        ActiveWorld->UpdateSceneGraphAndSyncScene(TimeSec);
+        ActiveWorld->UpdateSceneGraphAndSyncScene(TimeSec, /*bAdvancePrevTransforms=*/false);
     }
     auto DrawSnap = CloneDrawData(ImGui::GetDrawData());
 

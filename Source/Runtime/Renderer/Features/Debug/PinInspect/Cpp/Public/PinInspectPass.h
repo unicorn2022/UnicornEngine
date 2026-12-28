@@ -13,7 +13,8 @@ enum class EPinInspectMode : uint32
     SceneDepth     = 5,
     HiZPyramid     = 6,
     ShadowAtlas    = 7,
-    HDRACES        = 8
+    HDRACES        = 8,
+    MotionVector   = 9
 };
 
 class FPinInspectPass final : public FRenderPass

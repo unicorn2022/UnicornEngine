@@ -17,10 +17,13 @@ public:
         uint64 FrameIndex);
 
 private:
+    static constexpr uint32 MaxClusters = 256;
+
     bool BuildProceduralFoliage(class FDynamicRHI& RHI);
 
     FRHIGraphicsPipelineStateRef GBufferPSO;
     FRHIBufferRef VertexBuffer;
     FRHIBufferRef IndexBuffer;
+    FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];
     uint32 IndexCount = 0;
 };

@@ -86,17 +86,25 @@ FGBufferOutput MainPS(FVSOutput Input)
     Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
     Out.MotionVector = float2(0.0, 0.0);
 
+    RWByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
     int2 PixelCoord = int2(Input.Position.xy);
     uint Packed = BindlessVisImages[NonUniformResourceIndex(PC.VisBufferUavIdx)][PixelCoord];
     if (Packed == 0u)
     {
+        float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
+        float2 UV = Input.Position.xy * InvVP;
+        float4x4 PrevViewProjUnjit = LoadMatrixFromBuffer(CamBuf, 208u);
+        float4x4 InvViewProjUnjit  = LoadMatrixFromBuffer(CamBuf, 272u);
+        float3 FarWorld = ReconstructWorldPos(UV, 1e-4, InvViewProjUnjit);
+        float4 PrevClip = mul(PrevViewProjUnjit, float4(FarWorld, 1.0));
+        float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
+        Out.MotionVector = UV - PrevUV;
         return Out;
     }
 
     uint MeshletInstID = (Packed >> 7u) - 1u;
     uint LocalPrimID   = Packed & 0x7Fu;
 
-    RWByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
     RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
     RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
     RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
@@ -108,8 +116,9 @@ FGBufferOutput MainPS(FVSOutput Input)
     uint InstanceID      = Pair.x;
     uint GlobalMeshletID = Pair.y;
 
-    float4x4 ViewProj     = LoadMatrixFromBuffer(CamBuf, 0u);
-    float4x4 PrevViewProj = LoadMatrixFromBuffer(CamBuf, 64u);
+    float4x4 ViewProj          = LoadMatrixFromBuffer(CamBuf, 0u);
+    float4x4 ViewProjUnjit     = LoadMatrixFromBuffer(CamBuf, 144u);
+    float4x4 PrevViewProjUnjit = LoadMatrixFromBuffer(CamBuf, 208u);
 
     uint InstOff          = InstanceID * 160u;
     float4x4 WorldMat     = LoadMatrixFromBuffer(InstBuf, InstOff);
@@ -161,9 +170,9 @@ FGBufferOutput MainPS(FVSOutput Input)
     float3 RawWorldN = mul((float3x3)WorldMat, LocalN);
     float3 WorldN   = (dot(RawWorldN, RawWorldN) > 1e-12) ? normalize(RawWorldN) : float3(0.0, 0.0, 1.0);
 
-    // Motion Vector
-    float4 CurrClip = mul(ViewProj,     mul(WorldMat,     float4(LocalPos, 1.0)));
-    float4 PrevClip = mul(PrevViewProj, mul(PrevWorldMat, float4(LocalPos, 1.0)));
+    // Motion Vector (strictly unjittered)
+    float4 CurrClip = mul(ViewProjUnjit,     mul(WorldMat,     float4(LocalPos, 1.0)));
+    float4 PrevClip = mul(PrevViewProjUnjit, mul(PrevWorldMat, float4(LocalPos, 1.0)));
     float2 CurrUV = (CurrClip.xy / max(CurrClip.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
 

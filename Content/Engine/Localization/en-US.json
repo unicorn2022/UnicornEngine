@@ -106,5 +106,12 @@
   "Import_CancelBtn": "Cancel Import",
   "Import_Elapsed": "Elapsed",
   "Viewport_CamSpeed_Fmt": "Speed %.0f cm/s",
-  "Viewport_CamSpeed_Tip": "Scroll mouse wheel to adjust camera speed (min 50 cm/s, no max)\nDrag or double-click to edit"
+  "Viewport_CamSpeed_Tip": "Scroll mouse wheel to adjust camera speed (min 50 cm/s, no max)\nDrag or double-click to edit",
+  "Stage_TemporalAA": "Temporal AA Stage",
+  "Pass_TAA": "Temporal AA: TAA + RCAS",
+  "Pass_TAA_Brief": "Halton(2,3) sub-pixel jitter with unjittered full-scene motion vectors, 5-tap Catmull-Rom history reprojection, Karis-YCoCg variance clipping, and lightweight RCAS sharpen.",
+  "Cat_TemporalAA": "Temporal AA",
+  "Pin_TAAHDR": "TAA HDR Color",
+  "Pin_TAAHDR_D": "Temporally stabilized and RCAS-sharpened HDR output",
+  "Res_TAAHist": "Double-buffered TAA History"
 }

@@ -1,6 +1,7 @@
 // ============================================================================
 // Skeletal Mesh G-Buffer Draw Shader
 // ============================================================================
+#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 
 struct FSkeletalDrawPC
@@ -8,7 +9,7 @@ struct FSkeletalDrawPC
     float4x4 MVP;
     float4 NormalRow0; // xyz = row0, w = Metallic
     float4 NormalRow1; // xyz = row1, w = Roughness
-    float4 NormalRow2; // xyz = row2
+    float4 NormalRow2; // xyz = row2, w = packed (DrawBufIdx << 16) | InstanceIdx
     float4 BaseColor;  // rgb = color
 };
 
@@ -24,8 +25,10 @@ struct FVSInput
 
 struct FVSOutput
 {
-    float4 Position    : SV_POSITION;
-    float3 WorldNormal : TEXCOORD0;
+    float4 Position      : SV_POSITION;
+    [[vk::location(0)]] float3 WorldNormal   : TEXCOORD0;
+    [[vk::location(1)]] float4 CurrClipUnjit : TEXCOORD1;
+    [[vk::location(2)]] float4 PrevClipUnjit : TEXCOORD2;
 };
 
 struct FGBufferOutput
@@ -36,10 +39,34 @@ struct FGBufferOutput
     float2 MotionVector : SV_TARGET3;
 };
 
+float4x4 LoadMat4RO(ByteAddressBuffer Buf, uint ByteOffset)
+{
+    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
+    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
+    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
+    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
+    return float4x4(
+        C0.x, C1.x, C2.x, C3.x,
+        C0.y, C1.y, C2.y, C3.y,
+        C0.z, C1.z, C2.z, C3.z,
+        C0.w, C1.w, C2.w, C3.w
+    );
+}
+
 FVSOutput MainVS(FVSInput Input)
 {
     FVSOutput Out;
     Out.Position = mul(PC.MVP, float4(Input.Position, 1.0));
+    uint PackedDraw = asuint(PC.NormalRow2.w);
+    uint DrawBufIdx = PackedDraw >> 16u;
+    uint InstIdx    = PackedDraw & 0xFFFFu;
+    ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
+    uint BaseOff = InstIdx * 128u;
+    float4x4 CurrMVPUnjit = LoadMat4RO(MatBuf, BaseOff);
+    float4x4 PrevMVPUnjit = LoadMat4RO(MatBuf, BaseOff + 64u);
+    Out.CurrClipUnjit = mul(CurrMVPUnjit, float4(Input.Position, 1.0));
+    Out.PrevClipUnjit = mul(PrevMVPUnjit, float4(Input.Position, 1.0));
+
     float3 WN = float3(
         dot(PC.NormalRow0.xyz, Input.Normal),
         dot(PC.NormalRow1.xyz, Input.Normal),
@@ -52,9 +79,11 @@ FVSOutput MainVS(FVSInput Input)
 FGBufferOutput MainPS(FVSOutput Input)
 {
     FGBufferOutput Out;
+    float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
+    float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
     Out.GBufferA = float4(PC.BaseColor.rgb, PC.NormalRow0.w);
     Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.NormalRow1.w, 0.5);
     Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
-    Out.MotionVector = float2(0.0, 0.0);
+    Out.MotionVector = CurrUV - PrevUV;
     return Out;
 }

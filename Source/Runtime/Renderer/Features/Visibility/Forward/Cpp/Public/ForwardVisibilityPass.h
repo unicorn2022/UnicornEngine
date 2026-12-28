@@ -14,10 +14,13 @@ public:
     bool Initialize(class FDynamicRHI& RHI);
     void Shutdown();
 
-    FGBufferTargets AddToRDG(FRDGBuilder& Builder, const FScene& Scene, const FSceneView& View);
+    FGBufferTargets AddToRDG(FRDGBuilder& Builder, const FScene& Scene, const FSceneView& View, uint64 FrameIndex = 0);
 
 private:
+    static constexpr uint32 MaxDrawMatrices = 4096;
+
     FRenderPassDesc Desc;
     FRHIGraphicsPipelineStateRef BasePassPSO;
     FRHISamplerRef LinearRepeatSampler;
+    FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];
 };

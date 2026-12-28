@@ -20,6 +20,7 @@ protected:
     bool HandleEvent(const union SDL_Event& Ev) override;
     void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) override;
     EPixelFormat GetPipelineOutputFormat() const override { return EPixelFormat::R8G8B8A8_SRGB; }
+    FRHITextureRef GetDumpFrameTarget() const override { return ViewportRT; }
 
 private:
     bool InitImGui();
