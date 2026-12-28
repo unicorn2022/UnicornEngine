@@ -127,32 +127,12 @@ void FThreadTimelineProfiler::CaptureRecentFrames(
         return A->FrameIndex < B->FrameIndex;
     });
 
-    // Prefer the most recent frames that have completed RHIThread so all 4 lanes (GT/RT/RHI/GPU) are populated
-    size_t LastCompleteIdx = Valid.size() - 1;
-    bool bFoundComplete = false;
-    for (size_t i = Valid.size(); i > 0; --i)
-    {
-        const FFrameBucket* B = Valid[i - 1];
-        for (uint32 s = 0; s < B->SpanCount; ++s)
-        {
-            if (B->Spans[s].Lane == EThreadLane::RHIThread && B->Spans[s].Depth == 0)
-            {
-                LastCompleteIdx = i - 1;
-                bFoundComplete = true;
-                break;
-            }
-        }
-        if (bFoundComplete)
-        {
-            break;
-        }
-    }
-
-    // Output up to MaxCaptureFrames frames ending at LastCompleteIdx (e.g., N-2, N-1, N)
-    const size_t OutCount = std::min<size_t>(LastCompleteIdx + 1, MaxCaptureFrames);
-    const size_t StartIdx = (LastCompleteIdx + 1) - OutCount;
+    // Output the most recent MaxCaptureFrames frames so both RHI-completed frames (N-2/N-1/N)
+    // and concurrently executing GT/RT frames (N+1..N+k) are available for the wall-clock window.
+    const size_t OutCount = std::min<size_t>(Valid.size(), MaxCaptureFrames);
+    const size_t StartIdx = Valid.size() - OutCount;
     OutFrames.reserve(OutCount);
-    for (size_t i = StartIdx; i <= LastCompleteIdx; ++i)
+    for (size_t i = StartIdx; i < Valid.size(); ++i)
     {
         const FFrameBucket* B = Valid[i];
         FFrameTimelineSnapshot Snap;

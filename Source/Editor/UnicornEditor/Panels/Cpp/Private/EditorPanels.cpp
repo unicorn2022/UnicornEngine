@@ -1771,14 +1771,33 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
 
     ImGui::Separator();
 
-    // Compute a compact 3-frame wall-clock concurrent window [T0Us, TMaxUs] so all
-    // overlapping GT/RT/RHI/GPU stages stack vertically instead of forming a wide serial diagonal.
-    uint64 LatestFrameIdx = Frames.empty() ? 0 : Frames.back().FrameIndex;
+    // Compute a compact 3-frame wall-clock concurrent window [T0Us, TMaxUs] anchored on the
+    // latest RHI-completed frame while drawing ALL overlapping frames (including concurrent GT/RT).
+    size_t LastCompleteIdx = Frames.empty() ? 0 : (Frames.size() - 1);
+    for (size_t i = Frames.size(); i > 0; --i)
+    {
+        bool bHasRHI = false;
+        for (const auto& S : Frames[i - 1].Spans)
+        {
+            if (S.Lane == EThreadLane::RHIThread && S.Depth == 0)
+            {
+                bHasRHI = true;
+                break;
+            }
+        }
+        if (bHasRHI)
+        {
+            LastCompleteIdx = i - 1;
+            break;
+        }
+    }
+
+    uint64 LatestFrameIdx = Frames.empty() ? 0 : Frames[LastCompleteIdx].FrameIndex;
     uint64 AnchorEndUs = 0;
     if (!Frames.empty())
     {
-        const FFrameTimelineSnapshot& LastF = Frames.back();
-        for (const auto& S : LastF.Spans)
+        const FFrameTimelineSnapshot& AnchorF = Frames[LastCompleteIdx];
+        for (const auto& S : AnchorF.Spans)
         {
             if (S.Lane == EThreadLane::RHIThread || S.Lane == EThreadLane::GPUQueue)
             {
@@ -1787,7 +1806,7 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
         }
         if (AnchorEndUs == 0)
         {
-            for (const auto& S : LastF.Spans)
+            for (const auto& S : AnchorF.Spans)
                 if (S.EndUs > AnchorEndUs) AnchorEndUs = S.EndUs;
         }
     }
@@ -2161,10 +2180,10 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
         }
     }
 
-    // 5. Compact per-stage duration breakdown strip for the latest completed frame (N)
+    // 5. Compact per-stage duration breakdown strip for the latest RHI-completed frame (N)
     if (!Frames.empty())
     {
-        const FFrameTimelineSnapshot& LastF = Frames.back();
+        const FFrameTimelineSnapshot& LastF = Frames[LastCompleteIdx];
         ImGui::Separator();
         for (int L = 0; L < 4; ++L)
         {

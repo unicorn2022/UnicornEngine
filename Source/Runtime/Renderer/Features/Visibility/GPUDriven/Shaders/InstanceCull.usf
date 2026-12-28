@@ -58,6 +58,33 @@ bool TestSphereVisible(
 {
     bOutOccludedByHiZ = false;
 
+    // Exact 6-plane Reversed-Z frustum sphere culling (handles spheres strictly behind the near plane)
+    float4 R0 = CurrViewProj[0];
+    float4 R1 = CurrViewProj[1];
+    float4 R2 = CurrViewProj[2];
+    float4 R3 = CurrViewProj[3];
+    float4 Planes[6] = {
+        R3 + R0, // Left
+        R3 - R0, // Right
+        R3 + R1, // Bottom
+        R3 - R1, // Top
+        R2,      // Far  (Reversed-Z: z >= 0)
+        R3 - R2  // Near (Reversed-Z: z <= w)
+    };
+    [unroll]
+    for (uint p = 0; p < 6; ++p)
+    {
+        float Len = length(Planes[p].xyz);
+        if (Len > 1e-6)
+        {
+            float Dist = (dot(Planes[p].xyz, Center) + Planes[p].w) / Len;
+            if (Dist < -Radius)
+            {
+                return false;
+            }
+        }
+    }
+
     float2 MinNDC = float2(1e10, 1e10);
     float2 MaxNDC = float2(-1e10, -1e10);
     float MaxClipZ = 0.0; // Reversed-Z: closer to camera = larger Z in [0, 1]
