@@ -11,13 +11,31 @@
   <main class="main">
     <div class="hero">
       <h1>01 · Core 核心基础模块</h1>
-      <p>提供与 UE 对齐的基础类型、左手 Z-Up（1 单位 = 1 cm）数学库、<code>FTaskGraph</code> 并发任务图、分级日志、路径分层以及 <code>zh-CN / en-US</code> 本地化系统。</p>
-      <div class="badges"><span class="badge blue">Source/Runtime/Core/</span><span class="badge">左手 Z-Up</span><span class="badge">1u = 1cm</span></div>
+      <p>提供与 Unreal Engine 对齐的基础类型、左手 Z-Up（1 单位 = 1 cm）数学库、Reversed-Z 透视投影、Halton(2,3) 亚像素抖动、<code>FNamePool</code>、<code>FTaskGraph</code> 并发任务图、路径分层及 <code>zh-CN / en-US</code> 本地化系统。</p>
+      <div class="badges"><span class="badge blue">Source/Runtime/Core/</span><span class="badge">左手 Z-Up</span><span class="badge">1u = 1cm</span><span class="badge purple">Reversed-Z</span></div>
     </div>
 
     <section class="card">
-      <h2>算法原理交互演示：UE 左手 Z-Up 坐标系与 RH Y-Up 转换</h2>
-      <p>Assimp 读取的 glTF/OBJ 默认是 <b>右手 Y-Up</b>（+X 右、+Y 上、-Z 前），<code>AssetImporter</code> 在导入期执行确定性坐标变换 <code>(x,y,z) → (-z, x, y)</code> 映射至 <b>UE 左手 Z-Up</b>（+X 前、+Y 右、+Z 上）。拖动滑块旋转 3D 坐标轴与视锥方向：</p>
+      <h2>1. 技术原理：坐标系转换、Reversed-Z 与低差异序列</h2>
+      <div class="step-grid">
+        <div class="step-card">
+          <div class="step-num">PRINCIPLE 01</div>
+          <h4>右手 Y-Up → 左手 Z-Up</h4>
+          <p>Assimp 读取的 glTF/OBJ 默认是 <b>右手 Y-Up</b>（+X 右、+Y 上、-Z 前），而引擎统一采用 <b>UE 左手 Z-Up</b>（+X 前、+Y 右、+Z 上，1u = 1cm）。通过正交基置换 <code>(x,y,z) → (-z, x, y)</code> 同时保持手性翻转与米→厘米缩放，避免每条渲染特征各写一套轴向约定。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">PRINCIPLE 02</div>
+          <h4>Reversed-Z 浮点深度精度</h4>
+          <p>传统 Z-Buffer 将近平面映射为 <code>0</code>、远平面映射为 <code>1</code>，而 IEEE-754 浮点数在 <code>0</code> 附近指数密集、在 <code>1</code> 附近稀疏，浪费了大部分精度。<b>Reversed-Z</b> 将近平面映射到 <code>1.0</code>、远平面映射到 <code>0.0</code>（深度比较改用 <code>GreaterOrEqual</code>），使远距离深度分布与浮点指数曲线相互抵消，大场景 Z-Fighting 显著消失。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">PRINCIPLE 03</div>
+          <h4>Halton(2,3) 低差异抖动</h4>
+          <p>TAA 需要每帧将主几何投影做亚像素偏移以覆盖像素内部采样点。纯随机白噪声容易聚团导致局部闪烁，而以质数 <code>2, 3</code> 为基的 <b>Halton(2,3)</b> 拟随机序列在 8/16 帧周期内均匀覆盖 <code>[-0.5, +0.5]</code> 像素区域，为时域抗锯齿提供最稳的重建样本。</p>
+        </div>
+      </div>
+
+      <h3>交互演示：UE 左手 Z-Up 与 glTF 右手 Y-Up 实时对比</h3>
       <div class="demo-box">
         <canvas id="coordCanvas" width="840" height="280"></canvas>
         <div class="controls">
@@ -32,39 +50,56 @@
           <span class="stat-pill" id="coordOut"></span>
         </div>
       </div>
-      <div class="formula">ConvertPositionToUE(P) = FVector(-P.z * Scale, P.x * Scale, P.y * Scale)</div>
+      <div class="formula">ConvertPositionToUE(P) = FVector(-P.z * Scale, P.x * Scale, P.y * Scale) &nbsp;|&nbsp; Reversed-Z: z_ndc = near / z_view ∈ [0, 1]</div>
+      <div class="callout tip">
+        <b>关键细节</b>：<code>UnicornMath.h</code> 中 <code>FMatrix</code> 为列主序（与 <code>glm::mat4</code> 内存布局一致）。Halton 抖动仅注入主几何/Visibility 投影矩阵的 <code>M[2][0]</code> 和 <code>M[2][1]</code>（乘以 <code>z_view = w_clip</code> 后等价于 NDC X/Y 平移），而 Motion Vector、UI 和 3D Gizmo 严格使用无抖动矩阵 <code>ViewProjMatrixUnjittered</code>。
+      </div>
     </section>
 
     <section class="card">
-      <h2>具体实现思路</h2>
+      <h2>2. 代码实现剖析</h2>
+      <div class="code-caption">Source/Runtime/Core/Public/Math/UnicornMath.h &amp; Source/Runtime/Engine/World/Cpp/Private/World.cpp</div>
+      <pre class="code">// 无限远 Reversed-Z 左手透视投影（Near → 1.0, Far → 0.0）
+FMatrix FMatrix::PerspectiveReversedZ(float FovYRad, float Aspect, float NearZ);
+
+// FTaskGraph 并行扇出：供异步场景导入、OBJ 分块解析、Meshlet/LOD 构建与贴图解码复用
+FTaskGraph::Get().ParallelFor(Count, [&](uint32 Index) { ... });
+
+// 路径分层：公共缓存与场景私有缓存隔离
+FPaths::ShaderCacheDir();            // &lt;Repo&gt;/cache/Shaders/     (.ushader)
+FPaths::PipelineCacheDir();          // &lt;Repo&gt;/cache/Pipelines/   (VulkanPipelineCache.bin)
+FPaths::SceneAssetCacheDir(SceneDir);// &lt;SceneDir&gt;/Cache/Assets/  (.uasset v8)</pre>
+
       <table>
-        <thead><tr><th>子系统</th><th>关键实现</th><th>核心设计考量</th></tr></thead>
+        <thead><tr><th>子系统</th><th>核心符号</th><th>实现要点</th></tr></thead>
         <tbody>
-          <tr><td>数学库 <code>Math/</code></td><td><code>FVector</code>、<code>FVector2D</code>、<code>FRotator</code>、<code>FMatrix</code>、<code>FBox</code></td><td>列主序矩阵、Reversed-Z 透视投影（<code>Near→1, Far→0</code>），与 Vulkan NDC 深度 <code>[0,1]</code> 原生匹配。</td></tr>
-          <tr><td>任务图 <code>Async/</code></td><td><code>FTaskGraph</code>（工作线程数量按 CPU 核心自适应）</td><td>支持并行任务提交与同步等待，避免每帧创建销毁线程。</td></tr>
-          <tr><td>路径分层 <code>Misc/Paths.h</code></td><td><code>ContentDir()</code>、<code>ScenesDir()</code>、<code>CacheDir()</code>、<code>SceneAssetCacheDir()</code></td><td>引擎公共 Shader 缓存放 <code>&lt;Repo&gt;/cache/Shaders/</code>，模型 <code>.uasset</code> 缓存放 <code>&lt;SceneDir&gt;/Cache/Assets/</code>。</td></tr>
-          <tr><td>本地化 <code>Localization/</code></td><td><code>LOCTEXT(Key, Default)</code> + <code>zh-CN.json / en-US.json</code></td><td>启动时加载语言包，支持编辑器顶栏实时切换中英文。</td></tr>
+          <tr><td>数学库 <code>Math/</code></td><td><code>FVector</code>、<code>FRotator</code>、<code>FQuat</code>、<code>FMatrix</code>、<code>FBox</code></td><td>基于 GLM 封装，列主序存储、<code>LookAtLH</code> + <code>PerspectiveReversedZ</code> 与 Vulkan NDC <code>[0,1]</code> 原生匹配。</td></tr>
+          <tr><td>任务图 <code>HAL/</code></td><td><code>FTaskGraph</code>、<code>FGraphEvent</code></td><td>启动时按硬件并发数创建 Worker 线程池（本机 13 线程），支持 <code>DispatchTask</code> / <code>WaitForEvents</code> / <code>ParallelFor</code>，避免频繁创建线程。</td></tr>
+          <tr><td>名称池 <code>UObject/</code></td><td><code>FName</code>、<code>FNamePool</code></td><td>全局字符串驻留池，渲染阶段 ID、Pin 名与资产名比对退化为 <code>O(1)</code> 整数比较。</td></tr>
+          <tr><td>路径分层 <code>Misc/Paths.h</code></td><td><code>ContentDir()</code>、<code>ScenesDir()</code>、<code>CacheDir()</code></td><td>公共 Shader/Pipeline 缓存与场景私有 <code>.uasset</code> 缓存彻底分离，<code>UnicornEngineScene</code> 不会提交大缓存文件。</td></tr>
+          <tr><td>本地化 <code>Localization/</code></td><td><code>LOCTEXT(Key, Default)</code>、<code>FLocalizationManager</code></td><td>启动加载 <code>zh-CN.json / en-US.json</code>（120+ 词条），支持编辑器顶栏实时热切换中英文。</td></tr>
         </tbody>
       </table>
     </section>
 
     <section class="card">
-      <h2>代码结构</h2>
+      <h2>3. 代码结构</h2>
       <pre class="tree">Source/Runtime/Core/
 ├── Public/
-│   ├── CoreMinimal.h          # 统一类型别名 (int32/uint32/FString/TArray/TMap)
-│   ├── Async/TaskGraph.h      # FTaskGraph 多线程任务队列
-│   ├── Logging/LogMacros.h    # UNICORN_LOG / DEFINE_LOG_CATEGORY
-│   ├── Localization/Text.h    # LOCTEXT / FTextTable
-│   ├── Math/UnicornMath.h     # FVector / FMatrix / FRotator / FBox (Z-Up)
-│   └── Misc/Paths.h           # 引擎目录与场景私有缓存路径
+│   ├── CoreMinimal.h                 # 统一类型别名 (int32/uint32/FString/TArray/TMap/TSharedPtr)
+│   ├── HAL/TaskGraph.h               # FTaskGraph 多线程工作池与 ParallelFor
+│   ├── Logging/LogMacros.h           # UNICORN_LOG / DEFINE_LOG_CATEGORY / checkf
+│   ├── Localization/LocalizationManager.h # LOCTEXT / FText / zh-CN &amp; en-US 加载
+│   ├── Math/UnicornMath.h            # FVector / FQuat / FMatrix / FBox (LH Z-Up, Reversed-Z)
+│   ├── Misc/Paths.h                  # 引擎目录、ShaderCache、PipelineCache、SceneAssetCache
+│   └── UObject/NameTypes.h           # FName / FNamePool 字符串驻留
 └── Private/
     ├── TaskGraph.cpp
-    ├── LogMacros.cpp
-    └── Text.cpp</pre>
+    ├── LocalizationManager.cpp
+    └── LogMacros.cpp</pre>
     </section>
 
-    <div class="page-nav"><a href="index.html">← 00 架构总览</a><a href="02-RHI-VulkanRHI.html">02 RHI & VulkanRHI →</a></div>
+    <div class="page-nav"><a href="index.html">← 00 架构总览</a><a href="02-RHI-VulkanRHI.html">02 RHI &amp; VulkanRHI →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
@@ -96,7 +131,6 @@
     const isUE = modeEl.value === "ue";
     const cx = w * 0.5, cy = h * 0.56, sc = 92;
     const o = proj([0,0,0], cx, cy, sc);
-    // Floor grid
     ctx.strokeStyle = "rgba(154,167,189,0.16)"; ctx.lineWidth = 1;
     for (let i = -2; i <= 2; i++) {
       const a = proj(rot([i*0.5, -1, 0], y, p), cx, cy, sc), b = proj(rot([i*0.5, 1, 0], y, p), cx, cy, sc);
@@ -108,7 +142,7 @@
       drawArrow(o, proj(rot([1,0,0], y, p), cx, cy, sc), "#f06a6a", "+X (Forward)");
       drawArrow(o, proj(rot([0,1,0], y, p), cx, cy, sc), "#3dd5b0", "+Y (Right)");
       drawArrow(o, proj(rot([0,0,1], y, p), cx, cy, sc), "#4fa8ff", "+Z (Up)");
-      document.getElementById("coordOut").textContent = "UE LH Z-Up: 矩阵列主序 · Reversed-Z [1→0]";
+      document.getElementById("coordOut").textContent = "UE LH Z-Up: 列主序 · Reversed-Z [1→0]";
     } else {
       drawArrow(o, proj(rot([0,1,0], y, p), cx, cy, sc), "#f06a6a", "+X (Right)");
       drawArrow(o, proj(rot([0,0,1], y, p), cx, cy, sc), "#3dd5b0", "+Y (Up)");

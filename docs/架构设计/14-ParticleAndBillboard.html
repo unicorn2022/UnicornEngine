@@ -12,11 +12,12 @@
     <div class="hero">
       <h1>14 · ParticleAndBillboard GPU 粒子与公告牌阶段</h1>
       <p>Compute Shader 驱动持久化 GPU 粒子（<code>MaxParticles=2048</code>、<code>MaxEmitters=16</code>，标记 <code>bNeverCull=true</code>），并与独立程序化公告牌节点（光晕 / 光环信标 / 星芒）共享软粒子深度淡出。</p>
-      <div class="badges"><span class="badge blue">Compute 持久化粒子</span><span class="badge">软粒子深度淡出</span><span class="badge warn">3 种公告牌样式</span></div>
+      <div class="badges"><span class="badge blue">Compute 持久化粒子</span><span class="badge">软粒子深度淡出</span><span class="badge warn">NonWritable 只读 SSBO</span></div>
     </div>
 
     <section class="card">
-      <h2>算法原理交互演示：实时粒子模拟与软淡出</h2>
+      <h2>1. 技术原理：软粒子淡出与 Vulkan 顶点阶段只读 SSBO</h2>
+      <p>粒子面片与地面相交时，若直接做硬深度测试会产生生硬直线切口。软粒子通过采样 <code>SceneDepth</code> 计算线性距离差 <code>saturate((SceneDepth - ParticleDepth) / FadeCm)</code> 平滑衰减 Alpha，彻底消除穿插硬边。</p>
       <div class="demo-box">
         <canvas id="partCanvas" width="840" height="230"></canvas>
         <div class="controls">
@@ -25,15 +26,19 @@
           <span class="stat-pill">SoftFade: saturate((SceneDepth - ParticleDepth) / FadeCm)</span>
         </div>
       </div>
+      <div class="callout tip">
+        <b>M8 Validation 修复</b>：Vulkan 默认不开启 <code>vertexPipelineStoresAndAtomics</code>，顶点着色器若声明可写 <code>RWByteAddressBuffer</code> 会触发校验错误。<code>ParticleBillboard.usf</code> 与 <code>StandaloneBillboard.usf</code> 通过定义 <code>#define UNICORN_READONLY_BINDLESS_BUFFERS</code> 将 Set 0 Binding 3 切换为只读 <code>ByteAddressBuffer</code>，达成 <b>0 Validation Error</b>。
+      </div>
     </section>
 
     <section class="card">
-      <h2>代码结构</h2>
+      <h2>2. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/Features/ParticleAndBillboard/
 ├── Cpp/{Public,Private}/ParticleAndBillboardPass.*
 └── Shaders/
-    ├── ParticleSimulate.usf      # Compute 更新位置/寿命/湍流
-    └── ParticleRender.usf        # 加法混合软粒子与程序化公告牌</pre>
+    ├── ParticleSim.usf           # Compute 更新粒子位置/寿命/湍流
+    ├── ParticleBillboard.usf     # 加法混合软粒子 (UNICORN_READONLY_BINDLESS_BUFFERS)
+    └── StandaloneBillboard.usf   # 独立公告牌 (光晕/光环/星芒)</pre>
     </section>
 
     <div class="page-nav"><a href="13-Translucency.html">← 13 Translucency</a><a href="15-SkeletalSkinning-Vegetation.html">15 骨骼蒙皮与植被 →</a></div>
@@ -70,7 +75,6 @@
         ctx.fillStyle = p.life < 0.5 ? `rgba(255,165,65,${a})` : `rgba(180,220,255,${a})`;
         ctx.beginPath(); ctx.arc(p.x, p.y, 2.2 + a * 3, 0, Math.PI * 2); ctx.fill();
       }
-      // Billboard beacons
       [[160, 110, "#38bdf8"], [680, 110, "#fde047"]].forEach(([bx, by, c]) => {
         const g = ctx.createRadialGradient(bx, by, 2, bx, by, 38);
         g.addColorStop(0, "#ffffff"); g.addColorStop(0.25, c); g.addColorStop(1, "rgba(0,0,0,0)");

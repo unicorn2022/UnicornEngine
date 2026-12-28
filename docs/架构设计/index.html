@@ -12,21 +12,22 @@
   <main class="main">
     <div class="hero">
       <h1>UnicornEngine 模块交互式架构文档</h1>
-      <p>覆盖全部核心运行时模块与固定 12 阶段渲染特性模块。每页包含 <b>可交互算法原理演示</b>、<b>引擎具体实现思路与内存/字节布局</b> 以及 <b>真实代码结构树</b>，纯离线运行无需联网。</p>
+      <p>覆盖全部核心运行时模块与注册制 <b>13 阶段渲染特效图</b>（M1~M12 + 骨骼动画序列/状态机 + 独立窗口 PIE）。每章均先讲清 <b>底层技术原理与数学推导</b>，再结合 <b>真实 C++/HLSL 代码实现、内存布局与交互式 Canvas 演示</b> 深入剖析。</p>
       <div class="badges">
         <span class="badge blue">C++20</span>
-        <span class="badge blue">Vulkan 1.3+</span>
+        <span class="badge blue">Vulkan 1.3+ · RayQuery</span>
         <span class="badge">三线程 GT/RT/RHI</span>
         <span class="badge">HLSL/DXC + Slang</span>
-        <span class="badge warn">固定 12 阶段特效图</span>
+        <span class="badge warn">13 阶段注册制特效图</span>
         <span class="badge purple">左手 Z-Up · 1u = 1cm</span>
       </div>
     </div>
 
     <section class="card">
-      <h2>固定 12 阶段渲染特效图（点击任意阶段直达交互详解）</h2>
+      <h2>13 阶段注册制渲染特效图（点击任意阶段直达交互详解）</h2>
+      <p>引擎通过 <code>FRenderStageRegistry</code> + <code>FRDGBlackboard</code> 将管线拆解为 13 个可热切换、可裁剪（<code>FNullRenderPass</code>）的标准阶段。相比早期硬编码串联，阶段间仅通过 Blackboard 句柄与引脚表解耦通信，同时支持编辑器实时查看编译后的 <b>Live RDG DAG</b>。</p>
       <div class="demo-box">
-        <canvas id="graphCanvas" width="960" height="300"></canvas>
+        <canvas id="graphCanvas" width="1020" height="310"></canvas>
         <div class="controls">
           <span class="stat-pill" id="graphInfo">鼠标悬停阶段查看数据流，点击直接跳转到对应模块网页</span>
           <button type="button" id="toggleNullBtn">高亮可置空阶段</button>
@@ -44,63 +45,83 @@
         <a class="stage-node" href="12-SkyAndCloud.html">9. 大气与体积云<small>SkyAndCloud</small></a>
         <a class="stage-node" href="13-Translucency.html">10. 半透明<small>Translucency</small></a>
         <a class="stage-node" href="14-ParticleAndBillboard.html">11. 粒子与公告牌<small>ParticleAndBillboard</small></a>
-        <a class="stage-node" href="16-PostProcess-Engine-Editor.html">12. 后处理链<small>PostProcess</small></a>
+        <a class="stage-node" href="16-PostProcess-Engine-Editor.html#taa">12. 时域抗锯齿<small>TemporalAA</small></a>
+        <a class="stage-node" href="16-PostProcess-Engine-Editor.html">13. 后处理链<small>PostProcess</small></a>
       </div>
     </section>
 
     <section class="card">
       <h2>核心运行时模块</h2>
       <div class="grid-2">
-        <a class="mini-card" href="01-Core.html"><h4>01 · Core 核心基础</h4><p>UE 左手 Z-Up 数学库、FTaskGraph 线程池、日志与中英本地化、路径分层。</p></a>
-        <a class="mini-card" href="02-RHI-VulkanRHI.html"><h4>02 · RHI & VulkanRHI 1.3</h4><p>Dynamic Rendering、Sync2、Timeline Semaphore、Bindless Set 0 与 GPU 延迟回收。</p></a>
-        <a class="mini-card" href="03-RenderCore.html"><h4>03 · RenderCore 三线程与 RDG</h4><p>Game/Render/RHI 三线程背压、FRDGBuilder 自动 Barrier / 死 Pass 裁剪、DXC+Slang 编译缓存。</p></a>
-        <a class="mini-card" href="04-AssetCore.html"><h4>04 · AssetCore 资产与 Meshlet</h4><p>Assimp 导入（含 HDR Emissive）、meshoptimizer LOD/Meshlet 展开与 .uasset v5 场景私有缓存。</p></a>
+        <a class="mini-card" href="01-Core.html"><h4>01 · Core 核心基础</h4><p>UE 左手 Z-Up 数学库、Reversed-Z 与 Halton(2,3) 抖动、<code>FNamePool</code>、<code>FTaskGraph</code> 线程池、中英本地化与路径分层。</p></a>
+        <a class="mini-card" href="02-RHI-VulkanRHI.html"><h4>02 · RHI &amp; VulkanRHI 1.3</h4><p>Dynamic Rendering、Sync2、Timeline Semaphore、Linear Arena 零堆分配命令流、Set 0 5-Binding Bindless（含 <code>BindlessTLAS</code>）与模块化拆分。</p></a>
+        <a class="mini-card" href="03-RenderCore.html"><h4>03 · RenderCore 三线程与 RDG</h4><p>GT/RT/RHI 背压模型、<code>FRDGBuilder</code> RAW/WAW/WAR 与 UAV 同步、Barrier 合批、<code>FRDGBlackboard</code>、<code>SharedGpuTypes.h</code> 与跨平台 DXC/Slang 编译。</p></a>
+        <a class="mini-card" href="04-AssetCore.html"><h4>04 · AssetCore 资产与 Meshlet</h4><p>10 阶段异步多线程导入、<code>FParallelObjImporter</code>、Assimp v5.4.3 扩展材质与骨骼解析、meshoptimizer LOD/Meshlet、<code>.uasset v8</code> 与 BLAS/TLAS。</p></a>
       </div>
+    </section>
+
+    <section class="card">
+      <h2>架构演进里程碑总览（M7 ~ M12 + 动画 / PIE）</h2>
+      <table>
+        <thead><tr><th>阶段</th><th>核心能力</th><th>对应章节</th><th>关键工程门禁</th></tr></thead>
+        <tbody>
+          <tr><td><b>M7</b></td><td>独立协调线程 + <code>FTaskGraph</code> 10 阶段并行异步导入 + <code>SSceneImportModal</code> 进度与取消 + 分帧 GPU 上传</td><td><a href="04-AssetCore.html">04</a> · <a href="16-PostProcess-Engine-Editor.html">16</a></td><td>导入大场景窗口全程响应，取消后原场景无损</td></tr>
+          <tr><td><b>M8</b></td><td>RDG UAV-to-UAV 同步、<code>FRDGBufferHandle</code> 与 WAR 追踪、Barrier 合批、三线程快照隔离、粒子只读 SSBO</td><td><a href="02-RHI-VulkanRHI.html">02</a> · <a href="03-RenderCore.html">03</a> · <a href="14-ParticleAndBillboard.html">14</a></td><td><code>UNICORN_SYNC_VALIDATION=1</code> 零报错</td></tr>
+          <tr><td><b>M9</b></td><td>Halton(2,3) 相机抖动、全场景无抖动 MotionVector、独立第 12 阶段 <code>TemporalAA</code> + RCAS、SSIM/PSNR 视觉回归脚本</td><td><a href="05-Visibility.html">05</a> · <a href="16-PostProcess-Engine-Editor.html#taa">16</a></td><td><code>run_regression.bat</code> 5/5 PASS</td></tr>
+          <tr><td><b>M10</b></td><td><code>FRDGBlackboard</code> + 注册制 <code>FRenderPipeline</code>、实时编译 RDG DAG 视图、Linear Arena 命令流、VulkanRHI 8 文件拆分与 <code>VkPipelineCache</code></td><td><a href="02-RHI-VulkanRHI.html">02</a> · <a href="03-RenderCore.html">03</a> · <a href="16-PostProcess-Engine-Editor.html">16</a></td><td>10,000 Draw 稳态零逐条堆分配</td></tr>
+          <tr><td><b>M11</b></td><td>Assimp v5.4.3 骨骼/动画、<code>KHR_materials_transmission/volume/clearcoat</code>、多 ShadingModel、Bindless 贴花、GPU Instancing 植被</td><td><a href="04-AssetCore.html">04</a> · <a href="11-DeferredDecal.html">11</a> · <a href="13-Translucency.html">13</a> · <a href="15-SkeletalSkinning-Vegetation.html">15</a></td><td>拖入 <code>Fox</code> / <code>DragonAttenuation</code> 即用</td></tr>
+          <tr><td><b>M12</b></td><td><code>SharedGpuTypes.h</code> 同源契约、跨平台/线程安全 <code>ShaderCompiler</code>、<code>VK_KHR_ray_query</code> 真实光追 DDGI + <code>32×16×32</code> 体素回退、动态点光阴影图集与 8-tap Vogel Disk</td><td><a href="03-RenderCore.html">03</a> · <a href="06-Shadows.html">06</a> · <a href="08-GlobalIllumination.html">08</a></td><td>Sponza <code>TLAS=YES</code>，<code>ValErr=0</code>，<code>SSIM=1.0</code></td></tr>
+          <tr><td><b>动画 / PIE</b></td><td><code>FSkeletonLocalPose</code> + Slerp Cross-Fade、Sequencer 骨骼动画轨道、可视化 <code>SAnimStateMachinePanel</code>、独立子进程 <code>UnicornGame --pie</code></td><td><a href="15-SkeletalSkinning-Vegetation.html">15</a> · <a href="16-PostProcess-Engine-Editor.html">16</a></td><td><code>Fox.uscene</code> 序列/状态机/PIE 秒开</td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card">
       <h2>渲染目录规范：先特效、后 Cpp / Shaders</h2>
       <pre class="tree">Source/
 ├── Runtime/
-│   ├── Core/                  # 基础类型、数学、TaskGraph、本地化、Paths
-│   ├── RHI/                   # 后端无关 RHI 接口
-│   ├── VulkanRHI/             # Vulkan 1.3 + Volk + VMA + Bindless
-│   ├── RenderCore/            # RenderGraph / RenderingThread / ShaderSystem
-│   ├── AssetCore/             # AssetTypes / Importers / MeshProcessing / AssetRegistry
-│   ├── Renderer/Features/     # 每个特性独立目录：Cpp/{Public,Private} + Shaders/
-│   └── Engine/                # Core / World / Pipeline / PhysicsInterface
-├── Editor/UnicornEditor/      # 中文 ImGui Docking 编辑器、Gizmo、Sequencer、特效图编辑器
-└── Programs/                  # UnicornGame 与 UnicornEditorApp 启动入口</pre>
+│   ├── Core/                  # 基础类型、数学(Z-Up/Reversed-Z)、FNamePool、FTaskGraph、本地化、Paths
+│   ├── RHI/                   # 后端无关 RHI 接口、Linear Arena 命令流、FRHIAccelerationStructure
+│   ├── VulkanRHI/             # 拆分 8 个模块：Device/Swapchain/Bindless/Resources/Pipelines/CommandRecorder/RayTracing
+│   ├── RenderCore/            # RenderGraph(Blackboard/LiveDAG) / RenderingThread / ShaderSystem / SharedGpuTypes.h
+│   ├── AssetCore/             # AssetTypes(.uasset v8) / Importers(Assimp+ParallelObj) / MeshProcessing
+│   ├── Renderer/
+│   │   ├── Common/            # FGPUScene(BLAS/TLAS/Voxel) / Scene.h / BRDF.ush / Shadows.ush / Common.ush
+│   │   └── Features/          # 每个特性独立目录：Cpp/{Public,Private} + Shaders/
+│   └── Engine/                # Core / World(AnimationSequence+AnimStateMachine) / Pipeline / Samples
+├── Editor/UnicornEditor/      # ImGui Docking、Gizmo、Sequencer、AnimStateMachinePanel、Live RDG DAG、ImportModal
+└── Programs/                  # UnicornGame (支持 --pie / --dump-frame) 与 UnicornEditorApp 启动入口</pre>
     </section>
   </main>
 </div>
 <script src="assets/common.js"></script>
 <script>
 (() => {
-  const s = UnicornDoc.setupCanvas("graphCanvas", 960, 300);
+  const s = UnicornDoc.setupCanvas("graphCanvas", 1020, 310);
   if (!s) return;
   const { canvas, ctx, w, h } = s;
 
   const nodes = [
-    { id: "skin", name: "骨骼蒙皮", sub: "Compute LBS", x: 18, y: 120, ww: 92, hh: 46, col: "#c65c52", opt: true, href: "15-SkeletalSkinning-Vegetation.html" },
-    { id: "vis",  name: "可见性",   sub: "Fwd/GPU-Driven", x: 130, y: 120, ww: 96, hh: 46, col: "#2a6ca8", opt: false, href: "05-Visibility.html" },
-    { id: "decal",name: "延迟贴花", sub: "OBB Decal", x: 248, y: 150, ww: 88, hh: 46, col: "#9e4286", opt: true, href: "11-DeferredDecal.html" },
-    { id: "shd",  name: "阴影",     sub: "CSM + Point", x: 248, y: 48,  ww: 88, hh: 46, col: "#8a682a", opt: true, href: "06-Shadows.html" },
-    { id: "lit",  name: "延迟光照", sub: "Std/Clustered", x: 360, y: 80, ww: 96, hh: 46, col: "#a85c30", opt: false, href: "07-DeferredLighting.html" },
-    { id: "gi",   name: "全局光照", sub: "SSGI/DDGI/ReSTIR", x: 360, y: 190, ww: 96, hh: 46, col: "#2c9280", opt: true, href: "08-GlobalIllumination.html" },
-    { id: "den",  name: "GI 降噪",  sub: "SVGF/ReLAX/Bil", x: 480, y: 190, ww: 94, hh: 46, col: "#4098a8", opt: true, href: "09-GIDenoiser.html" },
-    { id: "comp", name: "光照合成", sub: "Composite", x: 598, y: 120, ww: 88, hh: 46, col: "#488658", opt: true, href: "10-LightingComposite.html" },
-    { id: "sky",  name: "大气体积云", sub: "Rayleigh/FBM", x: 710, y: 46, ww: 94, hh: 46, col: "#3a80c6", opt: true, href: "12-SkyAndCloud.html" },
-    { id: "tran", name: "半透明",   sub: "SortedAlpha", x: 710, y: 120, ww: 94, hh: 46, col: "#34a8b2", opt: true, href: "13-Translucency.html" },
-    { id: "part", name: "粒子公告牌", sub: "GPU Particles", x: 710, y: 194, ww: 94, hh: 46, col: "#c07634", opt: true, href: "14-ParticleAndBillboard.html" },
-    { id: "pp",   name: "后处理链", sub: "Bloom + ACES", x: 834, y: 120, ww: 100, hh: 46, col: "#764a9e", opt: true, href: "16-PostProcess-Engine-Editor.html" }
+    { id: "skin", name: "骨骼蒙皮", sub: "Compute LBS", x: 14, y: 126, ww: 84, hh: 46, col: "#c65c52", opt: true, href: "15-SkeletalSkinning-Vegetation.html" },
+    { id: "vis",  name: "可见性",   sub: "Fwd/GPU-Drv", x: 112, y: 126, ww: 88, hh: 46, col: "#2a6ca8", opt: false, href: "05-Visibility.html" },
+    { id: "decal",name: "延迟贴花", sub: "OBB Decal", x: 214, y: 162, ww: 84, hh: 46, col: "#9e4286", opt: true, href: "11-DeferredDecal.html" },
+    { id: "shd",  name: "阴影",     sub: "CSM+DynPt", x: 214, y: 52,  ww: 84, hh: 46, col: "#8a682a", opt: true, href: "06-Shadows.html" },
+    { id: "lit",  name: "延迟光照", sub: "Std/Cluster", x: 314, y: 82, ww: 88, hh: 46, col: "#a85c30", opt: false, href: "07-DeferredLighting.html" },
+    { id: "gi",   name: "全局光照", sub: "RT DDGI/SSGI", x: 314, y: 196, ww: 92, hh: 46, col: "#2c9280", opt: true, href: "08-GlobalIllumination.html" },
+    { id: "den",  name: "GI 降噪",  sub: "SVGF/ReLAX", x: 422, y: 196, ww: 88, hh: 46, col: "#4098a8", opt: true, href: "09-GIDenoiser.html" },
+    { id: "comp", name: "光照合成", sub: "Composite", x: 526, y: 126, ww: 84, hh: 46, col: "#488658", opt: true, href: "10-LightingComposite.html" },
+    { id: "sky",  name: "大气体积云", sub: "Rayleigh/FBM", x: 626, y: 46, ww: 90, hh: 46, col: "#3a80c6", opt: true, href: "12-SkyAndCloud.html" },
+    { id: "tran", name: "半透明",   sub: "Beer-Lambert", x: 626, y: 126, ww: 90, hh: 46, col: "#34a8b2", opt: true, href: "13-Translucency.html" },
+    { id: "part", name: "粒子公告牌", sub: "GPU Particle", x: 626, y: 206, ww: 90, hh: 46, col: "#c07634", opt: true, href: "14-ParticleAndBillboard.html" },
+    { id: "taa",  name: "TemporalAA", sub: "TAA + RCAS", x: 736, y: 126, ww: 92, hh: 46, col: "#3b82f6", opt: true, href: "16-PostProcess-Engine-Editor.html#taa" },
+    { id: "pp",   name: "后处理链", sub: "Bloom + ACES", x: 848, y: 126, ww: 96, hh: 46, col: "#764a9e", opt: true, href: "16-PostProcess-Engine-Editor.html" }
   ];
   const map = Object.fromEntries(nodes.map(n => [n.id, n]));
   const edges = [
     ["skin","vis",0],["skin","shd",0],["vis","decal",0],["decal","lit",0],["shd","lit",0],
     ["decal","gi",0],["shd","gi",0],["lit","comp",0],["gi","den",0],["den","comp",0],
-    ["comp","sky",0],["sky","tran",0],["tran","part",0],["part","pp",0],
-    ["lit","tran",1],["den","tran",1],["lit","part",1]
+    ["comp","sky",0],["sky","tran",0],["tran","part",0],["part","taa",0],["taa","pp",0],
+    ["lit","tran",1],["den","tran",1],["vis","taa",1]
   ];
 
   let hovered = null;
@@ -116,12 +137,12 @@
       const a = map[aId], b = map[bId];
       const x0 = a.x + a.ww, y0 = a.y + a.hh / 2;
       const x3 = b.x, y3 = b.y + b.hh / 2;
-      const dx = Math.max(24, Math.abs(x3 - x0) * 0.45);
+      const dx = Math.max(20, Math.abs(x3 - x0) * 0.42);
       ctx.save();
       ctx.setLineDash(dashed ? [5, 4] : []);
       const hi = hovered && (hovered.id === aId || hovered.id === bId);
-      ctx.strokeStyle = hi ? "#4fa8ff" : (dashed ? "rgba(154,167,189,0.45)" : "rgba(154,167,189,0.75)");
-      ctx.lineWidth = hi ? 2.4 : 1.5;
+      ctx.strokeStyle = hi ? "#4fa8ff" : (dashed ? "rgba(154,167,189,0.4)" : "rgba(154,167,189,0.75)");
+      ctx.lineWidth = hi ? 2.4 : 1.4;
       ctx.beginPath();
       ctx.moveTo(x0, y0);
       ctx.bezierCurveTo(x0 + dx, y0, x3 - dx, y3, x3, y3);
@@ -144,11 +165,11 @@
       ctx.roundRect(n.x, n.y, n.ww, 10, [8,8,0,0]);
       ctx.fill();
       ctx.fillStyle = "#e6edf7";
-      ctx.font = "600 11.5px Segoe UI, Microsoft YaHei, sans-serif";
-      ctx.fillText(n.name, n.x + 8, n.y + 26);
+      ctx.font = "600 11px Segoe UI, Microsoft YaHei, sans-serif";
+      ctx.fillText(n.name, n.x + 7, n.y + 26);
       ctx.fillStyle = "#9aa7bd";
-      ctx.font = "10px Consolas, monospace";
-      ctx.fillText(n.sub, n.x + 8, n.y + 40);
+      ctx.font = "9.5px Consolas, monospace";
+      ctx.fillText(n.sub, n.x + 7, n.y + 40);
       ctx.restore();
     }
   }

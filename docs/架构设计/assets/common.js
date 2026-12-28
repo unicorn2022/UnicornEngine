@@ -1,7 +1,7 @@
 (function () {
   const NAV_ITEMS = [
     { group: "总览", items: [
-      { href: "index.html", num: "00", title: "架构总览与 12 阶段特效图" }
+      { href: "index.html", num: "00", title: "架构总览与 13 阶段特效图" }
     ]},
     { group: "底层与核心运行时", items: [
       { href: "01-Core.html", num: "01", title: "Core 核心基础" },
@@ -9,7 +9,7 @@
       { href: "03-RenderCore.html", num: "03", title: "RenderCore 三线程与 RDG" },
       { href: "04-AssetCore.html", num: "04", title: "AssetCore 资产与 Meshlet" }
     ]},
-    { group: "渲染管线 12 阶段特性", items: [
+    { group: "渲染管线 13 阶段特性", items: [
       { href: "05-Visibility.html", num: "05", title: "Visibility 可见性" },
       { href: "06-Shadows.html", num: "06", title: "Shadows 阴影" },
       { href: "07-DeferredLighting.html", num: "07", title: "DeferredLighting 延迟光照" },
@@ -21,7 +21,7 @@
       { href: "13-Translucency.html", num: "13", title: "Translucency 半透明" },
       { href: "14-ParticleAndBillboard.html", num: "14", title: "ParticleAndBillboard 粒子" },
       { href: "15-SkeletalSkinning-Vegetation.html", num: "15", title: "骨骼蒙皮与风场植被" },
-      { href: "16-PostProcess-Engine-Editor.html", num: "16", title: "后处理 / Engine / 编辑器" }
+      { href: "16-PostProcess-Engine-Editor.html", num: "16", title: "TAA / 后处理 / Engine / 编辑器" }
     ]}
   ];
 

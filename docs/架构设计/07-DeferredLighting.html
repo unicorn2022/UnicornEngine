@@ -11,13 +11,31 @@
   <main class="main">
     <div class="hero">
       <h1>07 · DeferredLighting 延迟光照阶段（Standard / Clustered）</h1>
-      <p>读取 <code>GBufferA/B/C(HDR Emissive)</code> 与 <code>SceneDepth</code>，执行 Cook-Torrance GGX PBR 直接光着色与 CSM/点光源阴影，支持 <code>Standard</code> 与 <code>Clustered 16×9×24</code>（最多 1,024 动态点光源）切换。</p>
-      <div class="badges"><span class="badge blue">Clustered 16×9×24</span><span class="badge">Cook-Torrance PBR</span><span class="badge warn">≤ 1024 动态点光源</span></div>
+      <p>读取 <code>GBufferA/B/C(HDR Emissive)</code> 与 <code>SceneDepth</code>，执行 <b>Cook-Torrance GGX PBR + 多 <code>ShadingModelID</code> 分发</b>与 CSM/动态点光阴影，支持 <code>Standard</code> 与 <code>Clustered 16×9×24</code>（最多 1,024 动态点光源）。</p>
+      <div class="badges"><span class="badge blue">Clustered 16×9×24</span><span class="badge">Multi-ShadingModel</span><span class="badge warn">≤ 1024 动态点光源</span></div>
     </div>
 
     <section class="card">
-      <h2>算法原理交互演示：Standard vs Clustered 光源评估开销对比</h2>
-      <p>调节场景动态点光源数量，对比 <code>Standard</code>（逐光源全屏 Quad）与 <code>Clustered</code>（3,456 个 3D 视锥簇预剔除后单 Pass 着色）的计算量差异：</p>
+      <h2>1. 技术原理：Clustered 3D 光源剔除与 PBR / ShadingModel</h2>
+      <div class="step-grid">
+        <div class="step-card">
+          <div class="step-num">CLUSTER · 3,456</div>
+          <h4>对数 Z 切片视锥簇</h4>
+          <p>将视锥划分为 <code>16×9×24 = 3,456</code> 个 3D AABB 簇（近密远疏）。每个像素仅需查自己所属簇内的光源索引列表，将复杂度从 <code>O(Pixels × Lights)</code> 降至 <code>O(Pixels × ClusterLights)</code>。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">PBR · BRDF</div>
+          <h4>Cook-Torrance 微表面模型</h4>
+          <p>镜面项 <code>D·G·F / (4·NdotV·NdotL)</code>（GGX 法线分布 + Smith-Schlick 几何遮蔽 + Schlick 菲涅尔），漫反射遵守能量守恒 <code>(1 - F)(1 - Metallic) · Albedo / π</code>。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">M11 · SHADING</div>
+          <h4>ShadingModelID 延迟分发</h4>
+          <p>基于资产材质扩展（Assimp 解析），支持 <code>DefaultLit</code>、<code>ClearCoat</code>（双层高光清漆）、<code>Subsurface</code>（环绕次表面散射）与 <code>Unlit</code>（跳过光照直接输出）。</p>
+        </div>
+      </div>
+
+      <h3>交互演示：Standard vs Clustered 光源评估开销对比</h3>
       <div class="demo-box">
         <canvas id="clusterCanvas" width="840" height="230"></canvas>
         <div class="controls">
@@ -25,29 +43,37 @@
           <span class="stat-pill" id="clStat"></span>
         </div>
       </div>
+      <div class="formula">slice = floor(log(z / NearZ) / log(FarZ / NearZ) * 24) &nbsp;|&nbsp; 开启 LightingComposite + GI 时自动抑制默认 Diffuse IBL 防双算</div>
     </section>
 
     <section class="card">
-      <h2>具体实现思路</h2>
-      <ul>
-        <li><b>3D 簇划分缓存</b>：视口尺寸、NearZ、FarZ 变化时才调度 <code>ClusterBuildAABB.usf</code> 重建 <code>16×9×24 = 3456</code> 个视图空间 AABB。</li>
-        <li><b>对数 Z 切片</b>：<code>slice = floor(log(z / NearZ) / log(FarZ / NearZ) * 24)</code>，保证近景精度。</li>
-        <li><b>HDR Emissive 叠加</b>：直接从 <code>GBufferC.rgb</code> 读取材质自发光并叠加至 <code>SceneColorHDR</code>，无需额外 Pass 即可驱动 HDR Bloom 与 SSGI 反弹。</li>
-      </ul>
+      <h2>2. 代码实现剖析</h2>
+      <div class="code-caption">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Cpp/Private/ClusteredDeferredLightingPass.cpp</div>
+      <pre class="code">// 1. 仅在 Viewport / NearZ / FarZ 变化时重建 16×9×24 AABB 缓存
+if (bAABBDirty) DispatchClusterBuildAABB(Cmd, ...);
+// 2. 每帧按动态点光源包围球与簇 AABB 求交，写入 Compact LightIndexList
+DispatchClusterLightCull(Cmd, LightBuf, ClusterAABBBuf, ...);
+// 3. 单 Pass 计算直接光 + CSM + 动态点光阴影（8-tap Vogel Disk）+ GBufferC HDR Emissive
+DispatchClusteredDeferredLighting(Cmd, GBuffer, ShadowData, bSuppressDiffuseIBL, ...);</pre>
+      <div class="callout tip">
+        <b>能量守恒配合</b>：当 <code>LightingCompositePass</code> 开启且全局光照（SSGI/DDGI/Hybrid/ReSTIR）激活时，<code>RenderPipeline.cpp</code> 传入 <code>bSuppressDiffuseIBL = true</code>，避免延迟光照与后续 GI 叠加导致暗部漫反射环境光重复计算。
+      </div>
     </section>
 
     <section class="card">
-      <h2>代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/Features/DeferredLighting/
-├── Standard/
-│   ├── Cpp/{Public,Private}/StandardDeferredLightingPass.*
-│   └── Shaders/StandardDeferredLighting.usf
-└── Clustered/
-    ├── Cpp/{Public,Private}/ClusteredDeferredLightingPass.*
-    └── Shaders/
-        ├── ClusterBuildAABB.usf
-        ├── ClusterLightCull.usf
-        └── ClusteredDeferredLighting.usf</pre>
+      <h2>3. 代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/
+├── Common/Shaders/BRDF.ush           # Cook-Torrance GGX 与 ShadingModel 分发
+└── Features/DeferredLighting/
+    ├── Standard/
+    │   ├── Cpp/{Public,Private}/StandardDeferredLightingPass.*
+    │   └── Shaders/StandardDeferredLighting.usf
+    └── Clustered/
+        ├── Cpp/{Public,Private}/ClusteredDeferredLightingPass.*
+        └── Shaders/
+            ├── ClusterBuildAABB.usf
+            ├── ClusterLightCull.usf
+            └── ClusteredDeferredLighting.usf</pre>
     </section>
 
     <div class="page-nav"><a href="06-Shadows.html">← 06 Shadows</a><a href="08-GlobalIllumination.html">08 GlobalIllumination →</a></div>

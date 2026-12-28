@@ -11,13 +11,31 @@
   <main class="main">
     <div class="hero">
       <h1>09 · GIDenoiser 独立 GI 降噪阶段</h1>
-      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，支持右键热切换 <b>SVGF 时空小波</b>、<b>ReLAX 时域累积</b>、<b>联合双边滤波</b> 或 <b>空实现直通</b>。</p>
-      <div class="badges"><span class="badge blue">SVGF (默认)</span><span class="badge">ReLAX (抗闪烁)</span><span class="badge">Bilateral (零拖影)</span><span class="badge warn">--denoiser 参数</span></div>
+      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，支持右键热切换 <b>SVGF 时空方差引导小波</b>、<b>ReLAX 时域累积</b>、<b>联合双边滤波</b> 或 <b>空实现直通</b>。</p>
+      <div class="badges"><span class="badge blue">SVGF (默认)</span><span class="badge">ReLAX (抗闪烁)</span><span class="badge">Bilateral (零拖影)</span><span class="badge warn">CpuVisible Uniform</span></div>
     </div>
 
     <section class="card">
-      <h2>算法原理交互演示：含噪阶跃信号下的 4 种降噪器对比</h2>
-      <p>模拟康奈尔箱墙角（存在几何/亮度跳变）叠加随机 GI 噪声，切换算法或调节噪声强度，观察 <b>降噪平滑度</b> 与 <b>边缘保持能力</b>：</p>
+      <h2>1. 技术原理：时域重投影与方差引导 À-Trous 边缘保持滤波</h2>
+      <div class="step-grid">
+        <div class="step-card">
+          <div class="step-num">TEMPORAL</div>
+          <h4>运动矢量重投影 + 亮度矩</h4>
+          <p>用 <code>MotionVector</code> 将当前像素反投影到上一帧历史 GI，通过法线夹角与线性深度阈值拒绝失效历史（Disocclusion）。SVGF 同时累积一阶矩 <code>μ₁</code> 与二阶矩 <code>μ₂</code> 计算局部方差 <code>σ² = max(μ₂ - μ₁², 0)</code>。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">SPATIAL · À-TROUS</div>
+          <h4>空洞小波（步长 1 / 2 / 4）</h4>
+          <p>固定 5×5 高斯核要覆盖大范围噪声需要极高采样开销。À-Trous 逐轮将核步长翻倍（<code>step = 2^i</code>），仅需 3 轮 5×5 采样即可达到大半径平滑，同时用 <code>w_n · w_z · w_l</code> 权重阻止跨墙角/跨物体的颜色渗透。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">VARIANCE</div>
+          <h4>自适应滤波强度</h4>
+          <p>方差越大（刚解遮挡、样本数少），亮度权重 <code>w_l</code> 越宽松，快速抹平噪点；累积多帧后方差收敛，滤波核自动收紧，保留清晰的接触阴影与间接色渗细节。</p>
+        </div>
+      </div>
+
+      <h3>交互演示：含噪阶跃信号下的 4 种降噪器对比</h3>
       <div class="demo-box">
         <canvas id="denCanvas" width="840" height="240"></canvas>
         <div class="controls">
@@ -32,20 +50,23 @@
     </section>
 
     <section class="card">
-      <h2>算法选型对比</h2>
+      <h2>2. 代码实现剖析</h2>
       <table>
         <thead><tr><th>实现类名</th><th>时域历史</th><th>空域滤波</th><th>适用场景</th></tr></thead>
         <tbody>
           <tr><td><code>SVGFDenoiserPass</code></td><td>MV 重投影 + 3.5σ 方差裁剪 + 亮度矩</td><td>3 轮方差引导 À-Trous</td><td>通用默认，兼顾响应速度与收敛度</td></tr>
-          <tr><td><code>ReLAXDenoiserPass</code></td><td>平滑 EMA（<code>Alpha=0.08</code>，无严苛裁剪）</td><td>3 轮深度/法线 À-Trous</td><td>康奈尔箱等小面积 HDR 顶灯防闪烁</td></tr>
+          <tr><td><code>ReLAXDenoiserPass</code></td><td>平滑 EMA（<code>Alpha=0.08</code>）</td><td>3 轮深度/法线 À-Trous</td><td>康奈尔箱等小面积 HDR 顶灯防闪烁</td></tr>
           <tr><td><code>BilateralDenoiserPass</code></td><td>无（零拖影）</td><td>2 轮 5×5 联合双边滤波</td><td>高速运动镜头 / 历史对比基准</td></tr>
           <tr><td><code>NullRenderPass</code></td><td>无</td><td>直通</td><td>直接查看 <code>SSGI / ReSTIR</code> 原始噪点信号</td></tr>
         </tbody>
       </table>
+      <div class="callout warn">
+        <b>实战坑点（已修复）</b>：SVGF / ReLAX / Bilateral 与 ReSTIRGI 的每帧视图 Uniform 缓冲必须带有 <code>EBufferUsageFlags::CpuVisible</code>，否则 <code>FVulkanBuffer::UpdateData</code> 会因 <code>MappedPtr == nullptr</code> 静默跳过写入，导致降噪器读到全零/脏矩阵并产生竖纹伪影。
+      </div>
     </section>
 
     <section class="card">
-      <h2>代码结构</h2>
+      <h2>3. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/Features/Denoiser/
 ├── SVGF/       # SVGFDenoiserPass + SVGFTemporal.usf + SVGFAtrous.usf
 ├── ReLAX/      # ReLAXDenoiserPass + ReLAXTemporal.usf + ReLAXAtrous.usf

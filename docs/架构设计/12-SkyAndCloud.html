@@ -11,12 +11,31 @@
   <main class="main">
     <div class="hero">
       <h1>12 · SkyAndCloud 大气散射与体积云阶段</h1>
-      <p>结合物理近似的 <b>Rayleigh / Mie 大气散射</b> 天空穹顶、<b>24 步 FBM 体积云光线步进</b>（高度层 1500m–4200m）以及指数高度空气透视雾，响应场景图中的 <code>SkyAtmosphere</code> 节点。</p>
-      <div class="badges"><span class="badge blue">Rayleigh + Mie</span><span class="badge">24 步 FBM 体积云</span><span class="badge warn">空气透视雾</span></div>
+      <p>结合物理近似的 <b>Rayleigh / Mie 大气散射</b> 天空穹顶、<b>24 步 FBM 体积云光线步进</b>（高度层 1500m–4200m，含 Beer-Powder 透射）以及指数高度空气透视雾，实时响应场景图中的 <code>SkyAtmosphere</code> 节点。</p>
+      <div class="badges"><span class="badge blue">Rayleigh + Mie</span><span class="badge">24 步 FBM 体积云</span><span class="badge warn">Beer-Powder + 空气透视</span></div>
     </div>
 
     <section class="card">
-      <h2>算法原理交互演示：太阳高度角与云层覆盖率</h2>
+      <h2>1. 技术原理：双散射相位函数与体积云积分</h2>
+      <div class="step-grid">
+        <div class="step-card">
+          <div class="step-num">RAYLEIGH &amp; MIE</div>
+          <h4>蓝天与日晕成因</h4>
+          <p><b>Rayleigh 散射</b>与波长四次方成反比，短波蓝光更易散射形成湛蓝天空，低太阳角路径变长后红橙光留存形成晚霞；<b>Mie 散射</b>（Henyey-Greenstein 相位函数）产生太阳周围强烈的向前散射光晕。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">CLOUD · MARCH</div>
+          <h4>Beer-Powder 体积光照</h4>
+          <p>沿视线在 1500m–4200m 云壳内做 24 步 FBM 密度采样。太阳方向透射率用 <code>exp(-τ) · (1 - exp(-2τ))</code>（Beer-Powder）近似云层边缘的银边（Silver Lining）与厚重暗底。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">AERIAL · FOG</div>
+          <h4>指数高度空气透视</h4>
+          <p>对有限深度像素（<code>SceneDepth &gt; 0</code>）根据距离与高度计算散射消光因子，让远景建筑自然融入地平线雾色。</p>
+        </div>
+      </div>
+
+      <h3>交互演示：太阳高度角与云层覆盖率</h3>
       <div class="demo-box">
         <canvas id="skyCanvas" width="840" height="240"></canvas>
         <div class="controls">
@@ -27,10 +46,10 @@
     </section>
 
     <section class="card">
-      <h2>代码结构</h2>
+      <h2>2. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/Features/SkyAndCloud/
-├── Cpp/{Public,Private}/SkyAndCloudPass.*
-└── Shaders/SkyAndCloud.usf     # Rayleigh/Mie 散射 + 24 步 FBM 云层 + 空气透视</pre>
+├── Cpp/{Public,Private}/SkyAndCloudPass.*  # 绑定 CloudCoverage/Density/WindSpeed/AerialFogDensity
+└── Shaders/SkyAndCloud.usf                 # Rayleigh/Mie 散射 + 24 步 FBM 云层 + 空气透视</pre>
     </section>
 
     <div class="page-nav"><a href="11-DeferredDecal.html">← 11 DeferredDecal</a><a href="13-Translucency.html">13 Translucency →</a></div>
@@ -51,12 +70,10 @@
     g.addColorStop(0.75, t < 0.35 ? "#d97746" : "#6ca6df");
     g.addColorStop(1, t < 0.35 ? "#f6b26b" : "#cfe4f8");
     ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
-    // Sun disc
     const sx = w * 0.65, sy = h * (0.9 - t * 0.72);
     const sg = ctx.createRadialGradient(sx, sy, 4, sx, sy, 90);
     sg.addColorStop(0, "rgba(255,248,210,1)"); sg.addColorStop(0.3, "rgba(255,200,120,0.45)"); sg.addColorStop(1, "rgba(255,180,100,0)");
     ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(sx, sy, 90, 0, Math.PI * 2); ctx.fill();
-    // Cloud puffs
     const n = Math.round(cov * 24);
     for (let i = 0; i < n; i++) {
       const cx = (i * 137) % w, cy = 40 + ((i * 53) % 70);

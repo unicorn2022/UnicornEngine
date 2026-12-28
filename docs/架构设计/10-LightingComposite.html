@@ -11,12 +11,13 @@
   <main class="main">
     <div class="hero">
       <h1>10 · LightingComposite 光照合成阶段</h1>
-      <p>合并延迟直接光照（<code>SceneColorHDR</code>）与经 <code>GIDenoiser</code> 降噪后的间接辐照度，并输出双缓冲 <code>CompositeHDR_History[2]</code> 供下一帧 GI 多次反弹使用。</p>
-      <div class="badges"><span class="badge blue">DirectHDR + Indirect GI</span><span class="badge">双缓冲历史反馈</span></div>
+      <p>合并延迟直接光照（<code>SceneColorHDR</code>）与经 <code>GIDenoiser</code> 降噪后的间接辐照度，并输出乒乓双缓冲 <code>CompositeHDR_History[2]</code> 供下一帧 SSGI / ReSTIR GI 形成无限多次反弹闭环。</p>
+      <div class="badges"><span class="badge blue">DirectHDR + Indirect GI</span><span class="badge">Multi-Bounce Feedback</span><span class="badge warn">能量守恒</span></div>
     </div>
 
     <section class="card">
-      <h2>算法原理交互演示：5 种混合模式公式</h2>
+      <h2>1. 技术原理：解耦合成与多弹射反馈闭环</h2>
+      <p>渲染管线将 <b>直接光</b>（<code>DeferredLighting</code>）、<b>原始间接辐照度</b>（<code>GlobalIllumination</code>）与 <b>降噪</b>（<code>GIDenoiser</code>）解耦，最后在 <code>LightingComposite</code> 中按材质漫反射反照率 <code>(1 - Metallic) · BaseColor · AO</code> 调制间接辐照度。这样无论上游切换哪种 GI 或降噪器，下游合成公式与多弹射历史反馈都保持统一。</p>
       <div class="demo-box">
         <canvas id="compCanvas" width="840" height="200"></canvas>
         <div class="controls">
@@ -37,10 +38,21 @@
     </section>
 
     <section class="card">
-      <h2>代码结构</h2>
+      <h2>2. 代码实现剖析</h2>
+      <div class="code-caption">Source/Runtime/Engine/Pipeline/Cpp/Private/RenderPipeline.cpp</div>
+      <pre class="code">// 每视口独立维护 CompositeHistory[2]，避免多视口（主视口 + 预览视口）互相污染历史帧
+Ctx.ViewportState.EnsureCompositeHistory(W, H);
+State.PrevCompositeHDR = Ctx.Builder.RegisterExternalTexture("CompositeHDR_Prev", ...);
+State.CurrCompositeHDR = Ctx.Builder.RegisterExternalTexture("CompositeHDR_Curr", ...);
+Ctx.Builder.QueueTextureExtraction(State.CurrCompositeHDR, ERHIAccess::SRVCompute);</pre>
+      <p>合成阶段读取 <code>GBufferC.a</code> 作为局部环境光遮蔽（AO），在金属度高的表面自动衰减漫反射间接光以符合 PBR 能量守恒，同时把结果注册到 <code>FRDGBlackboard</code> 供后续大气、半透明、粒子、TAA 与后处理链消费。</p>
+    </section>
+
+    <section class="card">
+      <h2>3. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/Features/LightingComposite/
 ├── Cpp/{Public,Private}/LightingCompositePass.*   # EGIBlendMode (0..4)
-└── Shaders/LightingComposite.usf                  # 读取 GBufferC.a 作为 AO</pre>
+└── Shaders/LightingComposite.usf                  # Direct + DiffuseAlbedo * AO * IndirectIrr</pre>
     </section>
 
     <div class="page-nav"><a href="09-GIDenoiser.html">← 09 GIDenoiser</a><a href="11-DeferredDecal.html">11 DeferredDecal →</a></div>

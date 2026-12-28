@@ -10,14 +10,32 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>04 · AssetCore 资产导入与 Meshlet 烘焙</h1>
-      <p>统一封装 Assimp 多格式导入（OBJ/FBX/glTF/DAE，含 HDR Emissive 与贴图）、meshoptimizer LOD 与 Meshlet 簇展开，以及按模型粒度的 <code>.uasset v5</code> 场景私有缓存。</p>
-      <div class="badges"><span class="badge blue">Assimp</span><span class="badge">meshoptimizer</span><span class="badge warn">.uasset v5</span></div>
+      <h1>04 · AssetCore 资产导入、异步管线与 Meshlet 烘焙</h1>
+      <p>封装 <b>10 阶段异步多线程场景导入</b>、超大 OBJ 分块并行解析（<code>FParallelObjImporter</code>）、Assimp v5.4.3 扩展材质与骨骼动画解析、meshoptimizer LOD/Meshlet 展开、二进制 <code>.uasset v8</code> 缓存，以及 <code>FGPUScene</code> 去重上传与 BLAS/TLAS / 体素构建。</p>
+      <div class="badges"><span class="badge blue">Assimp v5.4.3</span><span class="badge">ParallelObjImporter</span><span class="badge">meshoptimizer</span><span class="badge warn">.uasset v8</span></div>
     </div>
 
     <section class="card">
-      <h2>算法原理交互演示：Meshlet 簇划分与包围球/法线锥</h2>
-      <p>调节每个 Meshlet 的最大三角形上限（默认 <code>≤ 124</code> 三角形 / <code>≤ 64</code> 顶点），观察网格如何被切分为局部紧凑的 GPU 剔除簇：</p>
+      <h2>1. 技术原理：异步并行导入架构与 Meshlet 簇划分</h2>
+      <div class="step-grid">
+        <div class="step-card">
+          <div class="step-num">STAGE 1~8 (CPU)</div>
+          <h4>协调线程 + FTaskGraph 扇出</h4>
+          <p>用 1 个独立协调线程编排导入流程，向 <code>FTaskGraph</code> 扇出并行任务（避免 Worker 内阻塞 <code>WaitForEvents</code> 导致死锁）：全量哈希校验 → 多线程 OBJ/Assimp 解析 → 材质归并/切线 → Meshlet → LOD1 简化 → 写入 <code>.uasset</code> → 并行 <code>stb_image</code> 纹理解码。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">STAGE 9~10 (GPU)</div>
+          <h4>分帧时间片 GPU 提交</h4>
+          <p>主线程通过 <code>BeginCommitToGPU / StepCommitToGPU(BudgetMs=12ms)</code> 分帧上传贴图与缓冲，避免大场景导入时窗口卡死；完成后切换 <code>EditorWorld</code>、重置 <code>FGPUScene</code> 与管线历史。所有 CPU 阶段支持随时安全取消，原场景无损。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">CLUSTER · MESHLET</div>
+          <h4>紧凑 GPU 剔除簇</h4>
+          <p>按材质边界调用 <code>meshoptimizer</code> 将三角形划分为 <b>≤ 64 顶点 / ≤ 124 三角形</b> 的局部空间紧凑簇，预计算包围球与法线锥（供背面锥剔除），并展开全局索引流，直接服务 GPU-Driven 管线。</p>
+        </div>
+      </div>
+
+      <h3>交互演示：Meshlet 簇划分与包围球</h3>
       <div class="demo-box">
         <canvas id="meshletCanvas" width="840" height="240"></canvas>
         <div class="controls">
@@ -29,26 +47,33 @@
     </section>
 
     <section class="card">
-      <h2>具体实现思路：分模型 .uasset v5 缓存</h2>
+      <h2>2. 代码实现剖析：.uasset v8 与 FGPUScene 资产路由</h2>
       <table>
-        <thead><tr><th>字段</th><th>大小/类型</th><th>用途</th></tr></thead>
+        <thead><tr><th>特性 / 字段</th><th>实现细节</th><th>解决的问题</th></tr></thead>
         <tbody>
-          <tr><td><code>Magic / Version</code></td><td><code>'UAST' / uint32 (5)</code></td><td>版本升级（如新增 Emissive）后自动失效旧缓存并重烘焙。</td></tr>
-          <tr><td><code>SourceHash / OptionsHash</code></td><td><code>uint64 × 2</code></td><td>同时哈希主模型文件与同名 <code>.mtl/.bin</code> 侧车文件。</td></tr>
-          <tr><td><code>Materials[]</code></td><td>含 <code>EmissiveColor[3]</code>、<code>EmissiveTexturePath</code></td><td>保留 HDR 自发光（如 CornellBox <code>Ke 17 12 4</code>）。</td></tr>
-          <tr><td><code>FMeshlet</code></td><td>精确 <code>64 B</code></td><td>包围球 + 法线锥 + 全局 <code>FirstDrawIndex</code> + <code>MaterialIndex</code>。</td></tr>
-          <tr><td>缓存路径分层</td><td><code>&lt;SceneDir&gt;/Cache/Assets/</code></td><td>场景私有隔离，<code>UnicornEngineScene</code> 的 <code>.gitignore</code> 已忽略。</td></tr>
+          <tr><td><code>.uasset v8</code> 二进制格式</td><td>含 <code>SourceHash / OptionsHash</code>（主模型 + <code>.mtl/.bin</code> 侧车）、LODs、Meshlets、材质扩展、<code>FSkeletonData</code></td><td>源模型或导入参数变更自动失效重建；二次打开秒级命中。</td></tr>
+          <tr><td>OBJ 并行解析</td><td><code>FParallelObjImporter</code> 按字节边界切分超大 OBJ（如 BistroExterior 297 万顶点），多线程解析 <code>v/vt/vn/f</code> 后归并</td><td>解决 Assimp 单线程解析百 MB 级 OBJ 过慢问题。</td></tr>
+          <tr><td>glTF 扩展材质</td><td>解析 <code>KHR_materials_transmission</code>、<code>ior</code>、<code>volume</code>（厚度/衰减色/距离）、<code>clearcoat</code>、<code>unlit</code>、<code>map_d</code> Alpha 合并与 GLB 内嵌贴图</td><td>标准 <code>DragonAttenuation</code>、<code>Fox</code>、<code>SanMiguel</code> 零代码改动即用。</td></tr>
+          <tr><td><code>FGPUScene</code> 去重与 RT</td><td>同一 <code>UStaticMesh</code> 的顶点/索引/Meshlet/材质与 <b>BLAS</b> 仅上传一份，多实例仅存 160B <code>FGPUSceneInstance</code> + <b>TLAS</b> 实例与 <code>32×16×32</code> 体素缓存</td><td>万级实例显存极低，且同时支撑 GPU-Driven 与 Hardware RayQuery DDGI。</td></tr>
         </tbody>
       </table>
+      <div class="code-caption">Source/Runtime/AssetCore/AssetRegistry/Cpp/Private/AssetArchive.cpp</div>
+      <pre class="code">// 缓存路径分层：场景私有隔离（UnicornEngineScene 的 .gitignore 已排除 **/Cache/ 与 *.uasset）
+// D:/UnicornEngine/Content/Scenes/&lt;SceneName&gt;/Cache/Assets/&lt;Model&gt;_&lt;hash&gt;.uasset
+// 编辑器启动 PIE 快照时写入 AssetCacheDir 字段，使子进程 UnicornGame.exe 直接命中同一份缓存！</pre>
     </section>
 
     <section class="card">
-      <h2>代码结构</h2>
+      <h2>3. 代码结构</h2>
       <pre class="tree">Source/Runtime/AssetCore/
-├── AssetTypes/Cpp/      # UStaticMesh, UTexture2D, FMeshlet(64B), FMaterialAssetData
-├── Importers/Cpp/       # FAssimpImporter (坐标变换/PBR/Emissive/AlphaMask)
-├── MeshProcessing/Cpp/  # FMeshProcessor (meshoptimizer 顶点优化/LOD/Meshlet)
-└── AssetRegistry/Cpp/   # FAssetArchive (v5 二进制读写与哈希校验)</pre>
+├── AssetTypes/Cpp/
+│   ├── Public/StaticMesh.h           # UStaticMesh / FMeshLOD / FMaterialAssetData (ShadingModel/BlendMode)
+│   └── Public/SkeletonAsset.h        # FSkeletonData / FSkeletonLocalPose / EvaluateBlendedPose
+├── Importers/Cpp/
+│   ├── Public/AssetImporter.h        # FAssimpImporter / FSceneImportProgress (10 阶段)
+│   └── Private/ParallelObjImporter.cpp # 超大 OBJ 字节分块并行解析
+├── MeshProcessing/Cpp/               # FMeshProcessor (meshoptimizer 顶点优化/LOD/Meshlet)
+└── AssetRegistry/Cpp/                # FAssetArchive (.uasset v8 二进制读写与哈希校验)</pre>
     </section>
 
     <div class="page-nav"><a href="03-RenderCore.html">← 03 RenderCore</a><a href="05-Visibility.html">05 Visibility →</a></div>

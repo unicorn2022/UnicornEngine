@@ -10,13 +10,14 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>13 · Translucency 半透明阶段（从远到近前向混合）</h1>
-      <p>在大气与不透明光照合成完成后，按与相机的距离 <b>从远到近排序</b> 执行前向 Alpha 混合 PBR 绘制（只读 Reversed-Z 深度测试），支持水晶球 / 玻璃幕板 / 能量块与 IOR 菲涅尔反射。</p>
-      <div class="badges"><span class="badge blue">Back-to-Front 排序</span><span class="badge">IOR Fresnel</span><span class="badge">只读深度测试</span></div>
+      <h1>13 · Translucency 半透明阶段（SortedForward + Beer-Lambert 体积透射）</h1>
+      <p>在大气与不透明合成后，按与相机距离 <b>从远到近排序</b> 执行前向混合（只读 Reversed-Z 深度测试）。M11 起通过 <code>TRANSMISSIVE_ASSET=1</code> 变体原生支持 <b>glTF <code>KHR_materials_transmission</code> + <code>KHR_materials_volume</code> Beer-Lambert 指数吸收</b>（已在 <code>DragonAttenuation.gltf</code> 实测验证）。</p>
+      <div class="badges"><span class="badge blue">Back-to-Front 排序</span><span class="badge">IOR Fresnel</span><span class="badge warn">Beer-Lambert 吸收</span></div>
     </div>
 
     <section class="card">
-      <h2>算法原理交互演示：Alpha 混合顺序与 Schlick Fresnel 反射率</h2>
+      <h2>1. 技术原理：IOR 菲涅尔反射与 Beer-Lambert 体积吸收</h2>
+      <p>物理透射材质（玻璃、玉石、琥珀）不仅在界面产生 Schlick Fresnel 反射，光线穿过厚度为 <code>d</code> 的介质时还会按颜色通道指数衰减：<code>T = exp(-σ · d)</code>，其中消光系数 <code>σ = -ln(AttenuationColor) / AttenuationDistance</code>。<code>FGPUScene</code> 自动将半透明/透射 Meshlet 跳过 GPU-Driven 不透明池，路由至本阶段渲染。</p>
       <div class="demo-box">
         <canvas id="tranCanvas" width="840" height="220"></canvas>
         <div class="controls">
@@ -25,14 +26,14 @@
           <span class="stat-pill" id="tranStat"></span>
         </div>
       </div>
-      <div class="formula">F0 = ((IOR - 1) / (IOR + 1))²  |  F(θ) = F0 + (1 - F0)·(1 - cosθ)⁵</div>
+      <div class="formula">F0 = ((IOR - 1) / (IOR + 1))² &nbsp;|&nbsp; F(θ) = F0 + (1 - F0)(1 - cosθ)⁵ &nbsp;|&nbsp; T(d) = exp(-σ · d)</div>
     </section>
 
     <section class="card">
-      <h2>代码结构</h2>
+      <h2>2. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/Features/Translucency/SortedForward/
-├── Cpp/{Public,Private}/TranslucencyPass.*   # bAlphaBlend=true, 深度只读
-└── Shaders/Translucency.usf                  # 前向 PBR + IOR Fresnel + 方向光高光</pre>
+├── Cpp/{Public,Private}/TranslucencyPass.*   # bAlphaBlend=true, 深度只读, TRANSMISSIVE_ASSET 变体
+└── Shaders/TranslucentPBR.usf                # 前向 PBR + IOR Fresnel + Thickness 贴图 + Beer-Lambert 吸收</pre>
     </section>
 
     <div class="page-nav"><a href="12-SkyAndCloud.html">← 12 SkyAndCloud</a><a href="14-ParticleAndBillboard.html">14 ParticleAndBillboard →</a></div>
@@ -49,7 +50,6 @@
     ctx.clearRect(0, 0, w, h);
     const ior = +iEl.value, alpha = +aEl.value;
     const F0 = Math.pow((ior - 1) / (ior + 1), 2);
-    // Fresnel curve
     ctx.strokeStyle = "#34a8b2"; ctx.lineWidth = 2.5;
     ctx.beginPath();
     for (let i = 0; i <= 90; i++) {
@@ -61,7 +61,6 @@
     ctx.stroke();
     ctx.fillStyle = "#9aa7bd"; ctx.font = "11px Consolas, monospace";
     ctx.fillText("掠射角 0° (正视) → 90° (边缘全反射)", 40, h - 14);
-    // Swatch layers
     ctx.fillStyle = "#d97746"; ctx.fillRect(540, 56, 130, 110);
     ctx.fillStyle = `rgba(89, 217, 255, ${alpha})`; ctx.fillRect(600, 40, 130, 110);
     ctx.strokeStyle = "#e0f2fe"; ctx.lineWidth = 2; ctx.strokeRect(600, 40, 130, 110);

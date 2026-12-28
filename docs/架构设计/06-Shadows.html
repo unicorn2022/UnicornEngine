@@ -10,39 +10,67 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>06 · Shadows 阴影阶段（4 级 CSM + 点光源 360° 图集）</h1>
-      <p>方向光采用 <b>4 级联阴影贴图（CSM）</b> 共享 <code>4096×4096</code> 深度图集并做级联过渡混合；局部点光源支持独立阴影开关，按需动态分配 <code>2048×2048</code> 六面体 360° 阴影图集（最多 8 盏）。</p>
-      <div class="badges"><span class="badge blue">4 级 CSM · 4096</span><span class="badge">点光源 360° · 最多 8 盏</span><span class="badge warn">Texel Snap 防闪烁</span></div>
+      <h1>06 · Shadows 阴影阶段（4 级 CSM + 动态点光阴影图集）</h1>
+      <p>方向光采用 <b>4 级联阴影贴图（CSM）</b>（<code>4096×4096</code>，自适应纹素法线偏移与坡度深度偏移）；局部点光源在 M12 升级为 <b><code>2048×2048</code> 16×16 网格动态 Tile 分配器（<code>512² / 256² / 128²</code>）</b> 与 <b>8-tap Vogel Disk + IGN 软阴影过滤</b>。</p>
+      <div class="badges"><span class="badge blue">4 级 CSM · 4096</span><span class="badge">动态 Tile 512/256/128</span><span class="badge warn">Vogel Disk + IGN PCF</span></div>
     </div>
 
     <section class="card">
-      <h2>算法原理交互演示：CSM 对数/均匀混合级联分割（PSSM）</h2>
-      <p>调节 PSSM 权重因子 <code>λ</code>，观察 4 级级联切分距离如何平衡近景阴影锐度与远景覆盖范围：</p>
+      <h2>1. 技术原理：自适应 Bias、动态 Tile 优先级与 Vogel Disk 软阴影</h2>
+      <div class="step-grid">
+        <div class="step-card">
+          <div class="step-num">CSM · ANTI-ACNE</div>
+          <h4>Texel Snap + 自适应法线/坡度偏移</h4>
+          <p>固定世界厘米数的 NormalBias 在近景导致漏光（Peter-Panning）、在远景产生条纹（Shadow Acne）。引擎按每级级联真实世界纹素尺寸 <code>CascadeTexelWorld[c]</code> 和入射角 <code>sin θ</code> 动态缩放偏移，并按 <code>SceneBounds</code> 自动放大远级联覆盖大场景（如 BistroExterior）。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">M12 · ATLAS</div>
+          <h4>动态点光源 Tile 分配器</h4>
+          <p>旧版将 <code>2048×2048</code> 固定均分为 8×8（256²），浪费远光分辨率而近光锯齿明显。M12 改为 <code>16×16</code>（128px 基元）网格，按 <code>Score = Radius / Distance</code> 降序分配 <b><code>512²</code> (4×4)、<code>256²</code> (2×2)、<code>128²</code> (1×1)</b>，空间不足时自动降级。</p>
+        </div>
+        <div class="step-card">
+          <div class="step-num">FILTER · PCF</div>
+          <h4>8-tap Vogel Disk + IGN 旋转</h4>
+          <p>规则方格 PCF 容易产生规律锯齿边界。点光源采样结合基于世界坐标的 <b>Interleaved Gradient Noise (IGN)</b> 随机旋转角 <code>φ</code>，将 8 个黄金角螺旋 <b>Vogel Disk</b> 采样点钳制在动态 Tile 边界内执行双线性深度比较。</p>
+        </div>
+      </div>
+
+      <h3>交互演示：CSM PSSM 级联分割 &amp; 动态 16×16 点光图集分配预览</h3>
       <div class="demo-box">
-        <canvas id="csmCanvas" width="840" height="220"></canvas>
+        <canvas id="csmCanvas" width="840" height="230"></canvas>
         <div class="controls">
           <label>PSSM λ <input type="range" id="lambda" min="0" max="1" step="0.05" value="0.75" /></label>
           <label>FarZ (m) <input type="range" id="farZ" min="40" max="200" value="120" /></label>
           <span class="stat-pill" id="csmStat"></span>
         </div>
       </div>
-      <div class="formula">Split(i) = λ · Near · (Far/Near)^(i/4) + (1-λ) · (Near + (Far-Near)·i/4)</div>
+      <div class="formula">Score = Light.Radius / max(Distance, 10.0) &nbsp;|&nbsp; ≥0.45 → 512² &nbsp;·&nbsp; ≥0.18 → 256² &nbsp;·&nbsp; 其他 → 128²</div>
     </section>
 
     <section class="card">
-      <h2>具体实现思路</h2>
+      <h2>2. 代码实现剖析：SharedGpuTypes.h 与 Shadows.ush</h2>
+      <div class="code-caption">Source/Runtime/Renderer/Common/Shaders/Shadows.ush（彻底消除手算字节偏移）</div>
+      <pre class="code">FCSMShadowHeaderGPU H = ShadowBuf.Load&lt;FCSMShadowHeaderGPU&gt;(0u);
+FPointShadowFaceGPU Face = ShadowBuf.Load&lt;FPointShadowFaceGPU&gt;(352u + FlatIdx * 80u);
+float2 TileOffset = Face.AtlasRect.xy; // 动态分配的 UV 偏移
+float  TileScale  = Face.AtlasRect.z;  // 512/2048, 256/2048 或 128/2048
+float  TileSizePx = max(Face.AtlasRect.w, 64.0);
+float  Phi = InterleavedGradientNoiseWorld(WorldPos) * 6.2831853;
+for (int i = 0; i &lt; 8; ++i)
+    Sum += SampleBilinearShadowTap(LocalAtlas, Samp, BaseUV + VogelDiskSample(i, 8, Phi) * 1.65 * Texel, ...);</pre>
       <ul>
-        <li><b>Texel Snapping</b>：每级正交投影中心对齐到阴影贴图纹素网格，消除相机平移时的阴影边缘锯齿闪烁。</li>
-        <li><b>360° 点光源阴影图集</b>：每个开启阴影的点光源动态分配 <code>2048</code> 图集中的 6 个瓦片，Shader 采样时按主轴选择面并执行 9-tap PCF 软化。</li>
-        <li><b>空实现支持</b>：右键“阴影阶段”置空时 <code>SampleCSMShadow</code> 返回 <code>1.0</code>（无阴影直通）。</li>
+        <li><b>Alpha Mask 与骨骼阴影</b>：<code>DrawShadowProxy</code> 支持 <code>bAlphaMasked</code> 分段贴图剔除；<code>CascadedShadowPass</code> 同时消费 <code>FSkeletalSkinningPass::GetShadowDrawItems()</code>，让骨骼角色投射实时动态阴影。</li>
+        <li><b>可测试性</b>：<code>FCascadedShadowPass::AllocatePointShadowAtlasTiles(...)</code> 为纯 CPU 静态方法，已在 <code>EngineTests.cpp</code> 验证 <code>512/256/128</code> 共 18 个面零重叠且不越界。</li>
       </ul>
     </section>
 
     <section class="card">
-      <h2>代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/Features/Shadows/
-├── Cpp/{Public,Private}/CascadedShadowPass.*
-└── Shaders/CSMDepth.usf              # 深度预通道 (支持方向光 CSM 与点光源 6 面)</pre>
+      <h2>3. 代码结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/
+├── Common/Shaders/Shadows.ush        # SampleCSMShadow / SamplePointLightShadow / VogelDisk / IGN
+└── Features/Shadows/
+    ├── Cpp/{Public,Private}/CascadedShadowPass.* # 4 级 CSM + 16×16 动态 Tile 分配器
+    └── Shaders/CSMDepth.usf          # 深度预通道 (支持 Alpha Mask 剔除)</pre>
     </section>
 
     <div class="page-nav"><a href="05-Visibility.html">← 05 Visibility</a><a href="07-DeferredLighting.html">07 DeferredLighting →</a></div>
@@ -51,7 +79,7 @@
 <script src="assets/common.js"></script>
 <script>
 (() => {
-  const s = UnicornDoc.setupCanvas("csmCanvas", 840, 220);
+  const s = UnicornDoc.setupCanvas("csmCanvas", 840, 230);
   if (!s) return;
   const { ctx, w, h } = s;
   const lEl = document.getElementById("lambda"), fEl = document.getElementById("farZ");
@@ -65,19 +93,43 @@
       const uniS = near + (far - near) * (i / 4);
       splits.push(lam * logS + (1 - lam) * uniS);
     }
-    const barX = 40, barW = w - 80, barY = 76, barH = 54;
+    const barX = 32, barW = 540, barY = 72, barH = 54;
     for (let i = 0; i < 4; i++) {
       const x0 = barX + (splits[i] / far) * barW;
       const x1 = barX + (splits[i+1] / far) * barW;
       ctx.fillStyle = cols[i] + "aa"; ctx.strokeStyle = cols[i]; ctx.lineWidth = 2;
       ctx.beginPath(); ctx.roundRect(x0, barY, Math.max(4, x1 - x0 - 2), barH, 6); ctx.fill(); ctx.stroke();
       ctx.fillStyle = "#090c12"; ctx.font = "700 12px Consolas, monospace";
-      if (x1 - x0 > 46) ctx.fillText(`C${i}`, x0 + 8, barY + 24);
+      if (x1 - x0 > 38) ctx.fillText(`C${i}`, x0 + 8, barY + 24);
       ctx.fillStyle = "#e6edf7"; ctx.font = "11px Consolas, monospace";
-      ctx.fillText(`${splits[i+1].toFixed(1)}m`, Math.min(w - 50, x1 - 24), barY + barH + 22);
+      ctx.fillText(`${splits[i+1].toFixed(1)}m`, Math.min(barX + barW - 36, x1 - 24), barY + barH + 20);
     }
     ctx.fillStyle = "#9aa7bd"; ctx.font = "12px Microsoft YaHei, sans-serif";
-    ctx.fillText("相机近裁剪面 → 远裁剪面（每级均分配 2048×2048 子瓦片，共 4096×4096 图集）", barX, 42);
+    ctx.fillText("方向光 CSM 4 级联分割 (4096×4096)", barX, 40);
+
+    // Right side: Dynamic 2048x2048 Point Shadow Atlas preview
+    const ax = 620, ay = 34, asz = 160;
+    ctx.fillStyle = "#161c26"; ctx.strokeStyle = "#2a3448"; ctx.lineWidth = 1.5;
+    ctx.fillRect(ax, ay, asz, asz); ctx.strokeRect(ax, ay, asz, asz);
+    ctx.fillStyle = "#9aa7bd"; ctx.font = "11px Microsoft YaHei, sans-serif";
+    ctx.fillText("动态点光图集 2048²", ax + 24, ay - 10);
+    const tiles = [
+      [0,0,40,"#4fa8ff","512"],[40,0,40,"#4fa8ff","512"],[80,0,40,"#4fa8ff","512"],[120,0,40,"#4fa8ff","512"],
+      [0,40,40,"#4fa8ff","512"],[40,40,40,"#4fa8ff","512"],
+      [80,40,20,"#3dd5b0",""],[100,40,20,"#3dd5b0",""],[120,40,20,"#3dd5b0",""],[140,40,20,"#3dd5b0",""],
+      [80,60,20,"#3dd5b0",""],[100,60,20,"#3dd5b0",""],
+      [120,60,10,"#f5b642",""],[130,60,10,"#f5b642",""],[140,60,10,"#f5b642",""],[150,60,10,"#f5b642",""],
+      [120,70,10,"#f5b642",""],[130,70,10,"#f5b642",""]
+    ];
+    for (const [tx,ty,ts,c,lbl] of tiles) {
+      ctx.fillStyle = c + "77"; ctx.strokeStyle = c; ctx.lineWidth = 1;
+      ctx.fillRect(ax + tx + 1, ay + ty + 1, ts - 2, ts - 2);
+      ctx.strokeRect(ax + tx + 1, ay + ty + 1, ts - 2, ts - 2);
+      if (lbl) { ctx.fillStyle = "#090c12"; ctx.font = "700 10px Consolas, monospace"; ctx.fillText(lbl, ax + tx + 10, ay + ty + 24); }
+    }
+    ctx.fillStyle = "#9aa7bd"; ctx.font = "10.5px Consolas, monospace";
+    ctx.fillText("蓝:近光512² 绿:中256² 黄:远128²", ax - 8, ay + asz + 18);
+
     document.getElementById("csmStat").textContent = `C0=${splits[1].toFixed(1)}m · C1=${splits[2].toFixed(1)}m · C2=${splits[3].toFixed(1)}m · C3=${splits[4].toFixed(1)}m`;
   }
   lEl.oninput = fEl.oninput = draw;
