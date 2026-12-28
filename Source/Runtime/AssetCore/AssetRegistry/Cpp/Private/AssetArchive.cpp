@@ -135,7 +135,7 @@ namespace
         uint64 Total = 256;
         for (const auto& M : Mesh.RenderData.Materials)
         {
-            Total += 128 + M.Name.size() + M.AlbedoTexturePath.size() +
+            Total += 128 + M.Name.size() + M.AlbedoTexturePath.size() + M.OpacityTexturePath.size() +
                 M.MetallicRoughnessTexturePath.size() + M.EmissiveTexturePath.size();
         }
         for (const auto& L : Mesh.RenderData.LODs)
@@ -333,6 +333,7 @@ bool FAssetArchive::SaveStaticMesh(
         WritePOD(Out, M.Roughness);
         WritePOD(Out, M.EmissiveColor);
         WriteString(Out, M.AlbedoTexturePath);
+        WriteString(Out, M.OpacityTexturePath);
         WriteString(Out, M.MetallicRoughnessTexturePath);
         WriteString(Out, M.EmissiveTexturePath);
         const uint8 AlphaMaskByte = M.bAlphaMasked ? 1u : 0u;
@@ -425,6 +426,7 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, u
         if (!ReadString(In, M.Name) || !ReadPOD(In, M.BaseColor) || !ReadPOD(In, M.Metallic) ||
             !ReadPOD(In, M.Roughness) || !ReadPOD(In, M.EmissiveColor) ||
             !ReadString(In, M.AlbedoTexturePath) ||
+            !ReadString(In, M.OpacityTexturePath) ||
             !ReadString(In, M.MetallicRoughnessTexturePath) ||
             !ReadString(In, M.EmissiveTexturePath) ||
             !ReadPOD(In, AlphaMaskByte) || !ReadPOD(In, M.AlphaCutoff))

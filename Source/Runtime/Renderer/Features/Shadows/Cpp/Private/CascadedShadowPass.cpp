@@ -7,8 +7,12 @@ namespace
     struct FCSMDepthPC
     {
         float LightMVP[16];
+        uint32 AlbedoTexIdx = 0xFFFFu;
+        uint32 SamplerIdx = 0u;
+        float AlphaCutoff = 0.5f;
+        uint32 Flags = 0u;
     };
-    static_assert(sizeof(FCSMDepthPC) == 64, "FCSMDepthPC must be 64 bytes");
+    static_assert(sizeof(FCSMDepthPC) == 80, "FCSMDepthPC must be 80 bytes");
 
     struct FCSMShadowDataGPU
     {
@@ -147,6 +151,7 @@ FPassMemoryFootprint FCascadedShadowPass::GetMemoryFootprint(const FIntPoint& /*
 bool FCascadedShadowPass::Initialize(FDynamicRHI& RHI)
 {
     NearestClampSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
+    LinearWrapSampler   = RHI.CreateSampler({ ESamplerFilter::Linear,  ESamplerAddressMode::Repeat,      8.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
     const auto VSOut = SCM.CompileShader({ "/Features/Shadows/CSMDepth.usf", "MainVS", EShaderFrequency::Vertex });
@@ -164,7 +169,8 @@ bool FCascadedShadowPass::Initialize(FDynamicRHI& RHI)
     PDesc.PixelShader = PS;
     PDesc.VertexLayout.Stride = sizeof(FStaticMeshVertex);
     PDesc.VertexLayout.Elements = {
-        { 0, offsetof(FStaticMeshVertex, Position), EVertexElementType::Float3 }
+        { 0, offsetof(FStaticMeshVertex, Position), EVertexElementType::Float3 },
+        { 3, offsetof(FStaticMeshVertex, UV),       EVertexElementType::Float2 }
     };
     PDesc.ColorAttachmentFormats = {};
     PDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
@@ -183,7 +189,7 @@ bool FCascadedShadowPass::Initialize(FDynamicRHI& RHI)
               FString("CSM_ShadowData_") + std::to_string(i) });
     }
 
-    return DepthPSO && NearestClampSampler && ShadowDataBuffers[0];
+    return DepthPSO && NearestClampSampler && LinearWrapSampler && ShadowDataBuffers[0];
 }
 
 void FCascadedShadowPass::Shutdown()
@@ -194,6 +200,7 @@ void FCascadedShadowPass::Shutdown()
     }
     DepthPSO.reset();
     NearestClampSampler.reset();
+    LinearWrapSampler.reset();
 }
 
 FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FScene& Scene, const FSceneView& View, uint64 FrameIndex)
@@ -294,6 +301,63 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
 
         auto& Cmd = Ctx.RHICmdList;
 
+        auto DrawShadowProxy = [&](const FMatrix& ViewProj, const FPrimitiveSceneProxy* Proxy)
+        {
+            if (!Proxy || !Proxy->bVisible || !Proxy->bCastShadow ||
+                !Proxy->Mesh || !Proxy->Mesh->VertexBuffer || !Proxy->Mesh->IndexBuffer)
+            {
+                return;
+            }
+            const auto& LOD0 = Proxy->Mesh->RenderData.LODs[0];
+            const auto& Mats = Proxy->Mesh->RenderData.Materials;
+            const FMatrix LightMVP = ViewProj * Proxy->LocalToWorld;
+            const uint32 WrapSampIdx = LinearWrapSampler ? LinearWrapSampler->GetBindlessIndex() : 0u;
+
+            bool bHasMasked = false;
+            for (const auto& M : Mats)
+            {
+                if (M.bAlphaMasked) { bHasMasked = true; break; }
+            }
+
+            Cmd.BindVertexBuffer(Proxy->Mesh->VertexBuffer, 0);
+            Cmd.BindIndexBuffer(Proxy->Mesh->IndexBuffer, 0, true);
+
+            if (!bHasMasked || LOD0.Sections.empty())
+            {
+                FCSMDepthPC PC{};
+                std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
+                PC.AlbedoTexIdx = 0xFFFFu;
+                PC.SamplerIdx   = WrapSampIdx;
+                PC.AlphaCutoff  = 0.5f;
+                PC.Flags        = 0u;
+                Cmd.SetPushConstants(&PC, sizeof(PC));
+                Cmd.DrawIndexed(static_cast<uint32>(LOD0.Indices.size()), 1, 0);
+                return;
+            }
+
+            for (const auto& Sec : LOD0.Sections)
+            {
+                if (Sec.IndexCount == 0) continue;
+                FCSMDepthPC PC{};
+                std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
+                PC.SamplerIdx = WrapSampIdx;
+                if (Sec.MaterialIndex < Mats.size() && Mats[Sec.MaterialIndex].bAlphaMasked)
+                {
+                    uint32 AlbedoIdx = 0xFFFFu;
+                    if (Sec.MaterialIndex < Proxy->Mesh->MaterialAlbedoTextures.size() &&
+                        Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex])
+                    {
+                        AlbedoIdx = Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex]->GetBindlessIndex();
+                    }
+                    PC.AlbedoTexIdx = AlbedoIdx;
+                    PC.AlphaCutoff  = Mats[Sec.MaterialIndex].AlphaCutoff;
+                    PC.Flags        = (AlbedoIdx != 0xFFFFu) ? 1u : 0u;
+                }
+                Cmd.SetPushConstants(&PC, sizeof(PC));
+                Cmd.DrawIndexed(Sec.IndexCount, 1, Sec.FirstIndex);
+            }
+        };
+
         // 1. Directional CSM Atlas
         {
             FRHIRenderingInfo Info;
@@ -313,20 +377,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
 
                     for (const auto& Proxy : Scene.Primitives)
                     {
-                        if (!Proxy || !Proxy->bVisible || !Proxy->bCastShadow ||
-                            !Proxy->Mesh || !Proxy->Mesh->VertexBuffer || !Proxy->Mesh->IndexBuffer)
-                        {
-                            continue;
-                        }
-                        const auto& LOD0 = Proxy->Mesh->RenderData.LODs[0];
-                        const FMatrix LightMVP = CascadeVPs[c] * Proxy->LocalToWorld;
-                        FCSMDepthPC PC{};
-                        std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
-
-                        Cmd.BindVertexBuffer(Proxy->Mesh->VertexBuffer, 0);
-                        Cmd.BindIndexBuffer(Proxy->Mesh->IndexBuffer, 0, true);
-                        Cmd.SetPushConstants(&PC, sizeof(PC));
-                        Cmd.DrawIndexed(static_cast<uint32>(LOD0.Indices.size()), 1, 0);
+                        DrawShadowProxy(CascadeVPs[c], Proxy.get());
                     }
                 }
             }
@@ -356,20 +407,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
 
                     for (const auto& Proxy : Scene.Primitives)
                     {
-                        if (!Proxy || !Proxy->bVisible || !Proxy->bCastShadow ||
-                            !Proxy->Mesh || !Proxy->Mesh->VertexBuffer || !Proxy->Mesh->IndexBuffer)
-                        {
-                            continue;
-                        }
-                        const auto& LOD0 = Proxy->Mesh->RenderData.LODs[0];
-                        const FMatrix LightMVP = LocalFaceVPs[FlatIdx] * Proxy->LocalToWorld;
-                        FCSMDepthPC PC{};
-                        std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
-
-                        Cmd.BindVertexBuffer(Proxy->Mesh->VertexBuffer, 0);
-                        Cmd.BindIndexBuffer(Proxy->Mesh->IndexBuffer, 0, true);
-                        Cmd.SetPushConstants(&PC, sizeof(PC));
-                        Cmd.DrawIndexed(static_cast<uint32>(LOD0.Indices.size()), 1, 0);
+                        DrawShadowProxy(LocalFaceVPs[FlatIdx], Proxy.get());
                     }
                 }
             }

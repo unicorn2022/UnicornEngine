@@ -5,6 +5,66 @@
 
 #include <chrono>
 
+namespace
+{
+    FString MakeAlbedoKey(const FMaterialAssetData& Mat)
+    {
+        if (Mat.AlbedoTexturePath.empty() && Mat.OpacityTexturePath.empty())
+        {
+            return {};
+        }
+        return "S:" + Mat.AlbedoTexturePath +
+            (Mat.OpacityTexturePath.empty() ? "" : ("|A:" + Mat.OpacityTexturePath));
+    }
+
+    TSharedPtr<UTexture2D> LoadAlbedoWithOptionalOpacity(const FString& AlbedoPath, const FString& OpacityPath)
+    {
+        TSharedPtr<UTexture2D> Albedo;
+        if (!AlbedoPath.empty())
+        {
+            Albedo = FTextureImporter::LoadTextureRGBA8(AlbedoPath, true);
+        }
+
+        if (!OpacityPath.empty() && OpacityPath != AlbedoPath)
+        {
+            TSharedPtr<UTexture2D> Mask = FTextureImporter::LoadTextureRGBA8(OpacityPath, false);
+            if (Mask && Mask->Width > 0 && Mask->Height > 0)
+            {
+                if (!Albedo || Albedo->Width == 0 || Albedo->Height == 0)
+                {
+                    Albedo = std::make_shared<UTexture2D>();
+                    Albedo->Width = Mask->Width;
+                    Albedo->Height = Mask->Height;
+                    Albedo->bSRGB = true;
+                    Albedo->PixelsRGBA8.assign(static_cast<size_t>(Mask->Width) * Mask->Height * 4u, 255u);
+                }
+
+                const uint32 AW = Albedo->Width;
+                const uint32 AH = Albedo->Height;
+                const uint32 MW = Mask->Width;
+                const uint32 MH = Mask->Height;
+                const bool bUseMaskAlpha = Mask->bHasAlphaTransparency;
+
+                for (uint32 y = 0; y < AH; ++y)
+                {
+                    const uint32 my = std::min(MH - 1u, (y * MH) / AH);
+                    for (uint32 x = 0; x < AW; ++x)
+                    {
+                        const uint32 mx = std::min(MW - 1u, (x * MW) / AW);
+                        const size_t MaskOff = (static_cast<size_t>(my) * MW + mx) * 4u;
+                        const uint8 AlphaVal = bUseMaskAlpha
+                            ? Mask->PixelsRGBA8[MaskOff + 3u]
+                            : Mask->PixelsRGBA8[MaskOff + 0u];
+                        Albedo->PixelsRGBA8[(static_cast<size_t>(y) * AW + x) * 4u + 3u] = AlphaVal;
+                    }
+                }
+                Albedo->bHasAlphaTransparency = true;
+            }
+        }
+        return Albedo;
+    }
+}
+
 void UStaticMesh::DecodeTexturesCPU(FSceneImportProgress* Progress)
 {
     PredecodedTextures.clear();
@@ -21,27 +81,35 @@ void UStaticMesh::DecodeTexturesCPU(FSceneImportProgress* Progress)
     {
         FString Key;
         FString Path;
+        FString OpacityPath;
         bool bSRGB = true;
+        bool bIsAlbedo = false;
     };
 
     TArray<FTexDecodeJob> Jobs;
     TMap<FString, uint32> Seen;
-    auto EnqueueIfUnique = [&](const FString& TexPath, bool bSRGB)
+    auto EnqueueIfUnique = [&](const FString& Key, const FString& TexPath, const FString& OpacityPath, bool bSRGB, bool bIsAlbedo)
     {
-        if (TexPath.empty()) return;
-        const FString Key = (bSRGB ? "S:" : "L:") + TexPath;
+        if (Key.empty()) return;
         if (Seen.find(Key) == Seen.end())
         {
             Seen.emplace(Key, static_cast<uint32>(Jobs.size()));
-            Jobs.push_back({ Key, TexPath, bSRGB });
+            Jobs.push_back({ Key, TexPath, OpacityPath, bSRGB, bIsAlbedo });
         }
     };
 
     for (const auto& Mat : RenderData.Materials)
     {
-        EnqueueIfUnique(Mat.AlbedoTexturePath, true);
-        EnqueueIfUnique(Mat.MetallicRoughnessTexturePath, false);
-        EnqueueIfUnique(Mat.EmissiveTexturePath, true);
+        const FString AlbedoKey = MakeAlbedoKey(Mat);
+        EnqueueIfUnique(AlbedoKey, Mat.AlbedoTexturePath, Mat.OpacityTexturePath, true, true);
+        if (!Mat.MetallicRoughnessTexturePath.empty())
+        {
+            EnqueueIfUnique("L:" + Mat.MetallicRoughnessTexturePath, Mat.MetallicRoughnessTexturePath, "", false, false);
+        }
+        if (!Mat.EmissiveTexturePath.empty())
+        {
+            EnqueueIfUnique("S:" + Mat.EmissiveTexturePath, Mat.EmissiveTexturePath, "", true, false);
+        }
     }
 
     const uint32 TotalJobs = static_cast<uint32>(Jobs.size());
@@ -71,7 +139,9 @@ void UStaticMesh::DecodeTexturesCPU(FSceneImportProgress* Progress)
             return;
         }
         const auto& Job = Jobs[Idx];
-        TSharedPtr<UTexture2D> Img = FTextureImporter::LoadTextureRGBA8(Job.Path, Job.bSRGB);
+        TSharedPtr<UTexture2D> Img = Job.bIsAlbedo
+            ? LoadAlbedoWithOptionalOpacity(Job.Path, Job.OpacityPath)
+            : FTextureImporter::LoadTextureRGBA8(Job.Path, Job.bSRGB);
         if (Img && !Img->PixelsRGBA8.empty())
         {
             Succeeded.fetch_add(1, std::memory_order_relaxed);
@@ -82,11 +152,12 @@ void UStaticMesh::DecodeTexturesCPU(FSceneImportProgress* Progress)
         const uint32 Done = Completed.fetch_add(1, std::memory_order_relaxed) + 1;
         if (Progress)
         {
+            const FString LabelPath = Job.Path.empty() ? Job.OpacityPath : Job.Path;
             Progress->UpdateStage(
                 ESceneImportStage::DecodingTextures,
                 Done,
                 TotalJobs,
-                std::filesystem::path(Job.Path).filename().string());
+                std::filesystem::path(LabelPath).filename().string());
         }
     });
 
@@ -102,6 +173,27 @@ void UStaticMesh::DecodeTexturesCPU(FSceneImportProgress* Progress)
         {
             PredecodedTextures.emplace(Jobs[i].Key, std::move(Decoded[i]));
         }
+    }
+
+    // Auto-enable alpha cutout masking for any material whose Albedo texture carries real alpha transparency
+    uint32 AutoMaskedCount = 0;
+    for (auto& Mat : RenderData.Materials)
+    {
+        if (Mat.bAlphaMasked) continue;
+        const FString Key = MakeAlbedoKey(Mat);
+        if (Key.empty()) continue;
+        auto It = PredecodedTextures.find(Key);
+        if (It != PredecodedTextures.end() && It->second && It->second->bHasAlphaTransparency)
+        {
+            Mat.bAlphaMasked = true;
+            Mat.AlphaCutoff = 0.5f;
+            ++AutoMaskedCount;
+        }
+    }
+    if (AutoMaskedCount > 0)
+    {
+        UNICORN_LOG(LogAssetCore, Display, "模型 [%s] 自动识别 %u 个带透明通道材质并启用 Alpha Mask (Cutoff=0.50)",
+            Name.c_str(), AutoMaskedCount);
     }
 
     if (Progress)
@@ -145,21 +237,26 @@ void UStaticMesh::BeginGPUUpload(FDynamicRHI& RHI, FSceneImportProgress* Progres
 
     // Build deduplicated texture upload queue
     TMap<FString, bool> Seen;
-    auto Enqueue = [&](const FString& TexPath, bool bSRGB)
+    auto Enqueue = [&](const FString& Key, const FString& TexPath, const FString& OpacityPath, bool bSRGB, bool bIsAlbedo)
     {
-        if (TexPath.empty()) return;
-        const FString Key = (bSRGB ? "S:" : "L:") + TexPath;
+        if (Key.empty()) return;
         if (Seen.find(Key) == Seen.end())
         {
             Seen.emplace(Key, true);
-            GPUUploadState.UniqueJobs.push_back({ Key, TexPath, bSRGB });
+            GPUUploadState.UniqueJobs.push_back({ Key, TexPath, OpacityPath, bSRGB, bIsAlbedo });
         }
     };
     for (const auto& Mat : RenderData.Materials)
     {
-        Enqueue(Mat.AlbedoTexturePath, true);
-        Enqueue(Mat.MetallicRoughnessTexturePath, false);
-        Enqueue(Mat.EmissiveTexturePath, true);
+        Enqueue(MakeAlbedoKey(Mat), Mat.AlbedoTexturePath, Mat.OpacityTexturePath, true, true);
+        if (!Mat.MetallicRoughnessTexturePath.empty())
+        {
+            Enqueue("L:" + Mat.MetallicRoughnessTexturePath, Mat.MetallicRoughnessTexturePath, "", false, false);
+        }
+        if (!Mat.EmissiveTexturePath.empty())
+        {
+            Enqueue("S:" + Mat.EmissiveTexturePath, Mat.EmissiveTexturePath, "", true, false);
+        }
     }
 
     GPUUploadState.bActive = true;
@@ -194,11 +291,14 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
         }
         else
         {
-            Img = FTextureImporter::LoadTextureRGBA8(Job.Path, Job.bSRGB);
+            Img = Job.bIsAlbedo
+                ? LoadAlbedoWithOptionalOpacity(Job.Path, Job.OpacityPath)
+                : FTextureImporter::LoadTextureRGBA8(Job.Path, Job.bSRGB);
         }
 
         if (Img && !Img->PixelsRGBA8.empty())
         {
+            const FString LabelPath = Job.Path.empty() ? Job.OpacityPath : Job.Path;
             FRHITextureDesc TDesc;
             TDesc.Width = Img->Width;
             TDesc.Height = Img->Height;
@@ -206,19 +306,32 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
             TDesc.MipLevels = 1u + static_cast<uint32>(std::floor(std::log2(static_cast<double>(std::max(Img->Width, Img->Height)))));
             TDesc.Format = Job.bSRGB ? EPixelFormat::R8G8B8A8_SRGB : EPixelFormat::R8G8B8A8_UNORM;
             TDesc.Usage = ETextureUsageFlags::Sampled;
-            TDesc.DebugName = std::filesystem::path(Job.Path).filename().string();
+            TDesc.DebugName = std::filesystem::path(LabelPath).filename().string();
 
             FRHITextureRef GpuTex = RHI.CreateTexture2D(TDesc, Img->PixelsRGBA8.data(), Img->PixelsRGBA8.size());
             GPUUploadState.TexCache.emplace(Job.Key, GpuTex);
+
+            if (Job.bIsAlbedo && Img->bHasAlphaTransparency)
+            {
+                for (auto& Mat : RenderData.Materials)
+                {
+                    if (!Mat.bAlphaMasked && MakeAlbedoKey(Mat) == Job.Key)
+                    {
+                        Mat.bAlphaMasked = true;
+                        Mat.AlphaCutoff = 0.5f;
+                    }
+                }
+            }
         }
 
         if (Progress)
         {
+            const FString LabelPath = Job.Path.empty() ? Job.OpacityPath : Job.Path;
             Progress->UpdateStage(
                 ESceneImportStage::UploadingToGPU,
                 1u + static_cast<uint64>(GPUUploadState.NextJobIdx),
                 TotalSteps,
-                std::filesystem::path(Job.Path).filename().string());
+                std::filesystem::path(LabelPath).filename().string());
         }
 
         const double ElapsedMs = std::chrono::duration<double, std::milli>(
@@ -231,10 +344,9 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
 
     // Bind uploaded textures to materials
     TMap<FString, bool> CountedAlbedo, CountedMR, CountedEmissive;
-    auto BindTex = [&](const FString& TexPath, bool bSRGB, TMap<FString, bool>& Counted, uint32& Counter) -> FRHITextureRef
+    auto BindByKey = [&](const FString& Key, TMap<FString, bool>& Counted, uint32& Counter) -> FRHITextureRef
     {
-        if (TexPath.empty()) return nullptr;
-        const FString Key = (bSRGB ? "S:" : "L:") + TexPath;
+        if (Key.empty()) return nullptr;
         auto It = GPUUploadState.TexCache.find(Key);
         if (It == GPUUploadState.TexCache.end()) return nullptr;
         if (Counted.find(Key) == Counted.end())
@@ -247,9 +359,14 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
 
     for (size_t i = 0; i < RenderData.Materials.size(); ++i)
     {
-        MaterialAlbedoTextures[i] = BindTex(RenderData.Materials[i].AlbedoTexturePath, true, CountedAlbedo, GPUUploadState.LoadedAlbedo);
-        MaterialMetallicRoughnessTextures[i] = BindTex(RenderData.Materials[i].MetallicRoughnessTexturePath, false, CountedMR, GPUUploadState.LoadedMR);
-        MaterialEmissiveTextures[i] = BindTex(RenderData.Materials[i].EmissiveTexturePath, true, CountedEmissive, GPUUploadState.LoadedEmissive);
+        const auto& Mat = RenderData.Materials[i];
+        MaterialAlbedoTextures[i] = BindByKey(MakeAlbedoKey(Mat), CountedAlbedo, GPUUploadState.LoadedAlbedo);
+        MaterialMetallicRoughnessTextures[i] = BindByKey(
+            Mat.MetallicRoughnessTexturePath.empty() ? "" : ("L:" + Mat.MetallicRoughnessTexturePath),
+            CountedMR, GPUUploadState.LoadedMR);
+        MaterialEmissiveTextures[i] = BindByKey(
+            Mat.EmissiveTexturePath.empty() ? "" : ("S:" + Mat.EmissiveTexturePath),
+            CountedEmissive, GPUUploadState.LoadedEmissive);
     }
 
     const uint32 ACount = GPUUploadState.LoadedAlbedo;

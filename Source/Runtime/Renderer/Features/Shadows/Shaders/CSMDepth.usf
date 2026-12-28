@@ -1,9 +1,16 @@
 // ============================================================================
-// Cascaded Shadow Map Depth-Only Pass
+// Cascaded Shadow Map Depth-Only Pass (with Alpha-Cutout Discard Support)
 // ============================================================================
+#define UNICORN_READONLY_BINDLESS_BUFFERS
+#include "/Engine/Common/Common.ush"
+
 struct FCSMDepthPC
 {
     float4x4 LightMVP;
+    uint AlbedoTexIdx;
+    uint SamplerIdx;
+    float AlphaCutoff;
+    uint Flags; // bit 0 = bAlphaMasked
 };
 
 [[vk::push_constant]]
@@ -12,13 +19,32 @@ ConstantBuffer<FCSMDepthPC> PC;
 struct FVSInput
 {
     [[vk::location(0)]] float3 Position : POSITION;
+    [[vk::location(3)]] float2 UV       : TEXCOORD0;
 };
 
-float4 MainVS(FVSInput Input) : SV_POSITION
+struct FVSOutput
 {
-    return mul(PC.LightMVP, float4(Input.Position, 1.0));
+    float4 Position : SV_POSITION;
+    [[vk::location(0)]] float2 UV : TEXCOORD0;
+};
+
+FVSOutput MainVS(FVSInput Input)
+{
+    FVSOutput Out;
+    Out.Position = mul(PC.LightMVP, float4(Input.Position, 1.0));
+    Out.UV = Input.UV;
+    return Out;
 }
 
-void MainPS()
+void MainPS(FVSOutput Input)
 {
+    if ((PC.Flags & 1u) != 0u && PC.AlbedoTexIdx != 0xFFFFu)
+    {
+        SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+        float Alpha = BindlessTextures[NonUniformResourceIndex(PC.AlbedoTexIdx)].Sample(Samp, Input.UV).a;
+        if (Alpha < PC.AlphaCutoff)
+        {
+            discard;
+        }
+    }
 }

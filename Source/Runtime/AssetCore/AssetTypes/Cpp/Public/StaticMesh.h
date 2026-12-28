@@ -56,6 +56,7 @@ struct FMaterialAssetData
     float Roughness = 0.55f;
     float EmissiveColor[3]{ 0.0f, 0.0f, 0.0f };
     FString AlbedoTexturePath;
+    FString OpacityTexturePath;
     FString MetallicRoughnessTexturePath;
     FString EmissiveTexturePath;
     bool bAlphaMasked = false;
@@ -97,7 +98,9 @@ private:
     {
         FString Key;
         FString Path;
+        FString OpacityPath;
         bool bSRGB = true;
+        bool bIsAlbedo = false;
     };
 
     struct FGPUUploadState
@@ -121,5 +124,6 @@ public:
     uint32 Height = 0;
     TArray<uint8> PixelsRGBA8;
     bool bSRGB = true;
+    bool bHasAlphaTransparency = false;
     FRHITextureRef RHIResource;
 };

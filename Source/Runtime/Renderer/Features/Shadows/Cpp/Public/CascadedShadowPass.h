@@ -40,5 +40,6 @@ private:
     FRHIGraphicsPipelineStateRef DepthPSO;
     FRHIBufferRef ShadowDataBuffers[GMaxFramesInFlight];
     FRHISamplerRef NearestClampSampler;
+    FRHISamplerRef LinearWrapSampler;
     uint32 FrameSlot = 0;
 };

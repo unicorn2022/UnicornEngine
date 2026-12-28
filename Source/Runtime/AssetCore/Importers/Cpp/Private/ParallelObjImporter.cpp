@@ -585,6 +585,11 @@ namespace
             }
             else if (Key == "map_d")
             {
+                const FString TexPath = ExtractMtlTexturePath(Val, BaseDir);
+                if (!TexPath.empty())
+                {
+                    Mat.OpacityTexturePath = TexPath;
+                }
                 Mat.bAlphaMasked = true;
                 Mat.AlphaCutoff = 0.5f;
             }

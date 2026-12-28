@@ -454,6 +454,14 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
                 MatData.AlphaCutoff = std::clamp(Cutoff, 0.01f, 0.99f);
             }
         }
+        aiString OpacityTexPath;
+        if (Mat->GetTexture(aiTextureType_OPACITY, 0, &OpacityTexPath) == AI_SUCCESS &&
+            OpacityTexPath.length > 0)
+        {
+            MatData.OpacityTexturePath = (BaseDir / OpacityTexPath.C_Str()).generic_string();
+            MatData.bAlphaMasked = true;
+            if (MatData.AlphaCutoff <= 0.0f) MatData.AlphaCutoff = 0.5f;
+        }
         Mesh->RenderData.Materials.push_back(std::move(MatData));
     }
 
@@ -646,6 +654,22 @@ TSharedPtr<UTexture2D> FTextureImporter::LoadTextureRGBA8(const FString& FilePat
     const size_t Bytes = static_cast<size_t>(W) * static_cast<size_t>(H) * 4;
     Tex->PixelsRGBA8.assign(Data, Data + Bytes);
     stbi_image_free(Data);
+
+    // Detect real cutout/transparency in the alpha channel (both low and high alpha present)
+    bool bHasLowAlpha = false;
+    bool bHasHighAlpha = false;
+    const size_t PixelCount = static_cast<size_t>(W) * static_cast<size_t>(H);
+    for (size_t i = 0; i < PixelCount; ++i)
+    {
+        const uint8 A = Tex->PixelsRGBA8[i * 4 + 3];
+        if (A < 250) bHasLowAlpha = true;
+        if (A > 5) bHasHighAlpha = true;
+        if (bHasLowAlpha && bHasHighAlpha)
+        {
+            Tex->bHasAlphaTransparency = true;
+            break;
+        }
+    }
     return Tex;
 }
 
