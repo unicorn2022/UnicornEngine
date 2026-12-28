@@ -10,6 +10,7 @@ namespace
         uint32 VolumeBufIdx;
         uint32 RayRadianceBufIdx;
         uint32 PrevIrrAtlasIdx;
+        uint32 PrevVisAtlasIdx;
         uint32 LinearSamplerIdx;
     };
 
@@ -61,7 +62,7 @@ FDDGIPass::FDDGIPass()
     Desc.DisplayName = LOCTEXT("Pass_DDGI", "全局光照: 动态探针 GI (DDGI)");
     Desc.Category = LOCTEXT("Cat_GI", "全局光照");
     Desc.BriefDescription = LOCTEXT("Pass_DDGI_Brief",
-        "16×8×16 (2,048 个) 八面体探针体积，提供无屏幕边缘漏光的漫反射多弹射间接光与 Chebyshev 可见性防漏光测试。无 VK_KHR_ray_query 设备自动降级为低频探针天空/动态光源分析路径。");
+        "16×8×16 (2,048 个) 八面体探针体积，提供无屏幕边缘漏光的漫反射多弹射间接光与 Chebyshev 可见性防漏光测试。无 VK_KHR_ray_query 设备自动降级为 32×16×32 表面体素缓存回退路径。");
     Desc.Inputs = {
         { "SceneDepth",  LOCTEXT("Pin_Depth", "场景深度 (D32F)"),         LOCTEXT("Pin_Depth_D", "反向 Z 深度"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
         { "GBufferB",    LOCTEXT("Pin_GBB", "法线/粗糙度 (GBufferB)"),    LOCTEXT("Pin_GBB_D", "八面体法线与粗糙度"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM },
@@ -97,7 +98,7 @@ bool FDDGIPass::Initialize(FDynamicRHI& RHI)
 {
     bHardwareRayQueryAvailable = RHI.GetCapabilities().bRayQuery;
     UNICORN_LOG(LogRDG, Display, "DDGI 路径初始化: %s (Probes=%ux%ux%u=%u, Rays/Probe=%u)",
-        bHardwareRayQueryAvailable ? "VK_KHR_ray_query 硬件光追" : "低频 Probe Cubemap / Sky + 动态光源分析降级",
+        bHardwareRayQueryAvailable ? "VK_KHR_ray_query 硬件光追" : "32x16x32 表面体素缓存回退",
         ProbeCountX, ProbeCountY, ProbeCountZ, TotalProbes, RaysPerProbe);
 
     LinearClampSampler  = RHI.CreateSampler({ ESamplerFilter::Linear,  ESamplerAddressMode::ClampToEdge, 1.0f });
@@ -332,10 +333,11 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     if (bUsePrev)
     {
         TraceReads.push_back({ PrevIrrH, ERHIAccess::SRVCompute });
+        TraceReads.push_back({ PrevVisH, ERHIAccess::SRVCompute });
     }
 
     Builder.AddPass("DDGI_RayTrace", TraceReads, {},
-        [this, ActiveVolBuf, Vol, ActiveLightBuf, Packed = std::move(Packed), PrevIrrH, bUsePrev](FRDGPassExecuteContext& Ctx)
+        [this, ActiveVolBuf, Vol, ActiveLightBuf, Packed = std::move(Packed), PrevIrrH, PrevVisH, bUsePrev](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveVolBuf, &Vol, sizeof(Vol));
@@ -349,6 +351,7 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         PC.VolumeBufIdx      = ActiveVolBuf->GetBindlessIndex();
         PC.RayRadianceBufIdx = RayRadianceBuffer->GetBindlessIndex();
         PC.PrevIrrAtlasIdx   = bUsePrev ? Ctx.GetTexture(PrevIrrH)->GetBindlessIndex() : IrradianceAtlas[0]->GetBindlessIndex();
+        PC.PrevVisAtlasIdx   = bUsePrev ? Ctx.GetTexture(PrevVisH)->GetBindlessIndex() : VisibilityAtlas[0]->GetBindlessIndex();
         PC.LinearSamplerIdx  = LinearClampSampler->GetBindlessIndex();
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(TotalProbes, 1u, 1u);

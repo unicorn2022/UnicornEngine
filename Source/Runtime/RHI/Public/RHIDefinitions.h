@@ -5,7 +5,7 @@
 
 constexpr uint32 GMaxFramesInFlight = 2;
 constexpr uint32 GMaxBindlessTextures = 4096;
-constexpr uint32 GMaxBindlessSamplers = 32;
+constexpr uint32 GMaxBindlessSamplers = 64;
 constexpr uint32 GMaxBindlessStorageImages = 4096;
 constexpr uint32 GMaxBindlessStorageBuffers = 4096;
 constexpr uint32 GMaxPushConstantSize = 128;

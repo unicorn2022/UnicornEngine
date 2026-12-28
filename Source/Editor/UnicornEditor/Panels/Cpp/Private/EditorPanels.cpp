@@ -1302,7 +1302,9 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             const FString ActiveGI = Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination", "NullRenderPass");
             ImGui::TextDisabled("当前模式: %s", ActiveGI.c_str());
             ImGui::TextDisabled("DDGI 后端: %s",
-                Pipeline.DDGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "低频 Probe / Sky 降级");
+                Pipeline.DDGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "32x16x32 体素回退");
+            ImGui::TextDisabled("ReSTIR 后端: %s",
+                Pipeline.ReSTIRGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "SS-ReSTIR (屏幕空间回退)");
             float GIInt = Pipeline.GetGIIntensity();
             if (ImGui::SliderFloat("GI 强度", &GIInt, 0.0f, 3.0f))
             {

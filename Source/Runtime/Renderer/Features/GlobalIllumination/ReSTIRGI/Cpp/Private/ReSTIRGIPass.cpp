@@ -1,32 +1,11 @@
 #include "ReSTIRGIPass.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
+#include "SharedGpuTypes.h"
 
 namespace
 {
     constexpr uint32 GReservoirStrideBytes = 64u;
-
-    struct FReSTIRViewUniformGPU
-    {
-        float ViewProj[16];      //   0..63
-        float InvViewProj[16];   //  64..127
-        float PrevViewProj[16];  // 128..191
-        float CameraPos[3];      // 192..203
-        float NearZ;             // 204..207
-        float FarZ;              // 208..211
-        uint32 FullW;            // 212..215
-        uint32 FullH;            // 216..219
-        uint32 HalfW;            // 220..223
-        uint32 HalfH;            // 224..227
-        uint32 FrameIdx;         // 228..231
-        uint32 RaySteps;         // 232..235
-        float RayRadiusCm;       // 236..239
-        float ThicknessCm;       // 240..243
-        uint32 bHasHiZ;          // 244..247
-        uint32 bHasPrevColor;    // 248..251
-        uint32 Pad;              // 252..255
-    };
-    static_assert(sizeof(FReSTIRViewUniformGPU) == 256, "FReSTIRViewUniformGPU must be 256 bytes");
 
     struct FReSTIRInitialPC
     {
@@ -141,22 +120,40 @@ FPassMemoryFootprint FReSTIRGIPass::GetMemoryFootprint(const FIntPoint& Viewport
 
 bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
 {
+    bHardwareRayQueryAvailable = RHI.GetCapabilities().bRayQuery;
+    UNICORN_LOG(LogRDG, Display, "ReSTIR GI 路径初始化: %s",
+        bHardwareRayQueryAvailable ? "VK_KHR_ray_query 硬件光追" : "SS-ReSTIR (屏幕空间回退)");
+
+    if (!bHardwareRayQueryAvailable)
+    {
+        Desc.DisplayName = LOCTEXT("Pass_SSReSTIRGI", "全局光照: SS-ReSTIR GI (屏幕空间回退)");
+    }
+
     LinearClampSampler  = RHI.CreateSampler({ ESamplerFilter::Linear,  ESamplerAddressMode::ClampToEdge, 1.0f });
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear,  ESamplerAddressMode::Repeat,      4.0f });
     NearestClampSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
-    auto LoadCS = [&](const char* Path, const char* Entry, const char* DebugName) -> FRHIComputePipelineStateRef
+    auto LoadCS = [&](const char* Path, const char* Entry, const char* DebugName, const FShaderPermutationKey* PermKey = nullptr) -> FRHIComputePipelineStateRef
     {
-        auto Out = SCM.CompileShader({ Path, Entry, EShaderFrequency::Compute });
+        FShaderCompileRequest Req{ Path, Entry, EShaderFrequency::Compute };
+        if (bHardwareRayQueryAvailable && PermKey)
+        {
+            Req.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        }
+        auto Out = PermKey ? SCM.CompilePermutation(Req, *PermKey) : SCM.CompileShader(Req);
         if (!Out.bSuccess) return nullptr;
         auto Shader = RHI.CreateShader(EShaderFrequency::Compute, Out.SpirvBytes, Entry, DebugName);
         if (!Shader) return nullptr;
         return RHI.CreateComputePipelineState(Shader, DebugName);
     };
 
-    InitialPSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIInitial.usf",  "MainCS",    "ReSTIRGI_InitialPSO");
+    FShaderPermutationKey RTKey;
+    RTKey.SetBool("USE_RAY_QUERY", bHardwareRayQueryAvailable);
+
+    InitialPSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIInitial.usf",  "MainCS",    "ReSTIRGI_InitialPSO", &RTKey);
     TemporalPSO = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf", "MainCS",    "ReSTIRGI_TemporalPSO");
-    SpatialPSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGISpatial.usf",  "MainCS",    "ReSTIRGI_SpatialPSO");
+    SpatialPSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGISpatial.usf",  "MainCS",    "ReSTIRGI_SpatialPSO", &RTKey);
     ResolvePSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIDenoise.usf",  "ResolveCS", "ReSTIRGI_ResolvePSO");
     DenoisePSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIAtrous.usf",   "MainCS",    "ReSTIRGI_AtrousPSO");
 
@@ -168,10 +165,18 @@ bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
         UDesc.Usage = EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible;
         UDesc.DebugName = "ReSTIRGI_ViewUniform_" + std::to_string(i);
         ViewBuffers[i] = RHI.CreateBuffer(UDesc, nullptr);
+
+        FRHIBufferDesc LDesc;
+        LDesc.SizeBytes = MaxReSTIRPointLights * sizeof(FDDGIPointLightGPU);
+        LDesc.Stride = sizeof(FDDGIPointLightGPU);
+        LDesc.Usage = EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible;
+        LDesc.DebugName = "ReSTIRGI_PointLights_" + std::to_string(i);
+        PointLightBuffers[i] = RHI.CreateBuffer(LDesc, nullptr);
     }
 
-    return LinearClampSampler && NearestClampSampler &&
-           InitialPSO && TemporalPSO && SpatialPSO && ResolvePSO && DenoisePSO;
+    return LinearClampSampler && LinearRepeatSampler && NearestClampSampler &&
+           InitialPSO && TemporalPSO && SpatialPSO && ResolvePSO && DenoisePSO &&
+           ViewBuffers[0] && PointLightBuffers[0];
 }
 
 void FReSTIRGIPass::ResetHistoryResources()
@@ -195,6 +200,7 @@ void FReSTIRGIPass::Shutdown()
     ResetHistoryResources();
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
+        PointLightBuffers[i].reset();
         ViewBuffers[i].reset();
     }
     InitialPSO.reset();
@@ -202,6 +208,7 @@ void FReSTIRGIPass::Shutdown()
     SpatialPSO.reset();
     ResolvePSO.reset();
     DenoisePSO.reset();
+    LinearRepeatSampler.reset();
     LinearClampSampler.reset();
     NearestClampSampler.reset();
 }
@@ -267,7 +274,10 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     FRDGTextureHandle PrevSceneColorHDR,
     const FSceneView& View,
     uint64 FrameIndex,
-    bool bRunInternalDenoise)
+    bool bRunInternalDenoise,
+    const FScene* Scene,
+    const FCascadedShadowData* ShadowData,
+    const FGPUScene* GPUScene)
 {
     const uint32 FullW = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 FullH = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -290,35 +300,69 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     FrameSlot = Slot;
     const uint32 CurrFrame = (FrameIndex > 0) ? static_cast<uint32>(FrameIndex) : FrameCounter++;
 
-    FRHIBufferRef ActiveViewBuf = ViewBuffers[Slot];
-    FRHIBufferRef InitResBuf    = InitReservoirBuf;
-    FRHIBufferRef TempResBuf    = TempReservoirBuf;
-    FRHIBufferRef PrevResBuf    = ReservoirHistory[PrevIdx];
-    FRHIBufferRef CurrResBuf    = ReservoirHistory[CurrIdx];
+    FRHIBufferRef ActiveViewBuf  = ViewBuffers[Slot];
+    FRHIBufferRef ActiveLightBuf = PointLightBuffers[Slot];
+    FRHIBufferRef InitResBuf     = InitReservoirBuf;
+    FRHIBufferRef TempResBuf     = TempReservoirBuf;
+    FRHIBufferRef PrevResBuf     = ReservoirHistory[PrevIdx];
+    FRHIBufferRef CurrResBuf     = ReservoirHistory[CurrIdx];
 
-    const bool bCanUseHist = bHasHistory && bHistoryInitialized[PrevIdx];
-    const bool bHasHiZ = HiZHandle.IsValid();
+    const bool bCanUseHist   = bHasHistory && bHistoryInitialized[PrevIdx];
+    const bool bHasHiZ       = HiZHandle.IsValid();
     const bool bHasPrevColor = PrevSceneColorHDR.IsValid();
+    const bool bUseRT        = bHardwareRayQueryAvailable && Scene && GPUScene && GPUScene->HasAccelerationStructure();
+
+    const uint32 LightCount = Scene ? static_cast<uint32>(std::min<size_t>(Scene->PointLights.size(), MaxReSTIRPointLights)) : 0u;
+    TArray<FDDGIPointLightGPU> PackedLights(LightCount);
+    if (Scene)
+    {
+        for (uint32 i = 0; i < LightCount; ++i)
+        {
+            const auto& Src = Scene->PointLights[i];
+            PackedLights[i].Position  = { Src.Position.X, Src.Position.Y, Src.Position.Z };
+            PackedLights[i].Radius    = Src.Radius;
+            PackedLights[i].Color     = { Src.Color.X, Src.Color.Y, Src.Color.Z };
+            PackedLights[i].Intensity = Src.Intensity;
+        }
+    }
+
+    FRHIBufferRef ShadowDataBuf = (ShadowData && ShadowData->ShadowDataBuffer) ? ShadowData->ShadowDataBuffer : nullptr;
 
     FReSTIRViewUniformGPU ViewData{};
-    std::memcpy(ViewData.ViewProj, View.ViewProjMatrix.Data(), 64);
-    std::memcpy(ViewData.InvViewProj, View.InvViewProjMatrix.Data(), 64);
-    std::memcpy(ViewData.PrevViewProj, View.PrevViewProjMatrix.Data(), 64);
-    ViewData.CameraPos[0] = View.CameraPosition.X;
-    ViewData.CameraPos[1] = View.CameraPosition.Y;
-    ViewData.CameraPos[2] = View.CameraPosition.Z;
-    ViewData.NearZ = View.NearZ;
-    ViewData.FarZ = View.FarZ;
-    ViewData.FullW = FullW;
-    ViewData.FullH = FullH;
-    ViewData.HalfW = HalfW;
-    ViewData.HalfH = HalfH;
-    ViewData.FrameIdx = CurrFrame;
-    ViewData.RaySteps = std::clamp(RaySteps, 8u, 32u);
-    ViewData.RayRadiusCm = std::max(50.0f, RayRadiusCm);
-    ViewData.ThicknessCm = std::max(10.0f, ThicknessCm);
-    ViewData.bHasHiZ = bHasHiZ ? 1u : 0u;
+    ViewData.ViewProj.StoreFrom(View.ViewProjMatrix);
+    ViewData.InvViewProj.StoreFrom(View.InvViewProjMatrix);
+    ViewData.PrevViewProj.StoreFrom(View.PrevViewProjMatrix);
+    ViewData.CameraPos     = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
+    ViewData.NearZ         = View.NearZ;
+    ViewData.FarZ          = View.FarZ;
+    ViewData.FullW         = FullW;
+    ViewData.FullH         = FullH;
+    ViewData.HalfW         = HalfW;
+    ViewData.HalfH         = HalfH;
+    ViewData.FrameIdx      = CurrFrame;
+    ViewData.RaySteps      = std::clamp(RaySteps, 8u, 32u);
+    ViewData.RayRadiusCm   = std::max(50.0f, RayRadiusCm);
+    ViewData.ThicknessCm   = std::max(10.0f, ThicknessCm);
+    ViewData.bHasHiZ       = bHasHiZ ? 1u : 0u;
     ViewData.bHasPrevColor = bHasPrevColor ? 1u : 0u;
+    ViewData.bUseHardwareRayQuery = bUseRT ? 1u : 0u;
+    if (Scene)
+    {
+        const FVector LDir = (-Scene->DirectionalLight.Direction).GetSafeNormal();
+        ViewData.DirLightDir       = { LDir.X, LDir.Y, LDir.Z };
+        ViewData.DirLightIntensity = Scene->DirectionalLight.Intensity;
+        ViewData.DirLightColor     = { Scene->DirectionalLight.Color.X, Scene->DirectionalLight.Color.Y, Scene->DirectionalLight.Color.Z };
+    }
+    ViewData.ShadowDataBufIdx         = ShadowDataBuf ? ShadowDataBuf->GetBindlessIndex() : UINT32_MAX;
+    ViewData.PointLightBufIdx         = ActiveLightBuf ? ActiveLightBuf->GetBindlessIndex() : UINT32_MAX;
+    ViewData.PointLightCount          = LightCount;
+    ViewData.LinearRepeatSamplerIdx   = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : LinearClampSampler->GetBindlessIndex();
+    ViewData.GPUSceneInstanceBufIdx   = (GPUScene && GPUScene->InstanceBuffer) ? GPUScene->InstanceBuffer->GetBindlessIndex() : UINT32_MAX;
+    ViewData.GPUSceneVertexBufIdx     = (GPUScene && GPUScene->VertexPoolBuffer) ? GPUScene->VertexPoolBuffer->GetBindlessIndex() : UINT32_MAX;
+    ViewData.GPUSceneRTIndexBufIdx    = (GPUScene && GPUScene->RTIndexBuffer) ? GPUScene->RTIndexBuffer->GetBindlessIndex() : UINT32_MAX;
+    ViewData.GPUSceneRTTriMatBufIdx   = (GPUScene && GPUScene->RTTriangleMaterialBuffer) ? GPUScene->RTTriangleMaterialBuffer->GetBindlessIndex() : UINT32_MAX;
+    ViewData.GPUSceneMaterialBufIdx   = (GPUScene && GPUScene->MaterialBuffer) ? GPUScene->MaterialBuffer->GetBindlessIndex() : UINT32_MAX;
+    ViewData.GPUSceneRTInstInfoBufIdx = (GPUScene && GPUScene->RTInstanceInfoBuffer) ? GPUScene->RTInstanceInfoBuffer->GetBindlessIndex() : UINT32_MAX;
 
     FRDGTextureHandle CurrDNH = Builder.RegisterExternalTexture(
         "ReSTIRGI_CurrDN", DepthNormalHistory[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
@@ -354,13 +398,21 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     };
     if (bHasHiZ)       InitReads.push_back({ HiZHandle, ERHIAccess::SRVCompute });
     if (bHasPrevColor) InitReads.push_back({ PrevSceneColorHDR, ERHIAccess::SRVCompute });
+    if (ShadowData && ShadowData->ShadowAtlas.IsValid())
+    {
+        InitReads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVCompute });
+    }
 
     Builder.AddPass("ReSTIRGI_InitialSample", InitReads, { { CurrDNH, ERHIAccess::UAVCompute } },
         {}, { { InitResH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, ViewData, GBuffer, HiZHandle, PrevSceneColorHDR, InitResBuf, CurrDNH, bHasHiZ, bHasPrevColor, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, ViewData, ActiveLightBuf, PackedLights = std::move(PackedLights), GBuffer, HiZHandle, PrevSceneColorHDR, InitResBuf, CurrDNH, bHasHiZ, bHasPrevColor, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveViewBuf, &ViewData, sizeof(ViewData));
+        if (ActiveLightBuf && !PackedLights.empty())
+        {
+            Cmd.UpdateBuffer(ActiveLightBuf, PackedLights.data(), PackedLights.size() * sizeof(FDDGIPointLightGPU));
+        }
         Cmd.SetComputePipeline(InitialPSO);
 
         FReSTIRInitialPC PC{};

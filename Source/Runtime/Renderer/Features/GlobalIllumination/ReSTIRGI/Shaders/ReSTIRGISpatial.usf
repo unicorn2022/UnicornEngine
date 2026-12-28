@@ -1,7 +1,10 @@
 // ============================================================================
-// ReSTIR GI Pass 3: Spatial Reservoir Reuse (with Geometry Jacobian & Visibility)
+// ReSTIR GI Pass 3: Spatial Reservoir Reuse (Pairwise MIS + Visibility)
+// - Path A (USE_RAY_QUERY=1): Hardware Shadow RayQuery visibility check
+// - Path B (Fallback): SS-ReSTIR screen-space visibility check
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FReSTIRSpatialPC
 {
@@ -29,20 +32,6 @@ struct FReservoir
     float3 VisiblePos;
     uint   Valid;
 };
-
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
-{
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
-}
 
 float Luminance(float3 C)
 {
@@ -104,17 +93,17 @@ float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)
     return Luminance(R.SampleRadiance) * NdotL;
 }
 
-float ComputeJacobian(FReservoir R, float3 CurrPos)
+float ComputeJacobianBetween(float3 SamplePos, float3 SampleNormal, float3 SrcPos, float3 DstPos)
 {
-    float3 PrevVec = R.VisiblePos - R.SamplePos;
-    float3 CurrVec = CurrPos - R.SamplePos;
-    float PrevDistSq = max(dot(PrevVec, PrevVec), 1e-2);
-    float CurrDistSq = max(dot(CurrVec, CurrVec), 1e-2);
-    float3 PrevDir = PrevVec * rsqrt(PrevDistSq);
-    float3 CurrDir = CurrVec * rsqrt(CurrDistSq);
-    float CosPrev = max(abs(dot(R.SampleNormal, PrevDir)), 0.05);
-    float CosCurr = max(abs(dot(R.SampleNormal, CurrDir)), 0.05);
-    return clamp((CosCurr / CosPrev) * (PrevDistSq / CurrDistSq), 0.1, 10.0);
+    float3 SrcVec = SrcPos - SamplePos;
+    float3 DstVec = DstPos - SamplePos;
+    float SrcDistSq = max(dot(SrcVec, SrcVec), 1e-2);
+    float DstDistSq = max(dot(DstVec, DstVec), 1e-2);
+    float3 SrcDir = SrcVec * rsqrt(SrcDistSq);
+    float3 DstDir = DstVec * rsqrt(DstDistSq);
+    float CosSrc = max(abs(dot(SampleNormal, SrcDir)), 0.05);
+    float CosDst = max(abs(dot(SampleNormal, DstDir)), 0.05);
+    return clamp((CosDst / CosSrc) * (SrcDistSq / DstDistSq), 0.1, 10.0);
 }
 
 bool CheckScreenVisibility(
@@ -143,12 +132,42 @@ bool CheckScreenVisibility(
     return true;
 }
 
+bool CheckVisibility(
+    in FReSTIRViewUniformGPU View,
+    float3 StartPos,
+    float3 EndPos,
+    Texture2D DepthTex,
+    SamplerState NearSamp)
+{
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+    if (View.bUseHardwareRayQuery != 0u)
+    {
+        float3 Delta = EndPos - StartPos;
+        float Dist = length(Delta);
+        if (Dist <= 8.0) return true;
+
+        RayDesc Desc;
+        Desc.Origin    = StartPos;
+        Desc.Direction = Delta / Dist;
+        Desc.TMin      = 2.0;
+        Desc.TMax      = max(Dist - 6.0, 2.01);
+
+        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
+        Q.TraceRayInline(BindlessTLAS, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
+        while (Q.Proceed()) {}
+        return Q.CommittedStatus() == COMMITTED_NOTHING;
+    }
+#endif
+    return CheckScreenVisibility(StartPos, EndPos, UnpackMat4(View.ViewProj), View.NearZ, DepthTex, NearSamp);
+}
+
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
-    uint HalfW = ViewBuf.Load(220u);
-    uint HalfH = ViewBuf.Load(224u);
+    FReSTIRViewUniformGPU View = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
+    uint HalfW = View.HalfW;
+    uint HalfH = View.HalfH;
     if (DTid.x >= HalfW || DTid.y >= HalfH)
     {
         return;
@@ -167,9 +186,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    float4x4 ViewProj = LoadMat4(ViewBuf, 0u);
-    float NearZ = asfloat(ViewBuf.Load(204u));
-    uint FrameIdx = ViewBuf.Load(228u);
+    float4x4 InvViewProj = UnpackMat4(View.InvViewProj);
+    uint FrameIdx = View.FrameIdx;
     Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
 
@@ -177,13 +195,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 CurrNorm = DN.yzw;
     uint Rng = HashU32(DTid.x * 4999u + DTid.y * 8191u + FrameIdx * 31337u + PC.PassSeed * 977u);
 
-    FReservoir OutR = Center;
-    float CenterPHat = ComputeTargetPdf(Center, CurrPos, CurrNorm);
-    OutR.WeightSum = CenterPHat * Center.W * float(Center.M);
-    float ValidM = float(Center.M);
-
+    // 1. Gather geometrically consistent neighbor candidates
     const uint NumNeighbors = 6u;
     float Radius = float(PC.SearchRadiusPx);
+    int2 ValidNPx[6];
+    float4 ValidNDN[6];
+    uint ValidK = 0u;
 
     for (uint n = 0u; n < NumNeighbors; ++n)
     {
@@ -198,22 +215,62 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float DepthDiff = abs(NDN.x - DN.x) / max(DN.x, 10.0);
         if (DepthDiff > 0.12 || dot(NDN.yzw, CurrNorm) < 0.85) continue;
 
+        ValidNPx[ValidK] = NPx;
+        ValidNDN[ValidK] = NDN;
+        ValidK += 1u;
+    }
+
+    if (ValidK == 0u)
+    {
+        StoreReservoir(DstBuf, PixelIdx, Center);
+        return;
+    }
+
+    // 2. Pairwise MIS (Bitterli / Wyman) with pre-accumulation visibility test
+    float Mc = max(float(min(Center.M, 20u)), 1.0);
+    float InvK = 1.0 / float(ValidK);
+    float CenterPHat = ComputeTargetPdf(Center, CurrPos, CurrNorm);
+    float CenterMisWeight = 0.0;
+    float TotalM = float(Center.M);
+    float WeightSum = 0.0;
+
+    FReservoir OutR = Center;
+    OutR.Valid = 0u;
+
+    for (uint i = 0u; i < ValidK; ++i)
+    {
+        int2 NPx = ValidNPx[i];
+        float4 NDN = ValidNDN[i];
         uint NIdx = uint(NPx.y) * HalfW + uint(NPx.x);
         FReservoir NR = LoadReservoir(SrcBuf, NIdx);
-        if (NR.Valid == 0u || NR.M == 0u) continue;
+        float Mi = float(min(NR.M, 16u));
 
-        float PHat = ComputeTargetPdf(NR, CurrPos, CurrNorm);
-        if (PHat <= 1e-5) continue;
+        float2 NUV = (float2(NPx) + 0.5) / float2(float(HalfW), float(HalfH));
+        float NDepth = View.NearZ / max(NDN.x, 1e-4);
+        float3 NPos = (NR.Valid != 0u) ? NR.VisiblePos : ReconstructWorldPos(NUV, NDepth, InvViewProj);
+        float3 NNorm = NDN.yzw;
 
-        float J = ComputeJacobian(NR, CurrPos);
-        float NM = float(min(NR.M, 16u));
-        float NW = PHat * NR.W * NM * J;
-
-        OutR.WeightSum += NW;
-        ValidM += NM;
-        if (NW > 0.0 && Rand01(Rng) * OutR.WeightSum <= NW)
+        // Evaluate neighbor sample shifted to center pixel
+        if (NR.Valid != 0u && NR.W > 0.0 && Mi > 0.0)
         {
-            if (CheckScreenVisibility(CurrPos + CurrNorm * 6.0, NR.SamplePos, ViewProj, NearZ, DepthTex, NearSamp))
+            float p_q_xi = ComputeTargetPdf(NR, CurrPos, CurrNorm);
+            if (p_q_xi > 1e-5)
+            {
+                if (!CheckVisibility(View, CurrPos + CurrNorm * 6.0, NR.SamplePos, DepthTex, NearSamp))
+                {
+                    p_q_xi = 0.0;
+                }
+            }
+
+            float J_i_to_q = ComputeJacobianBetween(NR.SamplePos, NR.SampleNormal, NR.VisiblePos, CurrPos);
+            float p_i_xi = ComputeTargetPdf(NR, NPos, NNorm);
+            float DenomI = Mi * p_i_xi + (Mc * InvK) * p_q_xi * J_i_to_q;
+            float m_i = (DenomI > 1e-6) ? (InvK * (Mi * p_i_xi) / DenomI) : 0.0;
+            float w_i = m_i * p_q_xi * J_i_to_q * NR.W;
+
+            TotalM += Mi;
+            WeightSum += w_i;
+            if (w_i > 0.0 && Rand01(Rng) * WeightSum <= w_i)
             {
                 OutR.SamplePos = NR.SamplePos;
                 OutR.SampleNormal = NR.SampleNormal;
@@ -221,11 +278,36 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 OutR.Valid = 1u;
             }
         }
+
+        // Accumulate center sample's pairwise defensive MIS weight against neighbor i
+        if (Center.Valid != 0u && CenterPHat > 1e-5)
+        {
+            float p_i_xc = ComputeTargetPdf(Center, NPos, NNorm);
+            float J_q_to_i = ComputeJacobianBetween(Center.SamplePos, Center.SampleNormal, CurrPos, NPos);
+            float DenomC = (Mc * InvK) * CenterPHat + Mi * p_i_xc * J_q_to_i;
+            CenterMisWeight += (DenomC > 1e-6) ? (InvK * ((Mc * InvK) * CenterPHat) / DenomC) : InvK;
+        }
     }
 
+    // Add center sample with accumulated defensive pairwise MIS weight
+    if (Center.Valid != 0u && Center.W > 0.0 && CenterPHat > 1e-5)
+    {
+        float w_c = CenterMisWeight * CenterPHat * Center.W;
+        WeightSum += w_c;
+        if (w_c > 0.0 && Rand01(Rng) * WeightSum <= w_c)
+        {
+            OutR.SamplePos = Center.SamplePos;
+            OutR.SampleNormal = Center.SampleNormal;
+            OutR.SampleRadiance = Center.SampleRadiance;
+            OutR.Valid = 1u;
+        }
+    }
+
+    // Pairwise MIS weights already normalize across center + K neighbors: W = w_sum / p_hat
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
-    OutR.M = uint(min(ValidM, 48.0));
-    OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? min(OutR.WeightSum / (float(OutR.M) * FinalPHat), 20.0) : 0.0;
+    OutR.M = uint(min(TotalM, 48.0));
+    OutR.W = (OutR.Valid != 0u && FinalPHat > 1e-5) ? min(WeightSum / FinalPHat, 20.0) : 0.0;
+    OutR.WeightSum = WeightSum;
     OutR.VisiblePos = CurrPos;
     StoreReservoir(DstBuf, PixelIdx, OutR);
 }

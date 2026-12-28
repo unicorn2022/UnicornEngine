@@ -1,0 +1,94 @@
+// ============================================================================
+// UnicornEngine DDGI Shared Sampling Helpers (Trilinear + Chebyshev Variance)
+// Used by both DDGIEvaluate.usf (screen gather) and DDGIRayTrace.usf (bounce)
+// ============================================================================
+#ifndef UNICORN_DDGI_COMMON_USH
+#define UNICORN_DDGI_COMMON_USH
+
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+static const uint  DDGI_ATLAS_PROBES_X = 64u;
+static const float DDGI_IRR_TILE       = 10.0;
+static const float DDGI_VIS_TILE       = 18.0;
+static const float DDGI_IRR_W          = 640.0;
+static const float DDGI_IRR_H          = 320.0;
+static const float DDGI_VIS_W          = 1152.0;
+static const float DDGI_VIS_H          = 576.0;
+
+float2 DDGIProbeAtlasUV(uint ProbeIdx, float3 Dir, float TileSize, float Interior, float AtlasW, float AtlasH)
+{
+    float2 Oct = EncodeOctNormal(normalize(Dir));
+    uint TileX = ProbeIdx % DDGI_ATLAS_PROBES_X;
+    uint TileY = ProbeIdx / DDGI_ATLAS_PROBES_X;
+    float2 LocalPx = float2(1.0, 1.0) + float2(0.5, 0.5) + Oct * (Interior - 1.0);
+    return (float2(float(TileX), float(TileY)) * TileSize + LocalPx) / float2(AtlasW, AtlasH);
+}
+
+// Samples cosine-weighted average radiance (E / PI) from the 8 neighboring probes
+float3 SampleDDGIIrradianceVolume(
+    in FDDGIVolumeUniformGPU Vol,
+    float3 WorldPos,
+    float3 N,
+    float3 ViewDir,
+    Texture2D IrrTex,
+    Texture2D VisTex,
+    SamplerState LinSamp)
+{
+    float3 VolMin    = Vol.VolumeMin;
+    float3 GridSpace = float3(Vol.ProbeSpacingX, Vol.ProbeSpacingY, Vol.ProbeSpacingZ);
+    uint CountX      = Vol.ProbeCountX;
+    uint CountY      = Vol.ProbeCountY;
+    uint CountZ      = Vol.ProbeCountZ;
+    float BiasCm     = Vol.NormalBiasCm;
+
+    float3 BiasedPos = WorldPos + (N * 0.65 + ViewDir * 0.35) * BiasCm;
+    float3 RelGrid   = (BiasedPos - VolMin) / max(GridSpace, float3(1.0, 1.0, 1.0));
+    int3 MaxIdx      = int3(int(CountX) - 1, int(CountY) - 1, int(CountZ) - 1);
+    int3 BaseIdx     = clamp(int3(floor(RelGrid)), int3(0, 0, 0), max(MaxIdx - int3(1, 1, 1), int3(0, 0, 0)));
+    float3 Alpha     = saturate(RelGrid - float3(BaseIdx));
+
+    float3 SumIrr    = float3(0.0, 0.0, 0.0);
+    float SumWeight  = 0.0;
+
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        int3 Offset     = int3(int(i & 1u), int((i >> 1u) & 1u), int((i >> 2u) & 1u));
+        int3 PCrd       = clamp(BaseIdx + Offset, int3(0, 0, 0), MaxIdx);
+        uint ProbeIdx   = uint(PCrd.x) + uint(PCrd.y) * CountX + uint(PCrd.z) * (CountX * CountY);
+        float3 ProbePos = VolMin + float3(PCrd) * GridSpace;
+
+        float3 Trilinear = lerp(1.0 - Alpha, Alpha, float3(Offset));
+        float Weight     = Trilinear.x * Trilinear.y * Trilinear.z;
+
+        float3 ToProbe     = ProbePos - WorldPos;
+        float Dist         = length(ToProbe);
+        float3 DirToProbe  = ToProbe / max(Dist, 1e-4);
+
+        // Smooth backface wrap weight
+        float Backface = (dot(DirToProbe, N) + 1.0) * 0.5;
+        Weight *= (Backface * Backface) + 0.15;
+
+        // Chebyshev variance visibility test to prevent light leaking
+        float2 VisUV   = DDGIProbeAtlasUV(ProbeIdx, -DirToProbe, DDGI_VIS_TILE, 16.0, DDGI_VIS_W, DDGI_VIS_H);
+        float2 Moments = VisTex.SampleLevel(LinSamp, VisUV, 0).rg;
+        if (Dist > Moments.x)
+        {
+            float Variance = max(abs(Moments.y - Moments.x * Moments.x), 1e-2);
+            float Diff     = Dist - Moments.x;
+            float Cheb     = Variance / (Variance + Diff * Diff);
+            Weight *= max(Cheb * Cheb * Cheb, 0.05);
+        }
+
+        Weight = max(Weight, 1e-5);
+        float2 IrrUV    = DDGIProbeAtlasUV(ProbeIdx, N, DDGI_IRR_TILE, 8.0, DDGI_IRR_W, DDGI_IRR_H);
+        float3 ProbeIrr = IrrTex.SampleLevel(LinSamp, IrrUV, 0).rgb;
+
+        SumIrr    += ProbeIrr * Weight;
+        SumWeight += Weight;
+    }
+
+    return (SumWeight > 1e-5) ? (SumIrr / SumWeight) : float3(0.0, 0.0, 0.0);
+}
+
+#endif

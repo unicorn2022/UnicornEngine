@@ -388,7 +388,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         }
         else if (State.bUseReSTIR)
         {
-            State.SSGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, State.GBuffer, State.HiZHandle, State.PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false);
+            State.SSGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, State.GBuffer, State.HiZHandle, State.PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene);
         }
 
         if (State.bUseDDGI)

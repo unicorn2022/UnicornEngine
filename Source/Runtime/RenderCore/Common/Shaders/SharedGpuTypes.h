@@ -260,6 +260,49 @@ struct FCSMShadowDataGPU
     FPointShadowFaceGPU PointFaces[48];
 };
 
+// ----------------------------------------------------------------------------
+// ReSTIR GI Structures
+// ----------------------------------------------------------------------------
+
+// 336 bytes ReSTIR GI view & ray-query scene uniform buffer
+// First 256 bytes keep exact byte compatibility with legacy temporal/denoise shaders.
+struct FReSTIRViewUniformGPU
+{
+    FShaderMat4 ViewProj;                  //   0..63
+    FShaderMat4 InvViewProj;               //  64..127
+    FShaderMat4 PrevViewProj;              // 128..191
+    UNICORN_FLOAT3 CameraPos;              // 192..203
+    float NearZ;                           // 204..207
+    float FarZ;                            // 208..211
+    UNICORN_UINT FullW;                    // 212..215
+    UNICORN_UINT FullH;                    // 216..219
+    UNICORN_UINT HalfW;                    // 220..223
+    UNICORN_UINT HalfH;                    // 224..227
+    UNICORN_UINT FrameIdx;                 // 228..231
+    UNICORN_UINT RaySteps;                 // 232..235
+    float RayRadiusCm;                     // 236..239
+    float ThicknessCm;                     // 240..243
+    UNICORN_UINT bHasHiZ;                  // 244..247
+    UNICORN_UINT bHasPrevColor;            // 248..251
+    UNICORN_UINT bUseHardwareRayQuery;     // 252..255
+    UNICORN_FLOAT3 DirLightDir;            // 256..267
+    float DirLightIntensity;               // 268..271
+    UNICORN_FLOAT3 DirLightColor;          // 272..283
+    UNICORN_UINT ShadowDataBufIdx;         // 284..287
+    UNICORN_UINT PointLightBufIdx;         // 288..291
+    UNICORN_UINT PointLightCount;          // 292..295
+    UNICORN_UINT LinearRepeatSamplerIdx;   // 296..299
+    UNICORN_UINT GPUSceneInstanceBufIdx;   // 300..303
+    UNICORN_UINT GPUSceneVertexBufIdx;     // 304..307
+    UNICORN_UINT GPUSceneRTIndexBufIdx;    // 308..311
+    UNICORN_UINT GPUSceneRTTriMatBufIdx;   // 312..315
+    UNICORN_UINT GPUSceneMaterialBufIdx;   // 316..319
+    UNICORN_UINT GPUSceneRTInstInfoBufIdx; // 320..323
+    UNICORN_UINT Pad0;                     // 324..327
+    UNICORN_UINT Pad1;                     // 328..331
+    UNICORN_UINT Pad2;                     // 332..335
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");
 static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 bytes");
@@ -272,6 +315,7 @@ static_assert(sizeof(FDDGIVolumeUniformGPU) == 288, "FDDGIVolumeUniformGPU must 
 static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80 bytes");
 static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
 static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");
+static_assert(sizeof(FReSTIRViewUniformGPU) == 336, "FReSTIRViewUniformGPU must be 336 bytes");
 #endif
 
 #endif // UNICORN_SHARED_GPU_TYPES_H

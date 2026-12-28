@@ -6,23 +6,19 @@
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/Engine/Common/Shadows.ush"
-#include "/RenderCore/Common/SharedGpuTypes.h"
+#include "/Features/GlobalIllumination/DDGI/DDGICommon.ush"
 
 struct FDDGIRayTracePC
 {
     uint VolumeBufIdx;
     uint RayRadianceBufIdx;
     uint PrevIrrAtlasIdx;
+    uint PrevVisAtlasIdx;
     uint LinearSamplerIdx;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<FDDGIRayTracePC> PC;
-
-static const uint ATLAS_PROBES_X = 64u;
-static const float IRR_TILE = 10.0;
-static const float IRR_W = 640.0;
-static const float IRR_H = 320.0;
 
 float3 SphericalFibonacci(uint Idx, uint Total)
 {
@@ -31,15 +27,6 @@ float3 SphericalFibonacci(uint Idx, uint Total)
     float R = sqrt(max(1.0 - Z * Z, 0.0));
     float Phi = GoldenAngle * float(Idx);
     return float3(cos(Phi) * R, sin(Phi) * R, Z);
-}
-
-float2 ProbeOctUV(uint ProbeIdx, float3 Dir)
-{
-    float2 Oct = EncodeOctNormal(normalize(Dir));
-    uint TileX = ProbeIdx % ATLAS_PROBES_X;
-    uint TileY = ProbeIdx / ATLAS_PROBES_X;
-    float2 LocalPx = float2(1.5, 1.5) + Oct * 7.0;
-    return (float2(float(TileX), float(TileY)) * IRR_TILE + LocalPx) / float2(IRR_W, IRR_H);
 }
 
 float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol)
@@ -52,21 +39,21 @@ float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol)
 
 float3 ShadeSurfaceHit(
     in FDDGIVolumeUniformGPU Vol,
-    uint ProbeIdx,
     float3 HitPos,
     float3 HitN,
+    float3 ViewDir,
     float3 Albedo,
     float3 Emissive)
 {
     float3 SunDir = normalize(Vol.DirLightDir);
     float3 Radiance = Emissive;
 
-    // 1. Directional sun contribution (shadowed by CSM)
+    // 1. Directional sun contribution (Lambertian BRDF = Albedo / PI, shadowed by CSM)
     float SunVis = SampleCSMShadow(Vol.ShadowDataBufIdx, HitPos, HitN, 400.0);
     float NdotL = max(dot(HitN, SunDir), 0.0);
-    Radiance += Albedo * Vol.DirLightColor * Vol.DirLightIntensity * NdotL * SunVis * 0.22;
+    Radiance += (Albedo / PI) * Vol.DirLightColor * Vol.DirLightIntensity * NdotL * SunVis;
 
-    // 2. Dynamic point lights lighting the hit surface
+    // 2. Dynamic point lights lighting the hit surface (attenuation matched to ClusteredDeferredLighting)
     if (Vol.PointLightBufIdx != 0xFFFFFFFFu && Vol.PointLightCount > 0u)
     {
         RWByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(Vol.PointLightBufIdx)];
@@ -80,24 +67,23 @@ float3 ShadeSurfaceHit(
             {
                 float NormD = D / max(L.Radius, 1.0);
                 float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
-                Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.35, 0.1);
-                float LN = max(dot(HitN, ToL / max(D, 1e-4)), 0.15);
-                Radiance += Albedo * L.Color * L.Intensity * Atten * LN * 0.45;
+                Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.25, 0.1);
+                float LN = max(dot(HitN, ToL / max(D, 1e-4)), 0.0);
+                Radiance += (Albedo / PI) * L.Color * L.Intensity * Atten * LN;
             }
         }
     }
 
-    // 3. Ambient sky fill reaching bounce surfaces
-    float SkyFill = saturate(HitN.z * 0.35 + 0.45);
-    Radiance += Albedo * lerp(float3(0.08, 0.09, 0.10), float3(0.20, 0.25, 0.34), SkyFill);
-
-    // 4. Multi-bounce feedback from previous frame irradiance atlas
+    // 3. Multi-bounce feedback sampled at HitPos via 8-Probe Trilinear + Chebyshev
+    // Note: IrradianceAtlas already stores cosine-weighted average radiance (E / PI),
+    // so do NOT divide by PI again here to avoid double-attenuating bounces.
     if (Vol.bHasPrevAtlas != 0u)
     {
         Texture2D PrevIrr = BindlessTextures[NonUniformResourceIndex(PC.PrevIrrAtlasIdx)];
+        Texture2D PrevVis = BindlessTextures[NonUniformResourceIndex(PC.PrevVisAtlasIdx)];
         SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
-        float3 MultiBounce = PrevIrr.SampleLevel(LinSamp, ProbeOctUV(ProbeIdx, HitN), 0).rgb;
-        Radiance += Albedo * MultiBounce * 0.32;
+        float3 MultiBounce = SampleDDGIIrradianceVolume(Vol, HitPos, HitN, ViewDir, PrevIrr, PrevVis, LinSamp);
+        Radiance += min(Albedo, float3(0.95, 0.95, 0.95)) * MultiBounce;
     }
 
     return Radiance;
@@ -222,7 +208,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
                 Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
             }
 
-            Radiance = ShadeSurfaceHit(Vol, ProbeIdx, HitPos, HitN, Albedo, Emissive);
+            Radiance = ShadeSurfaceHit(Vol, HitPos, HitN, -RayDir, Albedo, Emissive);
         }
         else
         {
@@ -258,7 +244,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
                 {
                     bHitVoxel = true;
                     HitDist = T;
-                    Radiance = ShadeSurfaceHit(Vol, ProbeIdx, P, -RayDir, V.rgb, float3(0.0, 0.0, 0.0));
+                    Radiance = ShadeSurfaceHit(Vol, P, -RayDir, -RayDir, V.rgb, float3(0.0, 0.0, 0.0));
                     break;
                 }
             }
@@ -273,7 +259,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 
     // Clamp extreme fireflies for stable temporal integration
     float Lum = dot(Radiance, float3(0.2126, 0.7152, 0.0722));
-    if (Lum > 6.0) Radiance *= (6.0 / Lum);
+    if (Lum > 12.0) Radiance *= (12.0 / Lum);
 
     RWByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
     uint OutOffset = (ProbeIdx * Vol.RaysPerProbe + RayIdx) * 16u;
