@@ -345,8 +345,42 @@ namespace
             }
             else
             {
-                UNICORN_LOG(LogShader, Warning, "IncludeHandler 文件不存在: '%s'", Requested.c_str());
-                return E_FAIL;
+                // Newer DXC (e.g. Vulkan SDK 1.4.370+) collapses double slashes when prepending parent dirs
+                // (e.g. "D:/.../Shaders/Engine/Common/Common.ush" instead of ".../Shaders//Engine/Common/Common.ush").
+                const size_t ShadersPos = Requested.rfind("/Shaders/");
+                if (ShadersPos != FString::npos)
+                {
+                    const FString Candidate = Requested.substr(ShadersPos + 8);
+                    FString Resolved;
+                    if (Manager->ResolveVirtualPath(Candidate, Resolved) &&
+                        std::filesystem::exists(std::filesystem::path(Utf8ToWide(Resolved))))
+                    {
+                        Physical = Resolved;
+                    }
+                }
+                if (Physical.empty())
+                {
+                    for (const char* RootPrefix : KnownRoots)
+                    {
+                        const size_t Pos = Requested.rfind(RootPrefix);
+                        if (Pos != FString::npos)
+                        {
+                            const FString Candidate = Requested.substr(Pos);
+                            FString Resolved;
+                            if (Manager->ResolveVirtualPath(Candidate, Resolved) &&
+                                std::filesystem::exists(std::filesystem::path(Utf8ToWide(Resolved))))
+                            {
+                                Physical = Resolved;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (Physical.empty())
+                {
+                    UNICORN_LOG(LogShader, Warning, "IncludeHandler 文件不存在: '%s'", Requested.c_str());
+                    return E_FAIL;
+                }
             }
 
             const FString Source = ReadTextFileUtf8(Physical);

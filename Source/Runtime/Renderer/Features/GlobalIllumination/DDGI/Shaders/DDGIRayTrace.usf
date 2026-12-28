@@ -81,7 +81,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     float3 RayDir = normalize(Basis0 * LocalDir.x + Basis1 * LocalDir.y + Basis2 * LocalDir.z);
 
     // Intersect ray with scene bounding box (interior enclosure fallback when RayQuery=0)
-    float3 InvDir = 1.0 / (abs(RayDir) < 1e-5 ? float3(1e-5, 1e-5, 1e-5) : RayDir);
+    float3 InvDir = 1.0 / select(abs(RayDir) < 1e-5, float3(1e-5, 1e-5, 1e-5), RayDir);
     float3 T0 = (VolMin - ProbePos) * InvDir;
     float3 T1 = (VolMax - ProbePos) * InvDir;
     float3 TMaxVec = max(T0, T1);
