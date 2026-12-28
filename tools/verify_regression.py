@@ -34,6 +34,59 @@ class RegressionCase:
     height: int = 720
 
 
+@dataclass
+class ImageHealth:
+    invalid_pixels: int
+    mean_luma: float
+    clipped_pct: float
+    seam_1px: float
+    seam_2px: float
+    passed: bool
+    reasons: list[str]
+
+
+def evaluate_image_health(
+    png_path: Path,
+    min_mean_luma: float = 5.0,
+    max_clipped_pct: float = 35.0,
+    max_seam_1px: float = 2.0,
+    max_seam_2px: float = 3.0,
+) -> ImageHealth:
+    rgba = np.asarray(Image.open(png_path).convert("RGBA"))
+    finite_ok = bool(np.isfinite(rgba).all())
+    # ToneMappingACES marks HDR NaN/Inf pixels with alpha=0 sentinel
+    invalid_pixels = int((rgba[..., 3] < 255).sum()) if finite_ok else int(rgba.shape[0] * rgba.shape[1])
+
+    rgb = rgba[..., :3].astype(np.float64)
+    lum = 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+    mean_luma = float(lum.mean())
+    clipped_pct = float((lum > 250.0).mean() * 100.0)
+    seam_1px = float(np.max(np.abs(np.median(np.diff(lum, axis=0), axis=1)))) if lum.shape[0] >= 2 else 0.0
+    seam_2px = float(np.max(np.abs(np.median(lum[2:, :] - lum[:-2, :], axis=1)))) if lum.shape[0] >= 3 else 0.0
+
+    reasons: list[str] = []
+    if not finite_ok or invalid_pixels > 0:
+        reasons.append(f"nan_or_inf={invalid_pixels}")
+    if mean_luma < min_mean_luma:
+        reasons.append(f"too_dark({mean_luma:.1f}<{min_mean_luma:.1f})")
+    if clipped_pct > max_clipped_pct:
+        reasons.append(f"overexposed({clipped_pct:.2f}%>{max_clipped_pct:.1f}%)")
+    if seam_1px > max_seam_1px:
+        reasons.append(f"seam_1px({seam_1px:.2f}>{max_seam_1px:.2f})")
+    if seam_2px > max_seam_2px:
+        reasons.append(f"seam_2px({seam_2px:.2f}>{max_seam_2px:.2f})")
+
+    return ImageHealth(
+        invalid_pixels=invalid_pixels,
+        mean_luma=mean_luma,
+        clipped_pct=clipped_pct,
+        seam_1px=seam_1px,
+        seam_2px=seam_2px,
+        passed=(len(reasons) == 0),
+        reasons=reasons,
+    )
+
+
 DEFAULT_CASES = [
     RegressionCase("sponza_preset0_atrium_gi", 0, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
     RegressionCase("sponza_preset1_sky_cloud", 1, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
@@ -195,18 +248,31 @@ def main() -> int:
 
         ssim_str = "-"
         psnr_str = "-"
+        health_str = "-"
         note = ""
+        notes: list[str] = []
+
+        if case_ok:
+            health = evaluate_image_health(target_png)
+            health_str = (
+                f"nan={health.invalid_pixels} luma={health.mean_luma:.1f} "
+                f"clip={health.clipped_pct:.2f}% seam={health.seam_1px:.2f}/{health.seam_2px:.2f}"
+            )
+            if not health.passed:
+                case_ok = False
+                notes.extend(health.reasons)
+
         if case_ok and case.compare_golden and not args.update_golden:
             golden_png = golden_dir / f"{case.name}.png"
             if not golden_png.exists():
                 case_ok = False
-                note = "missing golden"
+                notes.append("missing golden")
             else:
                 img_ref = np.asarray(Image.open(golden_png).convert("RGB"))
                 img_cur = np.asarray(Image.open(target_png).convert("RGB"))
                 if img_ref.shape != img_cur.shape:
                     case_ok = False
-                    note = f"size mismatch {img_cur.shape} != {img_ref.shape}"
+                    notes.append(f"size mismatch {img_cur.shape} != {img_ref.shape}")
                 else:
                     ssim = compute_ssim(img_ref, img_cur)
                     psnr = compute_psnr(img_ref, img_cur)
@@ -216,14 +282,17 @@ def main() -> int:
                         case_ok = False
                         diff_png = output_dir / f"{case.name}_diff.png"
                         save_diff_heatmap(img_ref, img_cur, diff_png)
-                        note = f"diff saved: {diff_png.name}"
-        elif not case_ok:
-            note = f"exit={proc.returncode}, val={val_errors}"
+                        notes.append(f"diff saved: {diff_png.name}")
+        elif not case_ok and not notes:
+            notes.append(f"exit={proc.returncode}, val={val_errors}")
 
+        note = "; ".join(notes)
         status = "PASS" if case_ok else "FAIL"
         all_passed = all_passed and case_ok
-        print(f"  [{status}] {case.name:<30} {dt:5.2f}s | ValErr={val_errors} | SSIM={ssim_str} | PSNR={psnr_str} {note}")
-        rows.append(f"| `{case.name}` | {status} | {dt:.2f}s | {val_errors} | {ssim_str} | {psnr_str} | {note} |")
+        print(f"  [{status}] {case.name:<30} {dt:5.2f}s | ValErr={val_errors} | SSIM={ssim_str} | PSNR={psnr_str} | {health_str} {note}")
+        rows.append(
+            f"| `{case.name}` | {status} | {dt:.2f}s | {val_errors} | {ssim_str} | {psnr_str} | `{health_str}` | {note} |"
+        )
 
     total_sec = time.monotonic() - t_start
     report_path = output_dir / "regression_report.md"
@@ -235,8 +304,8 @@ def main() -> int:
         f"- **SSIM Threshold**: `{args.ssim_threshold:.3f}`",
         f"- **Overall**: `{'PASS' if all_passed else 'FAIL'}`",
         "",
-        "| Case | Status | Time | ValidationErrors | SSIM | PSNR | Note |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :--- |",
+        "| Case | Status | Time | ValidationErrors | SSIM | PSNR | Health (NaN/Luma/Clip/Seam) | Note |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :--- | :--- |",
         *rows,
         "",
     ]

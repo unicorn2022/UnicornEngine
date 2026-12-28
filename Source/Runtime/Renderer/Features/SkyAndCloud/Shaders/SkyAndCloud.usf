@@ -111,11 +111,17 @@ float3 EvaluateSkyAtmosphere(float3 RayDir, float3 SunDir, float3 SunColor, floa
     float SunDisk = smoothstep(0.99945, 0.99985, CosTheta);
     Sky += SunColor * SunDisk * max(0.0, SunIntensity) * 18.0;
 
-    // Ground hemisphere fade below horizon
+    // Ground hemisphere fade below horizon (continuous at RayDir.z == 0)
     if (RayDir.z < 0.0)
     {
-        float GroundFade = saturate(-RayDir.z * 5.0);
-        Sky = lerp(HorizonCol * 0.45, float3(0.08, 0.09, 0.11), GroundFade);
+        float2 HorizXY = RayDir.xy;
+        float HorizLen = length(HorizXY);
+        float3 HorizonRay = (HorizLen > 1e-5) ? float3(HorizXY / HorizLen, 0.0) : float3(1.0, 0.0, 0.0);
+        float HorizonMie = PhaseHG(dot(HorizonRay, SunDir), 0.78);
+        float3 HorizonBase = HorizonCol * max(0.35, SunIntensity * 0.38)
+                           + SunColor * HorizonMie * max(0.0, SunIntensity) * 0.18;
+        float GroundFade = smoothstep(0.0, 0.25, -RayDir.z);
+        Sky = lerp(HorizonBase, float3(0.08, 0.09, 0.11), GroundFade);
     }
     return Sky;
 }
@@ -258,11 +264,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    // Subtle aerial perspective fog on distant geometry (clamped so indoor Sponza stays crisp)
+    // Subtle aerial perspective fog on distant geometry (decoupled from ground hemisphere)
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
     float Dist = length(WorldPos - CamPos);
     float FogFactor = min(0.35, 1.0 - exp(-Dist * FogDensity));
-    float3 HorizonFogCol = lerp(SkyCol, EvaluateSkyAtmosphere(normalize(float3(RayDir.x, RayDir.y, 0.08)), SunDir, SunColor, SunIntensity), 0.7);
+    float3 FogRayDir = normalize(float3(RayDir.x, RayDir.y, max(RayDir.z, 0.05)));
+    float3 HorizonFogCol = EvaluateSkyAtmosphere(FogRayDir, SunDir, SunColor, SunIntensity);
     float3 FinalColor = lerp(InputHDR.rgb, HorizonFogCol, FogFactor);
     OutHDR[DTid.xy] = float4(FinalColor, 1.0);
 }

@@ -51,6 +51,11 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         float3 Bloom = BindlessTextures[NonUniformResourceIndex(PC.BloomTexIdx)].Sample(S, Input.UV).rgb;
         HDR += Bloom * PC.BloomIntensity;
     }
+    // Sentinel for automated regression: mark any NaN/Inf HDR pixel with alpha=0
+    if (any(isnan(HDR)) || any(isinf(HDR)))
+    {
+        return float4(1.0, 0.0, 1.0, 0.0);
+    }
     // Output stays linear because Swapchain is B8G8R8A8_SRGB (hardware linear->sRGB encode)
     return float4(ACESFilm(HDR * PC.Exposure), 1.0);
 }
