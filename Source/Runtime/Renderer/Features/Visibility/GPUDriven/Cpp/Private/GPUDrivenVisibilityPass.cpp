@@ -182,17 +182,43 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
         VisResolvePSO = RHI.CreateGraphicsPipelineState(PDesc);
     }
 
+    const uint32 ZeroCull[4]{};
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         CameraMatrixBuffers[i] = RHI.CreateBuffer(
             { sizeof(FCameraMatricesGPU), sizeof(FCameraMatricesGPU),
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
               FString("GPUDriven_CameraMatrices_") + std::to_string(i) });
+
+        CullReadbackBuffers[i] = RHI.CreateBuffer(
+            { sizeof(ZeroCull), 4,
+              EBufferUsageFlags::TransferDst | EBufferUsageFlags::CpuVisible,
+              FString("GPUDriven_CullReadback_") + std::to_string(i) },
+            ZeroCull);
+        ReadbackSlotTotal[i] = 0;
+        bReadbackSlotReady[i] = false;
     }
+    bHasCullStats.store(false, std::memory_order_release);
 
     EnsureCullBuffers(RHI, 64);
 
     return Phase1CullPSO && Phase2CullPSO && HiZMip0PSO && HiZDownsamplePSO && VisRasterPSO && VisResolvePSO && CameraMatrixBuffers[0];
+}
+
+FGPUCullStats FGPUDrivenVisibilityPass::GetLastCullStats() const
+{
+    FGPUCullStats Out;
+    if (!bHasCullStats.load(std::memory_order_acquire))
+    {
+        return Out;
+    }
+    Out.TotalClusters         = LastTotalClusters.load(std::memory_order_relaxed);
+    Out.Phase1VisibleClusters = LastPhase1Visible.load(std::memory_order_relaxed);
+    Out.Phase2VisibleClusters = LastPhase2Visible.load(std::memory_order_relaxed);
+    Out.VisibleClusters       = std::min(Out.TotalClusters, Out.Phase1VisibleClusters + Out.Phase2VisibleClusters);
+    Out.CulledClusters        = (Out.TotalClusters > Out.VisibleClusters) ? (Out.TotalClusters - Out.VisibleClusters) : 0u;
+    Out.bValid                = (Out.TotalClusters > 0);
+    return Out;
 }
 
 void FGPUDrivenVisibilityPass::ReleaseHiZResources()
@@ -219,7 +245,11 @@ void FGPUDrivenVisibilityPass::Shutdown()
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         CameraMatrixBuffers[i].reset();
+        CullReadbackBuffers[i].reset();
+        ReadbackSlotTotal[i] = 0;
+        bReadbackSlotReady[i] = false;
     }
+    bHasCullStats.store(false, std::memory_order_release);
     BufferInstanceCapacity = 0;
 
     VisResolvePSO.reset();
@@ -282,7 +312,7 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
 
     DrawCountBuffer = RHI.CreateBuffer(
         { 16, 4,
-          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
+          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer | EBufferUsageFlags::TransferSrc,
           "GPUDriven_DrawCount" });
 
     OccludedListBuffer = RHI.CreateBuffer(
@@ -397,12 +427,36 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
 
     // ------------------------------------------------------------------------
     // Pass 1: Phase 1 Instance Culling (Frustum + Prev Hi-Z) + VisBuffer Raster
+    const uint32 ReadbackSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FRHIBufferRef ActiveReadbackBuf = CullReadbackBuffers[ReadbackSlot];
+
+    // ------------------------------------------------------------------------
+    // Pass 1: Phase 1 Frustum + Previous-Frame Hi-Z Culling & Raster
     // ------------------------------------------------------------------------
     Builder.AddPass("GPUDriven_Phase1_CullAndRaster", {},
         { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
-        [this, VisBuffer, Out, &GPUScene, SceneForSync, ActiveCamBuf, CamData, View, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+        [this, VisBuffer, Out, &GPUScene, SceneForSync, ActiveCamBuf, ActiveReadbackBuf, ReadbackSlot, CamData, View, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
+
+        // Zero-stall readback: runs on RHIThread strictly AFTER ExecuteJob_RHIThread has already
+        // waited on TimelineSemaphore for this slot and BEFORE the new CopyBuffer writes to it.
+        if (ActiveReadbackBuf)
+        {
+            Cmd.ExecuteCustomNative([this, ReadbackSlot, ActiveReadbackBuf, InstCount](void*)
+            {
+                if (bReadbackSlotReady[ReadbackSlot] && ActiveReadbackBuf->GetMappedData())
+                {
+                    const uint32* Data = static_cast<const uint32*>(ActiveReadbackBuf->GetMappedData());
+                    LastPhase1Visible.store(Data[0], std::memory_order_relaxed);
+                    LastPhase2Visible.store(Data[1], std::memory_order_relaxed);
+                    LastTotalClusters.store(ReadbackSlotTotal[ReadbackSlot], std::memory_order_relaxed);
+                    bHasCullStats.store(true, std::memory_order_release);
+                }
+                ReadbackSlotTotal[ReadbackSlot] = InstCount;
+                bReadbackSlotReady[ReadbackSlot] = true;
+            });
+        }
 
         // Upload camera matrices & live instance transforms strictly on RHIThread after semaphore wait
         Cmd.UpdateBuffer(ActiveCamBuf, &CamData, sizeof(CamData));
@@ -443,7 +497,16 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.Dispatch(DispatchGroups, 1u, 1u);
 
         Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-        Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+        if (ActiveReadbackBuf)
+        {
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::CopySrc);
+            Cmd.CopyBuffer(DrawCountBuffer, 0, ActiveReadbackBuf, 0, 4);
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::CopySrc, ERHIAccess::IndirectArgs);
+        }
+        else
+        {
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+        }
 
         FRHIRenderingInfo Info;
         Info.RenderArea = View.ViewportSize;
@@ -489,7 +552,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     Builder.AddPass("GPUDriven_Phase2_Disocclusion",
         { { CurrHiZHandle, ERHIAccess::SRVCompute } },
         { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
-        [this, VisBuffer, Out, CurrHiZHandle, &GPUScene, ActiveCamBuf, View, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+        [this, VisBuffer, Out, CurrHiZHandle, &GPUScene, ActiveCamBuf, ActiveReadbackBuf, View, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
@@ -522,7 +585,16 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.Dispatch(DispatchGroups, 1u, 1u);
 
         Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-        Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+        if (ActiveReadbackBuf)
+        {
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::CopySrc);
+            Cmd.CopyBuffer(DrawCountBuffer, 0, ActiveReadbackBuf, 4, 4);
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::CopySrc, ERHIAccess::IndirectArgs);
+        }
+        else
+        {
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+        }
 
         FRHIRenderingInfo Info;
         Info.RenderArea = View.ViewportSize;

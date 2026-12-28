@@ -156,7 +156,15 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
     VmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
     if (bCpuVisible)
     {
-        VmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferDst) &&
+            !EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferSrc))
+        {
+            VmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        }
+        else
+        {
+            VmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        }
     }
 
     auto Out = std::make_shared<FVulkanBuffer>();

@@ -266,6 +266,21 @@ void FRHICommandList::FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uin
     Cmd->Value = Value;
 }
 
+void FRHICommandList::CopyBuffer(const FRHIBufferRef& Src, uint64 SrcOffset, const FRHIBufferRef& Dst, uint64 DstOffset, uint64 SizeBytes)
+{
+    if (!Src || !Dst || SizeBytes == 0)
+    {
+        return;
+    }
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdCopyBuffer>(ERHICommandType::CopyBuffer);
+    Cmd->Src = CurrentPacket->KeepAlive(Src);
+    Cmd->SrcOffset = SrcOffset;
+    Cmd->Dst = CurrentPacket->KeepAlive(Dst);
+    Cmd->DstOffset = DstOffset;
+    Cmd->SizeBytes = SizeBytes;
+}
+
 void FRHICommandList::UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data, uint64 SizeBytes, uint64 Offset)
 {
     if (!Buffer || !Data || SizeBytes == 0)

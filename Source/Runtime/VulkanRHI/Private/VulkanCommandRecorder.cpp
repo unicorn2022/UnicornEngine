@@ -277,6 +277,14 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
                 XferStats.Bytes += C.SizeBytes;
                 break;
             }
+            case ERHICommandType::CopyBuffer:
+            {
+                const auto& C = *static_cast<const FRHICmdCopyBuffer*>(Payload);
+                ++XferStats.CopyCount;
+                ++XferStats.BufferCount;
+                XferStats.Bytes += C.SizeBytes;
+                break;
+            }
             case ERHICommandType::UpdateBuffer:
             {
                 const auto* C = static_cast<const FRHICmdUpdateBuffer*>(Payload);
@@ -729,6 +737,21 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             const auto& C = *static_cast<const FRHICmdFillBuffer*>(Payload);
             auto* Buf = static_cast<FVulkanBuffer*>(C.Buffer);
             vkCmdFillBuffer(Cmd, Buf->Buffer, C.Offset, C.SizeBytes == 0 ? VK_WHOLE_SIZE : C.SizeBytes, C.Value);
+            break;
+        }
+        case ERHICommandType::CopyBuffer:
+        {
+            const auto& C = *static_cast<const FRHICmdCopyBuffer*>(Payload);
+            if (C.Src && C.Dst && C.SizeBytes > 0)
+            {
+                auto* Src = static_cast<FVulkanBuffer*>(C.Src);
+                auto* Dst = static_cast<FVulkanBuffer*>(C.Dst);
+                VkBufferCopy Region{};
+                Region.srcOffset = C.SrcOffset;
+                Region.dstOffset = C.DstOffset;
+                Region.size = C.SizeBytes;
+                vkCmdCopyBuffer(Cmd, Src->Buffer, Dst->Buffer, 1, &Region);
+            }
             break;
         }
         case ERHICommandType::UpdateBuffer:

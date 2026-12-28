@@ -247,7 +247,7 @@ void FThreadTimelineProfiler::CaptureRecentFrames(
     OutSummary.AvgRHIMs = CntRHI > 0 ? static_cast<float>(SumRHI / CntRHI) : 0.0f;
     OutSummary.AvgGPUMs = CntGPU > 0 ? static_cast<float>(SumGPU / CntGPU) : 0.0f;
 
-    OutSummary.SerialSumMs = OutSummary.AvgGTMs + OutSummary.AvgRTMs + OutSummary.AvgRHIMs;
+    OutSummary.SerialSumMs = OutSummary.AvgGTMs + OutSummary.AvgRTMs + OutSummary.AvgRHIMs + OutSummary.AvgGPUMs;
 
     const float MaxLaneMs = std::max({ OutSummary.AvgGTMs, OutSummary.AvgRTMs, OutSummary.AvgRHIMs, 0.01f });
     if (CntFrameDelta > 0)

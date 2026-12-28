@@ -3,6 +3,16 @@
 #include "RenderPass.h"
 #include "GPUScene.h"
 
+struct FGPUCullStats
+{
+    uint32 TotalClusters         = 0;
+    uint32 VisibleClusters       = 0;
+    uint32 Phase1VisibleClusters = 0;
+    uint32 Phase2VisibleClusters = 0;
+    uint32 CulledClusters        = 0;
+    bool   bValid                = false;
+};
+
 class FGPUDrivenVisibilityPass final : public FRenderPass
 {
 public:
@@ -13,6 +23,7 @@ public:
 
     const FRenderPassDesc& GetDesc() const override { return Desc; }
     FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const override;
+    FGPUCullStats GetLastCullStats() const;
 
     // Orchestrates 5 RDG passes:
     //   1. Phase1 Cull & Raster (Frustum + Prev-frame Hi-Z -> VisibilityBuffer + SceneDepth)
@@ -59,6 +70,13 @@ private:
     FRHIBufferRef OccludedListBuffer;
     FRHIBufferRef OccludedCountBuffer;
     FRHIBufferRef CameraMatrixBuffers[GMaxFramesInFlight]; // 128B each: ViewProj + PrevViewProj (ring-buffered per frame in flight)
+    FRHIBufferRef CullReadbackBuffers[GMaxFramesInFlight]; // 16B each: [0]=Phase1Visible, [1]=Phase2Visible (zero-stall host readback)
+    uint32 ReadbackSlotTotal[GMaxFramesInFlight]{};
+    bool   bReadbackSlotReady[GMaxFramesInFlight]{};
+    std::atomic<uint32> LastTotalClusters{ 0 };
+    std::atomic<uint32> LastPhase1Visible{ 0 };
+    std::atomic<uint32> LastPhase2Visible{ 0 };
+    std::atomic<bool>   bHasCullStats{ false };
     uint32 CameraSlotIndex = 0;
     uint32 BufferInstanceCapacity = 0;
 };

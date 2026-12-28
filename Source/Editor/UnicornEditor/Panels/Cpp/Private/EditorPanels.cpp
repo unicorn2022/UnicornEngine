@@ -729,12 +729,25 @@ FViewportPanelResult SViewportPanel::Draw(
             FmtCount(SceneStats.TotalTriangles, TrisBuf, sizeof(TrisBuf));
             FmtCount(SceneStats.VisibleTriangles, VisTrisBuf, sizeof(VisTrisBuf));
             FmtCount(SceneStats.TotalVertices, VertsBuf, sizeof(VertsBuf));
-            char GeoOverlay[256]{};
-            std::snprintf(GeoOverlay, sizeof(GeoOverlay), "面片: %s (可见 %s) | 顶点: %s | 实例: %u/%u (Meshlets %llu/%llu)",
-                TrisBuf, VisTrisBuf, VertsBuf,
-                SceneStats.VisibleInstances, SceneStats.TotalInstances,
-                static_cast<unsigned long long>(SceneStats.VisibleMeshlets),
-                static_cast<unsigned long long>(SceneStats.TotalMeshlets));
+            char GeoOverlay[320]{};
+            if (SceneStats.bHasGpuCullStats && SceneStats.TotalClusters > 0)
+            {
+                const float CullPct = (static_cast<float>(SceneStats.CulledClusters) / static_cast<float>(SceneStats.TotalClusters)) * 100.0f;
+                std::snprintf(GeoOverlay, sizeof(GeoOverlay),
+                    "面片: %s (可见 %s) | 顶点: %s | 实例: %u/%u | Clusters: %u/%u (剔除 %u, %.1f%%)",
+                    TrisBuf, VisTrisBuf, VertsBuf,
+                    SceneStats.VisibleInstances, SceneStats.TotalInstances,
+                    SceneStats.VisibleClusters, SceneStats.TotalClusters,
+                    SceneStats.CulledClusters, CullPct);
+            }
+            else
+            {
+                std::snprintf(GeoOverlay, sizeof(GeoOverlay), "面片: %s (可见 %s) | 顶点: %s | 实例: %u/%u (Meshlets %llu/%llu)",
+                    TrisBuf, VisTrisBuf, VertsBuf,
+                    SceneStats.VisibleInstances, SceneStats.TotalInstances,
+                    static_cast<unsigned long long>(SceneStats.VisibleMeshlets),
+                    static_cast<unsigned long long>(SceneStats.TotalMeshlets));
+            }
             const ImVec2 GeoSz = ImGui::CalcTextSize(GeoOverlay);
             const float GeoY = ImgPos.y + 18.0f + TextSize.y;
             DL->AddRectFilled(
@@ -1702,7 +1715,7 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     FPipelineSummaryMetrics LiveSummary{};
     if (!bPaused)
     {
-        FThreadTimelineProfiler::Get().CaptureRecentFrames(3, LiveFrames, LiveSummary);
+        FThreadTimelineProfiler::Get().CaptureRecentFrames(8, LiveFrames, LiveSummary);
         FrozenFrames = LiveFrames;
         FrozenSummary = LiveSummary;
     }
@@ -1723,15 +1736,26 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
             FormatCountCompact(SceneStats.VisibleTriangles).c_str(),
             FormatCountCompact(SceneStats.TotalVertices).c_str(),
             FormatCountCompact(SceneStats.UniqueMeshVertices).c_str());
-        ImGui::Text("实例: %u/%u | Meshlets: %s/%s",
-            SceneStats.VisibleInstances, SceneStats.TotalInstances,
-            FormatCountCompact(SceneStats.VisibleMeshlets).c_str(),
-            FormatCountCompact(SceneStats.TotalMeshlets).c_str());
+        if (SceneStats.bHasGpuCullStats && SceneStats.TotalClusters > 0)
+        {
+            const float CullPct = (static_cast<float>(SceneStats.CulledClusters) / static_cast<float>(SceneStats.TotalClusters)) * 100.0f;
+            ImGui::Text("实例: %u/%u | Clusters(GPU): %u/%u (剔除 %u, %.1f%%)",
+                SceneStats.VisibleInstances, SceneStats.TotalInstances,
+                SceneStats.VisibleClusters, SceneStats.TotalClusters,
+                SceneStats.CulledClusters, CullPct);
+        }
+        else
+        {
+            ImGui::Text("实例: %u/%u | Meshlets: %s/%s",
+                SceneStats.VisibleInstances, SceneStats.TotalInstances,
+                FormatCountCompact(SceneStats.VisibleMeshlets).c_str(),
+                FormatCountCompact(SceneStats.TotalMeshlets).c_str());
+        }
 
         ImGui::TableSetColumnIndex(1);
         ImGui::TextDisabled("三线程流水线时间掩盖统计 (Pipeline Time-Hiding)");
-        ImGui::Text("串行: %.2f ms (GT %.2f + RT %.2f + RHI %.2f) | 帧周期: %.2f ms (%.1f FPS)",
-            Summary.SerialSumMs, Summary.AvgGTMs, Summary.AvgRTMs, Summary.AvgRHIMs,
+        ImGui::Text("全链路串行: %.2f ms (GT %.2f + RT %.2f + RHI %.2f + GPU %.2f) | 帧周期: %.2f ms (%.1f FPS)",
+            Summary.SerialSumMs, Summary.AvgGTMs, Summary.AvgRTMs, Summary.AvgRHIMs, Summary.AvgGPUMs,
             Summary.ActualFrameMs, Summary.ActualFrameMs > 0.01f ? (1000.0f / Summary.ActualFrameMs) : 0.0f);
         ImGui::TextColored(ImVec4(0.13f, 0.77f, 0.37f, 1.0f),
             "掩盖耗时: -%.2f ms (%.1f%%) | 并行加速比: %.2fx",
@@ -1747,22 +1771,33 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
 
     ImGui::Separator();
 
-    // Compute exact 3-frame time span before drawing toolbar so toolbar displays it
-    uint64 T0Us = UINT64_MAX;
-    uint64 TMaxUs = 0;
+    // Compute a compact 3-frame wall-clock concurrent window [T0Us, TMaxUs] so all
+    // overlapping GT/RT/RHI/GPU stages stack vertically instead of forming a wide serial diagonal.
     uint64 LatestFrameIdx = Frames.empty() ? 0 : Frames.back().FrameIndex;
-    for (const auto& F : Frames)
+    uint64 AnchorEndUs = 0;
+    if (!Frames.empty())
     {
-        if (F.FrameStartUs > 0 && F.FrameStartUs < T0Us) T0Us = F.FrameStartUs;
-        for (const auto& S : F.Spans)
+        const FFrameTimelineSnapshot& LastF = Frames.back();
+        for (const auto& S : LastF.Spans)
         {
-            if (S.StartUs < T0Us) T0Us = S.StartUs;
-            if (S.EndUs > TMaxUs) TMaxUs = S.EndUs;
+            if (S.Lane == EThreadLane::RHIThread || S.Lane == EThreadLane::GPUQueue)
+            {
+                if (S.EndUs > AnchorEndUs) AnchorEndUs = S.EndUs;
+            }
+        }
+        if (AnchorEndUs == 0)
+        {
+            for (const auto& S : LastF.Spans)
+                if (S.EndUs > AnchorEndUs) AnchorEndUs = S.EndUs;
         }
     }
-    if (T0Us == UINT64_MAX) T0Us = 0;
-    const double RawSpanMs = (TMaxUs > T0Us) ? static_cast<double>(TMaxUs - T0Us) * 0.001 : 8.33;
-    const double WindowSpanMs = std::max(1.0, RawSpanMs * 1.03);
+    const double TargetThreeFrameMs = (Summary.ActualFrameMs > 0.2f)
+        ? static_cast<double>(Summary.ActualFrameMs) * 3.0
+        : 10.0;
+    const uint64 ThreeFrameUs = static_cast<uint64>(std::max(1000.0, TargetThreeFrameMs * 1000.0));
+    const uint64 TMaxUs = AnchorEndUs;
+    const uint64 T0Us = (TMaxUs > ThreeFrameUs) ? (TMaxUs - ThreeFrameUs) : 0;
+    const double WindowSpanMs = std::max(1.0, static_cast<double>(TMaxUs - T0Us) * 0.001);
 
     // 2. Toolbar
     if (ImGui::SmallButton(bPaused ? "[>] 恢复录制" : "[||] 暂停"))
@@ -1890,8 +1925,9 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
 
     auto GetBarRect = [&](const FThreadSpanEvent& Ev, ImVec2& OutMin, ImVec2& OutMax) -> bool
     {
-        const double SMs = (Ev.StartUs >= T0Us) ? static_cast<double>(Ev.StartUs - T0Us) * 0.001 : 0.0;
-        const double EMs = (Ev.EndUs >= T0Us) ? static_cast<double>(Ev.EndUs - T0Us) * 0.001 : 0.0;
+        if (Ev.EndUs < T0Us || Ev.StartUs > TMaxUs) return false;
+        const double SMs = (Ev.StartUs >= T0Us) ? static_cast<double>(Ev.StartUs - T0Us) * 0.001 : -static_cast<double>(T0Us - Ev.StartUs) * 0.001;
+        const double EMs = (Ev.EndUs >= T0Us) ? static_cast<double>(Ev.EndUs - T0Us) * 0.001 : -static_cast<double>(T0Us - Ev.EndUs) * 0.001;
         if (EMs < 0.0 || SMs > WindowSpanMs) return false;
         const float X0 = std::max(PlotX0, MsToX(SMs));
         const float X1 = std::min(PlotX1, std::max(X0 + 2.0f, MsToX(EMs)));

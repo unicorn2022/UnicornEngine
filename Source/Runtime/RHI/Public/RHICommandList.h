@@ -67,6 +67,7 @@ enum class ERHICommandType : uint8
     DrawIndexedIndirectCount,
     Dispatch,
     FillBuffer,
+    CopyBuffer,
     UpdateBuffer,
     BeginTimestamp,
     EndTimestamp,
@@ -312,6 +313,15 @@ struct FRHICmdFillBuffer
     uint32 Value = 0;
 };
 
+struct FRHICmdCopyBuffer
+{
+    FRHIBuffer* Src = nullptr;
+    uint64 SrcOffset = 0;
+    FRHIBuffer* Dst = nullptr;
+    uint64 DstOffset = 0;
+    uint64 SizeBytes = 0;
+};
+
 struct FRHICmdUpdateBuffer
 {
     FRHIBuffer* Buffer = nullptr;
@@ -520,6 +530,7 @@ public:
     void DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, const FRHIBufferRef& CountBuffer, uint64 CountOffset, uint32 MaxDrawCount, uint32 Stride);
     void Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 GroupCountZ);
     void FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value);
+    void CopyBuffer(const FRHIBufferRef& Src, uint64 SrcOffset, const FRHIBufferRef& Dst, uint64 DstOffset, uint64 SizeBytes);
     void UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data, uint64 SizeBytes, uint64 Offset = 0);
     uint32 GetFrameSlot() const
     {

@@ -192,11 +192,11 @@ int main()
         check(ApproxEq(Summary.AvgRTMs, 5.8f, 0.05f));
         check(ApproxEq(Summary.AvgRHIMs, 3.1f, 0.05f));
         check(ApproxEq(Summary.AvgGPUMs, 8.1f, 0.05f));
-        check(ApproxEq(Summary.SerialSumMs, 13.1f, 0.05f));
+        check(ApproxEq(Summary.SerialSumMs, 21.2f, 0.05f));
         check(ApproxEq(Summary.ActualFrameMs, 8.3f, 0.05f));
-        check(ApproxEq(Summary.HiddenMs, 4.8f, 0.05f));
-        check(ApproxEq(Summary.HiddenRatioPct, 36.64f, 0.5f));
-        check(ApproxEq(Summary.Speedup, 1.578f, 0.05f));
+        check(ApproxEq(Summary.HiddenMs, 12.9f, 0.05f));
+        check(ApproxEq(Summary.HiddenRatioPct, 60.85f, 0.5f));
+        check(ApproxEq(Summary.Speedup, 2.554f, 0.05f));
         check(Summary.BottleneckLane == EThreadLane::GPUQueue);
 
         bool FoundTransfer = false, FoundDraw = false, FoundRDG = false;

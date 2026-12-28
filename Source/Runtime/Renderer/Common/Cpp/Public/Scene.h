@@ -17,6 +17,10 @@ struct FSceneGeometryStats
     uint32 VisibleInstances   = 0;
     uint64 TotalMeshlets      = 0;
     uint64 VisibleMeshlets    = 0;
+    uint32 TotalClusters      = 0;
+    uint32 VisibleClusters    = 0;
+    uint32 CulledClusters     = 0;
+    bool   bHasGpuCullStats   = false;
 };
 
 struct FPrimitiveSceneProxy

@@ -148,6 +148,12 @@ public:
     TArray<FString> GetPublishedPinNames() const;
 
     TArray<FStageRuntimeStats> GatherStageStats(const class FDynamicRHI& RHI, const FIntPoint& ViewportSize) const;
+    FGPUCullStats GetGPUCullStats() const
+    {
+        return (GraphAsset.GetStageImpl("Visibility") == "GPUDrivenVisibilityPass")
+            ? GPUDrivenVisPass.GetLastCullStats()
+            : FGPUCullStats{};
+    }
 
     FSkeletalSkinningPass SkeletalSkinningPass;
     FVegetationPass VegetationPass;

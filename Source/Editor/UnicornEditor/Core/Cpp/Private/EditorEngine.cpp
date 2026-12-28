@@ -1230,6 +1230,19 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
             const bool bEnableJitter = (Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass") == "TAAPass");
             SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec, bEnableJitter);
             CachedSceneStats = ActiveWorld->Scene.ComputeGeometryStats(&SceneView);
+            const FGPUCullStats GpuCull = Pipeline.GetGPUCullStats();
+            if (GpuCull.bValid && GpuCull.TotalClusters > 0)
+            {
+                CachedSceneStats.bHasGpuCullStats = true;
+                CachedSceneStats.TotalClusters = GpuCull.TotalClusters;
+                CachedSceneStats.VisibleClusters = std::min(GpuCull.VisibleClusters, GpuCull.TotalClusters);
+                CachedSceneStats.CulledClusters = CachedSceneStats.TotalClusters - CachedSceneStats.VisibleClusters;
+                CachedSceneStats.TotalMeshlets = CachedSceneStats.TotalClusters;
+                CachedSceneStats.VisibleMeshlets = CachedSceneStats.VisibleClusters;
+                CachedSceneStats.VisibleTriangles =
+                    (CachedSceneStats.TotalTriangles * static_cast<uint64>(CachedSceneStats.VisibleClusters)) /
+                    static_cast<uint64>(CachedSceneStats.TotalClusters);
+            }
         }
     }
 
