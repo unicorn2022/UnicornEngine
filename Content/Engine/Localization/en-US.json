@@ -113,5 +113,9 @@
   "Cat_TemporalAA": "Temporal AA",
   "Pin_TAAHDR": "TAA HDR Color",
   "Pin_TAAHDR_D": "Temporally stabilized and RCAS-sharpened HDR output",
-  "Res_TAAHist": "Double-buffered TAA History"
+  "Res_TAAHist": "Double-buffered TAA History",
+  "RG_ViewStage": "Stage View",
+  "RG_ViewLiveDAG": "Live RDG DAG",
+  "RG_NoDAGSnapshot": "No compiled RDG DAG snapshot available yet.",
+  "RG_CulledBadge": "Culled"
 }

@@ -125,12 +125,14 @@ public:
     void DestroySwapchain();
     bool AcquireNextImage(VkSemaphore SignalSemaphore, uint32& OutImageIndex);
     bool Present(VkQueue Queue, VkSemaphore WaitSemaphore, uint32 ImageIndex);
+    VkSemaphore GetRenderFinishedSemaphore(uint32 ImageIndex) const;
 
     VkSurfaceKHR Surface = VK_NULL_HANDLE;
     VkSwapchainKHR Swapchain = VK_NULL_HANDLE;
     VkFormat SwapchainFormat = VK_FORMAT_B8G8R8A8_SRGB;
     EPixelFormat SwapchainPixelFormat = EPixelFormat::B8G8R8A8_SRGB;
     TArray<TSharedPtr<FVulkanTexture>> BackBuffers;
+    TArray<VkSemaphore> RenderFinishedSemaphores;
     TSharedPtr<FVulkanTexture> BackBufferProxy;
     TSharedPtr<FVulkanTexture> DepthTexture;
     std::atomic<uint32> CurrentImageIndex{ 0 };
@@ -190,6 +192,7 @@ public:
     VkDescriptorPool BindlessDescriptorPool = VK_NULL_HANDLE;
     VkDescriptorSet BindlessDescriptorSet = VK_NULL_HANDLE;
     VkPipelineLayout SharedPipelineLayout = VK_NULL_HANDLE;
+    VkPipelineCache PipelineCache = VK_NULL_HANDLE;
 
     uint32 AllocateBindlessTextureSlot();
     uint32 AllocateBindlessSamplerSlot();
@@ -223,7 +226,6 @@ private:
         VkCommandPool CommandPool = VK_NULL_HANDLE;
         VkCommandBuffer CommandBuffer = VK_NULL_HANDLE;
         VkSemaphore ImageAvailableSemaphore = VK_NULL_HANDLE;
-        VkSemaphore RenderFinishedSemaphore = VK_NULL_HANDLE;
         VkQueryPool TimestampQueryPool = VK_NULL_HANDLE;
         uint32 NextQueryIndex = 0;
         TArray<FTimestampRecord> PendingTimestamps;
@@ -247,6 +249,8 @@ private:
     bool CreateLogicalDevice();
     bool CreateBindlessResources();
     bool CreateFrameSyncObjects();
+    void LoadPipelineCache();
+    void SavePipelineCache();
     void StartRHIThread();
     void StopRHIThread();
     void RHIThreadLoop();

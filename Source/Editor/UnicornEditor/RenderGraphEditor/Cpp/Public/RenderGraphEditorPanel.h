@@ -2,6 +2,9 @@
 
 #include "RenderPipeline.h"
 
+struct ImDrawList;
+struct ImVec2;
+
 struct FPinInspectSelection
 {
     FString PinName;
@@ -14,11 +17,15 @@ struct FPinInspectSelection
     }
 };
 
-// Falcor-style fixed-topology Chinese Render Graph Editor:
-// - Shows all 11 fixed stage slots and connections by default (zero broken wires)
-// - Right-click any stage node to swap implementation or switch to NullRenderPass (zero-cost pass-through)
-// - Ctrl + hover any node for full Inputs / Outputs / Private Resources / RAM & VRAM tooltip
-// - Click output pin dot to inspect intermediate texture in main Viewport
+enum class ERenderGraphViewMode : uint8
+{
+    StageView = 0,
+    LiveCompiledDAG
+};
+
+// Falcor-style Chinese Render Graph Editor with dual modes:
+// - Stage View: fixed/extensible stage slots, right-click hot-swap, Ctrl+hover tooltip, pin inspect
+// - Live RDG DAG: real-time compiled RDG pass graph, active/culled status, resource dependency edges
 class SRenderGraphEditor
 {
 public:
@@ -35,6 +42,13 @@ public:
     }
 
 private:
+    void DrawLiveCompiledDAG(
+        FRenderPipeline& Pipeline,
+        ImDrawList* DL,
+        const ImVec2& CanvasP0,
+        const ImVec2& CanvasSize,
+        bool bCanvasHovered);
+
     struct FStageEdge
     {
         const char* FromStage;
@@ -46,6 +60,7 @@ private:
     struct FVec2 { float X = 0.0f; float Y = 0.0f; };
     FVec2 PanOffset{ 24.0f, 18.0f };
     float Zoom = 0.72f;
+    ERenderGraphViewMode ViewMode = ERenderGraphViewMode::StageView;
     FString ContextMenuStageId;
     FString DraggingStageId;
     FString StatusToast;

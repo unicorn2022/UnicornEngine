@@ -2,6 +2,44 @@
 #include "DynamicRHI.h"
 #include "Misc/Paths.h"
 
+void FRenderViewportState::Reset()
+{
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        CompositeHistory[i].reset();
+        bCompositeHistoryValid[i] = false;
+    }
+    CompositeHistoryIdx = 0;
+    CachedCompositeSize = { 0, 0 };
+}
+
+void FRenderViewportState::EnsureCompositeHistory(uint32 W, uint32 H)
+{
+    if (CompositeHistory[0] && CompositeHistory[1] &&
+        CachedCompositeSize.X == static_cast<int32>(W) &&
+        CachedCompositeSize.Y == static_cast<int32>(H))
+    {
+        return;
+    }
+    Reset();
+    if (!GDynamicRHI) return;
+
+    FRHITextureDesc D;
+    D.Width = W;
+    D.Height = H;
+    D.Depth = 1;
+    D.MipLevels = 1;
+    D.Format = EPixelFormat::R16G16B16A16_SFLOAT;
+    D.Usage = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled | ETextureUsageFlags::RenderTarget;
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        D.DebugName = FString("CompositeHDR_History_") + std::to_string(i);
+        CompositeHistory[i] = GDynamicRHI->CreateTexture2D(D);
+    }
+    CachedCompositeSize = { static_cast<int32>(W), static_cast<int32>(H) };
+    CompositeHistoryIdx = 0;
+}
+
 bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputFormat)
 {
     if (!SkeletalSkinningPass.Initialize(RHI) ||
@@ -33,6 +71,9 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
 
     HybridGIPass.BindSubPasses(&SSGIPass, &DDGIPass);
     RegisterAllStages();
+    RegisterBuiltinPasses();
+    RegisterBuiltinExecutors();
+
     const FString DefaultGraphPath = FPaths::ContentDir() + "/Engine/RenderGraphs/Default.ugraph";
     if (!GraphAsset.LoadFromFile(DefaultGraphPath))
     {
@@ -61,44 +102,11 @@ void FRenderPipeline::ResetHistoryResources()
     SVGFDenoiserPass.ResetHistoryResources();
     ReLAXDenoiserPass.ResetHistoryResources();
     TAAPass.ResetHistoryResources();
-    for (uint32 i = 0; i < 2; ++i)
+    for (auto& [Id, State] : ViewportStates)
     {
-        CompositeHistory[i].reset();
-        bCompositeHistoryValid[i] = false;
+        State.Reset();
     }
-    CompositeHistoryIdx = 0;
-    CachedCompositeSize = { 0, 0 };
-}
-
-void FRenderPipeline::EnsureCompositeHistory(uint32 W, uint32 H)
-{
-    if (CompositeHistory[0] && CompositeHistory[1] &&
-        CachedCompositeSize.X == static_cast<int32>(W) &&
-        CachedCompositeSize.Y == static_cast<int32>(H))
-    {
-        return;
-    }
-    for (uint32 i = 0; i < 2; ++i)
-    {
-        CompositeHistory[i].reset();
-        bCompositeHistoryValid[i] = false;
-    }
-    if (!GDynamicRHI) return;
-
-    FRHITextureDesc D;
-    D.Width = W;
-    D.Height = H;
-    D.Depth = 1;
-    D.MipLevels = 1;
-    D.Format = EPixelFormat::R16G16B16A16_SFLOAT;
-    D.Usage = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled | ETextureUsageFlags::RenderTarget;
-    for (uint32 i = 0; i < 2; ++i)
-    {
-        D.DebugName = FString("CompositeHDR_History_") + std::to_string(i);
-        CompositeHistory[i] = GDynamicRHI->CreateTexture2D(D);
-    }
-    CachedCompositeSize = { static_cast<int32>(W), static_cast<int32>(H) };
-    CompositeHistoryIdx = 0;
+    ViewportStates.clear();
 }
 
 void FRenderPipeline::Shutdown()
@@ -126,7 +134,50 @@ void FRenderPipeline::Shutdown()
     VegetationPass.Shutdown();
     SkeletalSkinningPass.Shutdown();
     NullPasses.clear();
+    PassRegistry.clear();
+    PassTimestampNames.clear();
+    StageExecutors.clear();
     bInitialized = false;
+}
+
+void FRenderPipeline::RegisterPassInstance(const FString& TypeName, FRenderPass* Pass, TArray<FString> TimestampNames)
+{
+    if (!Pass || TypeName.empty())
+    {
+        return;
+    }
+    PassRegistry[TypeName] = Pass;
+    PassTimestampNames[TypeName] = std::move(TimestampNames);
+}
+
+void FRenderPipeline::RegisterStageExecutor(const FString& StageId, FStageExecuteFn Executor)
+{
+    if (!StageId.empty() && Executor)
+    {
+        StageExecutors[StageId] = std::move(Executor);
+    }
+}
+
+void FRenderPipeline::RegisterCustomStage(
+    const FRenderStageSlot& Slot,
+    FRenderPass* Pass,
+    FStageExecuteFn Executor,
+    float DefaultPosX,
+    float DefaultPosY,
+    TArray<FString> TimestampNames)
+{
+    FRenderStageRegistry::Get().RegisterStageSlot(Slot);
+    NullPasses.emplace(Slot.StageId, std::make_unique<FNullRenderPass>(Slot.StageId));
+    if (Pass)
+    {
+        const FString ImplName = !Slot.DefaultPassTypeName.empty() ? Slot.DefaultPassTypeName : Pass->GetDesc().TypeName;
+        RegisterPassInstance(ImplName, Pass, std::move(TimestampNames));
+        if (GraphAsset.Stages.find(Slot.StageId) == GraphAsset.Stages.end())
+        {
+            GraphAsset.Stages[Slot.StageId] = { ImplName, DefaultPosX, DefaultPosY };
+        }
+    }
+    RegisterStageExecutor(Slot.StageId, std::move(Executor));
 }
 
 void FRenderPipeline::RegisterAllStages()
@@ -134,6 +185,9 @@ void FRenderPipeline::RegisterAllStages()
     auto& Reg = FRenderStageRegistry::Get();
     Reg.Clear();
     NullPasses.clear();
+    PassRegistry.clear();
+    PassTimestampNames.clear();
+    StageExecutors.clear();
 
     auto AddStage = [&](const FString& Id, FText Name, bool bAllowNull, const FString& DefaultImpl, TArray<FString> Impls)
     {
@@ -160,6 +214,279 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("ParticleAndBillboard", LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
     AddStage("TemporalAA",           LOCTEXT("Stage_TemporalAA", "时域抗锯齿阶段"),       true,  "TAAPass",                      { "TAAPass" });
     AddStage("PostProcess",          LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  "ToneMappingPass",              { "ToneMappingPass" });
+}
+
+void FRenderPipeline::RegisterBuiltinPasses()
+{
+    RegisterPassInstance("SkeletalSkinningPass", &SkeletalSkinningPass,
+        { "Skeletal_ComputeSkinning", "Skeletal_GBufferDraw", "Vegetation_GBufferDraw" });
+    RegisterPassInstance("ForwardVisibilityPass", &ForwardVisPass,
+        { "ForwardVisibilityPass" });
+    RegisterPassInstance("GPUDrivenVisibilityPass", &GPUDrivenVisPass,
+        { "GPUDriven_Phase1_CullAndRaster", "GPUDriven_BuildHiZ_Phase1", "GPUDriven_Phase2_Disocclusion", "GPUDriven_BuildHiZ_Final", "GPUDriven_VisibilityResolve" });
+    RegisterPassInstance("DeferredDecalPass", &DeferredDecalPass,
+        { "DeferredDecalPass" });
+    RegisterPassInstance("CascadedShadowPass", &CascadedShadowPass,
+        { "CascadedShadowPass" });
+    RegisterPassInstance("StandardDeferredLightingPass", &StdDeferredPass,
+        { "StandardDeferredLightingPass" });
+    RegisterPassInstance("ClusteredDeferredLightingPass", &ClusteredDeferredPass,
+        { "Clustered_BuildAABB", "Clustered_LightCull", "Clustered_DeferredLighting" });
+    RegisterPassInstance("SSGIPass", &SSGIPass,
+        { "SSGI_RayMarch", "SSGI_TemporalFilter", "SSGI_SpatialDenoise_0", "SSGI_SpatialDenoise_1", "SSGI_SpatialDenoise_2" });
+    RegisterPassInstance("DDGIPass", &DDGIPass,
+        { "DDGI_RayTrace", "DDGI_UpdateIrradiance", "DDGI_UpdateVisibility", "DDGI_Evaluate" });
+    RegisterPassInstance("HybridGIPass", &HybridGIPass,
+        { "SSGI_RayMarch", "SSGI_TemporalFilter", "SSGI_SpatialDenoise_0", "SSGI_SpatialDenoise_1", "SSGI_SpatialDenoise_2",
+          "DDGI_RayTrace", "DDGI_UpdateIrradiance", "DDGI_UpdateVisibility", "DDGI_Evaluate" });
+    RegisterPassInstance("ReSTIRGIPass", &ReSTIRGIPass,
+        { "ReSTIRGI_InitialSample", "ReSTIRGI_TemporalReuse", "ReSTIRGI_SpatialReuse_0", "ReSTIRGI_SpatialReuse_1",
+          "ReSTIRGI_Resolve", "ReSTIRGI_Atrous_0", "ReSTIRGI_Atrous_1", "ReSTIRGI_Atrous_2" });
+    RegisterPassInstance("SVGFDenoiserPass", &SVGFDenoiserPass,
+        { "SVGF_Temporal", "SVGF_Atrous_0", "SVGF_Atrous_1", "SVGF_Atrous_2" });
+    RegisterPassInstance("ReLAXDenoiserPass", &ReLAXDenoiserPass,
+        { "ReLAX_Temporal", "ReLAX_Atrous_0", "ReLAX_Atrous_1", "ReLAX_Atrous_2" });
+    RegisterPassInstance("BilateralDenoiserPass", &BilateralDenoiserPass,
+        { "Bilateral_Pass0", "Bilateral_Pass1" });
+    RegisterPassInstance("LightingCompositePass", &LightingCompositePass,
+        { "LightingCompositePass" });
+    RegisterPassInstance("SkyAndCloudPass", &SkyAndCloudPass,
+        { "SkyAndCloudPass" });
+    RegisterPassInstance("TranslucencyPass", &TranslucencyPass,
+        { "TranslucencyPass" });
+    RegisterPassInstance("ParticleAndBillboardPass", &ParticleAndBillboardPass,
+        { "Particle_Simulate", "Particle_RenderBillboards", "Billboard_Render" });
+    RegisterPassInstance("TAAPass", &TAAPass,
+        { "TAA_Resolve", "TAA_RCAS" });
+    RegisterPassInstance("ToneMappingPass", &ToneMapPass,
+        { "Bloom_Extract", "Bloom_BlurH", "Bloom_BlurV", "ToneMappingPass" });
+}
+
+void FRenderPipeline::RegisterBuiltinExecutors()
+{
+    RegisterStageExecutor("SkeletalSkinning", [this](FRenderStageBuildContext& Ctx)
+    {
+        if (Ctx.ImplTypeName == "SkeletalSkinningPass")
+        {
+            SkeletalSkinningPass.AddSkinningComputeToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+        }
+    });
+
+    RegisterStageExecutor("Visibility", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        const bool bUseGPUDriven = (Ctx.ImplTypeName != "ForwardVisibilityPass") && Ctx.GPUScene.IsValid();
+        State.GBuffer = bUseGPUDriven
+            ? GPUDrivenVisPass.AddToRDG(Ctx.Builder, Ctx.GPUScene, Ctx.View, &State.HiZHandle, Ctx.FrameIndex, &Ctx.Scene)
+            : ForwardVisPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+
+        if (Ctx.GetStageImpl("SkeletalSkinning", "SkeletalSkinningPass") == "SkeletalSkinningPass")
+        {
+            SkeletalSkinningPass.AddGBufferDrawToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+        }
+        VegetationPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+
+        Ctx.Blackboard.SetTexture("GBufferA", State.GBuffer.GBufferA);
+        Ctx.Blackboard.SetTexture("GBufferB", State.GBuffer.GBufferB);
+        Ctx.Blackboard.SetTexture("SceneDepth", State.GBuffer.SceneDepth);
+        Ctx.Blackboard.SetTexture("MotionVector", State.GBuffer.MotionVector);
+        Ctx.Blackboard.SetTexture("HiZPyramid", State.HiZHandle);
+
+        Ctx.Blackboard.PublishPin("GBufferA", State.GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
+        Ctx.Blackboard.PublishPin("Albedo", State.GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
+        Ctx.Blackboard.PublishPin("Metallic", State.GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
+        Ctx.Blackboard.PublishPin("GBufferB", State.GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
+        Ctx.Blackboard.PublishPin("Roughness", State.GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
+        Ctx.Blackboard.PublishPin("SceneDepth", State.GBuffer.SceneDepth, static_cast<uint32>(EPinInspectMode::SceneDepth));
+        Ctx.Blackboard.PublishPin("MotionVector", State.GBuffer.MotionVector, static_cast<uint32>(EPinInspectMode::MotionVector));
+        if (State.HiZHandle.IsValid())
+        {
+            Ctx.Blackboard.PublishPin("HiZPyramid", State.HiZHandle, static_cast<uint32>(EPinInspectMode::HiZPyramid));
+        }
+    });
+
+    RegisterStageExecutor("DeferredDecal", [this](FRenderStageBuildContext& Ctx)
+    {
+        if (Ctx.ImplTypeName == "DeferredDecalPass")
+        {
+            auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+            DeferredDecalPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+        }
+    });
+
+    RegisterStageExecutor("Shadow", [this](FRenderStageBuildContext& Ctx)
+    {
+        if (Ctx.ImplTypeName == "CascadedShadowPass")
+        {
+            auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+            State.ShadowData = CascadedShadowPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            State.bHasShadow = true;
+            Ctx.Blackboard.SetTexture("ShadowAtlas", State.ShadowData.ShadowAtlas);
+            Ctx.Blackboard.PublishPin("ShadowAtlas", State.ShadowData.ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));
+        }
+    });
+
+    RegisterStageExecutor("DeferredLighting", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        const FString CompImpl = Ctx.GetStageImpl("LightingComposite", "LightingCompositePass");
+        const FString GIImpl = Ctx.GetStageImpl("GlobalIllumination", "HybridGIPass");
+        State.bUseComposite = (CompImpl == "LightingCompositePass");
+        if (GIImpl == "SSGIPass")          State.GIMode = EGIBlendMode::SSGI;
+        else if (GIImpl == "DDGIPass")     State.GIMode = EGIBlendMode::DDGI;
+        else if (GIImpl == "HybridGIPass") State.GIMode = EGIBlendMode::Hybrid;
+        else if (GIImpl == "ReSTIRGIPass") State.GIMode = EGIBlendMode::ReSTIRGI;
+        else                               State.GIMode = EGIBlendMode::Off;
+
+        State.bUseSSGI = (State.GIMode == EGIBlendMode::SSGI || State.GIMode == EGIBlendMode::Hybrid);
+        State.bUseDDGI = (State.GIMode == EGIBlendMode::DDGI || State.GIMode == EGIBlendMode::Hybrid);
+        State.bUseReSTIR = (State.GIMode == EGIBlendMode::ReSTIRGI);
+        const bool bSuppressDiffuseIBL = State.bUseComposite && (State.GIMode != EGIBlendMode::Off);
+        const bool bUseClustered = (Ctx.ImplTypeName != "StandardDeferredLightingPass");
+        const FCascadedShadowData* ShadowPtr = State.bHasShadow ? &State.ShadowData : nullptr;
+
+        State.DirectHDR = bUseClustered
+            ? ClusteredDeferredPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL, Ctx.FrameIndex)
+            : StdDeferredPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL);
+        State.FinalHDR = State.DirectHDR;
+
+        Ctx.Blackboard.SetTexture("SceneColorHDR", State.DirectHDR);
+        Ctx.Blackboard.PublishPin("SceneColorHDR", State.DirectHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+    });
+
+    RegisterStageExecutor("GlobalIllumination", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        const uint32 W = static_cast<uint32>(std::max(1, Ctx.View.ViewportSize.X));
+        const uint32 H = static_cast<uint32>(std::max(1, Ctx.View.ViewportSize.Y));
+        const FCascadedShadowData* ShadowPtr = State.bHasShadow ? &State.ShadowData : nullptr;
+
+        if (State.bUseComposite)
+        {
+            Ctx.ViewportState.EnsureCompositeHistory(W, H);
+            const uint32 PrevIdx = Ctx.ViewportState.CompositeHistoryIdx;
+            const uint32 CurrIdx = 1u - Ctx.ViewportState.CompositeHistoryIdx;
+            if (State.bUseSSGI && Ctx.ViewportState.bCompositeHistoryValid[PrevIdx] && PrevIdx != CurrIdx && Ctx.ViewportState.CompositeHistory[PrevIdx])
+            {
+                State.PrevCompositeHDR = Ctx.Builder.RegisterExternalTexture(
+                    "CompositeHDR_Prev", Ctx.ViewportState.CompositeHistory[PrevIdx], ERHIAccess::SRVCompute);
+            }
+            if (Ctx.ViewportState.CompositeHistory[CurrIdx])
+            {
+                State.CurrCompositeHDR = Ctx.Builder.RegisterExternalTexture(
+                    "CompositeHDR_Curr", Ctx.ViewportState.CompositeHistory[CurrIdx],
+                    Ctx.ViewportState.bCompositeHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+                Ctx.Builder.QueueTextureExtraction(State.CurrCompositeHDR, ERHIAccess::SRVCompute);
+                Ctx.ViewportState.bCompositeHistoryValid[CurrIdx] = true;
+                Ctx.ViewportState.CompositeHistoryIdx = CurrIdx;
+            }
+        }
+
+        if (State.bUseSSGI)
+        {
+            State.SSGIHandle = SSGIPass.AddToRDG(Ctx.Builder, State.GBuffer, State.HiZHandle, State.PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false);
+        }
+        else if (State.bUseReSTIR)
+        {
+            State.SSGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, State.GBuffer, State.HiZHandle, State.PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false);
+        }
+
+        if (State.bUseDDGI)
+        {
+            State.DDGIHandle = DDGIPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, Ctx.Scene.SceneBounds, &State.DDGIAtlasHandle, Ctx.FrameIndex);
+            Ctx.Blackboard.SetTexture("DDGIIrradiance", State.DDGIHandle);
+            Ctx.Blackboard.PublishPin("DDGIIrradiance", State.DDGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
+            if (State.DDGIAtlasHandle.IsValid())
+            {
+                Ctx.Blackboard.SetTexture("DDGIAtlas", State.DDGIAtlasHandle);
+                Ctx.Blackboard.PublishPin("DDGIAtlas", State.DDGIAtlasHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
+            }
+        }
+    });
+
+    RegisterStageExecutor("GIDenoiser", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        if (State.SSGIHandle.IsValid())
+        {
+            if (Ctx.ImplTypeName == "SVGFDenoiserPass")
+            {
+                State.SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, State.GBuffer, State.SSGIHandle, Ctx.View, Ctx.FrameIndex);
+            }
+            else if (Ctx.ImplTypeName == "ReLAXDenoiserPass")
+            {
+                State.SSGIHandle = ReLAXDenoiserPass.AddToRDG(Ctx.Builder, State.GBuffer, State.SSGIHandle, Ctx.View, Ctx.FrameIndex);
+            }
+            else if (Ctx.ImplTypeName == "BilateralDenoiserPass")
+            {
+                State.SSGIHandle = BilateralDenoiserPass.AddToRDG(Ctx.Builder, State.GBuffer, State.SSGIHandle, Ctx.View, Ctx.FrameIndex);
+            }
+            Ctx.Blackboard.SetTexture("SSGIIrradiance", State.SSGIHandle);
+            Ctx.Blackboard.PublishPin("SSGIIrradiance", State.SSGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
+        }
+
+        const FRDGTextureHandle CombinedGI = State.SSGIHandle.IsValid() ? State.SSGIHandle : State.DDGIHandle;
+        if (CombinedGI.IsValid())
+        {
+            Ctx.Blackboard.PublishPin("GIIrradiance", CombinedGI, static_cast<uint32>(EPinInspectMode::HDRACES));
+        }
+    });
+
+    RegisterStageExecutor("LightingComposite", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        if (State.bUseComposite && State.CurrCompositeHDR.IsValid())
+        {
+            LightingCompositePass.AddToRDG(Ctx.Builder, State.GBuffer, State.DirectHDR, State.SSGIHandle, State.DDGIHandle, State.CurrCompositeHDR, Ctx.View, State.GIMode, GIIntensity);
+            State.FinalHDR = State.CurrCompositeHDR;
+        }
+        Ctx.Blackboard.SetTexture("CompositeHDR", State.FinalHDR);
+        Ctx.Blackboard.PublishPin("CompositeHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+    });
+
+    RegisterStageExecutor("SkyAndCloud", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        if (Ctx.ImplTypeName == "SkyAndCloudPass")
+        {
+            FRDGTextureHandle SkyCloudHDR = SkyAndCloudPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            State.FinalHDR = SkyCloudHDR;
+            Ctx.Blackboard.SetTexture("SkyAndCloudHDR", SkyCloudHDR);
+            Ctx.Blackboard.PublishPin("SkyAndCloudHDR", SkyCloudHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        }
+    });
+
+    RegisterStageExecutor("Translucency", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        if (Ctx.ImplTypeName == "TranslucencyPass")
+        {
+            TranslucencyPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+        }
+        Ctx.Blackboard.PublishPin("TranslucentHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+    });
+
+    RegisterStageExecutor("ParticleAndBillboard", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        if (Ctx.ImplTypeName == "ParticleAndBillboardPass")
+        {
+            ParticleAndBillboardPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+        }
+        Ctx.Blackboard.PublishPin("ParticleHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+    });
+
+    RegisterStageExecutor("TemporalAA", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        if (Ctx.ImplTypeName == "TAAPass")
+        {
+            FRDGTextureHandle TAAHDR = TAAPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer, Ctx.View, Ctx.FrameIndex);
+            State.FinalHDR = TAAHDR;
+            Ctx.Blackboard.SetTexture("TemporalAAHDR", TAAHDR);
+        }
+        Ctx.Blackboard.PublishPin("TemporalAAHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+    });
 }
 
 void FRenderPipeline::ResetDefaultGraph()
@@ -195,29 +522,13 @@ bool FRenderPipeline::SaveGraphAsset(const FString& FilePath) const
 
 const FRenderPass* FRenderPipeline::GetPassByTypeName(const FString& StageId, const FString& TypeName) const
 {
-    if (TypeName == "SkeletalSkinningPass")          return &SkeletalSkinningPass;
-    if (TypeName == "ForwardVisibilityPass")         return &ForwardVisPass;
-    if (TypeName == "GPUDrivenVisibilityPass")       return &GPUDrivenVisPass;
-    if (TypeName == "DeferredDecalPass")             return &DeferredDecalPass;
-    if (TypeName == "CascadedShadowPass")            return &CascadedShadowPass;
-    if (TypeName == "StandardDeferredLightingPass")  return &StdDeferredPass;
-    if (TypeName == "ClusteredDeferredLightingPass") return &ClusteredDeferredPass;
-    if (TypeName == "SSGIPass")                      return &SSGIPass;
-    if (TypeName == "DDGIPass")                      return &DDGIPass;
-    if (TypeName == "HybridGIPass")                  return &HybridGIPass;
-    if (TypeName == "ReSTIRGIPass")                  return &ReSTIRGIPass;
-    if (TypeName == "SVGFDenoiserPass")              return &SVGFDenoiserPass;
-    if (TypeName == "ReLAXDenoiserPass")             return &ReLAXDenoiserPass;
-    if (TypeName == "BilateralDenoiserPass")         return &BilateralDenoiserPass;
-    if (TypeName == "LightingCompositePass")         return &LightingCompositePass;
-    if (TypeName == "SkyAndCloudPass")               return &SkyAndCloudPass;
-    if (TypeName == "TranslucencyPass")              return &TranslucencyPass;
-    if (TypeName == "ParticleAndBillboardPass")      return &ParticleAndBillboardPass;
-    if (TypeName == "TAAPass")                       return &TAAPass;
-    if (TypeName == "ToneMappingPass")               return &ToneMapPass;
-
-    const auto It = NullPasses.find(StageId);
-    return (It != NullPasses.end()) ? It->second.get() : nullptr;
+    const auto It = PassRegistry.find(TypeName);
+    if (It != PassRegistry.end())
+    {
+        return It->second;
+    }
+    const auto NullIt = NullPasses.find(StageId);
+    return (NullIt != NullPasses.end()) ? NullIt->second.get() : nullptr;
 }
 
 const FRenderPass* FRenderPipeline::GetActivePass(const FString& StageId) const
@@ -236,6 +547,20 @@ void FRenderPipeline::BuildFrame(
     const FString& InspectPinName,
     uint64 FrameIndex)
 {
+    BuildFrameForViewport("Main", Builder, Scene, GPUScene, View, OutputTarget, InspectMode, InspectPinName, FrameIndex);
+}
+
+void FRenderPipeline::BuildFrameForViewport(
+    const FString& ViewportId,
+    FRDGBuilder& Builder,
+    const FScene& Scene,
+    FGPUScene& GPUScene,
+    const FSceneView& View,
+    FRDGTextureHandle OutputTarget,
+    EPinInspectMode InspectMode,
+    const FString& InspectPinName,
+    uint64 FrameIndex)
+{
     if (!bInitialized)
     {
         return;
@@ -243,267 +568,97 @@ void FRenderPipeline::BuildFrame(
 
     // Take a single immutable snapshot of stage implementations for this entire frame
     const TMap<FString, FString> StageImpls = GraphAsset.SnapshotStageImpls();
-    auto GetSnapImpl = [&](const FString& StageId, const FString& Fallback) -> FString
+    FRenderViewportState& VPState = ViewportStates[ViewportId];
+    FRDGBlackboard Blackboard;
+    auto& State = Blackboard.GetOrCreate<FFramePipelineState>();
+
+    // Execute every registered stage slot in order via its registered executor
+    const auto& Slots = FRenderStageRegistry::Get().GetAllStageSlots();
+    for (const auto& Slot : Slots)
     {
-        auto It = StageImpls.find(StageId);
-        return (It != StageImpls.end() && !It->second.empty()) ? It->second : Fallback;
-    };
-
-    const FString SkinImpl    = GetSnapImpl("SkeletalSkinning", "SkeletalSkinningPass");
-    const FString VisImpl     = GetSnapImpl("Visibility", "GPUDrivenVisibilityPass");
-    const FString DecalImpl   = GetSnapImpl("DeferredDecal", "DeferredDecalPass");
-    const FString ShdImpl     = GetSnapImpl("Shadow", "CascadedShadowPass");
-    const FString LitImpl     = GetSnapImpl("DeferredLighting", "ClusteredDeferredLightingPass");
-    const FString GIImpl      = GetSnapImpl("GlobalIllumination", "HybridGIPass");
-    const FString DenoiseImpl = GetSnapImpl("GIDenoiser", "SVGFDenoiserPass");
-    const FString CompImpl    = GetSnapImpl("LightingComposite", "LightingCompositePass");
-    const FString SkyImpl     = GetSnapImpl("SkyAndCloud", "SkyAndCloudPass");
-    const FString TransImpl   = GetSnapImpl("Translucency", "TranslucencyPass");
-    const FString PartImpl    = GetSnapImpl("ParticleAndBillboard", "ParticleAndBillboardPass");
-    const FString TAAImpl     = GetSnapImpl("TemporalAA", "TAAPass");
-    const FString PPImpl      = GetSnapImpl("PostProcess", "ToneMappingPass");
-
-    const bool bUseSkinning    = (SkinImpl == "SkeletalSkinningPass");
-    const bool bUseGPUDriven   = (VisImpl != "ForwardVisibilityPass") && GPUScene.IsValid();
-    const bool bUseDecal       = (DecalImpl == "DeferredDecalPass");
-    const bool bUseShadow      = (ShdImpl == "CascadedShadowPass");
-    const bool bUseClustered   = (LitImpl != "StandardDeferredLightingPass");
-    const bool bUseComposite   = (CompImpl == "LightingCompositePass");
-    const bool bUseSkyCloud    = (SkyImpl == "SkyAndCloudPass");
-    const bool bUseTranslucency= (TransImpl == "TranslucencyPass");
-    const bool bUseParticles   = (PartImpl == "ParticleAndBillboardPass");
-    const bool bUseTAA         = (TAAImpl == "TAAPass");
-    const bool bUseToneMap     = (PPImpl == "ToneMappingPass");
-
-    EGIBlendMode GIMode = EGIBlendMode::Off;
-    if (GIImpl == "SSGIPass")          GIMode = EGIBlendMode::SSGI;
-    else if (GIImpl == "DDGIPass")     GIMode = EGIBlendMode::DDGI;
-    else if (GIImpl == "HybridGIPass") GIMode = EGIBlendMode::Hybrid;
-    else if (GIImpl == "ReSTIRGIPass") GIMode = EGIBlendMode::ReSTIRGI;
-
-    const bool bUseSSGI   = (GIMode == EGIBlendMode::SSGI || GIMode == EGIBlendMode::Hybrid);
-    const bool bUseDDGI   = (GIMode == EGIBlendMode::DDGI || GIMode == EGIBlendMode::Hybrid);
-    const bool bUseReSTIR = (GIMode == EGIBlendMode::ReSTIRGI);
-    const bool bSuppressDiffuseIBL = bUseComposite && (GIMode != EGIBlendMode::Off);
-
-    const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
-    const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
-
-    if (bUseSkinning)
-    {
-        SkeletalSkinningPass.AddSkinningComputeToRDG(Builder, Scene, View, FrameIndex);
-    }
-
-    FRDGTextureHandle HiZHandle;
-    FGBufferTargets GBuffer = bUseGPUDriven
-        ? GPUDrivenVisPass.AddToRDG(Builder, GPUScene, View, &HiZHandle, FrameIndex, &Scene)
-        : ForwardVisPass.AddToRDG(Builder, Scene, View, FrameIndex);
-
-    if (bUseSkinning)
-    {
-        SkeletalSkinningPass.AddGBufferDrawToRDG(Builder, GBuffer, Scene, View, FrameIndex);
-    }
-    VegetationPass.AddToRDG(Builder, GBuffer, Scene, View, FrameIndex);
-
-    if (bUseDecal)
-    {
-        DeferredDecalPass.AddToRDG(Builder, GBuffer, Scene, View, FrameIndex);
-    }
-
-    FCascadedShadowData ShadowData;
-    const FCascadedShadowData* ShadowPtr = nullptr;
-    if (bUseShadow)
-    {
-        ShadowData = CascadedShadowPass.AddToRDG(Builder, Scene, View, FrameIndex);
-        ShadowPtr = &ShadowData;
-    }
-
-    FRDGTextureHandle DirectHDR = bUseClustered
-        ? ClusteredDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, bSuppressDiffuseIBL, FrameIndex)
-        : StdDeferredPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, bSuppressDiffuseIBL);
-
-    FRDGTextureHandle PrevCompositeH;
-    FRDGTextureHandle CurrCompositeH;
-    if (bUseComposite)
-    {
-        EnsureCompositeHistory(W, H);
-        const uint32 PrevIdx = CompositeHistoryIdx;
-        const uint32 CurrIdx = 1u - CompositeHistoryIdx;
-        if (bUseSSGI && bCompositeHistoryValid[PrevIdx] && PrevIdx != CurrIdx && CompositeHistory[PrevIdx])
+        if (Slot.StageId == "PostProcess")
         {
-            PrevCompositeH = Builder.RegisterExternalTexture("CompositeHDR_Prev", CompositeHistory[PrevIdx], ERHIAccess::SRVCompute);
+            continue;
         }
-        if (CompositeHistory[CurrIdx])
+        auto ItExec = StageExecutors.find(Slot.StageId);
+        if (ItExec == StageExecutors.end() || !ItExec->second)
         {
-            CurrCompositeH = Builder.RegisterExternalTexture(
-                "CompositeHDR_Curr", CompositeHistory[CurrIdx],
-                bCompositeHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
-            Builder.QueueTextureExtraction(CurrCompositeH, ERHIAccess::SRVCompute);
-            bCompositeHistoryValid[CurrIdx] = true;
-            CompositeHistoryIdx = CurrIdx;
+            continue;
         }
+        auto ItImpl = StageImpls.find(Slot.StageId);
+        const FString ImplName = (ItImpl != StageImpls.end() && !ItImpl->second.empty())
+            ? ItImpl->second
+            : Slot.DefaultPassTypeName;
+
+        FRenderStageBuildContext Ctx{
+            Builder,
+            Blackboard,
+            Scene,
+            GPUScene,
+            View,
+            VPState,
+            StageImpls,
+            Slot.StageId,
+            ImplName,
+            FrameIndex
+        };
+        ItExec->second(Ctx);
     }
 
-    FRDGTextureHandle SSGIHandle;
-    if (bUseSSGI)
+    // Publish latest available pin names for the editor UI
     {
-        SSGIHandle = SSGIPass.AddToRDG(Builder, GBuffer, HiZHandle, PrevCompositeH, View, FrameIndex, /*bRunInternalDenoise=*/false);
-    }
-    else if (bUseReSTIR)
-    {
-        SSGIHandle = ReSTIRGIPass.AddToRDG(Builder, GBuffer, HiZHandle, PrevCompositeH, View, FrameIndex, /*bRunInternalDenoise=*/false);
-    }
-
-    if (SSGIHandle.IsValid())
-    {
-        if (DenoiseImpl == "SVGFDenoiserPass")
+        TArray<FString> PinNames;
+        PinNames.reserve(Blackboard.GetPublishedPins().size());
+        for (const auto& Pin : Blackboard.GetPublishedPins())
         {
-            SSGIHandle = SVGFDenoiserPass.AddToRDG(Builder, GBuffer, SSGIHandle, View, FrameIndex);
+            PinNames.push_back(Pin.Name);
         }
-        else if (DenoiseImpl == "ReLAXDenoiserPass")
-        {
-            SSGIHandle = ReLAXDenoiserPass.AddToRDG(Builder, GBuffer, SSGIHandle, View, FrameIndex);
-        }
-        else if (DenoiseImpl == "BilateralDenoiserPass")
-        {
-            SSGIHandle = BilateralDenoiserPass.AddToRDG(Builder, GBuffer, SSGIHandle, View, FrameIndex);
-        }
+        std::lock_guard<std::mutex> Lock(DebugSnapshotMutex);
+        LatestPublishedPinNames = std::move(PinNames);
     }
 
-    FRDGTextureHandle DDGIHandle;
-    FRDGTextureHandle DDGIAtlasHandle;
-    if (bUseDDGI)
-    {
-        DDGIHandle = DDGIPass.AddToRDG(Builder, GBuffer, Scene, View, ShadowPtr, Scene.SceneBounds, &DDGIAtlasHandle, FrameIndex);
-    }
-
-    FRDGTextureHandle FinalHDR = DirectHDR;
-    if (bUseComposite && CurrCompositeH.IsValid())
-    {
-        LightingCompositePass.AddToRDG(Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, CurrCompositeH, View, GIMode, GIIntensity);
-        FinalHDR = CurrCompositeH;
-    }
-
-    FRDGTextureHandle SkyCloudHDR;
-    if (bUseSkyCloud)
-    {
-        SkyCloudHDR = SkyAndCloudPass.AddToRDG(Builder, FinalHDR, GBuffer.SceneDepth, Scene, View, FrameIndex);
-        FinalHDR = SkyCloudHDR;
-    }
-
-    if (bUseTranslucency)
-    {
-        TranslucencyPass.AddToRDG(Builder, FinalHDR, GBuffer.SceneDepth, Scene, View, FrameIndex);
-    }
-
-    if (bUseParticles)
-    {
-        ParticleAndBillboardPass.AddToRDG(Builder, FinalHDR, GBuffer.SceneDepth, Scene, View, FrameIndex);
-    }
-
-    FRDGTextureHandle TAAHDR;
-    if (bUseTAA)
-    {
-        TAAHDR = TAAPass.AddToRDG(Builder, FinalHDR, GBuffer, View, FrameIndex);
-        FinalHDR = TAAHDR;
-    }
-
-    // Pin inspection routing (when user clicks an output pin in the Render Graph Editor)
+    // Unified Blackboard-driven Pin Inspection routing
     if (!InspectPinName.empty())
     {
-        FRDGTextureHandle Src;
-        EPinInspectMode Mode = InspectMode;
-        if (InspectPinName == "GBufferA" || InspectPinName == "Albedo" || InspectPinName == "Metallic")
+        if (const FPublishedPinInfo* Pin = Blackboard.FindPin(InspectPinName))
         {
-            Src = GBuffer.GBufferA;
-            if (InspectPinName == "GBufferA") Mode = EPinInspectMode::Albedo;
-        }
-        else if (InspectPinName == "GBufferB" || InspectPinName == "Roughness")
-        {
-            Src = GBuffer.GBufferB;
-            if (InspectPinName == "GBufferB") Mode = EPinInspectMode::WorldNormal;
-        }
-        else if (InspectPinName == "SceneDepth")
-        {
-            Src = GBuffer.SceneDepth;
-            Mode = EPinInspectMode::SceneDepth;
-        }
-        else if (InspectPinName == "MotionVector")
-        {
-            Src = GBuffer.MotionVector;
-            Mode = EPinInspectMode::MotionVector;
-        }
-        else if (InspectPinName == "HiZPyramid" && HiZHandle.IsValid())
-        {
-            Src = HiZHandle;
-            Mode = EPinInspectMode::HiZPyramid;
-        }
-        else if (InspectPinName == "ShadowAtlas" && ShadowData.ShadowAtlas.IsValid())
-        {
-            Src = ShadowData.ShadowAtlas;
-            Mode = EPinInspectMode::ShadowAtlas;
-        }
-        else if (InspectPinName == "SSGIIrradiance" && SSGIHandle.IsValid())
-        {
-            Src = SSGIHandle;
-            Mode = EPinInspectMode::HDRACES;
-        }
-        else if (InspectPinName == "DDGIIrradiance" && DDGIHandle.IsValid())
-        {
-            Src = DDGIHandle;
-            Mode = EPinInspectMode::HDRACES;
-        }
-        else if (InspectPinName == "DDGIAtlas" && DDGIAtlasHandle.IsValid())
-        {
-            Src = DDGIAtlasHandle;
-            Mode = EPinInspectMode::HDRACES;
-        }
-        else if (InspectPinName == "GIIrradiance")
-        {
-            Src = SSGIHandle.IsValid() ? SSGIHandle : DDGIHandle;
-            Mode = EPinInspectMode::HDRACES;
-        }
-        else if (InspectPinName == "SceneColorHDR")
-        {
-            Src = DirectHDR;
-            Mode = EPinInspectMode::HDRACES;
-        }
-        else if (InspectPinName == "CompositeHDR")
-        {
-            Src = CurrCompositeH.IsValid() ? CurrCompositeH : DirectHDR;
-            Mode = EPinInspectMode::HDRACES;
-        }
-        else if (InspectPinName == "SkyAndCloudHDR" && SkyCloudHDR.IsValid())
-        {
-            Src = SkyCloudHDR;
-            Mode = EPinInspectMode::HDRACES;
-        }
-        else if (InspectPinName == "TranslucentHDR" || InspectPinName == "ParticleHDR")
-        {
-            Src = FinalHDR;
-            Mode = EPinInspectMode::HDRACES;
-        }
-        else if (InspectPinName == "TemporalAAHDR")
-        {
-            Src = TAAHDR.IsValid() ? TAAHDR : FinalHDR;
-            Mode = EPinInspectMode::HDRACES;
-        }
-
-        if (Src.IsValid())
-        {
-            PinInspectPass.AddToRDG(Builder, Src, OutputTarget, View, Mode, ToneMapPass.Exposure);
+            const EPinInspectMode EffectiveMode = (InspectMode == EPinInspectMode::RawPassthrough)
+                ? static_cast<EPinInspectMode>(Pin->InspectMode)
+                : InspectMode;
+            PinInspectPass.AddToRDG(Builder, Pin->Texture, OutputTarget, View, EffectiveMode, ToneMapPass.Exposure);
             return;
         }
     }
 
-    if (bUseToneMap)
+    // Final PostProcess stage
+    auto ItPP = StageImpls.find("PostProcess");
+    const FString PPImpl = (ItPP != StageImpls.end() && !ItPP->second.empty()) ? ItPP->second : "ToneMappingPass";
+    if (PPImpl == "ToneMappingPass")
     {
-        ToneMapPass.AddToRDG(Builder, FinalHDR, OutputTarget, View);
+        ToneMapPass.AddToRDG(Builder, State.FinalHDR, OutputTarget, View);
     }
     else
     {
-        PinInspectPass.AddToRDG(Builder, FinalHDR, OutputTarget, View, EPinInspectMode::RawPassthrough, ToneMapPass.Exposure);
+        PinInspectPass.AddToRDG(Builder, State.FinalHDR, OutputTarget, View, EPinInspectMode::RawPassthrough, ToneMapPass.Exposure);
     }
+}
+
+void FRenderPipeline::SetLatestCompiledGraph(FRDGCompiledGraphSnapshot Snapshot)
+{
+    std::lock_guard<std::mutex> Lock(DebugSnapshotMutex);
+    LatestCompiledGraph = std::move(Snapshot);
+}
+
+FRDGCompiledGraphSnapshot FRenderPipeline::GetLatestCompiledGraph() const
+{
+    std::lock_guard<std::mutex> Lock(DebugSnapshotMutex);
+    return LatestCompiledGraph;
+}
+
+TArray<FString> FRenderPipeline::GetPublishedPinNames() const
+{
+    std::lock_guard<std::mutex> Lock(DebugSnapshotMutex);
+    return LatestPublishedPinNames;
 }
 
 TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& RHI, const FIntPoint& ViewportSize) const
@@ -529,141 +684,15 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
 
         if (!S.bIsNull)
         {
-            if (S.ImplTypeName == "SkeletalSkinningPass")
+            auto ItTs = PassTimestampNames.find(S.ImplTypeName);
+            if (ItTs != PassTimestampNames.end())
             {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("Skeletal_ComputeSkinning") +
-                    RHI.GetPassGpuTimeMs("Skeletal_GBufferDraw") +
-                    RHI.GetPassGpuTimeMs("Vegetation_GBufferDraw");
-            }
-            else if (S.ImplTypeName == "ForwardVisibilityPass")
-            {
-                S.GpuTimeMs = RHI.GetPassGpuTimeMs("ForwardVisibilityPass");
-            }
-            else if (S.ImplTypeName == "GPUDrivenVisibilityPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("GPUDriven_Phase1_CullAndRaster") +
-                    RHI.GetPassGpuTimeMs("GPUDriven_BuildHiZ_Phase1") +
-                    RHI.GetPassGpuTimeMs("GPUDriven_Phase2_Disocclusion") +
-                    RHI.GetPassGpuTimeMs("GPUDriven_BuildHiZ_Final") +
-                    RHI.GetPassGpuTimeMs("GPUDriven_VisibilityResolve");
-            }
-            else if (S.ImplTypeName == "DeferredDecalPass")
-            {
-                S.GpuTimeMs = RHI.GetPassGpuTimeMs("DeferredDecalPass");
-            }
-            else if (S.ImplTypeName == "CascadedShadowPass")
-            {
-                S.GpuTimeMs = RHI.GetPassGpuTimeMs("CascadedShadowPass");
-            }
-            else if (S.ImplTypeName == "StandardDeferredLightingPass")
-            {
-                S.GpuTimeMs = RHI.GetPassGpuTimeMs("StandardDeferredLightingPass");
-            }
-            else if (S.ImplTypeName == "ClusteredDeferredLightingPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("Clustered_BuildAABB") +
-                    RHI.GetPassGpuTimeMs("Clustered_LightCull") +
-                    RHI.GetPassGpuTimeMs("Clustered_DeferredLighting");
-            }
-            else if (S.ImplTypeName == "SSGIPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("SSGI_RayMarch") +
-                    RHI.GetPassGpuTimeMs("SSGI_TemporalFilter") +
-                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_0") +
-                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_1") +
-                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_2");
-            }
-            else if (S.ImplTypeName == "DDGIPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("DDGI_RayTrace") +
-                    RHI.GetPassGpuTimeMs("DDGI_UpdateIrradiance") +
-                    RHI.GetPassGpuTimeMs("DDGI_UpdateVisibility") +
-                    RHI.GetPassGpuTimeMs("DDGI_Evaluate");
-            }
-            else if (S.ImplTypeName == "HybridGIPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("SSGI_RayMarch") +
-                    RHI.GetPassGpuTimeMs("SSGI_TemporalFilter") +
-                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_0") +
-                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_1") +
-                    RHI.GetPassGpuTimeMs("SSGI_SpatialDenoise_2") +
-                    RHI.GetPassGpuTimeMs("DDGI_RayTrace") +
-                    RHI.GetPassGpuTimeMs("DDGI_UpdateIrradiance") +
-                    RHI.GetPassGpuTimeMs("DDGI_UpdateVisibility") +
-                    RHI.GetPassGpuTimeMs("DDGI_Evaluate");
-            }
-            else if (S.ImplTypeName == "ReSTIRGIPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("ReSTIRGI_InitialSample") +
-                    RHI.GetPassGpuTimeMs("ReSTIRGI_TemporalReuse") +
-                    RHI.GetPassGpuTimeMs("ReSTIRGI_SpatialReuse_0") +
-                    RHI.GetPassGpuTimeMs("ReSTIRGI_SpatialReuse_1") +
-                    RHI.GetPassGpuTimeMs("ReSTIRGI_Resolve") +
-                    RHI.GetPassGpuTimeMs("ReSTIRGI_Atrous_0") +
-                    RHI.GetPassGpuTimeMs("ReSTIRGI_Atrous_1") +
-                    RHI.GetPassGpuTimeMs("ReSTIRGI_Atrous_2");
-            }
-            else if (S.ImplTypeName == "SVGFDenoiserPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("SVGF_Temporal") +
-                    RHI.GetPassGpuTimeMs("SVGF_Atrous_0") +
-                    RHI.GetPassGpuTimeMs("SVGF_Atrous_1") +
-                    RHI.GetPassGpuTimeMs("SVGF_Atrous_2");
-            }
-            else if (S.ImplTypeName == "ReLAXDenoiserPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("ReLAX_Temporal") +
-                    RHI.GetPassGpuTimeMs("ReLAX_Atrous_0") +
-                    RHI.GetPassGpuTimeMs("ReLAX_Atrous_1") +
-                    RHI.GetPassGpuTimeMs("ReLAX_Atrous_2");
-            }
-            else if (S.ImplTypeName == "BilateralDenoiserPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("Bilateral_Pass0") +
-                    RHI.GetPassGpuTimeMs("Bilateral_Pass1");
-            }
-            else if (S.ImplTypeName == "LightingCompositePass")
-            {
-                S.GpuTimeMs = RHI.GetPassGpuTimeMs("LightingCompositePass");
-            }
-            else if (S.ImplTypeName == "SkyAndCloudPass")
-            {
-                S.GpuTimeMs = RHI.GetPassGpuTimeMs("SkyAndCloudPass");
-            }
-            else if (S.ImplTypeName == "TranslucencyPass")
-            {
-                S.GpuTimeMs = RHI.GetPassGpuTimeMs("TranslucencyPass");
-            }
-            else if (S.ImplTypeName == "ParticleAndBillboardPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("Particle_Simulate") +
-                    RHI.GetPassGpuTimeMs("Particle_RenderBillboards") +
-                    RHI.GetPassGpuTimeMs("Billboard_Render");
-            }
-            else if (S.ImplTypeName == "TAAPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("TAA_Resolve") +
-                    RHI.GetPassGpuTimeMs("TAA_RCAS");
-            }
-            else if (S.ImplTypeName == "ToneMappingPass")
-            {
-                S.GpuTimeMs =
-                    RHI.GetPassGpuTimeMs("Bloom_Extract") +
-                    RHI.GetPassGpuTimeMs("Bloom_BlurH") +
-                    RHI.GetPassGpuTimeMs("Bloom_BlurV") +
-                    RHI.GetPassGpuTimeMs("ToneMappingPass");
+                float TotalMs = 0.0f;
+                for (const auto& Name : ItTs->second)
+                {
+                    TotalMs += RHI.GetPassGpuTimeMs(Name);
+                }
+                S.GpuTimeMs = TotalMs;
             }
         }
         Out.push_back(std::move(S));

@@ -1,31 +1,82 @@
 #include "RHICommandList.h"
 #include "DynamicRHI.h"
 
-void FRHICommandList::BeginFrame(uint64 FrameNumber)
+FRHICommandPacketPool& FRHICommandPacketPool::Get()
+{
+    static FRHICommandPacketPool Instance;
+    return Instance;
+}
+
+TUniquePtr<FRHICommandPacket> FRHICommandPacketPool::Acquire(uint64 FrameNumber)
+{
+    TUniquePtr<FRHICommandPacket> Packet;
+    {
+        std::lock_guard<std::mutex> Lock(Mutex);
+        if (!FreePackets.empty())
+        {
+            Packet = std::move(FreePackets.back());
+            FreePackets.pop_back();
+        }
+    }
+    if (!Packet)
+    {
+        Packet = std::make_unique<FRHICommandPacket>();
+    }
+    Packet->Reset(FrameNumber);
+    return Packet;
+}
+
+void FRHICommandPacketPool::Release(TUniquePtr<FRHICommandPacket> Packet)
+{
+    if (!Packet)
+    {
+        return;
+    }
+    // Reset outside the pool lock so any deferred resource destruction never deadlocks
+    Packet->Reset(0);
+    std::lock_guard<std::mutex> Lock(Mutex);
+    if (FreePackets.size() < GMaxPooledPackets)
+    {
+        FreePackets.push_back(std::move(Packet));
+    }
+}
+
+void FRHICommandList::EnsurePacket()
 {
     if (!CurrentPacket)
     {
-        CurrentPacket = std::make_unique<FRHICommandPacket>();
+        CurrentPacket = FRHICommandPacketPool::Get().Acquire(0);
     }
-    CurrentPacket->Reset(FrameNumber);
+}
+
+void FRHICommandList::BeginFrame(uint64 FrameNumber)
+{
+    if (CurrentPacket)
+    {
+        CurrentPacket->Reset(FrameNumber);
+    }
+    else
+    {
+        CurrentPacket = FRHICommandPacketPool::Get().Acquire(FrameNumber);
+    }
 }
 
 void FRHICommandList::TransitionTexture(const FRHITextureRef& Texture, ERHIAccess Before, ERHIAccess After)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::TransitionTexture;
-    E.Texture = Texture;
-    E.BeforeAccess = Before;
-    E.AfterAccess = After;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdTransitionTexture>(ERHICommandType::TransitionTexture);
+    Cmd->Texture = CurrentPacket->KeepAlive(Texture);
+    Cmd->Before = Before;
+    Cmd->After = After;
 }
 
 void FRHICommandList::TransitionBuffer(const FRHIBufferRef& Buffer, ERHIAccess Before, ERHIAccess After)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::TransitionBuffer;
-    E.Buffer = Buffer;
-    E.BeforeAccess = Before;
-    E.AfterAccess = After;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdTransitionBuffer>(ERHICommandType::TransitionBuffer);
+    Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
+    Cmd->Before = Before;
+    Cmd->After = After;
 }
 
 void FRHICommandList::SubmitBarrierBatch(const FRHIBarrierBatch& Batch)
@@ -34,138 +85,185 @@ void FRHICommandList::SubmitBarrierBatch(const FRHIBarrierBatch& Batch)
     {
         return;
     }
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::BarrierBatch;
-    E.BarrierBatch = Batch;
+    EnsurePacket();
+    const size_t TexCount = Batch.TextureBarriers.size();
+    const size_t BufCount = Batch.BufferBarriers.size();
+    const size_t ExtraBytes = TexCount * sizeof(FRHICmdTexBarrierEntry) + BufCount * sizeof(FRHICmdBufBarrierEntry);
+
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdBarrierBatch>(ERHICommandType::BarrierBatch, ExtraBytes);
+    Cmd->TextureCount = static_cast<uint32>(TexCount);
+    Cmd->BufferCount = static_cast<uint32>(BufCount);
+
+    auto* TexEntries = reinterpret_cast<FRHICmdTexBarrierEntry*>(Cmd + 1);
+    for (size_t i = 0; i < TexCount; ++i)
+    {
+        TexEntries[i].Texture = CurrentPacket->KeepAlive(Batch.TextureBarriers[i].Texture);
+        TexEntries[i].Before = Batch.TextureBarriers[i].Before;
+        TexEntries[i].After = Batch.TextureBarriers[i].After;
+    }
+
+    auto* BufEntries = reinterpret_cast<FRHICmdBufBarrierEntry*>(TexEntries + TexCount);
+    for (size_t i = 0; i < BufCount; ++i)
+    {
+        BufEntries[i].Buffer = CurrentPacket->KeepAlive(Batch.BufferBarriers[i].Buffer);
+        BufEntries[i].Before = Batch.BufferBarriers[i].Before;
+        BufEntries[i].After = Batch.BufferBarriers[i].After;
+    }
 }
 
 void FRHICommandList::RHIMemoryBarrier(ERHIAccess Before, ERHIAccess After)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::RHIMemoryBarrier;
-    E.BeforeAccess = Before;
-    E.AfterAccess = After;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdMemoryBarrier>(ERHICommandType::RHIMemoryBarrier);
+    Cmd->Before = Before;
+    Cmd->After = After;
 }
 
 void FRHICommandList::BeginRendering(const FRHIRenderingInfo& Info)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::BeginRendering;
-    E.RenderingInfo = Info;
+    EnsurePacket();
+    const size_t ColorCount = Info.ColorAttachments.size();
+    const size_t ExtraBytes = ColorCount * sizeof(FRHICmdColorAttachment);
+
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdBeginRendering>(ERHICommandType::BeginRendering, ExtraBytes);
+    Cmd->RenderArea = Info.RenderArea;
+    Cmd->ColorAttachmentCount = static_cast<uint32>(ColorCount);
+    Cmd->DepthTexture = CurrentPacket->KeepAlive(Info.DepthAttachment.Texture);
+    Cmd->DepthLoadOp = Info.DepthAttachment.LoadOp;
+    Cmd->DepthStoreOp = Info.DepthAttachment.StoreOp;
+    Cmd->ClearDepth = Info.DepthAttachment.ClearDepth;
+
+    auto* Colors = reinterpret_cast<FRHICmdColorAttachment*>(Cmd + 1);
+    for (size_t i = 0; i < ColorCount; ++i)
+    {
+        Colors[i].Texture = CurrentPacket->KeepAlive(Info.ColorAttachments[i].Texture);
+        Colors[i].LoadOp = Info.ColorAttachments[i].LoadOp;
+        Colors[i].StoreOp = Info.ColorAttachments[i].StoreOp;
+        Colors[i].ClearColor = Info.ColorAttachments[i].ClearColor;
+    }
 }
 
 void FRHICommandList::EndRendering()
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::EndRendering;
+    EnsurePacket();
+    CurrentPacket->AllocateCommand(ERHICommandType::EndRendering, 0);
 }
 
 void FRHICommandList::SetViewport(float X, float Y, float Width, float Height, float MinDepth, float MaxDepth)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::SetViewport;
-    E.X = X; E.Y = Y; E.Width = Width; E.Height = Height;
-    E.MinDepth = MinDepth; E.MaxDepth = MaxDepth;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdViewport>(ERHICommandType::SetViewport);
+    Cmd->X = X;
+    Cmd->Y = Y;
+    Cmd->Width = Width;
+    Cmd->Height = Height;
+    Cmd->MinDepth = MinDepth;
+    Cmd->MaxDepth = MaxDepth;
 }
 
 void FRHICommandList::SetScissor(int32 X, int32 Y, uint32 Width, uint32 Height)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::SetScissor;
-    E.X = static_cast<float>(X); E.Y = static_cast<float>(Y);
-    E.Width = static_cast<float>(Width); E.Height = static_cast<float>(Height);
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdScissor>(ERHICommandType::SetScissor);
+    Cmd->X = X;
+    Cmd->Y = Y;
+    Cmd->Width = Width;
+    Cmd->Height = Height;
 }
 
 void FRHICommandList::SetGraphicsPipeline(const FRHIGraphicsPipelineStateRef& Pipeline)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::SetGraphicsPipeline;
-    E.Pipeline = Pipeline;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdGraphicsPipeline>(ERHICommandType::SetGraphicsPipeline);
+    Cmd->Pipeline = CurrentPacket->KeepAlive(Pipeline);
 }
 
 void FRHICommandList::SetComputePipeline(const FRHIComputePipelineStateRef& Pipeline)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::SetComputePipeline;
-    E.ComputePipeline = Pipeline;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdComputePipeline>(ERHICommandType::SetComputePipeline);
+    Cmd->Pipeline = CurrentPacket->KeepAlive(Pipeline);
 }
 
 void FRHICommandList::SetPushConstants(const void* Data, uint32 SizeBytes)
 {
     checkf(SizeBytes <= GMaxPushConstantSize, "PushConstants size %u exceeds %u bytes!", SizeBytes, GMaxPushConstantSize);
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::SetPushConstants;
-    std::memcpy(E.PushData, Data, SizeBytes);
-    E.PushSize = SizeBytes;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdPushConstants>(ERHICommandType::SetPushConstants, SizeBytes);
+    Cmd->SizeBytes = SizeBytes;
+    if (Data && SizeBytes > 0)
+    {
+        std::memcpy(Cmd + 1, Data, SizeBytes);
+    }
 }
 
 void FRHICommandList::BindVertexBuffer(const FRHIBufferRef& Buffer, uint64 Offset)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::BindVertexBuffer;
-    E.Buffer = Buffer;
-    E.Offset = Offset;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdBindVertexBuffer>(ERHICommandType::BindVertexBuffer);
+    Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
+    Cmd->Offset = Offset;
 }
 
 void FRHICommandList::BindIndexBuffer(const FRHIBufferRef& Buffer, uint64 Offset, bool bUInt32)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::BindIndexBuffer;
-    E.Buffer = Buffer;
-    E.Offset = Offset;
-    E.bIndexUInt32 = bUInt32;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdBindIndexBuffer>(ERHICommandType::BindIndexBuffer);
+    Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
+    Cmd->Offset = Offset;
+    Cmd->bUInt32 = bUInt32 ? 1 : 0;
 }
 
 void FRHICommandList::Draw(uint32 VertexCount, uint32 InstanceCount, uint32 FirstVertex, uint32 FirstInstance)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::Draw;
-    E.VertexCount = VertexCount;
-    E.InstanceCount = InstanceCount;
-    E.FirstVertex = FirstVertex;
-    E.FirstInstance = FirstInstance;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdDraw>(ERHICommandType::Draw);
+    Cmd->VertexCount = VertexCount;
+    Cmd->InstanceCount = InstanceCount;
+    Cmd->FirstVertex = FirstVertex;
+    Cmd->FirstInstance = FirstInstance;
 }
 
 void FRHICommandList::DrawIndexed(uint32 IndexCount, uint32 InstanceCount, uint32 FirstIndex, int32 VertexOffset, uint32 FirstInstance)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::DrawIndexed;
-    E.IndexCount = IndexCount;
-    E.InstanceCount = InstanceCount;
-    E.FirstIndex = FirstIndex;
-    E.VertexOffset = VertexOffset;
-    E.FirstInstance = FirstInstance;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndexed>(ERHICommandType::DrawIndexed);
+    Cmd->IndexCount = IndexCount;
+    Cmd->InstanceCount = InstanceCount;
+    Cmd->FirstIndex = FirstIndex;
+    Cmd->VertexOffset = VertexOffset;
+    Cmd->FirstInstance = FirstInstance;
 }
 
 void FRHICommandList::DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, const FRHIBufferRef& CountBuffer, uint64 CountOffset, uint32 MaxDrawCount, uint32 Stride)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::DrawIndexedIndirectCount;
-    E.Buffer = ArgBuffer;
-    E.Offset = ArgOffset;
-    E.CountBuffer = CountBuffer;
-    E.CountBufferOffset = CountOffset;
-    E.MaxDrawCount = MaxDrawCount;
-    E.Stride = Stride;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndexedIndirectCount>(ERHICommandType::DrawIndexedIndirectCount);
+    Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
+    Cmd->CountBuffer = CurrentPacket->KeepAlive(CountBuffer);
+    Cmd->ArgOffset = ArgOffset;
+    Cmd->CountOffset = CountOffset;
+    Cmd->MaxDrawCount = MaxDrawCount;
+    Cmd->Stride = Stride;
 }
 
 void FRHICommandList::Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 GroupCountZ)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::Dispatch;
-    E.GroupCountX = GroupCountX;
-    E.GroupCountY = GroupCountY;
-    E.GroupCountZ = GroupCountZ;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdDispatch>(ERHICommandType::Dispatch);
+    Cmd->GroupCountX = GroupCountX;
+    Cmd->GroupCountY = GroupCountY;
+    Cmd->GroupCountZ = GroupCountZ;
 }
 
 void FRHICommandList::FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::FillBuffer;
-    E.Buffer = Buffer;
-    E.Offset = Offset;
-    E.SizeBytes = SizeBytes;
-    E.FillValue = Value;
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdFillBuffer>(ERHICommandType::FillBuffer);
+    Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
+    Cmd->Offset = Offset;
+    Cmd->SizeBytes = SizeBytes;
+    Cmd->Value = Value;
 }
 
 void FRHICommandList::UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data, uint64 SizeBytes, uint64 Offset)
@@ -174,41 +272,54 @@ void FRHICommandList::UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data
     {
         return;
     }
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::UpdateBuffer;
-    E.Buffer = Buffer;
-    E.Offset = Offset;
-    E.SizeBytes = SizeBytes;
-    E.UpdateBytes.resize(static_cast<size_t>(SizeBytes));
-    std::memcpy(E.UpdateBytes.data(), Data, static_cast<size_t>(SizeBytes));
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdUpdateBuffer>(ERHICommandType::UpdateBuffer, static_cast<size_t>(SizeBytes));
+    Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
+    Cmd->Offset = Offset;
+    Cmd->SizeBytes = SizeBytes;
+    std::memcpy(Cmd + 1, Data, static_cast<size_t>(SizeBytes));
 }
 
 void FRHICommandList::BeginGpuTimestamp(FStringView PassName)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::BeginTimestamp;
-    E.TimestampName = FString(PassName);
+    EnsurePacket();
+    const uint32 Len = static_cast<uint32>(PassName.size());
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdTimestamp>(ERHICommandType::BeginTimestamp, static_cast<size_t>(Len) + 1u);
+    Cmd->NameLen = Len;
+    char* Str = reinterpret_cast<char*>(Cmd + 1);
+    if (Len > 0)
+    {
+        std::memcpy(Str, PassName.data(), Len);
+    }
+    Str[Len] = '\0';
 }
 
 void FRHICommandList::EndGpuTimestamp(FStringView PassName)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::EndTimestamp;
-    E.TimestampName = FString(PassName);
+    EnsurePacket();
+    const uint32 Len = static_cast<uint32>(PassName.size());
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdTimestamp>(ERHICommandType::EndTimestamp, static_cast<size_t>(Len) + 1u);
+    Cmd->NameLen = Len;
+    char* Str = reinterpret_cast<char*>(Cmd + 1);
+    if (Len > 0)
+    {
+        std::memcpy(Str, PassName.data(), Len);
+    }
+    Str[Len] = '\0';
 }
 
 void FRHICommandList::ExecuteCustomNative(std::function<void(void*)> Callback)
 {
-    auto& E = CurrentPacket->Commands.emplace_back();
-    E.Type = ERHICommandType::ExecuteCustomNative;
-    E.CustomNativeCallback = std::move(Callback);
+    EnsurePacket();
+    const uint32 Idx = static_cast<uint32>(CurrentPacket->CustomCallbacks.size());
+    CurrentPacket->CustomCallbacks.push_back(std::move(Callback));
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdCustomNative>(ERHICommandType::ExecuteCustomNative);
+    Cmd->CallbackIndex = Idx;
 }
 
 TUniquePtr<FRHICommandPacket> FRHICommandList::ExtractPacket()
 {
-    TUniquePtr<FRHICommandPacket> Out = std::move(CurrentPacket);
-    CurrentPacket = std::make_unique<FRHICommandPacket>();
-    return Out;
+    return std::move(CurrentPacket);
 }
 
 void FRHICommandListImmediate::SubmitAndFlush()

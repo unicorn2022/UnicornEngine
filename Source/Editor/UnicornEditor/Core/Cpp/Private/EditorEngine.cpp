@@ -1142,6 +1142,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
         });
 
         Builder.Compile();
+        Pipeline.SetLatestCompiledGraph(Builder.CaptureCompiledGraph(FrameIndex));
         RHICmdList.BeginFrame(FrameIndex);
         Builder.Execute(RHICmdList);
         LastCulledPasses = Builder.GetCulledPassCount();

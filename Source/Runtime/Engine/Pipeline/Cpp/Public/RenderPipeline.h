@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RenderPass.h"
+#include "RDGBlackboard.h"
 #include "GPUScene.h"
 #include "SkeletalSkinningPass.h"
 #include "VegetationPass.h"
@@ -35,9 +36,62 @@ struct FStageRuntimeStats
     bool bIsNull = true;
 };
 
+struct FRenderViewportState
+{
+    FRHITextureRef CompositeHistory[2];
+    bool bCompositeHistoryValid[2]{ false, false };
+    uint32 CompositeHistoryIdx = 0;
+    FIntPoint CachedCompositeSize{ 0, 0 };
+
+    void Reset();
+    void EnsureCompositeHistory(uint32 W, uint32 H);
+};
+
+struct FRenderStageBuildContext
+{
+    FRDGBuilder& Builder;
+    FRDGBlackboard& Blackboard;
+    const FScene& Scene;
+    FGPUScene& GPUScene;
+    const FSceneView& View;
+    FRenderViewportState& ViewportState;
+    const TMap<FString, FString>& StageImpls;
+    FString StageId;
+    FString ImplTypeName;
+    uint64 FrameIndex = 0;
+
+    FString GetStageImpl(const FString& InStageId, const FString& Fallback) const
+    {
+        auto It = StageImpls.find(InStageId);
+        return (It != StageImpls.end() && !It->second.empty()) ? It->second : Fallback;
+    }
+};
+
+struct FFramePipelineState
+{
+    FGBufferTargets GBuffer;
+    FRDGTextureHandle HiZHandle;
+    FCascadedShadowData ShadowData;
+    bool bHasShadow = false;
+    FRDGTextureHandle DirectHDR;
+    FRDGTextureHandle PrevCompositeHDR;
+    FRDGTextureHandle CurrCompositeHDR;
+    FRDGTextureHandle SSGIHandle;
+    FRDGTextureHandle DDGIHandle;
+    FRDGTextureHandle DDGIAtlasHandle;
+    FRDGTextureHandle FinalHDR;
+    EGIBlendMode GIMode = EGIBlendMode::Off;
+    bool bUseSSGI = false;
+    bool bUseDDGI = false;
+    bool bUseReSTIR = false;
+    bool bUseComposite = false;
+};
+
 class FRenderPipeline
 {
 public:
+    using FStageExecuteFn = std::function<void(FRenderStageBuildContext&)>;
+
     bool Initialize(class FDynamicRHI& RHI, EPixelFormat FinalOutputFormat);
     void Shutdown();
 
@@ -47,6 +101,17 @@ public:
 
     FRenderGraphAsset& GetGraphAsset() { return GraphAsset; }
     const FRenderGraphAsset& GetGraphAsset() const { return GraphAsset; }
+
+    // Registry API: add new render passes or custom stages without modifying BuildFrame
+    void RegisterPassInstance(const FString& TypeName, FRenderPass* Pass, TArray<FString> TimestampNames = {});
+    void RegisterStageExecutor(const FString& StageId, FStageExecuteFn Executor);
+    void RegisterCustomStage(
+        const FRenderStageSlot& Slot,
+        FRenderPass* Pass,
+        FStageExecuteFn Executor,
+        float DefaultPosX,
+        float DefaultPosY,
+        TArray<FString> TimestampNames = {});
 
     const FRenderPass* GetActivePass(const FString& StageId) const;
     const FRenderPass* GetPassByTypeName(const FString& StageId, const FString& TypeName) const;
@@ -66,6 +131,21 @@ public:
         EPinInspectMode InspectMode = EPinInspectMode::RawPassthrough,
         const FString& InspectPinName = "",
         uint64 FrameIndex = 0);
+
+    void BuildFrameForViewport(
+        const FString& ViewportId,
+        FRDGBuilder& Builder,
+        const FScene& Scene,
+        FGPUScene& GPUScene,
+        const FSceneView& View,
+        FRDGTextureHandle OutputTarget,
+        EPinInspectMode InspectMode = EPinInspectMode::RawPassthrough,
+        const FString& InspectPinName = "",
+        uint64 FrameIndex = 0);
+
+    void SetLatestCompiledGraph(FRDGCompiledGraphSnapshot Snapshot);
+    FRDGCompiledGraphSnapshot GetLatestCompiledGraph() const;
+    TArray<FString> GetPublishedPinNames() const;
 
     TArray<FStageRuntimeStats> GatherStageStats(const class FDynamicRHI& RHI, const FIntPoint& ViewportSize) const;
 
@@ -96,14 +176,20 @@ public:
 
 private:
     void RegisterAllStages();
-    void EnsureCompositeHistory(uint32 W, uint32 H);
+    void RegisterBuiltinPasses();
+    void RegisterBuiltinExecutors();
 
-    FRHITextureRef CompositeHistory[2];
-    bool bCompositeHistoryValid[2]{ false, false };
-    uint32 CompositeHistoryIdx = 0;
-    FIntPoint CachedCompositeSize{ 0, 0 };
+    TMap<FString, FRenderViewportState> ViewportStates;
 
     FRenderGraphAsset GraphAsset;
     TMap<FString, TUniquePtr<FNullRenderPass>> NullPasses;
+    TMap<FString, FRenderPass*> PassRegistry;
+    TMap<FString, TArray<FString>> PassTimestampNames;
+    TMap<FString, FStageExecuteFn> StageExecutors;
+
+    mutable std::mutex DebugSnapshotMutex;
+    FRDGCompiledGraphSnapshot LatestCompiledGraph;
+    TArray<FString> LatestPublishedPinNames;
+
     bool bInitialized = false;
 };

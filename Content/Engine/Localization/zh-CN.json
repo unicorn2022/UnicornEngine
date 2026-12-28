@@ -113,5 +113,9 @@
   "Cat_TemporalAA": "时域抗锯齿",
   "Pin_TAAHDR": "TAA 抗锯齿 HDR",
   "Pin_TAAHDR_D": "时域稳定且经 RCAS 锐化的 HDR 画面",
-  "Res_TAAHist": "双缓冲 TAA 历史帧"
+  "Res_TAAHist": "双缓冲 TAA 历史帧",
+  "RG_ViewStage": "阶段拓扑",
+  "RG_ViewLiveDAG": "实时 RDG DAG",
+  "RG_NoDAGSnapshot": "暂无已编译的 RDG DAG 快照，请等待渲染帧执行。",
+  "RG_CulledBadge": "已裁剪"
 }

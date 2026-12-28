@@ -1,4 +1,5 @@
 #include "RenderGraphEditorPanel.h"
+#include "DynamicRHI.h"
 #include "Misc/Paths.h"
 #include "Localization/LocalizationManager.h"
 
@@ -248,7 +249,35 @@ void SRenderGraphEditor::Draw(
         ResetView();
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("  右键节点切换实现 | Ctrl+悬停查看详情 | 点击青色圆点预览输出");
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
+    const bool bStageActive = (ViewMode == ERenderGraphViewMode::StageView);
+    if (bStageActive) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.68f, 1.0f));
+    if (ImGui::Button(LOCTEXT("RG_ViewStage", "阶段拓扑").ToString().c_str()))
+    {
+        ViewMode = ERenderGraphViewMode::StageView;
+    }
+    if (bStageActive) ImGui::PopStyleColor();
+    ImGui::SameLine();
+    const bool bDAGActive = (ViewMode == ERenderGraphViewMode::LiveCompiledDAG);
+    if (bDAGActive) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.42f, 1.0f));
+    if (ImGui::Button(LOCTEXT("RG_ViewLiveDAG", "实时 RDG DAG").ToString().c_str()))
+    {
+        ViewMode = ERenderGraphViewMode::LiveCompiledDAG;
+    }
+    if (bDAGActive) ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (ViewMode == ERenderGraphViewMode::StageView)
+    {
+        ImGui::TextDisabled("  右键节点切换实现 | Ctrl+悬停查看详情 | 点击青色圆点预览输出");
+    }
+    else
+    {
+        const FRDGCompiledGraphSnapshot Snap = Pipeline.GetLatestCompiledGraph();
+        ImGui::TextDisabled("  %s: %u | %s: %u | 滚轮缩放 / 中键平移 / 悬停查看读写资源",
+            LOCTEXT("Profiler_ActivePasses", "活跃 RDG Pass").ToString().c_str(), Snap.ActivePassCount,
+            LOCTEXT("Profiler_CulledPasses", "裁剪 Pass").ToString().c_str(), Snap.CulledPassCount);
+    }
     if (StatusToastTimer > 0.0f)
     {
         StatusToastTimer -= ImGui::GetIO().DeltaTime;
@@ -291,8 +320,17 @@ void SRenderGraphEditor::Draw(
         PanOffset.Y += IO.MouseDelta.y;
     }
 
+    if (ViewMode == ERenderGraphViewMode::LiveCompiledDAG)
+    {
+        DrawLiveCompiledDAG(Pipeline, DL, CanvasP0, CanvasSize, bCanvasHovered);
+        DL->PopClipRect();
+        ImGui::End();
+        return;
+    }
+
     auto& Graph = Pipeline.GetGraphAsset();
     const auto& Slots = FRenderStageRegistry::Get().GetAllStageSlots();
+    const TArray<FString> PublishedPins = Pipeline.GetPublishedPinNames();
     const float DpiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
     const float Scale = DpiScale * Zoom;
     const float NodeW = 212.0f;
@@ -421,7 +459,8 @@ void SRenderGraphEditor::Draw(
                 const auto& Pin = Outs[i];
                 const float PinY = N0.y + HeaderH + (48.0f + static_cast<float>(i) * 19.0f) * Scale;
                 const ImVec2 PinPos(N1.x, PinY);
-                const bool bInspectable = IsInspectablePin(Pin.Name);
+                const bool bInspectable = IsInspectablePin(Pin.Name) ||
+                    std::find(PublishedPins.begin(), PublishedPins.end(), Pin.Name) != PublishedPins.end();
                 const bool bActivePin = InOutInspect.PinName == Pin.Name;
                 const float PinR = 5.5f * Scale;
 
@@ -539,4 +578,149 @@ void SRenderGraphEditor::Draw(
     }
 
     ImGui::End();
+}
+
+void SRenderGraphEditor::DrawLiveCompiledDAG(
+    FRenderPipeline& Pipeline,
+    ImDrawList* DL,
+    const ImVec2& CanvasP0,
+    const ImVec2& CanvasSize,
+    bool bCanvasHovered)
+{
+    (void)CanvasSize;
+    const FRDGCompiledGraphSnapshot Snap = Pipeline.GetLatestCompiledGraph();
+    if (Snap.Passes.empty())
+    {
+        DL->AddText(ImVec2(CanvasP0.x + 24.0f, CanvasP0.y + 24.0f),
+            IM_COL32(180, 186, 198, 220),
+            LOCTEXT("RG_NoDAGSnapshot", "暂无已编译的 RDG DAG 快照，请等待渲染帧执行。").ToString().c_str());
+        return;
+    }
+
+    const size_t Count = Snap.Passes.size();
+    TArray<uint32> Column(Count, 0);
+    for (size_t i = 0; i < Count; ++i)
+    {
+        uint32 Col = 0;
+        for (uint32 Dep : Snap.Passes[i].DependsOnPasses)
+        {
+            if (Dep < i)
+            {
+                Col = std::max(Col, Column[Dep] + 1u);
+            }
+        }
+        Column[i] = Col;
+    }
+
+    TArray<uint32> RowInCol(Count, 0);
+    TMap<uint32, uint32> ColCounts;
+    for (size_t i = 0; i < Count; ++i)
+    {
+        RowInCol[i] = ColCounts[Column[i]]++;
+    }
+
+    const ImGuiIO& IO = ImGui::GetIO();
+    const float DpiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
+    const float Scale = DpiScale * Zoom;
+    const float NodeW = 216.0f;
+    const float NodeH = 66.0f;
+    const float ColGap = 266.0f;
+    const float RowGap = 86.0f;
+
+    auto GetRect = [&](size_t Idx) -> std::pair<ImVec2, ImVec2>
+    {
+        const float X = CanvasP0.x + PanOffset.X + static_cast<float>(Column[Idx]) * ColGap * Scale;
+        const float Y = CanvasP0.y + PanOffset.Y + static_cast<float>(RowInCol[Idx]) * RowGap * Scale;
+        return { ImVec2(X, Y), ImVec2(X + NodeW * Scale, Y + NodeH * Scale) };
+    };
+
+    // Draw dependency edges
+    for (size_t i = 0; i < Count; ++i)
+    {
+        const auto& Node = Snap.Passes[i];
+        const auto [B0, B1] = GetRect(i);
+        const ImVec2 P3(B0.x, (B0.y + B1.y) * 0.5f);
+        for (uint32 Dep : Node.DependsOnPasses)
+        {
+            if (Dep >= Count) continue;
+            const auto [A0, A1] = GetRect(Dep);
+            const ImVec2 P0(A1.x, (A0.y + A1.y) * 0.5f);
+            const float Span = std::max(36.0f * Scale, std::abs(P3.x - P0.x) * 0.45f);
+            const ImU32 LineCol = (Node.bCulled || Snap.Passes[Dep].bCulled)
+                ? IM_COL32(105, 112, 122, 100)
+                : IM_COL32(115, 200, 175, 190);
+            DL->AddBezierCubic(P0, ImVec2(P0.x + Span, P0.y), ImVec2(P3.x - Span, P3.y), P3, LineCol, 1.8f);
+        }
+    }
+
+    // Draw pass nodes
+    const FRDGCompiledPassNode* HoveredNode = nullptr;
+    const float FontSize = std::max(10.5f, 13.0f * Scale);
+    for (size_t i = 0; i < Count; ++i)
+    {
+        const auto& Node = Snap.Passes[i];
+        const auto [N0, N1] = GetRect(i);
+        const bool bHovered = bCanvasHovered &&
+            IO.MousePos.x >= N0.x && IO.MousePos.x <= N1.x &&
+            IO.MousePos.y >= N0.y && IO.MousePos.y <= N1.y;
+
+        const ImU32 BodyCol = Node.bCulled ? IM_COL32(34, 36, 40, 165) : IM_COL32(38, 44, 52, 245);
+        const ImU32 HeaderCol = Node.bCulled ? IM_COL32(78, 82, 90, 180) : IM_COL32(42, 136, 116, 255);
+        const float HeaderH = 22.0f * Scale;
+
+        DL->AddRectFilled(N0, N1, BodyCol, 5.0f * Scale);
+        DL->AddRectFilled(N0, ImVec2(N1.x, N0.y + HeaderH), HeaderCol, 5.0f * Scale, ImDrawFlags_RoundCornersTop);
+        if (Node.bCulled)
+        {
+            DrawDashedRect(DL, N0, N1, bHovered ? IM_COL32(210, 185, 120, 220) : IM_COL32(120, 126, 136, 180), 5.0f * Scale, 1.4f);
+        }
+        else
+        {
+            DL->AddRect(N0, N1, bHovered ? IM_COL32(95, 225, 255, 255) : IM_COL32(84, 102, 116, 220), 5.0f * Scale, 0, bHovered ? 2.0f : 1.2f);
+        }
+
+        DL->AddText(nullptr, FontSize * 0.90f, ImVec2(N0.x + 7.0f * Scale, N0.y + 4.0f * Scale),
+            IM_COL32(240, 244, 248, 255), Node.Name.c_str());
+
+        const float GpuMs = (GDynamicRHI && !Node.bCulled) ? GDynamicRHI->GetPassGpuTimeMs(Node.Name) : 0.0f;
+        char SubLine[128]{};
+        if (Node.bCulled)
+        {
+            std::snprintf(SubLine, sizeof(SubLine), "[%s] R:%zu W:%zu",
+                LOCTEXT("RG_CulledBadge", "已裁剪").ToString().c_str(),
+                Node.ReadResources.size(), Node.WriteResources.size());
+        }
+        else
+        {
+            std::snprintf(SubLine, sizeof(SubLine), "%.3f ms | R:%zu W:%zu",
+                GpuMs, Node.ReadResources.size(), Node.WriteResources.size());
+        }
+        DL->AddText(nullptr, FontSize * 0.80f, ImVec2(N0.x + 7.0f * Scale, N0.y + HeaderH + 6.0f * Scale),
+            Node.bCulled ? IM_COL32(165, 168, 176, 210) : IM_COL32(158, 228, 190, 255), SubLine);
+
+        if (bHovered)
+        {
+            HoveredNode = &Node;
+        }
+    }
+
+    if (HoveredNode)
+    {
+        ImGui::BeginTooltip();
+        ImGui::TextColored(HoveredNode->bCulled ? ImVec4(0.75f, 0.78f, 0.82f, 1.0f) : ImVec4(0.40f, 0.90f, 0.78f, 1.0f),
+            "%s (#%u)%s", HoveredNode->Name.c_str(), HoveredNode->PassIndex,
+            HoveredNode->bCulled ? " [已裁剪]" : "");
+        ImGui::Separator();
+        if (!HoveredNode->ReadResources.empty())
+        {
+            ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.65f, 1.0f), "读取资源:");
+            for (const auto& R : HoveredNode->ReadResources) ImGui::BulletText("%s", R.c_str());
+        }
+        if (!HoveredNode->WriteResources.empty())
+        {
+            ImGui::TextColored(ImVec4(0.45f, 0.82f, 1.0f, 1.0f), "写入资源:");
+            for (const auto& W : HoveredNode->WriteResources) ImGui::BulletText("%s", W.c_str());
+        }
+        ImGui::EndTooltip();
+    }
 }

@@ -1,0 +1,602 @@
+#include "VulkanInternal.h"
+
+void FVulkanDynamicRHI::BeginFrame_RHI(uint64 /*FrameNumber*/)
+{
+    FlushDeferredDeletions(false);
+}
+
+void FVulkanDynamicRHI::StartRHIThread()
+{
+    bStoppingRHI.store(false, std::memory_order_release);
+    RHIThread = std::thread([this]() { RHIThreadLoop(); });
+}
+
+void FVulkanDynamicRHI::StopRHIThread()
+{
+    if (!RHIThread.joinable())
+    {
+        return;
+    }
+    {
+        std::lock_guard Lock(JobMutex);
+        bStoppingRHI.store(true, std::memory_order_release);
+    }
+    JobCv.notify_all();
+    FlushCv.notify_all();
+    RHIThread.join();
+}
+
+void FVulkanDynamicRHI::RHIThreadLoop()
+{
+    SetCurrentThreadName("RHIThread");
+    const uint32 IdHash = static_cast<uint32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    RHIThreadIdHash.store(IdHash, std::memory_order_release);
+    UNICORN_LOG(LogVulkanRHI, Display, "RHIThread 已启动 (ThreadIdHash=%u)", IdHash);
+
+    while (true)
+    {
+        FRHIJob Job;
+        {
+            std::unique_lock Lock(JobMutex);
+            JobCv.wait(Lock, [this]() {
+                return bStoppingRHI.load(std::memory_order_acquire) || !JobQueue.empty();
+            });
+            if (bStoppingRHI.load(std::memory_order_acquire) && JobQueue.empty())
+            {
+                break;
+            }
+            Job = std::move(JobQueue.front());
+            JobQueue.pop();
+        }
+
+        ExecuteJob_RHIThread(Job);
+
+        {
+            std::lock_guard Lock(JobMutex);
+            InFlightJobs.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        FlushCv.notify_all();
+    }
+    UNICORN_LOG(LogVulkanRHI, Display, "RHIThread 已安全退出");
+}
+
+void FVulkanDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool bPresent)
+{
+    if (!Packet)
+    {
+        return;
+    }
+    const uint64 FrameNum = Packet->FrameNumber;
+    FRHIJob Job{ std::move(Packet), bPresent, FrameNum };
+
+    if (bUseRHIThread)
+    {
+        // Backpressure: cap in-flight jobs queued for RHIThread to GMaxFramesInFlight
+        // so RenderThread cannot run thousands of frames ahead of Swapchain Present.
+        {
+            std::unique_lock Lock(JobMutex);
+            FlushCv.wait(Lock, [this]() {
+                return InFlightJobs.load(std::memory_order_acquire) < GMaxFramesInFlight ||
+                       bStoppingRHI.load(std::memory_order_acquire);
+            });
+            if (bStoppingRHI.load(std::memory_order_acquire))
+            {
+                FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
+                return;
+            }
+            InFlightJobs.fetch_add(1, std::memory_order_acq_rel);
+            JobQueue.push(std::move(Job));
+        }
+        JobCv.notify_one();
+    }
+    else
+    {
+        const uint32 IdHash = static_cast<uint32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+        RHIThreadIdHash.store(IdHash, std::memory_order_release);
+        ExecuteJob_RHIThread(Job);
+    }
+}
+
+void FVulkanDynamicRHI::FlushRHIThread()
+{
+    if (!bUseRHIThread)
+    {
+        return;
+    }
+    std::unique_lock Lock(JobMutex);
+    FlushCv.wait(Lock, [this]() {
+        return InFlightJobs.load(std::memory_order_acquire) == 0 && JobQueue.empty();
+    });
+}
+
+void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
+{
+    if (!Viewport || Viewport->Swapchain == VK_NULL_HANDLE)
+    {
+        FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
+        return;
+    }
+
+    const uint32 Slot = static_cast<uint32>(Job.FrameNumber % GMaxFramesInFlight);
+    auto& Sync = FrameSyncs[Slot];
+
+    // Wait for GPU to finish previous use of this frame slot
+    if (Sync.SubmittedTimelineValue > 0)
+    {
+        VkSemaphoreWaitInfo WaitInfo{};
+        WaitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+        WaitInfo.semaphoreCount = 1;
+        WaitInfo.pSemaphores = &TimelineSemaphore;
+        WaitInfo.pValues = &Sync.SubmittedTimelineValue;
+        vkWaitSemaphores(Device, &WaitInfo, UINT64_MAX);
+
+        // Harvest completed GPU timestamps for this slot
+        if (Sync.TimestampQueryPool != VK_NULL_HANDLE && !Sync.PendingTimestamps.empty())
+        {
+            uint64 Results[GMaxTimestampQueriesPerFrame]{};
+            const uint32 Count = Sync.NextQueryIndex;
+            if (Count > 0 && vkGetQueryPoolResults(Device, Sync.TimestampQueryPool, 0, Count,
+                Count * sizeof(uint64), Results, sizeof(uint64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            {
+                std::lock_guard Lock(TimestampMutex);
+                for (const auto& Rec : Sync.PendingTimestamps)
+                {
+                    if (Rec.EndQuery > Rec.StartQuery && Rec.EndQuery < Count)
+                    {
+                        const double DeltaNs = static_cast<double>(Results[Rec.EndQuery] - Results[Rec.StartQuery]) * TimestampPeriodNs;
+                        PassGpuTimesMs[Rec.PassName] = static_cast<float>(DeltaNs * 1e-6);
+                    }
+                }
+            }
+            Sync.PendingTimestamps.clear();
+            Sync.NextQueryIndex = 0;
+        }
+    }
+
+    FlushDeferredDeletions(false);
+
+    uint32 ImageIndex = 0;
+    if (Job.bPresent)
+    {
+        if (!Viewport->AcquireNextImage(Sync.ImageAvailableSemaphore, ImageIndex))
+        {
+            FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
+            return;
+        }
+    }
+
+    vkResetCommandPool(Device, Sync.CommandPool, 0);
+
+    VkCommandBufferBeginInfo BeginInfo{};
+    BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(Sync.CommandBuffer, &BeginInfo);
+
+    if (Sync.TimestampQueryPool != VK_NULL_HANDLE)
+    {
+        vkCmdResetQueryPool(Sync.CommandBuffer, Sync.TimestampQueryPool, 0, GMaxTimestampQueriesPerFrame);
+        Sync.NextQueryIndex = 0;
+        Sync.PendingTimestamps.clear();
+    }
+
+    // Bind global Bindless Descriptor Set (Set 0) once for both Graphics and Compute
+    vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+    vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+
+    RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync, ImageIndex);
+
+    vkEndCommandBuffer(Sync.CommandBuffer);
+
+    const uint64 SignalVal = NextTimelineValue.fetch_add(1, std::memory_order_acq_rel);
+    Sync.SubmittedTimelineValue = SignalVal;
+
+    const VkSemaphore RenderFinishedSem = Job.bPresent ? Viewport->GetRenderFinishedSemaphore(ImageIndex) : VK_NULL_HANDLE;
+
+    VkSemaphoreSubmitInfo WaitSem{};
+    WaitSem.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    WaitSem.semaphore = Sync.ImageAvailableSemaphore;
+    WaitSem.stageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+    VkCommandBufferSubmitInfo CmdSub{};
+    CmdSub.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    CmdSub.commandBuffer = Sync.CommandBuffer;
+
+    VkSemaphoreSubmitInfo SignalSems[2]{};
+    SignalSems[0].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    SignalSems[0].semaphore = TimelineSemaphore;
+    SignalSems[0].value = SignalVal;
+    SignalSems[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+    SignalSems[1].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    SignalSems[1].semaphore = RenderFinishedSem;
+    SignalSems[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+    VkSubmitInfo2 SubInfo{};
+    SubInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    SubInfo.waitSemaphoreInfoCount = Job.bPresent ? 1u : 0u;
+    SubInfo.pWaitSemaphoreInfos = Job.bPresent ? &WaitSem : nullptr;
+    SubInfo.commandBufferInfoCount = 1;
+    SubInfo.pCommandBufferInfos = &CmdSub;
+    SubInfo.signalSemaphoreInfoCount = Job.bPresent ? 2u : 1u;
+    SubInfo.pSignalSemaphoreInfos = SignalSems;
+
+    {
+        std::lock_guard QueueLock(GraphicsQueueMutex);
+        check(vkQueueSubmit2(GraphicsQueue, 1, &SubInfo, VK_NULL_HANDLE) == VK_SUCCESS);
+
+        if (Job.bPresent)
+        {
+            Viewport->Present(GraphicsQueue, RenderFinishedSem, ImageIndex);
+        }
+    }
+
+    // Return warm command packet to pool AFTER submission and timeline increment so
+    // any deferred resource destruction triggered by clearing KeepAlive refs uses SignalVal.
+    FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
+
+    CompletedFrames.fetch_add(1, std::memory_order_relaxed);
+}
+
+void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet, FFrameSync& Sync, uint32 AcquiredImageIndex)
+{
+    Packet.ForEachCommand([&](ERHICommandType Type, const void* Payload)
+    {
+        switch (Type)
+        {
+        case ERHICommandType::TransitionTexture:
+        {
+            const auto& C = *static_cast<const FRHICmdTransitionTexture*>(Payload);
+            if (!C.Texture) break;
+            auto* Tex = static_cast<FVulkanTexture*>(C.Texture);
+            if (Tex->bIsSwapchainImage && Viewport)
+            {
+                Tex = static_cast<FVulkanTexture*>(Viewport->GetBackBufferByIndex(AcquiredImageIndex).get());
+                if (!Tex) break;
+            }
+            const bool bDepth = VulkanInternal::IsDepthFormat(Tex->Desc.Format);
+            const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(C.Before, bDepth);
+            const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(C.After, bDepth);
+
+            VkImageMemoryBarrier2 Barrier{};
+            Barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            Barrier.srcStageMask = Src.Stage;
+            Barrier.srcAccessMask = Src.Access;
+            Barrier.dstStageMask = Dst.Stage;
+            Barrier.dstAccessMask = Dst.Access;
+            Barrier.oldLayout = (C.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
+            Barrier.newLayout = Dst.Layout;
+            Barrier.image = Tex->Image;
+            Barrier.subresourceRange = {
+                bDepth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
+                0, Tex->Desc.MipLevels, 0, 1
+            };
+
+            VkDependencyInfo Dep{};
+            Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            Dep.imageMemoryBarrierCount = 1;
+            Dep.pImageMemoryBarriers = &Barrier;
+            vkCmdPipelineBarrier2(Cmd, &Dep);
+            Tex->CurrentLayout = Dst.Layout;
+            break;
+        }
+        case ERHICommandType::BarrierBatch:
+        {
+            const auto* C = static_cast<const FRHICmdBarrierBatch*>(Payload);
+            const auto* TexEntries = reinterpret_cast<const FRHICmdTexBarrierEntry*>(C + 1);
+            const auto* BufEntries = reinterpret_cast<const FRHICmdBufBarrierEntry*>(TexEntries + C->TextureCount);
+
+            TArray<VkImageMemoryBarrier2> ImgBarriers;
+            TArray<VkBufferMemoryBarrier2> BufBarriers;
+            ImgBarriers.reserve(C->TextureCount);
+            BufBarriers.reserve(C->BufferCount);
+
+            for (uint32 i = 0; i < C->TextureCount; ++i)
+            {
+                const auto& TB = TexEntries[i];
+                if (!TB.Texture) continue;
+                auto* Tex = static_cast<FVulkanTexture*>(TB.Texture);
+                if (Tex->bIsSwapchainImage && Viewport)
+                {
+                    Tex = static_cast<FVulkanTexture*>(Viewport->GetBackBufferByIndex(AcquiredImageIndex).get());
+                    if (!Tex) continue;
+                }
+                const bool bDepth = VulkanInternal::IsDepthFormat(Tex->Desc.Format);
+                const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(TB.Before, bDepth);
+                const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(TB.After, bDepth);
+
+                VkImageMemoryBarrier2 B{};
+                B.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                B.srcStageMask = Src.Stage;
+                B.srcAccessMask = Src.Access;
+                B.dstStageMask = Dst.Stage;
+                B.dstAccessMask = Dst.Access;
+                B.oldLayout = (TB.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
+                B.newLayout = Dst.Layout;
+                B.image = Tex->Image;
+                B.subresourceRange = {
+                    bDepth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
+                    0, Tex->Desc.MipLevels, 0, 1
+                };
+                ImgBarriers.push_back(B);
+                Tex->CurrentLayout = Dst.Layout;
+            }
+
+            for (uint32 i = 0; i < C->BufferCount; ++i)
+            {
+                const auto& BB = BufEntries[i];
+                if (!BB.Buffer) continue;
+                auto* Buf = static_cast<FVulkanBuffer*>(BB.Buffer);
+                const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(BB.Before, false);
+                const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(BB.After, false);
+
+                VkBufferMemoryBarrier2 B{};
+                B.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+                B.srcStageMask = Src.Stage;
+                B.srcAccessMask = Src.Access;
+                B.dstStageMask = Dst.Stage;
+                B.dstAccessMask = Dst.Access;
+                B.buffer = Buf->Buffer;
+                B.offset = 0;
+                B.size = VK_WHOLE_SIZE;
+                BufBarriers.push_back(B);
+            }
+
+            if (!ImgBarriers.empty() || !BufBarriers.empty())
+            {
+                VkDependencyInfo Dep{};
+                Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                Dep.imageMemoryBarrierCount = static_cast<uint32>(ImgBarriers.size());
+                Dep.pImageMemoryBarriers = ImgBarriers.empty() ? nullptr : ImgBarriers.data();
+                Dep.bufferMemoryBarrierCount = static_cast<uint32>(BufBarriers.size());
+                Dep.pBufferMemoryBarriers = BufBarriers.empty() ? nullptr : BufBarriers.data();
+                vkCmdPipelineBarrier2(Cmd, &Dep);
+            }
+            break;
+        }
+        case ERHICommandType::TransitionBuffer:
+        {
+            const auto& C = *static_cast<const FRHICmdTransitionBuffer*>(Payload);
+            if (!C.Buffer) break;
+            auto* Buf = static_cast<FVulkanBuffer*>(C.Buffer);
+            const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(C.Before, false);
+            const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(C.After, false);
+
+            VkBufferMemoryBarrier2 Barrier{};
+            Barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+            Barrier.srcStageMask = Src.Stage;
+            Barrier.srcAccessMask = Src.Access;
+            Barrier.dstStageMask = Dst.Stage;
+            Barrier.dstAccessMask = Dst.Access;
+            Barrier.buffer = Buf->Buffer;
+            Barrier.offset = 0;
+            Barrier.size = VK_WHOLE_SIZE;
+
+            VkDependencyInfo Dep{};
+            Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            Dep.bufferMemoryBarrierCount = 1;
+            Dep.pBufferMemoryBarriers = &Barrier;
+            vkCmdPipelineBarrier2(Cmd, &Dep);
+            break;
+        }
+        case ERHICommandType::RHIMemoryBarrier:
+        {
+            const auto& C = *static_cast<const FRHICmdMemoryBarrier*>(Payload);
+            const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(C.Before, false);
+            const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(C.After, false);
+
+            VkMemoryBarrier2 Barrier{};
+            Barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            Barrier.srcStageMask = Src.Stage;
+            Barrier.srcAccessMask = Src.Access;
+            Barrier.dstStageMask = Dst.Stage;
+            Barrier.dstAccessMask = Dst.Access;
+
+            VkDependencyInfo Dep{};
+            Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            Dep.memoryBarrierCount = 1;
+            Dep.pMemoryBarriers = &Barrier;
+            vkCmdPipelineBarrier2(Cmd, &Dep);
+            break;
+        }
+        case ERHICommandType::BeginRendering:
+        {
+            const auto* C = static_cast<const FRHICmdBeginRendering*>(Payload);
+            const auto* Colors = reinterpret_cast<const FRHICmdColorAttachment*>(C + 1);
+
+            TArray<VkRenderingAttachmentInfo> ColorAtts;
+            ColorAtts.reserve(C->ColorAttachmentCount);
+            for (uint32 i = 0; i < C->ColorAttachmentCount; ++i)
+            {
+                const auto& CA = Colors[i];
+                auto* Tex = static_cast<FVulkanTexture*>(CA.Texture);
+                if (Tex->bIsSwapchainImage && Viewport)
+                {
+                    Tex = static_cast<FVulkanTexture*>(Viewport->GetBackBufferByIndex(AcquiredImageIndex).get());
+                }
+                VkRenderingAttachmentInfo AI{};
+                AI.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                AI.imageView = Tex->ImageView;
+                AI.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                AI.loadOp = VulkanInternal::ToVkLoadOp(CA.LoadOp);
+                AI.storeOp = VulkanInternal::ToVkStoreOp(CA.StoreOp);
+                if (Tex->Desc.Format == EPixelFormat::R32_UINT)
+                {
+                    AI.clearValue.color.uint32[0] = 0;
+                    AI.clearValue.color.uint32[1] = 0;
+                    AI.clearValue.color.uint32[2] = 0;
+                    AI.clearValue.color.uint32[3] = 0;
+                }
+                else
+                {
+                    AI.clearValue.color = { { CA.ClearColor.R, CA.ClearColor.G, CA.ClearColor.B, CA.ClearColor.A } };
+                }
+                ColorAtts.push_back(AI);
+            }
+
+            VkRenderingAttachmentInfo DepthAtt{};
+            const bool bHasDepth = (C->DepthTexture != nullptr);
+            if (bHasDepth)
+            {
+                auto* DTex = static_cast<FVulkanTexture*>(C->DepthTexture);
+                DepthAtt.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+                DepthAtt.imageView = DTex->ImageView;
+                DepthAtt.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                DepthAtt.loadOp = VulkanInternal::ToVkLoadOp(C->DepthLoadOp);
+                DepthAtt.storeOp = VulkanInternal::ToVkStoreOp(C->DepthStoreOp);
+                DepthAtt.clearValue.depthStencil = { C->ClearDepth, 0 };
+            }
+
+            VkRenderingInfo RI{};
+            RI.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            RI.renderArea = { { 0, 0 }, { static_cast<uint32>(C->RenderArea.X), static_cast<uint32>(C->RenderArea.Y) } };
+            RI.layerCount = 1;
+            RI.colorAttachmentCount = static_cast<uint32>(ColorAtts.size());
+            RI.pColorAttachments = ColorAtts.data();
+            RI.pDepthAttachment = bHasDepth ? &DepthAtt : nullptr;
+            vkCmdBeginRendering(Cmd, &RI);
+            break;
+        }
+        case ERHICommandType::EndRendering:
+            vkCmdEndRendering(Cmd);
+            break;
+        case ERHICommandType::SetViewport:
+        {
+            const auto& C = *static_cast<const FRHICmdViewport*>(Payload);
+            VkViewport VP{ C.X, C.Y, C.Width, C.Height, C.MinDepth, C.MaxDepth };
+            vkCmdSetViewport(Cmd, 0, 1, &VP);
+            break;
+        }
+        case ERHICommandType::SetScissor:
+        {
+            const auto& C = *static_cast<const FRHICmdScissor*>(Payload);
+            VkRect2D Sc{ { C.X, C.Y }, { C.Width, C.Height } };
+            vkCmdSetScissor(Cmd, 0, 1, &Sc);
+            break;
+        }
+        case ERHICommandType::SetGraphicsPipeline:
+        {
+            const auto& C = *static_cast<const FRHICmdGraphicsPipeline*>(Payload);
+            auto* PSO = static_cast<FVulkanGraphicsPipelineState*>(C.Pipeline);
+            vkCmdBindPipeline(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, PSO->Pipeline);
+            break;
+        }
+        case ERHICommandType::SetComputePipeline:
+        {
+            const auto& C = *static_cast<const FRHICmdComputePipeline*>(Payload);
+            auto* PSO = static_cast<FVulkanComputePipelineState*>(C.Pipeline);
+            vkCmdBindPipeline(Cmd, VK_PIPELINE_BIND_POINT_COMPUTE, PSO->Pipeline);
+            break;
+        }
+        case ERHICommandType::SetPushConstants:
+        {
+            const auto* C = static_cast<const FRHICmdPushConstants*>(Payload);
+            vkCmdPushConstants(Cmd, SharedPipelineLayout, VK_SHADER_STAGE_ALL, 0, C->SizeBytes, C + 1);
+            break;
+        }
+        case ERHICommandType::BindVertexBuffer:
+        {
+            const auto& C = *static_cast<const FRHICmdBindVertexBuffer*>(Payload);
+            auto* Buf = static_cast<FVulkanBuffer*>(C.Buffer);
+            VkDeviceSize Offset = C.Offset;
+            vkCmdBindVertexBuffers(Cmd, 0, 1, &Buf->Buffer, &Offset);
+            break;
+        }
+        case ERHICommandType::BindIndexBuffer:
+        {
+            const auto& C = *static_cast<const FRHICmdBindIndexBuffer*>(Payload);
+            auto* Buf = static_cast<FVulkanBuffer*>(C.Buffer);
+            vkCmdBindIndexBuffer(Cmd, Buf->Buffer, C.Offset, C.bUInt32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+            break;
+        }
+        case ERHICommandType::Draw:
+        {
+            const auto& C = *static_cast<const FRHICmdDraw*>(Payload);
+            vkCmdDraw(Cmd, C.VertexCount, C.InstanceCount, C.FirstVertex, C.FirstInstance);
+            break;
+        }
+        case ERHICommandType::DrawIndexed:
+        {
+            const auto& C = *static_cast<const FRHICmdDrawIndexed*>(Payload);
+            vkCmdDrawIndexed(Cmd, C.IndexCount, C.InstanceCount, C.FirstIndex, C.VertexOffset, C.FirstInstance);
+            break;
+        }
+        case ERHICommandType::DrawIndexedIndirectCount:
+        {
+            const auto& C = *static_cast<const FRHICmdDrawIndexedIndirectCount*>(Payload);
+            auto* ArgBuf = static_cast<FVulkanBuffer*>(C.ArgBuffer);
+            auto* CntBuf = static_cast<FVulkanBuffer*>(C.CountBuffer);
+            vkCmdDrawIndexedIndirectCount(Cmd, ArgBuf->Buffer, C.ArgOffset, CntBuf->Buffer, C.CountOffset, C.MaxDrawCount, C.Stride);
+            break;
+        }
+        case ERHICommandType::Dispatch:
+        {
+            const auto& C = *static_cast<const FRHICmdDispatch*>(Payload);
+            vkCmdDispatch(Cmd, C.GroupCountX, C.GroupCountY, C.GroupCountZ);
+            break;
+        }
+        case ERHICommandType::FillBuffer:
+        {
+            const auto& C = *static_cast<const FRHICmdFillBuffer*>(Payload);
+            auto* Buf = static_cast<FVulkanBuffer*>(C.Buffer);
+            vkCmdFillBuffer(Cmd, Buf->Buffer, C.Offset, C.SizeBytes == 0 ? VK_WHOLE_SIZE : C.SizeBytes, C.Value);
+            break;
+        }
+        case ERHICommandType::UpdateBuffer:
+        {
+            const auto* C = static_cast<const FRHICmdUpdateBuffer*>(Payload);
+            if (C->Buffer && C->SizeBytes > 0)
+            {
+                C->Buffer->UpdateData(C + 1, C->SizeBytes, C->Offset);
+            }
+            break;
+        }
+        case ERHICommandType::BeginTimestamp:
+            if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex + 1 < GMaxTimestampQueriesPerFrame)
+            {
+                const auto* C = static_cast<const FRHICmdTimestamp*>(Payload);
+                const char* Name = reinterpret_cast<const char*>(C + 1);
+                const uint32 Q = Sync.NextQueryIndex++;
+                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Sync.TimestampQueryPool, Q);
+                Sync.PendingTimestamps.push_back({ FString(Name, C->NameLen), Q, Q });
+            }
+            break;
+        case ERHICommandType::EndTimestamp:
+            if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex < GMaxTimestampQueriesPerFrame)
+            {
+                const auto* C = static_cast<const FRHICmdTimestamp*>(Payload);
+                const char* Name = reinterpret_cast<const char*>(C + 1);
+                const FString PassName(Name, C->NameLen);
+                const uint32 Q = Sync.NextQueryIndex++;
+                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, Sync.TimestampQueryPool, Q);
+                for (auto It = Sync.PendingTimestamps.rbegin(); It != Sync.PendingTimestamps.rend(); ++It)
+                {
+                    if (It->PassName == PassName && It->EndQuery == It->StartQuery)
+                    {
+                        It->EndQuery = Q;
+                        break;
+                    }
+                }
+            }
+            break;
+        case ERHICommandType::ExecuteCustomNative:
+        {
+            const auto& C = *static_cast<const FRHICmdCustomNative*>(Payload);
+            if (C.CallbackIndex < Packet.CustomCallbacks.size() && Packet.CustomCallbacks[C.CallbackIndex])
+            {
+                Packet.CustomCallbacks[C.CallbackIndex](Cmd);
+                // Rebind global Bindless Descriptor Set (Set 0) after external pipeline/descriptor usage
+                vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+                vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+            }
+            break;
+        }
+        }
+    });
+}
+
+float FVulkanDynamicRHI::GetPassGpuTimeMs(FStringView PassName) const
+{
+    std::lock_guard Lock(TimestampMutex);
+    const auto It = PassGpuTimesMs.find(FString(PassName));
+    return (It != PassGpuTimesMs.end()) ? It->second : 0.0f;
+}

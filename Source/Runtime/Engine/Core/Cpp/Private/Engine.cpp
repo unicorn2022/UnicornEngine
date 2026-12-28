@@ -632,6 +632,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, "", FrameIndex);
 
         Builder.Compile();
+        Pipeline.SetLatestCompiledGraph(Builder.CaptureCompiledGraph(FrameIndex));
         RHICmdList.BeginFrame(FrameIndex);
         Builder.Execute(RHICmdList);
         LastCulledPasses = Builder.GetCulledPassCount();

@@ -104,6 +104,25 @@ struct FRDGPassExecuteContext
     }
 };
 
+struct FRDGCompiledPassNode
+{
+    uint32 PassIndex = 0;
+    FString Name;
+    bool bCulled = false;
+    TArray<FString> ReadResources;
+    TArray<FString> WriteResources;
+    TArray<uint32> DependsOnPasses;
+};
+
+struct FRDGCompiledGraphSnapshot
+{
+    uint64 FrameIndex = 0;
+    uint32 ActivePassCount = 0;
+    uint32 CulledPassCount = 0;
+    uint64 PeakTransientBytes = 0;
+    TArray<FRDGCompiledPassNode> Passes;
+};
+
 // Render Dependency Graph builder:
 // - Automatic Dead-Pass Culling (Textures & Buffers)
 // - First-class Texture + Buffer RAW/WAW/WAR dependency tracking
@@ -155,6 +174,7 @@ public:
     uint64 GetPeakTransientBytes() const { return ActivePool ? ActivePool->GetTransientPeakBytes() : 0; }
     bool WasPassCulled(const FString& PassName) const;
     bool DoesPassDependOn(const FString& PassName, const FString& DependencyName) const;
+    FRDGCompiledGraphSnapshot CaptureCompiledGraph(uint64 FrameIndex = 0) const;
 
 private:
     struct FTextureRecord

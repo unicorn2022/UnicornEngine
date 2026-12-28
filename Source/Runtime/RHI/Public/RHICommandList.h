@@ -73,63 +73,428 @@ enum class ERHICommandType : uint8
     ExecuteCustomNative
 };
 
-struct FRHICommandPacket
+// ============================================================================
+// Linear Arena Command Allocator (Zero per-command heap allocations in steady state)
+// ============================================================================
+class FLinearCommandAllocator
 {
-    struct FEntry
+public:
+    static constexpr size_t GDefaultChunkSize = 256 * 1024; // 256 KB
+
+    struct FChunk
     {
-        ERHICommandType Type;
-        // TransitionTexture / BarrierBatch
-        FRHITextureRef Texture;
-        ERHIAccess BeforeAccess = ERHIAccess::Unknown;
-        ERHIAccess AfterAccess = ERHIAccess::Unknown;
-        FRHIBarrierBatch BarrierBatch;
-        // BeginRendering
-        FRHIRenderingInfo RenderingInfo;
-        // Viewport / Scissor
-        float X = 0.0f, Y = 0.0f, Width = 0.0f, Height = 0.0f;
-        float MinDepth = 0.0f, MaxDepth = 1.0f;
-        // Pipeline / Buffers
-        FRHIGraphicsPipelineStateRef Pipeline;
-        FRHIComputePipelineStateRef ComputePipeline;
-        FRHIBufferRef Buffer;
-        FRHIBufferRef CountBuffer;
-        uint64 Offset = 0;
-        uint64 SizeBytes = 0;
-        uint64 CountBufferOffset = 0;
-        uint32 MaxDrawCount = 0;
-        uint32 Stride = 0;
-        uint32 FillValue = 0;
-        bool bIndexUInt32 = true;
-        // Push constants (inline copy up to 128B)
-        uint8 PushData[GMaxPushConstantSize]{};
-        uint32 PushSize = 0;
-        // Host-mapped buffer update bytes (executed strictly after frame-slot semaphore wait on RHIThread)
-        TArray<uint8> UpdateBytes;
-        // Draw / DrawIndexed / Dispatch
-        uint32 VertexCount = 0;
-        uint32 IndexCount = 0;
-        uint32 InstanceCount = 1;
-        uint32 FirstVertex = 0;
-        uint32 FirstIndex = 0;
-        int32 VertexOffset = 0;
-        uint32 FirstInstance = 0;
-        uint32 GroupCountX = 1;
-        uint32 GroupCountY = 1;
-        uint32 GroupCountZ = 1;
-        // Timestamp query
-        FString TimestampName;
-        // Native callback (e.g. ImGui Vulkan draw data on RHI thread)
-        std::function<void(void*)> CustomNativeCallback;
+        TUniquePtr<uint8[]> Data;
+        size_t Capacity = 0;
+        size_t Offset = 0;
     };
 
+    static constexpr size_t AlignUp8(size_t Value)
+    {
+        return (Value + 7u) & ~static_cast<size_t>(7u);
+    }
+
+    FLinearCommandAllocator() = default;
+    FLinearCommandAllocator(const FLinearCommandAllocator&) = delete;
+    FLinearCommandAllocator& operator=(const FLinearCommandAllocator&) = delete;
+    FLinearCommandAllocator(FLinearCommandAllocator&&) noexcept = default;
+    FLinearCommandAllocator& operator=(FLinearCommandAllocator&&) noexcept = default;
+
+    void* Allocate(size_t Bytes)
+    {
+        const size_t AlignedBytes = AlignUp8(std::max<size_t>(Bytes, 8u));
+        while (CurrentChunkIndex < Chunks.size())
+        {
+            FChunk& Chunk = Chunks[CurrentChunkIndex];
+            if (Chunk.Offset + AlignedBytes <= Chunk.Capacity)
+            {
+                uint8* Ptr = Chunk.Data.get() + Chunk.Offset;
+                Chunk.Offset += AlignedBytes;
+                TotalBytesUsed += AlignedBytes;
+                return Ptr;
+            }
+            ++CurrentChunkIndex;
+        }
+
+        const size_t NewCap = std::max<size_t>(GDefaultChunkSize, AlignedBytes * 2u);
+        FChunk NewChunk;
+        NewChunk.Data = std::make_unique<uint8[]>(NewCap);
+        NewChunk.Capacity = NewCap;
+        NewChunk.Offset = AlignedBytes;
+        ++ChunkAllocCount;
+
+        uint8* Ptr = NewChunk.Data.get();
+        TotalBytesUsed += AlignedBytes;
+        CurrentChunkIndex = Chunks.size();
+        Chunks.push_back(std::move(NewChunk));
+        return Ptr;
+    }
+
+    void Reset()
+    {
+        for (FChunk& Chunk : Chunks)
+        {
+            Chunk.Offset = 0;
+        }
+        CurrentChunkIndex = 0;
+        TotalBytesUsed = 0;
+    }
+
+    const TArray<FChunk>& GetChunks() const { return Chunks; }
+    size_t GetTotalBytesUsed() const { return TotalBytesUsed; }
+    size_t GetChunkCount() const { return Chunks.size(); }
+    uint64 GetChunkAllocCount() const { return ChunkAllocCount; }
+
+private:
+    TArray<FChunk> Chunks;
+    size_t CurrentChunkIndex = 0;
+    size_t TotalBytesUsed = 0;
+    uint64 ChunkAllocCount = 0;
+};
+
+// ============================================================================
+// Compact POD command stream records (raw pointers only; lifetime kept alive in packet)
+// ============================================================================
+struct FRHICmdHeader
+{
+    ERHICommandType Type = ERHICommandType::Draw;
+    uint8 Flags = 0;
+    uint16 Reserved = 0;
+    uint32 ByteSize = 0; // Total aligned bytes including this header
+};
+static_assert(sizeof(FRHICmdHeader) == 8, "FRHICmdHeader must be 8 bytes");
+
+struct FRHICmdTransitionTexture
+{
+    FRHITexture* Texture = nullptr;
+    ERHIAccess Before = ERHIAccess::Unknown;
+    ERHIAccess After = ERHIAccess::Unknown;
+};
+
+struct FRHICmdTransitionBuffer
+{
+    FRHIBuffer* Buffer = nullptr;
+    ERHIAccess Before = ERHIAccess::Unknown;
+    ERHIAccess After = ERHIAccess::Unknown;
+};
+
+struct FRHICmdMemoryBarrier
+{
+    ERHIAccess Before = ERHIAccess::UAVCompute;
+    ERHIAccess After = ERHIAccess::UAVCompute;
+};
+
+struct FRHICmdTexBarrierEntry
+{
+    FRHITexture* Texture = nullptr;
+    ERHIAccess Before = ERHIAccess::Unknown;
+    ERHIAccess After = ERHIAccess::Unknown;
+};
+
+struct FRHICmdBufBarrierEntry
+{
+    FRHIBuffer* Buffer = nullptr;
+    ERHIAccess Before = ERHIAccess::Unknown;
+    ERHIAccess After = ERHIAccess::Unknown;
+};
+
+struct FRHICmdBarrierBatch
+{
+    uint32 TextureCount = 0;
+    uint32 BufferCount = 0;
+    // Followed inline by FRHICmdTexBarrierEntry[TextureCount], then FRHICmdBufBarrierEntry[BufferCount]
+};
+
+struct FRHICmdColorAttachment
+{
+    FRHITexture* Texture = nullptr;
+    ELoadOp LoadOp = ELoadOp::Clear;
+    EStoreOp StoreOp = EStoreOp::Store;
+    FLinearColor ClearColor;
+};
+
+struct FRHICmdBeginRendering
+{
+    FIntPoint RenderArea{ 1, 1 };
+    uint32 ColorAttachmentCount = 0;
+    FRHITexture* DepthTexture = nullptr;
+    ELoadOp DepthLoadOp = ELoadOp::Clear;
+    EStoreOp DepthStoreOp = EStoreOp::Store;
+    float ClearDepth = 0.0f;
+    // Followed inline by FRHICmdColorAttachment[ColorAttachmentCount]
+};
+
+struct FRHICmdViewport
+{
+    float X = 0.0f;
+    float Y = 0.0f;
+    float Width = 0.0f;
+    float Height = 0.0f;
+    float MinDepth = 0.0f;
+    float MaxDepth = 1.0f;
+};
+
+struct FRHICmdScissor
+{
+    int32 X = 0;
+    int32 Y = 0;
+    uint32 Width = 0;
+    uint32 Height = 0;
+};
+
+struct FRHICmdGraphicsPipeline
+{
+    FRHIGraphicsPipelineState* Pipeline = nullptr;
+};
+
+struct FRHICmdComputePipeline
+{
+    FRHIComputePipelineState* Pipeline = nullptr;
+};
+
+struct FRHICmdPushConstants
+{
+    uint32 SizeBytes = 0;
+    // Followed inline by uint8[SizeBytes]
+};
+
+struct FRHICmdBindVertexBuffer
+{
+    FRHIBuffer* Buffer = nullptr;
+    uint64 Offset = 0;
+};
+
+struct FRHICmdBindIndexBuffer
+{
+    FRHIBuffer* Buffer = nullptr;
+    uint64 Offset = 0;
+    uint8 bUInt32 = 1;
+};
+
+struct FRHICmdDraw
+{
+    uint32 VertexCount = 0;
+    uint32 InstanceCount = 1;
+    uint32 FirstVertex = 0;
+    uint32 FirstInstance = 0;
+};
+
+struct FRHICmdDrawIndexed
+{
+    uint32 IndexCount = 0;
+    uint32 InstanceCount = 1;
+    uint32 FirstIndex = 0;
+    int32 VertexOffset = 0;
+    uint32 FirstInstance = 0;
+};
+
+struct FRHICmdDrawIndexedIndirectCount
+{
+    FRHIBuffer* ArgBuffer = nullptr;
+    FRHIBuffer* CountBuffer = nullptr;
+    uint64 ArgOffset = 0;
+    uint64 CountOffset = 0;
+    uint32 MaxDrawCount = 0;
+    uint32 Stride = 0;
+};
+
+struct FRHICmdDispatch
+{
+    uint32 GroupCountX = 1;
+    uint32 GroupCountY = 1;
+    uint32 GroupCountZ = 1;
+};
+
+struct FRHICmdFillBuffer
+{
+    FRHIBuffer* Buffer = nullptr;
+    uint64 Offset = 0;
+    uint64 SizeBytes = 0;
+    uint32 Value = 0;
+};
+
+struct FRHICmdUpdateBuffer
+{
+    FRHIBuffer* Buffer = nullptr;
+    uint64 Offset = 0;
+    uint64 SizeBytes = 0;
+    // Followed inline by uint8[SizeBytes]
+};
+
+struct FRHICmdTimestamp
+{
+    uint32 NameLen = 0;
+    // Followed inline by null-terminated char[NameLen + 1]
+};
+
+struct FRHICmdCustomNative
+{
+    uint32 CallbackIndex = 0;
+};
+
+struct FRHICommandPacket
+{
+    static constexpr size_t GRecentCacheSize = 16;
+
     uint64 FrameNumber = 0;
-    TArray<FEntry> Commands;
+    FLinearCommandAllocator Arena;
+    uint32 CommandCount = 0;
+
+    // Packet-level keep-alive arrays (cleared without shrinking on Reset)
+    TArray<FRHITextureRef> KeepAliveTextures;
+    TArray<FRHIBufferRef> KeepAliveBuffers;
+    TArray<FRHIGraphicsPipelineStateRef> KeepAliveGraphicsPSOs;
+    TArray<FRHIComputePipelineStateRef> KeepAliveComputePSOs;
+    TArray<std::function<void(void*)>> CustomCallbacks;
+
+    // Small O(1) recent-pointer caches to avoid duplicate shared_ptr pushes in hot loops
+    FRHITexture* RecentTextures[GRecentCacheSize]{};
+    FRHIBuffer* RecentBuffers[GRecentCacheSize]{};
+    FRHIGraphicsPipelineState* RecentGraphicsPSOs[GRecentCacheSize]{};
+    FRHIComputePipelineState* RecentComputePSOs[GRecentCacheSize]{};
+    uint32 RecentTexCursor = 0;
+    uint32 RecentBufCursor = 0;
+    uint32 RecentGfxPSOCursor = 0;
+    uint32 RecentCmpPSOCursor = 0;
+
+    FRHICommandPacket()
+    {
+        KeepAliveTextures.reserve(256);
+        KeepAliveBuffers.reserve(256);
+        KeepAliveGraphicsPSOs.reserve(64);
+        KeepAliveComputePSOs.reserve(64);
+    }
+
+    FRHITexture* KeepAlive(const FRHITextureRef& Tex)
+    {
+        if (!Tex) return nullptr;
+        FRHITexture* Raw = Tex.get();
+        for (size_t i = 0; i < GRecentCacheSize; ++i)
+        {
+            if (RecentTextures[i] == Raw) return Raw;
+        }
+        RecentTextures[RecentTexCursor++ % GRecentCacheSize] = Raw;
+        KeepAliveTextures.push_back(Tex);
+        return Raw;
+    }
+
+    FRHIBuffer* KeepAlive(const FRHIBufferRef& Buf)
+    {
+        if (!Buf) return nullptr;
+        FRHIBuffer* Raw = Buf.get();
+        for (size_t i = 0; i < GRecentCacheSize; ++i)
+        {
+            if (RecentBuffers[i] == Raw) return Raw;
+        }
+        RecentBuffers[RecentBufCursor++ % GRecentCacheSize] = Raw;
+        KeepAliveBuffers.push_back(Buf);
+        return Raw;
+    }
+
+    FRHIGraphicsPipelineState* KeepAlive(const FRHIGraphicsPipelineStateRef& PSO)
+    {
+        if (!PSO) return nullptr;
+        FRHIGraphicsPipelineState* Raw = PSO.get();
+        for (size_t i = 0; i < GRecentCacheSize; ++i)
+        {
+            if (RecentGraphicsPSOs[i] == Raw) return Raw;
+        }
+        RecentGraphicsPSOs[RecentGfxPSOCursor++ % GRecentCacheSize] = Raw;
+        KeepAliveGraphicsPSOs.push_back(PSO);
+        return Raw;
+    }
+
+    FRHIComputePipelineState* KeepAlive(const FRHIComputePipelineStateRef& PSO)
+    {
+        if (!PSO) return nullptr;
+        FRHIComputePipelineState* Raw = PSO.get();
+        for (size_t i = 0; i < GRecentCacheSize; ++i)
+        {
+            if (RecentComputePSOs[i] == Raw) return Raw;
+        }
+        RecentComputePSOs[RecentCmpPSOCursor++ % GRecentCacheSize] = Raw;
+        KeepAliveComputePSOs.push_back(PSO);
+        return Raw;
+    }
+
+    void* AllocateCommand(ERHICommandType Type, size_t PayloadBytes)
+    {
+        const size_t TotalBytes = FLinearCommandAllocator::AlignUp8(sizeof(FRHICmdHeader) + PayloadBytes);
+        uint8* Base = static_cast<uint8*>(Arena.Allocate(TotalBytes));
+        auto* Header = reinterpret_cast<FRHICmdHeader*>(Base);
+        Header->Type = Type;
+        Header->Flags = 0;
+        Header->Reserved = 0;
+        Header->ByteSize = static_cast<uint32>(TotalBytes);
+        ++CommandCount;
+        return Base + sizeof(FRHICmdHeader);
+    }
+
+    template<typename T>
+    T* PushCommand(ERHICommandType Type, size_t ExtraBytes = 0)
+    {
+        void* Payload = AllocateCommand(Type, sizeof(T) + ExtraBytes);
+        return new (Payload) T();
+    }
+
+    template<typename Fn>
+    void ForEachCommand(Fn&& Visitor) const
+    {
+        for (const auto& Chunk : Arena.GetChunks())
+        {
+            size_t Offset = 0;
+            while (Offset + sizeof(FRHICmdHeader) <= Chunk.Offset)
+            {
+                const auto* Header = reinterpret_cast<const FRHICmdHeader*>(Chunk.Data.get() + Offset);
+                if (Header->ByteSize < sizeof(FRHICmdHeader) || Offset + Header->ByteSize > Chunk.Offset)
+                {
+                    break;
+                }
+                const void* Payload = Chunk.Data.get() + Offset + sizeof(FRHICmdHeader);
+                Visitor(Header->Type, Payload);
+                Offset += Header->ByteSize;
+            }
+        }
+    }
 
     void Reset(uint64 InFrameNumber)
     {
         FrameNumber = InFrameNumber;
-        Commands.clear();
+        Arena.Reset();
+        CommandCount = 0;
+        KeepAliveTextures.clear();
+        KeepAliveBuffers.clear();
+        KeepAliveGraphicsPSOs.clear();
+        KeepAliveComputePSOs.clear();
+        CustomCallbacks.clear();
+        std::memset(RecentTextures, 0, sizeof(RecentTextures));
+        std::memset(RecentBuffers, 0, sizeof(RecentBuffers));
+        std::memset(RecentGraphicsPSOs, 0, sizeof(RecentGraphicsPSOs));
+        std::memset(RecentComputePSOs, 0, sizeof(RecentComputePSOs));
+        RecentTexCursor = 0;
+        RecentBufCursor = 0;
+        RecentGfxPSOCursor = 0;
+        RecentCmpPSOCursor = 0;
     }
+
+    uint32 GetCommandCount() const { return CommandCount; }
+    size_t GetArenaBytesUsed() const { return Arena.GetTotalBytesUsed(); }
+    size_t GetArenaChunkCount() const { return Arena.GetChunkCount(); }
+    uint64 GetArenaChunkAllocCount() const { return Arena.GetChunkAllocCount(); }
+};
+
+// Thread-safe reusable pool of warm FRHICommandPacket instances
+class FRHICommandPacketPool
+{
+public:
+    static FRHICommandPacketPool& Get();
+
+    TUniquePtr<FRHICommandPacket> Acquire(uint64 FrameNumber);
+    void Release(TUniquePtr<FRHICommandPacket> Packet);
+
+private:
+    static constexpr size_t GMaxPooledPackets = 8;
+    std::mutex Mutex;
+    TArray<TUniquePtr<FRHICommandPacket>> FreePackets;
 };
 
 // Backend-agnostic command list recorded on Render Thread and executed on RHI Thread
@@ -165,10 +530,14 @@ public:
     void ExecuteCustomNative(std::function<void(void*)> Callback);
 
     TUniquePtr<FRHICommandPacket> ExtractPacket();
-    bool HasCommands() const { return CurrentPacket && !CurrentPacket->Commands.empty(); }
+    bool HasCommands() const { return CurrentPacket && CurrentPacket->GetCommandCount() > 0; }
+    uint32 GetCommandCount() const { return CurrentPacket ? CurrentPacket->GetCommandCount() : 0; }
+    size_t GetArenaBytesUsed() const { return CurrentPacket ? CurrentPacket->GetArenaBytesUsed() : 0; }
+    uint64 GetArenaChunkAllocCount() const { return CurrentPacket ? CurrentPacket->GetArenaChunkAllocCount() : 0; }
 
 private:
-    TUniquePtr<FRHICommandPacket> CurrentPacket = std::make_unique<FRHICommandPacket>();
+    void EnsurePacket();
+    TUniquePtr<FRHICommandPacket> CurrentPacket;
 };
 
 class FRHICommandListImmediate : public FRHICommandList

@@ -1,6 +1,7 @@
 #include "CoreMinimal.h"
 #include "Logging/LogMacros.h"
 #include "RDGBuilder.h"
+#include "RDGBlackboard.h"
 #include "RenderPass.h"
 
 int main()
@@ -131,6 +132,132 @@ int main()
         check(Snap.at("GlobalIllumination") == "ReSTIRGIPass");
         check(Snap.at("GIDenoiser") == "ReLAXDenoiserPass");
         UNICORN_LOG(LogRDG, Display, "[PASS] FRenderGraphAsset 线程安全快照测试");
+    }
+
+    // 5. Test Linear Arena FRHICommandList steady-state zero-heap-allocation under 10,000 draws
+    {
+        constexpr uint32 DrawCount = 10000;
+        FRHICommandList CmdList;
+        uint32 PushPayload[4] = { 1, 2, 3, 4 };
+        uint32 UpdatePayload[2] = { 42, 99 };
+
+        // Frame 0: warm up linear arena chunks
+        CmdList.BeginFrame(0);
+        CmdList.BeginGpuTimestamp("Stress10k");
+        for (uint32 i = 0; i < DrawCount; ++i)
+        {
+            PushPayload[0] = i;
+            CmdList.SetPushConstants(PushPayload, sizeof(PushPayload));
+            CmdList.DrawIndexed(36, 1, 0, 0, i);
+        }
+        CmdList.EndGpuTimestamp("Stress10k");
+        TUniquePtr<FRHICommandPacket> Packet0 = CmdList.ExtractPacket();
+        const uint64 WarmAllocs = Packet0->GetArenaChunkAllocCount();
+        const uint32 ExpectedCmds = Packet0->GetCommandCount();
+        check(ExpectedCmds == DrawCount * 2 + 2);
+        FRHICommandPacketPool::Get().Release(std::move(Packet0));
+
+        // Frame 1: reuse warm packet from pool and verify ZERO new chunk allocations
+        CmdList.BeginFrame(1);
+        CmdList.BeginGpuTimestamp("Stress10k");
+        for (uint32 i = 0; i < DrawCount; ++i)
+        {
+            PushPayload[0] = i;
+            CmdList.SetPushConstants(PushPayload, sizeof(PushPayload));
+            CmdList.DrawIndexed(36, 1, 0, 0, i);
+        }
+        CmdList.EndGpuTimestamp("Stress10k");
+        TUniquePtr<FRHICommandPacket> Packet1 = CmdList.ExtractPacket();
+        check(Packet1->GetArenaChunkAllocCount() == WarmAllocs);
+        check(Packet1->GetCommandCount() == ExpectedCmds);
+
+        // Verify payload roundtrip via ForEachCommand
+        uint32 SeenDraws = 0;
+        uint32 SeenPush = 0;
+        uint32 LastFirstInstance = 0;
+        uint32 LastPush0 = 0;
+        FString SeenBeginTs;
+        Packet1->ForEachCommand([&](ERHICommandType Type, const void* Payload) {
+            if (Type == ERHICommandType::DrawIndexed)
+            {
+                const auto& C = *static_cast<const FRHICmdDrawIndexed*>(Payload);
+                check(C.IndexCount == 36);
+                LastFirstInstance = C.FirstInstance;
+                ++SeenDraws;
+            }
+            else if (Type == ERHICommandType::SetPushConstants)
+            {
+                const auto* C = static_cast<const FRHICmdPushConstants*>(Payload);
+                check(C->SizeBytes == sizeof(PushPayload));
+                LastPush0 = *reinterpret_cast<const uint32*>(C + 1);
+                ++SeenPush;
+            }
+            else if (Type == ERHICommandType::BeginTimestamp)
+            {
+                const auto* C = static_cast<const FRHICmdTimestamp*>(Payload);
+                SeenBeginTs.assign(reinterpret_cast<const char*>(C + 1), C->NameLen);
+            }
+        });
+        check(SeenDraws == DrawCount);
+        check(SeenPush == DrawCount);
+        check(LastFirstInstance == DrawCount - 1);
+        check(LastPush0 == DrawCount - 1);
+        check(SeenBeginTs == "Stress10k");
+        (void)UpdatePayload;
+        FRHICommandPacketPool::Get().Release(std::move(Packet1));
+        UNICORN_LOG(LogRDG, Display, "[PASS] Linear Arena FRHICommandList 10,000 Draw 稳态零堆分配压测 (WarmChunks=%llu)",
+            static_cast<unsigned long long>(WarmAllocs));
+    }
+
+    // 6. Test FRDGBlackboard typed storage, named resources & PublishPin
+    {
+        struct FSampleBlackboardData { int32 Value = 0; FString Tag; };
+        FRDGBlackboard BB;
+        auto& Data = BB.GetOrCreate<FSampleBlackboardData>();
+        Data.Value = 7;
+        Data.Tag = "HelloM10";
+        const auto* Found = BB.Find<FSampleBlackboardData>();
+        check(Found != nullptr && Found->Value == 7 && Found->Tag == "HelloM10");
+
+        FRDGTextureHandle TexH{ 3 };
+        FRDGBufferHandle BufH{ 5 };
+        BB.SetTexture("GBufferA", TexH);
+        BB.SetBuffer("InstanceBuf", BufH);
+        check(BB.GetTexture("GBufferA") == TexH);
+        check(BB.GetBuffer("InstanceBuf") == BufH);
+
+        BB.PublishPin("SceneColorHDR", TexH, 4u);
+        const auto* Pin = BB.FindPin("SceneColorHDR");
+        check(Pin != nullptr && Pin->Texture == TexH && Pin->InspectMode == 4u);
+        check(BB.GetPublishedPins().size() == 1);
+        UNICORN_LOG(LogRDG, Display, "[PASS] FRDGBlackboard 类型安全存储与引脚发布测试");
+    }
+
+    // 7. Test FRDGBuilder::CaptureCompiledGraph() live DAG snapshot
+    {
+        FRDGBuilder Builder(/*Pool=*/nullptr, /*bEnableTimestamps=*/false);
+        FRHITextureDesc TexDesc{ 64, 64, 1, 1, EPixelFormat::R8G8B8A8_UNORM, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled, "Tex" };
+        FRDGTextureHandle A = Builder.CreateTexture("TexA", TexDesc);
+        FRDGTextureHandle B = Builder.CreateTexture("TexB", TexDesc);
+        FRDGTextureHandle Orphan = Builder.CreateTexture("TexOrphan", TexDesc);
+        Builder.QueueTextureExtraction(B, ERHIAccess::Present);
+
+        Builder.AddPass("ProdA", {}, { { A, ERHIAccess::RTV } }, [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("DeadX", {}, { { Orphan, ERHIAccess::RTV } }, [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("ConsB", { { A, ERHIAccess::SRVGraphics } }, { { B, ERHIAccess::RTV } }, [](FRDGPassExecuteContext&) {});
+        Builder.Compile();
+
+        const FRDGCompiledGraphSnapshot Snap = Builder.CaptureCompiledGraph(42);
+        check(Snap.FrameIndex == 42);
+        check(Snap.ActivePassCount == 2);
+        check(Snap.CulledPassCount == 1);
+        check(Snap.Passes.size() == 3);
+        check(!Snap.Passes[0].bCulled && Snap.Passes[0].WriteResources.size() == 1 && Snap.Passes[0].WriteResources[0] == "TexA");
+        check(Snap.Passes[1].bCulled);
+        check(!Snap.Passes[2].bCulled && Snap.Passes[2].DependsOnPasses.size() == 1 && Snap.Passes[2].DependsOnPasses[0] == 0);
+        check(Snap.Passes[2].ReadResources.size() == 1 && Snap.Passes[2].ReadResources[0] == "TexA");
+        check(Snap.Passes[2].WriteResources.size() == 1 && Snap.Passes[2].WriteResources[0] == "TexB");
+        UNICORN_LOG(LogRDG, Display, "[PASS] FRDGBuilder::CaptureCompiledGraph() 实时 DAG 快照测试");
     }
 
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");

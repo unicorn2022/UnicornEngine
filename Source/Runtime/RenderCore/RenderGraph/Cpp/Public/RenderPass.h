@@ -78,6 +78,7 @@ public:
     virtual ~FRenderPass() = default;
     virtual const FRenderPassDesc& GetDesc() const = 0;
     virtual FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const = 0;
+    virtual void ResetHistoryResources() {}
     virtual void OnDrawInspectorUI() {}
 };
 

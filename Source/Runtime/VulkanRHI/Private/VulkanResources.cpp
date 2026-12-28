@@ -1,0 +1,525 @@
+#include "VulkanInternal.h"
+
+// ============================================================================
+// Resource Destructors
+// ============================================================================
+FVulkanBuffer::~FVulkanBuffer()
+{
+    if (GDynamicRHI && Buffer != VK_NULL_HANDLE)
+    {
+        auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
+        VkBuffer B = Buffer;
+        VmaAllocation A = Allocation;
+        VmaAllocator Alloc = Allocator;
+        uint32 Slot = BindlessIndex;
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Alloc, B, A, Slot]() {
+            if (Alloc && B != VK_NULL_HANDLE)
+            {
+                vmaDestroyBuffer(Alloc, B, A);
+            }
+            if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
+            {
+                VkRHI->FreeBindlessStorageBufferSlot(Slot);
+            }
+        });
+    }
+}
+
+void FVulkanBuffer::UpdateData(const void* Data, uint64 InSizeBytes, uint64 Offset)
+{
+    if (!Data || InSizeBytes == 0)
+    {
+        return;
+    }
+    if (!MappedPtr)
+    {
+        UNICORN_LOG(LogVulkanRHI, Error, "FVulkanBuffer::UpdateData 失败：缓冲 [%s] 未映射 (缺少 EBufferUsageFlags::CpuVisible)", DebugName.c_str());
+        return;
+    }
+    checkf(Offset + InSizeBytes <= SizeBytes, "FVulkanBuffer::UpdateData overflow (%llu + %llu > %llu)",
+        static_cast<unsigned long long>(Offset),
+        static_cast<unsigned long long>(InSizeBytes),
+        static_cast<unsigned long long>(SizeBytes));
+    std::memcpy(static_cast<uint8*>(MappedPtr) + Offset, Data, static_cast<size_t>(InSizeBytes));
+    if (Allocator && Allocation)
+    {
+        vmaFlushAllocation(Allocator, Allocation, Offset, InSizeBytes);
+    }
+}
+
+FVulkanTexture::~FVulkanTexture()
+{
+    if (GDynamicRHI && (ImageView != VK_NULL_HANDLE || !MipImageViews.empty() || (bOwnsImage && Image != VK_NULL_HANDLE)))
+    {
+        auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
+        VkDevice Dev = VkRHI->Device;
+        VkImageView View = ImageView;
+        TArray<VkImageView> MipViews = std::move(MipImageViews);
+        VkImage Img = bOwnsImage ? Image : VK_NULL_HANDLE;
+        VmaAllocation Alloc = Allocation;
+        VmaAllocator VmaAlloc = Allocator;
+        uint32 TexSlot = BindlessIndex;
+        TArray<uint32> UavSlots = std::move(MipBindlessUAVIndices);
+        uint32 FallbackUavSlot = UavSlots.empty() ? BindlessUAVIndex : UINT32_MAX;
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Dev, View, MipViews, Img, Alloc, VmaAlloc, TexSlot, UavSlots, FallbackUavSlot]() {
+            if (Dev != VK_NULL_HANDLE)
+            {
+                for (VkImageView MV : MipViews)
+                {
+                    if (MV != VK_NULL_HANDLE)
+                    {
+                        vkDestroyImageView(Dev, MV, nullptr);
+                    }
+                }
+                if (View != VK_NULL_HANDLE)
+                {
+                    vkDestroyImageView(Dev, View, nullptr);
+                }
+            }
+            if (Img != VK_NULL_HANDLE && VmaAlloc != VK_NULL_HANDLE)
+            {
+                vmaDestroyImage(VmaAlloc, Img, Alloc);
+            }
+            if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
+            {
+                VkRHI->FreeBindlessTextureSlot(TexSlot);
+                for (uint32 UavSlot : UavSlots)
+                {
+                    VkRHI->FreeBindlessStorageImageSlot(UavSlot);
+                }
+                if (FallbackUavSlot != UINT32_MAX)
+                {
+                    VkRHI->FreeBindlessStorageImageSlot(FallbackUavSlot);
+                }
+            }
+        });
+    }
+}
+
+FVulkanSampler::~FVulkanSampler()
+{
+    if (GDynamicRHI && Sampler != VK_NULL_HANDLE)
+    {
+        auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
+        VkDevice Dev = Device;
+        VkSampler S = Sampler;
+        uint32 Slot = BindlessIndex;
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Dev, S, Slot]() {
+            if (Dev != VK_NULL_HANDLE && S != VK_NULL_HANDLE)
+            {
+                vkDestroySampler(Dev, S, nullptr);
+            }
+            if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
+            {
+                VkRHI->FreeBindlessSamplerSlot(Slot);
+            }
+        });
+    }
+}
+
+FVulkanShader::~FVulkanShader()
+{
+    if (Module != VK_NULL_HANDLE && Device != VK_NULL_HANDLE)
+    {
+        vkDestroyShaderModule(Device, Module, nullptr);
+    }
+}
+
+// ============================================================================
+// Resource Creation & Readback
+// ============================================================================
+FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData)
+{
+    VkBufferUsageFlags Usage = 0;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::VertexBuffer))        Usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndexBuffer))         Usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::UniformBuffer))       Usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))       Usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndirectBuffer))      Usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferSrc))         Usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferDst))         Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress)) Usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))       Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (InitialData)                                                         Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+
+    const bool bCpuVisible = EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::CpuVisible);
+
+    VkBufferCreateInfo BufInfo{};
+    BufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    BufInfo.size = Desc.SizeBytes;
+    BufInfo.usage = Usage;
+    BufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VmaAllocationCreateInfo VmaInfo{};
+    VmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
+    if (bCpuVisible)
+    {
+        VmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    }
+
+    auto Out = std::make_shared<FVulkanBuffer>();
+    Out->Allocator = Allocator;
+    Out->SizeBytes = Desc.SizeBytes;
+    Out->DebugName = Desc.DebugName;
+
+    VmaAllocationInfo ResultInfo{};
+    check(vmaCreateBuffer(Allocator, &BufInfo, &VmaInfo, &Out->Buffer, &Out->Allocation, &ResultInfo) == VK_SUCCESS);
+    Out->MappedPtr = ResultInfo.pMappedData;
+
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress))
+    {
+        VkBufferDeviceAddressInfo AddrInfo{};
+        AddrInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        AddrInfo.buffer = Out->Buffer;
+        Out->DeviceAddress = vkGetBufferDeviceAddress(Device, &AddrInfo);
+    }
+
+    SetObjectDebugName(reinterpret_cast<uint64>(Out->Buffer), VK_OBJECT_TYPE_BUFFER, Desc.DebugName);
+
+    if (InitialData)
+    {
+        if (bCpuVisible && Out->MappedPtr)
+        {
+            std::memcpy(Out->MappedPtr, InitialData, static_cast<size_t>(Desc.SizeBytes));
+        }
+        else
+        {
+            FRHIBufferDesc StagingDesc{ Desc.SizeBytes, 0, EBufferUsageFlags::TransferSrc | EBufferUsageFlags::CpuVisible, "TempStaging" };
+            auto Staging = std::static_pointer_cast<FVulkanBuffer>(CreateBuffer(StagingDesc, InitialData));
+            ImmediateSubmit([&](VkCommandBuffer Cmd) {
+                VkBufferCopy Copy{};
+                Copy.size = Desc.SizeBytes;
+                vkCmdCopyBuffer(Cmd, Staging->Buffer, Out->Buffer, 1, &Copy);
+            });
+        }
+    }
+
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))
+    {
+        Out->BindlessIndex = AllocateBindlessStorageBufferSlot();
+        UpdateBindlessStorageBuffer(Out->BindlessIndex, Out->Buffer, Desc.SizeBytes);
+    }
+
+    return Out;
+}
+
+FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, const void* InitialData, uint64 DataSizeBytes)
+{
+    const VkFormat VkFmt = ToVkFormat(Desc.Format);
+    const bool bDepth = VulkanInternal::IsDepthFormat(Desc.Format);
+
+    VkImageUsageFlags Usage = 0;
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::Sampled))      Usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::RenderTarget)) Usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::DepthStencil)) Usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::Storage))      Usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::TransferSrc))  Usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::TransferDst))  Usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (InitialData)                                                   Usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+
+    uint32 ActualMips = Desc.MipLevels;
+    const bool bGenerateMips = (InitialData && DataSizeBytes > 0 && Desc.MipLevels > 1 && !bDepth);
+    if (bGenerateMips)
+    {
+        VkFormatProperties FmtProps{};
+        vkGetPhysicalDeviceFormatProperties(PhysicalDevice, VkFmt, &FmtProps);
+        const VkFormatFeatureFlags Required =
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+            VK_FORMAT_FEATURE_BLIT_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        if ((FmtProps.optimalTilingFeatures & Required) == Required)
+        {
+            Usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        }
+        else
+        {
+            ActualMips = 1;
+        }
+    }
+
+    VkImageCreateInfo ImgInfo{};
+    ImgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ImgInfo.imageType = VK_IMAGE_TYPE_2D;
+    ImgInfo.format = VkFmt;
+    ImgInfo.extent = { Desc.Width, Desc.Height, 1 };
+    ImgInfo.mipLevels = ActualMips;
+    ImgInfo.arrayLayers = 1;
+    ImgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    ImgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ImgInfo.usage = Usage;
+    ImgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ImgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VmaAllocationCreateInfo VmaInfo{};
+    VmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
+
+    auto Out = std::make_shared<FVulkanTexture>();
+    Out->Allocator = Allocator;
+    Out->Desc = Desc;
+    Out->Desc.MipLevels = ActualMips;
+    Out->bOwnsImage = true;
+
+    check(vmaCreateImage(Allocator, &ImgInfo, &VmaInfo, &Out->Image, &Out->Allocation, nullptr) == VK_SUCCESS);
+
+    VkImageViewCreateInfo ViewInfo{};
+    ViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ViewInfo.image = Out->Image;
+    ViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ViewInfo.format = VkFmt;
+    ViewInfo.subresourceRange = {
+        bDepth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
+        0, ActualMips, 0, 1
+    };
+    check(vkCreateImageView(Device, &ViewInfo, nullptr, &Out->ImageView) == VK_SUCCESS);
+
+    SetObjectDebugName(reinterpret_cast<uint64>(Out->Image), VK_OBJECT_TYPE_IMAGE, Desc.DebugName);
+
+    if (InitialData && DataSizeBytes > 0)
+    {
+        FRHIBufferDesc StagingDesc{ DataSizeBytes, 0, EBufferUsageFlags::TransferSrc | EBufferUsageFlags::CpuVisible, "TempTexStaging" };
+        auto Staging = std::static_pointer_cast<FVulkanBuffer>(CreateBuffer(StagingDesc, InitialData));
+
+        ImmediateSubmit([&](VkCommandBuffer Cmd) {
+            VkImageMemoryBarrier2 ToDst{};
+            ToDst.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            ToDst.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+            ToDst.srcAccessMask = 0;
+            ToDst.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            ToDst.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ToDst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ToDst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            ToDst.image = Out->Image;
+            ToDst.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, ActualMips, 0, 1 };
+
+            VkDependencyInfo Dep{};
+            Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            Dep.imageMemoryBarrierCount = 1;
+            Dep.pImageMemoryBarriers = &ToDst;
+            vkCmdPipelineBarrier2(Cmd, &Dep);
+
+            VkBufferImageCopy Region{};
+            Region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+            Region.imageExtent = { Desc.Width, Desc.Height, 1 };
+            vkCmdCopyBufferToImage(Cmd, Staging->Buffer, Out->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &Region);
+
+            int32 MipW = static_cast<int32>(Desc.Width);
+            int32 MipH = static_cast<int32>(Desc.Height);
+            for (uint32 i = 1; i < ActualMips; ++i)
+            {
+                const int32 NextW = std::max(1, MipW / 2);
+                const int32 NextH = std::max(1, MipH / 2);
+
+                VkImageMemoryBarrier2 ToSrc{};
+                ToSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                ToSrc.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                ToSrc.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                ToSrc.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                ToSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                ToSrc.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                ToSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                ToSrc.image = Out->Image;
+                ToSrc.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, 1 };
+                Dep.pImageMemoryBarriers = &ToSrc;
+                vkCmdPipelineBarrier2(Cmd, &Dep);
+
+                VkImageBlit Blit{};
+                Blit.srcOffsets[0] = { 0, 0, 0 };
+                Blit.srcOffsets[1] = { MipW, MipH, 1 };
+                Blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 0, 1 };
+                Blit.dstOffsets[0] = { 0, 0, 0 };
+                Blit.dstOffsets[1] = { NextW, NextH, 1 };
+                Blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, i, 0, 1 };
+                vkCmdBlitImage(Cmd,
+                    Out->Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    Out->Image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    1, &Blit, VK_FILTER_LINEAR);
+
+                VkImageMemoryBarrier2 PrevToRead{};
+                PrevToRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                PrevToRead.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                PrevToRead.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                PrevToRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+                PrevToRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+                PrevToRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+                PrevToRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                PrevToRead.image = Out->Image;
+                PrevToRead.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, i - 1, 1, 0, 1 };
+                Dep.pImageMemoryBarriers = &PrevToRead;
+                vkCmdPipelineBarrier2(Cmd, &Dep);
+
+                MipW = NextW;
+                MipH = NextH;
+            }
+
+            VkImageMemoryBarrier2 ToRead{};
+            ToRead.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            ToRead.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            ToRead.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ToRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            ToRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            ToRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+            ToRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            ToRead.image = Out->Image;
+            ToRead.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, ActualMips - 1, 1, 0, 1 };
+
+            Dep.pImageMemoryBarriers = &ToRead;
+            vkCmdPipelineBarrier2(Cmd, &Dep);
+        });
+        Out->CurrentLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    }
+
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::Sampled))
+    {
+        Out->BindlessIndex = AllocateBindlessTextureSlot();
+        UpdateBindlessTexture(Out->BindlessIndex, Out->ImageView, bDepth);
+    }
+
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::Storage) && !bDepth)
+    {
+        Out->MipImageViews.resize(Desc.MipLevels, VK_NULL_HANDLE);
+        Out->MipBindlessUAVIndices.resize(Desc.MipLevels, UINT32_MAX);
+        for (uint32 Mip = 0; Mip < Desc.MipLevels; ++Mip)
+        {
+            VkImageViewCreateInfo MipViewInfo{};
+            MipViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            MipViewInfo.image = Out->Image;
+            MipViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            MipViewInfo.format = VkFmt;
+            MipViewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, Mip, 1, 0, 1 };
+            check(vkCreateImageView(Device, &MipViewInfo, nullptr, &Out->MipImageViews[Mip]) == VK_SUCCESS);
+
+            const uint32 UavSlot = AllocateBindlessStorageImageSlot();
+            UpdateBindlessStorageImage(UavSlot, Out->MipImageViews[Mip]);
+            Out->MipBindlessUAVIndices[Mip] = UavSlot;
+        }
+        Out->BindlessUAVIndex = Out->MipBindlessUAVIndices[0];
+    }
+
+    return Out;
+}
+
+bool FVulkanDynamicRHI::ReadbackTexture2D(const FRHITextureRef& Texture, TArray<uint8>& OutRGBA8, ERHIAccess CurrentAccess)
+{
+    if (!Texture) return false;
+    auto VkTex = std::static_pointer_cast<FVulkanTexture>(Texture);
+    if (VkTex->Image == VK_NULL_HANDLE) return false;
+
+    const uint32 W = VkTex->Desc.Width;
+    const uint32 H = VkTex->Desc.Height;
+    const EPixelFormat Fmt = VkTex->Desc.Format;
+    if (W == 0 || H == 0) return false;
+    if (Fmt != EPixelFormat::R8G8B8A8_SRGB && Fmt != EPixelFormat::R8G8B8A8_UNORM && Fmt != EPixelFormat::B8G8R8A8_SRGB)
+    {
+        UNICORN_LOG(LogVulkanRHI, Error, "ReadbackTexture2D 不支持的像素格式: %d", static_cast<int>(Fmt));
+        return false;
+    }
+
+    const uint64 ByteSize = static_cast<uint64>(W) * static_cast<uint64>(H) * 4ull;
+    FRHIBufferDesc ReadbackDesc{ ByteSize, 0, EBufferUsageFlags::TransferDst | EBufferUsageFlags::CpuVisible, "TempTexReadback" };
+    auto Staging = std::static_pointer_cast<FVulkanBuffer>(CreateBuffer(ReadbackDesc, nullptr));
+    if (!Staging || !Staging->MappedPtr) return false;
+
+    const VkImageLayout OldLayout = (CurrentAccess == ERHIAccess::Present)
+        ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+        : (CurrentAccess == ERHIAccess::RTV ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    ImmediateSubmit([&](VkCommandBuffer Cmd) {
+        VkImageMemoryBarrier2 ToSrc{};
+        ToSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ToSrc.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ToSrc.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+        ToSrc.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        ToSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        ToSrc.oldLayout = OldLayout;
+        ToSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        ToSrc.image = VkTex->Image;
+        ToSrc.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+        VkDependencyInfo Dep{};
+        Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        Dep.imageMemoryBarrierCount = 1;
+        Dep.pImageMemoryBarriers = &ToSrc;
+        vkCmdPipelineBarrier2(Cmd, &Dep);
+
+        VkBufferImageCopy Region{};
+        Region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        Region.imageExtent = { W, H, 1 };
+        vkCmdCopyImageToBuffer(Cmd, VkTex->Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Staging->Buffer, 1, &Region);
+
+        VkImageMemoryBarrier2 Restore{};
+        Restore.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        Restore.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        Restore.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        Restore.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        Restore.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        Restore.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        Restore.newLayout = OldLayout;
+        Restore.image = VkTex->Image;
+        Restore.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+        Dep.pImageMemoryBarriers = &Restore;
+        vkCmdPipelineBarrier2(Cmd, &Dep);
+    });
+
+    OutRGBA8.resize(static_cast<size_t>(ByteSize));
+    std::memcpy(OutRGBA8.data(), Staging->MappedPtr, static_cast<size_t>(ByteSize));
+    if (Fmt == EPixelFormat::B8G8R8A8_SRGB)
+    {
+        const size_t Pixels = static_cast<size_t>(W) * static_cast<size_t>(H);
+        for (size_t i = 0; i < Pixels; ++i)
+        {
+            std::swap(OutRGBA8[i * 4 + 0], OutRGBA8[i * 4 + 2]);
+        }
+    }
+    return true;
+}
+
+FRHISamplerRef FVulkanDynamicRHI::CreateSampler(const FRHISamplerDesc& Desc)
+{
+    VkSamplerCreateInfo Info{};
+    Info.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    const VkFilter F = (Desc.Filter == ESamplerFilter::Nearest) ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+    const VkSamplerAddressMode M = (Desc.AddressMode == ESamplerAddressMode::ClampToEdge)
+        ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE : VK_SAMPLER_ADDRESS_MODE_REPEAT;
+
+    Info.magFilter = F;
+    Info.minFilter = F;
+    Info.mipmapMode = (Desc.Filter == ESamplerFilter::Nearest) ? VK_SAMPLER_MIPMAP_MODE_NEAREST : VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    Info.addressModeU = M;
+    Info.addressModeV = M;
+    Info.addressModeW = M;
+    Info.anisotropyEnable = Desc.MaxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
+    Info.maxAnisotropy = std::clamp(Desc.MaxAnisotropy, 1.0f, 16.0f);
+    Info.maxLod = VK_LOD_CLAMP_NONE;
+
+    auto Out = std::make_shared<FVulkanSampler>();
+    Out->Device = Device;
+    Out->DebugName = "Sampler";
+    check(vkCreateSampler(Device, &Info, nullptr, &Out->Sampler) == VK_SUCCESS);
+
+    Out->BindlessIndex = AllocateBindlessSamplerSlot();
+    UpdateBindlessSampler(Out->BindlessIndex, Out->Sampler);
+    return Out;
+}
+
+FRHIShaderRef FVulkanDynamicRHI::CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName)
+{
+    VkShaderModuleCreateInfo Info{};
+    Info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    Info.codeSize = SpirvBytes.size();
+    Info.pCode = reinterpret_cast<const uint32*>(SpirvBytes.data());
+
+    auto Out = std::make_shared<FVulkanShader>();
+    Out->Device = Device;
+    Out->Frequency = Frequency;
+    Out->EntryPoint = FString(EntryPoint);
+    Out->DebugName = FString(DebugName);
+
+    if (vkCreateShaderModule(Device, &Info, nullptr, &Out->Module) != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogVulkanRHI, Error, "vkCreateShaderModule 失败: %s", Out->DebugName.c_str());
+        return nullptr;
+    }
+    SetObjectDebugName(reinterpret_cast<uint64>(Out->Module), VK_OBJECT_TYPE_SHADER_MODULE, Out->DebugName);
+    return Out;
+}

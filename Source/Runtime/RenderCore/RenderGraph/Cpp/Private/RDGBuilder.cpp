@@ -667,3 +667,67 @@ bool FRDGBuilder::DoesPassDependOn(const FString& PassName, const FString& Depen
     const auto& Deps = Passes[static_cast<size_t>(TargetIdx)].DependsOnPasses;
     return std::find(Deps.begin(), Deps.end(), static_cast<uint32>(DepIdx)) != Deps.end();
 }
+
+FRDGCompiledGraphSnapshot FRDGBuilder::CaptureCompiledGraph(uint64 FrameIndex) const
+{
+    FRDGCompiledGraphSnapshot Snap;
+    Snap.FrameIndex = FrameIndex;
+    Snap.CulledPassCount = CulledPassCount;
+    Snap.PeakTransientBytes = GetPeakTransientBytes();
+    Snap.Passes.reserve(Passes.size());
+
+    auto AppendUnique = [](TArray<FString>& List, const FString& Name)
+    {
+        if (!Name.empty() && std::find(List.begin(), List.end(), Name) == List.end())
+        {
+            List.push_back(Name);
+        }
+    };
+
+    for (uint32 i = 0; i < Passes.size(); ++i)
+    {
+        const auto& P = Passes[i];
+        FRDGCompiledPassNode Node;
+        Node.PassIndex = i;
+        Node.Name = P.Name;
+        Node.bCulled = P.bCulled;
+        Node.DependsOnPasses = P.DependsOnPasses;
+
+        for (const auto& R : P.Reads)
+        {
+            if (R.Texture.IsValid() && R.Texture.Index < Textures.size())
+            {
+                AppendUnique(Node.ReadResources, Textures[R.Texture.Index].Name);
+            }
+        }
+        for (const auto& R : P.BufferReads)
+        {
+            if (R.Buffer.IsValid() && R.Buffer.Index < Buffers.size())
+            {
+                AppendUnique(Node.ReadResources, Buffers[R.Buffer.Index].Name);
+            }
+        }
+        for (const auto& W : P.Writes)
+        {
+            if (W.Texture.IsValid() && W.Texture.Index < Textures.size())
+            {
+                AppendUnique(Node.WriteResources, Textures[W.Texture.Index].Name);
+            }
+        }
+        for (const auto& W : P.BufferWrites)
+        {
+            if (W.Buffer.IsValid() && W.Buffer.Index < Buffers.size())
+            {
+                AppendUnique(Node.WriteResources, Buffers[W.Buffer.Index].Name);
+            }
+        }
+
+        if (!Node.bCulled)
+        {
+            ++Snap.ActivePassCount;
+        }
+        Snap.Passes.push_back(std::move(Node));
+    }
+
+    return Snap;
+}
