@@ -52,6 +52,13 @@ struct FSkeletalAnimationClip
     TArray<FSkeletalAnimChannel> Channels;
 };
 
+struct FSkeletonLocalPose
+{
+    TArray<FVector> Positions;
+    TArray<FQuat> Rotations;
+    TArray<FVector> Scales;
+};
+
 struct FSkeletonData
 {
     static constexpr uint32 MaxGpuBones = 128;
@@ -69,6 +76,16 @@ struct FSkeletonData
     uint32 GetBoneCount() const { return static_cast<uint32>(Bones.size()); }
     uint32 GetClipCount() const { return static_cast<uint32>(Clips.size()); }
 
+    void EvaluateBindLocalPose(FSkeletonLocalPose& OutPose) const;
+    void EvaluateLocalPose(uint32 ClipIndex, float TimeSeconds, FSkeletonLocalPose& OutPose, bool bLoop = true) const;
+    static void BlendLocalPoses(const FSkeletonLocalPose& A, const FSkeletonLocalPose& B, float Alpha, FSkeletonLocalPose& OutPose);
+    void BuildSkinningMatrices(const FSkeletonLocalPose& LocalPose, TArray<FMatrix>& OutSkinningMatrices) const;
+
     void EvaluateBindPose(TArray<FMatrix>& OutSkinningMatrices) const;
     void EvaluatePose(uint32 ClipIndex, float TimeSeconds, TArray<FMatrix>& OutSkinningMatrices) const;
+    void EvaluateBlendedPose(
+        uint32 ClipA, float TimeA, bool bLoopA,
+        uint32 ClipB, float TimeB, bool bLoopB,
+        float BlendAlpha,
+        TArray<FMatrix>& OutSkinningMatrices) const;
 };

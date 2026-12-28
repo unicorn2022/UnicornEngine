@@ -31,6 +31,7 @@ struct FEngineInitParams
     bool bStartMaximized = false;
     bool bCameraSweep = false;
     bool bPlaySequence = false;
+    bool bPIEMode = false;
     uint32 PointShadowCount = 0;
 };
 

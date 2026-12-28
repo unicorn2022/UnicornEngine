@@ -390,7 +390,17 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         Cache->bHasPrevFrame = true;
 
         TArray<FMatrix> SkinMats;
-        Sk.Mesh->RenderData.Skeleton.EvaluatePose(Sk.ClipIndex, View.TimeSeconds * Sk.AnimSpeed, SkinMats);
+        if (Sk.PoseEval.bUseExplicitPose)
+        {
+            Sk.Mesh->RenderData.Skeleton.EvaluateBlendedPose(
+                Sk.PoseEval.ClipA, Sk.PoseEval.TimeA, Sk.PoseEval.bLoopA,
+                Sk.PoseEval.ClipB, Sk.PoseEval.TimeB, Sk.PoseEval.bLoopB,
+                Sk.PoseEval.BlendAlpha, SkinMats);
+        }
+        else
+        {
+            Sk.Mesh->RenderData.Skeleton.EvaluatePose(Sk.ClipIndex, View.TimeSeconds * Sk.AnimSpeed, SkinMats);
+        }
         if (SkinMats.size() > MaxBones) SkinMats.resize(MaxBones);
 
         FRHIBufferRef ActiveBoneBuf = Cache->BoneBuffers[Slot];
@@ -445,7 +455,10 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
     for (uint32 i = 0; i < InstanceCount; ++i)
     {
         const auto& Sk = ProcMeshes[i];
-        const float T = View.TimeSeconds * Sk.AnimSpeed;
+        const float T = Sk.PoseEval.bUseExplicitPose ? Sk.PoseEval.TimeA : (View.TimeSeconds * Sk.AnimSpeed);
+        const ESkeletalAnimClip ActiveClip = Sk.PoseEval.bUseExplicitPose
+            ? static_cast<ESkeletalAnimClip>(Sk.PoseEval.ClipA % 3u)
+            : Sk.AnimClip;
 
         float PelvisBob = 0.0f;
         float TorsoYaw = 0.0f, TorsoPitch = 0.0f;
@@ -453,7 +466,7 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         float LArmPitch = 0.0f, RArmPitch = 0.0f, RArmRoll = 0.0f;
         float LegPitch = 0.0f;
 
-        if (Sk.AnimClip == ESkeletalAnimClip::IdleBreathing)
+        if (ActiveClip == ESkeletalAnimClip::IdleBreathing)
         {
             PelvisBob = std::sin(T * 2.2f) * 2.5f;
             TorsoPitch = std::sin(T * 2.2f) * 2.5f;
@@ -461,7 +474,7 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
             LArmPitch = std::sin(T * 2.2f) * 5.0f;
             RArmPitch = -std::sin(T * 2.2f) * 5.0f;
         }
-        else if (Sk.AnimClip == ESkeletalAnimClip::WalkCycle)
+        else if (ActiveClip == ESkeletalAnimClip::WalkCycle)
         {
             PelvisBob = std::abs(std::sin(T * 4.5f)) * 4.0f;
             TorsoYaw = std::sin(T * 4.5f) * 8.0f;

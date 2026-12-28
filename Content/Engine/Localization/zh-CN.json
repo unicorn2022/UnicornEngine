@@ -117,5 +117,6 @@
   "RG_ViewStage": "阶段拓扑",
   "RG_ViewLiveDAG": "实时 RDG DAG",
   "RG_NoDAGSnapshot": "暂无已编译的 RDG DAG 快照，请等待渲染帧执行。",
-  "RG_CulledBadge": "已裁剪"
+  "RG_CulledBadge": "已裁剪",
+  "Panel_AnimStateMachine": "动画状态机"
 }

@@ -321,6 +321,7 @@ void UWorld::BuildDefaultSceneGraph()
     }
 
     // 4c. Auto-route imported skeletal mesh assets (zero C++ changes needed to play glTF/FBX animations)
+    FSceneNode* AutoSkelAssetNode = nullptr;
     if (PrimaryMesh && PrimaryMesh->HasSkeleton())
     {
         if (FSceneNode* SkAsset = CreateNode(PrimaryMesh->Name + " (骨骼资产)", ESceneNodeType::SkeletalMesh, RootEffectsFolderId))
@@ -328,7 +329,10 @@ void UWorld::BuildDefaultSceneGraph()
             SkAsset->SkelMesh = PrimaryMesh;
             SkAsset->SkelClipIndex = (PrimaryMesh->RenderData.Skeleton.GetClipCount() > 1) ? 1u : 0u;
             SkAsset->SkelAnimSpeed = 1.0f;
+            SkAsset->SkelAnimMode = ESkeletalAnimMode::Sequencer;
+            SkAsset->SkelStateMachine = FAnimStateMachine::CreateDefaultForSkeleton(PrimaryMesh->RenderData.Skeleton);
             SkAsset->bRemovable = true;
+            AutoSkelAssetNode = SkAsset;
         }
         for (const auto& N : Nodes)
         {
@@ -344,6 +348,33 @@ void UWorld::BuildDefaultSceneGraph()
     AnimationSequence.Duration = 10.0f;
     AnimationSequence.bLoop = true;
     AnimationSequence.bPlaying = true;
+    if (AutoSkelAssetNode && PrimaryMesh && PrimaryMesh->HasSkeleton())
+    {
+        const uint32 ClipCount = PrimaryMesh->RenderData.Skeleton.GetClipCount();
+        if (ClipCount > 0)
+        {
+            FSkeletalAnimTrack* SkTr = AnimationSequence.FindOrAddSkeletalTrack(AutoSkelAssetNode->Id, AutoSkelAssetNode->Name);
+            if (SkTr)
+            {
+                if (ClipCount >= 3)
+                {
+                    SkTr->AddSection({ 0.0f, 3.5f, 0u, 1.0f, true, 0.0f });
+                    SkTr->AddSection({ 3.0f, 6.8f, 1u, 1.0f, true, 0.0f });
+                    SkTr->AddSection({ 6.3f, 10.0f, 2u, 1.0f, true, 0.0f });
+                }
+                else if (ClipCount == 2)
+                {
+                    SkTr->AddSection({ 0.0f, 5.3f, 0u, 1.0f, true, 0.0f });
+                    SkTr->AddSection({ 4.7f, 10.0f, 1u, 1.0f, true, 0.0f });
+                }
+                else
+                {
+                    SkTr->AddSection({ 0.0f, 10.0f, 0u, 1.0f, true, 0.0f });
+                }
+            }
+            AnimationSequence.EvaluateAndApply(*this, 0.0f);
+        }
+    }
     const uint32 TotalLights = static_cast<uint32>(Scene.PointLights.size());
     for (uint32 i = 0; i < TotalLights; ++i)
     {
@@ -619,6 +650,11 @@ FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
     Copy->SkelRoughness = Src->SkelRoughness;
     Copy->SkelAnimSpeed = Src->SkelAnimSpeed;
     Copy->SkelAnimClip = Src->SkelAnimClip;
+    Copy->SkelMesh = Src->SkelMesh;
+    Copy->SkelClipIndex = Src->SkelClipIndex;
+    Copy->SkelAnimMode = Src->SkelAnimMode;
+    Copy->SkelStateMachine = Src->SkelStateMachine;
+    Copy->SkelStateMachine.ResetRuntime();
     Copy->VegBaseColor = Src->VegBaseColor;
     Copy->VegTipColor = Src->VegTipColor;
     Copy->VegWindStrength = Src->VegWindStrength;
@@ -654,6 +690,7 @@ void UWorld::DeleteSubtreeRecursive(uint64 NodeId)
     }
     DetachFromParent(*Node);
     AnimationSequence.RemoveTrack(NodeId);
+    AnimationSequence.RemoveSkeletalTrack(NodeId);
     Nodes.erase(std::remove_if(Nodes.begin(), Nodes.end(),
         [NodeId](const TSharedPtr<FSceneNode>& P) { return !P || P->Id == NodeId; }), Nodes.end());
 }
@@ -988,6 +1025,7 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec, bool bAdvancePrevTransf
             Sk.AnimClip = N->SkelAnimClip;
             Sk.Mesh = N->SkelMesh;
             Sk.ClipIndex = N->SkelClipIndex;
+            Sk.PoseEval = N->SkelPoseEval;
             Scene.SkeletalMeshes.push_back(Sk);
         }
         else if (N->Type == ESceneNodeType::Vegetation && bActive)
@@ -1014,6 +1052,37 @@ void UWorld::Tick(float DeltaSec, float TimeSec)
     if (AnimationSequence.bPlaying)
     {
         AnimationSequence.AdvanceAndEvaluate(*this, DeltaSec);
+    }
+    for (const auto& N : Nodes)
+    {
+        if (!N || N->Type != ESceneNodeType::SkeletalMesh) continue;
+        if (N->SkelAnimMode == ESkeletalAnimMode::StateMachine)
+        {
+            if (N->SkelStateMachine.States.empty() && N->SkelMesh && N->SkelMesh->HasSkeleton())
+            {
+                N->SkelStateMachine = FAnimStateMachine::CreateDefaultForSkeleton(N->SkelMesh->RenderData.Skeleton);
+            }
+            N->SkelStateMachine.Tick(DeltaSec, N->SkelPoseEval);
+        }
+        else if (N->SkelAnimMode == ESkeletalAnimMode::Sequencer)
+        {
+            const FSkeletalAnimTrack* SkTr = AnimationSequence.FindSkeletalTrack(N->Id);
+            if (SkTr && SkTr->bEnabled && !SkTr->Sections.empty())
+            {
+                if (!AnimationSequence.bPlaying)
+                {
+                    SkTr->Evaluate(AnimationSequence.CurrentTime, N->SkelPoseEval);
+                }
+            }
+            else
+            {
+                N->SkelPoseEval.bUseExplicitPose = false;
+            }
+        }
+        else
+        {
+            N->SkelPoseEval.bUseExplicitPose = false;
+        }
     }
     UpdateSceneGraphAndSyncScene(TimeSec);
 }
@@ -1127,12 +1196,14 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->UserEffectCounter = UserEffectCounter;
     Copy->AnimationSequence = AnimationSequence;
     Copy->AnimationSequence.CurrentTime = 0.0f;
-    Copy->AnimationSequence.bPlaying = !Copy->AnimationSequence.Tracks.empty();
+    Copy->AnimationSequence.bPlaying = Copy->AnimationSequence.HasAnyTracks();
     Copy->Nodes.reserve(Nodes.size());
     for (const auto& N : Nodes)
     {
         if (!N) continue;
-        Copy->Nodes.push_back(std::make_shared<FSceneNode>(*N));
+        auto NC = std::make_shared<FSceneNode>(*N);
+        NC->SkelStateMachine.ResetRuntime();
+        Copy->Nodes.push_back(std::move(NC));
     }
     Copy->Scene.DirectionalLight = Scene.DirectionalLight;
     Copy->Scene.PointLights = Scene.PointLights;

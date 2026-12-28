@@ -84,6 +84,71 @@ namespace
         }
         return 60.0f;
     }
+
+    ImU32 SkelSectionColor(uint32 ClipIndex, bool bSelected, bool bEnabled)
+    {
+        if (!bEnabled) return IM_COL32(76, 82, 92, 180);
+        static const ImU32 Palette[6] = {
+            IM_COL32(52, 134, 178, 225),
+            IM_COL32(62, 156, 108, 225),
+            IM_COL32(182, 118, 52, 225),
+            IM_COL32(138, 96, 186, 225),
+            IM_COL32(178, 86, 112, 225),
+            IM_COL32(92, 148, 170, 225)
+        };
+        const ImU32 Base = Palette[ClipIndex % 6];
+        if (!bSelected) return Base;
+        return IM_COL32(
+            std::min(255u, ((Base >> IM_COL32_R_SHIFT) & 0xFFu) + 38u),
+            std::min(255u, ((Base >> IM_COL32_G_SHIFT) & 0xFFu) + 38u),
+            std::min(255u, ((Base >> IM_COL32_B_SHIFT) & 0xFFu) + 38u),
+            248);
+    }
+
+    FString ResolveSkelClipName(const FSceneNode* Node, uint32 ClipIndex)
+    {
+        if (Node && Node->SkelMesh && Node->SkelMesh->HasSkeleton())
+        {
+            const auto& Clips = Node->SkelMesh->RenderData.Skeleton.Clips;
+            if (ClipIndex < Clips.size() && !Clips[ClipIndex].Name.empty())
+            {
+                return Clips[ClipIndex].Name;
+            }
+        }
+        return "Clip #" + std::to_string(ClipIndex);
+    }
+
+    uint32 GetSkelClipCount(const FSceneNode* Node)
+    {
+        if (Node && Node->SkelMesh && Node->SkelMesh->HasSkeleton())
+        {
+            return std::max<uint32>(1u, Node->SkelMesh->RenderData.Skeleton.GetClipCount());
+        }
+        return 3u;
+    }
+
+    void PopulateDefaultSkelSections(FSkeletalAnimTrack& Tr, const FSceneNode* Node, float SeqDuration)
+    {
+        const uint32 ClipCount = GetSkelClipCount(Node);
+        if (ClipCount >= 3)
+        {
+            Tr.AddSection({ 0.0f, std::min(SeqDuration, 3.5f), 0u, 1.0f, true, 0.0f });
+            if (SeqDuration > 3.2f)
+                Tr.AddSection({ 3.0f, std::min(SeqDuration, 6.8f), 1u, 1.0f, true, 0.0f });
+            if (SeqDuration > 6.5f)
+                Tr.AddSection({ 6.3f, SeqDuration, 2u, 1.0f, true, 0.0f });
+        }
+        else if (ClipCount == 2)
+        {
+            const float Mid = SeqDuration * 0.5f;
+            Tr.AddSection({ 0.0f, std::min(SeqDuration, Mid + 0.3f), 0u, 1.0f, true, 0.0f });
+            Tr.AddSection({ std::max(0.0f, Mid - 0.3f), SeqDuration, 1u, 1.0f, true, 0.0f });
+        }
+        else
+        {
+            Tr.AddSection({ 0.0f, SeqDuration, 0u, 1.0f, true, 0.0f });
+        }
+    }
 }
 
 FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelectedNodeId, float DeltaSec)
@@ -171,10 +236,27 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
     {
         if (FSceneNode* SelNode = World.FindNode(InOutSelectedNodeId))
         {
-            if (SelNode->Type != ESceneNodeType::PostProcessAndGI && SelNode->Type != ESceneNodeType::SkyAtmosphere)
+            if (SelNode->Type == ESceneNodeType::SkeletalMesh && !Seq.FindSkeletalTrack(SelNode->Id))
+            {
+                FSkeletalAnimTrack* SkTr = Seq.FindOrAddSkeletalTrack(SelNode->Id, SelNode->Name);
+                SelNode->SkelAnimMode = ESkeletalAnimMode::Sequencer;
+                SelectedSkelTrackNodeId = SelNode->Id;
+                SelectedTrackNodeId = 0;
+                SelectedKeyIndex = -1;
+                if (SkTr && SkTr->Sections.empty())
+                {
+                    PopulateDefaultSkelSections(*SkTr, SelNode, Seq.Duration);
+                    SelectedSectionIndex = 0;
+                    Res.bSequenceModifiedOrScrubbed = true;
+                }
+                ShowToast("已添加骨骼动画轨道: " + SelNode->Name);
+            }
+            else if (SelNode->Type != ESceneNodeType::PostProcessAndGI && SelNode->Type != ESceneNodeType::SkyAtmosphere)
             {
                 FTransformTrack* Tr = Seq.FindOrAddTrack(SelNode->Id, SelNode->Name);
                 SelectedTrackNodeId = SelNode->Id;
+                SelectedSkelTrackNodeId = 0;
+                SelectedSectionIndex = -1;
                 if (Tr && Tr->Keyframes.empty())
                 {
                     SelectedKeyIndex = Tr->AddOrUpdateKeyframe(Seq.CurrentTime, SelNode->Transform, EKeyInterpMode::SmoothStep);
@@ -186,6 +268,40 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
             {
                 ShowToast("提示: 该全局节点不支持 Transform 轨道");
             }
+        }
+    }
+
+    ImGui::SameLine();
+    if (ImGui::SmallButton("+ 添加骨骼轨道"))
+    {
+        FSceneNode* SkNode = World.FindNode(InOutSelectedNodeId);
+        if (!SkNode || SkNode->Type != ESceneNodeType::SkeletalMesh)
+        {
+            SkNode = nullptr;
+            for (const auto& N : World.Nodes)
+            {
+                if (N && N->Type == ESceneNodeType::SkeletalMesh) { SkNode = N.get(); break; }
+            }
+        }
+        if (SkNode)
+        {
+            FSkeletalAnimTrack* SkTr = Seq.FindOrAddSkeletalTrack(SkNode->Id, SkNode->Name);
+            SkNode->SkelAnimMode = ESkeletalAnimMode::Sequencer;
+            InOutSelectedNodeId = SkNode->Id;
+            SelectedSkelTrackNodeId = SkNode->Id;
+            SelectedTrackNodeId = 0;
+            SelectedKeyIndex = -1;
+            if (SkTr && SkTr->Sections.empty())
+            {
+                PopulateDefaultSkelSections(*SkTr, SkNode, Seq.Duration);
+                SelectedSectionIndex = 0;
+            }
+            Res.bSequenceModifiedOrScrubbed = true;
+            ShowToast("已绑定骨骼轨道: " + SkNode->Name);
+        }
+        else
+        {
+            ShowToast("当前场景无骨骼网格节点");
         }
     }
 
@@ -233,7 +349,7 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
         ImGui::TextColored(ImVec4(0.38f, 0.90f, 0.72f, 1.0f), "| %s", StatusToast.c_str());
     }
     ImGui::SameLine();
-    ImGui::TextDisabled("| 轨道: %zu", Seq.Tracks.size());
+    ImGui::TextDisabled("| 轨道: %zu (骨骼: %zu)", Seq.Tracks.size(), Seq.SkeletalTracks.size());
 
     ImGui::Separator();
 
@@ -248,11 +364,20 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
         }
         return false;
     }();
-    const float InspectorH = bHasSelectedKey ? 62.0f : 0.0f;
+    const bool bHasSelectedSection = [&]()
+    {
+        if (const FSkeletalAnimTrack* T = Seq.FindSkeletalTrack(SelectedSkelTrackNodeId))
+        {
+            return SelectedSectionIndex >= 0 && static_cast<size_t>(SelectedSectionIndex) < T->Sections.size();
+        }
+        return false;
+    }();
+    const float InspectorH = (bHasSelectedKey || bHasSelectedSection) ? 62.0f : 0.0f;
     const float AvailH = std::max(80.0f, ImGui::GetContentRegionAvail().y - InspectorH);
     const float LeftColW = 240.0f;
     const float RulerH = 26.0f;
     const float RowH = 28.0f;
+    const float SkelRowH = 34.0f;
     const float SafeDuration = std::max(0.1f, Seq.Duration);
 
     ImGui::BeginChild("##SeqScrollArea", ImVec2(0.0f, AvailH), false, ImGuiWindowFlags_HorizontalScrollbar);
@@ -261,7 +386,9 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
     const float TotalW = std::max(460.0f, ImGui::GetContentRegionAvail().x);
     const float TimelineW = std::max(200.0f, TotalW - LeftColW - 12.0f);
     const float TimelineX = AreaOrigin.x + LeftColW + 6.0f;
-    const float ContentH = std::max(AvailH - 6.0f, RulerH + static_cast<float>(std::max<size_t>(1, Seq.Tracks.size())) * RowH + 8.0f);
+    const float TotalRowsH = static_cast<float>(Seq.SkeletalTracks.size()) * SkelRowH +
+                             static_cast<float>(Seq.Tracks.size()) * RowH;
+    const float ContentH = std::max(AvailH - 6.0f, RulerH + std::max(RowH, TotalRowsH) + 8.0f);
 
     ImDrawList* DL = ImGui::GetWindowDrawList();
     const ImVec2 MousePos = ImGui::GetIO().MousePos;
@@ -331,19 +458,181 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
         }
     }
 
-    // Track rows
+    // Track rows (Skeletal Animation Tracks first, then Transform Tracks)
     uint64 PendingRemoveTrackId = 0;
-    const float TracksStartY = AreaOrigin.y + RulerH;
+    uint64 PendingRemoveSkelTrackId = 0;
+    float CurY = AreaOrigin.y + RulerH;
 
-    if (Seq.Tracks.empty())
+    if (Seq.Tracks.empty() && Seq.SkeletalTracks.empty())
     {
         DL->AddRectFilled(
-            ImVec2(TimelineX, TracksStartY),
-            ImVec2(TimelineX + TimelineW, TracksStartY + RowH * 2.0f),
+            ImVec2(TimelineX, CurY),
+            ImVec2(TimelineX + TimelineW, CurY + RowH * 2.0f),
             IM_COL32(20, 23, 30, 200));
-        ImGui::SetCursorScreenPos(ImVec2(AreaOrigin.x + 10.0f, TracksStartY + 12.0f));
-        ImGui::TextDisabled("暂无动画轨道。请在上方点击“+ 添加选中节点轨道”或按 K 插入关键帧。");
+        ImGui::SetCursorScreenPos(ImVec2(AreaOrigin.x + 10.0f, CurY + 12.0f));
+        ImGui::TextDisabled("暂无动画轨道。请在上方点击“+ 添加选中节点轨道”/“+ 添加骨骼轨道”或按 K 插入关键帧。");
     }
+
+    // 2A. Skeletal Animation Clip Tracks
+    for (size_t sti = 0; sti < Seq.SkeletalTracks.size(); ++sti)
+    {
+        FSkeletalAnimTrack& SkTr = Seq.SkeletalTracks[sti];
+        FSceneNode* TargetNode = World.FindNode(SkTr.TargetNodeId);
+        if (TargetNode)
+        {
+            SkTr.CachedNodeName = TargetNode->Name;
+        }
+        const float RowY = CurY;
+        CurY += SkelRowH;
+
+        const bool bTrackSel = (SelectedSkelTrackNodeId == SkTr.TargetNodeId) ||
+                               (InOutSelectedNodeId != 0 && InOutSelectedNodeId == SkTr.TargetNodeId);
+        const ImU32 BgCol = bTrackSel ? IM_COL32(36, 56, 78, 255) : IM_COL32(28, 34, 44, 255);
+
+        DL->AddRectFilled(ImVec2(AreaOrigin.x, RowY), ImVec2(AreaOrigin.x + LeftColW, RowY + SkelRowH - 1.0f), BgCol);
+        ImGui::PushID(static_cast<int>(SkTr.TargetNodeId) + 90000);
+        ImGui::SetCursorScreenPos(ImVec2(AreaOrigin.x + 4.0f, RowY + 7.0f));
+        if (ImGui::Checkbox("##SkTrEn", &SkTr.bEnabled))
+        {
+            Res.bSequenceModifiedOrScrubbed = true;
+        }
+
+        ImGui::SameLine(0.0f, 4.0f);
+        char SkLabel[128]{};
+        std::snprintf(SkLabel, sizeof(SkLabel), "[骨] %s", SkTr.CachedNodeName.c_str());
+        if (ImGui::Selectable(SkLabel, bTrackSel, 0, ImVec2(LeftColW - 102.0f, SkelRowH - 14.0f)))
+        {
+            SelectedSkelTrackNodeId = SkTr.TargetNodeId;
+            SelectedTrackNodeId = 0;
+            SelectedKeyIndex = -1;
+            if (TargetNode) InOutSelectedNodeId = TargetNode->Id;
+        }
+
+        ImGui::SetCursorScreenPos(ImVec2(AreaOrigin.x + LeftColW - 68.0f, RowY + 7.0f));
+        if (ImGui::SmallButton("+片段"))
+        {
+            FSkeletalAnimSection NewSec;
+            NewSec.StartTime = std::clamp(Seq.CurrentTime, 0.0f, std::max(0.0f, SafeDuration - 0.5f));
+            NewSec.EndTime = std::min(SafeDuration, NewSec.StartTime + 3.0f);
+            NewSec.ClipIndex = static_cast<uint32>(SkTr.Sections.size()) % GetSkelClipCount(TargetNode);
+            SelectedSkelTrackNodeId = SkTr.TargetNodeId;
+            SelectedTrackNodeId = 0;
+            SelectedKeyIndex = -1;
+            SelectedSectionIndex = SkTr.AddSection(NewSec);
+            if (TargetNode) TargetNode->SkelAnimMode = ESkeletalAnimMode::Sequencer;
+            Res.bSequenceModifiedOrScrubbed = true;
+            ShowToast("已添加骨骼动画片段");
+        }
+        ImGui::SetCursorScreenPos(ImVec2(AreaOrigin.x + LeftColW - 24.0f, RowY + 7.0f));
+        if (ImGui::SmallButton("×"))
+        {
+            PendingRemoveSkelTrackId = SkTr.TargetNodeId;
+        }
+        ImGui::PopID();
+
+        // Lane background & grid
+        DL->AddRectFilled(
+            ImVec2(TimelineX, RowY),
+            ImVec2(TimelineX + TimelineW, RowY + SkelRowH - 1.0f),
+            bTrackSel ? IM_COL32(26, 36, 48, 255) : IM_COL32(19, 24, 32, 255));
+        for (float T = 0.0f; T <= SafeDuration + 0.001f; T += MajorStep)
+        {
+            const float X = TimeToX(T);
+            DL->AddLine(ImVec2(X, RowY), ImVec2(X, RowY + SkelRowH), IM_COL32(48, 56, 70, 130), 1.0f);
+        }
+
+        // Draw clip sections
+        for (int32 si = 0; si < static_cast<int32>(SkTr.Sections.size()); ++si)
+        {
+            const FSkeletalAnimSection& Sec = SkTr.Sections[static_cast<size_t>(si)];
+            const float X0 = TimeToX(Sec.StartTime);
+            const float X1 = std::max(X0 + 8.0f, TimeToX(Sec.EndTime));
+            const float Y0 = RowY + 4.0f;
+            const float Y1 = RowY + SkelRowH - 5.0f;
+            const bool bSecSelected = (SelectedSkelTrackNodeId == SkTr.TargetNodeId && SelectedSectionIndex == si);
+            const bool bHovered = !bScrubbingRuler &&
+                MousePos.x >= X0 && MousePos.x <= X1 &&
+                MousePos.y >= Y0 && MousePos.y <= Y1;
+
+            const ImU32 FillCol = SkelSectionColor(Sec.ClipIndex, bSecSelected || bHovered, SkTr.bEnabled);
+            const ImU32 BorderCol = bSecSelected ? IM_COL32(255, 224, 72, 255) : IM_COL32(220, 232, 245, 165);
+            DL->AddRectFilled(ImVec2(X0, Y0), ImVec2(X1, Y1), FillCol, 4.0f);
+            DL->AddRect(ImVec2(X0, Y0), ImVec2(X1, Y1), BorderCol, 4.0f, 0, bSecSelected ? 2.0f : 1.0f);
+
+            // Resize grip indicators
+            DL->AddRectFilled(ImVec2(X0 + 1.0f, Y0 + 4.0f), ImVec2(X0 + 3.5f, Y1 - 4.0f), IM_COL32(255, 255, 255, 120), 1.0f);
+            DL->AddRectFilled(ImVec2(X1 - 3.5f, Y0 + 4.0f), ImVec2(X1 - 1.0f, Y1 - 4.0f), IM_COL32(255, 255, 255, 120), 1.0f);
+
+            const FString ClipName = ResolveSkelClipName(TargetNode, Sec.ClipIndex);
+            DL->PushClipRect(ImVec2(X0 + 5.0f, Y0), ImVec2(X1 - 5.0f, Y1), true);
+            DL->AddText(ImVec2(X0 + 6.0f, Y0 + 4.0f), IM_COL32(248, 250, 255, 255), ClipName.c_str());
+            DL->PopClipRect();
+
+            if (bHovered && bMouseClickedL && SectionDragMode == ESectionDragMode::None && !bDraggingKey)
+            {
+                SelectedSkelTrackNodeId = SkTr.TargetNodeId;
+                SelectedSectionIndex = si;
+                SelectedTrackNodeId = 0;
+                SelectedKeyIndex = -1;
+                if (TargetNode)
+                {
+                    InOutSelectedNodeId = TargetNode->Id;
+                    TargetNode->SkelAnimMode = ESkeletalAnimMode::Sequencer;
+                }
+                DragSectionNodeId = SkTr.TargetNodeId;
+                DragSectionIndex = si;
+                DragStartMouseX = MousePos.x;
+                DragOrigStart = Sec.StartTime;
+                DragOrigEnd = Sec.EndTime;
+                if (MousePos.x <= X0 + 7.0f)
+                    SectionDragMode = ESectionDragMode::ResizeLeft;
+                else if (MousePos.x >= X1 - 7.0f)
+                    SectionDragMode = ESectionDragMode::ResizeRight;
+                else
+                    SectionDragMode = ESectionDragMode::Move;
+            }
+            if (bHovered && bMouseClickedR)
+            {
+                SelectedSkelTrackNodeId = SkTr.TargetNodeId;
+                SelectedSectionIndex = si;
+                SelectedTrackNodeId = 0;
+                SelectedKeyIndex = -1;
+                ContextMenuSecNodeId = SkTr.TargetNodeId;
+                ContextMenuSecIndex = si;
+                bOpenSecContextMenu = true;
+            }
+        }
+
+        // Draw cross-fade overlap highlights
+        for (size_t a = 0; a < SkTr.Sections.size(); ++a)
+        {
+            for (size_t b = a + 1; b < SkTr.Sections.size(); ++b)
+            {
+                const float OvStart = std::max(SkTr.Sections[a].StartTime, SkTr.Sections[b].StartTime);
+                const float OvEnd   = std::min(SkTr.Sections[a].EndTime,   SkTr.Sections[b].EndTime);
+                if (OvEnd > OvStart + 0.01f)
+                {
+                    const float OX0 = TimeToX(OvStart);
+                    const float OX1 = TimeToX(OvEnd);
+                    DL->AddRectFilled(
+                        ImVec2(OX0, RowY + 4.0f),
+                        ImVec2(OX1, RowY + SkelRowH - 5.0f),
+                        IM_COL32(255, 224, 96, 68), 2.0f);
+                    DL->AddLine(
+                        ImVec2(OX0, RowY + SkelRowH - 5.0f),
+                        ImVec2(OX1, RowY + 4.0f),
+                        IM_COL32(255, 232, 128, 220), 1.6f);
+                    DL->AddLine(
+                        ImVec2(OX0, RowY + 4.0f),
+                        ImVec2(OX1, RowY + SkelRowH - 5.0f),
+                        IM_COL32(255, 232, 128, 130), 1.0f);
+                }
+            }
+        }
+    }
+
+    // 2B. Transform Keyframe Tracks
+    const float TracksStartY = CurY;
 
     for (size_t ti = 0; ti < Seq.Tracks.size(); ++ti)
     {
@@ -462,6 +751,52 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
         }
     }
 
+    // Handle active skeletal section drag/resize
+    if (SectionDragMode != ESectionDragMode::None)
+    {
+        if (!bMouseDownL)
+        {
+            if (FSkeletalAnimTrack* DragTr = Seq.FindSkeletalTrack(DragSectionNodeId))
+            {
+                DragTr->SortSections();
+            }
+            SectionDragMode = ESectionDragMode::None;
+            DragSectionIndex = -1;
+        }
+        else if (FSkeletalAnimTrack* DragTr = Seq.FindSkeletalTrack(DragSectionNodeId))
+        {
+            if (DragSectionIndex >= 0 && static_cast<size_t>(DragSectionIndex) < DragTr->Sections.size())
+            {
+                FSkeletalAnimSection& Sec = DragTr->Sections[static_cast<size_t>(DragSectionIndex)];
+                const float DeltaTime = ((MousePos.x - DragStartMouseX) / std::max(TimelineW, 1.0f)) * SafeDuration;
+                const float MinLen = 0.15f;
+                if (SectionDragMode == ESectionDragMode::Move)
+                {
+                    const float Len = std::max(MinLen, DragOrigEnd - DragOrigStart);
+                    Sec.StartTime = std::clamp(DragOrigStart + DeltaTime, 0.0f, std::max(0.0f, SafeDuration - Len));
+                    Sec.EndTime = Sec.StartTime + Len;
+                }
+                else if (SectionDragMode == ESectionDragMode::ResizeLeft)
+                {
+                    Sec.StartTime = std::clamp(DragOrigStart + DeltaTime, 0.0f, DragOrigEnd - MinLen);
+                }
+                else if (SectionDragMode == ESectionDragMode::ResizeRight)
+                {
+                    Sec.EndTime = std::clamp(DragOrigEnd + DeltaTime, DragOrigStart + MinLen, SafeDuration);
+                }
+                Res.bSequenceModifiedOrScrubbed = true;
+            }
+            else
+            {
+                SectionDragMode = ESectionDragMode::None;
+            }
+        }
+        else
+        {
+            SectionDragMode = ESectionDragMode::None;
+        }
+    }
+
     // Handle active keyframe horizontal dragging
     if (bDraggingKey)
     {
@@ -568,6 +903,56 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
             }
         }
         ImGui::EndPopup();
+    }
+
+    // Right-click skeletal section context menu
+    if (bOpenSecContextMenu)
+    {
+        bOpenSecContextMenu = false;
+        ImGui::OpenPopup("##SeqSecCtx");
+    }
+    if (ImGui::BeginPopup("##SeqSecCtx"))
+    {
+        if (FSkeletalAnimTrack* Tr = Seq.FindSkeletalTrack(ContextMenuSecNodeId))
+        {
+            if (ContextMenuSecIndex >= 0 && static_cast<size_t>(ContextMenuSecIndex) < Tr->Sections.size())
+            {
+                FSkeletalAnimSection& Sec = Tr->Sections[static_cast<size_t>(ContextMenuSecIndex)];
+                FSceneNode* TargetNode = World.FindNode(Tr->TargetNodeId);
+                const uint32 ClipCount = GetSkelClipCount(TargetNode);
+                for (uint32 c = 0; c < ClipCount; ++c)
+                {
+                    const FString CName = ResolveSkelClipName(TargetNode, c);
+                    if (ImGui::MenuItem(("片段: " + CName).c_str(), nullptr, Sec.ClipIndex == c))
+                    {
+                        Sec.ClipIndex = c;
+                        Res.bSequenceModifiedOrScrubbed = true;
+                    }
+                }
+                ImGui::Separator();
+                if (ImGui::MenuItem("删除片段"))
+                {
+                    Tr->RemoveSection(ContextMenuSecIndex);
+                    if (SelectedSkelTrackNodeId == ContextMenuSecNodeId && SelectedSectionIndex == ContextMenuSecIndex)
+                    {
+                        SelectedSectionIndex = -1;
+                    }
+                    Res.bSequenceModifiedOrScrubbed = true;
+                }
+            }
+        }
+        ImGui::EndPopup();
+    }
+
+    if (PendingRemoveSkelTrackId != 0)
+    {
+        Seq.RemoveSkeletalTrack(PendingRemoveSkelTrackId);
+        if (SelectedSkelTrackNodeId == PendingRemoveSkelTrackId)
+        {
+            SelectedSkelTrackNodeId = 0;
+            SelectedSectionIndex = -1;
+        }
+        ShowToast("已移除骨骼轨道");
     }
 
     if (PendingRemoveTrackId != 0)
@@ -682,6 +1067,63 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
                     }
                 }
             }
+        }
+    }
+    else if (FSkeletalAnimTrack* SelSkTr = Seq.FindSkeletalTrack(SelectedSkelTrackNodeId))
+    {
+        if (SelectedSectionIndex >= 0 && static_cast<size_t>(SelectedSectionIndex) < SelSkTr->Sections.size())
+        {
+            FSkeletalAnimSection& Sec = SelSkTr->Sections[static_cast<size_t>(SelectedSectionIndex)];
+            FSceneNode* TargetNode = World.FindNode(SelSkTr->TargetNodeId);
+            ImGui::Separator();
+
+            ImGui::TextColored(ImVec4(0.42f, 0.88f, 1.0f, 1.0f), "[骨] %s #%d",
+                SelSkTr->CachedNodeName.c_str(), SelectedSectionIndex);
+
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(140.0f);
+            const uint32 ClipCount = GetSkelClipCount(TargetNode);
+            const FString CurClipName = ResolveSkelClipName(TargetNode, Sec.ClipIndex);
+            if (ImGui::BeginCombo("片段##SkSecClip", CurClipName.c_str()))
+            {
+                for (uint32 c = 0; c < ClipCount; ++c)
+                {
+                    const FString CName = ResolveSkelClipName(TargetNode, c);
+                    const bool bSel = (Sec.ClipIndex == c);
+                    if (ImGui::Selectable(CName.c_str(), bSel))
+                    {
+                        Sec.ClipIndex = c;
+                        Res.bSequenceModifiedOrScrubbed = true;
+                    }
+                    if (bSel) ImGui::SetItemDefaultFocus();
+                }
+                ImGui::EndCombo();
+            }
+
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(70.0f);
+            if (ImGui::DragFloat("开始(s)##SkSecStart", &Sec.StartTime, 0.02f, 0.0f, std::max(0.0f, Sec.EndTime - 0.15f), "%.2f"))
+                Res.bSequenceModifiedOrScrubbed = true;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(70.0f);
+            if (ImGui::DragFloat("结束(s)##SkSecEnd", &Sec.EndTime, 0.02f, Sec.StartTime + 0.15f, SafeDuration, "%.2f"))
+                Res.bSequenceModifiedOrScrubbed = true;
+            ImGui::SameLine();
+            ImGui::SetNextItemWidth(62.0f);
+            if (ImGui::DragFloat("倍速##SkSecRate", &Sec.PlayRate, 0.05f, 0.0f, 4.0f, "%.2fx"))
+                Res.bSequenceModifiedOrScrubbed = true;
+            ImGui::SameLine();
+            if (ImGui::Checkbox("循环##SkSecLoop", &Sec.bLoop))
+                Res.bSequenceModifiedOrScrubbed = true;
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.65f, 0.18f, 0.18f, 0.90f));
+            if (ImGui::SmallButton("删除片段##SkSecDel"))
+            {
+                SelSkTr->RemoveSection(SelectedSectionIndex);
+                SelectedSectionIndex = -1;
+                Res.bSequenceModifiedOrScrubbed = true;
+            }
+            ImGui::PopStyleColor();
         }
     }
 

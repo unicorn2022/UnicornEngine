@@ -4,6 +4,7 @@
 #include "Math/UnicornMath.h"
 
 class UWorld;
+struct FSkeletalPoseEval;
 
 // Every scene node owns a Transform component (UE LH Z-Up, 1 unit = 1 cm)
 struct FTransformComponent
@@ -81,6 +82,29 @@ struct FTransformTrack
     FTransformComponent Evaluate(float Time) const;
 };
 
+struct FSkeletalAnimSection
+{
+    float StartTime = 0.0f;
+    float EndTime = 3.0f;
+    uint32 ClipIndex = 0;
+    float PlayRate = 1.0f;
+    bool bLoop = true;
+    float StartOffset = 0.0f;
+};
+
+struct FSkeletalAnimTrack
+{
+    uint64 TargetNodeId = 0;
+    FString CachedNodeName;
+    bool bEnabled = true;
+    TArray<FSkeletalAnimSection> Sections;
+
+    void SortSections();
+    int32 AddSection(const FSkeletalAnimSection& Sec);
+    bool RemoveSection(int32 Index);
+    bool Evaluate(float Time, FSkeletalPoseEval& OutEval) const;
+};
+
 class FAnimationSequence
 {
 public:
@@ -92,11 +116,19 @@ public:
     bool bLoop = true;
     bool bAutoKey = false;
     TArray<FTransformTrack> Tracks;
+    TArray<FSkeletalAnimTrack> SkeletalTracks;
 
     FTransformTrack* FindTrack(uint64 NodeId);
     const FTransformTrack* FindTrack(uint64 NodeId) const;
     FTransformTrack* FindOrAddTrack(uint64 NodeId, const FString& NodeName);
     bool RemoveTrack(uint64 NodeId);
+
+    FSkeletalAnimTrack* FindSkeletalTrack(uint64 NodeId);
+    const FSkeletalAnimTrack* FindSkeletalTrack(uint64 NodeId) const;
+    FSkeletalAnimTrack* FindOrAddSkeletalTrack(uint64 NodeId, const FString& NodeName);
+    bool RemoveSkeletalTrack(uint64 NodeId);
+
+    bool HasAnyTracks() const { return !Tracks.empty() || !SkeletalTracks.empty(); }
 
     void AdvanceAndEvaluate(UWorld& World, float DeltaSec);
     void EvaluateAndApply(UWorld& World, float Time);

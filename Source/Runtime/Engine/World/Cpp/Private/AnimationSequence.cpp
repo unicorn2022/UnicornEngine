@@ -375,6 +375,138 @@ FTransformComponent FTransformTrack::Evaluate(float Time) const
 }
 
 // ============================================================================
+// FSkeletalAnimTrack
+// ============================================================================
+void FSkeletalAnimTrack::SortSections()
+{
+    std::stable_sort(Sections.begin(), Sections.end(),
+        [](const FSkeletalAnimSection& A, const FSkeletalAnimSection& B)
+        {
+            if (std::abs(A.StartTime - B.StartTime) > 1e-4f)
+                return A.StartTime < B.StartTime;
+            return A.EndTime < B.EndTime;
+        });
+}
+
+int32 FSkeletalAnimTrack::AddSection(const FSkeletalAnimSection& Sec)
+{
+    FSkeletalAnimSection Copy = Sec;
+    Copy.StartTime = std::max(0.0f, Copy.StartTime);
+    Copy.EndTime = std::max(Copy.StartTime + 0.1f, Copy.EndTime);
+    Copy.PlayRate = std::clamp(Copy.PlayRate, 0.0f, 8.0f);
+    Sections.push_back(Copy);
+    SortSections();
+    for (size_t i = 0; i < Sections.size(); ++i)
+    {
+        if (std::abs(Sections[i].StartTime - Copy.StartTime) <= 1e-4f &&
+            std::abs(Sections[i].EndTime - Copy.EndTime) <= 1e-4f &&
+            Sections[i].ClipIndex == Copy.ClipIndex)
+        {
+            return static_cast<int32>(i);
+        }
+    }
+    return static_cast<int32>(Sections.size()) - 1;
+}
+
+bool FSkeletalAnimTrack::RemoveSection(int32 Index)
+{
+    if (Index < 0 || static_cast<size_t>(Index) >= Sections.size())
+    {
+        return false;
+    }
+    Sections.erase(Sections.begin() + Index);
+    return true;
+}
+
+bool FSkeletalAnimTrack::Evaluate(float Time, FSkeletalPoseEval& OutEval) const
+{
+    if (Sections.empty())
+    {
+        OutEval.bUseExplicitPose = false;
+        return false;
+    }
+
+    TArray<const FSkeletalAnimSection*> Active;
+    Active.reserve(4);
+    for (const auto& Sec : Sections)
+    {
+        if (Time >= Sec.StartTime && Time <= Sec.EndTime)
+        {
+            Active.push_back(&Sec);
+        }
+    }
+
+    if (Active.empty())
+    {
+        // Hold the most recent section that started before Time (or the first section)
+        const FSkeletalAnimSection* Hold = &Sections.front();
+        float LocalT = 0.0f;
+        if (Time > Sections.front().StartTime)
+        {
+            for (const auto& Sec : Sections)
+            {
+                if (Sec.StartTime <= Time && Sec.EndTime >= Hold->EndTime)
+                {
+                    Hold = &Sec;
+                }
+            }
+            const float Span = std::max(0.0f, Hold->EndTime - Hold->StartTime);
+            LocalT = Hold->StartOffset + std::clamp(Time - Hold->StartTime, 0.0f, Span) * Hold->PlayRate;
+        }
+        else
+        {
+            LocalT = Hold->StartOffset;
+        }
+        OutEval.bUseExplicitPose = true;
+        OutEval.ClipA = Hold->ClipIndex;
+        OutEval.TimeA = std::max(0.0f, LocalT);
+        OutEval.bLoopA = Hold->bLoop;
+        OutEval.ClipB = Hold->ClipIndex;
+        OutEval.TimeB = OutEval.TimeA;
+        OutEval.bLoopB = Hold->bLoop;
+        OutEval.BlendAlpha = 0.0f;
+        return true;
+    }
+
+    if (Active.size() == 1)
+    {
+        const FSkeletalAnimSection& S = *Active[0];
+        OutEval.bUseExplicitPose = true;
+        OutEval.ClipA = S.ClipIndex;
+        OutEval.TimeA = std::max(0.0f, S.StartOffset + (Time - S.StartTime) * S.PlayRate);
+        OutEval.bLoopA = S.bLoop;
+        OutEval.ClipB = S.ClipIndex;
+        OutEval.TimeB = OutEval.TimeA;
+        OutEval.bLoopB = S.bLoop;
+        OutEval.BlendAlpha = 0.0f;
+        return true;
+    }
+
+    // Two or more overlapping sections: cross-fade between the latest two by StartTime
+    std::stable_sort(Active.begin(), Active.end(),
+        [](const FSkeletalAnimSection* A, const FSkeletalAnimSection* B)
+        {
+            return A->StartTime < B->StartTime;
+        });
+    const FSkeletalAnimSection& SA = *Active[Active.size() - 2];
+    const FSkeletalAnimSection& SB = *Active[Active.size() - 1];
+    const float OverlapStart = SB.StartTime;
+    const float OverlapEnd = std::min(SA.EndTime, SB.EndTime);
+    const float RawAlpha = std::clamp((Time - OverlapStart) / std::max(OverlapEnd - OverlapStart, 1e-4f), 0.0f, 1.0f);
+    const float BlendAlpha = RawAlpha * RawAlpha * (3.0f - 2.0f * RawAlpha);
+
+    OutEval.bUseExplicitPose = true;
+    OutEval.ClipA = SA.ClipIndex;
+    OutEval.TimeA = std::max(0.0f, SA.StartOffset + (Time - SA.StartTime) * SA.PlayRate);
+    OutEval.bLoopA = SA.bLoop;
+    OutEval.ClipB = SB.ClipIndex;
+    OutEval.TimeB = std::max(0.0f, SB.StartOffset + (Time - SB.StartTime) * SB.PlayRate);
+    OutEval.bLoopB = SB.bLoop;
+    OutEval.BlendAlpha = BlendAlpha;
+    return true;
+}
+
+// ============================================================================
 // FAnimationSequence
 // ============================================================================
 FTransformTrack* FAnimationSequence::FindTrack(uint64 NodeId)
@@ -418,6 +550,47 @@ bool FAnimationSequence::RemoveTrack(uint64 NodeId)
     return Tracks.size() != OldSize;
 }
 
+FSkeletalAnimTrack* FAnimationSequence::FindSkeletalTrack(uint64 NodeId)
+{
+    for (auto& Track : SkeletalTracks)
+    {
+        if (Track.TargetNodeId == NodeId) return &Track;
+    }
+    return nullptr;
+}
+
+const FSkeletalAnimTrack* FAnimationSequence::FindSkeletalTrack(uint64 NodeId) const
+{
+    for (const auto& Track : SkeletalTracks)
+    {
+        if (Track.TargetNodeId == NodeId) return &Track;
+    }
+    return nullptr;
+}
+
+FSkeletalAnimTrack* FAnimationSequence::FindOrAddSkeletalTrack(uint64 NodeId, const FString& NodeName)
+{
+    if (FSkeletalAnimTrack* Existing = FindSkeletalTrack(NodeId))
+    {
+        if (!NodeName.empty()) Existing->CachedNodeName = NodeName;
+        return Existing;
+    }
+    FSkeletalAnimTrack Track;
+    Track.TargetNodeId = NodeId;
+    Track.CachedNodeName = NodeName;
+    Track.bEnabled = true;
+    SkeletalTracks.push_back(std::move(Track));
+    return &SkeletalTracks.back();
+}
+
+bool FAnimationSequence::RemoveSkeletalTrack(uint64 NodeId)
+{
+    const size_t OldSize = SkeletalTracks.size();
+    SkeletalTracks.erase(std::remove_if(SkeletalTracks.begin(), SkeletalTracks.end(),
+        [NodeId](const FSkeletalAnimTrack& T) { return T.TargetNodeId == NodeId; }), SkeletalTracks.end());
+    return SkeletalTracks.size() != OldSize;
+}
+
 void FAnimationSequence::AdvanceAndEvaluate(UWorld& World, float DeltaSec)
 {
     if (!bPlaying) return;
@@ -458,6 +631,15 @@ void FAnimationSequence::EvaluateAndApply(UWorld& World, float Time)
         FSceneNode* Node = World.FindNode(Track.TargetNodeId);
         if (!Node) continue;
         Node->Transform = Track.Evaluate(Time);
+    }
+
+    for (const auto& SkTrack : SkeletalTracks)
+    {
+        if (!SkTrack.bEnabled) continue;
+        FSceneNode* Node = World.FindNode(SkTrack.TargetNodeId);
+        if (!Node || Node->Type != ESceneNodeType::SkeletalMesh) continue;
+        if (Node->SkelAnimMode != ESkeletalAnimMode::Sequencer) continue;
+        SkTrack.Evaluate(Time, Node->SkelPoseEval);
     }
 }
 
@@ -506,11 +688,37 @@ bool FAnimationSequence::SaveToFile(const FString& FilePath) const
         Out << "      ]\n";
         Out << "    }" << (ti + 1 < Tracks.size() ? "," : "") << "\n";
     }
+    Out << "  ],\n";
+    Out << "  \"SkeletalTracks\": [\n";
+    for (size_t ti = 0; ti < SkeletalTracks.size(); ++ti)
+    {
+        const auto& Tr = SkeletalTracks[ti];
+        Out << "    {\n";
+        Out << "      \"TargetNodeId\": " << Tr.TargetNodeId << ",\n";
+        Out << "      \"CachedNodeName\": \"" << EscapeJson(Tr.CachedNodeName) << "\",\n";
+        Out << "      \"bEnabled\": " << (Tr.bEnabled ? "true" : "false") << ",\n";
+        Out << "      \"Sections\": [\n";
+        for (size_t si = 0; si < Tr.Sections.size(); ++si)
+        {
+            const auto& Sec = Tr.Sections[si];
+            Out << "        {\n";
+            Out << "          \"StartTime\": " << Sec.StartTime << ",\n";
+            Out << "          \"EndTime\": " << Sec.EndTime << ",\n";
+            Out << "          \"ClipIndex\": " << Sec.ClipIndex << ",\n";
+            Out << "          \"PlayRate\": " << Sec.PlayRate << ",\n";
+            Out << "          \"bLoop\": " << (Sec.bLoop ? "true" : "false") << ",\n";
+            Out << "          \"StartOffset\": " << Sec.StartOffset << "\n";
+            Out << "        }" << (si + 1 < Tr.Sections.size() ? "," : "") << "\n";
+        }
+        Out << "      ]\n";
+        Out << "    }" << (ti + 1 < SkeletalTracks.size() ? "," : "") << "\n";
+    }
     Out << "  ]\n";
     Out << "}\n";
     Out.close();
 
-    UNICORN_LOG(LogTemp, Display, "已保存动画序列 [%s]: %s (%zu 条轨道)", Name.c_str(), FilePath.c_str(), Tracks.size());
+    UNICORN_LOG(LogTemp, Display, "已保存动画序列 [%s]: %s (%zu 条轨道, %zu 条骨骼轨道)",
+        Name.c_str(), FilePath.c_str(), Tracks.size(), SkeletalTracks.size());
     return true;
 }
 
@@ -534,6 +742,7 @@ bool FAnimationSequence::LoadFromFile(const FString& FilePath, const UWorld& Wor
     float NewRate = PlaybackRate;
     bool NewLoop = bLoop;
     TArray<FTransformTrack> NewTracks;
+    TArray<FSkeletalAnimTrack> NewSkeletalTracks;
 
     while (R.Peek() != '}' && R.Peek() != '\0')
     {
@@ -655,6 +864,75 @@ bool FAnimationSequence::LoadFromFile(const FString& FilePath, const UWorld& Wor
             }
             R.Match(']');
         }
+        else if (Key == "SkeletalTracks" && R.Match('['))
+        {
+            while (R.Peek() != ']' && R.Peek() != '\0')
+            {
+                if (!R.Match('{')) break;
+                FSkeletalAnimTrack Tr;
+                while (R.Peek() != '}' && R.Peek() != '\0')
+                {
+                    FString TK;
+                    if (!R.ReadString(TK) || !R.Match(':')) break;
+                    if (TK == "TargetNodeId")
+                    {
+                        double IdD = 0.0;
+                        if (R.ReadDouble(IdD)) Tr.TargetNodeId = static_cast<uint64>(std::max(0.0, IdD));
+                    }
+                    else if (TK == "CachedNodeName") R.ReadString(Tr.CachedNodeName);
+                    else if (TK == "bEnabled") R.ReadBool(Tr.bEnabled);
+                    else if (TK == "Sections" && R.Match('['))
+                    {
+                        while (R.Peek() != ']' && R.Peek() != '\0')
+                        {
+                            if (!R.Match('{')) break;
+                            FSkeletalAnimSection Sec;
+                            while (R.Peek() != '}' && R.Peek() != '\0')
+                            {
+                                FString SK;
+                                if (!R.ReadString(SK) || !R.Match(':')) break;
+                                double D = 0.0;
+                                if (SK == "StartTime" && R.ReadDouble(D)) Sec.StartTime = std::max(0.0f, static_cast<float>(D));
+                                else if (SK == "EndTime" && R.ReadDouble(D)) Sec.EndTime = std::max(0.0f, static_cast<float>(D));
+                                else if (SK == "ClipIndex" && R.ReadDouble(D)) Sec.ClipIndex = static_cast<uint32>(std::max(0.0, D));
+                                else if (SK == "PlayRate" && R.ReadDouble(D)) Sec.PlayRate = std::clamp(static_cast<float>(D), 0.0f, 8.0f);
+                                else if (SK == "bLoop") R.ReadBool(Sec.bLoop);
+                                else if (SK == "StartOffset" && R.ReadDouble(D)) Sec.StartOffset = std::max(0.0f, static_cast<float>(D));
+                                else R.SkipValue();
+                                R.Match(',');
+                            }
+                            R.Match('}');
+                            Tr.Sections.push_back(Sec);
+                            R.Match(',');
+                        }
+                        R.Match(']');
+                    }
+                    else R.SkipValue();
+                    R.Match(',');
+                }
+                R.Match('}');
+                Tr.SortSections();
+
+                if (const FSceneNode* ById = World.FindNode(Tr.TargetNodeId))
+                {
+                    Tr.CachedNodeName = ById->Name;
+                }
+                else if (!Tr.CachedNodeName.empty())
+                {
+                    for (const auto& N : World.Nodes)
+                    {
+                        if (N && N->Name == Tr.CachedNodeName)
+                        {
+                            Tr.TargetNodeId = N->Id;
+                            break;
+                        }
+                    }
+                }
+                NewSkeletalTracks.push_back(std::move(Tr));
+                R.Match(',');
+            }
+            R.Match(']');
+        }
         else
         {
             R.SkipValue();
@@ -668,7 +946,9 @@ bool FAnimationSequence::LoadFromFile(const FString& FilePath, const UWorld& Wor
     bLoop = NewLoop;
     CurrentTime = std::clamp(CurrentTime, 0.0f, Duration);
     Tracks = std::move(NewTracks);
+    SkeletalTracks = std::move(NewSkeletalTracks);
 
-    UNICORN_LOG(LogTemp, Display, "已加载动画序列 [%s]: %s (%zu 条轨道)", Name.c_str(), FilePath.c_str(), Tracks.size());
+    UNICORN_LOG(LogTemp, Display, "已加载动画序列 [%s]: %s (%zu 条轨道, %zu 条骨骼轨道)",
+        Name.c_str(), FilePath.c_str(), Tracks.size(), SkeletalTracks.size());
     return true;
 }

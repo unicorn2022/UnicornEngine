@@ -9,3 +9,7 @@ add_test(NAME RDGTests COMMAND RDGTests)
 add_executable(AssetTests AssetTests.cpp)
 target_link_libraries(AssetTests PRIVATE Unicorn::AssetCore)
 add_test(NAME AssetTests COMMAND AssetTests)
+
+add_executable(EngineTests EngineTests.cpp)
+target_link_libraries(EngineTests PRIVATE Unicorn::Engine)
+add_test(NAME EngineTests COMMAND EngineTests)

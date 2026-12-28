@@ -117,5 +117,6 @@
   "RG_ViewStage": "Stage View",
   "RG_ViewLiveDAG": "Live RDG DAG",
   "RG_NoDAGSnapshot": "No compiled RDG DAG snapshot available yet.",
-  "RG_CulledBadge": "Culled"
+  "RG_CulledBadge": "Culled",
+  "Panel_AnimStateMachine": "Anim State Machine"
 }

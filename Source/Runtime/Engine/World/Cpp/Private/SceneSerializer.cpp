@@ -68,6 +68,23 @@ namespace
         return ESceneNodeType::Folder;
     }
 
+    const char* SkelAnimModeToString(ESkeletalAnimMode M)
+    {
+        switch (M)
+        {
+        case ESkeletalAnimMode::Sequencer:    return "Sequencer";
+        case ESkeletalAnimMode::StateMachine: return "StateMachine";
+        default:                              return "SingleClip";
+        }
+    }
+
+    ESkeletalAnimMode SkelAnimModeFromString(const FString& S)
+    {
+        if (S == "Sequencer")    return ESkeletalAnimMode::Sequencer;
+        if (S == "StateMachine") return ESkeletalAnimMode::StateMachine;
+        return ESkeletalAnimMode::SingleClip;
+    }
+
     void WriteVec3(std::ofstream& Out, const FVector& V)
     {
         Out << "[" << V.X << ", " << V.Y << ", " << V.Z << "]";
@@ -254,7 +271,7 @@ namespace
     };
 }
 
-bool UWorld::SaveSceneToFile(const FString& FilePath)
+bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, const FString& ExportCacheDir)
 {
     const std::filesystem::path ScenePathObj(FilePath);
     if (ScenePathObj.has_parent_path())
@@ -267,11 +284,15 @@ bool UWorld::SaveSceneToFile(const FString& FilePath)
         ? ScenePathObj.parent_path()
         : std::filesystem::current_path();
 
+    std::error_code AbsEc;
+    const std::filesystem::path AbsModel = std::filesystem::absolute(std::filesystem::path(LoadedModelPath), AbsEc);
+    const std::filesystem::path SrcModel = AbsEc ? std::filesystem::path(LoadedModelPath) : AbsModel;
+
     std::error_code RelEc;
-    std::filesystem::path RelModel = std::filesystem::relative(std::filesystem::path(LoadedModelPath), SceneDirObj, RelEc);
+    std::filesystem::path RelModel = std::filesystem::relative(SrcModel, SceneDirObj, RelEc);
     const FString ModelRelStr = (!RelEc && !RelModel.empty())
         ? RelModel.generic_string()
-        : std::filesystem::path(LoadedModelPath).generic_string();
+        : SrcModel.generic_string();
 
     std::ofstream Out(ScenePathObj, std::ios::binary | std::ios::trunc);
     if (!Out.is_open())
@@ -285,6 +306,10 @@ bool UWorld::SaveSceneToFile(const FString& FilePath)
     Out << "  \"SceneVersion\": 1,\n";
     Out << "  \"Name\": \"" << EscapeJson(SceneName) << "\",\n";
     Out << "  \"ModelRelativePath\": \"" << EscapeJson(ModelRelStr) << "\",\n";
+    if (!ExportCacheDir.empty())
+    {
+        Out << "  \"AssetCacheDir\": \"" << EscapeJson(std::filesystem::path(ExportCacheDir).generic_string()) << "\",\n";
+    }
     Out << "  \"RequestedInstances\": " << RequestedInstances << ",\n";
     Out << "  \"RequestedLights\": " << RequestedLights << ",\n";
     Out << "  \"PointLightIntensityScale\": " << PointLightIntensityScale << ",\n";
@@ -354,6 +379,43 @@ bool UWorld::SaveSceneToFile(const FString& FilePath)
         Out << "        \"SkelAnimSpeed\": " << N->SkelAnimSpeed << ",\n";
         Out << "        \"SkelAnimClip\": " << static_cast<uint32>(N->SkelAnimClip) << ",\n";
         Out << "        \"SkelClipIndex\": " << N->SkelClipIndex << ",\n";
+        Out << "        \"SkelAnimMode\": \"" << SkelAnimModeToString(N->SkelAnimMode) << "\",\n";
+        if (N->Type == ESceneNodeType::SkeletalMesh && !N->SkelStateMachine.States.empty())
+        {
+            const auto& SM = N->SkelStateMachine;
+            Out << "        \"SkelStateMachine\": {\n";
+            Out << "          \"EntryState\": " << SM.EntryState << ",\n";
+            Out << "          \"FloatParams\": [\n";
+            for (size_t pi = 0; pi < SM.FloatParams.size(); ++pi)
+            {
+                const auto& P = SM.FloatParams[pi];
+                Out << "            { \"Name\": \"" << EscapeJson(P.Name) << "\", \"Value\": " << P.Value
+                    << ", \"MinValue\": " << P.MinValue << ", \"MaxValue\": " << P.MaxValue << " }"
+                    << (pi + 1 < SM.FloatParams.size() ? "," : "") << "\n";
+            }
+            Out << "          ],\n";
+            Out << "          \"States\": [\n";
+            for (size_t si = 0; si < SM.States.size(); ++si)
+            {
+                const auto& S = SM.States[si];
+                Out << "            { \"Name\": \"" << EscapeJson(S.Name) << "\", \"ClipIndex\": " << S.ClipIndex
+                    << ", \"PlayRate\": " << S.PlayRate << ", \"bLoop\": " << (S.bLoop ? "true" : "false")
+                    << ", \"EditorPos\": "; WriteVec2(Out, S.EditorPos); Out << " }"
+                    << (si + 1 < SM.States.size() ? "," : "") << "\n";
+            }
+            Out << "          ],\n";
+            Out << "          \"Transitions\": [\n";
+            for (size_t tri = 0; tri < SM.Transitions.size(); ++tri)
+            {
+                const auto& T = SM.Transitions[tri];
+                Out << "            { \"FromState\": " << T.FromState << ", \"ToState\": " << T.ToState
+                    << ", \"ParamName\": \"" << EscapeJson(T.ParamName) << "\", \"Op\": \"" << AnimCompareOpToString(T.Op)
+                    << "\", \"Threshold\": " << T.Threshold << ", \"BlendDuration\": " << T.BlendDuration << " }"
+                    << (tri + 1 < SM.Transitions.size() ? "," : "") << "\n";
+            }
+            Out << "          ]\n";
+            Out << "        },\n";
+        }
         Out << "        \"bIsFoliage\": " << (N->bIsFoliage ? "true" : "false") << ",\n";
         Out << "        \"VegBaseColor\": "; WriteVec3(Out, N->VegBaseColor); Out << ",\n";
         Out << "        \"VegTipColor\": "; WriteVec3(Out, N->VegTipColor); Out << ",\n";
@@ -395,15 +457,43 @@ bool UWorld::SaveSceneToFile(const FString& FilePath)
         Out << "        ]\n";
         Out << "      }" << (ti + 1 < AnimationSequence.Tracks.size() ? "," : "") << "\n";
     }
+    Out << "    ],\n";
+    Out << "    \"SkeletalTracks\": [\n";
+    for (size_t ti = 0; ti < AnimationSequence.SkeletalTracks.size(); ++ti)
+    {
+        const auto& Tr = AnimationSequence.SkeletalTracks[ti];
+        Out << "      {\n";
+        Out << "        \"TargetNodeId\": " << Tr.TargetNodeId << ",\n";
+        Out << "        \"CachedNodeName\": \"" << EscapeJson(Tr.CachedNodeName) << "\",\n";
+        Out << "        \"bEnabled\": " << (Tr.bEnabled ? "true" : "false") << ",\n";
+        Out << "        \"Sections\": [\n";
+        for (size_t si = 0; si < Tr.Sections.size(); ++si)
+        {
+            const auto& Sec = Tr.Sections[si];
+            Out << "          {\n";
+            Out << "            \"StartTime\": " << Sec.StartTime << ",\n";
+            Out << "            \"EndTime\": " << Sec.EndTime << ",\n";
+            Out << "            \"ClipIndex\": " << Sec.ClipIndex << ",\n";
+            Out << "            \"PlayRate\": " << Sec.PlayRate << ",\n";
+            Out << "            \"bLoop\": " << (Sec.bLoop ? "true" : "false") << ",\n";
+            Out << "            \"StartOffset\": " << Sec.StartOffset << "\n";
+            Out << "          }" << (si + 1 < Tr.Sections.size() ? "," : "") << "\n";
+        }
+        Out << "        ]\n";
+        Out << "      }" << (ti + 1 < AnimationSequence.SkeletalTracks.size() ? "," : "") << "\n";
+    }
     Out << "    ]\n";
     Out << "  }\n";
     Out << "}\n";
     Out.close();
 
-    SceneFilePath = ScenePathObj.generic_string();
-    SceneDirectory = SceneDirObj.generic_string();
-    UNICORN_LOG(LogTemp, Display, "已保存场景 [.uscene]: %s (节点=%zu, 轨道=%zu)",
-        SceneFilePath.c_str(), Nodes.size(), AnimationSequence.Tracks.size());
+    if (bUpdateActivePaths)
+    {
+        SceneFilePath = ScenePathObj.generic_string();
+        SceneDirectory = SceneDirObj.generic_string();
+    }
+    UNICORN_LOG(LogTemp, Display, "已保存场景 [.uscene]: %s (节点=%zu, 轨道=%zu, 骨骼轨道=%zu)",
+        FilePath.c_str(), Nodes.size(), AnimationSequence.Tracks.size(), AnimationSequence.SkeletalTracks.size());
     return true;
 }
 
@@ -436,6 +526,7 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
     if (!R.Match('{')) return false;
 
     FString ModelRelPath;
+    FString ExplicitCacheDir;
     uint32 ReqInst = 1;
     uint32 ReqLights = 16;
     float LightScale = 1.0f;
@@ -455,6 +546,7 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
         double D = 0;
 
         if (Key == "ModelRelativePath") R.ReadString(ModelRelPath);
+        else if (Key == "AssetCacheDir") R.ReadString(ExplicitCacheDir);
         else if (Key == "RequestedInstances" && R.ReadDouble(D)) ReqInst = static_cast<uint32>(std::max(1.0, D));
         else if (Key == "RequestedLights" && R.ReadDouble(D)) ReqLights = static_cast<uint32>(std::clamp(D, 0.0, 1024.0));
         else if (Key == "PointLightIntensityScale" && R.ReadDouble(D)) LightScale = static_cast<float>(D);
@@ -540,6 +632,94 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
                             else if (PK == "SkelAnimSpeed" && R.ReadDouble(D)) N->SkelAnimSpeed = static_cast<float>(D);
                             else if (PK == "SkelAnimClip" && R.ReadDouble(D)) N->SkelAnimClip = static_cast<ESkeletalAnimClip>(static_cast<uint32>(D));
                             else if (PK == "SkelClipIndex" && R.ReadDouble(D)) N->SkelClipIndex = static_cast<uint32>(D);
+                            else if (PK == "SkelAnimMode") { FString MS; if (R.ReadString(MS)) N->SkelAnimMode = SkelAnimModeFromString(MS); }
+                            else if (PK == "SkelStateMachine" && R.Match('{'))
+                            {
+                                FAnimStateMachine SM;
+                                while (R.Peek() != '}' && R.Peek() != '\0')
+                                {
+                                    FString SMK;
+                                    if (!R.ReadString(SMK) || !R.Match(':')) break;
+                                    if (SMK == "EntryState" && R.ReadDouble(D)) SM.EntryState = static_cast<int32>(D);
+                                    else if (SMK == "FloatParams" && R.Match('['))
+                                    {
+                                        while (R.Peek() != ']' && R.Peek() != '\0')
+                                        {
+                                            if (!R.Match('{')) break;
+                                            FAnimFloatParam P;
+                                            while (R.Peek() != '}' && R.Peek() != '\0')
+                                            {
+                                                FString FPK;
+                                                if (!R.ReadString(FPK) || !R.Match(':')) break;
+                                                if (FPK == "Name") R.ReadString(P.Name);
+                                                else if (FPK == "Value" && R.ReadDouble(D)) P.Value = static_cast<float>(D);
+                                                else if (FPK == "MinValue" && R.ReadDouble(D)) P.MinValue = static_cast<float>(D);
+                                                else if (FPK == "MaxValue" && R.ReadDouble(D)) P.MaxValue = static_cast<float>(D);
+                                                else R.SkipValue();
+                                                R.Match(',');
+                                            }
+                                            R.Match('}');
+                                            SM.FloatParams.push_back(std::move(P));
+                                            R.Match(',');
+                                        }
+                                        R.Match(']');
+                                    }
+                                    else if (SMK == "States" && R.Match('['))
+                                    {
+                                        while (R.Peek() != ']' && R.Peek() != '\0')
+                                        {
+                                            if (!R.Match('{')) break;
+                                            FAnimStateNode S;
+                                            while (R.Peek() != '}' && R.Peek() != '\0')
+                                            {
+                                                FString STK;
+                                                if (!R.ReadString(STK) || !R.Match(':')) break;
+                                                if (STK == "Name") R.ReadString(S.Name);
+                                                else if (STK == "ClipIndex" && R.ReadDouble(D)) S.ClipIndex = static_cast<uint32>(std::max(0.0, D));
+                                                else if (STK == "PlayRate" && R.ReadDouble(D)) S.PlayRate = static_cast<float>(D);
+                                                else if (STK == "bLoop") R.ReadBool(S.bLoop);
+                                                else if (STK == "EditorPos") R.ReadVec2(S.EditorPos);
+                                                else R.SkipValue();
+                                                R.Match(',');
+                                            }
+                                            R.Match('}');
+                                            SM.States.push_back(std::move(S));
+                                            R.Match(',');
+                                        }
+                                        R.Match(']');
+                                    }
+                                    else if (SMK == "Transitions" && R.Match('['))
+                                    {
+                                        while (R.Peek() != ']' && R.Peek() != '\0')
+                                        {
+                                            if (!R.Match('{')) break;
+                                            FAnimStateTransition T;
+                                            while (R.Peek() != '}' && R.Peek() != '\0')
+                                            {
+                                                FString TRK;
+                                                if (!R.ReadString(TRK) || !R.Match(':')) break;
+                                                if (TRK == "FromState" && R.ReadDouble(D)) T.FromState = static_cast<int32>(D);
+                                                else if (TRK == "ToState" && R.ReadDouble(D)) T.ToState = static_cast<int32>(D);
+                                                else if (TRK == "ParamName") R.ReadString(T.ParamName);
+                                                else if (TRK == "Op") { FString OS; if (R.ReadString(OS)) T.Op = AnimCompareOpFromString(OS); }
+                                                else if (TRK == "Threshold" && R.ReadDouble(D)) T.Threshold = static_cast<float>(D);
+                                                else if (TRK == "BlendDuration" && R.ReadDouble(D)) T.BlendDuration = static_cast<float>(std::max(0.0, D));
+                                                else R.SkipValue();
+                                                R.Match(',');
+                                            }
+                                            R.Match('}');
+                                            SM.Transitions.push_back(std::move(T));
+                                            R.Match(',');
+                                        }
+                                        R.Match(']');
+                                    }
+                                    else R.SkipValue();
+                                    R.Match(',');
+                                }
+                                R.Match('}');
+                                SM.ResetRuntime();
+                                N->SkelStateMachine = std::move(SM);
+                            }
                             else if (PK == "bIsFoliage") R.ReadBool(N->bIsFoliage);
                             else if (PK == "VegBaseColor") R.ReadVec3(N->VegBaseColor);
                             else if (PK == "VegTipColor") R.ReadVec3(N->VegTipColor);
@@ -622,6 +802,54 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
                     }
                     R.Match(']');
                 }
+                else if (SK == "SkeletalTracks" && R.Match('['))
+                {
+                    while (R.Peek() != ']' && R.Peek() != '\0')
+                    {
+                        if (!R.Match('{')) break;
+                        FSkeletalAnimTrack Tr;
+                        while (R.Peek() != '}' && R.Peek() != '\0')
+                        {
+                            FString TK;
+                            if (!R.ReadString(TK) || !R.Match(':')) break;
+                            if (TK == "TargetNodeId" && R.ReadDouble(D)) Tr.TargetNodeId = static_cast<uint64>(std::max(0.0, D));
+                            else if (TK == "CachedNodeName") R.ReadString(Tr.CachedNodeName);
+                            else if (TK == "bEnabled") R.ReadBool(Tr.bEnabled);
+                            else if (TK == "Sections" && R.Match('['))
+                            {
+                                while (R.Peek() != ']' && R.Peek() != '\0')
+                                {
+                                    if (!R.Match('{')) break;
+                                    FSkeletalAnimSection Sec;
+                                    while (R.Peek() != '}' && R.Peek() != '\0')
+                                    {
+                                        FString SCK;
+                                        if (!R.ReadString(SCK) || !R.Match(':')) break;
+                                        if (SCK == "StartTime" && R.ReadDouble(D)) Sec.StartTime = std::max(0.0f, static_cast<float>(D));
+                                        else if (SCK == "EndTime" && R.ReadDouble(D)) Sec.EndTime = std::max(0.0f, static_cast<float>(D));
+                                        else if (SCK == "ClipIndex" && R.ReadDouble(D)) Sec.ClipIndex = static_cast<uint32>(std::max(0.0, D));
+                                        else if (SCK == "PlayRate" && R.ReadDouble(D)) Sec.PlayRate = std::clamp(static_cast<float>(D), 0.0f, 8.0f);
+                                        else if (SCK == "bLoop") R.ReadBool(Sec.bLoop);
+                                        else if (SCK == "StartOffset" && R.ReadDouble(D)) Sec.StartOffset = std::max(0.0f, static_cast<float>(D));
+                                        else R.SkipValue();
+                                        R.Match(',');
+                                    }
+                                    R.Match('}');
+                                    Tr.Sections.push_back(Sec);
+                                    R.Match(',');
+                                }
+                                R.Match(']');
+                            }
+                            else R.SkipValue();
+                            R.Match(',');
+                        }
+                        R.Match('}');
+                        Tr.SortSections();
+                        LoadedSeq.SkeletalTracks.push_back(std::move(Tr));
+                        R.Match(',');
+                    }
+                    R.Match(']');
+                }
                 else R.SkipValue();
                 R.Match(',');
             }
@@ -644,7 +872,9 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
 
     SceneFilePath = ScenePathObj.generic_string();
     SceneDirectory = SceneDirObj.generic_string();
-    const FString SceneCacheDir = FPaths::SceneAssetCacheDir(SceneDirectory);
+    const FString SceneCacheDir = !ExplicitCacheDir.empty()
+        ? ExplicitCacheDir
+        : FPaths::SceneAssetCacheDir(SceneDirectory);
 
     if (Progress)
     {
@@ -693,6 +923,11 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
             {
                 N->SkelMesh = PrimaryMesh;
             }
+            if (N->Type == ESceneNodeType::SkeletalMesh && N->SkelMesh && N->SkelMesh->HasSkeleton() &&
+                N->SkelStateMachine.States.empty())
+            {
+                N->SkelStateMachine = FAnimStateMachine::CreateDefaultForSkeleton(N->SkelMesh->RenderData.Skeleton);
+            }
             if (N->Type == ESceneNodeType::Folder && N->ParentId == 0)
             {
                 if (N->Name == "光照") RootLightsFolderId = N->Id;
@@ -714,11 +949,12 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
     {
         AnimationSequence = std::move(LoadedSeq);
         AnimationSequence.CurrentTime = 0.0f;
+        AnimationSequence.EvaluateAndApply(*this, 0.0f);
     }
 
     UpdateSceneGraphAndSyncScene(0.0f);
-    UNICORN_LOG(LogTemp, Display, "已加载场景 [.uscene]: %s (节点=%zu, 轨道=%zu, 缓存目录=%s)",
-        SceneFilePath.c_str(), Nodes.size(), AnimationSequence.Tracks.size(), SceneCacheDir.c_str());
+    UNICORN_LOG(LogTemp, Display, "已加载场景 [.uscene]: %s (节点=%zu, 轨道=%zu, 骨骼轨道=%zu, 缓存目录=%s)",
+        SceneFilePath.c_str(), Nodes.size(), AnimationSequence.Tracks.size(), AnimationSequence.SkeletalTracks.size(), SceneCacheDir.c_str());
     return true;
 }
 

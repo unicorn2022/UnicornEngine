@@ -138,6 +138,25 @@ enum class ESkeletalAnimClip : uint32
     WaveGreeting  = 2
 };
 
+enum class ESkeletalAnimMode : uint8
+{
+    SingleClip   = 0,
+    Sequencer    = 1,
+    StateMachine = 2
+};
+
+struct FSkeletalPoseEval
+{
+    bool bUseExplicitPose = false;
+    uint32 ClipA = 0;
+    float TimeA = 0.0f;
+    bool bLoopA = true;
+    uint32 ClipB = 0;
+    float TimeB = 0.0f;
+    bool bLoopB = true;
+    float BlendAlpha = 0.0f;
+};
+
 struct FSkeletalMeshData
 {
     FMatrix LocalToWorld = FMatrix::Identity();
@@ -149,6 +168,7 @@ struct FSkeletalMeshData
     ESkeletalAnimClip AnimClip = ESkeletalAnimClip::WaveGreeting;
     TSharedPtr<UStaticMesh> Mesh; // Optional data-driven skeletal mesh asset (Assimp bones/animations)
     uint32 ClipIndex = 0;
+    FSkeletalPoseEval PoseEval;
 };
 
 struct FVegetationClusterData

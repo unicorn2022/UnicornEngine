@@ -330,7 +330,7 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         ActiveWorld->UpdateSceneGraphAndSyncScene(0.0f);
     }
 
-    if (InitParams.bPlaySequence)
+    if (InitParams.bPlaySequence || (InitParams.bPIEMode && ActiveWorld->AnimationSequence.HasAnyTracks()))
     {
         ActiveWorld->AnimationSequence.bPlaying = true;
     }
@@ -518,6 +518,73 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
         {
             ActiveWorld->bEnablePointLights = !ActiveWorld->bEnablePointLights;
             UNICORN_LOG(LogTemp, Display, "动态点光源已%s", ActiveWorld->bEnablePointLights ? "开启" : "关闭");
+        }
+        else if (InitParams.bPIEMode && ActiveWorld)
+        {
+            auto SetAllSkeletalSpeed = [&](float Speed, const char* Label)
+            {
+                for (const auto& N : ActiveWorld->Nodes)
+                {
+                    if (!N || N->Type != ESceneNodeType::SkeletalMesh) continue;
+                    N->SkelAnimMode = ESkeletalAnimMode::StateMachine;
+                    if (N->SkelStateMachine.States.empty() && N->SkelMesh && N->SkelMesh->HasSkeleton())
+                    {
+                        N->SkelStateMachine = FAnimStateMachine::CreateDefaultForSkeleton(N->SkelMesh->RenderData.Skeleton);
+                    }
+                    N->SkelStateMachine.SetFloatParam("Speed", Speed);
+                }
+                if (Window)
+                {
+                    FString Title = FString("UnicornEngine [PIE - 状态机: ") + Label +
+                                    "] | F1待机 F2行走 F3奔跑 F4切回序列 | 空格:序列 | ESC:退出";
+                    SDL_SetWindowTitle(Window, Title.c_str());
+                }
+                UNICORN_LOG(LogTemp, Display, "[PIE] 状态机 Speed=%.0f (%s)", Speed, Label);
+            };
+
+            if (Ev.key.keysym.sym == SDLK_SPACE)
+            {
+                ActiveWorld->AnimationSequence.bPlaying = !ActiveWorld->AnimationSequence.bPlaying;
+                UNICORN_LOG(LogTemp, Display, "[PIE] 动画序列已%s", ActiveWorld->AnimationSequence.bPlaying ? "播放" : "暂停");
+            }
+            else if (Ev.key.keysym.sym == SDLK_F1)
+            {
+                SetAllSkeletalSpeed(0.0f, "待机/Survey");
+            }
+            else if (Ev.key.keysym.sym == SDLK_F2)
+            {
+                SetAllSkeletalSpeed(120.0f, "行走/Walk");
+            }
+            else if (Ev.key.keysym.sym == SDLK_F3)
+            {
+                SetAllSkeletalSpeed(300.0f, "奔跑/Run");
+            }
+            else if (Ev.key.keysym.sym == SDLK_F4)
+            {
+                bool bSwitchedToSeq = false;
+                for (const auto& N : ActiveWorld->Nodes)
+                {
+                    if (!N || N->Type != ESceneNodeType::SkeletalMesh) continue;
+                    if (N->SkelAnimMode == ESkeletalAnimMode::StateMachine)
+                    {
+                        N->SkelAnimMode = ESkeletalAnimMode::Sequencer;
+                        bSwitchedToSeq = true;
+                    }
+                    else
+                    {
+                        N->SkelAnimMode = ESkeletalAnimMode::StateMachine;
+                    }
+                }
+                if (bSwitchedToSeq) ActiveWorld->AnimationSequence.bPlaying = true;
+                if (Window)
+                {
+                    FString Title = FString("UnicornEngine [PIE - ") +
+                                    (bSwitchedToSeq ? "序列模式" : "状态机模式") +
+                                    "] | F1待机 F2行走 F3奔跑 F4切换模式 | 空格:序列 | ESC:退出";
+                    SDL_SetWindowTitle(Window, Title.c_str());
+                }
+                UNICORN_LOG(LogTemp, Display, "[PIE] 已切换骨骼驱动模式 -> %s", bSwitchedToSeq ? "Sequencer" : "StateMachine");
+            }
         }
     }
     else if (Ev.type == SDL_MOUSEBUTTONDOWN && Ev.button.button == SDL_BUTTON_RIGHT)

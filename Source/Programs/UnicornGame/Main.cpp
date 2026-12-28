@@ -10,6 +10,12 @@ namespace
         {
             if (std::strcmp(Argv[i], "--camera-sweep") == 0) { P.bCameraSweep = true; continue; }
             if (std::strcmp(Argv[i], "--play-sequence") == 0) { P.bPlaySequence = true; continue; }
+            if (std::strcmp(Argv[i], "--pie") == 0)
+            {
+                P.bPIEMode = true;
+                P.WindowTitle = "UnicornEngine [PIE] | 右键+WASD漫游 | 空格:序列 | F1/F2/F3:待机/行走/奔跑 | F4:切换模式 | ESC:退出";
+                continue;
+            }
             if (i + 1 >= Argc) break;
             if (std::strcmp(Argv[i], "--smoke-frames") == 0) P.SmokeFrames = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
             else if (std::strcmp(Argv[i], "--scene") == 0) P.ScenePath = Argv[++i];

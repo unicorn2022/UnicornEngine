@@ -249,6 +249,52 @@ int main()
         std::filesystem::remove(TmpGltf);
         std::filesystem::remove(SkCache);
         UNICORN_LOG(LogAssetCore, Display, "[PASS] Assimp glTF 骨骼蒙皮/关键帧动画导入、EvaluatePose 与 .uasset v8 往返测试");
+
+        // 8. Test local pose evaluation & cross-fade blending (alpha = 0.0, 0.5, 1.0)
+        auto MatDiff = [](const FMatrix& A, const FMatrix& B) -> float
+        {
+            float D = 0.0f;
+            for (int r = 0; r < 4; ++r)
+                for (int c = 0; c < 4; ++c)
+                    D += std::abs(A.M[r][c] - B.M[r][c]);
+            return D;
+        };
+
+        const auto& S = SkReloaded->RenderData.Skeleton;
+        TArray<FMatrix> Blend0, BlendMid, Blend1, Ref0, Ref1;
+        S.EvaluatePose(0, 0.0f, Ref0);
+        S.EvaluatePose(0, 0.8f, Ref1);
+        S.EvaluateBlendedPose(0, 0.0f, true, 0, 0.8f, true, 0.0f, Blend0);
+        S.EvaluateBlendedPose(0, 0.0f, true, 0, 0.8f, true, 0.5f, BlendMid);
+        S.EvaluateBlendedPose(0, 0.0f, true, 0, 0.8f, true, 1.0f, Blend1);
+        check(MatDiff(Blend0[1], Ref0[1]) < 1e-4f);
+        check(MatDiff(Blend1[1], Ref1[1]) < 1e-4f);
+        check(MatDiff(BlendMid[1], Ref0[1]) > 1e-3f);
+        check(MatDiff(BlendMid[1], Ref1[1]) > 1e-3f);
+
+        const FString FoxPath = FPaths::ScenesDir() + "/Fox/Assets/Fox.gltf";
+        if (std::filesystem::exists(FoxPath))
+        {
+            auto Fox = Importer.ImportStaticMesh(FoxPath, Opts);
+            check(Fox != nullptr && Fox->HasSkeleton());
+            check(Fox->RenderData.Skeleton.GetClipCount() >= 3);
+            TArray<FMatrix> FoxSurvey, FoxRun, FoxMid;
+            Fox->RenderData.Skeleton.EvaluateBlendedPose(0, 0.2f, true, 2, 0.2f, true, 0.0f, FoxSurvey);
+            Fox->RenderData.Skeleton.EvaluateBlendedPose(0, 0.2f, true, 2, 0.2f, true, 1.0f, FoxRun);
+            Fox->RenderData.Skeleton.EvaluateBlendedPose(0, 0.2f, true, 2, 0.2f, true, 0.5f, FoxMid);
+            float DiffA = 0.0f, DiffB = 0.0f;
+            for (size_t b = 0; b < FoxSurvey.size(); ++b)
+            {
+                DiffA += MatDiff(FoxMid[b], FoxSurvey[b]);
+                DiffB += MatDiff(FoxMid[b], FoxRun[b]);
+            }
+            check(DiffA > 1e-2f && DiffB > 1e-2f);
+            UNICORN_LOG(LogAssetCore, Display, "[PASS] Fox.gltf 跨片段骨骼姿态 Cross-Fade 混合测试 (DiffSurvey=%.2f, DiffRun=%.2f)", DiffA, DiffB);
+        }
+        else
+        {
+            UNICORN_LOG(LogAssetCore, Display, "[PASS] 局部姿态评估与 Cross-Fade 混合测试");
+        }
     }
 
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");

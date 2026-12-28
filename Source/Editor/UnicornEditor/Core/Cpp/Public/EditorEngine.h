@@ -4,6 +4,7 @@
 #include "EditorPanels.h"
 #include "RenderGraphEditorPanel.h"
 #include "SequencerPanel.h"
+#include "AnimStateMachinePanel.h"
 
 #include <chrono>
 #include <thread>
@@ -31,6 +32,7 @@ private:
     void BuildEditorUI(float DeltaSec, const FSceneView& SceneView);
     void EnterPIE();
     void ExitPIE();
+    void PollPIEProcess();
     bool OpenSceneFile(const FString& Path);
     bool ImportModelAsNewScene(const FString& ModelPath);
     void PollAsyncSceneImport();
@@ -78,9 +80,13 @@ private:
     TSharedPtr<UWorld> EditorWorld;
     TSharedPtr<UWorld> PIEWorld;
     bool bInPIE = false;
+    void* PIEProcessHandle = nullptr;
+    uint32 PIEProcessId = 0;
+    FString PIESnapshotPath;
 
     SRenderGraphEditor RenderGraphEditor;
     SSequencerPanel SequencerPanel;
+    SAnimStateMachinePanel AnimStateMachinePanel;
     SViewportPanel ViewportPanel;
     SOutlinerPanel OutlinerPanel;
     SDetailsPanel DetailsPanel;

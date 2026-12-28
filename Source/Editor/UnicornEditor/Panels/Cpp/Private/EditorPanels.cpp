@@ -1453,27 +1453,97 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
                 ImGui::TextDisabled("资产骨骼: %u 根 | 动画片段: %u 个",
                     Node->SkelMesh->RenderData.Skeleton.GetBoneCount(),
                     Node->SkelMesh->RenderData.Skeleton.GetClipCount());
-                if (!Clips.empty())
+            }
+
+            int AnimModeIdx = static_cast<int>(Node->SkelAnimMode);
+            const char* AnimModeItems[] = { "单片段 (SingleClip)", "动画序列 (Sequencer)", "状态机 (StateMachine)" };
+            if (ImGui::Combo("动画驱动模式", &AnimModeIdx, AnimModeItems, 3))
+            {
+                Node->SkelAnimMode = static_cast<ESkeletalAnimMode>(AnimModeIdx);
+            }
+
+            if (Node->SkelAnimMode == ESkeletalAnimMode::SingleClip)
+            {
+                if (Node->SkelMesh && Node->SkelMesh->HasSkeleton())
                 {
-                    int AssetClipIdx = static_cast<int>(std::min<uint32>(Node->SkelClipIndex, static_cast<uint32>(Clips.size() - 1)));
-                    TArray<const char*> ClipNames;
-                    for (const auto& C : Clips) ClipNames.push_back(C.Name.c_str());
-                    if (ImGui::Combo("资产动画片段", &AssetClipIdx, ClipNames.data(), static_cast<int>(ClipNames.size())))
+                    const auto& Clips = Node->SkelMesh->RenderData.Skeleton.Clips;
+                    if (!Clips.empty())
                     {
-                        Node->SkelClipIndex = static_cast<uint32>(AssetClipIdx);
+                        int AssetClipIdx = static_cast<int>(std::min<uint32>(Node->SkelClipIndex, static_cast<uint32>(Clips.size() - 1)));
+                        TArray<const char*> ClipNames;
+                        for (const auto& C : Clips) ClipNames.push_back(C.Name.c_str());
+                        if (ImGui::Combo("资产动画片段", &AssetClipIdx, ClipNames.data(), static_cast<int>(ClipNames.size())))
+                        {
+                            Node->SkelClipIndex = static_cast<uint32>(AssetClipIdx);
+                        }
+                    }
+                }
+                else
+                {
+                    int ClipIdx = static_cast<int>(Node->SkelAnimClip);
+                    const char* ClipItems[] = { "待机呼吸 (IdleBreathing)", "行走摆臂 (WalkCycle)", "挥手致意 (WaveGreeting)" };
+                    if (ImGui::Combo("动画片段", &ClipIdx, ClipItems, 3))
+                    {
+                        Node->SkelAnimClip = static_cast<ESkeletalAnimClip>(ClipIdx);
+                    }
+                }
+                ImGui::SliderFloat("播放速度", &Node->SkelAnimSpeed, 0.0f, 4.0f);
+            }
+            else if (Node->SkelAnimMode == ESkeletalAnimMode::Sequencer)
+            {
+                const FSkeletalAnimTrack* SkTr = World.AnimationSequence.FindSkeletalTrack(Node->Id);
+                if (SkTr)
+                {
+                    ImGui::TextColored(ImVec4(0.42f, 0.85f, 1.0f, 1.0f),
+                        "由底部“动画序列”驱动 (%zu 个片段)", SkTr->Sections.size());
+                }
+                else
+                {
+                    ImGui::TextDisabled("尚未添加骨骼动画轨道");
+                    if (ImGui::SmallButton("自动生成骨骼轨道"))
+                    {
+                        FSkeletalAnimTrack* NewTr = World.AnimationSequence.FindOrAddSkeletalTrack(Node->Id, Node->Name);
+                        if (NewTr && Node->SkelMesh && Node->SkelMesh->HasSkeleton())
+                        {
+                            const uint32 ClipCount = Node->SkelMesh->RenderData.Skeleton.GetClipCount();
+                            if (ClipCount >= 3)
+                            {
+                                NewTr->AddSection({ 0.0f, 3.5f, 0u, 1.0f, true, 0.0f });
+                                NewTr->AddSection({ 3.0f, 6.8f, 1u, 1.0f, true, 0.0f });
+                                NewTr->AddSection({ 6.3f, 10.0f, 2u, 1.0f, true, 0.0f });
+                            }
+                            else if (ClipCount > 0)
+                            {
+                                NewTr->AddSection({ 0.0f, World.AnimationSequence.Duration, 0u, 1.0f, true, 0.0f });
+                            }
+                        }
                     }
                 }
             }
-            else
+            else // StateMachine
             {
-                int ClipIdx = static_cast<int>(Node->SkelAnimClip);
-                const char* ClipItems[] = { "待机呼吸 (IdleBreathing)", "行走摆臂 (WalkCycle)", "挥手致意 (WaveGreeting)" };
-                if (ImGui::Combo("动画片段", &ClipIdx, ClipItems, 3))
+                if (Node->SkelStateMachine.States.empty() && Node->SkelMesh && Node->SkelMesh->HasSkeleton())
                 {
-                    Node->SkelAnimClip = static_cast<ESkeletalAnimClip>(ClipIdx);
+                    Node->SkelStateMachine = FAnimStateMachine::CreateDefaultForSkeleton(Node->SkelMesh->RenderData.Skeleton);
+                }
+                float Speed = Node->SkelStateMachine.GetFloatParam("Speed", 0.0f);
+                if (ImGui::SliderFloat("状态机 Speed", &Speed, 0.0f, 400.0f, "%.0f"))
+                {
+                    Node->SkelStateMachine.SetFloatParam("Speed", Speed);
+                }
+                ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.62f, 1.0f),
+                    "当前状态: %s", Node->SkelStateMachine.GetCurrentStateName());
+                if (Node->SkelStateMachine.IsBlending())
+                {
+                    char Bld[96]{};
+                    std::snprintf(Bld, sizeof(Bld), "%s -> %s (%.0f%%)",
+                        Node->SkelStateMachine.GetPrevStateName(),
+                        Node->SkelStateMachine.GetCurrentStateName(),
+                        Node->SkelStateMachine.GetBlendAlpha() * 100.0f);
+                    ImGui::ProgressBar(Node->SkelStateMachine.GetBlendAlpha(), ImVec2(-1.0f, 0.0f), Bld);
                 }
             }
-            ImGui::SliderFloat("播放速度", &Node->SkelAnimSpeed, 0.0f, 4.0f);
+
             float Col[3] = { Node->SkelColor.X, Node->SkelColor.Y, Node->SkelColor.Z };
             if (ImGui::ColorEdit3("基础色", Col))
                 Node->SkelColor = FVector(Col[0], Col[1], Col[2]);

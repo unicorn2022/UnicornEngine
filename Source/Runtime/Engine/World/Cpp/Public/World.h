@@ -3,6 +3,7 @@
 #include "Scene.h"
 #include "PhysicsScene.h"
 #include "AnimationSequence.h"
+#include "AnimStateMachine.h"
 #include <algorithm>
 #include <cmath>
 
@@ -126,6 +127,9 @@ struct FSceneNode
     ESkeletalAnimClip SkelAnimClip = ESkeletalAnimClip::WaveGreeting;
     TSharedPtr<UStaticMesh> SkelMesh;
     uint32 SkelClipIndex = 0;
+    ESkeletalAnimMode SkelAnimMode = ESkeletalAnimMode::SingleClip;
+    FSkeletalPoseEval SkelPoseEval;
+    FAnimStateMachine SkelStateMachine;
 
     // Vegetation payload
     FVector VegBaseColor = FVector(0.14f, 0.36f, 0.12f);
@@ -162,7 +166,7 @@ public:
         class FDynamicRHI& RHI,
         const FString& CacheDirOverride = "");
 
-    bool SaveSceneToFile(const FString& FilePath);
+    bool SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths = true, const FString& ExportCacheDir = "");
     bool LoadSceneFromFile(const FString& FilePath, class FDynamicRHI& RHI);
 
     void Tick(float DeltaSec, float TimeSec);

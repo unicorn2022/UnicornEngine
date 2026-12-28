@@ -252,7 +252,15 @@ bool UEditorEngine::InitImGui()
                 Builder.AddText(Tr.CachedNodeName.c_str());
             }
         }
+        for (const auto& Tr : EditorWorld->AnimationSequence.SkeletalTracks)
+        {
+            if (!Tr.CachedNodeName.empty())
+            {
+                Builder.AddText(Tr.CachedNodeName.c_str());
+            }
+        }
     }
+    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败");
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -481,19 +489,173 @@ void UEditorEngine::RecreateViewportRT(uint32 NewW, uint32 NewH)
     }
 }
 
+namespace
+{
+#ifdef _WIN32
+    struct FPieCloseCtx
+    {
+        DWORD TargetPid = 0;
+    };
+
+    BOOL CALLBACK EnumClosePieWindowProc(HWND Hwnd, LPARAM LParam)
+    {
+        const auto* Ctx = reinterpret_cast<const FPieCloseCtx*>(LParam);
+        DWORD Pid = 0;
+        GetWindowThreadProcessId(Hwnd, &Pid);
+        if (Pid == Ctx->TargetPid)
+        {
+            PostMessageW(Hwnd, WM_CLOSE, 0, 0);
+        }
+        return TRUE;
+    }
+#endif
+}
+
 void UEditorEngine::EnterPIE()
 {
-    if (bInPIE || !EditorWorld) return;
+    if (bInPIE || !EditorWorld || ActiveImportTask) return;
+#ifdef _WIN32
+    PIESnapshotPath = FPaths::CacheDir() + "/PIE/PIE_Session.uscene";
+    const FString CacheDir = !EditorWorld->SceneDirectory.empty()
+        ? FPaths::SceneAssetCacheDir(EditorWorld->SceneDirectory)
+        : FPaths::AssetCacheDir();
+
+    if (!EditorWorld->SaveSceneToFile(PIESnapshotPath, /*bUpdateActivePaths=*/false, CacheDir))
+    {
+        ShowSceneToast("PIE 启动失败：无法写出临时场景快照");
+        return;
+    }
+
+    wchar_t ExePathBuf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, ExePathBuf, MAX_PATH);
+    const std::filesystem::path GameExePath = std::filesystem::path(ExePathBuf).parent_path() / L"UnicornGame.exe";
+    if (!std::filesystem::exists(GameExePath))
+    {
+        ShowSceneToast("PIE 启动失败：未找到同目录 UnicornGame.exe");
+        UNICORN_LOG(LogTemp, Error, "PIE 启动失败，未找到: %s", WideToUtf8(GameExePath.wstring()).c_str());
+        return;
+    }
+
+    FString CmdArgs = "\"" + WideToUtf8(GameExePath.wstring()) + "\" --scene \"" + PIESnapshotPath + "\" --pie --width 1280 --height 720";
+
+    const auto& GA = Pipeline.GetGraphAsset();
+    const FString Vis = GA.GetStageImpl("Visibility");
+    if (Vis == "ForwardVisibilityPass") CmdArgs += " --visibility forward";
+    else if (Vis == "GPUDrivenVisibilityPass") CmdArgs += " --visibility gpudriven";
+
+    const FString Light = GA.GetStageImpl("DeferredLighting");
+    if (Light == "StandardDeferredLightingPass") CmdArgs += " --lighting standard";
+    else if (Light == "ClusteredDeferredLightingPass") CmdArgs += " --lighting clustered";
+
+    const FString GI = GA.GetStageImpl("GlobalIllumination");
+    if (GI == "NullRenderPass") CmdArgs += " --gi off";
+    else if (GI == "SSGIPass") CmdArgs += " --gi ssgi";
+    else if (GI == "DDGIPass") CmdArgs += " --gi ddgi";
+    else if (GI == "ReSTIRGIPass") CmdArgs += " --gi restir";
+    else if (GI == "HybridGIPass") CmdArgs += " --gi hybrid";
+
+    const FString Den = GA.GetStageImpl("GIDenoiser");
+    if (Den == "NullRenderPass") CmdArgs += " --denoiser off";
+    else if (Den == "ReLAXDenoiserPass") CmdArgs += " --denoiser relax";
+    else if (Den == "BilateralDenoiserPass") CmdArgs += " --denoiser bilateral";
+    else if (Den == "SVGFDenoiserPass") CmdArgs += " --denoiser svgf";
+
+    const FString TAA = GA.GetStageImpl("TemporalAA");
+    if (TAA == "NullRenderPass") CmdArgs += " --taa off";
+    else if (TAA == "TAAPass") CmdArgs += " --taa on";
+
+    std::wstring CmdWide = Utf8ToWide(CmdArgs);
+    const std::wstring WorkDirWide = std::filesystem::current_path().wstring();
+
+    STARTUPINFOW SI{};
+    SI.cb = sizeof(SI);
+    PROCESS_INFORMATION PI{};
+    if (!CreateProcessW(
+            GameExePath.c_str(),
+            CmdWide.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            0,
+            nullptr,
+            WorkDirWide.c_str(),
+            &SI,
+            &PI))
+    {
+        const DWORD Err = GetLastError();
+        ShowSceneToast("PIE 启动失败：CreateProcessW 错误 " + std::to_string(Err));
+        UNICORN_LOG(LogTemp, Error, "PIE CreateProcessW 失败 (Err=%lu): %s", Err, CmdArgs.c_str());
+        return;
+    }
+
+    CloseHandle(PI.hThread);
+    PIEProcessHandle = PI.hProcess;
+    PIEProcessId = static_cast<uint32>(PI.dwProcessId);
+    bInPIE = true;
+    ShowSceneToast("已启动 PIE 独立运行窗口");
+    UNICORN_LOG(LogTemp, Display, "已启动 PIE 独立运行窗口 (PID=%u, Cmd=%s)", PIEProcessId, CmdArgs.c_str());
+#else
     FRenderThread::Get().Flush();
     PIEWorld = EditorWorld->CloneForPIE();
     ActiveWorld = PIEWorld;
     bInPIE = true;
     UNICORN_LOG(LogTemp, Display, "已进入运行 (PIE) 模式");
+#endif
+}
+
+void UEditorEngine::PollPIEProcess()
+{
+#ifdef _WIN32
+    if (!bInPIE || !PIEProcessHandle) return;
+    if (WaitForSingleObject(static_cast<HANDLE>(PIEProcessHandle), 0) == WAIT_OBJECT_0)
+    {
+        CloseHandle(static_cast<HANDLE>(PIEProcessHandle));
+        PIEProcessHandle = nullptr;
+        PIEProcessId = 0;
+        bInPIE = false;
+        if (!PIESnapshotPath.empty())
+        {
+            std::error_code EC;
+            std::filesystem::remove(PIESnapshotPath, EC);
+            PIESnapshotPath.clear();
+        }
+        ShowSceneToast("PIE 独立窗口已关闭");
+        UNICORN_LOG(LogTemp, Display, "PIE 独立窗口进程已退出");
+    }
+#endif
 }
 
 void UEditorEngine::ExitPIE()
 {
     if (!bInPIE) return;
+#ifdef _WIN32
+    if (PIEProcessHandle)
+    {
+        HANDLE Proc = static_cast<HANDLE>(PIEProcessHandle);
+        if (WaitForSingleObject(Proc, 0) != WAIT_OBJECT_0)
+        {
+            FPieCloseCtx Ctx{ static_cast<DWORD>(PIEProcessId) };
+            EnumWindows(EnumClosePieWindowProc, reinterpret_cast<LPARAM>(&Ctx));
+            if (WaitForSingleObject(Proc, 1500) != WAIT_OBJECT_0)
+            {
+                TerminateProcess(Proc, 0);
+                WaitForSingleObject(Proc, 500);
+            }
+        }
+        CloseHandle(Proc);
+        PIEProcessHandle = nullptr;
+        PIEProcessId = 0;
+    }
+    if (!PIESnapshotPath.empty())
+    {
+        std::error_code EC;
+        std::filesystem::remove(PIESnapshotPath, EC);
+        PIESnapshotPath.clear();
+    }
+    bInPIE = false;
+    ShowSceneToast("已停止 PIE 运行窗口");
+    UNICORN_LOG(LogTemp, Display, "已停止 PIE 独立运行窗口");
+#else
     FRenderThread::Get().Flush();
     ActiveWorld = EditorWorld;
     if (PIEWorld)
@@ -503,6 +665,7 @@ void UEditorEngine::ExitPIE()
     }
     bInPIE = false;
     UNICORN_LOG(LogTemp, Display, "已退出运行 (PIE) 模式并恢复编辑世界");
+#endif
 }
 
 void UEditorEngine::ShowSceneToast(const FString& Message)
@@ -890,6 +1053,8 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             if (ImGui::SmallButton(LOCTEXT("Toolbar_StopPIE", "停止 (PIE)").ToString().c_str()))
                 ExitPIE();
             ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.42f, 0.90f, 0.58f, 1.0f), "PIE 独立窗口运行中...");
         }
         if (SceneStatusToastTimer > 0.0f && !SceneStatusToast.empty())
         {
@@ -927,6 +1092,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Details", "属性检视器").ToString() + "###DetailsPanel").c_str(), RightID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_RenderGraph", "特效图编辑器").ToString() + "###RenderGraphPanel").c_str(), BottomID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Sequencer", "动画序列").ToString() + "###SequencerPanel").c_str(), BottomID);
+        ImGui::DockBuilderDockWindow((LOCTEXT("Panel_AnimStateMachine", "动画状态机").ToString() + "###AnimStateMachinePanel").c_str(), BottomID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Profiler", "内存与 GPU 剖析器").ToString() + "###ProfilerPanel").c_str(), BottomRightID);
         ImGui::DockBuilderFinish(DockID);
     }
@@ -950,7 +1116,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
     const auto VPRes = ViewportPanel.Draw(
         bImporting ? nullptr : ViewportImGuiDescSet, ViewportRTSize, SmoothedFps, Pipeline, InspectSelection,
         ActiveWorld.get(), OutlinerPanel.SelectedNodeId, SceneView,
-        !bInPIE && !bImporting, !bLookingWithMouse && !bImporting);
+        !bImporting, !bLookingWithMouse && !bImporting);
     bViewportHovered = VPRes.bHovered;
     bGizmoActive = VPRes.bGizmoActive;
     PendingViewportSize = VPRes.DesiredSize;
@@ -960,6 +1126,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         OutlinerPanel.Draw(*ActiveWorld);
         DetailsPanel.Draw(*ActiveWorld, Pipeline, OutlinerPanel.SelectedNodeId);
         const auto SeqRes = SequencerPanel.Draw(*ActiveWorld, OutlinerPanel.SelectedNodeId, DeltaSec);
+        AnimStateMachinePanel.Draw(*ActiveWorld, OutlinerPanel.SelectedNodeId, DeltaSec);
 
         // Global 'K' hotkey inserts/updates a Transform keyframe on the selected node
         const ImGuiIO& IO = ImGui::GetIO();
@@ -1014,6 +1181,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
 
 void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex)
 {
+    PollPIEProcess();
     PollAsyncSceneImport();
     if (!ActiveWorld && !ActiveImportTask) return;
 
