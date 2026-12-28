@@ -2,6 +2,7 @@
 // SSGI Temporal Reprojection, Disocclusion Reject & 3x3 Variance Clamp
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FSSGITemporalPC
 {
@@ -35,14 +36,15 @@ float Luminance(float3 C)
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
-    uint HalfW = ViewBuf.Load(220u);
-    uint HalfH = ViewBuf.Load(224u);
+    FReSTIRViewUniformGPU ViewU = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
+    uint HalfW = ViewU.HalfW;
+    uint HalfH = ViewU.HalfH;
     if (DTid.x >= HalfW || DTid.y >= HalfH)
     {
         return;
     }
 
-    float NearZ = asfloat(ViewBuf.Load(204u));
+    float NearZ = ViewU.NearZ;
     float2 InvHalf = 1.0 / float2(float(HalfW), float(HalfH));
     float2 UV = (float2(DTid.xy) + 0.5) * InvHalf;
 

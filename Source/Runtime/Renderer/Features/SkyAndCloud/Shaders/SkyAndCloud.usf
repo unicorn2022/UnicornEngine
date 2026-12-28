@@ -3,6 +3,7 @@
 // UE LH Z-Up (1 unit = 1 cm)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FSkyAndCloudPC
 {
@@ -21,16 +22,7 @@ ConstantBuffer<FSkyAndCloudPC> PC;
 
 float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(Buf, ByteOffset);
 }
 
 float Hash31(float3 P)
@@ -230,10 +222,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
 
     float4x4 InvViewProj = LoadMat4(UBO, 0u);
-    float4 CamPosTime    = asfloat(UBO.Load4(64u));
-    float4 SunDirInt     = asfloat(UBO.Load4(80u));
-    float4 SunColCov     = asfloat(UBO.Load4(96u));
-    float4 CloudParams   = asfloat(UBO.Load4(112u));
+    FSkyCloudUniformGPU SkyU = UBO.Load<FSkyCloudUniformGPU>(0u);
+    float4 CamPosTime    = SkyU.CamPosTime;
+    float4 SunDirInt     = SkyU.SunDirInt;
+    float4 SunColCov     = SkyU.SunColCov;
+    float4 CloudParams   = SkyU.CloudParams;
 
     float3 CamPos        = CamPosTime.xyz;
     float TimeSec        = CamPosTime.w;

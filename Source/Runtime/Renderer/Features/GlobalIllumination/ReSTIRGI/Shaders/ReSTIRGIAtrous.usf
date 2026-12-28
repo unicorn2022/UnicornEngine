@@ -2,6 +2,7 @@
 // ReSTIR GI Pass 5: Edge-Avoiding A-Trous Spatial Denoise (3 iterations)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FReSTIRAtrousPC
 {
@@ -22,8 +23,9 @@ ConstantBuffer<FReSTIRAtrousPC> PC;
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
-    uint HalfW = ViewBuf.Load(220u);
-    uint HalfH = ViewBuf.Load(224u);
+    FReSTIRViewUniformGPU ViewU = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
+    uint HalfW = ViewU.HalfW;
+    uint HalfH = ViewU.HalfH;
     if (DTid.x >= HalfW || DTid.y >= HalfH)
     {
         return;

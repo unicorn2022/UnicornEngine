@@ -100,6 +100,22 @@ DEFAULT_CASES = [
         compare_golden=False,
         frames=8,
     ),
+    RegressionCase(
+        "sponza_dlss_sr_smoke",
+        0,
+        "Content/Scenes/Sponza/Sponza.uscene",
+        ["--taa", "dlss", "--dlss-quality", "quality"],
+        compare_golden=False,
+        frames=8,
+    ),
+    RegressionCase(
+        "sponza_restir_dlrr_smoke",
+        0,
+        "Content/Scenes/Sponza/Sponza.uscene",
+        ["--gi", "restir", "--denoiser", "dlrr", "--dlss-quality", "quality"],
+        compare_golden=False,
+        frames=8,
+    ),
 ]
 
 

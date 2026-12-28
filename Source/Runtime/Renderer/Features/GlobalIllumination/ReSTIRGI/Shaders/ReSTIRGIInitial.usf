@@ -258,18 +258,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * 16u);
                 uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
 
-                uint I0 = Info.BaseVertex + RTIdxBuf.Load((GlobalTriIdx * 3u + 0u) * 4u);
-                uint I1 = Info.BaseVertex + RTIdxBuf.Load((GlobalTriIdx * 3u + 1u) * 4u);
-                uint I2 = Info.BaseVertex + RTIdxBuf.Load((GlobalTriIdx * 3u + 2u) * 4u);
+                uint I0 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 0u) * 4u);
+                uint I1 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 1u) * 4u);
+                uint I2 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 2u) * 4u);
 
-                float3 N0  = asfloat(VtxBuf.Load3(I0 * 48u + 12u));
-                float3 N1  = asfloat(VtxBuf.Load3(I1 * 48u + 12u));
-                float3 N2  = asfloat(VtxBuf.Load3(I2 * 48u + 12u));
-                float2 UV0 = asfloat(VtxBuf.Load2(I0 * 48u + 40u));
-                float2 UV1 = asfloat(VtxBuf.Load2(I1 * 48u + 40u));
-                float2 UV2 = asfloat(VtxBuf.Load2(I2 * 48u + 40u));
-                float3 LocalN = normalize(N0 * W0 + N1 * Bary.x + N2 * Bary.y);
-                float2 HitUV  = UV0 * W0 + UV1 * Bary.x + UV2 * Bary.y;
+                FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>(I0 * 48u);
+                FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>(I1 * 48u);
+                FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>(I2 * 48u);
+                float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
+                float2 HitUV  = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
                 float4x4 WMat = LoadInstanceWorldMat(InstBuf, InstIdx);
                 HitNorm = normalize(mul((float3x3)WMat, LocalN));

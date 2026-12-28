@@ -3,6 +3,7 @@
 // ============================================================================
 #define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/BRDF.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FTranslucentPC
 {
@@ -17,16 +18,7 @@ ConstantBuffer<FTranslucentPC> PC;
 
 float4x4 LoadMat4(ByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRO(Buf, ByteOffset);
 }
 
 struct FVSInput
@@ -70,17 +62,18 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
     ByteAddressBuffer ObjBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ObjectBufIdx)];
 
-    float4 CamPosTime = asfloat(ViewBuf.Load4(64u));
-    float4 SunDirInt  = asfloat(ViewBuf.Load4(80u));
-    float4 SunColCnt  = asfloat(ViewBuf.Load4(96u));
+    FTranslucentViewUniformGPU ViewU = ViewBuf.Load<FTranslucentViewUniformGPU>(0u);
+    float4 CamPosTime = ViewU.CamPosTime;
+    float4 SunDirInt  = ViewU.SunDirInt;
+    float4 SunColCnt  = ViewU.SunColCnt;
     uint PLCount      = min(asuint(SunColCnt.w), 8u);
 
 #ifdef TRANSMISSIVE_ASSET
-    uint ObjOff = PC.ObjectIndex * 128u;
-    float4 BaseColTrans   = asfloat(ObjBuf.Load4(ObjOff + 64u));
-    float4 AttenColDist   = asfloat(ObjBuf.Load4(ObjOff + 80u));
-    float4 Params         = asfloat(ObjBuf.Load4(ObjOff + 96u)); // x=Rough, y=IOR, z=Thickness, w=Metallic
-    uint4  TexIdx         = ObjBuf.Load4(ObjOff + 112u);         // x=Albedo, y=Thickness, z=Sampler
+    FTranslucentAssetGPU Obj = ObjBuf.Load<FTranslucentAssetGPU>(PC.ObjectIndex * 128u);
+    float4 BaseColTrans   = Obj.BaseColTrans;
+    float4 AttenColDist   = Obj.AttenColDist;
+    float4 Params         = Obj.Params; // x=Rough, y=IOR, z=Thickness, w=Metallic
+    uint4  TexIdx         = uint4(Obj.TexIdx[0], Obj.TexIdx[1], Obj.TexIdx[2], Obj.TexIdx[3]); // x=Albedo, y=Thickness, z=Sampler
 
     float3 BaseColor = BaseColTrans.rgb;
     float  Trans     = saturate(BaseColTrans.a);
@@ -107,9 +100,9 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     float  Emissive = 0.0;
     BaseColor *= VolumeTransmittance;
 #else
-    uint ObjOff = PC.ObjectIndex * 96u;
-    float4 BaseColOp = asfloat(ObjBuf.Load4(ObjOff + 64u));
-    float4 Params    = asfloat(ObjBuf.Load4(ObjOff + 80u)); // x=Rough, y=IOR, z=Emissive, w=Shape
+    FTranslucentProcGPU Obj = ObjBuf.Load<FTranslucentProcGPU>(PC.ObjectIndex * 96u);
+    float4 BaseColOp = Obj.BaseColOp;
+    float4 Params    = Obj.Params; // x=Rough, y=IOR, z=Emissive, w=Shape
 
     float3 BaseColor = BaseColOp.rgb;
     float Opacity    = saturate(BaseColOp.a);
@@ -146,9 +139,9 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     // Forward point lights (up to 8)
     for (uint i = 0u; i < PLCount; ++i)
     {
-        uint LOff = 112u + i * 32u;
-        float4 PLPosR = asfloat(ViewBuf.Load4(LOff + 0u));
-        float4 PLColI = asfloat(ViewBuf.Load4(LOff + 16u));
+        FDDGIPointLightGPU PL = ViewBuf.Load<FDDGIPointLightGPU>(112u + i * 32u);
+        float4 PLPosR = float4(PL.Position, PL.Radius);
+        float4 PLColI = float4(PL.Color, PL.Intensity);
         float3 ToL = PLPosR.xyz - Input.WorldPos;
         float Dist = length(ToL);
         if (Dist < PLPosR.w)

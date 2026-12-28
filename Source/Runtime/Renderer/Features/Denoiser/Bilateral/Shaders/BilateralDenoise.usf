@@ -3,6 +3,7 @@
 // Zero temporal ghosting; ideal for fast camera/object motion comparison.
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FBilateralPC
 {
@@ -28,9 +29,10 @@ float Luminance(float3 C)
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
-    uint HalfW = ViewBuf.Load(0u);
-    uint HalfH = ViewBuf.Load(4u);
-    float NearZ = asfloat(ViewBuf.Load(8u));
+    FDenoiseViewUniformGPU DU = ViewBuf.Load<FDenoiseViewUniformGPU>(0u);
+    uint HalfW = DU.HalfW;
+    uint HalfH = DU.HalfH;
+    float NearZ = DU.NearZ;
     if (DTid.x >= HalfW || DTid.y >= HalfH) return;
 
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];

@@ -59,8 +59,14 @@ bool FToneMappingPass::Initialize(FDynamicRHI& RHI, EPixelFormat OutputFormat)
     LinearSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::ClampToEdge, 1.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
-    const auto VSOut   = SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.usf", "MainVS", EShaderFrequency::Vertex });
-    const auto PSOut   = SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.usf", "MainPS", EShaderFrequency::Pixel });
+    // Prefer Slang backend when available (M16-3), falling back seamlessly to HLSL DXC.
+    FShaderCompileOutput VSOut = SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.slang", "MainVS", EShaderFrequency::Vertex });
+    FShaderCompileOutput PSOut = SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.slang", "MainPS", EShaderFrequency::Pixel });
+    if (!VSOut.bSuccess || !PSOut.bSuccess)
+    {
+        VSOut = SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.usf", "MainVS", EShaderFrequency::Vertex });
+        PSOut = SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.usf", "MainPS", EShaderFrequency::Pixel });
+    }
     const auto ExtOut  = SCM.CompileShader({ "/Features/PostProcess/Bloom.usf", "BloomExtractCS", EShaderFrequency::Compute });
     const auto BlurHOut= SCM.CompileShader({ "/Features/PostProcess/Bloom.usf", "BloomBlurHCS", EShaderFrequency::Compute });
     const auto BlurVOut= SCM.CompileShader({ "/Features/PostProcess/Bloom.usf", "BloomBlurVCS", EShaderFrequency::Compute });

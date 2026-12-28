@@ -91,17 +91,7 @@ float3 ShadeSurfaceHit(
 
 float4x4 LoadInstanceWorldMat(RWByteAddressBuffer InstBuf, uint InstIdx)
 {
-    uint Base = InstIdx * 160u;
-    float4 C0 = asfloat(InstBuf.Load4(Base + 0u));
-    float4 C1 = asfloat(InstBuf.Load4(Base + 16u));
-    float4 C2 = asfloat(InstBuf.Load4(Base + 32u));
-    float4 C3 = asfloat(InstBuf.Load4(Base + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(InstBuf, InstIdx * 160u);
 }
 
 [numthreads(64, 1, 1)]
@@ -167,20 +157,17 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
 
             RWByteAddressBuffer RTIdxBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTIndexBufIdx)];
-            uint I0 = Info.BaseVertex + RTIdxBuf.Load((GlobalTriIdx * 3u + 0u) * 4u);
-            uint I1 = Info.BaseVertex + RTIdxBuf.Load((GlobalTriIdx * 3u + 1u) * 4u);
-            uint I2 = Info.BaseVertex + RTIdxBuf.Load((GlobalTriIdx * 3u + 2u) * 4u);
+            uint I0 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 0u) * 4u);
+            uint I1 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 1u) * 4u);
+            uint I2 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 2u) * 4u);
 
             // FStaticMeshVertex stride = 48 bytes: Pos(0), Normal(12), Tangent(24), UV(40)
             RWByteAddressBuffer VtxBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneVertexBufIdx)];
-            float3 N0 = asfloat(VtxBuf.Load3(I0 * 48u + 12u));
-            float3 N1 = asfloat(VtxBuf.Load3(I1 * 48u + 12u));
-            float3 N2 = asfloat(VtxBuf.Load3(I2 * 48u + 12u));
-            float2 UV0 = asfloat(VtxBuf.Load2(I0 * 48u + 40u));
-            float2 UV1 = asfloat(VtxBuf.Load2(I1 * 48u + 40u));
-            float2 UV2 = asfloat(VtxBuf.Load2(I2 * 48u + 40u));
-            float3 LocalN = normalize(N0 * W0 + N1 * Bary.x + N2 * Bary.y);
-            float2 UV = UV0 * W0 + UV1 * Bary.x + UV2 * Bary.y;
+            FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>(I0 * 48u);
+            FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>(I1 * 48u);
+            FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>(I2 * 48u);
+            float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
+            float2 UV = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
             RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneInstanceBufIdx)];
             float4x4 WMat = LoadInstanceWorldMat(InstBuf, InstIdx);

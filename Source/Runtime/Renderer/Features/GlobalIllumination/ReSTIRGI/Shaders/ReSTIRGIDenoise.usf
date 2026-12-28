@@ -2,6 +2,7 @@
 // ReSTIR GI Pass 4: Final Resolve + Temporal EMA & Edge-Avoiding A-Trous Denoise
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FReSTIRResolvePC
 {
@@ -53,11 +54,11 @@ float Luminance(float3 C)
 
 FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
 {
-    uint Base = Index * 64u;
-    uint4 A = Buf.Load4(Base + 0u);
-    uint4 B = Buf.Load4(Base + 16u);
-    uint4 C = Buf.Load4(Base + 32u);
-    uint4 D = Buf.Load4(Base + 48u);
+    FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * 64u);
+    uint4 A = uint4(Raw.A[0], Raw.A[1], Raw.A[2], Raw.A[3]);
+    uint4 B = uint4(Raw.B[0], Raw.B[1], Raw.B[2], Raw.B[3]);
+    uint4 C = uint4(Raw.C[0], Raw.C[1], Raw.C[2], Raw.C[3]);
+    uint4 D = uint4(Raw.D[0], Raw.D[1], Raw.D[2], Raw.D[3]);
     FReservoir R;
     R.SamplePos = asfloat(A.xyz);
     R.WeightSum = asfloat(A.w);
@@ -74,8 +75,9 @@ FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
 void ResolveCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
-    uint HalfW = ViewBuf.Load(220u);
-    uint HalfH = ViewBuf.Load(224u);
+    FReSTIRViewUniformGPU ViewU = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
+    uint HalfW = ViewU.HalfW;
+    uint HalfH = ViewU.HalfH;
     if (DTid.x >= HalfW || DTid.y >= HalfH)
     {
         return;

@@ -2,6 +2,7 @@
 // SSGI Half-Resolution Cosine-Weighted Hemisphere Ray Marching
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FSSGIRayMarchPC
 {
@@ -24,16 +25,7 @@ ConstantBuffer<FSSGIRayMarchPC> PC;
 
 float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(Buf, ByteOffset);
 }
 
 void BuildOrthonormalBasis(float3 N, out float3 T, out float3 B)
@@ -58,8 +50,9 @@ float3 CosineSampleHemisphere(float2 U, float3 N)
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
-    uint HalfW = ViewBuf.Load(220u);
-    uint HalfH = ViewBuf.Load(224u);
+    FReSTIRViewUniformGPU ViewU = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
+    uint HalfW = ViewU.HalfW;
+    uint HalfH = ViewU.HalfH;
     if (DTid.x >= HalfW || DTid.y >= HalfH)
     {
         return;
@@ -83,14 +76,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float4x4 ViewProj     = LoadMat4(ViewBuf, 0u);
     float4x4 InvViewProj  = LoadMat4(ViewBuf, 64u);
     float4x4 PrevViewProj = LoadMat4(ViewBuf, 128u);
-    float3 CameraPos      = asfloat(ViewBuf.Load3(192u));
-    float NearZ           = asfloat(ViewBuf.Load(204u));
-    uint FrameIdx         = ViewBuf.Load(228u);
-    uint RaySteps         = ViewBuf.Load(232u);
-    float RayRadiusCm     = asfloat(ViewBuf.Load(236u));
-    float ThicknessCm     = asfloat(ViewBuf.Load(240u));
-    uint bHasHiZ          = ViewBuf.Load(244u);
-    uint bHasPrevColor    = ViewBuf.Load(248u);
+    float3 CameraPos      = ViewU.CameraPos;
+    float NearZ           = ViewU.NearZ;
+    uint FrameIdx         = ViewU.FrameIdx;
+    uint RaySteps         = ViewU.RaySteps;
+    float RayRadiusCm     = ViewU.RayRadiusCm;
+    float ThicknessCm     = ViewU.ThicknessCm;
+    uint bHasHiZ          = ViewU.bHasHiZ;
+    uint bHasPrevColor    = ViewU.bHasPrevColor;
 
     if (bHasPrevColor == 0u)
     {

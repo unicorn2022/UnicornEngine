@@ -5,6 +5,7 @@
 // ============================================================================
 #define UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 [[vk::binding(2, 0)]] RWTexture2D<uint> BindlessVisImages[];
 
@@ -49,16 +50,7 @@ FVSOutput MainVS(uint VertexID : SV_VertexID)
 
 float4x4 LoadMatrixFromBuffer(RWByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(Buf, ByteOffset);
 }
 
 // Exact homogeneous clip-space perspective-correct barycentric weights (safe even when C.w <= 0)
@@ -72,10 +64,10 @@ float3 ComputeClipBary(float2 NDC, float3 E0, float3 E1, float3 E2)
 
 void LoadVertex(RWByteAddressBuffer VBuf, uint VertexIndex, out float3 Pos, out float3 Norm, out float2 UV)
 {
-    uint ByteOff = VertexIndex * 48u;
-    Pos  = asfloat(VBuf.Load3(ByteOff + 0u));
-    Norm = asfloat(VBuf.Load3(ByteOff + 12u));
-    UV   = asfloat(VBuf.Load2(ByteOff + 40u));
+    FStaticMeshVertexGPU V = VBuf.Load<FStaticMeshVertexGPU>(VertexIndex * 48u);
+    Pos  = V.Position;
+    Norm = V.Normal;
+    UV   = V.UV;
 }
 
 FGBufferOutput MainPS(FVSOutput Input)
@@ -123,16 +115,17 @@ FGBufferOutput MainPS(FVSOutput Input)
     uint InstOff          = InstanceID * 160u;
     float4x4 WorldMat     = LoadMatrixFromBuffer(InstBuf, InstOff);
     float4x4 PrevWorldMat = LoadMatrixFromBuffer(InstBuf, InstOff + 64u);
-    uint BaseVertex       = InstBuf.Load(InstOff + 144u);
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstOff);
+    uint BaseVertex       = Inst.BaseVertex;
 
-    uint MLOff          = GlobalMeshletID * 64u;
-    uint FirstDrawIndex = MLBuf.Load(MLOff + 44u);
-    uint MaterialIndex  = MLBuf.Load(MLOff + 56u);
+    FGPUMeshlet ML      = MLBuf.Load<FGPUMeshlet>(GlobalMeshletID * 64u);
+    uint FirstDrawIndex = ML.FirstDrawIndex;
+    uint MaterialIndex  = ML.MaterialIndex;
 
     uint TriByteOff = (FirstDrawIndex + LocalPrimID * 3u) * 4u;
-    uint I0 = BaseVertex + IBuf.Load(TriByteOff + 0u);
-    uint I1 = BaseVertex + IBuf.Load(TriByteOff + 4u);
-    uint I2 = BaseVertex + IBuf.Load(TriByteOff + 8u);
+    uint I0 = BaseVertex + IBuf.Load<uint>(TriByteOff + 0u);
+    uint I1 = BaseVertex + IBuf.Load<uint>(TriByteOff + 4u);
+    uint I2 = BaseVertex + IBuf.Load<uint>(TriByteOff + 8u);
 
     float3 Pos0, Pos1, Pos2;
     float3 N0, N1, N2;
@@ -177,19 +170,19 @@ FGBufferOutput MainPS(FVSOutput Input)
     float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
 
     // Load material (64B layout, M16-2)
-    uint MatOff = MaterialIndex * 64u;
-    float3 BaseColor      = asfloat(MatBuf.Load3(MatOff + 0u));
-    float  Metallic       = asfloat(MatBuf.Load(MatOff + 16u));
-    float  Roughness      = asfloat(MatBuf.Load(MatOff + 20u));
-    float  ShadingModelId = asfloat(MatBuf.Load(MatOff + 24u));
-    uint   PackTex        = MatBuf.Load(MatOff + 28u);
+    FGPUMaterialData Mat  = MatBuf.Load<FGPUMaterialData>(MaterialIndex * 64u);
+    float3 BaseColor      = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
+    float  Metallic       = Mat.Metallic;
+    float  Roughness      = Mat.Roughness;
+    float  ShadingModelId = Mat.ShadingModelId;
+    uint   PackTex        = Mat.PackTexIndices;
     uint   AlbedoTexIdx = PackTex & 0xFFFFu;
     uint   MRTexIdx     = PackTex >> 16u;
-    float3 Emissive     = asfloat(MatBuf.Load3(MatOff + 32u));
-    uint   PackEmNorm   = MatBuf.Load(MatOff + 44u);
+    float3 Emissive     = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
+    uint   PackEmNorm   = Mat.EmissiveTexIdx;
     uint   EmissiveTexIdx = PackEmNorm & 0xFFFFu;
     uint   NormalTexIdx   = PackEmNorm >> 16u;
-    float  NormalScale    = asfloat(MatBuf.Load(MatOff + 56u));
+    float  NormalScale    = Mat.NormalScale;
 
     float2 dUVdx = clamp(UVdx - UV, -0.25, 0.25);
     float2 dUVdy = clamp(UVdy - UV, -0.25, 0.25);

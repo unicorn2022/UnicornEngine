@@ -2,6 +2,7 @@
 // Standalone SVGF Temporal Reprojection, Variance Clamp & Moments Accumulation
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FSVGFTemporalPC
 {
@@ -35,11 +36,12 @@ float Luminance(float3 C)
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
-    uint HalfW = ViewBuf.Load(0u);
-    uint HalfH = ViewBuf.Load(4u);
+    FDenoiseViewUniformGPU DU = ViewBuf.Load<FDenoiseViewUniformGPU>(0u);
+    uint HalfW = DU.HalfW;
+    uint HalfH = DU.HalfH;
     if (DTid.x >= HalfW || DTid.y >= HalfH) return;
 
-    float NearZ = asfloat(ViewBuf.Load(8u));
+    float NearZ = DU.NearZ;
     float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
 
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];

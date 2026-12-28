@@ -3,6 +3,7 @@
 // ============================================================================
 #define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FVegetationPC
 {
@@ -42,16 +43,7 @@ struct FGBufferOutput
 
 float4x4 LoadMat4RO(ByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRO(Buf, ByteOffset);
 }
 
 float3 ComputeWindDisplaced(float3 BasePos, float WeightUV, float TimeSec, out float OutSwayX, out float OutSwayY)
@@ -86,7 +78,7 @@ FVSOutput MainVS(FVSInput Input, uint InstanceID : SV_InstanceID)
     uint BaseOff = ClusterIdx * 144u;
     float4x4 CurrMVPUnjit = LoadMat4RO(MatBuf, BaseOff);
     float4x4 PrevMVPUnjit = LoadMat4RO(MatBuf, BaseOff + 64u);
-    float PrevTime = asfloat(MatBuf.Load(BaseOff + 128u));
+    float PrevTime = MatBuf.Load<float>(BaseOff + 128u);
 
     float PrevSwayX = 0.0, PrevSwayY = 0.0;
     float3 PrevDisplaced = ComputeWindDisplaced(Input.Position, WindWeight, PrevTime, PrevSwayX, PrevSwayY);

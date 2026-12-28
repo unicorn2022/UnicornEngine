@@ -2,6 +2,7 @@
 // GPU-Driven Meshlet Cluster Culling (Frustum + Optional Cone + Two-Pass Hi-Z)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FCullPushConstants
 {
@@ -28,16 +29,7 @@ ConstantBuffer<FCullPushConstants> PC;
 
 float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(Buf, ByteOffset);
 }
 
 float ComputeMaxScale(float4x4 M)
@@ -204,23 +196,24 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
     RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
     RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
 
-    float4x4 CurrViewProj = LoadMat4(CamBuf, 0u);
-    float4x4 PrevViewProj = LoadMat4(CamBuf, 64u);
-    float3 CameraPos      = asfloat(CamBuf.Load3(128u));
+    FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
+    float4x4 CurrViewProj = UnpackMat4(CamU.CurrViewProj);
+    float4x4 PrevViewProj = UnpackMat4(CamU.PrevViewProj);
+    float3 CameraPos      = CamU.CameraPos;
     float4x4 HiZViewProj  = (PC.bUsePrevVPForHiZ != 0u) ? PrevViewProj : CurrViewProj;
 
-    uint2 Pair = MLInstBuf.Load2(MeshletInstID * 8u);
-    uint InstanceID = Pair.x;
-    uint GlobalMeshletID = Pair.y;
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * 8u);
+    uint InstanceID = Pair.InstanceID;
+    uint GlobalMeshletID = Pair.GlobalMeshletID;
 
-    float4 WorldBS = asfloat(InstBuf.Load4(InstanceID * 160u + 128u));
-    if (WorldBS.w < 0.0)
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstanceID * 160u);
+    if (Inst.WorldBoundsSphere[3] < 0.0)
     {
         return false; // Hidden scene node
     }
     float4x4 WorldMat = LoadMat4(InstBuf, InstanceID * 160u);
-    uint MLOff = GlobalMeshletID * 64u;
-    float4 LocalSphere = asfloat(MLBuf.Load4(MLOff + 0u));
+    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(GlobalMeshletID * 64u);
+    float4 LocalSphere = float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], ML.BoundsRadius);
 
     float3 WorldCenter = mul(WorldMat, float4(LocalSphere.xyz, 1.0)).xyz;
     float WorldRadius = LocalSphere.w * ComputeMaxScale(WorldMat) * 1.02;
@@ -228,13 +221,12 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
     // Optional normal-cone backface culling (disabled when CullMode::None)
     if (PC.bEnableConeCull != 0u)
     {
-        float4 ApexCutoff = asfloat(MLBuf.Load4(MLOff + 16u));
-        if (ApexCutoff.w < 0.999)
+        if (ML.ConeCutoff < 0.999)
         {
-            float3 LocalAxis = asfloat(MLBuf.Load3(MLOff + 32u));
-            float3 WorldApex = mul(WorldMat, float4(ApexCutoff.xyz, 1.0)).xyz;
+            float3 LocalAxis = float3(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2]);
+            float3 WorldApex = mul(WorldMat, float4(ML.ConeApex[0], ML.ConeApex[1], ML.ConeApex[2], 1.0)).xyz;
             float3 WorldAxis = normalize(mul((float3x3)WorldMat, LocalAxis));
-            if (dot(normalize(WorldApex - CameraPos), WorldAxis) >= ApexCutoff.w)
+            if (dot(normalize(WorldApex - CameraPos), WorldAxis) >= ML.ConeCutoff)
             {
                 return false;
             }
@@ -252,11 +244,12 @@ void EmitMeshletDrawCommand(uint MeshletInstID)
     RWByteAddressBuffer ArgsBuf   = BindlessBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
     RWByteAddressBuffer CntBuf    = BindlessBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
 
-    uint2 Pair = MLInstBuf.Load2(MeshletInstID * 8u);
-    uint BaseVertex     = InstBuf.Load(Pair.x * 160u + 144u);
-    uint MLOff          = Pair.y * 64u;
-    uint FirstDrawIndex = MLBuf.Load(MLOff + 44u);
-    uint TriangleCount  = MLBuf.Load(MLOff + 52u);
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * 8u);
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * 160u);
+    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * 64u);
+    uint BaseVertex     = Inst.BaseVertex;
+    uint FirstDrawIndex = ML.FirstDrawIndex;
+    uint TriangleCount  = ML.TriangleCount;
 
     uint DrawIdx = 0;
     CntBuf.InterlockedAdd(0, 1u, DrawIdx);
@@ -298,7 +291,7 @@ void Phase1CullCS(uint3 DTid : SV_DispatchThreadID)
 void Phase2CullCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer OccCnt = BindlessBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
-    uint TotalOccluded = OccCnt.Load(0);
+    uint TotalOccluded = OccCnt.Load<uint>(0u);
     if (DTid.x >= TotalOccluded)
     {
         return;

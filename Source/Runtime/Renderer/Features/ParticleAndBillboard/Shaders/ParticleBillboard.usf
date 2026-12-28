@@ -3,6 +3,7 @@
 // ============================================================================
 #define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FParticlePC
 {
@@ -17,16 +18,7 @@ ConstantBuffer<FParticlePC> PC;
 
 float4x4 LoadMat4(ByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRO(Buf, ByteOffset);
 }
 
 struct FVSOutput
@@ -45,16 +37,17 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     ByteAddressBuffer Particles = BindlessBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
 
     float4x4 ViewProj = LoadMat4(UBO, 0u);
-    float4 RightDt    = asfloat(UBO.Load4(144u));
-    float4 UpEmit     = asfloat(UBO.Load4(160u));
-    float SizeScale   = asfloat(UBO.Load(188u));
+    FParticleViewUniformGPU ViewU = UBO.Load<FParticleViewUniformGPU>(0u);
+    float4 RightDt    = ViewU.RightDt;
+    float4 UpEmit     = ViewU.UpEmit;
+    float SizeScale   = ViewU.SizeScale;
     float EmitScale   = UpEmit.w;
 
-    uint ByteOff = InstanceID * 64u;
-    float4 PosAndSize = asfloat(Particles.Load4(ByteOff + 0u));
-    float4 VelAndAge  = asfloat(Particles.Load4(ByteOff + 16u));
-    float4 ColAndA    = asfloat(Particles.Load4(ByteOff + 32u));
-    float4 LifeSeed   = asfloat(Particles.Load4(ByteOff + 48u));
+    FParticleGPU P = Particles.Load<FParticleGPU>(InstanceID * 64u);
+    float4 PosAndSize = P.PosAndSize;
+    float4 VelAndAge  = P.VelAndAge;
+    float4 ColAndA    = P.ColAndA;
+    float4 LifeSeed   = P.LifeSeed;
 
     float LifeRatio = saturate(VelAndAge.w / max(LifeSeed.x, 0.5));
     float LifeFade  = smoothstep(0.0, 0.14, LifeRatio) * smoothstep(1.0, 0.72, LifeRatio);
@@ -86,10 +79,11 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     }
 
     ByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
-    uint ViewportW   = UBO.Load(220u);
-    float ViewportH  = asfloat(UBO.Load(224u));
-    float SoftFadeCm = asfloat(UBO.Load(204u));
-    float NearZ      = asfloat(UBO.Load(232u));
+    FParticleViewUniformGPU ViewU = UBO.Load<FParticleViewUniformGPU>(0u);
+    uint ViewportW   = ViewU.Params[3];
+    float ViewportH  = ViewU.ViewportExt.x;
+    float SoftFadeCm = ViewU.SoftFadeCm;
+    float NearZ      = ViewU.ViewportExt.z;
 
     float2 ScreenUV = Input.Position.xy / max(float2(float(ViewportW), ViewportH), float2(1.0, 1.0));
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];

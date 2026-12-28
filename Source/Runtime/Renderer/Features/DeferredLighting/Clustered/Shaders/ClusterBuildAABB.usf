@@ -2,6 +2,7 @@
 // Clustered Deferred Lighting - Build 16x9x24 Log-Z View-Space AABBs
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FClusterBuildPC
 {
@@ -17,16 +18,7 @@ ConstantBuffer<FClusterBuildPC> PC;
 
 float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(Buf, ByteOffset);
 }
 
 float3 ScreenUVToViewRay(float2 UV, float4x4 InvProj)
@@ -53,8 +45,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
     float4x4 InvProj = LoadMat4(ViewBuf, 64u);
-    float NearZ = asfloat(ViewBuf.Load(204u));
-    float FarZ  = asfloat(ViewBuf.Load(220u));
+    FClusterViewUniformGPU ViewU = ViewBuf.Load<FClusterViewUniformGPU>(0u);
+    float NearZ = ViewU.NearZ;
+    float FarZ  = ViewU.FarZ;
 
     float2 UVMin = float2(float(TileX), float(TileY)) / float2(float(PC.GridSizeX), float(PC.GridSizeY));
     float2 UVMax = float2(float(TileX + 1u), float(TileY + 1u)) / float2(float(PC.GridSizeX), float(PC.GridSizeY));

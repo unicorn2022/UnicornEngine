@@ -5,6 +5,7 @@
 // ============================================================================
 #define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FVisRasterPC
 {
@@ -35,16 +36,7 @@ struct FVSOutput
 
 float4x4 LoadMatrixFromBuffer(ByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRO(Buf, ByteOffset);
 }
 
 FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
@@ -58,7 +50,8 @@ FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
     uint GlobalMeshletID = Pair.y;
 
     float4x4 WorldMat = LoadMatrixFromBuffer(InstBuf, InstanceID * 160u);
-    uint MaterialIndex = MLBuf.Load(GlobalMeshletID * 64u + 56u);
+    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(GlobalMeshletID * 64u);
+    uint MaterialIndex = ML.MaterialIndex;
 
     FVSOutput Out;
     float4 WorldPos = mul(WorldMat, float4(Input.Position, 1.0));
@@ -72,11 +65,11 @@ FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
 uint MainPS(FVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
-    uint MatOff = Input.MaterialIndex * 64u;
-    uint Flags = MatBuf.Load(MatOff + 12u);
+    FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(Input.MaterialIndex * 64u);
+    uint Flags = Mat.Flags;
     if ((Flags & 1u) != 0u)
     {
-        uint PackTex = MatBuf.Load(MatOff + 28u);
+        uint PackTex = Mat.PackTexIndices;
         uint AlbedoIdx = PackTex & 0xFFFFu;
         if (AlbedoIdx != 0xFFFFu)
         {

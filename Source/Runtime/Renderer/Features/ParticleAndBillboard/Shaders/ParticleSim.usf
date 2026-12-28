@@ -2,6 +2,7 @@
 // Multi-Emitter GPU Particle Compute Simulation
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FParticlePC
 {
@@ -67,38 +68,39 @@ void RespawnParticle(
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
-    uint4 Params = UBO.Load4(208u);
-    uint ActiveCount = Params.x;
+    FParticleViewUniformGPU ViewU = UBO.Load<FParticleViewUniformGPU>(0u);
+    uint ActiveCount = ViewU.Params[0];
     uint Idx = DTid.x;
     if (Idx >= ActiveCount)
     {
         return;
     }
 
-    float TimeSec  = asfloat(UBO.Load(140u));
-    float DeltaSec = asfloat(UBO.Load(156u));
+    float TimeSec  = ViewU.TimeSec;
+    float DeltaSec = ViewU.RightDt.w;
 
     RWByteAddressBuffer Emitters = BindlessBuffers[NonUniformResourceIndex(PC.EmitterBufIdx)];
     uint EmIdx = (PC.EmitterCount > 0u) ? (Idx % PC.EmitterCount) : 0u;
-    uint EmOff = EmIdx * 64u;
-    float3 BMin    = asfloat(Emitters.Load4(EmOff + 0u)).xyz;
-    float3 BMax    = asfloat(Emitters.Load4(EmOff + 16u)).xyz;
-    float4 ColASpd = asfloat(Emitters.Load4(EmOff + 32u));
-    float4 ColBFad = asfloat(Emitters.Load4(EmOff + 48u));
+    FParticleEmitterGPU Em = Emitters.Load<FParticleEmitterGPU>(EmIdx * 64u);
+    float3 BMin    = Em.BMin.xyz;
+    float3 BMax    = Em.BMax.xyz;
+    float4 ColASpd = Em.ColASpd;
+    float4 ColBFad = Em.ColBFad;
     float SimSpeed = clamp(ColASpd.w, 0.0, 5.0);
 
     RWByteAddressBuffer Particles = BindlessBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
     uint ByteOff = Idx * 64u;
 
-    if (Params.z != 0u)
+    if (ViewU.Params[2] != 0u)
     {
         RespawnParticle(Particles, ByteOff, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, true);
         return;
     }
 
-    float4 PosAndSize = asfloat(Particles.Load4(ByteOff + 0u));
-    float4 VelAndAge  = asfloat(Particles.Load4(ByteOff + 16u));
-    float4 LifeSeed   = asfloat(Particles.Load4(ByteOff + 48u));
+    FParticleGPU P = Particles.Load<FParticleGPU>(ByteOff);
+    float4 PosAndSize = P.PosAndSize;
+    float4 VelAndAge  = P.VelAndAge;
+    float4 LifeSeed   = P.LifeSeed;
 
     float Dt = DeltaSec * SimSpeed;
     float Age = VelAndAge.w + Dt;

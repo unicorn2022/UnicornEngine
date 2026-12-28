@@ -2,6 +2,7 @@
 // Clustered Deferred Lighting - Parallel Sphere-AABB Light Culling
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 static const uint MAX_LIGHTS_PER_CLUSTER = 64u;
 
@@ -22,16 +23,7 @@ ConstantBuffer<FClusterCullPC> PC;
 
 float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(Buf, ByteOffset);
 }
 
 bool SphereIntersectsAABB(float3 Center, float Radius, float3 AABBMin, float3 AABBMax)
@@ -57,18 +49,21 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer IdxBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LightIndexListBufIdx)];
     RWByteAddressBuffer CntBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LightCounterBufIdx)];
 
-    float4x4 ViewMat = LoadMat4(ViewBuf, 0u);
-    uint LightCount  = ViewBuf.Load(248u);
+    FClusterViewUniformGPU ViewU = ViewBuf.Load<FClusterViewUniformGPU>(0u);
+    float4x4 ViewMat = UnpackMat4(ViewU.InvViewProj);
+    uint LightCount  = ViewU.LightCount;
 
-    float3 AABBMin = asfloat(AABBBuf.Load3(ClusterIdx * 32u + 0u));
-    float3 AABBMax = asfloat(AABBBuf.Load3(ClusterIdx * 32u + 16u));
+    FClusterAABBGPU AABB = AABBBuf.Load<FClusterAABBGPU>(ClusterIdx * 32u);
+    float3 AABBMin = AABB.MinAndPad.xyz;
+    float3 AABBMax = AABB.MaxAndPad.xyz;
 
     uint LocalIndices[MAX_LIGHTS_PER_CLUSTER];
     uint LocalCount = 0u;
 
     for (uint i = 0u; i < LightCount && LocalCount < MAX_LIGHTS_PER_CLUSTER; ++i)
     {
-        float4 PosRad = asfloat(LightBuf.Load4(i * 48u));
+        FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(i * 48u);
+        float4 PosRad = CL.PosRad;
         float3 ViewPos = mul(ViewMat, float4(PosRad.xyz, 1.0)).xyz;
         if (SphereIntersectsAABB(ViewPos, PosRad.w, AABBMin, AABBMax))
         {

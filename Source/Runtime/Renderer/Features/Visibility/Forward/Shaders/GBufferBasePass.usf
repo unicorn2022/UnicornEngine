@@ -4,6 +4,7 @@
 // ============================================================================
 #define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FGBufferPushConstants
 {
@@ -49,16 +50,7 @@ struct FGBufferOutput
 
 float4x4 LoadMat4RO(ByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRO(Buf, ByteOffset);
 }
 
 FVSOutput MainVS(FVSInput Input)
@@ -140,7 +132,7 @@ FGBufferOutput MainPS(FVSOutput Input)
     float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
 
     Out.GBufferA = float4(Albedo, Metallic);
-    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), Roughness, 0.5);
+    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), Roughness, 0.0);
     Out.GBufferC = float4(Emissive, 1.0);
     Out.MotionVector = CurrUV - PrevUV;
     return Out;

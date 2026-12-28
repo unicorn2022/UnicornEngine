@@ -2,6 +2,7 @@
 // Clustered Deferred Lighting Compute Shader (Single-Pass CSM + Local Lights)
 // ============================================================================
 #include "/Engine/Common/BRDF.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 #include "/Engine/Common/Shadows.ush"
 
 struct FClusterShadePC
@@ -27,24 +28,16 @@ ConstantBuffer<FClusterShadePC> PC;
 
 float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(Buf, ByteOffset);
 }
 
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
-    uint ViewportW = ViewBuf.Load(240u);
-    uint ViewportH = ViewBuf.Load(244u);
+    FClusterViewUniformGPU ViewU = ViewBuf.Load<FClusterViewUniformGPU>(0u);
+    uint ViewportW = ViewU.ViewportW;
+    uint ViewportH = ViewU.ViewportH;
     if (DTid.x >= ViewportW || DTid.y >= ViewportH)
     {
         return;
@@ -66,13 +59,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     float4x4 InvViewProj = LoadMat4(ViewBuf, 128u);
-    float3 CameraPos     = asfloat(ViewBuf.Load3(192u));
-    float NearZ          = asfloat(ViewBuf.Load(204u));
-    float3 DirLightDir   = asfloat(ViewBuf.Load3(208u));
-    float FarZ           = asfloat(ViewBuf.Load(220u));
-    float3 DirLightColor = asfloat(ViewBuf.Load3(224u));
-    float DirLightInt    = asfloat(ViewBuf.Load(236u));
-    uint ShadowDataIdx   = ViewBuf.Load(252u);
+    float3 CameraPos     = ViewU.CameraPos;
+    float NearZ          = ViewU.NearZ;
+    float3 DirLightDir   = ViewU.DirLightDir;
+    float FarZ           = ViewU.FarZ;
+    float3 DirLightColor = ViewU.DirLightColor;
+    float DirLightInt    = ViewU.DirLightInt;
+    uint ShadowDataIdx   = ViewU.ShadowDataIdx;
 
     float4 GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferAIdx)].SampleLevel(S, UV, 0);
     float4 GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].SampleLevel(S, UV, 0);
@@ -121,9 +114,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     for (uint k = 0u; k < Count; ++k)
     {
         uint LightIdx = IdxBuf.Load((Offset + k) * 4u);
-        float4 PosRad = asfloat(LightBuf.Load4(LightIdx * 48u));
-        float4 ColInt = asfloat(LightBuf.Load4(LightIdx * 48u + 16u));
-        int ShadowSlot = asint(LightBuf.Load(LightIdx * 48u + 32u));
+        FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(LightIdx * 48u);
+        float4 PosRad = CL.PosRad;
+        float4 ColInt = CL.ColInt;
+        int ShadowSlot = CL.ShadowSlot;
 
         float3 ToLight = PosRad.xyz - WorldPos;
         float Dist = length(ToLight);

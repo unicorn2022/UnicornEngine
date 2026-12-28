@@ -2,6 +2,7 @@
 // GPU Compute 4-Bone Linear Blend Skinning (LBS)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FComputeSkinningPC
 {
@@ -20,16 +21,7 @@ ConstantBuffer<FComputeSkinningPC> PC;
 
 float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(Buf, ByteOffset);
 }
 
 [numthreads(64, 1, 1)]
@@ -49,14 +41,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer SkinnedVB = BindlessBuffers[NonUniformResourceIndex(PC.SkinnedVBBufIdx)];
     RWByteAddressBuffer Bones     = BindlessBuffers[NonUniformResourceIndex(PC.BoneBufIdx)];
 
-    uint RestOff = LocalVertIdx * 64u;
-    float4 Pos4  = asfloat(RestVB.Load4(RestOff + 0u));
-    float4 Norm4 = asfloat(RestVB.Load4(RestOff + 16u));
+    FSkinRestVertexGPU RestV = RestVB.Load<FSkinRestVertexGPU>(LocalVertIdx * 64u);
+    float4 Pos4  = RestV.Pos;
+    float4 Norm4 = RestV.Norm;
     float3 Pos   = Pos4.xyz;
     float3 Norm  = Norm4.xyz;
     float2 UV    = float2(Pos4.w, Norm4.w);
-    uint4  BIdx  = RestVB.Load4(RestOff + 32u);
-    float4 BWgt  = asfloat(RestVB.Load4(RestOff + 48u));
+    uint4  BIdx  = uint4(RestV.BIdx[0], RestV.BIdx[1], RestV.BIdx[2], RestV.BIdx[3]);
+    float4 BWgt  = RestV.BWgt;
 
     uint BoneBaseOff = InstanceIdx * max(PC.MaxBonesPerInstance, 1u) * 64u;
     float3 SkPos  = float3(0.0, 0.0, 0.0);

@@ -2,6 +2,7 @@
 // ReLAX Edge-Avoiding A-Trous Spatial Filter (3 passes)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FReLAXAtrousPC
 {
@@ -22,8 +23,9 @@ ConstantBuffer<FReLAXAtrousPC> PC;
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
-    uint HalfW = ViewBuf.Load(0u);
-    uint HalfH = ViewBuf.Load(4u);
+    FDenoiseViewUniformGPU DU = ViewBuf.Load<FDenoiseViewUniformGPU>(0u);
+    uint HalfW = DU.HalfW;
+    uint HalfH = DU.HalfH;
     if (DTid.x >= HalfW || DTid.y >= HalfH) return;
 
     Texture2D SrcTex = BindlessTextures[NonUniformResourceIndex(PC.SrcRadIdx)];

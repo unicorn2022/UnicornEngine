@@ -3,6 +3,7 @@
 // ============================================================================
 #define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FBillboardPC
 {
@@ -17,16 +18,7 @@ ConstantBuffer<FBillboardPC> PC;
 
 float4x4 LoadMat4(ByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRO(Buf, ByteOffset);
 }
 
 struct FVSOutput
@@ -48,13 +40,14 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     ByteAddressBuffer BBs = BindlessBuffers[NonUniformResourceIndex(PC.BillboardBufIdx)];
 
     float4x4 ViewProj = LoadMat4(UBO, 0u);
-    float3 CamRight   = asfloat(UBO.Load4(144u)).xyz;
-    float3 CamUp      = asfloat(UBO.Load4(160u)).xyz;
+    FParticleViewUniformGPU ViewU = UBO.Load<FParticleViewUniformGPU>(0u);
+    float3 CamRight   = ViewU.RightDt.xyz;
+    float3 CamUp      = ViewU.UpEmit.xyz;
 
-    uint Off = InstanceID * 64u;
-    float4 PosSizeX   = asfloat(BBs.Load4(Off + 0u));
-    float4 ColInt     = asfloat(BBs.Load4(Off + 16u));
-    float4 StyleSizeY = asfloat(BBs.Load4(Off + 32u));
+    FStandaloneBillboardGPU BB = BBs.Load<FStandaloneBillboardGPU>(InstanceID * 64u);
+    float4 PosSizeX   = BB.PosSizeX;
+    float4 ColInt     = BB.ColInt;
+    float4 StyleSizeY = BB.StyleSizeY;
 
     static const float2 QuadOffsets[6] = {
         float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
@@ -86,9 +79,10 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     }
 
     ByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
-    uint ViewportW  = UBO.Load(220u);
-    float ViewportH = asfloat(UBO.Load(224u));
-    float NearZ     = asfloat(UBO.Load(232u));
+    FParticleViewUniformGPU ViewU = UBO.Load<FParticleViewUniformGPU>(0u);
+    uint ViewportW  = ViewU.Params[3];
+    float ViewportH = ViewU.ViewportExt.x;
+    float NearZ     = ViewU.ViewportExt.z;
 
     float2 ScreenUV = Input.Position.xy / max(float2(float(ViewportW), ViewportH), float2(1.0, 1.0));
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];

@@ -2,6 +2,7 @@
 // Deferred Decal OBB Projection Pass (modifies GBufferA & GBufferB in-place)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FDecalPC
 {
@@ -20,16 +21,7 @@ ConstantBuffer<FDecalPC> PC;
 
 float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
 {
-    float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
-    float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
-    float4 C2 = asfloat(Buf.Load4(ByteOffset + 32u));
-    float4 C3 = asfloat(Buf.Load4(ByteOffset + 48u));
-    return float4x4(
-        C0.x, C1.x, C2.x, C3.x,
-        C0.y, C1.y, C2.y, C3.y,
-        C0.z, C1.z, C2.z, C3.z,
-        C0.w, C1.w, C2.w, C3.w
-    );
+    return LoadMat4TypedRW(Buf, ByteOffset);
 }
 
 float Hash21(float2 P)
@@ -71,8 +63,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer DecalBuf = BindlessBuffers[NonUniformResourceIndex(PC.DecalBufIdx)];
 
     float4x4 InvViewProj = LoadMat4(ViewBuf, 0u);
-    uint DecalCount = ViewBuf.Load(72u);
-    uint LinearSampIdx = ViewBuf.Load(76u);
+    FDecalViewUniformGPU ViewU = ViewBuf.Load<FDecalViewUniformGPU>(0u);
+    uint DecalCount = ViewU.DecalCount;
+    uint LinearSampIdx = ViewU.LinearSampIdx;
     if (DecalCount == 0u)
     {
         return;
@@ -92,10 +85,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     {
         uint BaseOff = i * 128u;
         float4x4 InvDecal = LoadMat4(DecalBuf, BaseOff + 0u);
-        float4 UpStyle    = asfloat(DecalBuf.Load4(BaseOff + 64u));
-        float4 ColOpacity = asfloat(DecalBuf.Load4(BaseOff + 80u));
-        float4 RoughMetal = asfloat(DecalBuf.Load4(BaseOff + 96u));
-        uint4  TexBlend   = DecalBuf.Load4(BaseOff + 112u);
+        FDecalEntryGPU DE = DecalBuf.Load<FDecalEntryGPU>(BaseOff);
+        float4 UpStyle    = DE.UpStyle;
+        float4 ColOpacity = DE.ColOpacity;
+        float4 RoughMetal = DE.RoughMetal;
+        uint4  TexBlend   = uint4(DE.TexBlend[0], DE.TexBlend[1], DE.TexBlend[2], DE.TexBlend[3]);
         uint AlbedoTexIdx = TexBlend.x;
         uint NormalTexIdx = TexBlend.y;
         uint ORMTexIdx    = TexBlend.z;

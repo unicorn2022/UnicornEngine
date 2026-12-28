@@ -1372,6 +1372,68 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             ImGui::SliderFloat("Bloom 强度", &Pipeline.ToneMapPass.BloomIntensity, 0.0f, 1.2f);
         }
 
+        if (ImGui::CollapsingHeader("NVIDIA DLSS / DLRR 超分与神经降噪", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            auto& DLSS = FNvidiaDLSSContext::Get();
+            const FString ActiveTAA = Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "NullRenderPass");
+            const FString ActiveDen = Pipeline.GetGraphAsset().GetStageImpl("GIDenoiser", "NullRenderPass");
+
+            const char* TAAItems[] = { "TAAPass", "DLSSPass", "NullRenderPass" };
+            int TAAIdx = (ActiveTAA == "DLSSPass") ? 1 : (ActiveTAA == "NullRenderPass" ? 2 : 0);
+            if (ImGui::Combo("超分 / AA 实现", &TAAIdx, TAAItems, 3))
+            {
+                Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", TAAItems[TAAIdx]);
+                DLSS.RequestHistoryReset();
+            }
+
+            const char* DenItems[] = { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass", "NullRenderPass" };
+            int DenIdx = 0;
+            for (int i = 0; i < 5; ++i)
+                if (ActiveDen == DenItems[i]) { DenIdx = i; break; }
+            if (ImGui::Combo("GI 降噪实现", &DenIdx, DenItems, 5))
+            {
+                Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", DenItems[DenIdx]);
+                DLSS.RequestHistoryReset();
+            }
+
+            const char* QualItems[] = { "DLAA (1.0x)", "Quality (0.67x)", "Balanced (0.58x)", "Performance (0.50x)", "UltraPerformance (0.33x)" };
+            int QualIdx = static_cast<int>(DLSS.GetQualityMode());
+            if (ImGui::Combo("DLSS 质量档位", &QualIdx, QualItems, 5))
+            {
+                DLSS.SetQualityMode(static_cast<EDLSSQualityMode>(QualIdx));
+                DLSS.RequestHistoryReset();
+            }
+
+            float Sharp = DLSS.GetSharpness();
+            if (ImGui::SliderFloat("DLSS 锐化", &Sharp, 0.0f, 1.0f))
+                DLSS.SetSharpness(Sharp);
+
+            bool bAutoExp = DLSS.GetAutoExposure();
+            if (ImGui::Checkbox("自动曝光 (AutoExposure)", &bAutoExp))
+                DLSS.SetAutoExposure(bAutoExp);
+
+            ImGui::SameLine();
+            if (ImGui::SmallButton("重置时域历史"))
+                DLSS.RequestHistoryReset();
+
+            const FDLSSOptimalSettings Opt = DLSS.GetOptimalSettings(FIntPoint(1280, 720), DLSS.GetQualityMode());
+            ImGui::TextDisabled("基准分辨率映射: %dx%d -> %dx%d | MipBias=%.2f | Halton周期=%u",
+                Opt.RenderSize.X, Opt.RenderSize.Y, Opt.DisplaySize.X, Opt.DisplaySize.Y,
+                Opt.MipLodBias, Opt.HaltonPhaseCount);
+            if (DLSS.IsSuperResAvailable() || DLSS.IsRayReconAvailable())
+            {
+                ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f),
+                    "硬件状态: SR=%s | RR(DLRR)=%s",
+                    DLSS.IsSuperResAvailable() ? "Active" : "Fallback",
+                    DLSS.IsRayReconAvailable() ? "Active" : "Fallback");
+            }
+            else
+            {
+                ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f),
+                    "硬件状态: NGX SDK 未启用/不可用，已无缝回退至 SVGF + TAA");
+            }
+        }
+
         if (ImGui::CollapsingHeader("全局光源控制", ImGuiTreeNodeFlags_DefaultOpen))
         {
             ImGui::Checkbox("启用所有点光源", &World.bEnablePointLights);

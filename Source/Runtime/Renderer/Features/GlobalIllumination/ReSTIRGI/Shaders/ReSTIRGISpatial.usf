@@ -56,11 +56,11 @@ float Rand01(inout uint State)
 
 FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
 {
-    uint Base = Index * 64u;
-    uint4 A = Buf.Load4(Base + 0u);
-    uint4 B = Buf.Load4(Base + 16u);
-    uint4 C = Buf.Load4(Base + 32u);
-    uint4 D = Buf.Load4(Base + 48u);
+    FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * 64u);
+    uint4 A = uint4(Raw.A[0], Raw.A[1], Raw.A[2], Raw.A[3]);
+    uint4 B = uint4(Raw.B[0], Raw.B[1], Raw.B[2], Raw.B[3]);
+    uint4 C = uint4(Raw.C[0], Raw.C[1], Raw.C[2], Raw.C[3]);
+    uint4 D = uint4(Raw.D[0], Raw.D[1], Raw.D[2], Raw.D[3]);
     FReservoir R;
     R.SamplePos = asfloat(A.xyz);
     R.WeightSum = asfloat(A.w);
