@@ -67,16 +67,18 @@ inline bool EnumHasAnyFlags(ERHIAccess Value, ERHIAccess Flags)
 
 enum class EBufferUsageFlags : uint32
 {
-    None                 = 0,
-    VertexBuffer         = 1 << 0,
-    IndexBuffer          = 1 << 1,
-    UniformBuffer        = 1 << 2,
-    StorageBuffer        = 1 << 3,
-    IndirectBuffer       = 1 << 4,
-    TransferSrc          = 1 << 5,
-    TransferDst          = 1 << 6,
-    ShaderDeviceAddress  = 1 << 7,
-    CpuVisible           = 1 << 8
+    None                         = 0,
+    VertexBuffer                 = 1 << 0,
+    IndexBuffer                  = 1 << 1,
+    UniformBuffer                = 1 << 2,
+    StorageBuffer                = 1 << 3,
+    IndirectBuffer               = 1 << 4,
+    TransferSrc                  = 1 << 5,
+    TransferDst                  = 1 << 6,
+    ShaderDeviceAddress          = 1 << 7,
+    CpuVisible                   = 1 << 8,
+    AccelerationStructureInput   = 1 << 9,
+    AccelerationStructureStorage = 1 << 10
 };
 
 inline EBufferUsageFlags operator|(EBufferUsageFlags A, EBufferUsageFlags B)
@@ -180,6 +182,25 @@ struct FRHIBufferDesc
     uint32 Stride = 0;
     EBufferUsageFlags Usage = EBufferUsageFlags::None;
     FString DebugName;
+};
+
+struct FRHIBLASGeometryDesc
+{
+    TSharedPtr<class FRHIBuffer> VertexBuffer;
+    uint64 VertexOffsetBytes = 0;
+    uint32 VertexStride = 0;
+    uint32 VertexCount = 0;
+    TSharedPtr<class FRHIBuffer> IndexBuffer;
+    uint64 IndexOffsetBytes = 0;
+    uint32 TriangleCount = 0;
+};
+
+struct FRHITLASInstanceDesc
+{
+    uint64 BlasDeviceAddress = 0;
+    uint32 CustomInstanceId = 0;
+    uint32 Mask = 0xFFu;
+    FMatrix WorldMatrix = FMatrix::Identity();
 };
 
 struct FRHITextureDesc

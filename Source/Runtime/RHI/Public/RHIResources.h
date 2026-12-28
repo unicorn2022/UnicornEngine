@@ -80,10 +80,17 @@ public:
     virtual TSharedPtr<FRHITexture> GetDepthTexture() const = 0;
 };
 
+class FRHIAccelerationStructure : public IRHIResource
+{
+public:
+    virtual uint64 GetDeviceAddress() const = 0;
+};
+
 using FRHIBufferRef = TSharedPtr<FRHIBuffer>;
 using FRHITextureRef = TSharedPtr<FRHITexture>;
 using FRHISamplerRef = TSharedPtr<FRHISampler>;
 using FRHIShaderRef = TSharedPtr<FRHIShader>;
 using FRHIGraphicsPipelineStateRef = TSharedPtr<FRHIGraphicsPipelineState>;
 using FRHIComputePipelineStateRef = TSharedPtr<FRHIComputePipelineState>;
+using FRHIAccelerationStructureRef = TSharedPtr<FRHIAccelerationStructure>;
 using FRHIViewportRef = TSharedPtr<FRHIViewport>;

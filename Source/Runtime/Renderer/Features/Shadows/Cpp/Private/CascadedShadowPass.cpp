@@ -2,6 +2,7 @@
 #include "SkeletalSkinningPass.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
+#include "SharedGpuTypes.h"
 
 namespace
 {
@@ -14,26 +15,6 @@ namespace
         uint32 Flags = 0u;
     };
     static_assert(sizeof(FCSMDepthPC) == 80, "FCSMDepthPC must be 80 bytes");
-
-    struct FCSMShadowDataGPU
-    {
-        float CascadeViewProj[4][16];    //    0..255
-        float CascadeSplits[4];          //  256..271
-        uint32 ShadowAtlasTexIdx;        //  272..275
-        uint32 ShadowSamplerIdx;         //  276..279
-        float AtlasResolution;           //  280..283
-        float NormalBiasCm;              //  284..287
-        uint32 bDirectionalCastShadow;   //  288..291
-        uint32 LocalShadowAtlasTexIdx;   //  292..295
-        uint32 LocalShadowCount;         //  296..299
-        float LocalAtlasResolution;      //  300..303
-        float PointFaceViewProj[48][16]; //  304..3375 (8 point lights * 6 cube faces)
-        float CascadeTexelWorld[4];      // 3376..3391 (per-cascade world texel size in cm)
-        float CascadeDepthRange[4];      // 3392..3407 (per-cascade light-space depth range in cm)
-        float SunDirToLight[3];          // 3408..3419 (unit vector pointing toward directional light)
-        float Pad0;                      // 3420..3423
-    };
-    static_assert(sizeof(FCSMShadowDataGPU) == 3424, "FCSMShadowDataGPU must be 3424 bytes");
 
     FMatrix ComputeCascadeViewProj(
         const FSceneView& View,
@@ -127,6 +108,107 @@ namespace
         const FMatrix Proj = FMatrix::PerspectiveReversedZ(DegreesToRadians(90.0f), 1.0f, 8.0f);
         return Proj * View;
     }
+}
+
+TArray<FPointShadowTileAlloc> FCascadedShadowPass::AllocatePointShadowAtlasTiles(
+    const TArray<FPointLightData>& PointLights,
+    const FVector& CameraPos,
+    uint32 MaxLights)
+{
+    struct FCandidate
+    {
+        uint32 LightIdx = 0;
+        float Score = 0.0f;
+    };
+    TArray<FCandidate> Cands;
+    for (uint32 i = 0; i < static_cast<uint32>(PointLights.size()); ++i)
+    {
+        if (PointLights[i].bCastShadow && PointLights[i].Intensity > 0.0f)
+        {
+            const float Dist = std::max((PointLights[i].Position - CameraPos).Size(), 10.0f);
+            Cands.push_back({ i, PointLights[i].Radius / Dist });
+        }
+    }
+    std::stable_sort(Cands.begin(), Cands.end(),
+        [](const FCandidate& A, const FCandidate& B) { return A.Score > B.Score; });
+    if (Cands.size() > MaxLights)
+    {
+        Cands.resize(MaxLights);
+    }
+
+    constexpr uint32 GridDim = LocalAtlasResolution / LocalAtlasBaseCell; // 16x16
+    bool Occupied[GridDim * GridDim]{};
+
+    auto TryAllocBlock = [&](uint32 SpanCells, uint32& OutX, uint32& OutY) -> bool
+    {
+        for (uint32 y = 0; y + SpanCells <= GridDim; y += SpanCells)
+        {
+            for (uint32 x = 0; x + SpanCells <= GridDim; x += SpanCells)
+            {
+                bool bFree = true;
+                for (uint32 dy = 0; dy < SpanCells && bFree; ++dy)
+                {
+                    for (uint32 dx = 0; dx < SpanCells; ++dx)
+                    {
+                        if (Occupied[(y + dy) * GridDim + (x + dx)]) { bFree = false; break; }
+                    }
+                }
+                if (bFree)
+                {
+                    for (uint32 dy = 0; dy < SpanCells; ++dy)
+                        for (uint32 dx = 0; dx < SpanCells; ++dx)
+                            Occupied[(y + dy) * GridDim + (x + dx)] = true;
+                    OutX = x * LocalAtlasBaseCell;
+                    OutY = y * LocalAtlasBaseCell;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    TArray<FPointShadowTileAlloc> Results;
+    Results.reserve(Cands.size());
+    for (const auto& Cand : Cands)
+    {
+        const uint32 DesiredSpan = (Cand.Score >= 0.45f) ? 4u : ((Cand.Score >= 0.18f) ? 2u : 1u);
+        uint32 ChosenSpan = DesiredSpan;
+        FPointShadowTileAlloc Alloc{};
+        Alloc.LightIndex = Cand.LightIdx;
+        Alloc.Slot = static_cast<uint32>(Results.size());
+
+        bool bPlaced = false;
+        while (ChosenSpan >= 1u && !bPlaced)
+        {
+            bool TempOcc[GridDim * GridDim];
+            std::memcpy(TempOcc, Occupied, sizeof(Occupied));
+            bool bAllSix = true;
+            for (uint32 f = 0; f < 6u; ++f)
+            {
+                if (!TryAllocBlock(ChosenSpan, Alloc.FaceX[f], Alloc.FaceY[f]))
+                {
+                    bAllSix = false;
+                    break;
+                }
+            }
+            if (bAllSix)
+            {
+                bPlaced = true;
+                Alloc.TileSizePx = ChosenSpan * LocalAtlasBaseCell;
+            }
+            else
+            {
+                std::memcpy(Occupied, TempOcc, sizeof(Occupied));
+                ChosenSpan /= 2u;
+            }
+        }
+
+        if (bPlaced)
+        {
+            Results.push_back(Alloc);
+        }
+    }
+    return Results;
 }
 
 FCascadedShadowPass::FCascadedShadowPass()
@@ -263,25 +345,20 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
     }
     const FVector SunToLight = (-Scene.DirectionalLight.Direction).GetSafeNormal();
 
-    // Collect up to MaxPointShadowLights point lights requesting dynamic shadows
-    TArray<FVector> ShadowLightPositions;
-    for (size_t i = 0; i < Scene.PointLights.size() && ShadowLightPositions.size() < MaxPointShadowLights; ++i)
-    {
-        if (Scene.PointLights[i].bCastShadow && Scene.PointLights[i].Intensity > 0.0f)
-        {
-            Out.PointLightShadowSlots[i] = static_cast<int32>(ShadowLightPositions.size());
-            ShadowLightPositions.push_back(Scene.PointLights[i].Position);
-        }
-    }
-    const uint32 LocalShadowCount = static_cast<uint32>(ShadowLightPositions.size());
+    // Dynamically allocate 512^2 / 256^2 / 128^2 cube shadow tiles sorted by radius/distance priority
+    const TArray<FPointShadowTileAlloc> TileAllocs =
+        AllocatePointShadowAtlasTiles(Scene.PointLights, View.CameraPosition, MaxPointShadowLights);
+    const uint32 LocalShadowCount = static_cast<uint32>(TileAllocs.size());
 
     TArray<FMatrix> LocalFaceVPs;
     LocalFaceVPs.reserve(static_cast<size_t>(LocalShadowCount) * 6u);
-    for (uint32 l = 0; l < LocalShadowCount; ++l)
+    for (const auto& Alloc : TileAllocs)
     {
+        Out.PointLightShadowSlots[Alloc.LightIndex] = static_cast<int32>(Alloc.Slot);
+        const FVector LightPos = Scene.PointLights[Alloc.LightIndex].Position;
         for (uint32 f = 0; f < 6u; ++f)
         {
-            LocalFaceVPs.push_back(ComputePointFaceViewProj(ShadowLightPositions[l], f));
+            LocalFaceVPs.push_back(ComputePointFaceViewProj(LightPos, f));
         }
     }
 
@@ -307,38 +384,53 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
 
     Builder.AddPass("CascadedShadowPass", {}, Writes,
         [this, AtlasHandle, LocalAtlasHandle, ActiveShadowBuf, CascadeVPs, Splits, CascadeTexelWorld, CascadeDepthRange, SunToLight, bDirShadow,
-         LocalShadowCount, LocalFaceVPs = std::move(LocalFaceVPs), SkinnedCopy = std::move(SkinnedCopy), &Scene, QuadrantRes](FRDGPassExecuteContext& Ctx)
+         LocalShadowCount, TileAllocs, LocalFaceVPs = std::move(LocalFaceVPs), SkinnedCopy = std::move(SkinnedCopy), &Scene, QuadrantRes](FRDGPassExecuteContext& Ctx)
     {
         if (!DepthPSO || !ActiveShadowBuf) return;
         auto AtlasTex = Ctx.GetTexture(AtlasHandle);
         auto LocalTex = LocalAtlasHandle.IsValid() ? Ctx.GetTexture(LocalAtlasHandle) : nullptr;
 
         FCSMShadowDataGPU GPUData{};
+        auto& H = GPUData.Header;
         for (uint32 c = 0; c < CascadeCount; ++c)
         {
             if (bDirShadow)
             {
-                std::memcpy(GPUData.CascadeViewProj[c], CascadeVPs[c].Data(), sizeof(GPUData.CascadeViewProj[c]));
+                H.CascadeViewProj[c].StoreFrom(CascadeVPs[c]);
             }
-            GPUData.CascadeSplits[c]     = Splits[c];
-            GPUData.CascadeTexelWorld[c] = CascadeTexelWorld[c];
-            GPUData.CascadeDepthRange[c] = CascadeDepthRange[c];
         }
-        GPUData.SunDirToLight[0]       = SunToLight.X;
-        GPUData.SunDirToLight[1]       = SunToLight.Y;
-        GPUData.SunDirToLight[2]       = SunToLight.Z;
-        GPUData.Pad0                   = 0.0f;
-        GPUData.ShadowAtlasTexIdx      = AtlasTex->GetBindlessIndex();
-        GPUData.ShadowSamplerIdx       = NearestClampSampler->GetBindlessIndex();
-        GPUData.AtlasResolution        = static_cast<float>(AtlasResolution);
-        GPUData.NormalBiasCm           = 1.5f;
-        GPUData.bDirectionalCastShadow = bDirShadow ? 1u : 0u;
-        GPUData.LocalShadowAtlasTexIdx = LocalTex ? LocalTex->GetBindlessIndex() : UINT32_MAX;
-        GPUData.LocalShadowCount       = LocalShadowCount;
-        GPUData.LocalAtlasResolution   = static_cast<float>(LocalAtlasResolution);
-        for (size_t k = 0; k < LocalFaceVPs.size() && k < 48; ++k)
+        H.CascadeSplits          = { Splits[0], Splits[1], Splits[2], Splits[3] };
+        H.CascadeTexelWorld      = { CascadeTexelWorld[0], CascadeTexelWorld[1], CascadeTexelWorld[2], CascadeTexelWorld[3] };
+        H.CascadeDepthRange      = { CascadeDepthRange[0], CascadeDepthRange[1], CascadeDepthRange[2], CascadeDepthRange[3] };
+        H.SunDirToLight          = { SunToLight.X, SunToLight.Y, SunToLight.Z };
+        H.Pad0                   = 0.0f;
+        H.ShadowAtlasTexIdx      = AtlasTex->GetBindlessIndex();
+        H.ShadowSamplerIdx       = NearestClampSampler->GetBindlessIndex();
+        H.AtlasResolution        = static_cast<float>(AtlasResolution);
+        H.NormalBiasCm           = 1.5f;
+        H.bDirectionalCastShadow = bDirShadow ? 1u : 0u;
+        H.LocalShadowAtlasTexIdx = LocalTex ? LocalTex->GetBindlessIndex() : UINT32_MAX;
+        H.LocalShadowCount       = LocalShadowCount;
+        H.LocalAtlasResolution   = static_cast<float>(LocalAtlasResolution);
+
+        const float InvLocalRes = 1.0f / static_cast<float>(LocalAtlasResolution);
+        for (uint32 l = 0; l < LocalShadowCount && l < MaxPointShadowLights; ++l)
         {
-            std::memcpy(GPUData.PointFaceViewProj[k], LocalFaceVPs[k].Data(), sizeof(GPUData.PointFaceViewProj[k]));
+            const auto& Alloc = TileAllocs[l];
+            for (uint32 f = 0; f < 6u; ++f)
+            {
+                const uint32 FlatIdx = l * 6u + f;
+                if (FlatIdx < LocalFaceVPs.size() && FlatIdx < 48u)
+                {
+                    GPUData.PointFaces[FlatIdx].FaceViewProj.StoreFrom(LocalFaceVPs[FlatIdx]);
+                    GPUData.PointFaces[FlatIdx].AtlasRect = {
+                        static_cast<float>(Alloc.FaceX[f]) * InvLocalRes,
+                        static_cast<float>(Alloc.FaceY[f]) * InvLocalRes,
+                        static_cast<float>(Alloc.TileSizePx) * InvLocalRes,
+                        static_cast<float>(Alloc.TileSizePx)
+                    };
+                }
+            }
         }
         Ctx.RHICmdList.UpdateBuffer(ActiveShadowBuf, &GPUData, sizeof(GPUData));
 
@@ -442,10 +534,9 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             Cmd.EndRendering();
         }
 
-        // 2. Local Point Light 6-Face Cube Shadow Atlas (on-demand)
+        // 2. Local Point Light 6-Face Dynamic Tile Cube Shadow Atlas (512/256/128)
         if (LocalTex && LocalShadowCount > 0)
         {
-            const uint32 TileRes = LocalAtlasResolution / LocalAtlasGrid; // 256
             FRHIRenderingInfo Info;
             Info.RenderArea = { static_cast<int32>(LocalAtlasResolution), static_cast<int32>(LocalAtlasResolution) };
             Info.DepthAttachment = { LocalTex, ELoadOp::Clear, EStoreOp::Store, 0.0f };
@@ -454,11 +545,13 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
 
             for (uint32 l = 0; l < LocalShadowCount; ++l)
             {
+                const auto& Alloc = TileAllocs[l];
                 for (uint32 f = 0; f < 6u; ++f)
                 {
                     const uint32 FlatIdx = l * 6u + f;
-                    const uint32 TX = (FlatIdx % LocalAtlasGrid) * TileRes;
-                    const uint32 TY = (FlatIdx / LocalAtlasGrid) * TileRes;
+                    const uint32 TX = Alloc.FaceX[f];
+                    const uint32 TY = Alloc.FaceY[f];
+                    const uint32 TileRes = Alloc.TileSizePx;
                     Cmd.SetViewport(static_cast<float>(TX), static_cast<float>(TY),
                                     static_cast<float>(TileRes), static_cast<float>(TileRes));
                     Cmd.SetScissor(static_cast<int32>(TX), static_cast<int32>(TY), TileRes, TileRes);

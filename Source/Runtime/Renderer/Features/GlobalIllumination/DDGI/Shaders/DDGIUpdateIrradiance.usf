@@ -2,6 +2,7 @@
 // DDGI Octahedral Irradiance Atlas Update (8x8 interior + 1px mirrored border)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FDDGIUpdatePC
 {
@@ -66,20 +67,18 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint2 InteriorCoord = MirrorBorderCoord(Local) - uint2(1u, 1u);
 
     RWByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
-    uint CountX = VolBuf.Load(32u);
-    uint CountY = VolBuf.Load(36u);
-    uint CountZ = VolBuf.Load(40u);
-    if (ProbeIdx >= CountX * CountY * CountZ)
+    FDDGIVolumeUniformGPU Vol = VolBuf.Load<FDDGIVolumeUniformGPU>(0u);
+    if (ProbeIdx >= Vol.ProbeCountX * Vol.ProbeCountY * Vol.ProbeCountZ)
     {
         return;
     }
 
-    float3 Basis0 = asfloat(VolBuf.Load3(48u));
-    float Hysteresis = asfloat(VolBuf.Load(60u));
-    float3 Basis1 = asfloat(VolBuf.Load3(64u));
-    float3 Basis2 = asfloat(VolBuf.Load3(80u));
-    uint RayCount = VolBuf.Load(92u);
-    uint bHasPrev = VolBuf.Load(232u);
+    float3 Basis0 = Vol.RandomBasis0;
+    float Hysteresis = Vol.Hysteresis;
+    float3 Basis1 = Vol.RandomBasis1;
+    float3 Basis2 = Vol.RandomBasis2;
+    uint RayCount = Vol.RaysPerProbe;
+    uint bHasPrev = Vol.bHasPrevAtlas;
 
     float2 OctUV = (float2(InteriorCoord) + 0.5) / float(INTERIOR);
     float3 TexelDir = DecodeOctNormal(OctUV);

@@ -138,8 +138,10 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndirectBuffer))      Usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferSrc))         Usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferDst))         Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress)) Usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))       Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress))          Usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureInput))   Usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureStorage)) Usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))                Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (InitialData)                                                         Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
     const bool bCpuVisible = EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::CpuVisible);
@@ -166,7 +168,9 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
     check(vmaCreateBuffer(Allocator, &BufInfo, &VmaInfo, &Out->Buffer, &Out->Allocation, &ResultInfo) == VK_SUCCESS);
     Out->MappedPtr = ResultInfo.pMappedData;
 
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress))
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress) ||
+        EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureInput) ||
+        EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureStorage))
     {
         VkBufferDeviceAddressInfo AddrInfo{};
         AddrInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;

@@ -16,6 +16,15 @@ struct FCascadedShadowData
     }
 };
 
+struct FPointShadowTileAlloc
+{
+    uint32 LightIndex = 0;
+    uint32 Slot = 0;
+    uint32 TileSizePx = 128; // 512, 256, or 128
+    uint32 FaceX[6]{};
+    uint32 FaceY[6]{};
+};
+
 class FCascadedShadowPass final : public FRenderPass
 {
 public:
@@ -23,7 +32,13 @@ public:
     static constexpr uint32 CascadeCount = 4;
     static constexpr uint32 MaxPointShadowLights = 8;
     static constexpr uint32 LocalAtlasResolution = 2048;
-    static constexpr uint32 LocalAtlasGrid = 8; // 8x8 = 64 tiles of 256x256 (holds 8x6=48 faces)
+    static constexpr uint32 LocalAtlasBaseCell = 128; // 16x16 grid of 128px base cells
+
+    // Distance/radius priority dynamic tile allocator (512^2 / 256^2 / 128^2 per cube face)
+    static TArray<FPointShadowTileAlloc> AllocatePointShadowAtlasTiles(
+        const TArray<FPointLightData>& PointLights,
+        const FVector& CameraPos,
+        uint32 MaxLights = MaxPointShadowLights);
 
     FCascadedShadowPass();
 

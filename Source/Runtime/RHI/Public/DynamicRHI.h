@@ -26,6 +26,11 @@ public:
     virtual FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) = 0;
     virtual FRHIComputePipelineStateRef CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName) = 0;
 
+    // Optional hardware ray tracing acceleration structures (VK_KHR_acceleration_structure + VK_KHR_ray_query)
+    virtual FRHIAccelerationStructureRef BuildBottomLevelAS(const FRHIBLASGeometryDesc& /*Geom*/, FStringView /*DebugName*/) { return nullptr; }
+    virtual FRHIAccelerationStructureRef BuildTopLevelAS(TSpan<const FRHITLASInstanceDesc> /*Instances*/, FStringView /*DebugName*/) { return nullptr; }
+    virtual void BindTopLevelAS(const FRHIAccelerationStructureRef& /*TLAS*/) {}
+
     // Frame execution (dispatches to RHI Thread when enabled)
     virtual void BeginFrame_RHI(uint64 FrameNumber) = 0;
     virtual void SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool bPresent = true) = 0;

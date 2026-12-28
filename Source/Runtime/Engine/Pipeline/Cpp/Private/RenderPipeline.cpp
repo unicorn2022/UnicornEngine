@@ -393,7 +393,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
 
         if (State.bUseDDGI)
         {
-            State.DDGIHandle = DDGIPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, Ctx.Scene.SceneBounds, &State.DDGIAtlasHandle, Ctx.FrameIndex);
+            State.DDGIHandle = DDGIPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, Ctx.Scene.SceneBounds, &State.DDGIAtlasHandle, Ctx.FrameIndex, &Ctx.GPUScene);
             Ctx.Blackboard.SetTexture("DDGIIrradiance", State.DDGIHandle);
             Ctx.Blackboard.PublishPin("DDGIIrradiance", State.DDGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
             if (State.DDGIAtlasHandle.IsValid())

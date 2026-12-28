@@ -1,17 +1,20 @@
 #include "ShaderCompiler.h"
 #include "Misc/Paths.h"
 
+#ifdef _WIN32
 #include <windows.h>
 #include <wrl/client.h>
 #include <dxcapi.h>
-#include <spirv_cross/spirv_reflect.hpp>
-
 using Microsoft::WRL::ComPtr;
+#endif
+#include <spirv_cross/spirv_reflect.hpp>
+#include <thread>
 
 DEFINE_LOG_CATEGORY(LogShader);
 
 namespace
 {
+#ifdef _WIN32
     std::wstring Utf8ToWide(const FString& Str)
     {
         if (Str.empty()) return {};
@@ -30,15 +33,40 @@ namespace
         return Out;
     }
 
+    std::filesystem::path ToFsPath(const FString& Str)
+    {
+        return std::filesystem::path(Utf8ToWide(Str));
+    }
+#else
+    std::filesystem::path ToFsPath(const FString& Str)
+    {
+        return std::filesystem::path(Str);
+    }
+#endif
+
     FString ReadTextFileUtf8(const FString& PhysicalPath)
     {
-        std::ifstream File(std::filesystem::path(Utf8ToWide(PhysicalPath)), std::ios::binary);
+        std::ifstream File(ToFsPath(PhysicalPath), std::ios::binary);
         if (!File.is_open()) return {};
         std::ostringstream Ss;
         Ss << File.rdbuf();
         return Ss.str();
     }
 
+    const char* ToDxcTargetProfileUtf8(EShaderFrequency Freq)
+    {
+        switch (Freq)
+        {
+        case EShaderFrequency::Vertex:  return "vs_6_6";
+        case EShaderFrequency::Pixel:   return "ps_6_6";
+        case EShaderFrequency::Compute: return "cs_6_6";
+        case EShaderFrequency::Task:    return "as_6_6";
+        case EShaderFrequency::Mesh:    return "ms_6_6";
+        default:                        return "ps_6_6";
+        }
+    }
+
+#ifdef _WIN32
     const wchar_t* ToDxcTargetProfile(EShaderFrequency Freq)
     {
         switch (Freq)
@@ -51,10 +79,11 @@ namespace
         default:                        return L"ps_6_6";
         }
     }
+#endif
 
     FString GetLowerExtension(const FString& Path)
     {
-        FString Ext = std::filesystem::path(Utf8ToWide(Path)).extension().string();
+        FString Ext = ToFsPath(Path).extension().string();
         std::transform(Ext.begin(), Ext.end(), Ext.begin(), [](unsigned char C) { return static_cast<char>(std::tolower(C)); });
         return Ext;
     }
@@ -85,7 +114,7 @@ namespace
     bool HashFileContents64(const FString& PhysicalPath, uint64& OutHash)
     {
         const FString Text = ReadTextFileUtf8(PhysicalPath);
-        if (Text.empty() && !std::filesystem::exists(std::filesystem::path(Utf8ToWide(PhysicalPath))))
+        if (Text.empty() && !std::filesystem::exists(ToFsPath(PhysicalPath)))
         {
             return false;
         }
@@ -116,7 +145,7 @@ namespace
             Key = HashFNV1a64(";", 1, Key);
         }
 
-        FString Stem = std::filesystem::path(Utf8ToWide(Request.VirtualPath)).stem().string();
+        FString Stem = ToFsPath(Request.VirtualPath).stem().string();
         for (char& C : Stem)
         {
             if (!std::isalnum(static_cast<unsigned char>(C)) && C != '_' && C != '-') C = '_';
@@ -159,7 +188,7 @@ namespace
 
     bool TryLoadShaderCache(const FString& CachePath, FShaderCompileOutput& Out)
     {
-        const std::filesystem::path FsPath(Utf8ToWide(CachePath));
+        const std::filesystem::path FsPath = ToFsPath(CachePath);
         if (!std::filesystem::exists(FsPath))
         {
             return false;
@@ -241,7 +270,7 @@ namespace
     {
         if (!Compiled.bSuccess || Compiled.SpirvBytes.empty()) return;
         std::error_code Ec;
-        const std::filesystem::path FsPath(Utf8ToWide(CachePath));
+        const std::filesystem::path FsPath = ToFsPath(CachePath);
         std::filesystem::create_directories(FsPath.parent_path(), Ec);
 
         // Deduplicate dependency files (main file first, then all included .ush headers)
@@ -297,6 +326,7 @@ namespace
         }
     }
 
+#ifdef _WIN32
     class FUnicornDxcIncludeHandler final : public IDxcIncludeHandler
     {
     public:
@@ -526,9 +556,69 @@ namespace
         ComPtr<IDxcUtils> Utils;
         ComPtr<IDxcCompiler3> Compiler;
     };
+#else
+    class FDxcShaderCompiler final : public IShaderCompiler
+    {
+    public:
+        explicit FDxcShaderCompiler(FShaderCompilerManager* InManager) : Manager(InManager) {}
+
+        EShaderSourceLanguage GetLanguage() const override { return EShaderSourceLanguage::HLSL; }
+
+        FShaderCompileOutput Compile(const FShaderCompileRequest& Request, const FString& PhysicalPath) override
+        {
+            FShaderCompileOutput Out;
+            Out.Language = EShaderSourceLanguage::HLSL;
+
+            static std::atomic<uint64> TempSeq{ 0 };
+            const uint64 Hash = HashString64(PhysicalPath + "|" + Request.EntryPoint);
+            const uint64 TidHash = static_cast<uint64>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+            const uint64 Seq = TempSeq.fetch_add(1, std::memory_order_relaxed);
+            char NameBuf[128]{};
+            std::snprintf(NameBuf, sizeof(NameBuf), "unicorn_dxc_%016llx_%016llx_%llu.spv",
+                static_cast<unsigned long long>(Hash), static_cast<unsigned long long>(TidHash), static_cast<unsigned long long>(Seq));
+            const std::filesystem::path TempSpv = std::filesystem::temp_directory_path() / NameBuf;
+
+            FString Cmd = "dxc \"" + PhysicalPath + "\" -E " + Request.EntryPoint
+                        + " -T " + ToDxcTargetProfileUtf8(Request.Frequency)
+                        + " -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -O3";
+            for (const auto& Dir : Manager->GetAllPhysicalShaderDirs())
+            {
+                Cmd += " -I \"" + Dir + "\"";
+            }
+            for (const auto& Def : Request.Defines)
+            {
+                Cmd += " -D" + Def.Name + "=" + Def.Value;
+            }
+            Cmd += " -Fo \"" + TempSpv.string() + "\"";
+
+            const int Ret = std::system(Cmd.c_str());
+            if (Ret != 0 || !std::filesystem::exists(TempSpv))
+            {
+                std::error_code Ec;
+                std::filesystem::remove(TempSpv, Ec);
+                Out.ErrorMessage = "POSIX dxc CLI 编译失败: " + PhysicalPath;
+                return Out;
+            }
+
+            std::ifstream File(TempSpv, std::ios::binary | std::ios::ate);
+            const auto Size = static_cast<size_t>(File.tellg());
+            File.seekg(0, std::ios::beg);
+            Out.SpirvBytes.resize(Size);
+            File.read(reinterpret_cast<char*>(Out.SpirvBytes.data()), Size);
+            File.close();
+            std::error_code Ec;
+            std::filesystem::remove(TempSpv, Ec);
+            Out.bSuccess = !Out.SpirvBytes.empty();
+            return Out;
+        }
+
+    private:
+        FShaderCompilerManager* Manager = nullptr;
+    };
+#endif
 
     // ========================================================================
-    // Slang Backend (First-class extension routing via slangc)
+    // Slang Backend (Thread-safe temp files + cross-platform extension routing)
     // ========================================================================
     class FSlangShaderCompiler final : public IShaderCompiler
     {
@@ -542,35 +632,61 @@ namespace
             FShaderCompileOutput Out;
             Out.Language = EShaderSourceLanguage::Slang;
 
-            // Detect slangc from PATH / VULKAN_SDK / SLANG_SDK
+#ifdef _WIN32
+            const char* SlangName = "slangc.exe";
+#else
+            const char* SlangName = "slangc";
+#endif
             FString SlangExe;
             const char* EnvVulkan = std::getenv("VULKAN_SDK");
             if (EnvVulkan)
             {
-                const FString Cand = FString(EnvVulkan) + "/Bin/slangc.exe";
-                if (std::filesystem::exists(std::filesystem::path(Utf8ToWide(Cand)))) SlangExe = Cand;
+                const FString Cand = FString(EnvVulkan) + "/Bin/" + SlangName;
+                if (std::filesystem::exists(ToFsPath(Cand))) SlangExe = Cand;
             }
             if (SlangExe.empty())
             {
                 const char* EnvSlang = std::getenv("SLANG_SDK");
                 if (EnvSlang)
                 {
-                    const FString Cand = FString(EnvSlang) + "/bin/slangc.exe";
-                    if (std::filesystem::exists(std::filesystem::path(Utf8ToWide(Cand)))) SlangExe = Cand;
+                    const FString Cand = FString(EnvSlang) + "/bin/" + SlangName;
+                    if (std::filesystem::exists(ToFsPath(Cand))) SlangExe = Cand;
                 }
             }
             if (SlangExe.empty())
             {
-                Out.ErrorMessage = "当前环境未检测到 slangc.exe（Vulkan SDK 1.3.296+ 自带 Slang，或可设置 SLANG_SDK 环境变量）。";
+                Out.ErrorMessage = "当前环境未检测到 slangc（Vulkan SDK 1.3.296+ 自带 Slang，或可设置 SLANG_SDK 环境变量）。";
                 return Out;
             }
 
-            const std::filesystem::path TempSpv = std::filesystem::temp_directory_path() / "unicorn_slang_out.spv";
+            static std::atomic<uint64> TempSeq{ 0 };
+            const uint64 Hash = HashString64(PhysicalPath + "|" + Request.EntryPoint);
+            const uint64 TidHash = static_cast<uint64>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+            const uint64 Seq = TempSeq.fetch_add(1, std::memory_order_relaxed);
+            char NameBuf[128]{};
+            std::snprintf(NameBuf, sizeof(NameBuf), "unicorn_slang_%016llx_%016llx_%llu.spv",
+                static_cast<unsigned long long>(Hash),
+                static_cast<unsigned long long>(TidHash),
+                static_cast<unsigned long long>(Seq));
+            const std::filesystem::path TempSpv = std::filesystem::temp_directory_path() / NameBuf;
+
             FString Cmd = "\"" + SlangExe + "\" \"" + PhysicalPath + "\" -target spirv -profile spirv_1_6 "
-                        + "-entry " + Request.EntryPoint + " -fvk-use-scalar-layout -o \"" + TempSpv.string() + "\"";
+                        + "-entry " + Request.EntryPoint + " -fvk-use-scalar-layout";
+            for (const auto& Dir : Manager->GetAllPhysicalShaderDirs())
+            {
+                Cmd += " -I \"" + Dir + "\"";
+            }
+            for (const auto& Def : Request.Defines)
+            {
+                Cmd += " -D" + Def.Name + "=" + Def.Value;
+            }
+            Cmd += " -o \"" + TempSpv.string() + "\"";
+
             const int Ret = std::system(Cmd.c_str());
             if (Ret != 0 || !std::filesystem::exists(TempSpv))
             {
+                std::error_code Ec;
+                std::filesystem::remove(TempSpv, Ec);
                 Out.ErrorMessage = "slangc 编译失败: " + PhysicalPath;
                 return Out;
             }
@@ -581,7 +697,8 @@ namespace
             Out.SpirvBytes.resize(Size);
             File.read(reinterpret_cast<char*>(Out.SpirvBytes.data()), Size);
             File.close();
-            std::filesystem::remove(TempSpv);
+            std::error_code Ec;
+            std::filesystem::remove(TempSpv, Ec);
 
             Out.bSuccess = !Out.SpirvBytes.empty();
             return Out;

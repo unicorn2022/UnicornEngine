@@ -1,52 +1,10 @@
 #include "DDGIPass.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
+#include "SharedGpuTypes.h"
 
 namespace
 {
-    struct FDDGIVolumeUniformGPU
-    {
-        float VolumeMin[3];          //   0..11
-        float ProbeSpacingX;         //  12..15
-        float VolumeMax[3];          //  16..27
-        float ProbeSpacingY;         //  28..31
-        uint32 ProbeCountX;          //  32..35
-        uint32 ProbeCountY;          //  36..39
-        uint32 ProbeCountZ;          //  40..43
-        float ProbeSpacingZ;         //  44..47
-        float RandomBasis0[3];       //  48..59
-        float Hysteresis;            //  60..63
-        float RandomBasis1[3];       //  64..75
-        float NormalBiasCm;          //  76..79
-        float RandomBasis2[3];       //  80..91
-        uint32 RaysPerProbe;         //  92..95
-        float DirLightDir[3];        //  96..107
-        float DirLightIntensity;     // 108..111
-        float DirLightColor[3];      // 112..123
-        uint32 ShadowDataBufIdx;     // 124..127
-        uint32 PointLightBufIdx;     // 128..131
-        uint32 PointLightCount;      // 132..135
-        uint32 FrameIndex;           // 136..139
-        uint32 bUseHardwareRayQuery; // 140..143
-        float InvViewProj[16];       // 144..207
-        float CameraPos[3];          // 208..219
-        float NearZ;                 // 220..223
-        uint32 ViewportWidth;        // 224..227
-        uint32 ViewportHeight;       // 228..231
-        uint32 bHasPrevAtlas;        // 232..235
-        uint32 Pad[5];               // 236..255
-    };
-    static_assert(sizeof(FDDGIVolumeUniformGPU) == 256, "FDDGIVolumeUniformGPU must be 256 bytes");
-
-    struct FDDGIPointLightGPU
-    {
-        float Position[3];
-        float Radius;
-        float Color[3];
-        float Intensity;
-    };
-    static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
-
     struct FDDGIRayTracePC
     {
         uint32 VolumeBufIdx;
@@ -80,7 +38,7 @@ namespace
     };
 
     // Build deterministic per-frame 3D orthonormal rotation basis via Rodrigues/angle mixing
-    void ComputeRandomBasis(uint32 FrameIdx, float Out0[3], float Out1[3], float Out2[3])
+    void ComputeRandomBasis(uint32 FrameIdx, UNICORN_FLOAT3& Out0, UNICORN_FLOAT3& Out1, UNICORN_FLOAT3& Out2)
     {
         const float A = std::fmod(static_cast<float>(FrameIdx) * 1.6180339887f, 1.0f) * 2.0f * UNICORN_PI;
         const float B = std::fmod(static_cast<float>(FrameIdx) * 2.7182818284f, 1.0f) * 2.0f * UNICORN_PI;
@@ -90,9 +48,9 @@ namespace
         const FVector R0 = FVector(Ca * Cb, Sa, -Ca * Sb).GetSafeNormal();
         const FVector R1 = FVector(-Sa * Cb, Ca, Sa * Sb).GetSafeNormal();
         const FVector R2 = FVector::CrossProduct(R0, R1).GetSafeNormal();
-        Out0[0] = R0.X; Out0[1] = R0.Y; Out0[2] = R0.Z;
-        Out1[0] = R1.X; Out1[1] = R1.Y; Out1[2] = R1.Z;
-        Out2[0] = R2.X; Out2[1] = R2.Y; Out2[2] = R2.Z;
+        Out0 = { R0.X, R0.Y, R0.Z };
+        Out1 = { R1.X, R1.Y, R1.Z };
+        Out2 = { R2.X, R2.Y, R2.Z };
     }
 }
 
@@ -143,10 +101,16 @@ bool FDDGIPass::Initialize(FDynamicRHI& RHI)
         ProbeCountX, ProbeCountY, ProbeCountZ, TotalProbes, RaysPerProbe);
 
     LinearClampSampler  = RHI.CreateSampler({ ESamplerFilter::Linear,  ESamplerAddressMode::ClampToEdge, 1.0f });
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear,  ESamplerAddressMode::Repeat,      4.0f });
     NearestClampSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
-    const auto TraceOut = SCM.CompileShader({ "/Features/GlobalIllumination/DDGI/DDGIRayTrace.usf",           "MainCS", EShaderFrequency::Compute });
+    FShaderCompileRequest TraceReq{ "/Features/GlobalIllumination/DDGI/DDGIRayTrace.usf", "MainCS", EShaderFrequency::Compute };
+    if (bHardwareRayQueryAvailable)
+    {
+        TraceReq.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+    }
+    const auto TraceOut = SCM.CompileShader(TraceReq);
     const auto IrrOut   = SCM.CompileShader({ "/Features/GlobalIllumination/DDGI/DDGIUpdateIrradiance.usf",   "MainCS", EShaderFrequency::Compute });
     const auto VisOut   = SCM.CompileShader({ "/Features/GlobalIllumination/DDGI/DDGIUpdateVisibility.usf",   "MainCS", EShaderFrequency::Compute });
     const auto EvalOut  = SCM.CompileShader({ "/Features/GlobalIllumination/DDGI/DDGIEvaluate.usf",           "MainCS", EShaderFrequency::Compute });
@@ -202,7 +166,7 @@ bool FDDGIPass::Initialize(FDynamicRHI& RHI)
               FString("DDGI_PointLights_") + std::to_string(i) });
     }
 
-    return LinearClampSampler && NearestClampSampler &&
+    return LinearClampSampler && LinearRepeatSampler && NearestClampSampler &&
            RayTracePSO && UpdateIrradiancePSO && UpdateVisibilityPSO && EvaluatePSO &&
            IrradianceAtlas[0] && IrradianceAtlas[1] && VisibilityAtlas[0] && VisibilityAtlas[1] &&
            ProbeDataBuffer && RayRadianceBuffer && VolumeUniformBuffers[0] && PointLightBuffers[0];
@@ -228,6 +192,7 @@ void FDDGIPass::Shutdown()
     UpdateIrradiancePSO.reset();
     RayTracePSO.reset();
     NearestClampSampler.reset();
+    LinearRepeatSampler.reset();
     LinearClampSampler.reset();
     AtlasReadIdx = 0;
     bHasPrevAtlas = false;
@@ -241,7 +206,8 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     const FCascadedShadowData* ShadowData,
     const FBox& SceneBounds,
     FRDGTextureHandle* OutIrradianceAtlas,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    const FGPUScene* GPUScene)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -266,13 +232,9 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     for (uint32 i = 0; i < LightCount; ++i)
     {
         const auto& Src = Scene.PointLights[i];
-        Packed[i].Position[0] = Src.Position.X;
-        Packed[i].Position[1] = Src.Position.Y;
-        Packed[i].Position[2] = Src.Position.Z;
+        Packed[i].Position = { Src.Position.X, Src.Position.Y, Src.Position.Z };
         Packed[i].Radius = Src.Radius;
-        Packed[i].Color[0] = Src.Color.X;
-        Packed[i].Color[1] = Src.Color.Y;
-        Packed[i].Color[2] = Src.Color.Z;
+        Packed[i].Color = { Src.Color.X, Src.Color.Y, Src.Color.Z };
         Packed[i].Intensity = Src.Intensity;
     }
 
@@ -295,9 +257,12 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
 
     FRHIBufferRef ShadowDataBuf = (ShadowData && ShadowData->ShadowDataBuffer) ? ShadowData->ShadowDataBuffer : nullptr;
 
+    const bool bUseRT = bHardwareRayQueryAvailable && GPUScene && GPUScene->HasAccelerationStructure();
+    const bool bHasVox = GPUScene && GPUScene->HasVoxelGrid();
+
     FDDGIVolumeUniformGPU Vol{};
-    Vol.VolumeMin[0] = BMin.X; Vol.VolumeMin[1] = BMin.Y; Vol.VolumeMin[2] = BMin.Z;
-    Vol.VolumeMax[0] = BMax.X; Vol.VolumeMax[1] = BMax.Y; Vol.VolumeMax[2] = BMax.Z;
+    Vol.VolumeMin = { BMin.X, BMin.Y, BMin.Z };
+    Vol.VolumeMax = { BMax.X, BMax.Y, BMax.Z };
     Vol.ProbeSpacingX = std::max(10.0f, VolExtent.X / static_cast<float>(ProbeCountX - 1));
     Vol.ProbeSpacingY = std::max(10.0f, VolExtent.Y / static_cast<float>(ProbeCountY - 1));
     Vol.ProbeSpacingZ = std::max(10.0f, VolExtent.Z / static_cast<float>(ProbeCountZ - 1));
@@ -309,24 +274,33 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     Vol.NormalBiasCm = std::max(1.0f, NormalBiasCm);
     Vol.RaysPerProbe = RaysPerProbe;
     const FVector LDir = (-Scene.DirectionalLight.Direction).GetSafeNormal();
-    Vol.DirLightDir[0] = LDir.X; Vol.DirLightDir[1] = LDir.Y; Vol.DirLightDir[2] = LDir.Z;
+    Vol.DirLightDir = { LDir.X, LDir.Y, LDir.Z };
     Vol.DirLightIntensity = Scene.DirectionalLight.Intensity;
-    Vol.DirLightColor[0] = Scene.DirectionalLight.Color.X;
-    Vol.DirLightColor[1] = Scene.DirectionalLight.Color.Y;
-    Vol.DirLightColor[2] = Scene.DirectionalLight.Color.Z;
+    Vol.DirLightColor = { Scene.DirectionalLight.Color.X, Scene.DirectionalLight.Color.Y, Scene.DirectionalLight.Color.Z };
     Vol.ShadowDataBufIdx = ShadowDataBuf ? ShadowDataBuf->GetBindlessIndex() : UINT32_MAX;
     Vol.PointLightBufIdx = ActiveLightBuf->GetBindlessIndex();
     Vol.PointLightCount = LightCount;
     Vol.FrameIndex = FrameCounter;
-    Vol.bUseHardwareRayQuery = bHardwareRayQueryAvailable ? 1u : 0u;
-    std::memcpy(Vol.InvViewProj, View.InvViewProjMatrix.Data(), sizeof(Vol.InvViewProj));
-    Vol.CameraPos[0] = View.CameraPosition.X;
-    Vol.CameraPos[1] = View.CameraPosition.Y;
-    Vol.CameraPos[2] = View.CameraPosition.Z;
+    Vol.bUseHardwareRayQuery = bUseRT ? 1u : 0u;
+    Vol.InvViewProj.StoreFrom(View.InvViewProjMatrix);
+    Vol.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
     Vol.NearZ = View.NearZ;
     Vol.ViewportWidth = W;
     Vol.ViewportHeight = H;
     Vol.bHasPrevAtlas = bUsePrev ? 1u : 0u;
+    Vol.GPUSceneInstanceBufIdx   = (GPUScene && GPUScene->InstanceBuffer) ? GPUScene->InstanceBuffer->GetBindlessIndex() : UINT32_MAX;
+    Vol.GPUSceneVertexBufIdx     = (GPUScene && GPUScene->VertexPoolBuffer) ? GPUScene->VertexPoolBuffer->GetBindlessIndex() : UINT32_MAX;
+    Vol.GPUSceneRTIndexBufIdx    = (GPUScene && GPUScene->RTIndexBuffer) ? GPUScene->RTIndexBuffer->GetBindlessIndex() : UINT32_MAX;
+    Vol.GPUSceneRTTriMatBufIdx   = (GPUScene && GPUScene->RTTriangleMaterialBuffer) ? GPUScene->RTTriangleMaterialBuffer->GetBindlessIndex() : UINT32_MAX;
+    Vol.GPUSceneMaterialBufIdx   = (GPUScene && GPUScene->MaterialBuffer) ? GPUScene->MaterialBuffer->GetBindlessIndex() : UINT32_MAX;
+    Vol.GPUSceneRTInstInfoBufIdx = (GPUScene && GPUScene->RTInstanceInfoBuffer) ? GPUScene->RTInstanceInfoBuffer->GetBindlessIndex() : UINT32_MAX;
+    Vol.VoxelGridBufIdx          = (bHasVox && GPUScene->VoxelGridBuffer) ? GPUScene->VoxelGridBuffer->GetBindlessIndex() : UINT32_MAX;
+    Vol.LinearRepeatSamplerIdx   = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : LinearClampSampler->GetBindlessIndex();
+    Vol.VoxelGridDimX            = FGPUScene::VoxelGridDimX;
+    Vol.VoxelGridDimY            = FGPUScene::VoxelGridDimY;
+    Vol.VoxelGridDimZ            = FGPUScene::VoxelGridDimZ;
+    Vol.bHasVoxelGrid            = bHasVox ? 1u : 0u;
+    Vol.Pad0                     = 0u;
 
     FRDGTextureHandle CurrIrrH = Builder.RegisterExternalTexture(
         "DDGI_IrrAtlas_Curr", IrradianceAtlas[CurrIdx], bAtlasInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);

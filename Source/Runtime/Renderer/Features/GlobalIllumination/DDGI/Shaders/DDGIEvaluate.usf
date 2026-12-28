@@ -2,6 +2,7 @@
 // DDGI Full-Resolution Trilinear 8-Probe Gather with Chebyshev Variance Test
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FDDGIEvaluatePC
 {
@@ -53,8 +54,9 @@ float2 ProbeAtlasUV(uint ProbeIdx, float3 Dir, float TileSize, float Interior, f
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
     RWByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
-    uint ViewportW = VolBuf.Load(224u);
-    uint ViewportH = VolBuf.Load(228u);
+    FDDGIVolumeUniformGPU Vol = VolBuf.Load<FDDGIVolumeUniformGPU>(0u);
+    uint ViewportW = Vol.ViewportWidth;
+    uint ViewportH = Vol.ViewportHeight;
     if (DTid.x >= ViewportW || DTid.y >= ViewportH)
     {
         return;
@@ -72,16 +74,16 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    float3 VolMin  = asfloat(VolBuf.Load3(0u));
-    float SpaceX   = asfloat(VolBuf.Load(12u));
-    float SpaceY   = asfloat(VolBuf.Load(28u));
-    uint CountX    = VolBuf.Load(32u);
-    uint CountY    = VolBuf.Load(36u);
-    uint CountZ    = VolBuf.Load(40u);
-    float SpaceZ   = asfloat(VolBuf.Load(44u));
-    float BiasCm   = asfloat(VolBuf.Load(76u));
-    float4x4 InvVP = LoadMat4(VolBuf, 144u);
-    float3 CamPos  = asfloat(VolBuf.Load3(208u));
+    float3 VolMin  = Vol.VolumeMin;
+    float SpaceX   = Vol.ProbeSpacingX;
+    float SpaceY   = Vol.ProbeSpacingY;
+    uint CountX    = Vol.ProbeCountX;
+    uint CountY    = Vol.ProbeCountY;
+    uint CountZ    = Vol.ProbeCountZ;
+    float SpaceZ   = Vol.ProbeSpacingZ;
+    float BiasCm   = Vol.NormalBiasCm;
+    float4x4 InvVP = UnpackMat4(Vol.InvViewProj);
+    float3 CamPos  = Vol.CameraPos;
 
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVP);
     float3 V = normalize(CamPos - WorldPos);

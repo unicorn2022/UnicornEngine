@@ -3,6 +3,9 @@
 #include "Misc/Paths.h"
 #include "World.h"
 #include "SkeletonAsset.h"
+#include "CascadedShadowPass.h"
+#include "ShaderCompiler.h"
+#include "SharedGpuTypes.h"
 #include <cmath>
 #include <filesystem>
 
@@ -131,6 +134,65 @@ int main()
             std::filesystem::remove(TmpScene);
             UNICORN_LOG(LogTemp, Display, "[PASS] Fox.uscene 骨骼轨道/状态机/AssetCacheDir 往返序列化测试");
         }
+    }
+
+    // 4. Test M12 dynamic point shadow atlas allocator (512^2 / 256^2 / 128^2, zero overlap)
+    {
+        TArray<FPointLightData> Lights;
+        auto AddL = [&](float Dist, float Radius)
+        {
+            FPointLightData L;
+            L.Position = FVector(Dist, 0.0f, 0.0f);
+            L.Radius = Radius;
+            L.Intensity = 2.0f;
+            L.bCastShadow = true;
+            Lights.push_back(L);
+        };
+        AddL(5000.0f, 400.0f); // distant -> score 0.08 -> 128^2
+        AddL(300.0f,  400.0f); // close   -> score 1.33 -> 512^2
+        AddL(1200.0f, 400.0f); // medium  -> score 0.33 -> 256^2
+
+        const auto Allocs = FCascadedShadowPass::AllocatePointShadowAtlasTiles(Lights, FVector::ZeroVector(), 8);
+        check(Allocs.size() == 3);
+        check(Allocs[0].LightIndex == 1 && Allocs[0].TileSizePx == 512);
+        check(Allocs[1].LightIndex == 2 && Allocs[1].TileSizePx == 256);
+        check(Allocs[2].LightIndex == 0 && Allocs[2].TileSizePx == 128);
+
+        // Verify all 18 allocated faces fit within [0, 2048] and never overlap
+        struct FRect { uint32 X0, Y0, X1, Y1; };
+        TArray<FRect> Rects;
+        for (const auto& A : Allocs)
+        {
+            for (uint32 f = 0; f < 6u; ++f)
+            {
+                const FRect R{ A.FaceX[f], A.FaceY[f], A.FaceX[f] + A.TileSizePx, A.FaceY[f] + A.TileSizePx };
+                check(R.X1 <= FCascadedShadowPass::LocalAtlasResolution);
+                check(R.Y1 <= FCascadedShadowPass::LocalAtlasResolution);
+                for (const auto& Prev : Rects)
+                {
+                    const bool bOverlap = (R.X0 < Prev.X1 && R.X1 > Prev.X0 && R.Y0 < Prev.Y1 && R.Y1 > Prev.Y0);
+                    check(!bOverlap);
+                }
+                Rects.push_back(R);
+            }
+        }
+        UNICORN_LOG(LogTemp, Display, "[PASS] 动态点光源阴影图集分配器测试 (512/256/128, 18 面零重叠)");
+    }
+
+    // 5. Test M12 SharedGpuTypes.h + DDGIRayTrace.usf both RayQuery=1 and RayQuery=0 permutations
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        FShaderCompileRequest ReqOff{ "/Features/GlobalIllumination/DDGI/DDGIRayTrace.usf", "MainCS", EShaderFrequency::Compute };
+        const auto OutOff = SCM.CompileShader(ReqOff);
+        check(OutOff.bSuccess && !OutOff.SpirvBytes.empty());
+
+        FShaderCompileRequest ReqOn = ReqOff;
+        ReqOn.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        const auto OutOn = SCM.CompileShader(ReqOn);
+        check(OutOn.bSuccess && !OutOn.SpirvBytes.empty());
+        UNICORN_LOG(LogTemp, Display, "[PASS] DDGIRayTrace.usf 双变体编译与 SPIR-V 反射测试 (Voxel=%zuB, RayQuery=%zuB)",
+            OutOff.SpirvBytes.size(), OutOn.SpirvBytes.size());
     }
 
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");

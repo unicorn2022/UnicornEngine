@@ -331,7 +331,10 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
         return false;
     }
 
-    // Probe optional extensions (Mesh Shader / Ray Query)
+    // Probe optional extensions (Mesh Shader / Ray Query + Acceleration Structure)
+    bool bHasASExt = false;
+    bool bHasRQExt = false;
+    bool bHasDeferredHostOps = false;
     uint32 ExtCount = 0;
     vkEnumerateDeviceExtensionProperties(PhysicalDevice, nullptr, &ExtCount, nullptr);
     TArray<VkExtensionProperties> Exts(ExtCount);
@@ -339,7 +342,36 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
     for (const auto& E : Exts)
     {
         if (std::strcmp(E.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME) == 0) Capabilities.bMeshShader = true;
-        if (std::strcmp(E.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0)   Capabilities.bRayQuery = true;
+        if (std::strcmp(E.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) bHasASExt = true;
+        if (std::strcmp(E.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) bHasRQExt = true;
+        if (std::strcmp(E.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) bHasDeferredHostOps = true;
+    }
+
+    if (bHasASExt && bHasRQExt && bHasDeferredHostOps)
+    {
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR AsFeats{};
+        AsFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        VkPhysicalDeviceRayQueryFeaturesKHR RqFeats{};
+        RqFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        RqFeats.pNext = &AsFeats;
+        VkPhysicalDeviceFeatures2 QueryFeats{};
+        QueryFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        QueryFeats.pNext = &RqFeats;
+        vkGetPhysicalDeviceFeatures2(PhysicalDevice, &QueryFeats);
+
+        if (AsFeats.accelerationStructure == VK_TRUE && RqFeats.rayQuery == VK_TRUE)
+        {
+            Capabilities.bRayQuery = true;
+            bASUpdateAfterBind = (AsFeats.descriptorBindingAccelerationStructureUpdateAfterBind == VK_TRUE);
+
+            VkPhysicalDeviceAccelerationStructurePropertiesKHR AsProps{};
+            AsProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+            VkPhysicalDeviceProperties2 QueryProps{};
+            QueryProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+            QueryProps.pNext = &AsProps;
+            vkGetPhysicalDeviceProperties2(PhysicalDevice, &QueryProps);
+            MinASScratchAlignment = std::max<uint32>(AsProps.minAccelerationStructureScratchOffsetAlignment, 1u);
+        }
     }
     return true;
 }
@@ -386,6 +418,24 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     Feat2.features.fragmentStoresAndAtomics = VK_TRUE;
 
     TArray<const char*> DeviceExtensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR AsFeats{};
+    AsFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+    AsFeats.accelerationStructure = VK_TRUE;
+    AsFeats.descriptorBindingAccelerationStructureUpdateAfterBind = bASUpdateAfterBind ? VK_TRUE : VK_FALSE;
+
+    VkPhysicalDeviceRayQueryFeaturesKHR RqFeats{};
+    RqFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+    RqFeats.rayQuery = VK_TRUE;
+    RqFeats.pNext = &AsFeats;
+
+    if (Capabilities.bRayQuery)
+    {
+        DeviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
+        DeviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+        DeviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
+        Feat13.pNext = &RqFeats;
+    }
 
     VkDeviceCreateInfo DevInfo{};
     DevInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;

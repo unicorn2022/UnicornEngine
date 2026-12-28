@@ -1,0 +1,277 @@
+// ============================================================================
+// UnicornEngine Shared C++ / HLSL / Slang GPU Struct Layout Contract
+// Always compiled with DXC/Slang `-fvk-use-scalar-layout`.
+// ============================================================================
+#ifndef UNICORN_SHARED_GPU_TYPES_H
+#define UNICORN_SHARED_GPU_TYPES_H
+
+#ifdef __cplusplus
+    #include <cstdint>
+    #include <cstring>
+    #include "Math/UnicornMath.h"
+
+    using UNICORN_UINT = uint32_t;
+    using UNICORN_INT  = int32_t;
+
+    struct UNICORN_FLOAT2 { float x = 0.0f, y = 0.0f; };
+    struct UNICORN_FLOAT3 { float x = 0.0f, y = 0.0f, z = 0.0f; };
+    struct UNICORN_FLOAT4 { float x = 0.0f, y = 0.0f, z = 0.0f, w = 0.0f; };
+
+    // Column-major 4x4 matrix matching FMatrix / glm::mat4 memory layout (64 bytes)
+    struct FShaderMat4
+    {
+        float M[16]{};
+
+        void StoreFrom(const FMatrix& Src)
+        {
+            std::memcpy(M, Src.Data(), sizeof(M));
+        }
+    };
+    static_assert(sizeof(FShaderMat4) == 64, "FShaderMat4 must be 64 bytes");
+#else
+    #define UNICORN_UINT   uint
+    #define UNICORN_INT    int
+    #define UNICORN_FLOAT2 float2
+    #define UNICORN_FLOAT3 float3
+    #define UNICORN_FLOAT4 float4
+
+    struct FShaderMat4
+    {
+        float4 C0;
+        float4 C1;
+        float4 C2;
+        float4 C3;
+    };
+
+    float4x4 UnpackMat4(FShaderMat4 In)
+    {
+        return float4x4(
+            In.C0.x, In.C1.x, In.C2.x, In.C3.x,
+            In.C0.y, In.C1.y, In.C2.y, In.C3.y,
+            In.C0.z, In.C1.z, In.C2.z, In.C3.z,
+            In.C0.w, In.C1.w, In.C2.w, In.C3.w
+        );
+    }
+#endif
+
+// ----------------------------------------------------------------------------
+// FGPUScene Core Structures
+// ----------------------------------------------------------------------------
+
+// 64 bytes GPU Meshlet cluster descriptor (deduplicated per unique UStaticMesh)
+struct FGPUMeshlet
+{
+    float BoundsCenter[3];
+    float BoundsRadius;
+    float ConeApex[3];
+    float ConeCutoff;
+    float ConeAxis[3];
+    UNICORN_UINT FirstDrawIndex;
+    UNICORN_UINT VertexCount;
+    UNICORN_UINT TriangleCount;
+    UNICORN_UINT MaterialIndex;
+    UNICORN_UINT Pad;
+#ifdef __cplusplus
+    FGPUMeshlet()
+    {
+        std::memset(this, 0, sizeof(*this));
+        ConeCutoff = 1.0f;
+    }
+#endif
+};
+
+// 160 bytes GPU scene instance record (one per visible FPrimitiveSceneProxy)
+struct FGPUSceneInstance
+{
+    float WorldMatrix[16];
+    float PrevWorldMatrix[16];
+    float WorldBoundsSphere[4];
+    UNICORN_UINT BaseVertex;
+    UNICORN_UINT MeshletOffset;
+    UNICORN_UINT MeshletCount;
+    UNICORN_UINT MaterialBase;
+#ifdef __cplusplus
+    FGPUSceneInstance()
+    {
+        std::memset(this, 0, sizeof(*this));
+    }
+#endif
+};
+
+// 8 bytes per-cluster work item dispatched in GPU-Driven culling
+struct FGPUMeshletInstance
+{
+    UNICORN_UINT InstanceID;
+    UNICORN_UINT GlobalMeshletID;
+#ifdef __cplusplus
+    FGPUMeshletInstance() : InstanceID(0), GlobalMeshletID(0) {}
+    FGPUMeshletInstance(uint32_t InInst, uint32_t InML) : InstanceID(InInst), GlobalMeshletID(InML) {}
+#endif
+};
+
+// 48 bytes GPU material record matching HLSL scalar layout
+struct FGPUMaterialData
+{
+    float BaseColor[3];
+    UNICORN_UINT Flags; // bit0=bAlphaMasked, high16=Cutoff*65535
+    float Metallic;
+    float Roughness;
+    float ShadingModelId;
+    UNICORN_UINT PackTexIndices; // low16=Albedo, high16=MetallicRoughness
+    float EmissiveColor[3];
+    UNICORN_UINT EmissiveTexIdx; // low16=Emissive texture Bindless index
+#ifdef __cplusplus
+    FGPUMaterialData()
+    {
+        BaseColor[0] = 0.78f; BaseColor[1] = 0.78f; BaseColor[2] = 0.80f;
+        Flags = 0;
+        Metallic = 0.0f;
+        Roughness = 0.55f;
+        ShadingModelId = 1.0f / 255.0f;
+        PackTexIndices = 0xFFFFFFFFu;
+        EmissiveColor[0] = 0.0f; EmissiveColor[1] = 0.0f; EmissiveColor[2] = 0.0f;
+        EmissiveTexIdx = 0xFFFFu;
+    }
+#endif
+};
+
+// 20 bytes matching VkDrawIndexedIndirectCommand
+struct FGPUDrawIndexedIndirectCommand
+{
+    UNICORN_UINT IndexCount;
+    UNICORN_UINT InstanceCount;
+    UNICORN_UINT FirstIndex;
+    UNICORN_INT  VertexOffset;
+    UNICORN_UINT FirstInstance;
+#ifdef __cplusplus
+    FGPUDrawIndexedIndirectCommand()
+        : IndexCount(0), InstanceCount(0), FirstIndex(0), VertexOffset(0), FirstInstance(0) {}
+#endif
+};
+
+// 16 bytes per-TLAS-instance ray tracing lookup info
+struct FRTInstanceInfo
+{
+    UNICORN_UINT BaseVertex;
+    UNICORN_UINT RTFirstTriangle;
+    UNICORN_UINT TriangleCount;
+    UNICORN_UINT MaterialBase;
+#ifdef __cplusplus
+    FRTInstanceInfo()
+        : BaseVertex(0), RTFirstTriangle(0), TriangleCount(0), MaterialBase(0) {}
+    FRTInstanceInfo(uint32_t InBV, uint32_t InFT, uint32_t InTC, uint32_t InMB)
+        : BaseVertex(InBV), RTFirstTriangle(InFT), TriangleCount(InTC), MaterialBase(InMB) {}
+#endif
+};
+
+// ----------------------------------------------------------------------------
+// DDGI Structures
+// ----------------------------------------------------------------------------
+
+// 32 bytes point light record for DDGI ray bounce evaluation
+struct FDDGIPointLightGPU
+{
+    UNICORN_FLOAT3 Position;
+    float Radius;
+    UNICORN_FLOAT3 Color;
+    float Intensity;
+};
+
+// 304 bytes DDGI volume uniform buffer (shared across RayTrace/Update/Evaluate)
+struct FDDGIVolumeUniformGPU
+{
+    UNICORN_FLOAT3 VolumeMin;
+    float ProbeSpacingX;
+    UNICORN_FLOAT3 VolumeMax;
+    float ProbeSpacingY;
+    UNICORN_UINT ProbeCountX;
+    UNICORN_UINT ProbeCountY;
+    UNICORN_UINT ProbeCountZ;
+    float ProbeSpacingZ;
+    UNICORN_FLOAT3 RandomBasis0;
+    float Hysteresis;
+    UNICORN_FLOAT3 RandomBasis1;
+    float NormalBiasCm;
+    UNICORN_FLOAT3 RandomBasis2;
+    UNICORN_UINT RaysPerProbe;
+    UNICORN_FLOAT3 DirLightDir;
+    float DirLightIntensity;
+    UNICORN_FLOAT3 DirLightColor;
+    UNICORN_UINT ShadowDataBufIdx;
+    UNICORN_UINT PointLightBufIdx;
+    UNICORN_UINT PointLightCount;
+    UNICORN_UINT FrameIndex;
+    UNICORN_UINT bUseHardwareRayQuery;
+    FShaderMat4 InvViewProj;
+    UNICORN_FLOAT3 CameraPos;
+    float NearZ;
+    UNICORN_UINT ViewportWidth;
+    UNICORN_UINT ViewportHeight;
+    UNICORN_UINT bHasPrevAtlas;
+    UNICORN_UINT GPUSceneInstanceBufIdx;
+    UNICORN_UINT GPUSceneVertexBufIdx;
+    UNICORN_UINT GPUSceneRTIndexBufIdx;
+    UNICORN_UINT GPUSceneRTTriMatBufIdx;
+    UNICORN_UINT GPUSceneMaterialBufIdx;
+    UNICORN_UINT GPUSceneRTInstInfoBufIdx;
+    UNICORN_UINT VoxelGridBufIdx;
+    UNICORN_UINT LinearRepeatSamplerIdx;
+    UNICORN_UINT VoxelGridDimX;
+    UNICORN_UINT VoxelGridDimY;
+    UNICORN_UINT VoxelGridDimZ;
+    UNICORN_UINT bHasVoxelGrid;
+    UNICORN_UINT Pad0;
+};
+
+// ----------------------------------------------------------------------------
+// CSM & Dynamic Point Light Shadow Atlas Structures
+// ----------------------------------------------------------------------------
+
+// 80 bytes per point light cube face inside the dynamic 2048x2048 shadow atlas
+struct FPointShadowFaceGPU
+{
+    FShaderMat4 FaceViewProj;
+    UNICORN_FLOAT4 AtlasRect; // xy = TileOffsetUV, z = TileScaleUV, w = TileSizePx
+};
+
+// 352 bytes CSM + local shadow atlas header
+struct FCSMShadowHeaderGPU
+{
+    FShaderMat4 CascadeViewProj[4];
+    UNICORN_FLOAT4 CascadeSplits;
+    UNICORN_UINT ShadowAtlasTexIdx;
+    UNICORN_UINT ShadowSamplerIdx;
+    float AtlasResolution;
+    float NormalBiasCm;
+    UNICORN_UINT bDirectionalCastShadow;
+    UNICORN_UINT LocalShadowAtlasTexIdx;
+    UNICORN_UINT LocalShadowCount;
+    float LocalAtlasResolution;
+    UNICORN_FLOAT4 CascadeTexelWorld;
+    UNICORN_FLOAT4 CascadeDepthRange;
+    UNICORN_FLOAT3 SunDirToLight;
+    float Pad0;
+};
+
+// 352 + 48 * 80 = 4192 bytes full shadow data buffer
+struct FCSMShadowDataGPU
+{
+    FCSMShadowHeaderGPU Header;
+    FPointShadowFaceGPU PointFaces[48];
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");
+static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 bytes");
+static_assert(sizeof(FGPUMeshletInstance) == 8, "FGPUMeshletInstance must be 8 bytes");
+static_assert(sizeof(FGPUMaterialData) == 48, "FGPUMaterialData must be 48 bytes");
+static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
+static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
+static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
+static_assert(sizeof(FDDGIVolumeUniformGPU) == 288, "FDDGIVolumeUniformGPU must be 288 bytes");
+static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80 bytes");
+static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
+static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");
+#endif
+
+#endif // UNICORN_SHARED_GPU_TYPES_H

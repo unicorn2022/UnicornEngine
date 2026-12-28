@@ -3,6 +3,7 @@
 #include "RenderPass.h"
 #include "Scene.h"
 #include "CascadedShadowPass.h"
+#include "GPUScene.h"
 
 class FDDGIPass final : public FRenderPass
 {
@@ -38,7 +39,8 @@ public:
         const FCascadedShadowData* ShadowData,
         const FBox& SceneBounds,
         FRDGTextureHandle* OutIrradianceAtlas = nullptr,
-        uint64 FrameIndex = 0);
+        uint64 FrameIndex = 0,
+        const FGPUScene* GPUScene = nullptr);
 
     float Hysteresis = 0.94f;
     float NormalBiasCm = 14.0f;
@@ -47,6 +49,7 @@ public:
 private:
     FRenderPassDesc Desc;
     FRHISamplerRef LinearClampSampler;
+    FRHISamplerRef LinearRepeatSampler;
     FRHISamplerRef NearestClampSampler;
     FRHIComputePipelineStateRef RayTracePSO;
     FRHIComputePipelineStateRef UpdateIrradiancePSO;

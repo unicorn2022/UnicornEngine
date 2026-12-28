@@ -2,7 +2,10 @@
 
 bool FVulkanDynamicRHI::CreateBindlessResources()
 {
-    VkDescriptorSetLayoutBinding Bindings[4]{};
+    const bool bEnableAS = Capabilities.bRayQuery;
+    const uint32 BindingCount = bEnableAS ? 5u : 4u;
+
+    VkDescriptorSetLayoutBinding Bindings[5]{};
     Bindings[0].binding = 0;
     Bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     Bindings[0].descriptorCount = GMaxBindlessTextures;
@@ -23,38 +26,46 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
     Bindings[3].descriptorCount = GMaxBindlessStorageBuffers;
     Bindings[3].stageFlags = VK_SHADER_STAGE_ALL;
 
+    Bindings[4].binding = 4;
+    Bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+    Bindings[4].descriptorCount = 1;
+    Bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
     const VkDescriptorBindingFlags CommonFlags =
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-    VkDescriptorBindingFlags Flags[4] = { CommonFlags, CommonFlags, CommonFlags, CommonFlags };
+    const VkDescriptorBindingFlags ASFlags =
+        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | (bASUpdateAfterBind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0u);
+    VkDescriptorBindingFlags Flags[5] = { CommonFlags, CommonFlags, CommonFlags, CommonFlags, ASFlags };
 
     VkDescriptorSetLayoutBindingFlagsCreateInfo FlagsInfo{};
     FlagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-    FlagsInfo.bindingCount = 4;
+    FlagsInfo.bindingCount = BindingCount;
     FlagsInfo.pBindingFlags = Flags;
 
     VkDescriptorSetLayoutCreateInfo LayoutInfo{};
     LayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     LayoutInfo.pNext = &FlagsInfo;
     LayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    LayoutInfo.bindingCount = 4;
+    LayoutInfo.bindingCount = BindingCount;
     LayoutInfo.pBindings = Bindings;
     if (vkCreateDescriptorSetLayout(Device, &LayoutInfo, nullptr, &BindlessSetLayout) != VK_SUCCESS)
     {
         return false;
     }
 
-    VkDescriptorPoolSize PoolSizes[4] = {
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  GMaxBindlessTextures },
-        { VK_DESCRIPTOR_TYPE_SAMPLER,        GMaxBindlessSamplers },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  GMaxBindlessStorageImages },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GMaxBindlessStorageBuffers }
+    VkDescriptorPoolSize PoolSizes[5] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              GMaxBindlessTextures },
+        { VK_DESCRIPTOR_TYPE_SAMPLER,                    GMaxBindlessSamplers },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              GMaxBindlessStorageImages },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             GMaxBindlessStorageBuffers },
+        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 }
     };
 
     VkDescriptorPoolCreateInfo PoolInfo{};
     PoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     PoolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     PoolInfo.maxSets = 1;
-    PoolInfo.poolSizeCount = 4;
+    PoolInfo.poolSizeCount = BindingCount;
     PoolInfo.pPoolSizes = PoolSizes;
     if (vkCreateDescriptorPool(Device, &PoolInfo, nullptr, &BindlessDescriptorPool) != VK_SUCCESS)
     {

@@ -107,6 +107,20 @@ public:
     const FRHIShaderRef& GetComputeShader() const override { return ComputeShader; }
 };
 
+class FVulkanAccelerationStructure final : public FRHIAccelerationStructure
+{
+public:
+    VkAccelerationStructureKHR Handle = VK_NULL_HANDLE;
+    FRHIBufferRef StorageBuffer;
+    uint64 DeviceAddress = 0;
+    VkDevice Device = VK_NULL_HANDLE;
+    FString DebugName;
+
+    ~FVulkanAccelerationStructure() override;
+    const FString& GetDebugName() const override { return DebugName; }
+    uint64 GetDeviceAddress() const override { return DeviceAddress; }
+};
+
 class FVulkanDynamicRHI;
 
 class FVulkanViewport final : public FRHIViewport
@@ -168,6 +182,10 @@ public:
     FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) override;
     FRHIComputePipelineStateRef CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName) override;
 
+    FRHIAccelerationStructureRef BuildBottomLevelAS(const FRHIBLASGeometryDesc& Geom, FStringView DebugName) override;
+    FRHIAccelerationStructureRef BuildTopLevelAS(TSpan<const FRHITLASInstanceDesc> Instances, FStringView DebugName) override;
+    void BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS) override;
+
     void BeginFrame_RHI(uint64 FrameNumber) override;
     void SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool bPresent = true) override;
     void FlushRHIThread() override;
@@ -193,6 +211,8 @@ public:
     VkDescriptorSet BindlessDescriptorSet = VK_NULL_HANDLE;
     VkPipelineLayout SharedPipelineLayout = VK_NULL_HANDLE;
     VkPipelineCache PipelineCache = VK_NULL_HANDLE;
+    uint32 MinASScratchAlignment = 256;
+    bool bASUpdateAfterBind = false;
 
     uint32 AllocateBindlessTextureSlot();
     uint32 AllocateBindlessSamplerSlot();

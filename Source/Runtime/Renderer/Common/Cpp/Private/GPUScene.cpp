@@ -16,9 +16,13 @@ namespace
     struct FUploadedModelRange
     {
         uint32 BaseVertex = 0;
+        uint32 VertexCount = 0;
         uint32 MeshletOffset = 0;
         uint32 MeshletCount = 0;
         uint32 MaterialBase = 0;
+        uint32 RTFirstTriangle = 0;
+        uint32 RTTriangleCount = 0;
+        uint32 ModelIndex = 0;
     };
 }
 
@@ -32,6 +36,12 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
     TArray<FGPUMaterialData> Materials;
     TArray<FGPUSceneInstance> Instances;
     TArray<FGPUMeshletInstance> MeshletInstances;
+    TArray<uint32> RTOpaqueIndices;
+    TArray<uint32> RTTriangleMaterials;
+    TArray<FRTInstanceInfo> RTInstanceInfos;
+    TArray<FUploadedModelRange> UniqueModelRanges;
+    TArray<uint32> InstanceModelIndices;
+    TArray<FMatrix> InstanceWorldMatrices;
     CachedLocalCenters.clear();
     CachedLocalRadii.clear();
     InstanceProxies.clear();
@@ -59,10 +69,13 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         if (CacheIt == ModelCache.end())
         {
             Range.BaseVertex = static_cast<uint32>(Vertices.size());
+            Range.VertexCount = static_cast<uint32>(LOD0.Vertices.size());
             const uint32 BaseDrawIndex = static_cast<uint32>(Indices.size());
             Range.MeshletOffset = static_cast<uint32>(Meshlets.size());
             Range.MeshletCount = static_cast<uint32>(LOD0.Meshlets.size());
             Range.MaterialBase = static_cast<uint32>(Materials.size());
+            Range.RTFirstTriangle = static_cast<uint32>(RTOpaqueIndices.size() / 3u);
+            Range.ModelIndex = static_cast<uint32>(UniqueModelRanges.size());
 
             // 1. Append model vertices and flattened meshlet draw indices
             Vertices.insert(Vertices.end(), LOD0.Vertices.begin(), LOD0.Vertices.end());
@@ -134,9 +147,24 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 GML.MaterialIndex = Range.MaterialBase + LocalMatIdx;
                 GML.Pad = 0;
                 Meshlets.push_back(GML);
+
+                // Collect opaque triangles for hardware RayQuery BLAS & material lookup
+                for (uint32 t = 0; t < ML.TriangleCount; ++t)
+                {
+                    const uint32 BaseIdx = ML.FirstDrawIndex + t * 3u;
+                    if (BaseIdx + 2u < LOD0.MeshletDrawIndices.size())
+                    {
+                        RTOpaqueIndices.push_back(LOD0.MeshletDrawIndices[BaseIdx + 0u]);
+                        RTOpaqueIndices.push_back(LOD0.MeshletDrawIndices[BaseIdx + 1u]);
+                        RTOpaqueIndices.push_back(LOD0.MeshletDrawIndices[BaseIdx + 2u]);
+                        RTTriangleMaterials.push_back(GML.MaterialIndex);
+                    }
+                }
             }
             Range.MeshletCount = static_cast<uint32>(Meshlets.size()) - Range.MeshletOffset;
+            Range.RTTriangleCount = static_cast<uint32>(RTOpaqueIndices.size() / 3u) - Range.RTFirstTriangle;
 
+            UniqueModelRanges.push_back(Range);
             ModelCache.emplace(Mesh, Range);
         }
         else
@@ -164,6 +192,9 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         Inst.MeshletCount = Range.MeshletCount;
         Inst.MaterialBase = Range.MaterialBase;
         Instances.push_back(Inst);
+        RTInstanceInfos.emplace_back(Range.BaseVertex, Range.RTFirstTriangle, Range.RTTriangleCount, Range.MaterialBase);
+        InstanceModelIndices.push_back(Range.ModelIndex);
+        InstanceWorldMatrices.push_back(Proxy->LocalToWorld);
         InstanceProxies.push_back(Proxy.get());
         CachedLocalCenters.push_back(LocalCenter);
         CachedLocalRadii.push_back(LocalRadius);
@@ -190,7 +221,8 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
     VertexPoolBuffer = RHI.CreateBuffer(
         { VBBytes, sizeof(FStaticMeshVertex),
-          EBufferUsageFlags::VertexBuffer | EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress,
+          EBufferUsageFlags::VertexBuffer | EBufferUsageFlags::StorageBuffer |
+          EBufferUsageFlags::ShaderDeviceAddress | EBufferUsageFlags::AccelerationStructureInput,
           "GPUScene_VertexPool" },
         Vertices.data());
 
@@ -231,10 +263,150 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
     MeshletInstanceCount = static_cast<uint32>(MeshletInstances.size());
     GpuPersistentBytes = VBBytes + IBBytes + MLBytes + InstBytes + MLInstBytes + MatBytes;
 
+    // Upload RayQuery triangle index / material / instance lookup buffers + BLAS/TLAS
+    if (!RTOpaqueIndices.empty() && !RTInstanceInfos.empty())
+    {
+        const uint64 RTIdxBytes = RTOpaqueIndices.size() * sizeof(uint32);
+        const uint64 RTMatBytes = RTTriangleMaterials.size() * sizeof(uint32);
+        const uint64 RTInfoBytes = RTInstanceInfos.size() * sizeof(FRTInstanceInfo);
+
+        RTIndexBuffer = RHI.CreateBuffer(
+            { RTIdxBytes, sizeof(uint32),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress | EBufferUsageFlags::AccelerationStructureInput,
+              "GPUScene_RTIndices" },
+            RTOpaqueIndices.data());
+        RTTriangleMaterialBuffer = RHI.CreateBuffer(
+            { RTMatBytes, sizeof(uint32),
+              EBufferUsageFlags::StorageBuffer,
+              "GPUScene_RTTriMaterials" },
+            RTTriangleMaterials.data());
+        RTInstanceInfoBuffer = RHI.CreateBuffer(
+            { RTInfoBytes, sizeof(FRTInstanceInfo),
+              EBufferUsageFlags::StorageBuffer,
+              "GPUScene_RTInstanceInfos" },
+            RTInstanceInfos.data());
+        GpuPersistentBytes += RTIdxBytes + RTMatBytes + RTInfoBytes;
+
+        if (RHI.GetCapabilities().bRayQuery && RTIndexBuffer && VertexPoolBuffer)
+        {
+            ModelBLASList.resize(UniqueModelRanges.size());
+            for (size_t m = 0; m < UniqueModelRanges.size(); ++m)
+            {
+                const auto& R = UniqueModelRanges[m];
+                if (R.RTTriangleCount == 0 || R.VertexCount == 0) continue;
+                FRHIBLASGeometryDesc Geom;
+                Geom.VertexBuffer = VertexPoolBuffer;
+                Geom.VertexOffsetBytes = static_cast<uint64>(R.BaseVertex) * sizeof(FStaticMeshVertex);
+                Geom.VertexStride = sizeof(FStaticMeshVertex);
+                Geom.VertexCount = R.VertexCount;
+                Geom.IndexBuffer = RTIndexBuffer;
+                Geom.IndexOffsetBytes = static_cast<uint64>(R.RTFirstTriangle) * 3ull * sizeof(uint32);
+                Geom.TriangleCount = R.RTTriangleCount;
+                ModelBLASList[m] = RHI.BuildBottomLevelAS(Geom, "GPUScene_BLAS_" + std::to_string(m));
+            }
+
+            TArray<FRHITLASInstanceDesc> TLASInstances;
+            TLASInstances.reserve(Instances.size());
+            for (size_t i = 0; i < Instances.size(); ++i)
+            {
+                const uint32 ModelIdx = InstanceModelIndices[i];
+                if (ModelIdx < ModelBLASList.size() && ModelBLASList[ModelIdx])
+                {
+                    FRHITLASInstanceDesc Desc;
+                    Desc.BlasDeviceAddress = ModelBLASList[ModelIdx]->GetDeviceAddress();
+                    Desc.CustomInstanceId = static_cast<uint32>(i);
+                    Desc.Mask = 0xFFu;
+                    Desc.WorldMatrix = InstanceWorldMatrices[i];
+                    TLASInstances.push_back(Desc);
+                }
+            }
+            if (!TLASInstances.empty())
+            {
+                TLAS = RHI.BuildTopLevelAS(TLASInstances, "GPUScene_TLAS");
+                if (TLAS)
+                {
+                    RHI.BindTopLevelAS(TLAS);
+                }
+            }
+        }
+
+        // Build 32x16x32 surface voxel albedo cache fallback for non-RT devices
+        FVector BMin = Scene.SceneBounds.Min;
+        FVector BMax = Scene.SceneBounds.Max;
+        if (!Scene.SceneBounds.bIsValid || (BMax - BMin).SizeSquared() < 10.0f)
+        {
+            BMin = FVector(-1000.0f, -1000.0f, 0.0f);
+            BMax = FVector(1000.0f, 1000.0f, 600.0f);
+        }
+        const FVector Pad = (BMax - BMin) * 0.05f;
+        VoxelBoundsMin = BMin - Pad;
+        VoxelBoundsMax = BMax + Pad;
+        const FVector InvExtent(
+            1.0f / std::max(VoxelBoundsMax.X - VoxelBoundsMin.X, 1.0f),
+            1.0f / std::max(VoxelBoundsMax.Y - VoxelBoundsMin.Y, 1.0f),
+            1.0f / std::max(VoxelBoundsMax.Z - VoxelBoundsMin.Z, 1.0f));
+
+        constexpr uint32 TotalVoxels = VoxelGridDimX * VoxelGridDimY * VoxelGridDimZ;
+        TArray<float> VoxelAccum(TotalVoxels * 4u, 0.0f);
+        for (size_t i = 0; i < RTInstanceInfos.size(); ++i)
+        {
+            const auto& Info = RTInstanceInfos[i];
+            const FMatrix& WMat = InstanceWorldMatrices[i];
+            const uint32 Step = std::max<uint32>(1u, Info.TriangleCount / 65536u);
+            for (uint32 t = 0; t < Info.TriangleCount; t += Step)
+            {
+                const uint32 TriIdx = Info.RTFirstTriangle + t;
+                const uint32 I0 = Info.BaseVertex + RTOpaqueIndices[TriIdx * 3u + 0u];
+                const uint32 I1 = Info.BaseVertex + RTOpaqueIndices[TriIdx * 3u + 1u];
+                const uint32 I2 = Info.BaseVertex + RTOpaqueIndices[TriIdx * 3u + 2u];
+                const auto& V0 = Vertices[I0];
+                const auto& V1 = Vertices[I1];
+                const auto& V2 = Vertices[I2];
+                const FVector LocalC(
+                    (V0.Position[0] + V1.Position[0] + V2.Position[0]) * (1.0f / 3.0f),
+                    (V0.Position[1] + V1.Position[1] + V2.Position[1]) * (1.0f / 3.0f),
+                    (V0.Position[2] + V1.Position[2] + V2.Position[2]) * (1.0f / 3.0f));
+                const FVector WC = WMat.TransformPosition(LocalC);
+                const int32 VX = std::clamp(static_cast<int32>((WC.X - VoxelBoundsMin.X) * InvExtent.X * VoxelGridDimX), 0, static_cast<int32>(VoxelGridDimX) - 1);
+                const int32 VY = std::clamp(static_cast<int32>((WC.Y - VoxelBoundsMin.Y) * InvExtent.Y * VoxelGridDimY), 0, static_cast<int32>(VoxelGridDimY) - 1);
+                const int32 VZ = std::clamp(static_cast<int32>((WC.Z - VoxelBoundsMin.Z) * InvExtent.Z * VoxelGridDimZ), 0, static_cast<int32>(VoxelGridDimZ) - 1);
+                const size_t Off = (static_cast<size_t>(VX) + static_cast<size_t>(VY) * VoxelGridDimX + static_cast<size_t>(VZ) * VoxelGridDimX * VoxelGridDimY) * 4u;
+                const uint32 MatIdx = RTTriangleMaterials[TriIdx];
+                const auto& Mat = (MatIdx < Materials.size()) ? Materials[MatIdx] : FGPUMaterialData{};
+                VoxelAccum[Off + 0u] += Mat.BaseColor[0] + Mat.EmissiveColor[0];
+                VoxelAccum[Off + 1u] += Mat.BaseColor[1] + Mat.EmissiveColor[1];
+                VoxelAccum[Off + 2u] += Mat.BaseColor[2] + Mat.EmissiveColor[2];
+                VoxelAccum[Off + 3u] += 1.0f;
+            }
+        }
+        uint32 OccupiedCount = 0;
+        for (uint32 v = 0; v < TotalVoxels; ++v)
+        {
+            const float Cnt = VoxelAccum[v * 4u + 3u];
+            if (Cnt > 0.0f)
+            {
+                const float Inv = 1.0f / Cnt;
+                VoxelAccum[v * 4u + 0u] *= Inv;
+                VoxelAccum[v * 4u + 1u] *= Inv;
+                VoxelAccum[v * 4u + 2u] *= Inv;
+                VoxelAccum[v * 4u + 3u] = 1.0f;
+                ++OccupiedCount;
+            }
+        }
+        const uint64 VoxelBytes = static_cast<uint64>(VoxelAccum.size() * sizeof(float));
+        VoxelGridBuffer = RHI.CreateBuffer(
+            { VoxelBytes, 16, EBufferUsageFlags::StorageBuffer, "GPUScene_VoxelGrid" },
+            VoxelAccum.data());
+        bHasVoxelGridData = (VoxelGridBuffer != nullptr && OccupiedCount > 0);
+        GpuPersistentBytes += VoxelBytes;
+    }
+
     UNICORN_LOG(LogRDG, Display,
-        "FGPUScene 分模型去重上传完成 | 唯一模型=%u | 唯一Meshlet=%u | 场景实例=%u | 簇实例=%u | 顶点=%zu | 展开索引=%zu | 材质=%zu | 持久显存=%.2f KB",
+        "FGPUScene 分模型去重上传完成 | 唯一模型=%u | 唯一Meshlet=%u | 场景实例=%u | 簇实例=%u | 顶点=%zu | 展开索引=%zu | 材质=%zu | TLAS=%s | Voxel=%s | 持久显存=%.2f KB",
         UniqueModelCount, UniqueMeshletCount, InstanceCount, MeshletInstanceCount,
         Vertices.size(), Indices.size(), Materials.size(),
+        TLAS ? "YES" : "NO",
+        bHasVoxelGridData ? "32x16x32" : "NO",
         static_cast<double>(GpuPersistentBytes) / 1024.0);
 }
 
@@ -291,6 +463,13 @@ void FGPUScene::Shutdown()
     InstanceProxies.clear();
     CachedLocalCenters.clear();
     CachedLocalRadii.clear();
+    TLAS.reset();
+    ModelBLASList.clear();
+    RTInstanceInfoBuffer.reset();
+    RTTriangleMaterialBuffer.reset();
+    RTIndexBuffer.reset();
+    VoxelGridBuffer.reset();
+    bHasVoxelGridData = false;
     MeshletInstanceBuffer.reset();
     MeshletBuffer.reset();
     InstanceBuffer.reset();

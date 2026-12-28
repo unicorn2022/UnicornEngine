@@ -17,5 +17,8 @@
 #else
 [[vk::binding(3, 0)]] RWByteAddressBuffer  BindlessBuffers[];
 #endif
+#ifdef UNICORN_ENABLE_RAY_QUERY
+[[vk::binding(4, 0)]] RaytracingAccelerationStructure BindlessTLAS;
+#endif
 
 #endif
