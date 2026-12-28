@@ -3,6 +3,7 @@
 #include "World.h"
 #include "RenderPipeline.h"
 #include "RenderGraphEditorPanel.h"
+#include "Profiling/ThreadTimelineProfiler.h"
 
 enum class EGizmoMode : uint8
 {
@@ -32,6 +33,8 @@ public:
         UWorld* World,
         uint64 SelectedNodeId,
         const FSceneView& SceneView,
+        const FSceneGeometryStats& SceneStats,
+        bool bShowSceneStatsHud,
         bool bAllowGizmo,
         bool bAllowHotkeys);
 
@@ -88,10 +91,22 @@ class SProfilerPanel
 public:
     void Draw(
         const TArray<FStageRuntimeStats>& Stats,
+        const FSceneGeometryStats& SceneStats,
         uint32 ActivePasses,
         uint32 CulledPasses,
         uint64 PeakTransientBytes,
-        uint64 ValidationErrors);
+        uint64 ValidationErrors,
+        bool bFocusTimelineTab = false);
+
+private:
+    void DrawThreeThreadTimelineTab(const FSceneGeometryStats& SceneStats);
+
+    bool bPaused = false;
+    float ZoomMs = 33.0f;
+    bool bShowHandoffArrows = true;
+    bool bShowFrameBorders = true;
+    TArray<FFrameTimelineSnapshot> FrozenFrames;
+    FPipelineSummaryMetrics FrozenSummary{};
 };
 
 struct FSceneImportProgress;

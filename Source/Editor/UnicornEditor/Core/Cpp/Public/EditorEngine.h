@@ -93,6 +93,9 @@ private:
     SProfilerPanel ProfilerPanel;
     FPinInspectSelection InspectSelection;
     TArray<FStageRuntimeStats> CachedStageStats;
+    FSceneGeometryStats CachedSceneStats;
+    bool bShowSceneStatsHud = true;
+    bool bRequestFocusProfilerTimeline = false;
     TArray<uint16> FontGlyphRanges;
     FString SceneStatusToast;
     float SceneStatusToastTimer = 0.0f;

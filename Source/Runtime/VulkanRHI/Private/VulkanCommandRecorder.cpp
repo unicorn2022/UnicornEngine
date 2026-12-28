@@ -1,4 +1,31 @@
 #include "VulkanInternal.h"
+#include "Profiling/ThreadTimelineProfiler.h"
+
+namespace
+{
+    ESpanCategory ClassifyGpuPassName(const FString& PassName)
+    {
+        if (PassName.find("Copy") != FString::npos || PassName.find("Upload") != FString::npos || PassName.find("Transfer") != FString::npos)
+            return ESpanCategory::ResourceTransfer;
+        if (PassName.find("Lighting") != FString::npos || PassName.find("GI") != FString::npos ||
+            PassName.find("DDGI") != FString::npos || PassName.find("ReSTIR") != FString::npos ||
+            PassName.find("SSGI") != FString::npos || PassName.find("SVGF") != FString::npos ||
+            PassName.find("ReLAX") != FString::npos || PassName.find("Denoise") != FString::npos)
+            return ESpanCategory::LightingGI;
+        if (PassName.find("Bloom") != FString::npos || PassName.find("TAA") != FString::npos ||
+            PassName.find("ToneMap") != FString::npos || PassName.find("PostProcess") != FString::npos ||
+            PassName.find("ImGui") != FString::npos || PassName.find("Sky") != FString::npos)
+            return ESpanCategory::PostProcess;
+        return ESpanCategory::DrawCompute;
+    }
+
+    struct FRHIRecordStats
+    {
+        FDrawStats Draw{};
+        FTransferStats Transfer{};
+        uint32 BarrierCount = 0;
+    };
+}
 
 void FVulkanDynamicRHI::BeginFrame_RHI(uint64 /*FrameNumber*/)
 {
@@ -120,9 +147,12 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     const uint32 Slot = static_cast<uint32>(Job.FrameNumber % GMaxFramesInFlight);
     auto& Sync = FrameSyncs[Slot];
 
+    const uint64 FrameNum = Job.FrameNumber;
+
     // Wait for GPU to finish previous use of this frame slot
     if (Sync.SubmittedTimelineValue > 0)
     {
+        UNICORN_TIMELINE_SCOPE(FrameNum, EThreadLane::RHIThread, ESpanCategory::SyncWait, "Timeline Fence 等待");
         VkSemaphoreWaitInfo WaitInfo{};
         WaitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
         WaitInfo.semaphoreCount = 1;
@@ -153,39 +183,130 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         }
     }
 
+    FScopedThreadTimelineSpan RHIFrameSpan(FrameNum, EThreadLane::RHIThread, ESpanCategory::CommandRecordReplay, "RHIThread Frame", 0);
+
     FlushDeferredDeletions(false);
 
     uint32 ImageIndex = 0;
-    if (Job.bPresent)
     {
-        if (!Viewport->AcquireNextImage(Sync.ImageAvailableSemaphore, ImageIndex))
+        UNICORN_TIMELINE_SCOPE(FrameNum, EThreadLane::RHIThread, ESpanCategory::SubmitPresent, "Acquire / 重置命令池");
+        if (Job.bPresent)
         {
-            FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
-            return;
+            if (!Viewport->AcquireNextImage(Sync.ImageAvailableSemaphore, ImageIndex))
+            {
+                FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
+                return;
+            }
+        }
+
+        vkResetCommandPool(Device, Sync.CommandPool, 0);
+
+        VkCommandBufferBeginInfo BeginInfo{};
+        BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vkBeginCommandBuffer(Sync.CommandBuffer, &BeginInfo);
+
+        if (Sync.TimestampQueryPool != VK_NULL_HANDLE)
+        {
+            vkCmdResetQueryPool(Sync.CommandBuffer, Sync.TimestampQueryPool, 0, GMaxTimestampQueriesPerFrame);
+            Sync.NextQueryIndex = 0;
+            Sync.PendingTimestamps.clear();
+        }
+
+        // Bind global Bindless Descriptor Set (Set 0) once for both Graphics and Compute
+        vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+        vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+    }
+
+    {
+        FScopedThreadTimelineSpan RecordSpan(FrameNum, EThreadLane::RHIThread, ESpanCategory::CommandRecordReplay, "命令翻译回放", 1);
+        FTransferStats XferStats{};
+        FDrawStats DrawStats{};
+        uint32 BarrierCount = 0;
+        Job.Packet->ForEachCommand([&](ERHICommandType Type, const void* Payload)
+        {
+            switch (Type)
+            {
+            case ERHICommandType::TransitionTexture:
+            case ERHICommandType::TransitionBuffer:
+            case ERHICommandType::RHIMemoryBarrier:
+            case ERHICommandType::BarrierBatch:
+                ++BarrierCount;
+                break;
+            case ERHICommandType::SetGraphicsPipeline:
+            case ERHICommandType::SetComputePipeline:
+                ++DrawStats.PsoSwitches;
+                break;
+            case ERHICommandType::Draw:
+            {
+                const auto& C = *static_cast<const FRHICmdDraw*>(Payload);
+                ++DrawStats.DrawCalls;
+                DrawStats.Triangles += (static_cast<uint64>(C.VertexCount) / 3) * C.InstanceCount;
+                break;
+            }
+            case ERHICommandType::DrawIndexed:
+            {
+                const auto& C = *static_cast<const FRHICmdDrawIndexed*>(Payload);
+                ++DrawStats.DrawCalls;
+                DrawStats.Triangles += (static_cast<uint64>(C.IndexCount) / 3) * C.InstanceCount;
+                break;
+            }
+            case ERHICommandType::DrawIndexedIndirectCount:
+                ++DrawStats.DrawCalls;
+                break;
+            case ERHICommandType::Dispatch:
+                ++DrawStats.Dispatches;
+                break;
+            case ERHICommandType::FillBuffer:
+            {
+                const auto& C = *static_cast<const FRHICmdFillBuffer*>(Payload);
+                ++XferStats.CopyCount;
+                ++XferStats.BufferCount;
+                XferStats.Bytes += C.SizeBytes;
+                break;
+            }
+            case ERHICommandType::UpdateBuffer:
+            {
+                const auto* C = static_cast<const FRHICmdUpdateBuffer*>(Payload);
+                ++XferStats.CopyCount;
+                ++XferStats.BufferCount;
+                XferStats.Bytes += C->SizeBytes;
+                break;
+            }
+            default:
+                break;
+            }
+        });
+        RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync, ImageIndex);
+        vkEndCommandBuffer(Sync.CommandBuffer);
+        if (XferStats.CopyCount > 0 && DrawStats.DrawCalls == 0 && DrawStats.Dispatches == 0)
+        {
+            XferStats.BarrierCount = static_cast<uint16>(std::min<uint32>(BarrierCount, 65535u));
+            RecordSpan.SetTransferStats(XferStats);
+        }
+        else
+        {
+            RecordSpan.SetDrawStats(DrawStats);
+        }
+        RecordSpan.Finish();
+
+        if (XferStats.CopyCount > 0)
+        {
+            FThreadSpanEvent XferEv{};
+            XferEv.FrameIndex = FrameNum;
+            XferEv.Lane = EThreadLane::RHIThread;
+            XferEv.Category = ESpanCategory::ResourceTransfer;
+            XferEv.PayloadType = ESpanPayloadType::Transfer;
+            XferEv.Depth = 1;
+            const uint64 TNow = FThreadTimelineProfiler::Get().NowUs();
+            XferEv.StartUs = TNow;
+            XferEv.EndUs = TNow + 50; // lightweight summary marker
+            std::snprintf(XferEv.Name, sizeof(XferEv.Name), "资源传输");
+            XferStats.BarrierCount = static_cast<uint16>(std::min<uint32>(BarrierCount, 65535u));
+            XferEv.Payload.Transfer = XferStats;
+            FThreadTimelineProfiler::Get().RecordSpan(XferEv);
         }
     }
-
-    vkResetCommandPool(Device, Sync.CommandPool, 0);
-
-    VkCommandBufferBeginInfo BeginInfo{};
-    BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    vkBeginCommandBuffer(Sync.CommandBuffer, &BeginInfo);
-
-    if (Sync.TimestampQueryPool != VK_NULL_HANDLE)
-    {
-        vkCmdResetQueryPool(Sync.CommandBuffer, Sync.TimestampQueryPool, 0, GMaxTimestampQueriesPerFrame);
-        Sync.NextQueryIndex = 0;
-        Sync.PendingTimestamps.clear();
-    }
-
-    // Bind global Bindless Descriptor Set (Set 0) once for both Graphics and Compute
-    vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
-    vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
-
-    RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync, ImageIndex);
-
-    vkEndCommandBuffer(Sync.CommandBuffer);
 
     const uint64 SignalVal = NextTimelineValue.fetch_add(1, std::memory_order_acq_rel);
     Sync.SubmittedTimelineValue = SignalVal;
@@ -221,6 +342,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     SubInfo.pSignalSemaphoreInfos = SignalSems;
 
     {
+        UNICORN_TIMELINE_SCOPE(FrameNum, EThreadLane::RHIThread, ESpanCategory::SubmitPresent, "队列提交与呈现");
         std::lock_guard QueueLock(GraphicsQueueMutex);
         check(vkQueueSubmit2(GraphicsQueue, 1, &SubInfo, VK_NULL_HANDLE) == VK_SUCCESS);
 
@@ -229,6 +351,62 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
             Viewport->Present(GraphicsQueue, RenderFinishedSem, ImageIndex);
         }
     }
+
+    // Synthesize GPU lane spans anchored at submit timestamp using latest harvested PassGpuTimesMs
+    {
+        double SumTransferMs = 0.0, SumDrawMs = 0.0, SumGIMs = 0.0, SumPostMs = 0.0;
+        {
+            std::lock_guard Lock(TimestampMutex);
+            for (const auto& [PassName, Ms] : PassGpuTimesMs)
+            {
+                if (Ms <= 0.0f) continue;
+                switch (ClassifyGpuPassName(PassName))
+                {
+                case ESpanCategory::ResourceTransfer: SumTransferMs += Ms; break;
+                case ESpanCategory::LightingGI:       SumGIMs       += Ms; break;
+                case ESpanCategory::PostProcess:      SumPostMs     += Ms; break;
+                default:                              SumDrawMs     += Ms; break;
+                }
+            }
+        }
+        const double TotalGpuMs = SumTransferMs + SumDrawMs + SumGIMs + SumPostMs;
+        if (TotalGpuMs > 0.001)
+        {
+            const uint64 GpuStartUs = FThreadTimelineProfiler::Get().NowUs();
+            uint64 CursorUs = GpuStartUs;
+            auto EmitGpuSub = [&](ESpanCategory Cat, const char* Label, double DurMs)
+            {
+                if (DurMs <= 0.001) return;
+                const uint64 DurUs = static_cast<uint64>(DurMs * 1000.0);
+                FThreadSpanEvent Ev{};
+                Ev.FrameIndex = FrameNum;
+                Ev.Lane = EThreadLane::GPUQueue;
+                Ev.Category = Cat;
+                Ev.Depth = 1;
+                Ev.StartUs = CursorUs;
+                Ev.EndUs = CursorUs + DurUs;
+                std::snprintf(Ev.Name, sizeof(Ev.Name), "%s", Label);
+                FThreadTimelineProfiler::Get().RecordSpan(Ev);
+                CursorUs += DurUs;
+            };
+            EmitGpuSub(ESpanCategory::ResourceTransfer, "资源拷贝", SumTransferMs);
+            EmitGpuSub(ESpanCategory::DrawCompute,      "阴影/几何绘制", SumDrawMs);
+            EmitGpuSub(ESpanCategory::LightingGI,       "光照/GI", SumGIMs);
+            EmitGpuSub(ESpanCategory::PostProcess,      "后处理", SumPostMs);
+
+            FThreadSpanEvent GpuOuter{};
+            GpuOuter.FrameIndex = FrameNum;
+            GpuOuter.Lane = EThreadLane::GPUQueue;
+            GpuOuter.Category = ESpanCategory::DrawCompute;
+            GpuOuter.Depth = 0;
+            GpuOuter.StartUs = GpuStartUs;
+            GpuOuter.EndUs = CursorUs;
+            std::snprintf(GpuOuter.Name, sizeof(GpuOuter.Name), "GPU Frame");
+            FThreadTimelineProfiler::Get().RecordSpan(GpuOuter);
+        }
+    }
+
+    RHIFrameSpan.Finish();
 
     // Return warm command packet to pool AFTER submission and timeline increment so
     // any deferred resource destruction triggered by clearing KeepAlive refs uses SignalVal.

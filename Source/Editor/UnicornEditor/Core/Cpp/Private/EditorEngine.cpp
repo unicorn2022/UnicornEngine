@@ -3,6 +3,7 @@
 #include "AssetImporter.h"
 #include "Localization/LocalizationManager.h"
 #include "Misc/Paths.h"
+#include "Profiling/ThreadTimelineProfiler.h"
 
 #include <SDL.h>
 #include <imgui.h>
@@ -1039,6 +1040,16 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
                 Loc.SetCulture("en-US");
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu(LOCTEXT("Menu_View", "视图").ToString().c_str()))
+        {
+            ImGui::MenuItem("显示视口几何统计 HUD", nullptr, &bShowSceneStatsHud);
+            if (ImGui::MenuItem("聚焦三线程流水线剖析器"))
+            {
+                bRequestFocusProfilerTimeline = true;
+                ImGui::SetWindowFocus((LOCTEXT("Panel_Profiler", "内存与 GPU 剖析器").ToString() + "###ProfilerPanel").c_str());
+            }
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         if (!bInPIE)
         {
@@ -1115,7 +1126,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
     const bool bImporting = (ActiveImportTask != nullptr);
     const auto VPRes = ViewportPanel.Draw(
         bImporting ? nullptr : ViewportImGuiDescSet, ViewportRTSize, SmoothedFps, Pipeline, InspectSelection,
-        ActiveWorld.get(), OutlinerPanel.SelectedNodeId, SceneView,
+        ActiveWorld.get(), OutlinerPanel.SelectedNodeId, SceneView, CachedSceneStats, bShowSceneStatsHud,
         !bImporting, !bLookingWithMouse && !bImporting);
     bViewportHovered = VPRes.bHovered;
     bGizmoActive = VPRes.bGizmoActive;
@@ -1166,8 +1177,9 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         }
     }
     RenderGraphEditor.Draw(Pipeline, CachedStageStats, ViewportRTSize, InspectSelection);
-    ProfilerPanel.Draw(CachedStageStats, LastExecutedPasses, LastCulledPasses,
-        GetTransientPoolPeakBytes(), VulkanRHI.GetValidationErrorCount());
+    ProfilerPanel.Draw(CachedStageStats, CachedSceneStats, LastExecutedPasses, LastCulledPasses,
+        GetTransientPoolPeakBytes(), VulkanRHI.GetValidationErrorCount(), bRequestFocusProfilerTimeline);
+    bRequestFocusProfilerTimeline = false;
 
     if (ActiveImportTask && ActiveImportTask->Progress)
     {
@@ -1181,143 +1193,194 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
 
 void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex)
 {
-    PollPIEProcess();
-    PollAsyncSceneImport();
-    if (!ActiveWorld && !ActiveImportTask) return;
-
-    const bool bImporting = (ActiveImportTask != nullptr);
-
-    // Debounce offscreen ViewportRT resize while dragging splitters (left mouse button held)
-    const bool bLeftMouseDown = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
-    if (!bImporting &&
-        (PendingViewportSize.X != ViewportRTSize.X || PendingViewportSize.Y != ViewportRTSize.Y) &&
-        (!bLeftMouseDown || FrameIndex <= 2))
-    {
-        RecreateViewportRT(static_cast<uint32>(PendingViewportSize.X), static_cast<uint32>(PendingViewportSize.Y));
-    }
+    FThreadTimelineProfiler::Get().BeginFrame(FrameIndex);
+    FScopedThreadTimelineSpan GTFrameSpan(FrameIndex, EThreadLane::GameThread, ESpanCategory::InputLogic, "GameThread Frame", 0);
 
     FSceneView SceneView;
-    if (!bImporting && ActiveWorld)
+    bool bImporting = false;
     {
-        if (InitParams.bCameraSweep)
+        UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::InputLogic, "输入与逻辑更新");
+        PollPIEProcess();
+        PollAsyncSceneImport();
+        if (!ActiveWorld && !ActiveImportTask) return;
+
+        bImporting = (ActiveImportTask != nullptr);
+
+        // Debounce offscreen ViewportRT resize while dragging splitters (left mouse button held)
+        const bool bLeftMouseDown = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
+        if (!bImporting &&
+            (PendingViewportSize.X != ViewportRTSize.X || PendingViewportSize.Y != ViewportRTSize.Y) &&
+            (!bLeftMouseDown || FrameIndex <= 2))
         {
-            ActiveWorld->Camera.Position.X = ActiveWorld->DefaultCamera.Position.X + std::sin(TimeSec * 1.6f) * 140.0f;
-            ActiveWorld->Camera.Position.Y = ActiveWorld->DefaultCamera.Position.Y + std::sin(TimeSec * 0.9f) * 260.0f;
-            ActiveWorld->Camera.YawDeg = ActiveWorld->DefaultCamera.YawDeg + std::sin(TimeSec * 1.3f) * 28.0f;
-            ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
+            RecreateViewportRT(static_cast<uint32>(PendingViewportSize.X), static_cast<uint32>(PendingViewportSize.Y));
         }
-        UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse);
-        ActiveWorld->SyncCameraToNode();
-        ActiveWorld->Tick(DeltaSec, TimeSec);
-        const bool bEnableJitter = (Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass") == "TAAPass");
-        SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec, bEnableJitter);
+
+        if (!bImporting && ActiveWorld)
+        {
+            if (InitParams.bCameraSweep)
+            {
+                ActiveWorld->Camera.Position.X = ActiveWorld->DefaultCamera.Position.X + std::sin(TimeSec * 1.6f) * 140.0f;
+                ActiveWorld->Camera.Position.Y = ActiveWorld->DefaultCamera.Position.Y + std::sin(TimeSec * 0.9f) * 260.0f;
+                ActiveWorld->Camera.YawDeg = ActiveWorld->DefaultCamera.YawDeg + std::sin(TimeSec * 1.3f) * 28.0f;
+                ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
+            }
+            UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse);
+            ActiveWorld->SyncCameraToNode();
+            ActiveWorld->Tick(DeltaSec, TimeSec);
+            const bool bEnableJitter = (Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass") == "TAAPass");
+            SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec, bEnableJitter);
+            CachedSceneStats = ActiveWorld->Scene.ComputeGeometryStats();
+        }
     }
 
-    BuildEditorUI(DeltaSec, SceneView);
-    if (!bImporting && ActiveWorld)
     {
-        ActiveWorld->UpdateSceneGraphAndSyncScene(TimeSec, /*bAdvancePrevTransforms=*/false);
+        UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::EditorUI, "编辑器 UI");
+        BuildEditorUI(DeltaSec, SceneView);
+    }
+
+    {
+        UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::SceneSync, "场景同步");
+        if (!bImporting && ActiveWorld)
+        {
+            ActiveWorld->UpdateSceneGraphAndSyncScene(TimeSec, /*bAdvancePrevTransforms=*/false);
+        }
     }
     auto DrawSnap = CloneDrawData(ImGui::GetDrawData());
 
     const FIntPoint SwapSize = VulkanRHI.GetViewport()->GetSize();
     if (bImporting)
     {
-        ENQUEUE_RENDER_COMMAND(RenderEditorImportFrame)(
-            [this, SwapSize, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
         {
-            auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
-            FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
-
-            FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
-            Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
-
-            Builder.AddPass("EditorImGuiComposite",
-                {},
-                { { BackBufferHandle, ERHIAccess::RTV } },
-                [SwapSize, BackBufferHandle, DrawSnap](FRDGPassExecuteContext& Ctx)
+            UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::CommandRecordReplay, "入队渲染命令");
+            ENQUEUE_RENDER_COMMAND(RenderEditorImportFrame)(
+                [this, SwapSize, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
             {
-                FRHIRenderingInfo Info;
-                Info.RenderArea = SwapSize;
-                Info.ColorAttachments = {
-                    { Ctx.GetTexture(BackBufferHandle), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.04f, 0.045f, 0.06f, 1.0f) }
-                };
-                Ctx.RHICmdList.BeginRendering(Info);
-                if (DrawSnap)
+                FScopedThreadTimelineSpan RTFrameSpan(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "RenderThread Frame", 0);
+                auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
+                FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
+
+                FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
+                Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
+
+                Builder.AddPass("EditorImGuiComposite",
+                    {},
+                    { { BackBufferHandle, ERHIAccess::RTV } },
+                    [SwapSize, BackBufferHandle, DrawSnap](FRDGPassExecuteContext& Ctx)
                 {
-                    Ctx.RHICmdList.ExecuteCustomNative([DrawSnap](void* NativeCmd)
+                    FRHIRenderingInfo Info;
+                    Info.RenderArea = SwapSize;
+                    Info.ColorAttachments = {
+                        { Ctx.GetTexture(BackBufferHandle), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.04f, 0.045f, 0.06f, 1.0f) }
+                    };
+                    Ctx.RHICmdList.BeginRendering(Info);
+                    if (DrawSnap)
                     {
-                        ImGui_ImplVulkan_RenderDrawData(&DrawSnap->DrawData, static_cast<VkCommandBuffer>(NativeCmd));
-                    });
-                }
-                Ctx.RHICmdList.EndRendering();
+                        Ctx.RHICmdList.ExecuteCustomNative([DrawSnap](void* NativeCmd)
+                        {
+                            ImGui_ImplVulkan_RenderDrawData(&DrawSnap->DrawData, static_cast<VkCommandBuffer>(NativeCmd));
+                        });
+                    }
+                    Ctx.RHICmdList.EndRendering();
+                });
+
+                Builder.Compile();
+                RHICmdList.BeginFrame(FrameIndex);
+                Builder.Execute(RHICmdList);
+                LastCulledPasses = Builder.GetCulledPassCount();
+                LastExecutedPasses = Builder.GetExecutedPassCount();
+
+                VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
             });
-
-            Builder.Compile();
-            RHICmdList.BeginFrame(FrameIndex);
-            Builder.Execute(RHICmdList);
-            LastCulledPasses = Builder.GetCulledPassCount();
-            LastExecutedPasses = Builder.GetExecutedPassCount();
-
-            VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
-        });
-
-        FrameEndSync.Sync();
+        }
+        GTFrameSpan.Finish();
+        {
+            UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::SyncWait, "FrameEndSync 等待");
+            FrameEndSync.Sync();
+        }
         return;
     }
 
-    FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
-    FrameScene.SceneBounds = ActiveWorld->SceneBounds;
+    FScene FrameScene;
+    {
+        UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::SceneSync, "快照场景");
+        FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
+        FrameScene.SceneBounds = ActiveWorld->SceneBounds;
+    }
     const FRHITextureRef FrameViewportRT = ViewportRT;
     const ERHIAccess PrevVPAccess = bViewportRTInitialized ? ERHIAccess::SRVGraphics : ERHIAccess::Unknown;
     bViewportRTInitialized = true;
     const FPinInspectSelection FrameInspect = InspectSelection;
 
-    ENQUEUE_RENDER_COMMAND(RenderEditorFrame)(
-        [this, FrameScene = std::move(FrameScene), SceneView, SwapSize,
-         FrameViewportRT, PrevVPAccess, FrameInspect, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
     {
-        auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
-        FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
-
-        FRDGTextureHandle VPHandle = Builder.RegisterExternalTexture("Editor_ViewportRT", FrameViewportRT, PrevVPAccess);
-        Builder.QueueTextureExtraction(VPHandle, ERHIAccess::SRVGraphics);
-
-        FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
-        Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
-
-        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, SceneView, VPHandle, FrameInspect.Mode, FrameInspect.PinName, FrameIndex);
-
-        Builder.AddPass("EditorImGuiComposite",
-            { { VPHandle, ERHIAccess::SRVGraphics } },
-            { { BackBufferHandle, ERHIAccess::RTV } },
-            [SwapSize, BackBufferHandle, DrawSnap](FRDGPassExecuteContext& Ctx)
+        UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::CommandRecordReplay, "入队渲染命令");
+        ENQUEUE_RENDER_COMMAND(RenderEditorFrame)(
+            [this, FrameScene = std::move(FrameScene), SceneView, SwapSize,
+             FrameViewportRT, PrevVPAccess, FrameInspect, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
         {
-            FRHIRenderingInfo Info;
-            Info.RenderArea = SwapSize;
-            Info.ColorAttachments = {
-                { Ctx.GetTexture(BackBufferHandle), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.04f, 0.045f, 0.06f, 1.0f) }
-            };
-            Ctx.RHICmdList.BeginRendering(Info);
-            if (DrawSnap)
+            FScopedThreadTimelineSpan RTFrameSpan(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "RenderThread Frame", 0);
+            auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
+            FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
+
+            FRDGTextureHandle VPHandle = Builder.RegisterExternalTexture("Editor_ViewportRT", FrameViewportRT, PrevVPAccess);
+            Builder.QueueTextureExtraction(VPHandle, ERHIAccess::SRVGraphics);
+
+            FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
+            Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
+
             {
-                Ctx.RHICmdList.ExecuteCustomNative([DrawSnap](void* NativeCmd)
+                UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::RenderThread, ESpanCategory::RDGBuildCompile, "RDG 构建");
+                Pipeline.BuildFrame(Builder, FrameScene, GPUScene, SceneView, VPHandle, FrameInspect.Mode, FrameInspect.PinName, FrameIndex);
+
+                Builder.AddPass("EditorImGuiComposite",
+                    { { VPHandle, ERHIAccess::SRVGraphics } },
+                    { { BackBufferHandle, ERHIAccess::RTV } },
+                    [SwapSize, BackBufferHandle, DrawSnap](FRDGPassExecuteContext& Ctx)
                 {
-                    ImGui_ImplVulkan_RenderDrawData(&DrawSnap->DrawData, static_cast<VkCommandBuffer>(NativeCmd));
+                    FRHIRenderingInfo Info;
+                    Info.RenderArea = SwapSize;
+                    Info.ColorAttachments = {
+                        { Ctx.GetTexture(BackBufferHandle), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.04f, 0.045f, 0.06f, 1.0f) }
+                    };
+                    Ctx.RHICmdList.BeginRendering(Info);
+                    if (DrawSnap)
+                    {
+                        Ctx.RHICmdList.ExecuteCustomNative([DrawSnap](void* NativeCmd)
+                        {
+                            ImGui_ImplVulkan_RenderDrawData(&DrawSnap->DrawData, static_cast<VkCommandBuffer>(NativeCmd));
+                        });
+                    }
+                    Ctx.RHICmdList.EndRendering();
                 });
             }
-            Ctx.RHICmdList.EndRendering();
+
+            {
+                FScopedThreadTimelineSpan CompileSpan(FrameIndex, EThreadLane::RenderThread, ESpanCategory::RDGBuildCompile, "RDG 编译", 1);
+                Builder.Compile();
+                Pipeline.SetLatestCompiledGraph(Builder.CaptureCompiledGraph(FrameIndex));
+                FRDGStats RDGStats{};
+                RDGStats.ActivePasses = Builder.GetExecutedPassCount();
+                RDGStats.CulledPasses = Builder.GetCulledPassCount();
+                CompileSpan.SetRDGStats(RDGStats);
+            }
+
+            {
+                UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "命令录制");
+                RHICmdList.BeginFrame(FrameIndex);
+                Builder.Execute(RHICmdList);
+                LastCulledPasses = Builder.GetCulledPassCount();
+                LastExecutedPasses = Builder.GetExecutedPassCount();
+            }
+
+            {
+                UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::RenderThread, ESpanCategory::SubmitPresent, "提交至 RHI");
+                VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
+            }
         });
+    }
 
-        Builder.Compile();
-        Pipeline.SetLatestCompiledGraph(Builder.CaptureCompiledGraph(FrameIndex));
-        RHICmdList.BeginFrame(FrameIndex);
-        Builder.Execute(RHICmdList);
-        LastCulledPasses = Builder.GetCulledPassCount();
-        LastExecutedPasses = Builder.GetExecutedPassCount();
-
-        VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
-    });
-
-    FrameEndSync.Sync();
+    GTFrameSpan.Finish();
+    {
+        UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::SyncWait, "FrameEndSync 等待");
+        FrameEndSync.Sync();
+    }
 }

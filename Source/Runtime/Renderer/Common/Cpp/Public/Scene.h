@@ -5,6 +5,19 @@
 #include "StaticMesh.h"
 #include "RDGBuilder.h"
 
+#include <unordered_set>
+
+struct FSceneGeometryStats
+{
+    uint64 TotalTriangles     = 0;
+    uint64 VisibleTriangles   = 0;
+    uint64 TotalVertices      = 0;
+    uint64 UniqueMeshVertices = 0;
+    uint32 TotalInstances     = 0;
+    uint32 VisibleInstances   = 0;
+    uint64 TotalMeshlets      = 0;
+};
+
 struct FPrimitiveSceneProxy
 {
     FString Name;
@@ -255,5 +268,61 @@ public:
         Snap.VegetationClusters = VegetationClusters;
         Snap.SceneBounds = SceneBounds;
         return Snap;
+    }
+
+    FSceneGeometryStats ComputeGeometryStats() const
+    {
+        FSceneGeometryStats Stats;
+        std::unordered_set<const UStaticMesh*> SeenMeshes;
+
+        auto AccumulateMesh = [&](const UStaticMesh* Mesh, bool bVisible)
+        {
+            if (!Mesh || !Mesh->IsValid())
+            {
+                return;
+            }
+            const auto& LOD0 = Mesh->RenderData.LODs[0];
+            const uint64 Tris = static_cast<uint64>(LOD0.Indices.size() / 3);
+            const uint64 Verts = static_cast<uint64>(LOD0.Vertices.size());
+            const uint64 Meshlets = static_cast<uint64>(LOD0.Meshlets.size());
+
+            ++Stats.TotalInstances;
+            Stats.TotalTriangles += Tris;
+            Stats.TotalVertices += Verts;
+            Stats.TotalMeshlets += Meshlets;
+
+            if (bVisible)
+            {
+                ++Stats.VisibleInstances;
+                Stats.VisibleTriangles += Tris;
+            }
+
+            if (SeenMeshes.insert(Mesh).second)
+            {
+                Stats.UniqueMeshVertices += Verts;
+            }
+        };
+
+        for (const auto& P : Primitives)
+        {
+            if (P)
+            {
+                AccumulateMesh(P->Mesh.get(), P->bVisible);
+            }
+        }
+        for (const auto& Skel : SkeletalMeshes)
+        {
+            AccumulateMesh(Skel.Mesh.get(), true);
+        }
+        for (const auto& Veg : VegetationClusters)
+        {
+            AccumulateMesh(Veg.Mesh.get(), true);
+        }
+        for (const auto& Tr : TranslucentObjects)
+        {
+            AccumulateMesh(Tr.Mesh.get(), true);
+        }
+
+        return Stats;
     }
 };

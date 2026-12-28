@@ -3,6 +3,7 @@
 #include "Math/UnicornMath.h"
 #include "HAL/TaskGraph.h"
 #include "Localization/LocalizationManager.h"
+#include "Profiling/ThreadTimelineProfiler.h"
 
 #include <cmath>
 
@@ -129,6 +130,94 @@ int main()
             checkf(ApproxEq(Clip.Y / Clip.W, Jy, 1e-5f), "Expected jitter NdcY=%f, got %f", Jy, Clip.Y / Clip.W);
         }
         UNICORN_LOG(LogCore, Display, "[PASS] Halton(2,3) 相机抖动范围与投影 NDC 偏移测试");
+    }
+
+    // 6. Test FThreadTimelineProfiler 3-frame capture, payloads, and time-hiding metrics
+    {
+        auto& Prof = FThreadTimelineProfiler::Get();
+        Prof.Reset();
+
+        auto PushSpan = [&](uint64 FrameIdx, EThreadLane Lane, ESpanCategory Cat, uint8 Depth,
+                            uint64 StartUs, uint64 EndUs, const char* Name,
+                            ESpanPayloadType PType = ESpanPayloadType::None)
+        {
+            FThreadSpanEvent Ev{};
+            Ev.FrameIndex = FrameIdx;
+            Ev.Lane = Lane;
+            Ev.Category = Cat;
+            Ev.PayloadType = PType;
+            Ev.Depth = Depth;
+            Ev.StartUs = StartUs;
+            Ev.EndUs = EndUs;
+            std::snprintf(Ev.Name, sizeof(Ev.Name), "%s", Name);
+            if (PType == ESpanPayloadType::Transfer)
+            {
+                Ev.Payload.Transfer = { 14u, 23u * 1024u * 1024u, 6u, 8u, 12u };
+            }
+            else if (PType == ESpanPayloadType::Draw)
+            {
+                Ev.Payload.Draw = { 42u, 8u, 214800ull, 15u };
+            }
+            else if (PType == ESpanPayloadType::RDG)
+            {
+                Ev.Payload.RDG = { 28u, 4u, 19u, 128u * 1024u * 1024u };
+            }
+            Prof.RecordSpan(Ev);
+        };
+
+        // Simulate 6 frames spaced by 8.3ms (8300us); GT=4.2ms, RT=5.8ms, RHI=3.1ms, GPU=8.1ms
+        for (uint64 f = 10; f <= 15; ++f)
+        {
+            const uint64 BaseUs = (f - 10) * 8300ull + 1000ull;
+            PushSpan(f, EThreadLane::GameThread,   ESpanCategory::InputLogic,          0, BaseUs, BaseUs + 4200, "GT Frame");
+            PushSpan(f, EThreadLane::GameThread,   ESpanCategory::InputLogic,          1, BaseUs, BaseUs + 2200, "输入与逻辑");
+            PushSpan(f, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, 0, BaseUs + 4300, BaseUs + 10100, "RT Frame");
+            PushSpan(f, EThreadLane::RenderThread, ESpanCategory::RDGBuildCompile,     1, BaseUs + 4300, BaseUs + 5700, "RDG 编译", ESpanPayloadType::RDG);
+            PushSpan(f, EThreadLane::RHIThread,    ESpanCategory::CommandRecordReplay, 0, BaseUs + 10200, BaseUs + 13300, "RHI Frame");
+            PushSpan(f, EThreadLane::RHIThread,    ESpanCategory::ResourceTransfer,    1, BaseUs + 11000, BaseUs + 11800, "资源传输", ESpanPayloadType::Transfer);
+            PushSpan(f, EThreadLane::GPUQueue,     ESpanCategory::DrawCompute,         0, BaseUs + 13400, BaseUs + 21500, "GPU Frame");
+            PushSpan(f, EThreadLane::GPUQueue,     ESpanCategory::DrawCompute,         1, BaseUs + 14000, BaseUs + 17300, "几何绘制", ESpanPayloadType::Draw);
+        }
+
+        TArray<FFrameTimelineSnapshot> Recent;
+        FPipelineSummaryMetrics Summary{};
+        Prof.CaptureRecentFrames(3, Recent, Summary);
+
+        check(Recent.size() == 3);
+        check(Recent[0].FrameIndex == 13);
+        check(Recent[1].FrameIndex == 14);
+        check(Recent[2].FrameIndex == 15);
+
+        check(ApproxEq(Summary.AvgGTMs, 4.2f, 0.05f));
+        check(ApproxEq(Summary.AvgRTMs, 5.8f, 0.05f));
+        check(ApproxEq(Summary.AvgRHIMs, 3.1f, 0.05f));
+        check(ApproxEq(Summary.AvgGPUMs, 8.1f, 0.05f));
+        check(ApproxEq(Summary.SerialSumMs, 13.1f, 0.05f));
+        check(ApproxEq(Summary.ActualFrameMs, 8.3f, 0.05f));
+        check(ApproxEq(Summary.HiddenMs, 4.8f, 0.05f));
+        check(ApproxEq(Summary.HiddenRatioPct, 36.64f, 0.5f));
+        check(ApproxEq(Summary.Speedup, 1.578f, 0.05f));
+        check(Summary.BottleneckLane == EThreadLane::GPUQueue);
+
+        bool FoundTransfer = false, FoundDraw = false, FoundRDG = false;
+        for (const auto& S : Recent.back().Spans)
+        {
+            if (S.PayloadType == ESpanPayloadType::Transfer)
+            {
+                FoundTransfer = (S.Payload.Transfer.CopyCount == 14u && S.Payload.Transfer.TextureCount == 6u && S.Payload.Transfer.BarrierCount == 12u);
+            }
+            else if (S.PayloadType == ESpanPayloadType::Draw)
+            {
+                FoundDraw = (S.Payload.Draw.DrawCalls == 42u && S.Payload.Draw.Triangles == 214800ull);
+            }
+            else if (S.PayloadType == ESpanPayloadType::RDG)
+            {
+                FoundRDG = (S.Payload.RDG.ActivePasses == 28u && S.Payload.RDG.CulledPasses == 4u);
+            }
+        }
+        check(FoundTransfer && FoundDraw && FoundRDG);
+        Prof.Reset();
+        UNICORN_LOG(LogCore, Display, "[PASS] FThreadTimelineProfiler 三帧采样、Payload 与时间掩盖指标测试");
     }
 
     UNICORN_LOG(LogCore, Display, "CoreTests 全部通过！");
