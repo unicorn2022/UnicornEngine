@@ -27,7 +27,7 @@
 
     <section class="card prose" id="compare">
       <h2>1. 间接光积分难题与 4 条路线交互演示</h2>
-      <p>直接光只计算从光源直达表面的 1 次路径，而真实室内暗部绝大多数亮度来自<b>光线打在墙面/地板后再次漫反射弹射过来的间接光（Indirect Diffuse）</b>。它在数学上需要对整个上半球方向做蒙特卡洛积分 $\int_\Omega L_i(\omega) \frac{\cos\theta}{\pi} d\omega$，单帧只打 1~4 条射线会产生剧烈噪点。下面 4 种算法用不同策略攻克这一难题：</p>
+      <p>直接光只计算从光源直达表面的 1 次路径，而真实室内暗部绝大多数亮度来自<b>光线打在墙面/地板后再次漫反射弹射过来的间接光（Indirect Diffuse）</b>。它在数学上需要对整个上半球方向做蒙特卡洛积分 <span class="math-inline"><span class="math-op">∫</span><sub>Ω</sub> <var>L</var><sub>i</sub>(ω) <span class="math-frac"><span class="num">cos θ</span><span class="den">π</span></span> dω</span>，单帧只打 1~4 条射线会产生剧烈噪点。下面 4 种算法用不同策略攻克这一难题：</p>
 
       <div class="demo-box">
         <canvas id="giCanvas" width="840" height="280"></canvas>
@@ -53,7 +53,7 @@
 
     <section class="card prose" id="ssgi">
       <h2>2. SSGI：余弦加权半球重要性采样</h2>
-      <p>如果我们在上半球均匀随机发射射线（概率密度 $p(\omega) = \frac{1}{2\pi}$），靠近地平线（$\cos\theta \approx 0$）的射线贡献几乎为零，大量样本被白白浪费。改用<b>余弦加权半球采样（Cosine-Weighted Hemisphere Sampling）</b>后：</p>
+      <p>如果我们在上半球均匀随机发射射线（概率密度 <span class="math-inline"><var>p</var>(ω) = <span class="math-frac"><span class="num">1</span><span class="den">2π</span></span></span>），靠近地平线（<span class="math-inline">cos θ ≈ 0</span>）的射线贡献几乎为零，大量样本被白白浪费。改用<b>余弦加权半球采样（Cosine-Weighted Hemisphere Sampling）</b>后：</p>
       <div class="math-block">
         <div class="math-title">重要性采样如何直接消去 cos θ 因子</div>
         p(ω) = cos θ / π   ⇒   E[ L_i(ω) · (cos θ / π) / p(ω) ]  =  E[ L_i(ω) ]

@@ -72,8 +72,8 @@
 
       <ol class="algo-steps">
         <li><b>对数深度切片（Logarithmic Z Slicing）</b>：为让近景簇精细、远景簇覆盖宽广，第 <code>k</code> 层切片的视图深度边界为：
-          <br><code>z_k = NearZ · (FarZ / NearZ)^(k / 24)</code>，反向查表只需 <code>k = floor(24 · ln(z / NearZ) / ln(FarZ / NearZ))</code>。</li>
-        <li><b><code>ClusterBuildAABB.usf</code>（仅视口/Near/Far 变化时执行）</b>：用逆投影矩阵将每个屏幕 Tile 四角投射到视图空间，与前后深度平面 <code>z_k, z_{k+1}</code> 求交，得到紧凑的视图空间 AABB。</li>
+          <br><code>z<sub>k</sub> = NearZ · (FarZ / NearZ)<sup>k / 24</sup></code>，反向查表只需 <code>k = floor(24 · ln(z / NearZ) / ln(FarZ / NearZ))</code>。</li>
+        <li><b><code>ClusterBuildAABB.usf</code>（仅视口/Near/Far 变化时执行）</b>：用逆投影矩阵将每个屏幕 Tile 四角投射到视图空间，与前后深度平面 <code>z<sub>k</sub>, z<sub>k+1</sub></code> 求交，得到紧凑的视图空间 AABB。</li>
         <li><b><code>ClusterLightCull.usf</code>（每帧并行求交）</b>：对每盏点光源包围球 <code>(Center_VS, Radius)</code> 与簇 AABB 计算最近点距离平方 <code>dist² ≤ Radius²</code>，相交的光源下标原子写入 <code>LightIndexList</code>。</li>
         <li><b><code>ClusteredDeferredLighting.usf</code>（单 Pass 着色）</b>：按像素坐标和线性视图深度算出簇 ID，仅循环遍历该簇内的少量光源并叠加 CSM/动态点光阴影。</li>
       </ol>

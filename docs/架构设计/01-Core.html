@@ -48,7 +48,7 @@
       </div>
 
       <h3>置换矩阵、行列式与手性翻转</h3>
-      <p>假设资产空间中一点为 $P_{\text{rh}} = (x, y, z)^T$，我们希望把原 <code>-Z</code>（前）映射到新 <code>+X</code>，原 <code>+X</code>（右）映射到新 <code>+Y</code>，原 <code>+Y</code>（上）映射到新 <code>+Z</code>，并乘以尺度因子 $s$（glTF 米转厘米取 $s = 100$）。对应的线性变换矩阵 $C$ 为：</p>
+      <p>假设资产空间中一点为 <span class="math-inline"><var>P</var><sub>rh</sub> = (<var>x</var>, <var>y</var>, <var>z</var>)<sup>T</sup></span>，我们希望把原 <code>-Z</code>（前）映射到新 <code>+X</code>，原 <code>+X</code>（右）映射到新 <code>+Y</code>，原 <code>+Y</code>（上）映射到新 <code>+Z</code>，并乘以尺度因子 <span class="math-inline"><var>s</var></span>（glTF 米转厘米取 <span class="math-inline"><var>s</var> = 100</span>）。对应的线性变换矩阵 <span class="math-inline"><var>C</var></span> 为：</p>
 
       <div class="math-block">
         <div class="math-title">右手 Y-Up → 左手 Z-Up 置换矩阵与相似共轭变换</div>
@@ -60,8 +60,8 @@
         <div class="math-note">
           <b>为什么 det(C) = -1 至关重要？</b><br>
           1. 手性翻转会导致三角形的环绕方向（Winding Order）从逆时针（CCW）变成顺时针（CW），因此导入期必须同步调整索引绕序或管线 <code>FrontFace</code> 约定。<br>
-          2. 对于骨骼变换矩阵 $M_{\text{rh}}$，只乘左边 $C \cdot M_{\text{rh}}$ 会把“输入空间”和“输出空间”错位；必须做<b>相似共轭变换</b> $C \cdot M_{\text{rh}} \cdot C^{-1}$，才能保证“先从 UE 转回 RH，应用 RH 旋转平移，再转回 UE”的几何等价性。<br>
-          3. 由于 $C_{\text{rot}}$ 是正交置换矩阵，$C_{\text{rot}}^{-1} = C_{\text{rot}}^T$，即逆变换为 <code>(x', y', z') → (y', z', -x')</code>。
+          2. 对于骨骼变换矩阵 <span class="math-inline"><var>M</var><sub>rh</sub></span>，只乘左边 <span class="math-inline"><var>C</var> · <var>M</var><sub>rh</sub></span> 会把“输入空间”和“输出空间”错位；必须做<b>相似共轭变换</b> <span class="math-inline"><var>C</var> · <var>M</var><sub>rh</sub> · <var>C</var><sup>−1</sup></span>，才能保证“先从 UE 转回 RH，应用 RH 旋转平移，再转回 UE”的几何等价性。<br>
+          3. 由于 <span class="math-inline"><var>C</var><sub>rot</sub></span> 是正交置换矩阵，<span class="math-inline"><var>C</var><span class="math-supsub"><span>−1</span><span>rot</span></span> = <var>C</var><span class="math-supsub"><span>T</span><span>rot</span></span></span>，即逆变换为 <code>(x', y', z') → (y', z', -x')</code>。
         </div>
       </div>
 
@@ -89,8 +89,8 @@
       <h3>问题根源：两个非线性曲线“同向叠加” vs “反向抵消”</h3>
       <p>IEEE-754 单精度浮点数 <code>float32</code> 由 <b>1 位符号 + 8 位指数 + 23 位尾数</b> 组成。相邻两个可表示浮点数的间距（ULP，Unit in the Last Place）与数值本身大小成正比：</p>
       <ul>
-        <li>在 <code>[0.5, 1.0)</code> 区间，指数固定，ULP 间距高达 $2^{-24} \approx 5.96 \times 10^{-8}$（只浪费了一半指数位中的绝大多数！）。</li>
-        <li>在 <code>[0.0001, 0.0002)</code> 区间，指数大幅减小，ULP 间距缩小到约 $1.45 \times 10^{-11}$，精度高出近 <b>4000 倍</b>。</li>
+        <li>在 <code>[0.5, 1.0)</code> 区间，指数固定，ULP 间距高达 <span class="math-inline">2<sup>−24</sup> ≈ 5.96 × 10<sup>−8</sup></span>（只浪费了一半指数位中的绝大多数！）。</li>
+        <li>在 <code>[0.0001, 0.0002)</code> 区间，指数大幅减小，ULP 间距缩小到约 <span class="math-inline">1.45 × 10<sup>−11</sup></span>，精度高出近 <b>4000 倍</b>。</li>
       </ul>
 
       <div class="math-block">
@@ -104,7 +104,7 @@
         &nbsp;&nbsp;• z_view = 100n  → z_ndc = 0.01  （进入浮点指数加密区！）<br>
         &nbsp;&nbsp;• z_view = 10000n → z_ndc = 0.0001（浮点间距随 z_ndc 同步缩小，相对深度精度近似恒定！）
         <div class="math-note">
-          <b>具体数值验算（n = 10 cm = 0.1 m）：</b>在 <code>z_view = 1000 m</code>（<code>10000n</code>）处，Standard-Z 的最小可分辨深度差约为 <b>数十厘米</b>（窗框与墙面直接闪烁互穿）；而 Reversed-Z 下 <code>z_ndc = 1e-4</code>，浮点 ULP 为 $7.28 \times 10^{-12}$，换算回世界空间 $\Delta z \approx \frac{z^2}{n} \text{ULP} \approx 0.07\text{ mm}$，精度提升超过 <b>3 个数量级</b>，且深度清空值改为 <code>0.0f</code>、深度测试改为 <code>GreaterOrEqual</code>。
+          <b>具体数值验算（n = 10 cm = 0.1 m）：</b>在 <code>z_view = 1000 m</code>（<code>10000n</code>）处，Standard-Z 的最小可分辨深度差约为 <b>数十厘米</b>（窗框与墙面直接闪烁互穿）；而 Reversed-Z 下 <code>z_ndc = 1e-4</code>，浮点 ULP 为 <span class="math-inline">7.28 × 10<sup>−12</sup></span>，换算回世界空间 <span class="math-inline">Δ<var>z</var> ≈ <span class="math-frac"><span class="num"><var>z</var><sup>2</sup></span><span class="den"><var>n</var></span></span> · ULP ≈ 0.07 mm</span>，精度提升超过 <b>3 个数量级</b>，且深度清空值改为 <code>0.0f</code>、深度测试改为 <code>GreaterOrEqual</code>。
         </div>
       </div>
 
@@ -136,7 +136,7 @@ static FMatrix PerspectiveReversedZ(float FovYRadians, float Aspect, float NearZ
 
       <div class="math-block">
         <div class="math-title">基数逆函数（Radical Inverse）与前 8 帧抖动坐标</div>
-        Φ_b(i) = Σ_{k≥0} d_k · b^{-(k+1)}   （将整数 i 写成 b 进制，然后镜像到小数点右侧）<br><br>
+        Φ<sub>b</sub>(i) = Σ<sub>k≥0</sub> d<sub>k</sub> · b<sup>−(k+1)</sup>   （将整数 i 写成 b 进制，然后镜像到小数点右侧）<br><br>
         Jitter_x(i) = Φ_2(i) - 0.5 ∈ [-0.5, +0.5]  （单位：像素）<br>
         Jitter_y(i) = Φ_3(i) - 0.5 ∈ [-0.5, +0.5]<br><br>
         前 8 帧 (i=1..8) 的 (Φ_2, Φ_3) 序列：<br>

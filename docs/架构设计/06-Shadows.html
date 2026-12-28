@@ -31,7 +31,7 @@
 
       <div class="math-block">
         <div class="math-title">PSSM（Parallel-Split Shadow Maps）混合分割公式</div>
-        C_i = λ · n · (f / n)^(i / N)  +  (1 - λ) · [ n + (i / N) · (f - n) ]     (N = 4, i = 1..4)<br><br>
+        C_i = λ · n · (f / n)<sup>i / N</sup>  +  (1 - λ) · [ n + (i / N) · (f - n) ]     (N = 4, i = 1..4)<br><br>
         • λ = 0：完全均匀线性分割（远景浪费大量纹素）<br>
         • λ = 1：完全对数分割（极近处过密、中景突变）<br>
         • 经验值 λ ≈ 0.75：在近景锐利度与远景平滑过渡间取得最佳平衡。<br><br>

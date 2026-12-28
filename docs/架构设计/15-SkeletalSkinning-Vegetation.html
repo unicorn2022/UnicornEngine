@@ -37,7 +37,7 @@
         3. <b>最终蒙皮矩阵（含右手 Y-Up → 左手 Z-Up 相似共轭转换）</b>：<br>
         &nbsp;&nbsp;&nbsp;M_skin[b] = C · ( M_global[node(b)] · M_offset[b] ) · C⁻¹<br><br>
         4. <b>4 骨骼线性混合蒙皮（Linear Blend Skinning）</b>：<br>
-        &nbsp;&nbsp;&nbsp;v' = Σ_{k=0..3} w_k · ( M_skin[idx_k] · v )  ,    n' = normalize( Σ_{k=0..3} w_k · ( (float3x3)M_skin[idx_k] · n ) )
+        &nbsp;&nbsp;&nbsp;v' = Σ<sub>k=0..3</sub> w<sub>k</sub> · ( M<sub>skin</sub>[idx<sub>k</sub>] · v )  ,    n' = normalize( Σ<sub>k=0..3</sub> w<sub>k</sub> · ( (float3x3)M<sub>skin</sub>[idx<sub>k</sub>] · n ) )
       </div>
       <p><b>为什么必须用相似共轭 <code>C · M · C⁻¹</code>？</b>在第 1 章已证明右手 Y-Up 转左手 Z-Up 的置换矩阵 <code>C</code> 行列式为 <code>-1</code>（手性翻转）。如果只左乘 <code>C</code>，骨骼旋转轴会与输入顶点空间错位；两侧共轭才能严格保持几何等价。</p>
     </section>
