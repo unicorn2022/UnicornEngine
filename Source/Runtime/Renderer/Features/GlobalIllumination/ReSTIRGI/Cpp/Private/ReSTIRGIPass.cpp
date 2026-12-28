@@ -339,6 +339,14 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     const uint32 GroupsX = (HalfW + 7u) / 8u;
     const uint32 GroupsY = (HalfH + 7u) / 8u;
 
+    // Register ReSTIR reservoir buffers as first-class RDG resources for automatic RAW/WAW/WAR barriers
+    FRDGBufferHandle InitResH = Builder.RegisterExternalBuffer("ReSTIRGI_InitRes", InitResBuf, ERHIAccess::UAVCompute);
+    FRDGBufferHandle TempResH = Builder.RegisterExternalBuffer("ReSTIRGI_TempRes", TempResBuf, ERHIAccess::UAVCompute);
+    FRDGBufferHandle CurrResH = Builder.RegisterExternalBuffer("ReSTIRGI_CurrRes", CurrResBuf, ERHIAccess::UAVCompute);
+    FRDGBufferHandle PrevResH = (PrevResBuf == CurrResBuf)
+        ? CurrResH
+        : Builder.RegisterExternalBuffer("ReSTIRGI_PrevRes", PrevResBuf, ERHIAccess::SRVCompute);
+
     // 1. Initial candidate sampling (RIS)
     TArray<FRDGTextureUsage> InitReads = {
         { GBuffer.SceneDepth, ERHIAccess::SRVCompute },
@@ -348,6 +356,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     if (bHasPrevColor) InitReads.push_back({ PrevSceneColorHDR, ERHIAccess::SRVCompute });
 
     Builder.AddPass("ReSTIRGI_InitialSample", InitReads, { { CurrDNH, ERHIAccess::UAVCompute } },
+        {}, { { InitResH, ERHIAccess::UAVCompute } },
         [this, ActiveViewBuf, ViewData, GBuffer, HiZHandle, PrevSceneColorHDR, InitResBuf, CurrDNH, bHasHiZ, bHasPrevColor, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -377,6 +386,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     if (bCanUseHist) TempReads.push_back({ PrevDNH, ERHIAccess::SRVCompute });
 
     Builder.AddPass("ReSTIRGI_TemporalReuse", TempReads, {},
+        { { InitResH, ERHIAccess::SRVCompute }, { PrevResH, ERHIAccess::SRVCompute } },
+        { { TempResH, ERHIAccess::UAVCompute } },
         [this, ActiveViewBuf, GBuffer, InitResBuf, PrevResBuf, TempResBuf, CurrDNH, PrevDNH, bCanUseHist, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -403,6 +414,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         { GBuffer.SceneDepth, ERHIAccess::SRVCompute }
     };
     Builder.AddPass("ReSTIRGI_SpatialReuse_0", SpatialReads, {},
+        { { TempResH, ERHIAccess::SRVCompute } },
+        { { InitResH, ERHIAccess::UAVCompute } },
         [this, ActiveViewBuf, GBuffer, TempResBuf, InitResBuf, CurrDNH, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -421,6 +434,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     }, /*bNeverCull=*/true);
 
     Builder.AddPass("ReSTIRGI_SpatialReuse_1", SpatialReads, {},
+        { { InitResH, ERHIAccess::SRVCompute } },
+        { { CurrResH, ERHIAccess::UAVCompute } },
         [this, ActiveViewBuf, GBuffer, InitResBuf, CurrResBuf, CurrDNH, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -449,6 +464,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         ResolveReads.push_back({ PrevFinalH, ERHIAccess::SRVCompute });
     }
     Builder.AddPass("ReSTIRGI_Resolve", ResolveReads, { { CurrFinalH, ERHIAccess::UAVCompute } },
+        { { CurrResH, ERHIAccess::SRVCompute } }, {},
         [this, ActiveViewBuf, GBuffer, CurrResBuf, CurrDNH, PrevDNH, PrevFinalH, CurrFinalH, bCanUseHist, bRunInternalDenoise, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;

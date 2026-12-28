@@ -275,6 +275,11 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         std::abs(CachedProj00 - Proj00) > 1e-5f ||
         std::abs(CachedProj11 - Proj11) > 1e-5f;
 
+    // Register persistent clustered buffers as first-class RDG resources for automatic RAW/WAW/WAR barriers
+    FRDGBufferHandle AABBBufH = Builder.RegisterExternalBuffer("Clustered_AABBs", ClusterAABBBuffer, ERHIAccess::SRVCompute);
+    FRDGBufferHandle GridBufH = Builder.RegisterExternalBuffer("Clustered_LightGrid", LightGridBuffer, ERHIAccess::SRVCompute);
+    FRDGBufferHandle IdxListBufH = Builder.RegisterExternalBuffer("Clustered_LightIndexList", LightIndexListBuffer, ERHIAccess::SRVCompute);
+
     if (bNeedRebuildAABB)
     {
         CachedWidth = W;
@@ -293,12 +298,12 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         // ------------------------------------------------------------------------
         // Pass 1: Build 16x9x24 Cluster View-Space AABBs (cached across frames)
         // ------------------------------------------------------------------------
-        Builder.AddPass("Clustered_BuildAABB", {}, {},
+        Builder.AddPass("Clustered_BuildAABB", {}, {}, {},
+            { { AABBBufH, ERHIAccess::UAVCompute } },
             [this, ActiveViewBuf, ViewGPU, ClusterGroups](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             Cmd.UpdateBuffer(ActiveViewBuf, &ViewGPU, sizeof(ViewGPU));
-            Cmd.TransitionBuffer(ClusterAABBBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
             Cmd.SetComputePipeline(BuildAABBPSO);
             FClusterBuildPC PC{
                 ActiveViewBuf->GetBindlessIndex(),
@@ -314,6 +319,8 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     // Pass 2: Parallel Cluster Light Culling
     // ------------------------------------------------------------------------
     Builder.AddPass("Clustered_LightCull", {}, {},
+        { { AABBBufH, ERHIAccess::SRVCompute } },
+        { { GridBufH, ERHIAccess::UAVCompute }, { IdxListBufH, ERHIAccess::UAVCompute } },
         [this, ActiveViewBuf, ViewGPU, ActiveLightBuf, PackedLights = std::move(PackedLights), ClusterGroups, bNeedRebuildAABB](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -325,15 +332,9 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         {
             Cmd.UpdateBuffer(ActiveLightBuf, PackedLights.data(), PackedLights.size() * sizeof(FGPUPointLight));
         }
-        if (bNeedRebuildAABB)
-        {
-            Cmd.TransitionBuffer(ClusterAABBBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
-        }
         Cmd.TransitionBuffer(LightIndexCounterBuffer, ERHIAccess::UAVCompute, ERHIAccess::CopyDst);
         Cmd.FillBuffer(LightIndexCounterBuffer, 0, 4, 0);
         Cmd.TransitionBuffer(LightIndexCounterBuffer, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(LightGridBuffer, ERHIAccess::SRVCompute, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(LightIndexListBuffer, ERHIAccess::SRVCompute, ERHIAccess::UAVCompute);
 
         Cmd.SetComputePipeline(LightCullPSO);
         FClusterCullPC PC{
@@ -354,11 +355,10 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     // Pass 3: Single-Pass Clustered Deferred PBR Shading (+ CSM Shadow)
     // ------------------------------------------------------------------------
     Builder.AddPass("Clustered_DeferredLighting", ShadeReads, { { SceneHDR, ERHIAccess::UAVCompute } },
+        { { GridBufH, ERHIAccess::SRVCompute }, { IdxListBufH, ERHIAccess::SRVCompute } }, {},
         [this, GBuffer, SceneHDR, ActiveViewBuf, ActiveLightBuf, W, H, bSuppressDiffuseIBL](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
-        Cmd.TransitionBuffer(LightGridBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
-        Cmd.TransitionBuffer(LightIndexListBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
 
         Cmd.SetComputePipeline(ShadePSO);
         FClusterShadePC PC{};

@@ -175,4 +175,32 @@ public:
     TArray<FSkeletalMeshData> SkeletalMeshes;
     TArray<FVegetationClusterData> VegetationClusters;
     FBox SceneBounds;
+
+    // Deep-copies per-primitive transform/visibility proxies so RT never races with GT writes
+    FScene CaptureRenderSnapshot(bool bIncludePointLights = true) const
+    {
+        FScene Snap;
+        Snap.Primitives.reserve(Primitives.size());
+        for (const auto& P : Primitives)
+        {
+            if (P)
+            {
+                Snap.Primitives.push_back(std::make_shared<FPrimitiveSceneProxy>(*P));
+            }
+        }
+        Snap.DirectionalLight = DirectionalLight;
+        if (bIncludePointLights)
+        {
+            Snap.PointLights = PointLights;
+        }
+        Snap.SkyAtmosphere = SkyAtmosphere;
+        Snap.ParticleEmitters = ParticleEmitters;
+        Snap.Billboards = Billboards;
+        Snap.Decals = Decals;
+        Snap.TranslucentObjects = TranslucentObjects;
+        Snap.SkeletalMeshes = SkeletalMeshes;
+        Snap.VegetationClusters = VegetationClusters;
+        Snap.SceneBounds = SceneBounds;
+        return Snap;
+    }
 };

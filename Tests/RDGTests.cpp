@@ -82,6 +82,57 @@ int main()
         UNICORN_LOG(LogRDG, Display, "[PASS] FRenderStageRegistry / FNullRenderPass / Default.ugraph 测试");
     }
 
+    // 3. Test UAV-to-UAV barrier detection & Buffer WAR dependency / dead-pass culling
+    {
+        check(FRDGBuilder::IsWriteAccess(ERHIAccess::UAVCompute));
+        check(FRDGBuilder::NeedsBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute));
+        check(FRDGBuilder::NeedsBarrier(ERHIAccess::RTV, ERHIAccess::RTV));
+        check(!FRDGBuilder::NeedsBarrier(ERHIAccess::SRVCompute, ERHIAccess::SRVCompute));
+
+        FRDGBuilder Builder(/*Pool=*/nullptr, /*bEnableTimestamps=*/false);
+        FRHIBufferDesc BufDesc{ 1024, 16, EBufferUsageFlags::StorageBuffer, "TestBuf" };
+        FRHITextureDesc TexDesc{ 64, 64, 1, 1, EPixelFormat::R8G8B8A8_UNORM, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled, "TestTex" };
+
+        FRDGBufferHandle Buf1 = Builder.CreateBuffer("SharedBuf", BufDesc);
+        FRDGBufferHandle OrphanBuf = Builder.CreateBuffer("OrphanBuf", BufDesc);
+        FRDGTextureHandle OutTex = Builder.CreateTexture("OutTex", TexDesc);
+        Builder.QueueTextureExtraction(OutTex, ERHIAccess::SRVGraphics);
+        Builder.QueueBufferExtraction(Buf1, ERHIAccess::SRVCompute);
+
+        bool bA = false, bB = false, bC = false, bOrphan = false;
+        Builder.AddPass("PassA_WriteBuf", {}, {}, {}, { { Buf1, ERHIAccess::UAVCompute } },
+            [&](FRDGPassExecuteContext&) { bA = true; });
+        Builder.AddPass("PassB_ReadBuf", {}, { { OutTex, ERHIAccess::RTV } }, { { Buf1, ERHIAccess::SRVCompute } }, {},
+            [&](FRDGPassExecuteContext&) { bB = true; });
+        Builder.AddPass("PassC_OverwriteBuf", {}, {}, {}, { { Buf1, ERHIAccess::UAVCompute } },
+            [&](FRDGPassExecuteContext&) { bC = true; });
+        Builder.AddPass("OrphanBufPass", {}, {}, {}, { { OrphanBuf, ERHIAccess::UAVCompute } },
+            [&](FRDGPassExecuteContext&) { bOrphan = true; });
+
+        Builder.Compile();
+        check(Builder.GetCulledPassCount() == 1);
+        check(Builder.WasPassCulled("OrphanBufPass"));
+        check(Builder.DoesPassDependOn("PassB_ReadBuf", "PassA_WriteBuf"));
+        check(Builder.DoesPassDependOn("PassC_OverwriteBuf", "PassB_ReadBuf")); // WAR dependency
+
+        FRHICommandList CmdList;
+        Builder.Execute(CmdList);
+        check(bA && bB && bC && !bOrphan);
+        check(Builder.GetExecutedPassCount() == 3);
+        UNICORN_LOG(LogRDG, Display, "[PASS] FRDGBuilder UAV-to-UAV 屏障判定、Buffer 追踪与 WAR 依赖测试");
+    }
+
+    // 4. Test thread-safe FRenderGraphAsset SnapshotStageImpls
+    {
+        FRenderGraphAsset Asset;
+        Asset.SetStageImpl("GlobalIllumination", "ReSTIRGIPass");
+        Asset.SetStageImpl("GIDenoiser", "ReLAXDenoiserPass");
+        const auto Snap = Asset.SnapshotStageImpls();
+        check(Snap.at("GlobalIllumination") == "ReSTIRGIPass");
+        check(Snap.at("GIDenoiser") == "ReLAXDenoiserPass");
+        UNICORN_LOG(LogRDG, Display, "[PASS] FRenderGraphAsset 线程安全快照测试");
+    }
+
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");
     return 0;
 }

@@ -18,7 +18,7 @@ uint64 FRDGTexturePool::EstimateTextureBytes(const FRHITextureDesc& Desc)
     return static_cast<uint64>(Desc.Width) * Desc.Height * Desc.Depth * Bpp;
 }
 
-FRHITextureRef FRDGTexturePool::Acquire(const FRHITextureDesc& Desc)
+FRHITextureRef FRDGTexturePool::Acquire(const FRHITextureDesc& Desc, ERHIAccess* OutLastAccess)
 {
     for (auto& E : Entries)
     {
@@ -32,9 +32,18 @@ FRHITextureRef FRDGTexturePool::Acquire(const FRHITextureDesc& Desc)
                 CurrentInUseBytes += E.Bytes;
                 TransientPeakBytes = std::max(TransientPeakBytes, CurrentInUseBytes);
                 ++ReusedCount;
+                if (OutLastAccess)
+                {
+                    *OutLastAccess = E.LastAccess;
+                }
                 return E.Texture;
             }
         }
+    }
+
+    if (OutLastAccess)
+    {
+        *OutLastAccess = ERHIAccess::Unknown;
     }
 
     if (!GDynamicRHI)
@@ -44,14 +53,14 @@ FRHITextureRef FRDGTexturePool::Acquire(const FRHITextureDesc& Desc)
 
     FRHITextureRef NewTex = GDynamicRHI->CreateTexture2D(Desc);
     const uint64 Bytes = EstimateTextureBytes(Desc);
-    Entries.push_back({ NewTex, Bytes, true });
+    Entries.push_back({ NewTex, Bytes, ERHIAccess::Unknown, true });
     CurrentInUseBytes += Bytes;
     TransientPeakBytes = std::max(TransientPeakBytes, CurrentInUseBytes);
     ++CreatedCount;
     return NewTex;
 }
 
-void FRDGTexturePool::Release(const FRHITextureRef& Texture)
+void FRDGTexturePool::Release(const FRHITextureRef& Texture, ERHIAccess CurrentAccess)
 {
     if (!Texture)
     {
@@ -62,6 +71,7 @@ void FRDGTexturePool::Release(const FRHITextureRef& Texture)
         if (E.Texture == Texture && E.bInUse)
         {
             E.bInUse = false;
+            E.LastAccess = CurrentAccess;
             CurrentInUseBytes = (CurrentInUseBytes >= E.Bytes) ? (CurrentInUseBytes - E.Bytes) : 0;
             return;
         }
@@ -78,8 +88,85 @@ void FRDGTexturePool::ResetAll()
 }
 
 // ============================================================================
+// FRDGBufferPool
+// ============================================================================
+FRHIBufferRef FRDGBufferPool::Acquire(const FRHIBufferDesc& Desc, ERHIAccess* OutLastAccess)
+{
+    for (auto& E : Entries)
+    {
+        if (!E.bInUse && E.Buffer && E.Bytes == Desc.SizeBytes && E.Usage == Desc.Usage)
+        {
+            E.bInUse = true;
+            CurrentInUseBytes += E.Bytes;
+            TransientPeakBytes = std::max(TransientPeakBytes, CurrentInUseBytes);
+            if (OutLastAccess)
+            {
+                *OutLastAccess = E.LastAccess;
+            }
+            return E.Buffer;
+        }
+    }
+
+    if (OutLastAccess)
+    {
+        *OutLastAccess = ERHIAccess::Unknown;
+    }
+
+    if (!GDynamicRHI)
+    {
+        return nullptr;
+    }
+
+    FRHIBufferRef NewBuf = GDynamicRHI->CreateBuffer(Desc);
+    Entries.push_back({ NewBuf, Desc.SizeBytes, Desc.Usage, ERHIAccess::Unknown, true });
+    CurrentInUseBytes += Desc.SizeBytes;
+    TransientPeakBytes = std::max(TransientPeakBytes, CurrentInUseBytes);
+    return NewBuf;
+}
+
+void FRDGBufferPool::Release(const FRHIBufferRef& Buffer, ERHIAccess CurrentAccess)
+{
+    if (!Buffer)
+    {
+        return;
+    }
+    for (auto& E : Entries)
+    {
+        if (E.Buffer == Buffer && E.bInUse)
+        {
+            E.bInUse = false;
+            E.LastAccess = CurrentAccess;
+            CurrentInUseBytes = (CurrentInUseBytes >= E.Bytes) ? (CurrentInUseBytes - E.Bytes) : 0;
+            return;
+        }
+    }
+}
+
+void FRDGBufferPool::ResetAll()
+{
+    Entries.clear();
+    CurrentInUseBytes = 0;
+    TransientPeakBytes = 0;
+}
+
+// ============================================================================
 // FRDGBuilder
 // ============================================================================
+bool FRDGBuilder::IsWriteAccess(ERHIAccess Access)
+{
+    return Access == ERHIAccess::RTV ||
+           Access == ERHIAccess::DSVWrite ||
+           Access == ERHIAccess::UAVGraphics ||
+           Access == ERHIAccess::UAVCompute ||
+           Access == ERHIAccess::CopyDst;
+}
+
+bool FRDGBuilder::NeedsBarrier(ERHIAccess Before, ERHIAccess After)
+{
+    // Always synchronize when state changes, or across consecutive write/UAV accesses (e.g. UAVCompute -> UAVCompute)
+    return (Before != After) || IsWriteAccess(Before);
+}
+
 FRDGBuilder::FRDGBuilder(FRDGTexturePool* InExternalPool, bool bInEnableTimestamps)
     : ActivePool(InExternalPool ? InExternalPool : &OwnedPool)
     , bEnableTimestamps(bInEnableTimestamps)
@@ -126,6 +213,47 @@ void FRDGBuilder::QueueTextureExtraction(FRDGTextureHandle Handle, ERHIAccess Fi
     Textures[Handle.Index].ExtractFinalAccess = FinalAccess;
 }
 
+FRDGBufferHandle FRDGBuilder::CreateBuffer(const FString& Name, const FRHIBufferDesc& Desc)
+{
+    FBufferRecord Rec;
+    Rec.Name = Name;
+    Rec.Desc = Desc;
+    Rec.Desc.DebugName = Name;
+    Rec.bExternal = false;
+    Rec.InitialAccess = ERHIAccess::Unknown;
+    Rec.CurrentAccess = ERHIAccess::Unknown;
+
+    const uint32 Idx = static_cast<uint32>(Buffers.size());
+    Buffers.push_back(std::move(Rec));
+    return FRDGBufferHandle{ Idx };
+}
+
+FRDGBufferHandle FRDGBuilder::RegisterExternalBuffer(const FString& Name, const FRHIBufferRef& Buffer, ERHIAccess InitialAccess)
+{
+    FBufferRecord Rec;
+    Rec.Name = Name;
+    if (Buffer)
+    {
+        Rec.Desc.SizeBytes = Buffer->GetSize();
+        Rec.Desc.DebugName = Name;
+    }
+    Rec.PhysicalBuffer = Buffer;
+    Rec.bExternal = true;
+    Rec.InitialAccess = InitialAccess;
+    Rec.CurrentAccess = InitialAccess;
+
+    const uint32 Idx = static_cast<uint32>(Buffers.size());
+    Buffers.push_back(std::move(Rec));
+    return FRDGBufferHandle{ Idx };
+}
+
+void FRDGBuilder::QueueBufferExtraction(FRDGBufferHandle Handle, ERHIAccess FinalAccess)
+{
+    check(Handle.Index < Buffers.size());
+    Buffers[Handle.Index].bExtract = true;
+    Buffers[Handle.Index].ExtractFinalAccess = FinalAccess;
+}
+
 void FRDGBuilder::AddPass(
     const FString& Name,
     const TArray<FRDGTextureUsage>& Reads,
@@ -133,33 +261,99 @@ void FRDGBuilder::AddPass(
     FPassExecuteFunc ExecuteFn,
     bool bNeverCull)
 {
+    AddPass(Name, Reads, Writes, {}, {}, std::move(ExecuteFn), bNeverCull);
+}
+
+void FRDGBuilder::AddPass(
+    const FString& Name,
+    const TArray<FRDGTextureUsage>& TexReads,
+    const TArray<FRDGTextureUsage>& TexWrites,
+    const TArray<FRDGBufferUsage>& BufReads,
+    const TArray<FRDGBufferUsage>& BufWrites,
+    FPassExecuteFunc ExecuteFn,
+    bool bNeverCull)
+{
     const uint32 PassIdx = static_cast<uint32>(Passes.size());
     FPassRecord Pass;
     Pass.Name = Name;
-    Pass.Reads = Reads;
-    Pass.Writes = Writes;
+    Pass.Reads = TexReads;
+    Pass.Writes = TexWrites;
+    Pass.BufferReads = BufReads;
+    Pass.BufferWrites = BufWrites;
     Pass.ExecuteFn = std::move(ExecuteFn);
     Pass.bNeverCull = bNeverCull;
 
-    for (const auto& R : Reads)
+    auto AddDepUnique = [&](uint32 DepPass)
+    {
+        if (DepPass == PassIdx) return;
+        if (std::find(Pass.DependsOnPasses.begin(), Pass.DependsOnPasses.end(), DepPass) == Pass.DependsOnPasses.end())
+        {
+            Pass.DependsOnPasses.push_back(DepPass);
+        }
+    };
+
+    // Texture dependencies: RAW (read after write), WAW (write after write), WAR (write after read)
+    for (const auto& R : TexReads)
     {
         if (!R.Texture.IsValid()) continue;
-        const int32 Producer = Textures[R.Texture.Index].LastWriterPass;
-        if (Producer >= 0)
-        {
-            Pass.DependsOnPasses.push_back(static_cast<uint32>(Producer));
-        }
+        auto& T = Textures[R.Texture.Index];
+        if (T.LastWriterPass >= 0) AddDepUnique(static_cast<uint32>(T.LastWriterPass));
     }
-    for (const auto& W : Writes)
+    for (const auto& W : TexWrites)
     {
         if (!W.Texture.IsValid()) continue;
-        // Write-after-write chain preserves execution order for passes modifying the same resource
-        const int32 PrevWriter = Textures[W.Texture.Index].LastWriterPass;
-        if (PrevWriter >= 0 && static_cast<uint32>(PrevWriter) != PassIdx)
+        auto& T = Textures[W.Texture.Index];
+        if (T.LastWriterPass >= 0) AddDepUnique(static_cast<uint32>(T.LastWriterPass));
+        for (uint32 Reader : T.LastReaderPasses) AddDepUnique(Reader);
+    }
+
+    // Buffer dependencies: RAW, WAW, WAR
+    for (const auto& R : BufReads)
+    {
+        if (!R.Buffer.IsValid()) continue;
+        auto& B = Buffers[R.Buffer.Index];
+        if (B.LastWriterPass >= 0) AddDepUnique(static_cast<uint32>(B.LastWriterPass));
+    }
+    for (const auto& W : BufWrites)
+    {
+        if (!W.Buffer.IsValid()) continue;
+        auto& B = Buffers[W.Buffer.Index];
+        if (B.LastWriterPass >= 0) AddDepUnique(static_cast<uint32>(B.LastWriterPass));
+        for (uint32 Reader : B.LastReaderPasses) AddDepUnique(Reader);
+    }
+
+    // Update tracking lists after adding all edges for this pass
+    for (const auto& R : TexReads)
+    {
+        if (!R.Texture.IsValid()) continue;
+        auto& T = Textures[R.Texture.Index];
+        if (std::find(T.LastReaderPasses.begin(), T.LastReaderPasses.end(), PassIdx) == T.LastReaderPasses.end())
         {
-            Pass.DependsOnPasses.push_back(static_cast<uint32>(PrevWriter));
+            T.LastReaderPasses.push_back(PassIdx);
         }
-        Textures[W.Texture.Index].LastWriterPass = static_cast<int32>(PassIdx);
+    }
+    for (const auto& W : TexWrites)
+    {
+        if (!W.Texture.IsValid()) continue;
+        auto& T = Textures[W.Texture.Index];
+        T.LastWriterPass = static_cast<int32>(PassIdx);
+        T.LastReaderPasses.clear();
+    }
+    for (const auto& R : BufReads)
+    {
+        if (!R.Buffer.IsValid()) continue;
+        auto& B = Buffers[R.Buffer.Index];
+        if (std::find(B.LastReaderPasses.begin(), B.LastReaderPasses.end(), PassIdx) == B.LastReaderPasses.end())
+        {
+            B.LastReaderPasses.push_back(PassIdx);
+        }
+    }
+    for (const auto& W : BufWrites)
+    {
+        if (!W.Buffer.IsValid()) continue;
+        auto& B = Buffers[W.Buffer.Index];
+        B.LastWriterPass = static_cast<int32>(PassIdx);
+        B.LastReaderPasses.clear();
     }
 
     Passes.push_back(std::move(Pass));
@@ -172,7 +366,7 @@ void FRDGBuilder::Compile()
         return;
     }
 
-    // 1. Dead-Pass Culling: mark roots (passes writing extracted textures or marked bNeverCull)
+    // 1. Dead-Pass Culling: mark roots (passes writing extracted textures/buffers or marked bNeverCull)
     TArray<bool> PassLive(Passes.size(), false);
     TArray<uint32> Stack;
 
@@ -184,6 +378,17 @@ void FRDGBuilder::Compile()
             for (const auto& W : Passes[i].Writes)
             {
                 if (W.Texture.IsValid() && Textures[W.Texture.Index].bExtract)
+                {
+                    bIsRoot = true;
+                    break;
+                }
+            }
+        }
+        if (!bIsRoot)
+        {
+            for (const auto& W : Passes[i].BufferWrites)
+            {
+                if (W.Buffer.IsValid() && Buffers[W.Buffer.Index].bExtract)
                 {
                     bIsRoot = true;
                     break;
@@ -236,6 +441,22 @@ void FRDGBuilder::Compile()
             T.FirstPass = std::min(T.FirstPass, static_cast<int32>(i));
             T.LastPass = std::max(T.LastPass, static_cast<int32>(i));
         }
+        for (const auto& R : Passes[i].BufferReads)
+        {
+            if (!R.Buffer.IsValid()) continue;
+            auto& B = Buffers[R.Buffer.Index];
+            B.bLive = true;
+            B.FirstPass = std::min(B.FirstPass, static_cast<int32>(i));
+            B.LastPass = std::max(B.LastPass, static_cast<int32>(i));
+        }
+        for (const auto& W : Passes[i].BufferWrites)
+        {
+            if (!W.Buffer.IsValid()) continue;
+            auto& B = Buffers[W.Buffer.Index];
+            B.bLive = true;
+            B.FirstPass = std::min(B.FirstPass, static_cast<int32>(i));
+            B.LastPass = std::max(B.LastPass, static_cast<int32>(i));
+        }
     }
 
     bCompiled = true;
@@ -259,32 +480,70 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             continue;
         }
 
-        // Acquire transient textures whose lifetime begins at pass i
+        // Acquire transient textures & buffers whose lifetime begins at pass i
         for (auto& Tex : Textures)
         {
             if (Tex.bLive && !Tex.bExternal && !Tex.PhysicalTexture && Tex.FirstPass == static_cast<int32>(i))
             {
-                Tex.PhysicalTexture = ActivePool->Acquire(Tex.Desc);
+                ERHIAccess PoolLastAccess = ERHIAccess::Unknown;
+                Tex.PhysicalTexture = ActivePool->Acquire(Tex.Desc, &PoolLastAccess);
+                Tex.CurrentAccess = PoolLastAccess;
                 if (Tex.PhysicalTexture)
                 {
                     AcquiredThisFrame.push_back(Tex.PhysicalTexture);
                 }
             }
         }
-
-        // Insert automatic layout/access transitions for all Reads & Writes
-        auto EmitTransition = [&](const FRDGTextureUsage& U) {
-            if (!U.Texture.IsValid()) return;
-            auto& Tex = Textures[U.Texture.Index];
-            if (Tex.PhysicalTexture && Tex.CurrentAccess != U.Access)
+        for (auto& Buf : Buffers)
+        {
+            if (Buf.bLive && !Buf.bExternal && !Buf.PhysicalBuffer && Buf.FirstPass == static_cast<int32>(i))
             {
-                RHICmdList.TransitionTexture(Tex.PhysicalTexture, Tex.CurrentAccess, U.Access);
+                ERHIAccess PoolLastAccess = ERHIAccess::Unknown;
+                Buf.PhysicalBuffer = BufferPool.Acquire(Buf.Desc, &PoolLastAccess);
+                Buf.CurrentAccess = PoolLastAccess;
+            }
+        }
+
+        // Batch ALL texture & buffer barriers for this pass into a single vkCmdPipelineBarrier2
+        FRHIBarrierBatch Batch;
+        TArray<uint32> SeenTex;
+        TArray<uint32> SeenBuf;
+
+        auto QueueTexTransition = [&](const FRDGTextureUsage& U)
+        {
+            if (!U.Texture.IsValid()) return;
+            if (std::find(SeenTex.begin(), SeenTex.end(), U.Texture.Index) != SeenTex.end()) return;
+            auto& Tex = Textures[U.Texture.Index];
+            if (Tex.PhysicalTexture && NeedsBarrier(Tex.CurrentAccess, U.Access))
+            {
+                Batch.TextureBarriers.push_back({ Tex.PhysicalTexture, Tex.CurrentAccess, U.Access });
                 Tex.CurrentAccess = U.Access;
+                SeenTex.push_back(U.Texture.Index);
             }
         };
 
-        for (const auto& R : Pass.Reads)  EmitTransition(R);
-        for (const auto& W : Pass.Writes) EmitTransition(W);
+        auto QueueBufTransition = [&](const FRDGBufferUsage& U)
+        {
+            if (!U.Buffer.IsValid()) return;
+            if (std::find(SeenBuf.begin(), SeenBuf.end(), U.Buffer.Index) != SeenBuf.end()) return;
+            auto& Buf = Buffers[U.Buffer.Index];
+            if (Buf.PhysicalBuffer && NeedsBarrier(Buf.CurrentAccess, U.Access))
+            {
+                Batch.BufferBarriers.push_back({ Buf.PhysicalBuffer, Buf.CurrentAccess, U.Access });
+                Buf.CurrentAccess = U.Access;
+                SeenBuf.push_back(U.Buffer.Index);
+            }
+        };
+
+        for (const auto& W : Pass.Writes)       QueueTexTransition(W);
+        for (const auto& R : Pass.Reads)        QueueTexTransition(R);
+        for (const auto& W : Pass.BufferWrites) QueueBufTransition(W);
+        for (const auto& R : Pass.BufferReads)  QueueBufTransition(R);
+
+        if (!Batch.IsEmpty())
+        {
+            RHICmdList.SubmitBarrierBatch(Batch);
+        }
 
         if (bEnableTimestamps && GDynamicRHI)
         {
@@ -295,7 +554,8 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
         {
             FRDGPassExecuteContext Ctx{
                 RHICmdList,
-                [this](FRDGTextureHandle H) { return ResolveTexture(H); }
+                [this](FRDGTextureHandle H) { return ResolveTexture(H); },
+                [this](FRDGBufferHandle H) { return ResolveBuffer(H); }
             };
             Pass.ExecuteFn(Ctx);
         }
@@ -307,32 +567,59 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
 
         ++ExecutedPassCount;
 
-        // Release non-extracted transient textures whose lifetime ended at pass i
+        // Release non-extracted transient resources whose lifetime ended at pass i, remembering LastAccess
         for (auto& Tex : Textures)
         {
             if (Tex.bLive && !Tex.bExternal && !Tex.bExtract && Tex.PhysicalTexture && Tex.LastPass == static_cast<int32>(i))
             {
-                ActivePool->Release(Tex.PhysicalTexture);
+                ActivePool->Release(Tex.PhysicalTexture, Tex.CurrentAccess);
+            }
+        }
+        for (auto& Buf : Buffers)
+        {
+            if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && Buf.PhysicalBuffer && Buf.LastPass == static_cast<int32>(i))
+            {
+                BufferPool.Release(Buf.PhysicalBuffer, Buf.CurrentAccess);
             }
         }
     }
 
-    // Transition extracted textures to their requested final access (e.g. Present)
+    // Batch all final extraction transitions (Textures & Buffers)
+    FRHIBarrierBatch ExtractBatch;
     for (auto& Tex : Textures)
     {
         if (Tex.bExtract && Tex.PhysicalTexture && Tex.CurrentAccess != Tex.ExtractFinalAccess)
         {
-            RHICmdList.TransitionTexture(Tex.PhysicalTexture, Tex.CurrentAccess, Tex.ExtractFinalAccess);
+            ExtractBatch.TextureBarriers.push_back({ Tex.PhysicalTexture, Tex.CurrentAccess, Tex.ExtractFinalAccess });
             Tex.CurrentAccess = Tex.ExtractFinalAccess;
         }
     }
+    for (auto& Buf : Buffers)
+    {
+        if (Buf.bExtract && Buf.PhysicalBuffer && Buf.CurrentAccess != Buf.ExtractFinalAccess)
+        {
+            ExtractBatch.BufferBarriers.push_back({ Buf.PhysicalBuffer, Buf.CurrentAccess, Buf.ExtractFinalAccess });
+            Buf.CurrentAccess = Buf.ExtractFinalAccess;
+        }
+    }
+    if (!ExtractBatch.IsEmpty())
+    {
+        RHICmdList.SubmitBarrierBatch(ExtractBatch);
+    }
 
-    // Safety release: ensure every acquired non-external, non-extracted transient texture returns to the pool
+    // Safety release: ensure every acquired non-external, non-extracted transient resource returns to the pool
     for (auto& Tex : Textures)
     {
         if (Tex.bLive && !Tex.bExternal && !Tex.bExtract && Tex.PhysicalTexture)
         {
-            ActivePool->Release(Tex.PhysicalTexture);
+            ActivePool->Release(Tex.PhysicalTexture, Tex.CurrentAccess);
+        }
+    }
+    for (auto& Buf : Buffers)
+    {
+        if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && Buf.PhysicalBuffer)
+        {
+            BufferPool.Release(Buf.PhysicalBuffer, Buf.CurrentAccess);
         }
     }
 }
@@ -346,6 +633,15 @@ FRHITextureRef FRDGBuilder::ResolveTexture(FRDGTextureHandle Handle) const
     return Textures[Handle.Index].PhysicalTexture;
 }
 
+FRHIBufferRef FRDGBuilder::ResolveBuffer(FRDGBufferHandle Handle) const
+{
+    if (!Handle.IsValid() || Handle.Index >= Buffers.size())
+    {
+        return nullptr;
+    }
+    return Buffers[Handle.Index].PhysicalBuffer;
+}
+
 bool FRDGBuilder::WasPassCulled(const FString& PassName) const
 {
     for (const auto& P : Passes)
@@ -356,4 +652,18 @@ bool FRDGBuilder::WasPassCulled(const FString& PassName) const
         }
     }
     return false;
+}
+
+bool FRDGBuilder::DoesPassDependOn(const FString& PassName, const FString& DependencyName) const
+{
+    int32 TargetIdx = -1;
+    int32 DepIdx = -1;
+    for (uint32 i = 0; i < Passes.size(); ++i)
+    {
+        if (Passes[i].Name == PassName) TargetIdx = static_cast<int32>(i);
+        if (Passes[i].Name == DependencyName) DepIdx = static_cast<int32>(i);
+    }
+    if (TargetIdx < 0 || DepIdx < 0) return false;
+    const auto& Deps = Passes[static_cast<size_t>(TargetIdx)].DependsOnPasses;
+    return std::find(Deps.begin(), Deps.end(), static_cast<uint32>(DepIdx)) != Deps.end();
 }

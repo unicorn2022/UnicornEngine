@@ -512,40 +512,18 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
 
     const FIntPoint VPSize = VulkanRHI.GetViewport()->GetSize();
     const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec);
-    const TArray<FPointLightData> FramePointLights = ActiveWorld->bEnablePointLights ? ActiveWorld->Scene.PointLights : TArray<FPointLightData>{};
-    const FDirectionalLightData FrameDirLight = ActiveWorld->Scene.DirectionalLight;
-    const FSkyAtmosphereData FrameSky = ActiveWorld->Scene.SkyAtmosphere;
-    const TArray<FParticleEmitterData> FrameEmitters = ActiveWorld->Scene.ParticleEmitters;
-    const TArray<FBillboardData> FrameBillboards = ActiveWorld->Scene.Billboards;
-    const TArray<FDecalData> FrameDecals = ActiveWorld->Scene.Decals;
-    const TArray<FTranslucentObjectData> FrameTranslucent = ActiveWorld->Scene.TranslucentObjects;
-    const TArray<FSkeletalMeshData> FrameSkeletal = ActiveWorld->Scene.SkeletalMeshes;
-    const TArray<FVegetationClusterData> FrameVegetation = ActiveWorld->Scene.VegetationClusters;
-    const TArray<TSharedPtr<FPrimitiveSceneProxy>> FramePrimitives = ActiveWorld->Scene.Primitives;
-    const FBox FrameSceneBounds = ActiveWorld->SceneBounds;
+    FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
+    FrameScene.SceneBounds = ActiveWorld->SceneBounds;
 
     ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
-        [this, FramePrimitives, FramePointLights, FrameDirLight, FrameSky, FrameEmitters, FrameBillboards, FrameDecals, FrameTranslucent, FrameSkeletal, FrameVegetation, FrameSceneBounds, View, FrameIndex](FRHICommandListImmediate& RHICmdList)
+        [this, FrameScene = std::move(FrameScene), View, FrameIndex](FRHICommandListImmediate& RHICmdList)
     {
-        FScene RTScene;
-        RTScene.Primitives = FramePrimitives;
-        RTScene.DirectionalLight = FrameDirLight;
-        RTScene.PointLights = FramePointLights;
-        RTScene.SkyAtmosphere = FrameSky;
-        RTScene.ParticleEmitters = FrameEmitters;
-        RTScene.Billboards = FrameBillboards;
-        RTScene.Decals = FrameDecals;
-        RTScene.TranslucentObjects = FrameTranslucent;
-        RTScene.SkeletalMeshes = FrameSkeletal;
-        RTScene.VegetationClusters = FrameVegetation;
-        RTScene.SceneBounds = FrameSceneBounds;
-
         auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
         FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
         FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
         Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
 
-        Pipeline.BuildFrame(Builder, RTScene, GPUScene, View, BackBufferHandle, EPinInspectMode::RawPassthrough, "", FrameIndex);
+        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, BackBufferHandle, EPinInspectMode::RawPassthrough, "", FrameIndex);
 
         Builder.Compile();
         RHICmdList.BeginFrame(FrameIndex);

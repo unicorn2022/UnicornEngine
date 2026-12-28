@@ -420,6 +420,16 @@ bool FVulkanViewport::CreateSurfaceAndSwapchain(uint32 Width, uint32 Height)
         BackBuffers.push_back(Tex);
     }
 
+    // Stable logical proxy returned to GT/RT/RDG; RHIThread resolves it via explicit AcquiredImageIndex
+    BackBufferProxy = std::make_shared<FVulkanTexture>();
+    BackBufferProxy->bOwnsImage = false;
+    BackBufferProxy->bIsSwapchainImage = true;
+    BackBufferProxy->Desc.Width = Extent.width;
+    BackBufferProxy->Desc.Height = Extent.height;
+    BackBufferProxy->Desc.Format = SwapchainPixelFormat;
+    BackBufferProxy->Desc.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::TransferDst;
+    BackBufferProxy->Desc.DebugName = "SwapchainBackBufferProxy";
+
     // Create matching Reversed-Z D32_SFLOAT depth buffer
     FRHITextureDesc DepthDesc{};
     DepthDesc.Width = Extent.width;
@@ -446,6 +456,7 @@ void FVulkanViewport::DestroySwapchain()
         }
     }
     BackBuffers.clear();
+    BackBufferProxy.reset();
     DepthTexture.reset();
     RHI->FlushDeferredDeletions(true);
 
@@ -470,11 +481,24 @@ void FVulkanViewport::Resize(uint32 NewWidth, uint32 NewHeight)
 
 FRHITextureRef FVulkanViewport::GetCurrentBackBuffer() const
 {
+    if (BackBufferProxy)
+    {
+        return BackBufferProxy;
+    }
     if (BackBuffers.empty())
     {
         return nullptr;
     }
-    return BackBuffers[CurrentImageIndex % BackBuffers.size()];
+    return BackBuffers[CurrentImageIndex.load(std::memory_order_acquire) % BackBuffers.size()];
+}
+
+FRHITextureRef FVulkanViewport::GetBackBufferByIndex(uint32 Index) const
+{
+    if (BackBuffers.empty())
+    {
+        return nullptr;
+    }
+    return BackBuffers[Index % BackBuffers.size()];
 }
 
 bool FVulkanViewport::AcquireNextImage(VkSemaphore SignalSemaphore, uint32& OutImageIndex)
@@ -495,7 +519,7 @@ bool FVulkanViewport::AcquireNextImage(VkSemaphore SignalSemaphore, uint32& OutI
     {
         bNeedsResize.store(true, std::memory_order_release);
     }
-    CurrentImageIndex = OutImageIndex;
+    CurrentImageIndex.store(OutImageIndex, std::memory_order_release);
     return Res == VK_SUCCESS || Res == VK_SUBOPTIMAL_KHR;
 }
 
@@ -704,11 +728,32 @@ bool FVulkanDynamicRHI::CreateInstance(void* SDLWindow)
     CreateInfo.ppEnabledExtensionNames = Extensions.data();
     CreateInfo.enabledLayerCount = static_cast<uint32>(Layers.size());
     CreateInfo.ppEnabledLayerNames = Layers.data();
+    VkValidationFeatureEnableEXT EnabledValFeatures[] = {
+        VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+    };
+    VkValidationFeaturesEXT ValFeatures{};
+    ValFeatures.sType = VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT;
+    ValFeatures.enabledValidationFeatureCount = 1;
+    ValFeatures.pEnabledValidationFeatures = EnabledValFeatures;
+    bool bEnableSyncValidation = false;
 #if UNICORN_ENABLE_VALIDATION
     if (!Layers.empty())
     {
-        CreateInfo.pNext = &DebugInfo;
+        const char* SyncEnv = std::getenv("UNICORN_SYNC_VALIDATION");
+        if (SyncEnv && std::strcmp(SyncEnv, "1") == 0)
+        {
+            bEnableSyncValidation = true;
+            ValFeatures.pNext = &DebugInfo;
+            CreateInfo.pNext = &ValFeatures;
+            UNICORN_LOG(LogVulkanRHI, Display, "Vulkan Synchronization Validation 已启用 (UNICORN_SYNC_VALIDATION=1)");
+        }
+        else
+        {
+            CreateInfo.pNext = &DebugInfo;
+        }
     }
+#else
+    (void)bEnableSyncValidation;
 #endif
 
     if (vkCreateInstance(&CreateInfo, nullptr, &Instance) != VK_SUCCESS)
@@ -1944,7 +1989,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
     vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
 
-    RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync);
+    RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync, ImageIndex);
 
     vkEndCommandBuffer(Sync.CommandBuffer);
 
@@ -1992,7 +2037,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     CompletedFrames.fetch_add(1, std::memory_order_relaxed);
 }
 
-void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet, FFrameSync& Sync)
+void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet, FFrameSync& Sync, uint32 AcquiredImageIndex)
 {
     for (const auto& E : Packet.Commands)
     {
@@ -2004,7 +2049,8 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             auto Tex = std::static_pointer_cast<FVulkanTexture>(E.Texture);
             if (Tex->bIsSwapchainImage && Viewport)
             {
-                Tex = std::static_pointer_cast<FVulkanTexture>(Viewport->GetCurrentBackBuffer());
+                Tex = std::static_pointer_cast<FVulkanTexture>(Viewport->GetBackBufferByIndex(AcquiredImageIndex));
+                if (!Tex) break;
             }
             const bool bDepth = IsDepthFormat(Tex->Desc.Format);
             const FBarrierState Src = ToBarrierState(E.BeforeAccess, bDepth);
@@ -2030,6 +2076,74 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             Dep.pImageMemoryBarriers = &Barrier;
             vkCmdPipelineBarrier2(Cmd, &Dep);
             Tex->CurrentLayout = Dst.Layout;
+            break;
+        }
+        case ERHICommandType::BarrierBatch:
+        {
+            TArray<VkImageMemoryBarrier2> ImgBarriers;
+            TArray<VkBufferMemoryBarrier2> BufBarriers;
+            ImgBarriers.reserve(E.BarrierBatch.TextureBarriers.size());
+            BufBarriers.reserve(E.BarrierBatch.BufferBarriers.size());
+
+            for (const auto& TB : E.BarrierBatch.TextureBarriers)
+            {
+                if (!TB.Texture) continue;
+                auto Tex = std::static_pointer_cast<FVulkanTexture>(TB.Texture);
+                if (Tex->bIsSwapchainImage && Viewport)
+                {
+                    Tex = std::static_pointer_cast<FVulkanTexture>(Viewport->GetBackBufferByIndex(AcquiredImageIndex));
+                    if (!Tex) continue;
+                }
+                const bool bDepth = IsDepthFormat(Tex->Desc.Format);
+                const FBarrierState Src = ToBarrierState(TB.Before, bDepth);
+                const FBarrierState Dst = ToBarrierState(TB.After, bDepth);
+
+                VkImageMemoryBarrier2 B{};
+                B.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                B.srcStageMask = Src.Stage;
+                B.srcAccessMask = Src.Access;
+                B.dstStageMask = Dst.Stage;
+                B.dstAccessMask = Dst.Access;
+                B.oldLayout = (TB.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
+                B.newLayout = Dst.Layout;
+                B.image = Tex->Image;
+                B.subresourceRange = {
+                    bDepth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
+                    0, Tex->Desc.MipLevels, 0, 1
+                };
+                ImgBarriers.push_back(B);
+                Tex->CurrentLayout = Dst.Layout;
+            }
+
+            for (const auto& BB : E.BarrierBatch.BufferBarriers)
+            {
+                if (!BB.Buffer) continue;
+                auto Buf = std::static_pointer_cast<FVulkanBuffer>(BB.Buffer);
+                const FBarrierState Src = ToBarrierState(BB.Before, false);
+                const FBarrierState Dst = ToBarrierState(BB.After, false);
+
+                VkBufferMemoryBarrier2 B{};
+                B.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+                B.srcStageMask = Src.Stage;
+                B.srcAccessMask = Src.Access;
+                B.dstStageMask = Dst.Stage;
+                B.dstAccessMask = Dst.Access;
+                B.buffer = Buf->Buffer;
+                B.offset = 0;
+                B.size = VK_WHOLE_SIZE;
+                BufBarriers.push_back(B);
+            }
+
+            if (!ImgBarriers.empty() || !BufBarriers.empty())
+            {
+                VkDependencyInfo Dep{};
+                Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+                Dep.imageMemoryBarrierCount = static_cast<uint32>(ImgBarriers.size());
+                Dep.pImageMemoryBarriers = ImgBarriers.empty() ? nullptr : ImgBarriers.data();
+                Dep.bufferMemoryBarrierCount = static_cast<uint32>(BufBarriers.size());
+                Dep.pBufferMemoryBarriers = BufBarriers.empty() ? nullptr : BufBarriers.data();
+                vkCmdPipelineBarrier2(Cmd, &Dep);
+            }
             break;
         }
         case ERHICommandType::TransitionBuffer:
@@ -2084,7 +2198,7 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 auto Tex = std::static_pointer_cast<FVulkanTexture>(CA.Texture);
                 if (Tex->bIsSwapchainImage && Viewport)
                 {
-                    Tex = std::static_pointer_cast<FVulkanTexture>(Viewport->GetCurrentBackBuffer());
+                    Tex = std::static_pointer_cast<FVulkanTexture>(Viewport->GetBackBufferByIndex(AcquiredImageIndex));
                 }
                 VkRenderingAttachmentInfo AI{};
                 AI.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;

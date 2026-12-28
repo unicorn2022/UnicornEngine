@@ -62,19 +62,38 @@ void FRenderStageRegistry::Clear()
     SlotIndexMap.clear();
 }
 
+void FRenderGraphAsset::ResetStages(TMap<FString, FStageConfigEntry> NewStages)
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    Stages = std::move(NewStages);
+}
+
 void FRenderGraphAsset::SetStageImpl(const FString& StageId, const FString& ImplTypeName)
 {
+    std::lock_guard<std::mutex> Lock(StagesMutex);
     Stages[StageId].ImplTypeName = ImplTypeName;
 }
 
 FString FRenderGraphAsset::GetStageImpl(const FString& StageId, const FString& Fallback) const
 {
+    std::lock_guard<std::mutex> Lock(StagesMutex);
     auto It = Stages.find(StageId);
     if (It != Stages.end() && !It->second.ImplTypeName.empty())
     {
         return It->second.ImplTypeName;
     }
     return Fallback;
+}
+
+TMap<FString, FString> FRenderGraphAsset::SnapshotStageImpls() const
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    TMap<FString, FString> Out;
+    for (const auto& [StageId, Entry] : Stages)
+    {
+        Out[StageId] = Entry.ImplTypeName;
+    }
+    return Out;
 }
 
 bool FRenderGraphAsset::LoadFromFile(const FString& FilePath)
@@ -91,6 +110,7 @@ bool FRenderGraphAsset::LoadFromFile(const FString& FilePath)
     const FString Text = Ss.str();
 
     // Lightweight parser matching our canonical Default.ugraph schema
+    std::lock_guard<std::mutex> Lock(StagesMutex);
     Stages.clear();
     const size_t StagesPos = Text.find("\"Stages\"");
     if (StagesPos == FString::npos)
@@ -168,6 +188,7 @@ bool FRenderGraphAsset::SaveToFile(const FString& FilePath) const
         return false;
     }
 
+    std::lock_guard<std::mutex> Lock(StagesMutex);
     File << "{\n";
     File << "  \"GraphVersion\": " << GraphVersion << ",\n";
     File << "  \"Name\": \"" << Name << "\",\n";

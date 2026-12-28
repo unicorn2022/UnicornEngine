@@ -118,7 +118,8 @@ struct FStageConfigEntry
     float PosY = 0.0f;
 };
 
-// Fixed-topology .ugraph asset storing only each stage's selected implementation and canvas pos
+// Fixed-topology .ugraph asset storing only each stage's selected implementation and canvas pos.
+// Thread-safe across GT/UI mutations and RT frame snapshots.
 class FRenderGraphAsset
 {
 public:
@@ -129,6 +130,11 @@ public:
     bool LoadFromFile(const FString& FilePath);
     bool SaveToFile(const FString& FilePath) const;
 
+    void ResetStages(TMap<FString, FStageConfigEntry> NewStages);
     void SetStageImpl(const FString& StageId, const FString& ImplTypeName);
     FString GetStageImpl(const FString& StageId, const FString& Fallback = "NullRenderPass") const;
+    TMap<FString, FString> SnapshotStageImpls() const;
+
+private:
+    mutable std::mutex StagesMutex;
 };

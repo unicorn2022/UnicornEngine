@@ -1,6 +1,7 @@
 // ============================================================================
 // Standalone Scene Graph Billboard Renderer (SoftGlow / RingBeacon / StarFlare)
 // ============================================================================
+#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 
 struct FBillboardPC
@@ -14,7 +15,7 @@ struct FBillboardPC
 [[vk::push_constant]]
 ConstantBuffer<FBillboardPC> PC;
 
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
+float4x4 LoadMat4(ByteAddressBuffer Buf, uint ByteOffset)
 {
     float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
     float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
@@ -43,8 +44,8 @@ struct FVSOutput
 FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
 {
     FVSOutput Out;
-    RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
-    RWByteAddressBuffer BBs = BindlessBuffers[NonUniformResourceIndex(PC.BillboardBufIdx)];
+    ByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    ByteAddressBuffer BBs = BindlessBuffers[NonUniformResourceIndex(PC.BillboardBufIdx)];
 
     float4x4 ViewProj = LoadMat4(UBO, 0u);
     float3 CamRight   = asfloat(UBO.Load4(144u)).xyz;
@@ -84,7 +85,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
         discard;
     }
 
-    RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    ByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
     uint ViewportW  = UBO.Load(220u);
     float ViewportH = asfloat(UBO.Load(224u));
     float NearZ     = asfloat(UBO.Load(232u));

@@ -118,6 +118,7 @@ public:
     FIntPoint GetSize() const override { return Size; }
     void Resize(uint32 NewWidth, uint32 NewHeight) override;
     FRHITextureRef GetCurrentBackBuffer() const override;
+    FRHITextureRef GetBackBufferByIndex(uint32 Index) const;
     FRHITextureRef GetDepthTexture() const override { return DepthTexture; }
 
     bool CreateSurfaceAndSwapchain(uint32 Width, uint32 Height);
@@ -130,8 +131,9 @@ public:
     VkFormat SwapchainFormat = VK_FORMAT_B8G8R8A8_SRGB;
     EPixelFormat SwapchainPixelFormat = EPixelFormat::B8G8R8A8_SRGB;
     TArray<TSharedPtr<FVulkanTexture>> BackBuffers;
+    TSharedPtr<FVulkanTexture> BackBufferProxy;
     TSharedPtr<FVulkanTexture> DepthTexture;
-    uint32 CurrentImageIndex = 0;
+    std::atomic<uint32> CurrentImageIndex{ 0 };
     FIntPoint Size{ 1280, 720 };
     std::atomic<bool> bNeedsResize{ false };
 
@@ -248,7 +250,7 @@ private:
     void StopRHIThread();
     void RHIThreadLoop();
     void ExecuteJob_RHIThread(FRHIJob& Job);
-    void RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet, FFrameSync& Sync);
+    void RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet, FFrameSync& Sync, uint32 AcquiredImageIndex);
     void ImmediateSubmit(const std::function<void(VkCommandBuffer)>& RecordFn);
 
     FRHIDeviceCapabilities Capabilities;

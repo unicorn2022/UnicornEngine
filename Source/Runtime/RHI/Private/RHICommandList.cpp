@@ -28,6 +28,17 @@ void FRHICommandList::TransitionBuffer(const FRHIBufferRef& Buffer, ERHIAccess B
     E.AfterAccess = After;
 }
 
+void FRHICommandList::SubmitBarrierBatch(const FRHIBarrierBatch& Batch)
+{
+    if (Batch.IsEmpty())
+    {
+        return;
+    }
+    auto& E = CurrentPacket->Commands.emplace_back();
+    E.Type = ERHICommandType::BarrierBatch;
+    E.BarrierBatch = Batch;
+}
+
 void FRHICommandList::RHIMemoryBarrier(ERHIAccess Before, ERHIAccess After)
 {
     auto& E = CurrentPacket->Commands.emplace_back();

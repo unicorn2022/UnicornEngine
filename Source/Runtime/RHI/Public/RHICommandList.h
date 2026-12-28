@@ -25,10 +25,33 @@ struct FRHIRenderingInfo
     FRHIDepthBinding DepthAttachment;
 };
 
+struct FRHITextureBarrier
+{
+    FRHITextureRef Texture;
+    ERHIAccess Before = ERHIAccess::Unknown;
+    ERHIAccess After = ERHIAccess::Unknown;
+};
+
+struct FRHIBufferBarrier
+{
+    FRHIBufferRef Buffer;
+    ERHIAccess Before = ERHIAccess::Unknown;
+    ERHIAccess After = ERHIAccess::Unknown;
+};
+
+struct FRHIBarrierBatch
+{
+    TArray<FRHITextureBarrier> TextureBarriers;
+    TArray<FRHIBufferBarrier> BufferBarriers;
+
+    bool IsEmpty() const { return TextureBarriers.empty() && BufferBarriers.empty(); }
+};
+
 enum class ERHICommandType : uint8
 {
     TransitionTexture = 0,
     TransitionBuffer,
+    BarrierBatch,
     RHIMemoryBarrier,
     BeginRendering,
     EndRendering,
@@ -55,10 +78,11 @@ struct FRHICommandPacket
     struct FEntry
     {
         ERHICommandType Type;
-        // TransitionTexture
+        // TransitionTexture / BarrierBatch
         FRHITextureRef Texture;
         ERHIAccess BeforeAccess = ERHIAccess::Unknown;
         ERHIAccess AfterAccess = ERHIAccess::Unknown;
+        FRHIBarrierBatch BarrierBatch;
         // BeginRendering
         FRHIRenderingInfo RenderingInfo;
         // Viewport / Scissor
@@ -115,6 +139,7 @@ public:
     void BeginFrame(uint64 FrameNumber);
     void TransitionTexture(const FRHITextureRef& Texture, ERHIAccess Before, ERHIAccess After);
     void TransitionBuffer(const FRHIBufferRef& Buffer, ERHIAccess Before, ERHIAccess After);
+    void SubmitBarrierBatch(const FRHIBarrierBatch& Batch);
     void RHIMemoryBarrier(ERHIAccess Before = ERHIAccess::UAVCompute, ERHIAccess After = ERHIAccess::UAVCompute);
     void BeginRendering(const FRHIRenderingInfo& Info);
     void EndRendering();

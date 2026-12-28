@@ -151,7 +151,7 @@ void FRenderPipeline::ResetDefaultGraph()
 {
     GraphAsset.GraphVersion = 1;
     GraphAsset.Name = "Default";
-    GraphAsset.Stages = {
+    GraphAsset.ResetStages({
         { "SkeletalSkinning",     { "SkeletalSkinningPass",           40.0f,  230.0f } },
         { "Visibility",           { "GPUDrivenVisibilityPass",       290.0f, 200.0f } },
         { "DeferredDecal",        { "DeferredDecalPass",            560.0f, 220.0f } },
@@ -164,7 +164,7 @@ void FRenderPipeline::ResetDefaultGraph()
         { "Translucency",         { "TranslucencyPass",             1620.0f, 290.0f } },
         { "ParticleAndBillboard", { "ParticleAndBillboardPass",     1620.0f, 440.0f } },
         { "PostProcess",          { "ToneMappingPass",              1880.0f, 200.0f } }
-    };
+    });
 }
 
 bool FRenderPipeline::LoadGraphAsset(const FString& FilePath)
@@ -224,18 +224,26 @@ void FRenderPipeline::BuildFrame(
         return;
     }
 
-    const FString SkinImpl  = GraphAsset.GetStageImpl("SkeletalSkinning", "SkeletalSkinningPass");
-    const FString VisImpl   = GraphAsset.GetStageImpl("Visibility", "GPUDrivenVisibilityPass");
-    const FString DecalImpl = GraphAsset.GetStageImpl("DeferredDecal", "DeferredDecalPass");
-    const FString ShdImpl   = GraphAsset.GetStageImpl("Shadow", "CascadedShadowPass");
-    const FString LitImpl   = GraphAsset.GetStageImpl("DeferredLighting", "ClusteredDeferredLightingPass");
-    const FString GIImpl    = GraphAsset.GetStageImpl("GlobalIllumination", "HybridGIPass");
-    const FString DenoiseImpl = GraphAsset.GetStageImpl("GIDenoiser", "SVGFDenoiserPass");
-    const FString CompImpl  = GraphAsset.GetStageImpl("LightingComposite", "LightingCompositePass");
-    const FString SkyImpl   = GraphAsset.GetStageImpl("SkyAndCloud", "SkyAndCloudPass");
-    const FString TransImpl = GraphAsset.GetStageImpl("Translucency", "TranslucencyPass");
-    const FString PartImpl  = GraphAsset.GetStageImpl("ParticleAndBillboard", "ParticleAndBillboardPass");
-    const FString PPImpl    = GraphAsset.GetStageImpl("PostProcess", "ToneMappingPass");
+    // Take a single immutable snapshot of stage implementations for this entire frame
+    const TMap<FString, FString> StageImpls = GraphAsset.SnapshotStageImpls();
+    auto GetSnapImpl = [&](const FString& StageId, const FString& Fallback) -> FString
+    {
+        auto It = StageImpls.find(StageId);
+        return (It != StageImpls.end() && !It->second.empty()) ? It->second : Fallback;
+    };
+
+    const FString SkinImpl    = GetSnapImpl("SkeletalSkinning", "SkeletalSkinningPass");
+    const FString VisImpl     = GetSnapImpl("Visibility", "GPUDrivenVisibilityPass");
+    const FString DecalImpl   = GetSnapImpl("DeferredDecal", "DeferredDecalPass");
+    const FString ShdImpl     = GetSnapImpl("Shadow", "CascadedShadowPass");
+    const FString LitImpl     = GetSnapImpl("DeferredLighting", "ClusteredDeferredLightingPass");
+    const FString GIImpl      = GetSnapImpl("GlobalIllumination", "HybridGIPass");
+    const FString DenoiseImpl = GetSnapImpl("GIDenoiser", "SVGFDenoiserPass");
+    const FString CompImpl    = GetSnapImpl("LightingComposite", "LightingCompositePass");
+    const FString SkyImpl     = GetSnapImpl("SkyAndCloud", "SkyAndCloudPass");
+    const FString TransImpl   = GetSnapImpl("Translucency", "TranslucencyPass");
+    const FString PartImpl    = GetSnapImpl("ParticleAndBillboard", "ParticleAndBillboardPass");
+    const FString PPImpl      = GetSnapImpl("PostProcess", "ToneMappingPass");
 
     const bool bUseSkinning    = (SkinImpl == "SkeletalSkinningPass");
     const bool bUseGPUDriven   = (VisImpl != "ForwardVisibilityPass") && GPUScene.IsValid();

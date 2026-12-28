@@ -3,6 +3,7 @@
 // Opaque materials: zero texture fetches. Alpha-MASK: discards alpha < cutoff.
 // Outputs packed R32_UINT: ((MeshletInstID + 1) << 7) | (LocalPrimID & 0x7F)
 // ============================================================================
+#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 
 struct FVisRasterPC
@@ -32,7 +33,7 @@ struct FVSOutput
     [[vk::location(2)]] nointerpolation uint MaterialIndex : MATERIALINDEX;
 };
 
-float4x4 LoadMatrixFromBuffer(RWByteAddressBuffer Buf, uint ByteOffset)
+float4x4 LoadMatrixFromBuffer(ByteAddressBuffer Buf, uint ByteOffset)
 {
     float4 C0 = asfloat(Buf.Load4(ByteOffset + 0u));
     float4 C1 = asfloat(Buf.Load4(ByteOffset + 16u));
@@ -48,9 +49,9 @@ float4x4 LoadMatrixFromBuffer(RWByteAddressBuffer Buf, uint ByteOffset)
 
 FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
 {
-    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
-    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
-    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
 
     uint2 Pair = MLInstBuf.Load2(MeshletInstID * 8u);
     uint InstanceID = Pair.x;
@@ -70,7 +71,7 @@ FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
 
 uint MainPS(FVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
-    RWByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+    ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
     uint MatOff = Input.MaterialIndex * 48u;
     uint Flags = MatBuf.Load(MatOff + 12u);
     if ((Flags & 1u) != 0u)
