@@ -1,8 +1,7 @@
 #pragma once
 
 #include "StaticMesh.h"
-
-struct FSceneImportProgress;
+#include "AssetImporter.h"
 
 // Geometry optimization & Meshlet builder powered by meshoptimizer
 class FMeshProcessor
@@ -12,7 +11,15 @@ public:
     static constexpr uint32 MaxMeshletTriangles = 124;
 
     static void OptimizeLOD(FStaticMeshLOD& LOD, FSceneImportProgress* Progress = nullptr);
-    static void BuildMeshlets(FStaticMeshLOD& LOD, FSceneImportProgress* Progress = nullptr);
-    static FStaticMeshLOD GenerateSimplifiedLOD(const FStaticMeshLOD& SourceLOD, float TargetRatio);
+    static void BuildMeshlets(
+        FStaticMeshLOD& LOD,
+        FSceneImportProgress* Progress = nullptr,
+        ESceneImportStage TargetStage = ESceneImportStage::OptimizingMeshlets,
+        float ProgressBase = 0.5f,
+        float ProgressSpan = 0.5f);
+    static FStaticMeshLOD GenerateSimplifiedLOD(
+        const FStaticMeshLOD& SourceLOD,
+        float TargetRatio,
+        FSceneImportProgress* Progress = nullptr);
     static FBox ComputeBounds(const FStaticMeshLOD& LOD);
 };

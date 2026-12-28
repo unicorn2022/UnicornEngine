@@ -124,6 +124,8 @@ public:
         const FString& FilePath,
         struct FSceneImportProgress* Progress = nullptr);
 
+    void BeginCommitToGPU(class FDynamicRHI& RHI, struct FSceneImportProgress* Progress = nullptr);
+    bool StepCommitToGPU(class FDynamicRHI& RHI, double BudgetMs, struct FSceneImportProgress* Progress = nullptr);
     void CommitToGPU(class FDynamicRHI& RHI, struct FSceneImportProgress* Progress = nullptr);
 
     bool LoadStaticMeshScene(

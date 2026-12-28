@@ -1,4 +1,5 @@
 #include "EditorEngine.h"
+#include "HAL/TaskGraph.h"
 #include "AssetImporter.h"
 #include "Localization/LocalizationManager.h"
 #include "Misc/Paths.h"
@@ -533,8 +534,11 @@ bool UEditorEngine::OpenSceneFile(const FString& Path)
     Task->SourcePath = Path;
     Task->bIsModelImport = false;
     Task->StartTime = std::chrono::steady_clock::now();
-    Task->Progress->SetTargetName(std::filesystem::path(Path).filename().string());
-    Task->Progress->SetStage(ESceneImportStage::ParsingScene, 0.02f, Task->Progress->TargetName, 0, 1);
+    Task->Progress->Reset(
+        std::filesystem::path(Path).filename().string(),
+        "",
+        std::max<uint32>(1u, FTaskGraph::Get().GetNumWorkers()));
+    Task->Progress->BeginStage(ESceneImportStage::ParsingScene, 1, "", std::filesystem::path(Path).filename().string());
 
     FAsyncImportTask* RawTask = Task.get();
     Task->CoordinatorThread = std::thread([RawTask, Path]()
@@ -548,6 +552,10 @@ bool UEditorEngine::OpenSceneFile(const FString& Path)
         }
         else
         {
+            if (RawTask->Progress && RawTask->Progress->IsCancelled())
+            {
+                RawTask->Progress->MarkCancelledRemaining();
+            }
             RawTask->bCpuSucceeded.store(false, std::memory_order_release);
         }
         RawTask->bCpuFinished.store(true, std::memory_order_release);
@@ -580,8 +588,11 @@ bool UEditorEngine::ImportModelAsNewScene(const FString& ModelPath)
     Task->SourcePath = ModelPath;
     Task->bIsModelImport = true;
     Task->StartTime = std::chrono::steady_clock::now();
-    Task->Progress->SetTargetName(std::filesystem::path(ModelPath).filename().string());
-    Task->Progress->SetStage(ESceneImportStage::ImportingGeometry, 0.05f, Task->Progress->TargetName, 0, 1);
+    Task->Progress->Reset(
+        std::filesystem::path(ModelPath).filename().string(),
+        "",
+        std::max<uint32>(1u, FTaskGraph::Get().GetNumWorkers()));
+    Task->Progress->SkipStage(ESceneImportStage::ParsingScene, "直接导入模型，已跳过");
 
     FAsyncImportTask* RawTask = Task.get();
     Task->CoordinatorThread = std::thread([RawTask, ModelPath]()
@@ -595,6 +606,10 @@ bool UEditorEngine::ImportModelAsNewScene(const FString& ModelPath)
         }
         else
         {
+            if (RawTask->Progress && RawTask->Progress->IsCancelled())
+            {
+                RawTask->Progress->MarkCancelledRemaining();
+            }
             RawTask->bCpuSucceeded.store(false, std::memory_order_release);
         }
         RawTask->bCpuFinished.store(true, std::memory_order_release);
@@ -633,32 +648,56 @@ void UEditorEngine::PollAsyncSceneImport()
         return;
     }
 
-    if (!ActiveImportTask->bGpuCommitPending)
+    // Time-sliced non-blocking GPU commit state machine
+    if (ActiveImportTask->GpuState == EGpuCommitState::NotStarted)
     {
-        ActiveImportTask->Progress->SetStage(ESceneImportStage::UploadingToGPU, 0.85f, FileName, 0, 1);
-        ActiveImportTask->bGpuCommitPending = true;
+        FRenderThread::Get().Flush();
+        VulkanRHI.FlushRHIThread();
+        VulkanRHI.WaitIdle();
+        ActiveImportTask->PendingWorld->BeginCommitToGPU(VulkanRHI, ActiveImportTask->Progress.get());
+        ActiveImportTask->GpuState = EGpuCommitState::Uploading;
         return;
     }
 
-    FRenderThread::Get().Flush();
-    VulkanRHI.FlushRHIThread();
-    VulkanRHI.WaitIdle();
+    if (ActiveImportTask->GpuState == EGpuCommitState::Uploading)
+    {
+        const bool bDone = ActiveImportTask->PendingWorld->StepCommitToGPU(
+            VulkanRHI, 12.0, ActiveImportTask->Progress.get());
+        if (bDone)
+        {
+            ActiveImportTask->Progress->BeginStage(ESceneImportStage::Finalizing, 1, "", FileName);
+            ActiveImportTask->GpuState = EGpuCommitState::Finalizing;
+        }
+        return;
+    }
 
-    ActiveImportTask->PendingWorld->CommitToGPU(VulkanRHI, ActiveImportTask->Progress.get());
-    ActiveImportTask->Progress->SetStage(ESceneImportStage::Finalizing, 0.98f, FileName, 1, 1);
+    if (ActiveImportTask->GpuState == EGpuCommitState::Finalizing)
+    {
+        GPUScene.Shutdown();
+        if (EditorWorld) EditorWorld->ClearGPUResources();
+        EditorWorld = ActiveImportTask->PendingWorld;
+        ActiveWorld = EditorWorld;
+        GPUScene.UploadFromScene(VulkanRHI, ActiveWorld->Scene);
+        Pipeline.ResetHistoryResources();
+        ResetAllTransientPools();
+        VulkanRHI.FlushDeferredDeletions(true);
+        OutlinerPanel.SelectedNodeId = 0;
 
-    GPUScene.Shutdown();
-    if (EditorWorld) EditorWorld->ClearGPUResources();
-    EditorWorld = ActiveImportTask->PendingWorld;
-    ActiveWorld = EditorWorld;
-    GPUScene.UploadFromScene(VulkanRHI, ActiveWorld->Scene);
-    Pipeline.ResetHistoryResources();
-    ResetAllTransientPools();
-    VulkanRHI.FlushDeferredDeletions(true);
-    OutlinerPanel.SelectedNodeId = 0;
+        ActiveImportTask->Progress->CompleteStage(ESceneImportStage::Finalizing, "管线就绪");
+        ActiveImportTask->Progress->LogSummary();
+        ActiveImportTask->CompletedTime = std::chrono::steady_clock::now();
+        ActiveImportTask->GpuState = EGpuCommitState::CompletedHold;
+        return;
+    }
 
-    ShowSceneToast((ActiveImportTask->bIsModelImport ? "已导入模型为新场景: " : "已打开场景: ") + FileName);
-    ActiveImportTask.reset();
+    // Brief 0.35s hold so the user sees all 10 stage progress bars turn 100% green, then auto-close
+    const float HoldSec = std::chrono::duration<float>(
+        std::chrono::steady_clock::now() - ActiveImportTask->CompletedTime).count();
+    if (HoldSec >= 0.35f)
+    {
+        ShowSceneToast((ActiveImportTask->bIsModelImport ? "已导入模型为新场景: " : "已打开场景: ") + FileName);
+        ActiveImportTask.reset();
+    }
 }
 
 bool UEditorEngine::SaveCurrentScene(const FString& TargetPath)

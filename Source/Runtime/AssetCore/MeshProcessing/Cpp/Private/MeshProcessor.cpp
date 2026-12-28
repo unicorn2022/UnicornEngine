@@ -1,5 +1,4 @@
 #include "MeshProcessor.h"
-#include "AssetImporter.h"
 #include "HAL/TaskGraph.h"
 #include <meshoptimizer.h>
 
@@ -10,27 +9,45 @@ void FMeshProcessor::OptimizeLOD(FStaticMeshLOD& LOD, FSceneImportProgress* Prog
         return;
     }
 
-    // Optimize vertex cache & overdraw per section in parallel (each section owns a disjoint index slice)
     const uint32 SectionCount = static_cast<uint32>(LOD.Sections.size());
-    FTaskGraph::Get().ParallelFor(SectionCount, [&LOD, Progress](uint32 SecIdx)
+    std::atomic<uint32> CompletedSections{ 0 };
+
+    // Optimize vertex cache & overdraw per section in parallel (each section owns a disjoint index slice)
+    FTaskGraph::Get().ParallelFor(SectionCount, [&](uint32 SecIdx)
     {
         if (Progress && Progress->IsCancelled())
         {
             return;
         }
         auto& Sec = LOD.Sections[SecIdx];
-        if (Sec.IndexCount < 3 || Sec.FirstIndex + Sec.IndexCount > LOD.Indices.size())
+        if (Sec.IndexCount >= 3 && Sec.FirstIndex + Sec.IndexCount <= LOD.Indices.size())
         {
-            return;
+            uint32* SecIndices = LOD.Indices.data() + Sec.FirstIndex;
+            meshopt_optimizeVertexCache(SecIndices, SecIndices, Sec.IndexCount, LOD.Vertices.size());
+            meshopt_optimizeOverdraw(SecIndices, SecIndices, Sec.IndexCount,
+                &LOD.Vertices[0].Position[0], LOD.Vertices.size(), sizeof(FStaticMeshVertex), 1.05f);
         }
-        uint32* SecIndices = LOD.Indices.data() + Sec.FirstIndex;
-        meshopt_optimizeVertexCache(SecIndices, SecIndices, Sec.IndexCount, LOD.Vertices.size());
-        meshopt_optimizeOverdraw(SecIndices, SecIndices, Sec.IndexCount,
-            &LOD.Vertices[0].Position[0], LOD.Vertices.size(), sizeof(FStaticMeshVertex), 1.05f);
+
+        const uint32 Done = CompletedSections.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (Progress)
+        {
+            const float Frac = 0.5f * (static_cast<float>(Done) / static_cast<float>(std::max(1u, SectionCount)));
+            Progress->UpdateStageFraction(
+                ESceneImportStage::OptimizingMeshlets,
+                Frac,
+                Done,
+                static_cast<uint64>(SectionCount) * 2u,
+                "优化顶点缓存与 Overdraw...");
+        }
     });
 }
 
-void FMeshProcessor::BuildMeshlets(FStaticMeshLOD& LOD, FSceneImportProgress* Progress)
+void FMeshProcessor::BuildMeshlets(
+    FStaticMeshLOD& LOD,
+    FSceneImportProgress* Progress,
+    ESceneImportStage TargetStage,
+    float ProgressBase,
+    float ProgressSpan)
 {
     LOD.Meshlets.clear();
     LOD.MeshletVertices.clear();
@@ -52,10 +69,6 @@ void FMeshProcessor::BuildMeshlets(FStaticMeshLOD& LOD, FSceneImportProgress* Pr
     }
 
     const uint32 SectionCount = static_cast<uint32>(SectionsToProcess->size());
-    if (Progress)
-    {
-        Progress->SetStage(ESceneImportStage::ProcessingMeshlets, 0.40f, "Meshlet / LOD", 0, SectionCount);
-    }
 
     struct FSectionMeshletResult
     {
@@ -67,6 +80,7 @@ void FMeshProcessor::BuildMeshlets(FStaticMeshLOD& LOD, FSceneImportProgress* Pr
 
     TArray<FSectionMeshletResult> Results(SectionCount);
     std::atomic<uint32> CompletedSections{ 0 };
+    std::atomic<uint64> TotalMeshletsBuilt{ 0 };
 
     FTaskGraph::Get().ParallelFor(SectionCount, [&](uint32 SecIdx)
     {
@@ -80,8 +94,9 @@ void FMeshProcessor::BuildMeshlets(FStaticMeshLOD& LOD, FSceneImportProgress* Pr
             const uint32 Done = CompletedSections.fetch_add(1, std::memory_order_relaxed) + 1;
             if (Progress)
             {
-                const float P = 0.40f + 0.22f * (static_cast<float>(Done) / static_cast<float>(std::max(1u, SectionCount)));
-                Progress->UpdateProgress(P, Done, SectionCount);
+                const float Frac = ProgressBase + ProgressSpan * (static_cast<float>(Done) / static_cast<float>(std::max(1u, SectionCount)));
+                const uint64 DoneUnits = (ProgressBase >= 0.4f) ? (SectionCount + Done) : Done;
+                Progress->UpdateStageFraction(TargetStage, Frac, DoneUnits, static_cast<uint64>(SectionCount) * 2u);
             }
             return;
         }
@@ -154,13 +169,21 @@ void FMeshProcessor::BuildMeshlets(FStaticMeshLOD& LOD, FSceneImportProgress* Pr
                 Out.Pad = 0;
                 Dst.Meshlets.push_back(Out);
             }
+
+            TotalMeshletsBuilt.fetch_add(static_cast<uint64>(MeshletCount), std::memory_order_relaxed);
         }
 
         const uint32 Done = CompletedSections.fetch_add(1, std::memory_order_relaxed) + 1;
         if (Progress)
         {
-            const float P = 0.40f + 0.22f * (static_cast<float>(Done) / static_cast<float>(std::max(1u, SectionCount)));
-            Progress->UpdateProgress(P, Done, SectionCount);
+            const float Frac = ProgressBase + ProgressSpan * (static_cast<float>(Done) / static_cast<float>(std::max(1u, SectionCount)));
+            const uint64 DoneUnits = (ProgressBase >= 0.4f) ? (SectionCount + Done) : Done;
+            Progress->UpdateStageFraction(
+                TargetStage,
+                Frac,
+                DoneUnits,
+                static_cast<uint64>(SectionCount) * 2u,
+                "构建 Meshlet: " + std::to_string(TotalMeshletsBuilt.load(std::memory_order_relaxed)));
         }
     });
 
@@ -168,6 +191,19 @@ void FMeshProcessor::BuildMeshlets(FStaticMeshLOD& LOD, FSceneImportProgress* Pr
     {
         return;
     }
+
+    size_t TotalML = 0, TotalMLV = 0, TotalMLT = 0, TotalMLD = 0;
+    for (const auto& Src : Results)
+    {
+        TotalML += Src.Meshlets.size();
+        TotalMLV += Src.MeshletVertices.size();
+        TotalMLT += Src.MeshletTriangles.size();
+        TotalMLD += Src.MeshletDrawIndices.size();
+    }
+    LOD.Meshlets.reserve(TotalML);
+    LOD.MeshletVertices.reserve(TotalMLV);
+    LOD.MeshletTriangles.reserve(TotalMLT);
+    LOD.MeshletDrawIndices.reserve(TotalMLD);
 
     for (auto& Src : Results)
     {
@@ -187,7 +223,10 @@ void FMeshProcessor::BuildMeshlets(FStaticMeshLOD& LOD, FSceneImportProgress* Pr
     }
 }
 
-FStaticMeshLOD FMeshProcessor::GenerateSimplifiedLOD(const FStaticMeshLOD& SourceLOD, float TargetRatio)
+FStaticMeshLOD FMeshProcessor::GenerateSimplifiedLOD(
+    const FStaticMeshLOD& SourceLOD,
+    float TargetRatio,
+    FSceneImportProgress* Progress)
 {
     FStaticMeshLOD Out;
     if (SourceLOD.Vertices.empty() || SourceLOD.Indices.empty())
@@ -195,24 +234,97 @@ FStaticMeshLOD FMeshProcessor::GenerateSimplifiedLOD(const FStaticMeshLOD& Sourc
         return Out;
     }
 
-    Out.Vertices = SourceLOD.Vertices;
-    const size_t TargetIndexCount = std::max<size_t>(3, static_cast<size_t>(SourceLOD.Indices.size() * TargetRatio));
-    Out.Indices.resize(SourceLOD.Indices.size());
+    TArray<FStaticMeshSection> FallbackSections;
+    const TArray<FStaticMeshSection>* Sections = &SourceLOD.Sections;
+    if (SourceLOD.Sections.empty())
+    {
+        FallbackSections.push_back({ 0u, 0u, static_cast<uint32>(SourceLOD.Indices.size()) });
+        Sections = &FallbackSections;
+    }
 
-    float Error = 0.0f;
-    const size_t ActualCount = meshopt_simplify(
-        Out.Indices.data(),
-        SourceLOD.Indices.data(),
-        SourceLOD.Indices.size(),
-        &Out.Vertices[0].Position[0],
-        Out.Vertices.size(),
-        sizeof(FStaticMeshVertex),
-        TargetIndexCount,
-        0.02f,
-        0,
-        &Error);
-    Out.Indices.resize(ActualCount);
-    Out.Sections.push_back({ 0, 0, static_cast<uint32>(ActualCount) });
+    const uint32 SectionCount = static_cast<uint32>(Sections->size());
+    TArray<TArray<uint32>> SimplifiedIndices(SectionCount);
+    std::atomic<uint32> CompletedSections{ 0 };
+
+    // Simplify each material section in parallel while preserving material assignments
+    FTaskGraph::Get().ParallelFor(SectionCount, [&](uint32 SecIdx)
+    {
+        if (Progress && Progress->IsCancelled())
+        {
+            return;
+        }
+        const auto& Sec = (*Sections)[SecIdx];
+        if (Sec.IndexCount >= 3 && Sec.FirstIndex + Sec.IndexCount <= SourceLOD.Indices.size())
+        {
+            auto& Dst = SimplifiedIndices[SecIdx];
+            const size_t TargetCount = std::max<size_t>(3, static_cast<size_t>(Sec.IndexCount * TargetRatio));
+            Dst.resize(Sec.IndexCount);
+            float Error = 0.0f;
+            const size_t ActualCount = meshopt_simplify(
+                Dst.data(),
+                SourceLOD.Indices.data() + Sec.FirstIndex,
+                Sec.IndexCount,
+                &SourceLOD.Vertices[0].Position[0],
+                SourceLOD.Vertices.size(),
+                sizeof(FStaticMeshVertex),
+                TargetCount,
+                0.02f,
+                0,
+                &Error);
+            Dst.resize(ActualCount);
+        }
+
+        const uint32 Done = CompletedSections.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (Progress)
+        {
+            const float Frac = 0.5f * (static_cast<float>(Done) / static_cast<float>(std::max(1u, SectionCount)));
+            Progress->UpdateStageFraction(
+                ESceneImportStage::GeneratingLODs,
+                Frac,
+                Done,
+                static_cast<uint64>(SectionCount) * 2u,
+                "并行简化 LOD1 材质段...");
+        }
+    });
+
+    if (Progress && Progress->IsCancelled())
+    {
+        return Out;
+    }
+
+    size_t TotalIdx = 0;
+    for (const auto& S : SimplifiedIndices) TotalIdx += S.size();
+    if (TotalIdx == 0)
+    {
+        return Out;
+    }
+
+    Out.Indices.reserve(TotalIdx);
+    Out.Sections.reserve(SectionCount);
+    for (uint32 SecIdx = 0; SecIdx < SectionCount; ++SecIdx)
+    {
+        const auto& S = SimplifiedIndices[SecIdx];
+        if (S.empty()) continue;
+        const uint32 FirstIdx = static_cast<uint32>(Out.Indices.size());
+        Out.Indices.insert(Out.Indices.end(), S.begin(), S.end());
+        Out.Sections.push_back({ (*Sections)[SecIdx].MaterialIndex, FirstIdx, static_cast<uint32>(S.size()) });
+    }
+
+    // Compact vertex buffer to only referenced vertices in LOD1 (saves significant disk & VRAM)
+    TArray<uint32> Remap(SourceLOD.Vertices.size(), UINT32_MAX);
+    Out.Vertices.reserve(std::min<size_t>(SourceLOD.Vertices.size(), Out.Indices.size()));
+    for (uint32& Idx : Out.Indices)
+    {
+        if (Idx >= SourceLOD.Vertices.size()) continue;
+        uint32& NewIdx = Remap[Idx];
+        if (NewIdx == UINT32_MAX)
+        {
+            NewIdx = static_cast<uint32>(Out.Vertices.size());
+            Out.Vertices.push_back(SourceLOD.Vertices[Idx]);
+        }
+        Idx = NewIdx;
+    }
+
     return Out;
 }
 

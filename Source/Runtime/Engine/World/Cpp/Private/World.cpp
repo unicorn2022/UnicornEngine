@@ -183,6 +183,27 @@ bool UWorld::PrepareStaticMeshSceneCPU(
     return true;
 }
 
+void UWorld::BeginCommitToGPU(FDynamicRHI& RHI, FSceneImportProgress* Progress)
+{
+    if (PrimaryMesh && PrimaryMesh->IsValid())
+    {
+        PrimaryMesh->BeginGPUUpload(RHI, Progress);
+    }
+    else if (Progress)
+    {
+        Progress->SkipStage(ESceneImportStage::UploadingToGPU, "无网格需上传");
+    }
+}
+
+bool UWorld::StepCommitToGPU(FDynamicRHI& RHI, double BudgetMs, FSceneImportProgress* Progress)
+{
+    if (PrimaryMesh && PrimaryMesh->IsValid())
+    {
+        return PrimaryMesh->StepGPUUpload(RHI, BudgetMs, Progress);
+    }
+    return true;
+}
+
 void UWorld::CommitToGPU(FDynamicRHI& RHI, FSceneImportProgress* Progress)
 {
     if (PrimaryMesh && PrimaryMesh->IsValid())

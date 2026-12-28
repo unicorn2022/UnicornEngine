@@ -406,12 +406,11 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
 {
     if (Progress)
     {
-        Progress->SetStage(
+        Progress->BeginStage(
             ESceneImportStage::ParsingScene,
-            0.03f,
-            std::filesystem::path(FilePath).filename().string(),
-            0,
-            1);
+            1,
+            "",
+            std::filesystem::path(FilePath).filename().string());
         if (Progress->IsCancelled())
         {
             return false;
@@ -639,12 +638,9 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
 
     if (Progress)
     {
-        Progress->SetStage(
+        Progress->CompleteStage(
             ESceneImportStage::ParsingScene,
-            0.10f,
-            std::filesystem::path(ModelRelPath).filename().string(),
-            1,
-            1);
+            std::to_string(LoadedNodes.size()) + " 节点 · " + std::filesystem::path(ModelRelPath).filename().string());
         if (Progress->IsCancelled())
         {
             return false;

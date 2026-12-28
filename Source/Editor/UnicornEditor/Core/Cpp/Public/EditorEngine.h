@@ -36,6 +36,14 @@ private:
     bool SaveCurrentScene(const FString& TargetPath);
     void ShowSceneToast(const FString& Message);
 
+    enum class EGpuCommitState : uint8
+    {
+        NotStarted = 0,
+        Uploading,
+        Finalizing,
+        CompletedHold
+    };
+
     struct FAsyncImportTask
     {
         std::thread CoordinatorThread;
@@ -43,7 +51,8 @@ private:
         TSharedPtr<UWorld> PendingWorld;
         std::atomic<bool> bCpuFinished{ false };
         std::atomic<bool> bCpuSucceeded{ false };
-        bool bGpuCommitPending = false;
+        EGpuCommitState GpuState = EGpuCommitState::NotStarted;
+        std::chrono::steady_clock::time_point CompletedTime{};
         FString SourcePath;
         bool bIsModelImport = false;
         std::chrono::steady_clock::time_point StartTime;

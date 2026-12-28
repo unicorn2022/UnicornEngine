@@ -1,8 +1,19 @@
 #include "AssetArchive.h"
+#include "HAL/TaskGraph.h"
 #include "Misc/Paths.h"
 
 namespace
 {
+    constexpr uint64 HashChunkSize = 4ull * 1024ull * 1024ull; // 4 MB parallel chunks
+    constexpr size_t SaveChunkBytes = 4u * 1024u * 1024u;     // 4 MB write chunks
+
+    FString FormatMB(uint64 Bytes)
+    {
+        char Buf[32]{};
+        std::snprintf(Buf, sizeof(Buf), "%.1f MB", static_cast<double>(Bytes) / (1024.0 * 1024.0));
+        return FString(Buf);
+    }
+
     uint64 HashFNV1a64(const void* Data, size_t Size, uint64 Seed = 14695981039346656037ull)
     {
         const uint8* Bytes = static_cast<const uint8*>(Data);
@@ -22,10 +33,10 @@ namespace
         {
             return false;
         }
-        char Buffer[16384];
-        while (In.read(Buffer, sizeof(Buffer)) || In.gcount() > 0)
+        TArray<char> Buffer(HashChunkSize);
+        while (In.read(Buffer.data(), static_cast<std::streamsize>(Buffer.size())) || In.gcount() > 0)
         {
-            InOutHash = HashFNV1a64(Buffer, static_cast<size_t>(In.gcount()), InOutHash);
+            InOutHash = HashFNV1a64(Buffer.data(), static_cast<size_t>(In.gcount()), InOutHash);
         }
         return true;
     }
@@ -69,11 +80,44 @@ namespace
     }
 
     template<typename T>
-    void WriteArray(std::ofstream& Out, const TArray<T>& Arr)
+    bool WriteArrayChunked(
+        std::ofstream& Out,
+        const TArray<T>& Arr,
+        uint64& InOutWrittenBytes,
+        uint64 TotalBytes,
+        FSceneImportProgress* Progress)
     {
         const uint32 Count = static_cast<uint32>(Arr.size());
         WritePOD(Out, Count);
-        if (Count > 0) Out.write(reinterpret_cast<const char*>(Arr.data()), sizeof(T) * Count);
+        InOutWrittenBytes += sizeof(Count);
+        if (Count == 0) return true;
+
+        const char* Ptr = reinterpret_cast<const char*>(Arr.data());
+        size_t Remaining = sizeof(T) * static_cast<size_t>(Count);
+        while (Remaining > 0)
+        {
+            if (Progress && Progress->IsCancelled())
+            {
+                return false;
+            }
+            const size_t Step = std::min(Remaining, SaveChunkBytes);
+            Out.write(Ptr, static_cast<std::streamsize>(Step));
+            if (!Out.good()) return false;
+            Ptr += Step;
+            Remaining -= Step;
+            InOutWrittenBytes += static_cast<uint64>(Step);
+            if (Progress)
+            {
+                const uint64 DoneMB = InOutWrittenBytes / (1024ull * 1024ull);
+                const uint64 TotalMB = std::max<uint64>(1u, TotalBytes / (1024ull * 1024ull));
+                Progress->UpdateStage(
+                    ESceneImportStage::SavingCache,
+                    std::min(DoneMB, TotalMB),
+                    TotalMB,
+                    FormatMB(InOutWrittenBytes) + " / " + FormatMB(TotalBytes));
+            }
+        }
+        return true;
     }
 
     template<typename T>
@@ -85,32 +129,131 @@ namespace
         if (Count > 0 && !In.read(reinterpret_cast<char*>(Arr.data()), sizeof(T) * Count)) return false;
         return true;
     }
+
+    uint64 EstimateMeshArchiveBytes(const UStaticMesh& Mesh)
+    {
+        uint64 Total = 256;
+        for (const auto& M : Mesh.RenderData.Materials)
+        {
+            Total += 128 + M.Name.size() + M.AlbedoTexturePath.size() +
+                M.MetallicRoughnessTexturePath.size() + M.EmissiveTexturePath.size();
+        }
+        for (const auto& L : Mesh.RenderData.LODs)
+        {
+            Total += sizeof(uint32) * 7;
+            Total += L.Vertices.size() * sizeof(FStaticMeshVertex);
+            Total += L.Indices.size() * sizeof(uint32);
+            Total += L.Sections.size() * sizeof(FStaticMeshSection);
+            Total += L.Meshlets.size() * sizeof(FMeshlet);
+            Total += L.MeshletVertices.size() * sizeof(uint32);
+            Total += L.MeshletTriangles.size() * sizeof(uint8);
+            Total += L.MeshletDrawIndices.size() * sizeof(uint32);
+        }
+        return Total;
+    }
 }
 
-uint64 FAssetArchive::ComputeSourceModelHash(const FString& SourceModelPath)
+uint64 FAssetArchive::ComputeSourceModelHash(const FString& SourceModelPath, FSceneImportProgress* Progress)
 {
-    uint64 Hash = 14695981039346656037ull;
     const std::filesystem::path P(SourceModelPath);
-    if (!HashFileStream64(P, Hash))
+    std::error_code Ec;
+    const uint64 PrimarySize = std::filesystem::file_size(P, Ec);
+    if (Ec)
     {
         return 0;
     }
 
-    // If source is .obj or .gltf, include sibling .mtl / .bin with matching stem when present
+    // Optional sibling .mtl / .bin sidecar
     FString Ext = P.extension().string();
     std::transform(Ext.begin(), Ext.end(), Ext.begin(), [](unsigned char C) { return static_cast<char>(std::tolower(C)); });
+    std::filesystem::path SidecarPath;
+    uint64 SidecarSize = 0;
     if (Ext == ".obj" || Ext == ".gltf")
     {
-        std::filesystem::path SidecarPath = P;
-        SidecarPath.replace_extension(Ext == ".obj" ? ".mtl" : ".bin");
-        if (std::filesystem::exists(SidecarPath))
+        std::filesystem::path Cand = P;
+        Cand.replace_extension(Ext == ".obj" ? ".mtl" : ".bin");
+        if (std::filesystem::exists(Cand, Ec) && !Ec)
         {
-            const char Sep = '|';
-            Hash = HashFNV1a64(&Sep, 1, Hash);
-            HashFileStream64(SidecarPath, Hash);
+            SidecarPath = Cand;
+            SidecarSize = std::filesystem::file_size(Cand, Ec);
+            if (Ec) SidecarSize = 0;
         }
     }
-    return Hash;
+
+    const uint64 TotalBytes = PrimarySize + SidecarSize;
+    const uint64 TotalMB = std::max<uint64>(1u, (TotalBytes + (1024ull * 1024ull - 1)) / (1024ull * 1024ull));
+
+    uint64 CombinedHash = 14695981039346656037ull;
+    if (PrimarySize > HashChunkSize)
+    {
+        const uint32 NumChunks = static_cast<uint32>((PrimarySize + HashChunkSize - 1) / HashChunkSize);
+        TArray<uint64> ChunkHashes(NumChunks, 0);
+        std::atomic<uint64> BytesHashed{ 0 };
+        std::atomic<bool> bAnyReadError{ false };
+
+        FTaskGraph::Get().ParallelFor(NumChunks, [&](uint32 ChunkIdx)
+        {
+            if (Progress && Progress->IsCancelled()) return;
+            const uint64 Offset = static_cast<uint64>(ChunkIdx) * HashChunkSize;
+            const uint64 Len = std::min<uint64>(HashChunkSize, PrimarySize - Offset);
+
+            std::ifstream In(P, std::ios::binary);
+            if (!In.is_open())
+            {
+                bAnyReadError.store(true, std::memory_order_release);
+                return;
+            }
+            In.seekg(static_cast<std::streamoff>(Offset), std::ios::beg);
+            TArray<char> Buf(static_cast<size_t>(Len));
+            if (!In.read(Buf.data(), static_cast<std::streamsize>(Len)))
+            {
+                bAnyReadError.store(true, std::memory_order_release);
+                return;
+            }
+
+            ChunkHashes[ChunkIdx] = HashFNV1a64(Buf.data(), static_cast<size_t>(Len));
+
+            const uint64 DoneBytes = BytesHashed.fetch_add(Len, std::memory_order_relaxed) + Len;
+            if (Progress)
+            {
+                const uint64 DoneMB = std::min(TotalMB, DoneBytes / (1024ull * 1024ull));
+                Progress->UpdateStage(
+                    ESceneImportStage::HashingAndCache,
+                    DoneMB,
+                    TotalMB,
+                    "全量哈希校验 " + FormatMB(DoneBytes) + " / " + FormatMB(TotalBytes));
+            }
+        });
+
+        if ((Progress && Progress->IsCancelled()) || bAnyReadError.load(std::memory_order_acquire))
+        {
+            return 0;
+        }
+
+        // Deterministically fold chunk hashes in chunk index order
+        CombinedHash = HashFNV1a64(&PrimarySize, sizeof(PrimarySize), CombinedHash);
+        CombinedHash = HashFNV1a64(ChunkHashes.data(), ChunkHashes.size() * sizeof(uint64), CombinedHash);
+    }
+    else
+    {
+        if (!HashFileStream64(P, CombinedHash))
+        {
+            return 0;
+        }
+        if (Progress)
+        {
+            Progress->UpdateStage(ESceneImportStage::HashingAndCache, TotalMB, TotalMB, "哈希校验 " + FormatMB(TotalBytes));
+        }
+    }
+
+    if (!SidecarPath.empty())
+    {
+        const char Sep = '|';
+        CombinedHash = HashFNV1a64(&Sep, 1, CombinedHash);
+        HashFileStream64(SidecarPath, CombinedHash);
+    }
+
+    return CombinedHash;
 }
 
 uint64 FAssetArchive::ComputeImportOptionsHash(const FAssetImportOptions& Options)
@@ -143,7 +286,12 @@ FString FAssetArchive::GetModelCachePath(const FString& SourceModelPath, const F
     return BaseDir + "/" + Stem + "_" + Hex + ".uasset";
 }
 
-bool FAssetArchive::SaveStaticMesh(const UStaticMesh& Mesh, const FString& FilePath, uint64 SourceHash, uint64 OptionsHash)
+bool FAssetArchive::SaveStaticMesh(
+    const UStaticMesh& Mesh,
+    const FString& FilePath,
+    uint64 SourceHash,
+    uint64 OptionsHash,
+    FSceneImportProgress* Progress)
 {
     const std::filesystem::path P(FilePath);
     if (P.has_parent_path())
@@ -151,10 +299,18 @@ bool FAssetArchive::SaveStaticMesh(const UStaticMesh& Mesh, const FString& FileP
         std::filesystem::create_directories(P.parent_path());
     }
 
+    const uint64 TotalBytes = EstimateMeshArchiveBytes(Mesh);
+    const uint64 TotalMB = std::max<uint64>(1u, (TotalBytes + (1024ull * 1024ull - 1)) / (1024ull * 1024ull));
+    if (Progress)
+    {
+        Progress->BeginStage(ESceneImportStage::SavingCache, TotalMB, "MB", "写入 .uasset 缓存...");
+    }
+
     std::ofstream Out(P, std::ios::binary | std::ios::trunc);
     if (!Out.is_open())
     {
         UNICORN_LOG(LogAssetCore, Error, "无法写入模型 .uasset 缓存: %s", FilePath.c_str());
+        if (Progress) Progress->FailStage(ESceneImportStage::SavingCache, "无法打开缓存文件写入");
         return false;
     }
 
@@ -185,24 +341,42 @@ bool FAssetArchive::SaveStaticMesh(const UStaticMesh& Mesh, const FString& FileP
     }
 
     // LODs (including per-model Meshlet cluster buffers)
+    uint64 WrittenBytes = 1024;
     const uint32 LodCount = static_cast<uint32>(Mesh.RenderData.LODs.size());
     WritePOD(Out, LodCount);
     for (const auto& L : Mesh.RenderData.LODs)
     {
-        WriteArray(Out, L.Vertices);
-        WriteArray(Out, L.Indices);
-        WriteArray(Out, L.Sections);
-        WriteArray(Out, L.Meshlets);
-        WriteArray(Out, L.MeshletVertices);
-        WriteArray(Out, L.MeshletTriangles);
-        WriteArray(Out, L.MeshletDrawIndices);
+        const bool bOk =
+            WriteArrayChunked(Out, L.Vertices, WrittenBytes, TotalBytes, Progress) &&
+            WriteArrayChunked(Out, L.Indices, WrittenBytes, TotalBytes, Progress) &&
+            WriteArrayChunked(Out, L.Sections, WrittenBytes, TotalBytes, Progress) &&
+            WriteArrayChunked(Out, L.Meshlets, WrittenBytes, TotalBytes, Progress) &&
+            WriteArrayChunked(Out, L.MeshletVertices, WrittenBytes, TotalBytes, Progress) &&
+            WriteArrayChunked(Out, L.MeshletTriangles, WrittenBytes, TotalBytes, Progress) &&
+            WriteArrayChunked(Out, L.MeshletDrawIndices, WrittenBytes, TotalBytes, Progress);
+        if (!bOk)
+        {
+            Out.close();
+            std::error_code RmEc;
+            std::filesystem::remove(P, RmEc);
+            return false;
+        }
     }
 
-    UNICORN_LOG(LogAssetCore, Display, "已保存分模型 .uasset 缓存: %s (Hash=%016llx, Meshlets=%zu)",
+    Out.flush();
+    const bool bGood = Out.good();
+    Out.close();
+    if (bGood && Progress)
+    {
+        Progress->CompleteStage(ESceneImportStage::SavingCache, P.filename().string() + " · " + FormatMB(WrittenBytes));
+    }
+
+    UNICORN_LOG(LogAssetCore, Display, "已保存分模型 .uasset 缓存: %s (Hash=%016llx, 体积=%s, Meshlets=%zu)",
         FilePath.c_str(),
         static_cast<unsigned long long>(SourceHash),
+        FormatMB(WrittenBytes).c_str(),
         LodCount > 0 ? Mesh.RenderData.LODs[0].Meshlets.size() : 0);
-    return Out.good();
+    return bGood;
 }
 
 TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, uint64 ExpectedSourceHash, uint64 ExpectedOptionsHash)
@@ -287,21 +461,30 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadOrCookStaticMesh(
     const FAssetImportOptions& Options,
     const FString& CacheDirOverride)
 {
+    const FString FileName = std::filesystem::path(SourceModelPath).filename().string();
+    std::error_code SizeEc;
+    const uint64 FileSize = std::filesystem::file_size(SourceModelPath, SizeEc);
+    const uint64 TotalMB = SizeEc ? 1u : std::max<uint64>(1u, (FileSize + (1024ull * 1024ull - 1)) / (1024ull * 1024ull));
+
     if (Options.Progress)
     {
-        Options.Progress->SetStage(
-            ESceneImportStage::ImportingGeometry,
-            0.12f,
-            std::filesystem::path(SourceModelPath).filename().string(),
-            0,
-            1);
+        if (!SizeEc)
+        {
+            Options.Progress->SetSourceInfo(FileName + " · " + FormatMB(FileSize));
+        }
+        Options.Progress->BeginStage(ESceneImportStage::HashingAndCache, TotalMB, "MB", FileName + " (全量并行哈希)");
         if (Options.Progress->IsCancelled())
         {
             return nullptr;
         }
     }
 
-    const uint64 SourceHash = ComputeSourceModelHash(SourceModelPath);
+    const uint64 SourceHash = ComputeSourceModelHash(SourceModelPath, Options.Progress);
+    if (Options.Progress && Options.Progress->IsCancelled())
+    {
+        return nullptr;
+    }
+
     const uint64 OptionsHash = ComputeImportOptionsHash(Options);
     const FString CachePath = GetModelCachePath(SourceModelPath, CacheDirOverride);
 
@@ -311,15 +494,24 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadOrCookStaticMesh(
         {
             if (Options.Progress)
             {
-                Options.Progress->SetStage(
-                    ESceneImportStage::ProcessingMeshlets,
-                    0.65f,
-                    Cached->Name + " (.uasset)",
-                    1,
-                    1);
+                std::error_code CacheEc;
+                const uint64 CacheSize = std::filesystem::file_size(CachePath, CacheEc);
+                Options.Progress->CompleteStage(
+                    ESceneImportStage::HashingAndCache,
+                    CacheEc ? "命中 .uasset 缓存" : ("命中缓存 · " + FormatMB(CacheSize)));
+                Options.Progress->SkipStage(ESceneImportStage::ParsingGeometry, "缓存命中，已跳过");
+                Options.Progress->SkipStage(ESceneImportStage::BuildingGeometry, "缓存命中，已跳过");
+                Options.Progress->SkipStage(ESceneImportStage::OptimizingMeshlets, "缓存命中，已跳过");
+                Options.Progress->SkipStage(ESceneImportStage::GeneratingLODs, "缓存命中，已跳过");
+                Options.Progress->SkipStage(ESceneImportStage::SavingCache, "缓存命中，已跳过");
             }
             return Cached;
         }
+    }
+
+    if (Options.Progress)
+    {
+        Options.Progress->CompleteStage(ESceneImportStage::HashingAndCache, "未命中缓存，开始导入");
     }
 
     FAssimpImporter Importer;
@@ -330,7 +522,11 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadOrCookStaticMesh(
     }
     if (Imported && Imported->IsValid() && SourceHash != 0)
     {
-        SaveStaticMesh(*Imported, CachePath, SourceHash, OptionsHash);
+        SaveStaticMesh(*Imported, CachePath, SourceHash, OptionsHash, Options.Progress);
+    }
+    else if (Options.Progress && Imported && Imported->IsValid())
+    {
+        Options.Progress->SkipStage(ESceneImportStage::SavingCache, "跳过缓存写入");
     }
     return Imported;
 }

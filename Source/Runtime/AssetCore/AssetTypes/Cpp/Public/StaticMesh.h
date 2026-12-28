@@ -88,7 +88,30 @@ public:
 
     bool IsValid() const { return !RenderData.LODs.empty() && !RenderData.LODs[0].Vertices.empty(); }
     void DecodeTexturesCPU(struct FSceneImportProgress* Progress = nullptr);
+    void BeginGPUUpload(class FDynamicRHI& RHI, struct FSceneImportProgress* Progress = nullptr);
+    bool StepGPUUpload(class FDynamicRHI& RHI, double BudgetMs, struct FSceneImportProgress* Progress = nullptr);
     void UploadToGPU(class FDynamicRHI& RHI, struct FSceneImportProgress* Progress = nullptr);
+
+private:
+    struct FGPUUploadJob
+    {
+        FString Key;
+        FString Path;
+        bool bSRGB = true;
+    };
+
+    struct FGPUUploadState
+    {
+        bool bActive = false;
+        TArray<FGPUUploadJob> UniqueJobs;
+        size_t NextJobIdx = 0;
+        TMap<FString, FRHITextureRef> TexCache;
+        uint32 LoadedAlbedo = 0;
+        uint32 LoadedMR = 0;
+        uint32 LoadedEmissive = 0;
+    };
+
+    FGPUUploadState GPUUploadState;
 };
 
 class UTexture2D

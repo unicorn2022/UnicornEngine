@@ -102,5 +102,6 @@ public:
     void Draw(FSceneImportProgress* Progress, float ElapsedSeconds);
 
 private:
-    float SmoothedProgress = 0.0f;
+    float SmoothedOverall = 0.0f;
+    TArray<float> SmoothedStages;
 };
