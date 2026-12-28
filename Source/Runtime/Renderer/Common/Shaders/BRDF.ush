@@ -101,7 +101,12 @@ float3 EvaluateDirectPBR(
     float G = GeometrySmith(NdotV, NdotL, max(Roughness, 0.05));
     float3 F = FresnelSchlick(HdotV, F0);
 
-    float3 Specular = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    // Kulla-Conty / Turquin multi-scattering microfacet energy compensation
+    float3 EnvSingle = EnvBRDFApprox(float3(1.0, 1.0, 1.0), max(Roughness, 0.05), NdotV);
+    float Ems = clamp(EnvSingle.x, 0.05, 1.0);
+    float3 EnergyCompensation = 1.0 + F0 * (1.0 / Ems - 1.0);
+
+    float3 Specular = ((D * G * F) / max(4.0 * NdotV * NdotL, 1e-4)) * EnergyCompensation;
     float3 KD = (1.0 - F) * (1.0 - Metallic);
     float3 Diffuse = KD * BaseColor / PI;
 

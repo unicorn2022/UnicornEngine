@@ -19,10 +19,26 @@ struct FRDGBufferHandle
     bool operator==(const FRDGBufferHandle& Other) const = default;
 };
 
+struct FRDGTextureSubresourceRange
+{
+    uint32 BaseMipLevel = 0;
+    uint32 MipLevelCount = UINT32_MAX;
+    uint32 BaseArrayLayer = 0;
+    uint32 ArrayLayerCount = UINT32_MAX;
+
+    bool IsWholeResource() const
+    {
+        return BaseMipLevel == 0 && MipLevelCount == UINT32_MAX &&
+               BaseArrayLayer == 0 && ArrayLayerCount == UINT32_MAX;
+    }
+    bool operator==(const FRDGTextureSubresourceRange& Other) const = default;
+};
+
 struct FRDGTextureUsage
 {
     FRDGTextureHandle Texture;
     ERHIAccess Access = ERHIAccess::Unknown;
+    FRDGTextureSubresourceRange SubresourceRange{};
 };
 
 struct FRDGBufferUsage
@@ -38,11 +54,14 @@ class FRDGTexturePool
 public:
     FRHITextureRef Acquire(const FRHITextureDesc& Desc, ERHIAccess* OutLastAccess = nullptr);
     void Release(const FRHITextureRef& Texture, ERHIAccess CurrentAccess = ERHIAccess::Unknown);
+    void BeginFrame(uint64 FrameNumber);
+    uint32 SweepExpired(uint64 MaxUnusedFrames = 120);
     void ResetAll();
 
     uint64 GetTransientPeakBytes() const { return TransientPeakBytes; }
     uint32 GetReusedAllocationCount() const { return ReusedCount; }
     uint32 GetTotalCreatedCount() const { return CreatedCount; }
+    uint32 GetEntryCount() const { return static_cast<uint32>(Entries.size()); }
 
     static uint64 EstimateTextureBytes(const FRHITextureDesc& Desc);
 
@@ -52,10 +71,12 @@ private:
         FRHITextureRef Texture;
         uint64 Bytes = 0;
         ERHIAccess LastAccess = ERHIAccess::Unknown;
+        uint64 LastUsedFrame = 0;
         bool bInUse = false;
     };
 
     TArray<FPoolEntry> Entries;
+    uint64 CurrentFrame = 0;
     uint64 CurrentInUseBytes = 0;
     uint64 TransientPeakBytes = 0;
     uint32 ReusedCount = 0;
@@ -68,9 +89,12 @@ class FRDGBufferPool
 public:
     FRHIBufferRef Acquire(const FRHIBufferDesc& Desc, ERHIAccess* OutLastAccess = nullptr);
     void Release(const FRHIBufferRef& Buffer, ERHIAccess CurrentAccess = ERHIAccess::Unknown);
+    void BeginFrame(uint64 FrameNumber);
+    uint32 SweepExpired(uint64 MaxUnusedFrames = 120);
     void ResetAll();
 
     uint64 GetTransientPeakBytes() const { return TransientPeakBytes; }
+    uint32 GetEntryCount() const { return static_cast<uint32>(Entries.size()); }
 
 private:
     struct FPoolEntry
@@ -79,10 +103,12 @@ private:
         uint64 Bytes = 0;
         EBufferUsageFlags Usage = EBufferUsageFlags::None;
         ERHIAccess LastAccess = ERHIAccess::Unknown;
+        uint64 LastUsedFrame = 0;
         bool bInUse = false;
     };
 
     TArray<FPoolEntry> Entries;
+    uint64 CurrentFrame = 0;
     uint64 CurrentInUseBytes = 0;
     uint64 TransientPeakBytes = 0;
 };
@@ -172,11 +198,23 @@ public:
     uint32 GetCulledPassCount() const { return CulledPassCount; }
     uint32 GetExecutedPassCount() const { return ExecutedPassCount; }
     uint64 GetPeakTransientBytes() const { return ActivePool ? ActivePool->GetTransientPeakBytes() : 0; }
+    uint64 GetAliasedSavedBytes() const { return AliasedSavedBytes; }
+    uint32 GetEmittedBarrierCount() const { return EmittedBarrierCount; }
+    const TArray<uint32>& GetExecutionOrder() const { return ExecutionOrder; }
+    static void SetAliasingEnabled(bool bEnable) { bEnableAliasing = bEnable; }
+    static bool IsAliasingEnabled() { return bEnableAliasing; }
     bool WasPassCulled(const FString& PassName) const;
     bool DoesPassDependOn(const FString& PassName, const FString& DependencyName) const;
     FRDGCompiledGraphSnapshot CaptureCompiledGraph(uint64 FrameIndex = 0) const;
 
 private:
+    struct FSubresourceKey
+    {
+        uint32 Mip = 0;
+        uint32 Layer = 0;
+        bool operator==(const FSubresourceKey& Other) const = default;
+    };
+
     struct FTextureRecord
     {
         FString Name;
@@ -185,6 +223,8 @@ private:
         ERHIAccess InitialAccess = ERHIAccess::Unknown;
         ERHIAccess CurrentAccess = ERHIAccess::Unknown;
         ERHIAccess ExtractFinalAccess = ERHIAccess::Unknown;
+        bool bUseSubresourceStates = false;
+        TArray<std::pair<FSubresourceKey, ERHIAccess>> SubresourceStates;
         bool bExternal = false;
         bool bExtract = false;
         int32 FirstPass = INT32_MAX;
@@ -231,8 +271,12 @@ private:
     FRDGTexturePool OwnedPool;
     FRDGTexturePool* ActivePool = nullptr;
     FRDGBufferPool BufferPool;
+    TArray<uint32> ExecutionOrder;
     bool bEnableTimestamps = true;
     bool bCompiled = false;
     uint32 CulledPassCount = 0;
     uint32 ExecutedPassCount = 0;
+    uint32 EmittedBarrierCount = 0;
+    uint64 AliasedSavedBytes = 0;
+    inline static bool bEnableAliasing = true;
 };

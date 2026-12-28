@@ -34,6 +34,11 @@ void FRenderCommandFence::Signal()
     Cv.notify_all();
 }
 
+FRenderThread::FRenderThread()
+    : WriteArena(&Arenas[0]), ReadArena(&Arenas[1])
+{
+}
+
 FRenderThread& FRenderThread::Get()
 {
     static FRenderThread Instance;
@@ -74,21 +79,6 @@ void FRenderThread::Stop()
     bRunning.store(false, std::memory_order_release);
 }
 
-void FRenderThread::EnqueueCommand(const char* Name, FRenderCommandFunc Func)
-{
-    if (!bRunning.load(std::memory_order_acquire))
-    {
-        FRHICommandListImmediate Imm;
-        Func(Imm);
-        return;
-    }
-    {
-        std::lock_guard Lock(Mutex);
-        CommandQueue.push({ Name, std::move(Func) });
-    }
-    Cv.notify_one();
-}
-
 void FRenderThread::Flush()
 {
     if (!bRunning.load(std::memory_order_acquire))
@@ -105,41 +95,45 @@ void FRenderThread::ThreadMain()
     SetCurrentThreadName("RenderThread");
     const uint32 IdHash = static_cast<uint32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
     ThreadIdHash.store(IdHash, std::memory_order_release);
-    UNICORN_LOG(LogRenderCore, Display, "RenderThread 已启动 (ThreadIdHash=%u)", IdHash);
+    UNICORN_LOG(LogRenderCore, Display, "RenderThread 已启动 (Linear Arena 双缓冲, ThreadIdHash=%u)", IdHash);
 
     FRHICommandListImmediate RHICmdList;
 
     while (true)
     {
-        FQueuedCommand Cmd;
         {
             std::unique_lock Lock(Mutex);
             Cv.wait(Lock, [this]() {
-                return bStopping.load(std::memory_order_acquire) || !CommandQueue.empty();
+                return bStopping.load(std::memory_order_acquire) || !WriteArena->IsEmpty();
             });
-            if (bStopping.load(std::memory_order_acquire) && CommandQueue.empty())
+            if (bStopping.load(std::memory_order_acquire) && WriteArena->IsEmpty())
             {
                 break;
             }
-            Cmd = std::move(CommandQueue.front());
-            CommandQueue.pop();
+            // Swap write/read Linear Arenas under minimal pointer-swap lock
+            std::swap(WriteArena, ReadArena);
         }
 
-        if (Cmd.Func)
-        {
-            Cmd.Func(RHICmdList);
-        }
+        ReadArena->ExecuteAndReset(RHICmdList);
     }
 
     UNICORN_LOG(LogRenderCore, Display, "RenderThread 已安全退出");
 }
 
+FFrameEndSync::FFrameEndSync(uint32 InMaxFramesInFlight)
+    : MaxFramesInFlight(std::max(1u, InMaxFramesInFlight))
+{
+    FenceRing.resize(MaxFramesInFlight);
+}
+
 void FFrameEndSync::Sync()
 {
-    if (PrevFrameFence)
+    const size_t Slot = static_cast<size_t>(FrameCursor % MaxFramesInFlight);
+    if (FenceRing[Slot])
     {
-        PrevFrameFence->Wait();
+        FenceRing[Slot]->Wait();
     }
-    PrevFrameFence = std::make_shared<FRenderCommandFence>();
-    PrevFrameFence->BeginFence();
+    FenceRing[Slot] = std::make_shared<FRenderCommandFence>();
+    FenceRing[Slot]->BeginFence();
+    ++FrameCursor;
 }

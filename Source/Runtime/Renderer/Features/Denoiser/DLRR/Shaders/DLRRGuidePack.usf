@@ -1,0 +1,76 @@
+// ============================================================================
+// NVIDIA DLRR (DLSS-RR) Physical Guide Buffer Pack Compute Shader
+// Unpacks G-Buffer into DiffuseAlbedo, SpecularAlbedo (EnvBRDFApprox), and
+// World-Space Normal + Roughness for neural ray reconstruction.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/Engine/Common/BRDF.ush"
+
+struct FDLRRGuidePackPC
+{
+    uint GBufferATexIdx;
+    uint GBufferBTexIdx;
+    uint DepthTexIdx;
+    uint OutDiffAlbedoIdx;
+    uint OutSpecAlbedoIdx;
+    uint OutNormalRoughIdx;
+    uint Width;
+    uint Height;
+    float4x4 InvViewProj;
+    float3 CameraPos;
+    float Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FDLRRGuidePackPC> PC;
+
+float3 DecodeOctNormal(float2 E)
+{
+    float2 F = E * 2.0 - 1.0;
+    float3 N = float3(F.x, F.y, 1.0 - abs(F.x) - abs(F.y));
+    float T = saturate(-N.z);
+    N.x += (N.x >= 0.0) ? -T : T;
+    N.y += (N.y >= 0.0) ? -T : T;
+    return normalize(N);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.Width || DTid.y >= PC.Height)
+    {
+        return;
+    }
+
+    Texture2D GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferATexIdx)];
+    Texture2D GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBTexIdx)];
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthTexIdx)];
+
+    RWTexture2D<float4> OutDiff = BindlessStorageTextures[NonUniformResourceIndex(PC.OutDiffAlbedoIdx)];
+    RWTexture2D<float4> OutSpec = BindlessStorageTextures[NonUniformResourceIndex(PC.OutSpecAlbedoIdx)];
+    RWTexture2D<float4> OutNR   = BindlessStorageTextures[NonUniformResourceIndex(PC.OutNormalRoughIdx)];
+
+    float4 A = GBA.Load(int3(DTid.xy, 0));
+    float4 B = GBB.Load(int3(DTid.xy, 0));
+    float D  = DepthTex.Load(int3(DTid.xy, 0)).r;
+
+    float3 BaseColor = A.rgb;
+    float Metallic   = saturate(A.a);
+    float3 N         = DecodeOctNormal(B.rg);
+    float Roughness  = max(B.b, 0.04);
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(PC.Width, PC.Height);
+    float2 NDC = float2(UV.x * 2.0 - 1.0, 1.0 - UV.y * 2.0);
+    float4 WorldH = mul(PC.InvViewProj, float4(NDC, D, 1.0));
+    float3 WorldPos = WorldH.xyz / max(WorldH.w, 1e-6);
+    float3 V = normalize(PC.CameraPos - WorldPos);
+    float NdotV = saturate(dot(N, V));
+
+    float3 DiffAlbedo = BaseColor * (1.0 - Metallic);
+    float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+    float3 SpecAlbedo = EnvBRDFApprox(F0, Roughness, max(NdotV, 1e-4));
+
+    OutDiff[DTid.xy] = float4(DiffAlbedo, 1.0);
+    OutSpec[DTid.xy] = float4(SpecAlbedo, 1.0);
+    OutNR[DTid.xy]   = float4(N, Roughness);
+}

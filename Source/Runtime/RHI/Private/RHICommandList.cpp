@@ -100,6 +100,10 @@ void FRHICommandList::SubmitBarrierBatch(const FRHIBarrierBatch& Batch)
         TexEntries[i].Texture = CurrentPacket->KeepAlive(Batch.TextureBarriers[i].Texture);
         TexEntries[i].Before = Batch.TextureBarriers[i].Before;
         TexEntries[i].After = Batch.TextureBarriers[i].After;
+        TexEntries[i].BaseMipLevel = Batch.TextureBarriers[i].BaseMipLevel;
+        TexEntries[i].MipLevelCount = Batch.TextureBarriers[i].MipLevelCount;
+        TexEntries[i].BaseArrayLayer = Batch.TextureBarriers[i].BaseArrayLayer;
+        TexEntries[i].ArrayLayerCount = Batch.TextureBarriers[i].ArrayLayerCount;
     }
 
     auto* BufEntries = reinterpret_cast<FRHICmdBufBarrierEntry*>(TexEntries + TexCount);

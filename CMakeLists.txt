@@ -21,6 +21,8 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 option(UNICORN_BUILD_TESTS "Build UnicornEngine unit tests" ON)
 option(UNICORN_ENABLE_VALIDATION "Enable Vulkan validation layers" ON)
+option(UNICORN_ENABLE_DLSS "Enable NVIDIA DLSS-SR and DLSS-RR (DLRR)" OFF)
+set(UNICORN_NGX_SDK_DIR "" CACHE PATH "Path to NVIDIA NGX SDK (optional)")
 
 if(MSVC)
     add_compile_options(/MP)
@@ -30,6 +32,7 @@ endif()
 add_compile_definitions(
     UNICORN_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     UNICORN_ENABLE_VALIDATION=$<IF:$<BOOL:${UNICORN_ENABLE_VALIDATION}>,1,0>
+    UNICORN_ENABLE_DLSS=$<IF:$<BOOL:${UNICORN_ENABLE_DLSS}>,1,0>
 )
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")

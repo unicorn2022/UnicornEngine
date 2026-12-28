@@ -1373,13 +1373,17 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                 FRDGStats RDGStats{};
                 RDGStats.ActivePasses = Builder.GetExecutedPassCount();
                 RDGStats.CulledPasses = Builder.GetCulledPassCount();
+                RDGStats.AliasedSavedBytes = Builder.GetAliasedSavedBytes();
                 CompileSpan.SetRDGStats(RDGStats);
             }
 
             {
                 UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "命令录制");
                 RHICmdList.BeginFrame(FrameIndex);
+                auto& Pool = TransientPools[FrameIndex % GMaxFramesInFlight];
+                Pool.BeginFrame(FrameIndex);
                 Builder.Execute(RHICmdList);
+                Pool.SweepExpired(120);
                 LastCulledPasses = Builder.GetCulledPassCount();
                 LastExecutedPasses = Builder.GetExecutedPassCount();
             }

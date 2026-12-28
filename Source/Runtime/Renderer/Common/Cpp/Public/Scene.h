@@ -205,6 +205,11 @@ struct FVegetationClusterData
 struct FSceneView
 {
     FIntPoint ViewportSize{ 1280, 720 };
+    FIntPoint RenderSize{ 1280, 720 };
+    FIntPoint DisplaySize{ 1280, 720 };
+    float MipLodBias = 0.0f;
+    uint32 HaltonPhaseCount = 16;
+    bool bResetTemporalHistory = false;
     FVector CameraPosition = FVector(-480.0f, 0.0f, 220.0f);
     FMatrix ViewMatrix = FMatrix::Identity();
     FMatrix ProjMatrix = FMatrix::Identity();

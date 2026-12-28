@@ -1,6 +1,8 @@
 #include "RDGBuilder.h"
 #include "DynamicRHI.h"
 
+#include <queue>
+
 DEFINE_LOG_CATEGORY(LogRDG);
 
 uint64 FRDGTexturePool::EstimateTextureBytes(const FRHITextureDesc& Desc)
@@ -29,6 +31,7 @@ FRHITextureRef FRDGTexturePool::Acquire(const FRHITextureDesc& Desc, ERHIAccess*
                 ED.Format == Desc.Format && ED.Usage == Desc.Usage && ED.MipLevels == Desc.MipLevels)
             {
                 E.bInUse = true;
+                E.LastUsedFrame = CurrentFrame;
                 CurrentInUseBytes += E.Bytes;
                 TransientPeakBytes = std::max(TransientPeakBytes, CurrentInUseBytes);
                 ++ReusedCount;
@@ -53,7 +56,7 @@ FRHITextureRef FRDGTexturePool::Acquire(const FRHITextureDesc& Desc, ERHIAccess*
 
     FRHITextureRef NewTex = GDynamicRHI->CreateTexture2D(Desc);
     const uint64 Bytes = EstimateTextureBytes(Desc);
-    Entries.push_back({ NewTex, Bytes, ERHIAccess::Unknown, true });
+    Entries.push_back({ NewTex, Bytes, ERHIAccess::Unknown, CurrentFrame, true });
     CurrentInUseBytes += Bytes;
     TransientPeakBytes = std::max(TransientPeakBytes, CurrentInUseBytes);
     ++CreatedCount;
@@ -72,10 +75,33 @@ void FRDGTexturePool::Release(const FRHITextureRef& Texture, ERHIAccess CurrentA
         {
             E.bInUse = false;
             E.LastAccess = CurrentAccess;
+            E.LastUsedFrame = CurrentFrame;
             CurrentInUseBytes = (CurrentInUseBytes >= E.Bytes) ? (CurrentInUseBytes - E.Bytes) : 0;
             return;
         }
     }
+}
+
+void FRDGTexturePool::BeginFrame(uint64 FrameNumber)
+{
+    CurrentFrame = FrameNumber;
+}
+
+uint32 FRDGTexturePool::SweepExpired(uint64 MaxUnusedFrames)
+{
+    uint32 Removed = 0;
+    Entries.erase(
+        std::remove_if(Entries.begin(), Entries.end(), [&](const FPoolEntry& E)
+        {
+            if (!E.bInUse && CurrentFrame > E.LastUsedFrame + MaxUnusedFrames)
+            {
+                ++Removed;
+                return true;
+            }
+            return false;
+        }),
+        Entries.end());
+    return Removed;
 }
 
 void FRDGTexturePool::ResetAll()
@@ -97,6 +123,7 @@ FRHIBufferRef FRDGBufferPool::Acquire(const FRHIBufferDesc& Desc, ERHIAccess* Ou
         if (!E.bInUse && E.Buffer && E.Bytes == Desc.SizeBytes && E.Usage == Desc.Usage)
         {
             E.bInUse = true;
+            E.LastUsedFrame = CurrentFrame;
             CurrentInUseBytes += E.Bytes;
             TransientPeakBytes = std::max(TransientPeakBytes, CurrentInUseBytes);
             if (OutLastAccess)
@@ -118,7 +145,7 @@ FRHIBufferRef FRDGBufferPool::Acquire(const FRHIBufferDesc& Desc, ERHIAccess* Ou
     }
 
     FRHIBufferRef NewBuf = GDynamicRHI->CreateBuffer(Desc);
-    Entries.push_back({ NewBuf, Desc.SizeBytes, Desc.Usage, ERHIAccess::Unknown, true });
+    Entries.push_back({ NewBuf, Desc.SizeBytes, Desc.Usage, ERHIAccess::Unknown, CurrentFrame, true });
     CurrentInUseBytes += Desc.SizeBytes;
     TransientPeakBytes = std::max(TransientPeakBytes, CurrentInUseBytes);
     return NewBuf;
@@ -136,10 +163,33 @@ void FRDGBufferPool::Release(const FRHIBufferRef& Buffer, ERHIAccess CurrentAcce
         {
             E.bInUse = false;
             E.LastAccess = CurrentAccess;
+            E.LastUsedFrame = CurrentFrame;
             CurrentInUseBytes = (CurrentInUseBytes >= E.Bytes) ? (CurrentInUseBytes - E.Bytes) : 0;
             return;
         }
     }
+}
+
+void FRDGBufferPool::BeginFrame(uint64 FrameNumber)
+{
+    CurrentFrame = FrameNumber;
+}
+
+uint32 FRDGBufferPool::SweepExpired(uint64 MaxUnusedFrames)
+{
+    uint32 Removed = 0;
+    Entries.erase(
+        std::remove_if(Entries.begin(), Entries.end(), [&](const FPoolEntry& E)
+        {
+            if (!E.bInUse && CurrentFrame > E.LastUsedFrame + MaxUnusedFrames)
+            {
+                ++Removed;
+                return true;
+            }
+            return false;
+        }),
+        Entries.end());
+    return Removed;
 }
 
 void FRDGBufferPool::ResetAll()
@@ -423,39 +473,151 @@ void FRDGBuilder::Compile()
         if (Passes[i].bCulled)
         {
             ++CulledPassCount;
-            continue;
         }
+    }
+
+    // Deterministic Kahn topological sort over live passes (min-heap keyed by original PassIndex)
+    const uint32 NumPasses = static_cast<uint32>(Passes.size());
+    TArray<uint32> InDegree(NumPasses, 0);
+    TArray<TArray<uint32>> Adj(NumPasses);
+    for (uint32 i = 0; i < NumPasses; ++i)
+    {
+        if (Passes[i].bCulled) continue;
+        for (uint32 Dep : Passes[i].DependsOnPasses)
+        {
+            if (Dep < NumPasses && !Passes[Dep].bCulled && Dep != i)
+            {
+                Adj[Dep].push_back(i);
+                ++InDegree[i];
+            }
+        }
+    }
+
+    std::priority_queue<uint32, std::vector<uint32>, std::greater<uint32>> Ready;
+    for (uint32 i = 0; i < NumPasses; ++i)
+    {
+        if (!Passes[i].bCulled && InDegree[i] == 0)
+        {
+            Ready.push(i);
+        }
+    }
+
+    ExecutionOrder.clear();
+    ExecutionOrder.reserve(NumPasses - CulledPassCount);
+    while (!Ready.empty())
+    {
+        const uint32 U = Ready.top();
+        Ready.pop();
+        ExecutionOrder.push_back(U);
+        for (uint32 V : Adj[U])
+        {
+            if (--InDegree[V] == 0)
+            {
+                Ready.push(V);
+            }
+        }
+    }
+    // Fallback append any remaining live passes in case of a synthetic dependency cycle
+    if (ExecutionOrder.size() < NumPasses - CulledPassCount)
+    {
+        for (uint32 i = 0; i < NumPasses; ++i)
+        {
+            if (!Passes[i].bCulled &&
+                std::find(ExecutionOrder.begin(), ExecutionOrder.end(), i) == ExecutionOrder.end())
+            {
+                ExecutionOrder.push_back(i);
+            }
+        }
+    }
+
+    // Reset lifetimes and compute [FirstPass, LastPass] in topological execution index space
+    for (auto& T : Textures) { T.bLive = false; T.FirstPass = INT32_MAX; T.LastPass = -1; T.bUseSubresourceStates = false; T.SubresourceStates.clear(); }
+    for (auto& B : Buffers)  { B.bLive = false; B.FirstPass = INT32_MAX; B.LastPass = -1; }
+
+    for (uint32 OrderIdx = 0; OrderIdx < ExecutionOrder.size(); ++OrderIdx)
+    {
+        const uint32 i = ExecutionOrder[OrderIdx];
         for (const auto& R : Passes[i].Reads)
         {
             if (!R.Texture.IsValid()) continue;
             auto& T = Textures[R.Texture.Index];
             T.bLive = true;
-            T.FirstPass = std::min(T.FirstPass, static_cast<int32>(i));
-            T.LastPass = std::max(T.LastPass, static_cast<int32>(i));
+            T.FirstPass = std::min(T.FirstPass, static_cast<int32>(OrderIdx));
+            T.LastPass = std::max(T.LastPass, static_cast<int32>(OrderIdx));
+            if (!R.SubresourceRange.IsWholeResource()) T.bUseSubresourceStates = true;
         }
         for (const auto& W : Passes[i].Writes)
         {
             if (!W.Texture.IsValid()) continue;
             auto& T = Textures[W.Texture.Index];
             T.bLive = true;
-            T.FirstPass = std::min(T.FirstPass, static_cast<int32>(i));
-            T.LastPass = std::max(T.LastPass, static_cast<int32>(i));
+            T.FirstPass = std::min(T.FirstPass, static_cast<int32>(OrderIdx));
+            T.LastPass = std::max(T.LastPass, static_cast<int32>(OrderIdx));
+            if (!W.SubresourceRange.IsWholeResource()) T.bUseSubresourceStates = true;
         }
         for (const auto& R : Passes[i].BufferReads)
         {
             if (!R.Buffer.IsValid()) continue;
             auto& B = Buffers[R.Buffer.Index];
             B.bLive = true;
-            B.FirstPass = std::min(B.FirstPass, static_cast<int32>(i));
-            B.LastPass = std::max(B.LastPass, static_cast<int32>(i));
+            B.FirstPass = std::min(B.FirstPass, static_cast<int32>(OrderIdx));
+            B.LastPass = std::max(B.LastPass, static_cast<int32>(OrderIdx));
         }
         for (const auto& W : Passes[i].BufferWrites)
         {
             if (!W.Buffer.IsValid()) continue;
             auto& B = Buffers[W.Buffer.Index];
             B.bLive = true;
-            B.FirstPass = std::min(B.FirstPass, static_cast<int32>(i));
-            B.LastPass = std::max(B.LastPass, static_cast<int32>(i));
+            B.FirstPass = std::min(B.FirstPass, static_cast<int32>(OrderIdx));
+            B.LastPass = std::max(B.LastPass, static_cast<int32>(OrderIdx));
+        }
+    }
+
+    // Transient memory aliasing planner (greedy First-Fit interval coloring over non-overlapping lifetimes)
+    AliasedSavedBytes = 0;
+    if (bEnableAliasing)
+    {
+        struct FInterval { uint64 Bytes; int32 First; int32 Last; };
+        TArray<FInterval> Transient;
+        uint64 TotalUnaliased = 0;
+        for (const auto& T : Textures)
+        {
+            if (T.bLive && !T.bExternal && !T.bExtract && T.LastPass >= T.FirstPass)
+            {
+                const uint64 Bytes = FRDGTexturePool::EstimateTextureBytes(T.Desc);
+                TotalUnaliased += Bytes;
+                Transient.push_back({ Bytes, T.FirstPass, T.LastPass });
+            }
+        }
+        std::sort(Transient.begin(), Transient.end(), [](const FInterval& A, const FInterval& B)
+        {
+            return (A.First != B.First) ? (A.First < B.First) : (A.Bytes > B.Bytes);
+        });
+        struct FSlot { uint64 Capacity; int32 FreeAfter; };
+        TArray<FSlot> Slots;
+        for (const auto& Iv : Transient)
+        {
+            bool bPlaced = false;
+            for (auto& S : Slots)
+            {
+                if (Iv.First > S.FreeAfter)
+                {
+                    S.Capacity = std::max(S.Capacity, Iv.Bytes);
+                    S.FreeAfter = Iv.Last;
+                    bPlaced = true;
+                    break;
+                }
+            }
+            if (!bPlaced)
+            {
+                Slots.push_back({ Iv.Bytes, Iv.Last });
+            }
+        }
+        uint64 TotalAliased = 0;
+        for (const auto& S : Slots) TotalAliased += S.Capacity;
+        if (TotalUnaliased > TotalAliased)
+        {
+            AliasedSavedBytes = TotalUnaliased - TotalAliased;
         }
     }
 
@@ -470,20 +632,22 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
     }
 
     ExecutedPassCount = 0;
+    EmittedBarrierCount = 0;
     AcquiredThisFrame.clear();
 
-    for (uint32 i = 0; i < Passes.size(); ++i)
+    for (uint32 OrderIdx = 0; OrderIdx < ExecutionOrder.size(); ++OrderIdx)
     {
+        const uint32 i = ExecutionOrder[OrderIdx];
         auto& Pass = Passes[i];
         if (Pass.bCulled)
         {
             continue;
         }
 
-        // Acquire transient textures & buffers whose lifetime begins at pass i
+        // Acquire transient textures & buffers whose lifetime begins at OrderIdx
         for (auto& Tex : Textures)
         {
-            if (Tex.bLive && !Tex.bExternal && !Tex.PhysicalTexture && Tex.FirstPass == static_cast<int32>(i))
+            if (Tex.bLive && !Tex.bExternal && !Tex.PhysicalTexture && Tex.FirstPass == static_cast<int32>(OrderIdx))
             {
                 ERHIAccess PoolLastAccess = ERHIAccess::Unknown;
                 Tex.PhysicalTexture = ActivePool->Acquire(Tex.Desc, &PoolLastAccess);
@@ -496,7 +660,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
         }
         for (auto& Buf : Buffers)
         {
-            if (Buf.bLive && !Buf.bExternal && !Buf.PhysicalBuffer && Buf.FirstPass == static_cast<int32>(i))
+            if (Buf.bLive && !Buf.bExternal && !Buf.PhysicalBuffer && Buf.FirstPass == static_cast<int32>(OrderIdx))
             {
                 ERHIAccess PoolLastAccess = ERHIAccess::Unknown;
                 Buf.PhysicalBuffer = BufferPool.Acquire(Buf.Desc, &PoolLastAccess);
@@ -512,13 +676,46 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
         auto QueueTexTransition = [&](const FRDGTextureUsage& U)
         {
             if (!U.Texture.IsValid()) return;
-            if (std::find(SeenTex.begin(), SeenTex.end(), U.Texture.Index) != SeenTex.end()) return;
             auto& Tex = Textures[U.Texture.Index];
-            if (Tex.PhysicalTexture && NeedsBarrier(Tex.CurrentAccess, U.Access))
+            if (!Tex.PhysicalTexture) return;
+
+            if (!U.SubresourceRange.IsWholeResource() || Tex.bUseSubresourceStates)
+            {
+                const uint32 MipCount = (U.SubresourceRange.MipLevelCount == UINT32_MAX)
+                    ? ((Tex.Desc.MipLevels > U.SubresourceRange.BaseMipLevel) ? (Tex.Desc.MipLevels - U.SubresourceRange.BaseMipLevel) : 1u)
+                    : U.SubresourceRange.MipLevelCount;
+                const uint32 LayerCount = (U.SubresourceRange.ArrayLayerCount == UINT32_MAX) ? 1u : U.SubresourceRange.ArrayLayerCount;
+
+                for (uint32 l = 0; l < LayerCount; ++l)
+                {
+                    for (uint32 m = 0; m < MipCount; ++m)
+                    {
+                        const FSubresourceKey Key{ U.SubresourceRange.BaseMipLevel + m, U.SubresourceRange.BaseArrayLayer + l };
+                        ERHIAccess* Found = nullptr;
+                        for (auto& Pair : Tex.SubresourceStates)
+                        {
+                            if (Pair.first == Key) { Found = &Pair.second; break; }
+                        }
+                        const ERHIAccess Prev = Found ? *Found : Tex.CurrentAccess;
+                        if (NeedsBarrier(Prev, U.Access))
+                        {
+                            Batch.TextureBarriers.push_back({ Tex.PhysicalTexture, Prev, U.Access, Key.Mip, 1u, Key.Layer, 1u });
+                            ++EmittedBarrierCount;
+                        }
+                        if (Found) *Found = U.Access;
+                        else Tex.SubresourceStates.push_back({ Key, U.Access });
+                    }
+                }
+                return;
+            }
+
+            if (std::find(SeenTex.begin(), SeenTex.end(), U.Texture.Index) != SeenTex.end()) return;
+            if (NeedsBarrier(Tex.CurrentAccess, U.Access))
             {
                 Batch.TextureBarriers.push_back({ Tex.PhysicalTexture, Tex.CurrentAccess, U.Access });
                 Tex.CurrentAccess = U.Access;
                 SeenTex.push_back(U.Texture.Index);
+                ++EmittedBarrierCount;
             }
         };
 
@@ -532,6 +729,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
                 Batch.BufferBarriers.push_back({ Buf.PhysicalBuffer, Buf.CurrentAccess, U.Access });
                 Buf.CurrentAccess = U.Access;
                 SeenBuf.push_back(U.Buffer.Index);
+                ++EmittedBarrierCount;
             }
         };
 
@@ -567,17 +765,17 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
 
         ++ExecutedPassCount;
 
-        // Release non-extracted transient resources whose lifetime ended at pass i, remembering LastAccess
+        // Release non-extracted transient resources whose lifetime ended at OrderIdx, remembering LastAccess
         for (auto& Tex : Textures)
         {
-            if (Tex.bLive && !Tex.bExternal && !Tex.bExtract && Tex.PhysicalTexture && Tex.LastPass == static_cast<int32>(i))
+            if (Tex.bLive && !Tex.bExternal && !Tex.bExtract && Tex.PhysicalTexture && Tex.LastPass == static_cast<int32>(OrderIdx))
             {
                 ActivePool->Release(Tex.PhysicalTexture, Tex.CurrentAccess);
             }
         }
         for (auto& Buf : Buffers)
         {
-            if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && Buf.PhysicalBuffer && Buf.LastPass == static_cast<int32>(i))
+            if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && Buf.PhysicalBuffer && Buf.LastPass == static_cast<int32>(OrderIdx))
             {
                 BufferPool.Release(Buf.PhysicalBuffer, Buf.CurrentAccess);
             }

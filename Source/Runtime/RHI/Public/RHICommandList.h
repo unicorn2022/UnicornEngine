@@ -30,6 +30,10 @@ struct FRHITextureBarrier
     FRHITextureRef Texture;
     ERHIAccess Before = ERHIAccess::Unknown;
     ERHIAccess After = ERHIAccess::Unknown;
+    uint32 BaseMipLevel = 0;
+    uint32 MipLevelCount = UINT32_MAX;
+    uint32 BaseArrayLayer = 0;
+    uint32 ArrayLayerCount = UINT32_MAX;
 };
 
 struct FRHIBufferBarrier
@@ -189,6 +193,10 @@ struct FRHICmdTexBarrierEntry
     FRHITexture* Texture = nullptr;
     ERHIAccess Before = ERHIAccess::Unknown;
     ERHIAccess After = ERHIAccess::Unknown;
+    uint32 BaseMipLevel = 0;
+    uint32 MipLevelCount = UINT32_MAX;
+    uint32 BaseArrayLayer = 0;
+    uint32 ArrayLayerCount = UINT32_MAX;
 };
 
 struct FRHICmdBufBarrierEntry

@@ -511,9 +511,13 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 B.oldLayout = (TB.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
                 B.newLayout = Dst.Layout;
                 B.image = Tex->Image;
+                const uint32 LevelCount = (TB.MipLevelCount == UINT32_MAX)
+                    ? ((Tex->Desc.MipLevels > TB.BaseMipLevel) ? (Tex->Desc.MipLevels - TB.BaseMipLevel) : 1u)
+                    : TB.MipLevelCount;
+                const uint32 LayerCount = (TB.ArrayLayerCount == UINT32_MAX) ? 1u : TB.ArrayLayerCount;
                 B.subresourceRange = {
                     bDepth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
-                    0, Tex->Desc.MipLevels, 0, 1
+                    TB.BaseMipLevel, LevelCount, TB.BaseArrayLayer, LayerCount
                 };
                 ImgBarriers.push_back(B);
                 Tex->CurrentLayout = Dst.Layout;

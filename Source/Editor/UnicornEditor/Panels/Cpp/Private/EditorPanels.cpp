@@ -1695,15 +1695,8 @@ namespace
         DL->AddRect(MinP, MaxP, OutlineCol, 2.0f, 0, 1.0f);
     }
 
-    const char* FormatFrameTag(uint64 FrameIdx, uint64 LatestIdx, char* Buf, size_t BufSz)
+    const char* FormatFrameTag(uint64 FrameIdx, uint64 /*LatestIdx*/, char* Buf, size_t BufSz)
     {
-        if (LatestIdx >= FrameIdx)
-        {
-            const uint64 Diff = LatestIdx - FrameIdx;
-            if (Diff == 0) { std::snprintf(Buf, BufSz, "N"); return Buf; }
-            std::snprintf(Buf, BufSz, "N-%llu", static_cast<unsigned long long>(Diff));
-            return Buf;
-        }
         std::snprintf(Buf, BufSz, "#%llu", static_cast<unsigned long long>(FrameIdx));
         return Buf;
     }

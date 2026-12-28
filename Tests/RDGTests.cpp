@@ -276,6 +276,59 @@ int main()
         UNICORN_LOG(LogRDG, Display, "[PASS] FShaderPermutationKey 变体哈希与宏定义测试");
     }
 
+    // 9. Test M15 RDG Kahn Topological Sort, Subresource Range, Aliasing Savings, and Pool TTL
+    {
+        FRDGBuilder::SetAliasingEnabled(true);
+        FRDGBuilder Builder(/*Pool=*/nullptr, /*bEnableTimestamps=*/false);
+        FRHITextureDesc TexDesc{ 256, 256, 1, 4, EPixelFormat::R8G8B8A8_UNORM, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled, "AliasTex" };
+
+        FRDGTextureHandle A = Builder.CreateTexture("A", TexDesc);
+        FRDGTextureHandle B = Builder.CreateTexture("B", TexDesc);
+        FRDGTextureHandle D = Builder.CreateTexture("D", TexDesc);
+        FRDGTextureHandle C = Builder.CreateTexture("C", TexDesc);
+        Builder.QueueTextureExtraction(C, ERHIAccess::Present);
+
+        // Pass order with explicit subresource ranges on A (mip 0 vs mip 1)
+        FRDGTextureSubresourceRange Mip0{ 0, 1, 0, 1 };
+        FRDGTextureSubresourceRange Mip1{ 1, 1, 0, 1 };
+
+        Builder.AddPass("P0_WriteA_Mip0", {}, { { A, ERHIAccess::RTV, Mip0 } }, [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("P1_ReadA_Mip0_WriteB", { { A, ERHIAccess::SRVGraphics, Mip0 } }, { { B, ERHIAccess::RTV } }, [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("P2_ReadB_WriteD",
+            { { B, ERHIAccess::SRVGraphics } },
+            { { D, ERHIAccess::RTV } },
+            [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("P3_ReadD_WriteC",
+            { { D, ERHIAccess::SRVGraphics } },
+            { { C, ERHIAccess::RTV } },
+            [](FRDGPassExecuteContext&) {});
+
+        Builder.Compile();
+        const auto& Order = Builder.GetExecutionOrder();
+        check(Order.size() == 4);
+        check(Order[0] == 0 && Order[1] == 1 && Order[2] == 2 && Order[3] == 3);
+        check(Builder.GetAliasedSavedBytes() > 0); // A [0,1] and D [2,3] are non-overlapping!
+
+        FRHICommandList CmdList;
+        Builder.Execute(CmdList);
+        check(Builder.GetExecutedPassCount() == 4);
+
+        // Pool TTL eviction test (no entries without RHI, just verifies API compiles & runs safely)
+        FRDGTexturePool Pool;
+        Pool.BeginFrame(0);
+        check(Pool.SweepExpired(120) == 0);
+        Pool.BeginFrame(200);
+        check(Pool.SweepExpired(120) == 0);
+
+        // Verify SubresourceRange helper
+        FRDGTextureSubresourceRange Whole{};
+        check(Whole.IsWholeResource());
+        check(!Mip0.IsWholeResource());
+
+        UNICORN_LOG(LogRDG, Display, "[PASS] M15 RDG Kahn 拓扑排序 / Subresource / Aliasing 规划 / TTL 回收测试 (AliasedSaved=%llu B)",
+            static_cast<unsigned long long>(Builder.GetAliasedSavedBytes()));
+    }
+
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");
     return 0;
 }
