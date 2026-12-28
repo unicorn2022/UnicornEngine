@@ -1,0 +1,7 @@
+<Project>
+  <!-- Ensure MSBuild uses the latest default MSVC toolset installed in Visual Studio
+       instead of an older side-by-side v143 default that may lack STL intrinsics
+       required by newer Vulkan SDK static libraries (e.g. spirv-cross). -->
+  <Import Project="$(VsInstallRoot)\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.props"
+          Condition="'$(VCToolsVersion)' == '' And '$(VsInstallRoot)' != '' And Exists('$(VsInstallRoot)\VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.props')" />
+</Project>
