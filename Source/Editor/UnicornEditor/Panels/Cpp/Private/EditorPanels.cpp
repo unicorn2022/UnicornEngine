@@ -1486,7 +1486,8 @@ void SSceneImportModal::Draw(FSceneImportProgress* Progress, float ElapsedSecond
         return;
     }
 
-    ImGui::OpenPopup("##SceneImportProgressModal");
+    const FString Title = LOCTEXT("Import_Title", "正在导入场景 / 模型").ToString() + "###SceneImportProgressModal";
+    ImGui::OpenPopup(Title.c_str());
 
     const ImGuiViewport* MainVP = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(
@@ -1494,6 +1495,7 @@ void SSceneImportModal::Draw(FSceneImportProgress* Progress, float ElapsedSecond
         ImGuiCond_Always,
         ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowFocus();
 
     ImGuiWindowFlags Flags =
         ImGuiWindowFlags_NoResize |
@@ -1501,7 +1503,6 @@ void SSceneImportModal::Draw(FSceneImportProgress* Progress, float ElapsedSecond
         ImGuiWindowFlags_NoCollapse |
         ImGuiWindowFlags_NoSavedSettings;
 
-    const FString Title = LOCTEXT("Import_Title", "正在导入场景 / 模型").ToString() + "###SceneImportProgressModal";
     if (ImGui::BeginPopupModal(Title.c_str(), nullptr, Flags))
     {
         FString TargetName, DetailText, ErrorText;

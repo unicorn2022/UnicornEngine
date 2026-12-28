@@ -148,6 +148,28 @@ namespace
             UNICORN_LOG(LogVulkanRHI, Error, "ImGui Vulkan 错误: VkResult=%d", static_cast<int>(Err));
         }
     }
+
+    void ClearConsole()
+    {
+#ifdef _WIN32
+        std::fflush(stdout);
+        std::fflush(stderr);
+        HANDLE HOut = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (HOut != INVALID_HANDLE_VALUE)
+        {
+            CONSOLE_SCREEN_BUFFER_INFO Csbi{};
+            if (GetConsoleScreenBufferInfo(HOut, &Csbi))
+            {
+                const DWORD CellCount = static_cast<DWORD>(Csbi.dwSize.X) * static_cast<DWORD>(Csbi.dwSize.Y);
+                DWORD Written = 0;
+                const COORD Home{ 0, 0 };
+                FillConsoleOutputCharacterW(HOut, L' ', CellCount, Home, &Written);
+                FillConsoleOutputAttribute(HOut, Csbi.wAttributes, CellCount, Home, &Written);
+                SetConsoleCursorPosition(HOut, Home);
+            }
+        }
+#endif
+    }
 }
 
 bool UEditorEngine::OnPostInitialize()
@@ -498,6 +520,14 @@ bool UEditorEngine::OpenSceneFile(const FString& Path)
     }
     if (bInPIE) ExitPIE();
 
+    // Clear console and stop current scene rendering before spawning background workers
+    ClearConsole();
+    FRenderThread::Get().Flush();
+    VulkanRHI.FlushRHIThread();
+    VulkanRHI.WaitIdle();
+    bLookingWithMouse = false;
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+
     auto Task = std::make_unique<FAsyncImportTask>();
     Task->Progress = std::make_shared<FSceneImportProgress>();
     Task->SourcePath = Path;
@@ -536,6 +566,14 @@ bool UEditorEngine::ImportModelAsNewScene(const FString& ModelPath)
         return false;
     }
     if (bInPIE) ExitPIE();
+
+    // Clear console and stop current scene rendering before spawning background workers
+    ClearConsole();
+    FRenderThread::Get().Flush();
+    VulkanRHI.FlushRHIThread();
+    VulkanRHI.WaitIdle();
+    bLookingWithMouse = false;
+    SDL_SetRelativeMouseMode(SDL_FALSE);
 
     auto Task = std::make_unique<FAsyncImportTask>();
     Task->Progress = std::make_shared<FSceneImportProgress>();
@@ -855,10 +893,11 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         }
     }
 
+    const bool bImporting = (ActiveImportTask != nullptr);
     const auto VPRes = ViewportPanel.Draw(
-        ViewportImGuiDescSet, ViewportRTSize, SmoothedFps, Pipeline, InspectSelection,
+        bImporting ? nullptr : ViewportImGuiDescSet, ViewportRTSize, SmoothedFps, Pipeline, InspectSelection,
         ActiveWorld.get(), OutlinerPanel.SelectedNodeId, SceneView,
-        !bInPIE, !bLookingWithMouse);
+        !bInPIE && !bImporting, !bLookingWithMouse && !bImporting);
     bViewportHovered = VPRes.bHovered;
     bGizmoActive = VPRes.bGizmoActive;
     PendingViewportSize = VPRes.DesiredSize;
@@ -923,33 +962,88 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
 void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex)
 {
     PollAsyncSceneImport();
-    if (!ActiveWorld) return;
+    if (!ActiveWorld && !ActiveImportTask) return;
+
+    const bool bImporting = (ActiveImportTask != nullptr);
 
     // Debounce offscreen ViewportRT resize while dragging splitters (left mouse button held)
     const bool bLeftMouseDown = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
-    if ((PendingViewportSize.X != ViewportRTSize.X || PendingViewportSize.Y != ViewportRTSize.Y) &&
+    if (!bImporting &&
+        (PendingViewportSize.X != ViewportRTSize.X || PendingViewportSize.Y != ViewportRTSize.Y) &&
         (!bLeftMouseDown || FrameIndex <= 2))
     {
         RecreateViewportRT(static_cast<uint32>(PendingViewportSize.X), static_cast<uint32>(PendingViewportSize.Y));
     }
 
-    if (InitParams.bCameraSweep)
+    FSceneView SceneView;
+    if (!bImporting && ActiveWorld)
     {
-        ActiveWorld->Camera.Position.X = ActiveWorld->DefaultCamera.Position.X + std::sin(TimeSec * 1.6f) * 140.0f;
-        ActiveWorld->Camera.Position.Y = ActiveWorld->DefaultCamera.Position.Y + std::sin(TimeSec * 0.9f) * 260.0f;
-        ActiveWorld->Camera.YawDeg = ActiveWorld->DefaultCamera.YawDeg + std::sin(TimeSec * 1.3f) * 28.0f;
-        ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
+        if (InitParams.bCameraSweep)
+        {
+            ActiveWorld->Camera.Position.X = ActiveWorld->DefaultCamera.Position.X + std::sin(TimeSec * 1.6f) * 140.0f;
+            ActiveWorld->Camera.Position.Y = ActiveWorld->DefaultCamera.Position.Y + std::sin(TimeSec * 0.9f) * 260.0f;
+            ActiveWorld->Camera.YawDeg = ActiveWorld->DefaultCamera.YawDeg + std::sin(TimeSec * 1.3f) * 28.0f;
+            ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
+        }
+        UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse);
+        ActiveWorld->SyncCameraToNode();
+        ActiveWorld->Tick(DeltaSec, TimeSec);
+        SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec);
     }
-    UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse);
-    ActiveWorld->SyncCameraToNode();
-    ActiveWorld->Tick(DeltaSec, TimeSec);
 
-    const FSceneView SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec);
     BuildEditorUI(DeltaSec, SceneView);
-    ActiveWorld->UpdateSceneGraphAndSyncScene(TimeSec);
+    if (!bImporting && ActiveWorld)
+    {
+        ActiveWorld->UpdateSceneGraphAndSyncScene(TimeSec);
+    }
     auto DrawSnap = CloneDrawData(ImGui::GetDrawData());
 
     const FIntPoint SwapSize = VulkanRHI.GetViewport()->GetSize();
+    if (bImporting)
+    {
+        ENQUEUE_RENDER_COMMAND(RenderEditorImportFrame)(
+            [this, SwapSize, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
+        {
+            auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
+            FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
+
+            FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
+            Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
+
+            Builder.AddPass("EditorImGuiComposite",
+                {},
+                { { BackBufferHandle, ERHIAccess::RTV } },
+                [SwapSize, BackBufferHandle, DrawSnap](FRDGPassExecuteContext& Ctx)
+            {
+                FRHIRenderingInfo Info;
+                Info.RenderArea = SwapSize;
+                Info.ColorAttachments = {
+                    { Ctx.GetTexture(BackBufferHandle), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.04f, 0.045f, 0.06f, 1.0f) }
+                };
+                Ctx.RHICmdList.BeginRendering(Info);
+                if (DrawSnap)
+                {
+                    Ctx.RHICmdList.ExecuteCustomNative([DrawSnap](void* NativeCmd)
+                    {
+                        ImGui_ImplVulkan_RenderDrawData(&DrawSnap->DrawData, static_cast<VkCommandBuffer>(NativeCmd));
+                    });
+                }
+                Ctx.RHICmdList.EndRendering();
+            });
+
+            Builder.Compile();
+            RHICmdList.BeginFrame(FrameIndex);
+            Builder.Execute(RHICmdList);
+            LastCulledPasses = Builder.GetCulledPassCount();
+            LastExecutedPasses = Builder.GetExecutedPassCount();
+
+            VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
+        });
+
+        FrameEndSync.Sync();
+        return;
+    }
+
     const TArray<FPointLightData> FramePointLights = ActiveWorld->bEnablePointLights ? ActiveWorld->Scene.PointLights : TArray<FPointLightData>{};
     const FDirectionalLightData FrameDirLight = ActiveWorld->Scene.DirectionalLight;
     const FSkyAtmosphereData FrameSky = ActiveWorld->Scene.SkyAtmosphere;
