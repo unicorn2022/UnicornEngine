@@ -231,7 +231,7 @@ bool UEditorEngine::InitImGui()
         Builder.AddText(AllLocText.c_str());
     }
     Builder.AddText(
-        "°，×±·—“”•…←↑→↓◆、。一三上下不与世两个中临为主久乒乓于云产亮仅介从代令仰件任传估位低体何作使例供侧保信俯倍值偏停像光入全八公关内再写冲准凑几出击分切划列创初删到制刻前剔剖剪副力功加动化半单占卫历原参及双反发取变叠口只可史右叶合同名后向含启吸告呼命和响器噪四回围图圆在地场坐块型域基塔境增声处备复外多大天太失始子字存守完实宽密寸对导射将小尔尖尘尺局层屏属峰左差已带帧常幕平并序度庭延建开异式引弹强当形彩影径待循微心态性总恢悬情意成或所手扑执找技投折拓拟择持指按挡挥换据排探接控推提插搜摄摆播支放效散数整文斯新方旋无日时明星映显晕景晶暂曝最有朝未本机材条板析果染柔查栅标树样格框案械检植概槽模止此步段气水汇法泛波注活流测浓浮涅淡深混添渍渲湿源滑滞滤漏漫潮火灯点烬焦照片牌物特状独率环现玻球理璃生用由画界痕的皮盏盖盘直相看着瞬矢矩础硬示离私种科积称移程空立章端简算管簇类粒粗糙系素索紧级纲纹线组终经绑结绘统缓编缘缝缩网置耗联背能脚臂自至致航色节芒花范荐菲蒙蔽蕨融行补表被裁裂覆见视览角解触言计认设证试该详语误请读调败质贴资走超跃路跳轨转轮软轻载辅辉辐辑输辨边过运近进远迟追退选透通速遍道遮部配重量金针链销错锥键长闭间阈防阳阴阵阶降限除随集零雾需青静面顶预频颜风馈首驱验骨骼高默齐（），：打另成败");
+        "°，×±·—“”•…←↑→↓◆、。一三上下不与世两个中临为主久乒乓于云产亮仅介从代令仰件任传估位低体何作使例供侧保信俯倍值偏停像光入全八公关内再写冲准凑几出击分切划列创初删到制刻前剔剖剪副力功加动化半单占卫历原参及双反发取变叠口只可史右叶合同名后向含启吸告呼命和响器噪四回围图圆在地场坐块型域基塔境增声处备复外多大天太失始子字存守完实宽密寸对导射将小尔尖尘尺局层屏属峰左差已带帧常幕平并序度庭延建开异式引弹强当形彩影径待循微心态性总恢悬情意成或所手扑执找技投折拓拟择持指按挡挥换据排探接控推提插搜摄摆播支放效散数整文斯新方旋无日时明星映显晕景晶暂曝最有朝未本机材条板析果染柔查栅标树样格框案械检植概槽模止此步段气水汇法泛波注活流测浓浮涅淡深混添渍渲湿源滑滞滤漏漫潮火灯点烬焦照片牌物特状独率环现玻球理璃生用由画界痕的皮盏盖盘直相看着瞬矢矩础硬示离私种科积称移程空立章端简算管簇类粒粗糙系素索紧级纲纹线组终经绑结绘统缓编缘缝缩网置耗联背能脚臂自至致航色节芒花范荐菲蒙蔽蕨融行补表被裁裂覆见视览角解触言计认设证试该详语误请读调败质贴资走超跃路跳轨转轮软轻载辅辉辐辑输辨边过运近进远迟追退选透通速遍道遮部配重量金针链销错锥键长闭间阈防阳阴阵阶降限除随集零雾需青静面顶预频颜风馈首驱验骨骼高默齐（），：打另成败逻辑掩盖链剔译拷贝瓶颈泳道背压恢复暂停录制缩放交接框锁定详情呈现算栅栏截断自动适应明细面顶实跨度辑");
     // Automatically collect all scene node names & animation sequence names
     if (EditorWorld)
     {
@@ -1229,7 +1229,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
             ActiveWorld->Tick(DeltaSec, TimeSec);
             const bool bEnableJitter = (Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass") == "TAAPass");
             SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec, bEnableJitter);
-            CachedSceneStats = ActiveWorld->Scene.ComputeGeometryStats();
+            CachedSceneStats = ActiveWorld->Scene.ComputeGeometryStats(&SceneView);
         }
     }
 
@@ -1371,10 +1371,10 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                 LastExecutedPasses = Builder.GetExecutedPassCount();
             }
 
-            {
-                UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::RenderThread, ESpanCategory::SubmitPresent, "提交至 RHI");
-                VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
-            }
+            // Finish RT active CPU frame span BEFORE SubmitCommandPacket so RHI queue
+            // backpressure wait is recorded separately as SyncWait instead of inflating RT time.
+            RTFrameSpan.Finish();
+            VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
         });
     }
 

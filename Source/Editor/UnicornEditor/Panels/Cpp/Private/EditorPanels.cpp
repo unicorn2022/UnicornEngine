@@ -730,8 +730,11 @@ FViewportPanelResult SViewportPanel::Draw(
             FmtCount(SceneStats.VisibleTriangles, VisTrisBuf, sizeof(VisTrisBuf));
             FmtCount(SceneStats.TotalVertices, VertsBuf, sizeof(VertsBuf));
             char GeoOverlay[256]{};
-            std::snprintf(GeoOverlay, sizeof(GeoOverlay), "面片: %s (可见 %s) | 顶点: %s | 实例: %u (可见 %u)",
-                TrisBuf, VisTrisBuf, VertsBuf, SceneStats.TotalInstances, SceneStats.VisibleInstances);
+            std::snprintf(GeoOverlay, sizeof(GeoOverlay), "面片: %s (可见 %s) | 顶点: %s | 实例: %u/%u (Meshlets %llu/%llu)",
+                TrisBuf, VisTrisBuf, VertsBuf,
+                SceneStats.VisibleInstances, SceneStats.TotalInstances,
+                static_cast<unsigned long long>(SceneStats.VisibleMeshlets),
+                static_cast<unsigned long long>(SceneStats.TotalMeshlets));
             const ImVec2 GeoSz = ImGui::CalcTextSize(GeoOverlay);
             const float GeoY = ImgPos.y + 18.0f + TextSize.y;
             DL->AddRectFilled(
@@ -1706,31 +1709,32 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     const TArray<FFrameTimelineSnapshot>& Frames = FrozenFrames;
     const FPipelineSummaryMetrics& Summary = FrozenSummary;
 
-    // 1. Top KPI row: Scene Geometry Stats (left) + Pipeline Time-Hiding Summary (right)
+    // 1. Top KPI row: Scene Geometry Stats (left) + Pipeline Time-Hiding Summary (right), 2 clean lines per column
     if (ImGui::BeginTable("##PipelineKPITable", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerV))
     {
-        ImGui::TableSetupColumn("Geo", ImGuiTableColumnFlags_WidthStretch, 0.44f);
-        ImGui::TableSetupColumn("Pipe", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+        ImGui::TableSetupColumn("Geo", ImGuiTableColumnFlags_WidthStretch, 0.42f);
+        ImGui::TableSetupColumn("Pipe", ImGuiTableColumnFlags_WidthStretch, 0.58f);
         ImGui::TableNextRow();
 
         ImGui::TableSetColumnIndex(0);
         ImGui::TextDisabled("当前场景几何统计 (Scene Geometry Stats)");
-        ImGui::Text("面片数: %s (可见 %s)   |   顶点数: %s (去重 %s)   |   实例数: %u (可见 %u, Meshlets %llu)",
+        ImGui::Text("面片: %s (可见 %s) | 顶点: %s (去重 %s)",
             FormatCountCompact(SceneStats.TotalTriangles).c_str(),
             FormatCountCompact(SceneStats.VisibleTriangles).c_str(),
             FormatCountCompact(SceneStats.TotalVertices).c_str(),
-            FormatCountCompact(SceneStats.UniqueMeshVertices).c_str(),
+            FormatCountCompact(SceneStats.UniqueMeshVertices).c_str());
+        ImGui::Text("实例: %u/%u | Meshlets: %s/%s",
             SceneStats.VisibleInstances, SceneStats.TotalInstances,
-            static_cast<unsigned long long>(SceneStats.TotalMeshlets));
+            FormatCountCompact(SceneStats.VisibleMeshlets).c_str(),
+            FormatCountCompact(SceneStats.TotalMeshlets).c_str());
 
         ImGui::TableSetColumnIndex(1);
         ImGui::TextDisabled("三线程流水线时间掩盖统计 (Pipeline Time-Hiding)");
-        ImGui::Text("串行总耗时: %.2f ms (GT %.2f + RT %.2f + RHI %.2f)   |   实际帧周期: %.2f ms (%.1f FPS)",
+        ImGui::Text("串行: %.2f ms (GT %.2f + RT %.2f + RHI %.2f) | 帧周期: %.2f ms (%.1f FPS)",
             Summary.SerialSumMs, Summary.AvgGTMs, Summary.AvgRTMs, Summary.AvgRHIMs,
             Summary.ActualFrameMs, Summary.ActualFrameMs > 0.01f ? (1000.0f / Summary.ActualFrameMs) : 0.0f);
-        ImGui::SameLine();
         ImGui::TextColored(ImVec4(0.13f, 0.77f, 0.37f, 1.0f),
-            "  |  掩盖: -%.2f ms (%.1f%%)  加速比: %.2fx",
+            "掩盖耗时: -%.2f ms (%.1f%%) | 并行加速比: %.2fx",
             Summary.HiddenMs, Summary.HiddenRatioPct, Summary.Speedup);
         ImGui::SameLine();
         const char* BottleneckLabel =
@@ -1743,30 +1747,36 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
 
     ImGui::Separator();
 
+    // Compute exact 3-frame time span before drawing toolbar so toolbar displays it
+    uint64 T0Us = UINT64_MAX;
+    uint64 TMaxUs = 0;
+    uint64 LatestFrameIdx = Frames.empty() ? 0 : Frames.back().FrameIndex;
+    for (const auto& F : Frames)
+    {
+        if (F.FrameStartUs > 0 && F.FrameStartUs < T0Us) T0Us = F.FrameStartUs;
+        for (const auto& S : F.Spans)
+        {
+            if (S.StartUs < T0Us) T0Us = S.StartUs;
+            if (S.EndUs > TMaxUs) TMaxUs = S.EndUs;
+        }
+    }
+    if (T0Us == UINT64_MAX) T0Us = 0;
+    const double RawSpanMs = (TMaxUs > T0Us) ? static_cast<double>(TMaxUs - T0Us) * 0.001 : 8.33;
+    const double WindowSpanMs = std::max(1.0, RawSpanMs * 1.03);
+
     // 2. Toolbar
-    if (ImGui::SmallButton(bPaused ? "▶ 恢复录制" : "⏸ 暂停"))
+    if (ImGui::SmallButton(bPaused ? "[>] 恢复录制" : "[||] 暂停"))
         bPaused = !bPaused;
     ImGui::SameLine();
-    ImGui::TextDisabled("时间窗:");
+    ImGui::TextDisabled("时间窗: %.2f ms (三帧跨度)", WindowSpanMs);
     ImGui::SameLine();
-    auto DrawZoomBtn = [&](const char* Label, float Ms)
-    {
-        const bool bAct = (std::fabs(ZoomMs - Ms) < 0.1f);
-        if (bAct) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.17f, 0.30f, 0.37f, 1.0f));
-        if (ImGui::SmallButton(Label)) ZoomMs = Ms;
-        if (bAct) ImGui::PopStyleColor();
-        ImGui::SameLine();
-    };
-    DrawZoomBtn("16ms", 16.0f);
-    DrawZoomBtn("33ms", 33.0f);
-    DrawZoomBtn("66ms", 66.0f);
     ImGui::Checkbox("交接连线", &bShowHandoffArrows);
     ImGui::SameLine();
     ImGui::Checkbox("帧边框", &bShowFrameBorders);
     ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.13f, 0.83f, 0.93f, 1.0f), "   提示: Ctrl + 悬停任意子阶段查看详情并锁定同帧链路  |  当前显示最近 3 帧 (N-2 / N-1 / N)");
+    ImGui::TextColored(ImVec4(0.13f, 0.83f, 0.93f, 1.0f), "  |  Ctrl+悬停查看详情并锁定同帧链路");
 
-    // 3. Substage color legend
+    // 3. Substage color legend (auto-wraps cleanly)
     ImDrawList* DL = ImGui::GetWindowDrawList();
     for (uint8 i = 0; i < static_cast<uint8>(ESpanCategory::Count); ++i)
     {
@@ -1781,12 +1791,18 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
         ImGui::SameLine(0.0f, 2.0f);
         ImGui::TextUnformatted(FThreadTimelineProfiler::GetCategoryName(Cat));
         if (i + 1 < static_cast<uint8>(ESpanCategory::Count))
-            ImGui::SameLine(0.0f, 10.0f);
+        {
+            const float NextRight = ImGui::GetItemRectMax().x + 95.0f;
+            const float WinRight = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+            if (NextRight < WinRight)
+                ImGui::SameLine(0.0f, 10.0f);
+        }
     }
 
-    // 4. 4-Lane Gantt Canvas
+    // 4. 4-Lane Gantt Canvas (reserve room below for per-stage duration breakdown strip)
     const ImVec2 Avail = ImGui::GetContentRegionAvail();
-    const float CanvasH = std::max(185.0f, Avail.y - 4.0f);
+    constexpr float BreakdownStripH = 74.0f;
+    const float CanvasH = std::max(165.0f, Avail.y - BreakdownStripH - 6.0f);
     const float CanvasW = std::max(400.0f, Avail.x);
     const ImVec2 CanvasPos = ImGui::GetCursorScreenPos();
     const ImVec2 CanvasEnd(CanvasPos.x + CanvasW, CanvasPos.y + CanvasH);
@@ -1802,17 +1818,6 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
         return;
     }
 
-    // Compute time origin T0 across all spans in the 3 displayed frames
-    uint64 T0Us = UINT64_MAX;
-    uint64 LatestFrameIdx = Frames.back().FrameIndex;
-    for (const auto& F : Frames)
-    {
-        if (F.FrameStartUs > 0 && F.FrameStartUs < T0Us) T0Us = F.FrameStartUs;
-        for (const auto& S : F.Spans)
-            if (S.StartUs < T0Us) T0Us = S.StartUs;
-    }
-    if (T0Us == UINT64_MAX) T0Us = 0;
-
     constexpr float LeftLabelW = 148.0f;
     constexpr float RulerH = 24.0f;
     const float PlotX0 = CanvasPos.x + LeftLabelW;
@@ -1823,32 +1828,43 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
 
     auto MsToX = [&](double Ms) -> float
     {
-        return PlotX0 + static_cast<float>(Ms / static_cast<double>(ZoomMs)) * PlotW;
+        return PlotX0 + static_cast<float>(Ms / WindowSpanMs) * PlotW;
     };
 
-    // Ruler
+    // Ruler with dynamic tick spacing (~6-10 ticks across WindowSpanMs)
     DL->AddLine(ImVec2(CanvasPos.x, CanvasPos.y + RulerH), ImVec2(CanvasEnd.x, CanvasPos.y + RulerH), IM_COL32(50, 54, 64, 255));
     DL->AddLine(ImVec2(PlotX0, CanvasPos.y), ImVec2(PlotX0, CanvasEnd.y), IM_COL32(50, 54, 64, 255));
     DL->AddText(ImVec2(CanvasPos.x + 10.0f, CanvasPos.y + 4.0f), IM_COL32(138, 144, 160, 255), "线程 / 队列泳道");
 
-    const int StepMs = (ZoomMs <= 16.5f) ? 2 : (ZoomMs <= 34.0f ? 4 : 8);
-    for (int m = 0; m <= static_cast<int>(ZoomMs); m += StepMs)
+    const double TickSteps[] = { 0.5, 1.0, 2.0, 4.0, 5.0, 10.0, 20.0, 50.0 };
+    double StepMs = 2.0;
+    for (double Cand : TickSteps)
     {
-        const float X = MsToX(static_cast<double>(m));
+        if (WindowSpanMs / Cand <= 10.0)
+        {
+            StepMs = Cand;
+            break;
+        }
+    }
+    for (double m = 0.0; m <= WindowSpanMs + 1e-6; m += StepMs)
+    {
+        const float X = MsToX(m);
+        if (X > PlotX1) break;
         DL->AddLine(ImVec2(X, CanvasPos.y + RulerH), ImVec2(X, CanvasEnd.y), IM_COL32(42, 46, 56, 255));
         char Buf[16]{};
-        std::snprintf(Buf, sizeof(Buf), "%dms", m);
+        if (StepMs < 1.0) std::snprintf(Buf, sizeof(Buf), "%.1fms", m);
+        else std::snprintf(Buf, sizeof(Buf), "%.0fms", m);
         DL->AddText(ImVec2(X + 3.0f, CanvasPos.y + 4.0f), IM_COL32(138, 144, 160, 255), Buf);
     }
 
     // Budget dashed lines (8.33ms & 16.67ms)
-    if (8.33f <= ZoomMs)
+    if (8.33 <= WindowSpanMs)
     {
         const float Bx = MsToX(8.33);
         DrawDashedLineIm(DL, ImVec2(Bx, CanvasPos.y + RulerH), ImVec2(Bx, CanvasEnd.y), IM_COL32(34, 197, 94, 175), 1.5f);
         DL->AddText(ImVec2(Bx + 4.0f, CanvasEnd.y - 16.0f), IM_COL32(34, 197, 94, 210), "8.33ms (120Hz)");
     }
-    if (16.67f <= ZoomMs)
+    if (16.67 <= WindowSpanMs)
     {
         const float Bx = MsToX(16.67);
         DrawDashedLineIm(DL, ImVec2(Bx, CanvasPos.y + RulerH), ImVec2(Bx, CanvasEnd.y), IM_COL32(245, 158, 11, 175), 1.5f);
@@ -1876,7 +1892,7 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     {
         const double SMs = (Ev.StartUs >= T0Us) ? static_cast<double>(Ev.StartUs - T0Us) * 0.001 : 0.0;
         const double EMs = (Ev.EndUs >= T0Us) ? static_cast<double>(Ev.EndUs - T0Us) * 0.001 : 0.0;
-        if (EMs < 0.0 || SMs > static_cast<double>(ZoomMs)) return false;
+        if (EMs < 0.0 || SMs > WindowSpanMs) return false;
         const float X0 = std::max(PlotX0, MsToX(SMs));
         const float X1 = std::min(PlotX1, std::max(X0 + 2.0f, MsToX(EMs)));
         const int L = static_cast<int>(Ev.Lane);
@@ -2106,6 +2122,35 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
             }
             ImGui::TextColored(ImVec4(0.13f, 0.83f, 0.93f, 1.0f), "[Ctrl+悬停] 已锁定详情 · 同帧 %s 链路高亮中", FTag);
             ImGui::EndTooltip();
+        }
+    }
+
+    // 5. Compact per-stage duration breakdown strip for the latest completed frame (N)
+    if (!Frames.empty())
+    {
+        const FFrameTimelineSnapshot& LastF = Frames.back();
+        ImGui::Separator();
+        for (int L = 0; L < 4; ++L)
+        {
+            const auto Lane = static_cast<EThreadLane>(L);
+            ImGui::TextDisabled("%-12s:", FThreadTimelineProfiler::GetLaneName(Lane));
+            bool bAny = false;
+            for (const auto& S : LastF.Spans)
+            {
+                if (S.Lane != Lane || S.Depth != 1) continue;
+                ImGui::SameLine(0.0f, 8.0f);
+                const ImVec2 P = ImGui::GetCursorScreenPos();
+                DL->AddRectFilled(ImVec2(P.x, P.y + 4.0f), ImVec2(P.x + 8.0f, P.y + 12.0f), GetCategoryColor(S.Category), 2.0f);
+                ImGui::Dummy(ImVec2(10.0f, 14.0f));
+                ImGui::SameLine(0.0f, 2.0f);
+                ImGui::Text("%s %.2fms", S.Name, S.GetDurationMs());
+                bAny = true;
+            }
+            if (!bAny)
+            {
+                ImGui::SameLine(0.0f, 8.0f);
+                ImGui::TextDisabled("(无采样)");
+            }
         }
     }
 }

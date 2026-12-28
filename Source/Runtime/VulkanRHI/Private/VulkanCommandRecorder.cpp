@@ -101,11 +101,23 @@ void FVulkanDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet
         // Backpressure: cap in-flight jobs queued for RHIThread to GMaxFramesInFlight
         // so RenderThread cannot run thousands of frames ahead of Swapchain Present.
         {
+            const bool bNeedWait = (InFlightJobs.load(std::memory_order_acquire) >= GMaxFramesInFlight);
             std::unique_lock Lock(JobMutex);
-            FlushCv.wait(Lock, [this]() {
-                return InFlightJobs.load(std::memory_order_acquire) < GMaxFramesInFlight ||
-                       bStoppingRHI.load(std::memory_order_acquire);
-            });
+            if (bNeedWait)
+            {
+                UNICORN_TIMELINE_SCOPE(FrameNum, EThreadLane::RenderThread, ESpanCategory::SyncWait, "RHI 队列背压等待");
+                FlushCv.wait(Lock, [this]() {
+                    return InFlightJobs.load(std::memory_order_acquire) < GMaxFramesInFlight ||
+                           bStoppingRHI.load(std::memory_order_acquire);
+                });
+            }
+            else
+            {
+                FlushCv.wait(Lock, [this]() {
+                    return InFlightJobs.load(std::memory_order_acquire) < GMaxFramesInFlight ||
+                           bStoppingRHI.load(std::memory_order_acquire);
+                });
+            }
             if (bStoppingRHI.load(std::memory_order_acquire))
             {
                 FRHICommandPacketPool::Get().Release(std::move(Job.Packet));

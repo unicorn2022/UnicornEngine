@@ -102,7 +102,6 @@ private:
     void DrawThreeThreadTimelineTab(const FSceneGeometryStats& SceneStats);
 
     bool bPaused = false;
-    float ZoomMs = 33.0f;
     bool bShowHandoffArrows = true;
     bool bShowFrameBorders = true;
     TArray<FFrameTimelineSnapshot> FrozenFrames;

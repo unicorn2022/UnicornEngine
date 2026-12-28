@@ -16,6 +16,7 @@ struct FSceneGeometryStats
     uint32 TotalInstances     = 0;
     uint32 VisibleInstances   = 0;
     uint64 TotalMeshlets      = 0;
+    uint64 VisibleMeshlets    = 0;
 };
 
 struct FPrimitiveSceneProxy
@@ -270,12 +271,56 @@ public:
         return Snap;
     }
 
-    FSceneGeometryStats ComputeGeometryStats() const
+    FSceneGeometryStats ComputeGeometryStats(const FSceneView* View = nullptr) const
     {
         FSceneGeometryStats Stats;
         std::unordered_set<const UStaticMesh*> SeenMeshes;
 
-        auto AccumulateMesh = [&](const UStaticMesh* Mesh, bool bVisible)
+        struct FFrustumPlane { FVector N; float D = 0.0f; };
+        FFrustumPlane Planes[6]{};
+        bool bHasFrustum = false;
+        if (View)
+        {
+            const auto& M = View->ViewProjMatrixUnjittered.M;
+            auto Row = [&](int r) -> FVector4 { return FVector4(M[0][r], M[1][r], M[2][r], M[3][r]); };
+            const FVector4 R0 = Row(0), R1 = Row(1), R2 = Row(2), R3 = Row(3);
+            const FVector4 Raw[6] = {
+                FVector4(R3.X + R0.X, R3.Y + R0.Y, R3.Z + R0.Z, R3.W + R0.W), // Left
+                FVector4(R3.X - R0.X, R3.Y - R0.Y, R3.Z - R0.Z, R3.W - R0.W), // Right
+                FVector4(R3.X + R1.X, R3.Y + R1.Y, R3.Z + R1.Z, R3.W + R1.W), // Bottom
+                FVector4(R3.X - R1.X, R3.Y - R1.Y, R3.Z - R1.Z, R3.W - R1.W), // Top
+                FVector4(R2.X,        R2.Y,        R2.Z,        R2.W),        // Far (Reversed-Z: z >= 0)
+                FVector4(R3.X - R2.X, R3.Y - R2.Y, R3.Z - R2.Z, R3.W - R2.W)  // Near (Reversed-Z: z <= w)
+            };
+            bHasFrustum = true;
+            for (int i = 0; i < 6; ++i)
+            {
+                const float Len = std::sqrt(Raw[i].X * Raw[i].X + Raw[i].Y * Raw[i].Y + Raw[i].Z * Raw[i].Z);
+                if (Len > 1e-6f)
+                {
+                    Planes[i].N = FVector(Raw[i].X / Len, Raw[i].Y / Len, Raw[i].Z / Len);
+                    Planes[i].D = Raw[i].W / Len;
+                }
+                else
+                {
+                    bHasFrustum = false;
+                    break;
+                }
+            }
+        }
+
+        auto SphereInFrustum = [&](const FVector& CenterW, float RadiusW) -> bool
+        {
+            if (!bHasFrustum) return true;
+            for (int i = 0; i < 6; ++i)
+            {
+                if (FVector::DotProduct(Planes[i].N, CenterW) + Planes[i].D < -RadiusW)
+                    return false;
+            }
+            return true;
+        };
+
+        auto AccumulateMesh = [&](const UStaticMesh* Mesh, const FMatrix& LocalToWorld, bool bVisible)
         {
             if (!Mesh || !Mesh->IsValid())
             {
@@ -291,15 +336,76 @@ public:
             Stats.TotalVertices += Verts;
             Stats.TotalMeshlets += Meshlets;
 
-            if (bVisible)
-            {
-                ++Stats.VisibleInstances;
-                Stats.VisibleTriangles += Tris;
-            }
-
             if (SeenMeshes.insert(Mesh).second)
             {
                 Stats.UniqueMeshVertices += Verts;
+            }
+
+            if (!bVisible)
+            {
+                return;
+            }
+
+            if (bHasFrustum && !LOD0.Meshlets.empty())
+            {
+                const auto& M = LocalToWorld.M;
+                const float Sx = std::sqrt(M[0][0]*M[0][0] + M[0][1]*M[0][1] + M[0][2]*M[0][2]);
+                const float Sy = std::sqrt(M[1][0]*M[1][0] + M[1][1]*M[1][1] + M[1][2]*M[1][2]);
+                const float Sz = std::sqrt(M[2][0]*M[2][0] + M[2][1]*M[2][1] + M[2][2]*M[2][2]);
+                const float MaxScale = std::max({ Sx, Sy, Sz, 1e-4f });
+
+                uint64 InstVisMeshlets = 0;
+                uint64 InstVisTris = 0;
+                for (const auto& ML : LOD0.Meshlets)
+                {
+                    const FVector CenterW = LocalToWorld.TransformPosition(FVector(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2]));
+                    const float RadiusW = ML.BoundsRadius * MaxScale;
+                    if (!SphereInFrustum(CenterW, RadiusW))
+                        continue;
+
+                    if (ML.ConeCutoff < 0.999f)
+                    {
+                        const FVector ApexW = LocalToWorld.TransformPosition(FVector(ML.ConeApex[0], ML.ConeApex[1], ML.ConeApex[2]));
+                        const FVector AxisW = LocalToWorld.TransformVector(FVector(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2])).GetSafeNormal();
+                        const FVector ViewDir = (ApexW - View->CameraPosition).GetSafeNormal();
+                        if (FVector::DotProduct(ViewDir, AxisW) >= ML.ConeCutoff)
+                            continue;
+                    }
+
+                    ++InstVisMeshlets;
+                    InstVisTris += static_cast<uint64>(ML.TriangleCount);
+                }
+
+                Stats.VisibleMeshlets += InstVisMeshlets;
+                Stats.VisibleTriangles += InstVisTris;
+                if (InstVisMeshlets > 0)
+                {
+                    ++Stats.VisibleInstances;
+                }
+            }
+            else if (bHasFrustum && Mesh->RenderData.LocalBounds.bIsValid)
+            {
+                const FVector LocalCenter = (Mesh->RenderData.LocalBounds.Min + Mesh->RenderData.LocalBounds.Max) * 0.5f;
+                const FVector LocalExt = (Mesh->RenderData.LocalBounds.Max - Mesh->RenderData.LocalBounds.Min) * 0.5f;
+                const auto& M = LocalToWorld.M;
+                const float Sx = std::sqrt(M[0][0]*M[0][0] + M[0][1]*M[0][1] + M[0][2]*M[0][2]);
+                const float Sy = std::sqrt(M[1][0]*M[1][0] + M[1][1]*M[1][1] + M[1][2]*M[1][2]);
+                const float Sz = std::sqrt(M[2][0]*M[2][0] + M[2][1]*M[2][1] + M[2][2]*M[2][2]);
+                const float MaxScale = std::max({ Sx, Sy, Sz, 1e-4f });
+                const FVector CenterW = LocalToWorld.TransformPosition(LocalCenter);
+                const float RadiusW = LocalExt.Size() * MaxScale;
+                if (SphereInFrustum(CenterW, RadiusW))
+                {
+                    ++Stats.VisibleInstances;
+                    Stats.VisibleTriangles += Tris;
+                    Stats.VisibleMeshlets += Meshlets;
+                }
+            }
+            else
+            {
+                ++Stats.VisibleInstances;
+                Stats.VisibleTriangles += Tris;
+                Stats.VisibleMeshlets += Meshlets;
             }
         };
 
@@ -307,20 +413,20 @@ public:
         {
             if (P)
             {
-                AccumulateMesh(P->Mesh.get(), P->bVisible);
+                AccumulateMesh(P->Mesh.get(), P->LocalToWorld, P->bVisible);
             }
         }
         for (const auto& Skel : SkeletalMeshes)
         {
-            AccumulateMesh(Skel.Mesh.get(), true);
+            AccumulateMesh(Skel.Mesh.get(), Skel.LocalToWorld, true);
         }
         for (const auto& Veg : VegetationClusters)
         {
-            AccumulateMesh(Veg.Mesh.get(), true);
+            AccumulateMesh(Veg.Mesh.get(), Veg.LocalToWorld, true);
         }
         for (const auto& Tr : TranslucentObjects)
         {
-            AccumulateMesh(Tr.Mesh.get(), true);
+            AccumulateMesh(Tr.Mesh.get(), Tr.LocalToWorld, true);
         }
 
         return Stats;
