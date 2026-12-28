@@ -105,14 +105,20 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float3 AccumRadiance = float3(0.0, 0.0, 0.0);
     float HitSum = 0.0;
-    const uint NumRays = 4u;
-    const float StartBiasCm = 6.0;
+    const uint NumRays = 8u;
+    const float StartBiasCm = 3.0;
+
+    // High-frequency Interleaved Gradient Noise + R2 quasi-random sequence to avoid diagonal banding
+    float IGN = frac(52.9829189 * frac(dot(float2(DTid.xy) + 0.5, float2(0.06711056, 0.00583715))));
+    float FrameSeq = frac(float(FrameIdx & 1023u) * 0.7548776662466927);
+    float FrameSeq2 = frac(float(FrameIdx & 1023u) * 0.5698402909980532);
 
     for (uint r = 0u; r < NumRays; ++r)
     {
         float2 U;
-        U.x = frac(NoiseSample.x + float(r) * 0.25 + float(FrameIdx & 15u) * 0.75487766);
-        U.y = frac(NoiseSample.y + float(r) * 0.61803399 + float(FrameIdx & 15u) * 0.56984029);
+        U.x = frac(IGN + float(r) * (1.0 / float(NumRays)) + FrameSeq);
+        U.y = frac(NoiseSample.y + float(r) * 0.61803399 + FrameSeq2);
+        float StepJitter = frac(IGN + float(r) * 0.38196601 + FrameSeq2) * 0.5;
         float3 RayDir = CosineSampleHemisphere(U, N);
         float3 RayOrigin = WorldPos + N * StartBiasCm;
 
@@ -121,7 +127,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
         for (uint s = 1u; s <= RaySteps; ++s)
         {
-            float TNorm = (float(s) + NoiseSample.z * 0.5) / float(RaySteps);
+            float TNorm = (float(s) + StepJitter) / float(RaySteps);
             float Dist = RayRadiusCm * (TNorm * TNorm);
             float3 SamplePos = RayOrigin + RayDir * Dist;
 
@@ -143,7 +149,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float RayLinearCm   = NearZ / max(RayDepth, 1e-6);
             float SceneLinearCm = NearZ / max(SceneDepth, 1e-6);
             float DeltaCm = RayLinearCm - SceneLinearCm;
-            if (DeltaCm > 2.5 && DeltaCm < ThicknessCm * (1.0 + TNorm * 1.5))
+            if (DeltaCm > 1.5 && DeltaCm < ThicknessCm * (1.0 + TNorm * 1.5))
             {
                 float4 PrevClip = mul(PrevViewProj, float4(SamplePos, 1.0));
                 float2 PrevUV = (PrevClip.w > 1e-4) ? ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5) : SampUV;
@@ -151,7 +157,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 {
                     float3 Rad = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
                     float Lum = dot(Rad, float3(0.2126, 0.7152, 0.0722));
-                    if (Lum > 6.0) Rad *= (6.0 / Lum); // Clamp fireflies smoothly to reduce flicker
+                    if (Lum > 4.0) Rad *= (4.0 / Lum); // Clamp fireflies smoothly to reduce flicker
 
                     float EdgeFade = smoothstep(0.0, 0.08, min(min(PrevUV.x, 1.0 - PrevUV.x), min(PrevUV.y, 1.0 - PrevUV.y)));
                     float DistFade = 1.0 - smoothstep(0.65, 1.0, TNorm);

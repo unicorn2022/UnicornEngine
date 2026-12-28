@@ -32,6 +32,8 @@ class RegressionCase:
     frames: int = 24
     width: int = 1280
     height: int = 720
+    max_seam_1px: float = 2.0
+    max_seam_2px: float = 3.0
 
 
 @dataclass
@@ -88,15 +90,15 @@ def evaluate_image_health(
 
 
 DEFAULT_CASES = [
-    RegressionCase("sponza_preset0_atrium_gi", 0, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
-    RegressionCase("sponza_preset1_sky_cloud", 1, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
-    RegressionCase("sponza_preset2_shadows", 2, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
-    RegressionCase("sponza_preset3_dynamic_fx", 3, "Content/Scenes/Sponza/Sponza.uscene", ["--taa", "on"]),
+    RegressionCase("sponza_preset0_atrium_gi", 0, "Content/Scenes/Sponza/Sponza.uscene", ["--gi", "hybrid", "--taa", "on"]),
+    RegressionCase("sponza_preset1_sky_cloud", 1, "Content/Scenes/Sponza/Sponza.uscene", ["--gi", "hybrid", "--taa", "on"]),
+    RegressionCase("sponza_preset2_shadows", 2, "Content/Scenes/Sponza/Sponza.uscene", ["--gi", "hybrid", "--taa", "on"]),
+    RegressionCase("sponza_preset3_dynamic_fx", 3, "Content/Scenes/Sponza/Sponza.uscene", ["--gi", "hybrid", "--taa", "on"]),
     RegressionCase(
         "sponza_preset0_taa_off_smoke",
         0,
         "Content/Scenes/Sponza/Sponza.uscene",
-        ["--taa", "off"],
+        ["--gi", "hybrid", "--taa", "off"],
         compare_golden=False,
         frames=8,
     ),
@@ -104,7 +106,7 @@ DEFAULT_CASES = [
         "sponza_dlss_sr_smoke",
         0,
         "Content/Scenes/Sponza/Sponza.uscene",
-        ["--taa", "dlss", "--dlss-quality", "quality"],
+        ["--gi", "hybrid", "--taa", "dlss", "--dlss-quality", "quality"],
         compare_golden=False,
         frames=8,
     ),
@@ -115,6 +117,36 @@ DEFAULT_CASES = [
         ["--gi", "restir", "--denoiser", "dlrr", "--dlss-quality", "quality"],
         compare_golden=False,
         frames=8,
+    ),
+    RegressionCase(
+        "cornell_restir_smoke",
+        0,
+        "Content/Scenes/CornellBox/CornellBox.uscene",
+        ["--gi", "restir", "--taa", "on"],
+        compare_golden=False,
+        frames=24,
+        max_seam_1px=8.0,
+        max_seam_2px=12.0,
+    ),
+    RegressionCase(
+        "cornell_ssgi_smoke",
+        0,
+        "Content/Scenes/CornellBox/CornellBox.uscene",
+        ["--gi", "ssgi", "--taa", "on"],
+        compare_golden=False,
+        frames=24,
+        max_seam_1px=8.0,
+        max_seam_2px=12.0,
+    ),
+    RegressionCase(
+        "cornell_ddgi_smoke",
+        0,
+        "Content/Scenes/CornellBox/CornellBox.uscene",
+        ["--gi", "ddgi", "--taa", "on"],
+        compare_golden=False,
+        frames=24,
+        max_seam_1px=8.0,
+        max_seam_2px=12.0,
     ),
 ]
 
@@ -269,7 +301,11 @@ def main() -> int:
         notes: list[str] = []
 
         if case_ok:
-            health = evaluate_image_health(target_png)
+            health = evaluate_image_health(
+                target_png,
+                max_seam_1px=case.max_seam_1px,
+                max_seam_2px=case.max_seam_2px,
+            )
             health_str = (
                 f"nan={health.invalid_pixels} luma={health.mean_luma:.1f} "
                 f"clip={health.clipped_pct:.2f}% seam={health.seam_1px:.2f}/{health.seam_2px:.2f}"

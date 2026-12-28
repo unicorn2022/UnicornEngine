@@ -22,6 +22,7 @@ namespace
         float GIIntensity;
         uint32 bHasSSGI;
         uint32 bHasDDGI;
+        float SkyIBLScale;
     };
 }
 
@@ -91,7 +92,8 @@ void FLightingCompositePass::AddToRDG(
     FRDGTextureHandle OutputCompositeHDR,
     const FSceneView& View,
     EGIBlendMode Mode,
-    float GIIntensity)
+    float GIIntensity,
+    float SkyIBLScale)
 {
     if (!CompositePSO || !OutputCompositeHDR.IsValid())
     {
@@ -114,7 +116,7 @@ void FLightingCompositePass::AddToRDG(
     if (bHasDDGI) Reads.push_back({ DDGIIrradiance, ERHIAccess::SRVCompute });
 
     Builder.AddPass("LightingCompositePass", Reads, { { OutputCompositeHDR, ERHIAccess::UAVCompute } },
-        [this, DirectHDR, GBuffer, SSGIIrradiance, DDGIIrradiance, OutputCompositeHDR, W, H, Mode, GIIntensity, bHasSSGI, bHasDDGI](FRDGPassExecuteContext& Ctx)
+        [this, DirectHDR, GBuffer, SSGIIrradiance, DDGIIrradiance, OutputCompositeHDR, W, H, Mode, GIIntensity, SkyIBLScale, bHasSSGI, bHasDDGI](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(CompositePSO);
@@ -136,6 +138,7 @@ void FLightingCompositePass::AddToRDG(
         PC.GIIntensity       = std::max(0.0f, GIIntensity);
         PC.bHasSSGI          = bHasSSGI ? 1u : 0u;
         PC.bHasDDGI          = bHasDDGI ? 1u : 0u;
+        PC.SkyIBLScale       = std::clamp(SkyIBLScale, 0.0f, 1.0f);
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
     });

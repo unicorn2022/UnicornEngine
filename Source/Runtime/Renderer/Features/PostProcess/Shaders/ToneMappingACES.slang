@@ -30,7 +30,7 @@ FVSOutput MainVS(uint VertexID : SV_VertexID)
 {
     FVSOutput Out;
     Out.UV = float2((VertexID << 1) & 2, VertexID & 2);
-    Out.Position = float4(Out.UV * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    Out.Position = float4(Out.UV * 2.0 - 1.0, 0.0, 1.0);
     return Out;
 }
 

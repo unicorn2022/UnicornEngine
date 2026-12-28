@@ -67,7 +67,7 @@ float3 SampleDDGIIrradianceVolume(
 
         // Smooth backface wrap weight
         float Backface = (dot(DirToProbe, N) + 1.0) * 0.5;
-        Weight *= (Backface * Backface) + 0.15;
+        Weight *= (Backface * Backface) + 0.05;
 
         // Chebyshev variance visibility test to prevent light leaking
         float2 VisUV   = DDGIProbeAtlasUV(ProbeIdx, -DirToProbe, DDGI_VIS_TILE, 16.0, DDGI_VIS_W, DDGI_VIS_H);
@@ -77,7 +77,7 @@ float3 SampleDDGIIrradianceVolume(
             float Variance = max(abs(Moments.y - Moments.x * Moments.x), 1e-2);
             float Diff     = Dist - Moments.x;
             float Cheb     = Variance / (Variance + Diff * Diff);
-            Weight *= max(Cheb * Cheb * Cheb, 0.05);
+            Weight *= max(Cheb * Cheb * Cheb, 0.02);
         }
 
         Weight = max(Weight, 1e-5);

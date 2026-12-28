@@ -239,7 +239,8 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         Packed[i].Intensity = Src.Intensity;
     }
 
-    // Fit DDGI volume cleanly to scene bounds (+5% padding)
+    // Fit DDGI volume tightly inside scene bounds (-1% inset) so outer probes
+    // do not float outside enclosed rooms (e.g. Cornell Box) and leak sky light.
     FVector BMin = SceneBounds.Min;
     FVector BMax = SceneBounds.Max;
     if ((BMax - BMin).SizeSquared() < 10.0f)
@@ -248,8 +249,8 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         BMax = FVector(1000.0f, 1000.0f, 600.0f);
     }
     const FVector Extent = BMax - BMin;
-    BMin = BMin - Extent * 0.05f;
-    BMax = BMax + Extent * 0.05f;
+    BMin = BMin + Extent * 0.01f;
+    BMax = BMax - Extent * 0.01f;
     const FVector VolExtent = BMax - BMin;
 
     const uint32 PrevIdx = AtlasReadIdx;
@@ -267,12 +268,13 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     Vol.ProbeSpacingX = std::max(10.0f, VolExtent.X / static_cast<float>(ProbeCountX - 1));
     Vol.ProbeSpacingY = std::max(10.0f, VolExtent.Y / static_cast<float>(ProbeCountY - 1));
     Vol.ProbeSpacingZ = std::max(10.0f, VolExtent.Z / static_cast<float>(ProbeCountZ - 1));
+    const float MinSpacing = std::min({ Vol.ProbeSpacingX, Vol.ProbeSpacingY, Vol.ProbeSpacingZ });
     Vol.ProbeCountX = ProbeCountX;
     Vol.ProbeCountY = ProbeCountY;
     Vol.ProbeCountZ = ProbeCountZ;
     ComputeRandomBasis(FrameCounter, Vol.RandomBasis0, Vol.RandomBasis1, Vol.RandomBasis2);
     Vol.Hysteresis = std::clamp(Hysteresis, 0.0f, 0.99f);
-    Vol.NormalBiasCm = std::max(1.0f, NormalBiasCm);
+    Vol.NormalBiasCm = std::min(std::max(1.0f, NormalBiasCm), MinSpacing * 0.35f);
     Vol.RaysPerProbe = RaysPerProbe;
     const FVector LDir = (-Scene.DirectionalLight.Direction).GetSafeNormal();
     Vol.DirLightDir = { LDir.X, LDir.Y, LDir.Z };

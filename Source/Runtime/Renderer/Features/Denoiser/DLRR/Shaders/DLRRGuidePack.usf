@@ -24,16 +24,6 @@ struct FDLRRGuidePackPC
 [[vk::push_constant]]
 ConstantBuffer<FDLRRGuidePackPC> PC;
 
-float3 DecodeOctNormal(float2 E)
-{
-    float2 F = E * 2.0 - 1.0;
-    float3 N = float3(F.x, F.y, 1.0 - abs(F.x) - abs(F.y));
-    float T = saturate(-N.z);
-    N.x += (N.x >= 0.0) ? -T : T;
-    N.y += (N.y >= 0.0) ? -T : T;
-    return normalize(N);
-}
-
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -46,9 +36,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     Texture2D GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBTexIdx)];
     Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthTexIdx)];
 
-    RWTexture2D<float4> OutDiff = BindlessStorageTextures[NonUniformResourceIndex(PC.OutDiffAlbedoIdx)];
-    RWTexture2D<float4> OutSpec = BindlessStorageTextures[NonUniformResourceIndex(PC.OutSpecAlbedoIdx)];
-    RWTexture2D<float4> OutNR   = BindlessStorageTextures[NonUniformResourceIndex(PC.OutNormalRoughIdx)];
+    RWTexture2D<float4> OutDiff = BindlessStorageImages[NonUniformResourceIndex(PC.OutDiffAlbedoIdx)];
+    RWTexture2D<float4> OutSpec = BindlessStorageImages[NonUniformResourceIndex(PC.OutSpecAlbedoIdx)];
+    RWTexture2D<float4> OutNR   = BindlessStorageImages[NonUniformResourceIndex(PC.OutNormalRoughIdx)];
 
     float4 A = GBA.Load(int3(DTid.xy, 0));
     float4 B = GBB.Load(int3(DTid.xy, 0));

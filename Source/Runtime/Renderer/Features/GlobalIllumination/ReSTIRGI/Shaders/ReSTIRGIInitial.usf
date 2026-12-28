@@ -88,12 +88,16 @@ void StoreReservoir(
     Buf.Store4(Base + 48u, uint4(asuint(VisiblePos), Valid));
 }
 
-float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol)
+float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity)
 {
+    if (SunIntensity <= 1e-4)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
     float Up = saturate(RayDir.z);
     float3 Sky = lerp(float3(0.22, 0.28, 0.38), float3(0.38, 0.52, 0.74), pow(Up, 0.6));
     float SunGlow = pow(max(dot(RayDir, SunDir), 0.0), 32.0) * 0.35;
-    return Sky + SunCol * SunGlow;
+    return (Sky + SunCol * SunGlow) * saturate(SunIntensity / 2.0);
 }
 
 float4x4 LoadInstanceWorldMat(RWByteAddressBuffer InstBuf, uint InstIdx)
@@ -139,7 +143,7 @@ float3 ShadeRTHit(in FReSTIRViewUniformGPU View, float3 HitPos, float3 HitN, flo
     }
 
     float Lum = Luminance(Radiance);
-    if (Lum > 20.0) Radiance *= (20.0 / Lum);
+    if (Lum > 12.0) Radiance *= (12.0 / Lum);
     return Radiance;
 }
 
@@ -215,7 +219,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         View.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu)
     {
         bUsedRT = true;
-        const uint RTCandidates = 2u;
+        const uint RTCandidates = 4u;
         const float MaxRayT = max(RayRadiusCm * 3.0, 2000.0);
         float3 SunDir = normalize(View.DirLightDir);
         RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
@@ -226,16 +230,20 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
         SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
 
+        float BaseU = Rand01(Rng);
+        float BaseV = Rand01(Rng);
         for (uint c = 0u; c < RTCandidates; ++c)
         {
-            float2 U = float2(Rand01(Rng), Rand01(Rng));
+            float2 U = float2(
+                frac(BaseU + float(c) * 0.25),
+                frac(BaseV + float(c) * 0.61803399));
             float3 RayDir = CosineSampleHemisphere(U, N);
-            float3 RayOrigin = WorldPos + N * 4.0;
+            float3 RayOrigin = WorldPos + N * 1.5;
 
             RayDesc Desc;
             Desc.Origin    = RayOrigin;
             Desc.Direction = RayDir;
-            Desc.TMin      = 4.0;
+            Desc.TMin      = 1.0;
             Desc.TMax      = MaxRayT;
 
             RayQuery<RAY_FLAG_FORCE_OPAQUE> Q;
@@ -244,7 +252,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
             float3 HitPos  = RayOrigin + RayDir * 10000.0;
             float3 HitNorm = -RayDir;
-            float3 HitRad  = EvalSkyDome(RayDir, SunDir, View.DirLightColor);
+            float3 HitRad  = EvalSkyDome(RayDir, SunDir, View.DirLightColor, View.DirLightIntensity);
 
             if (Q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
@@ -400,6 +408,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     float W = (Valid != 0u && M > 0u && SelPHat > 1e-5) ? (WeightSum / (float(M) * SelPHat)) : 0.0;
-    W = min(W, 20.0);
+    W = min(W, 8.0);
     StoreReservoir(OutRes, PixelIdx, SelPos, WeightSum, SelNorm, M, SelRad, W, WorldPos, Valid);
 }

@@ -32,7 +32,8 @@ public:
         FRDGTextureHandle OutputCompositeHDR,
         const FSceneView& View,
         EGIBlendMode Mode,
-        float GIIntensity = 1.0f);
+        float GIIntensity = 1.0f,
+        float SkyIBLScale = 1.0f);
 
 private:
     FRenderPassDesc Desc;

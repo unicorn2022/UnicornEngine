@@ -115,7 +115,8 @@ float3 EvaluateSkyAtmosphere(float3 RayDir, float3 SunDir, float3 SunColor, floa
         float GroundFade = smoothstep(0.0, 0.25, -RayDir.z);
         Sky = lerp(HorizonBase, float3(0.08, 0.09, 0.11), GroundFade);
     }
-    return Sky;
+    float SunVisScale = (SunIntensity > 1e-4) ? saturate(SunIntensity / 1.5) : 0.0;
+    return Sky * SunVisScale;
 }
 
 float SampleCloudDensity(float3 WorldPosCm, float TimeSec, float Coverage, float DensityScale, float WindSpeed, float CloudBottom, float CloudTop)
@@ -240,6 +241,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float4 InputHDR = BindlessTextures[NonUniformResourceIndex(PC.InputHDRIdx)].Load(int3(DTid.xy, 0));
     float Depth     = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(NearSamp, UV, 0).r;
+    RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
+
+    // When directional sun is completely off, render black sky and pass geometry HDR untouched (no fake fog/sky glow)
+    if (SunIntensity <= 1e-4)
+    {
+        OutHDR[DTid.xy] = (Depth <= 1e-6) ? float4(0.0, 0.0, 0.0, 1.0) : InputHDR;
+        return;
+    }
 
     // Reconstruct ray safely without dividing by infinite far-plane W=0
     float3 WorldNear = ReconstructWorldPos(UV, 1.0, InvViewProj);
@@ -247,7 +256,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 RayDir    = normalize(WorldMid - WorldNear);
 
     float3 SkyCol = EvaluateSkyAtmosphere(RayDir, SunDir, SunColor, SunIntensity);
-    RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
 
     if (Depth <= 1e-6)
     {

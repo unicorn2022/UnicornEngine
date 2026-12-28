@@ -7,7 +7,7 @@
     "DeferredDecal":        { "Impl": "DeferredDecalPass",             "Pos": [560, 220] },
     "Shadow":               { "Impl": "CascadedShadowPass",            "Pos": [560, 60] },
     "DeferredLighting":     { "Impl": "ClusteredDeferredLightingPass", "Pos": [830, 130] },
-    "GlobalIllumination":   { "Impl": "HybridGIPass",                  "Pos": [830, 340] },
+    "GlobalIllumination":   { "Impl": "ReSTIRGIPass",                  "Pos": [830, 340] },
     "GIDenoiser":           { "Impl": "SVGFDenoiserPass",              "Pos": [1100, 340] },
     "LightingComposite":    { "Impl": "LightingCompositePass",         "Pos": [1370, 190] },
     "SkyAndCloud":          { "Impl": "SkyAndCloudPass",               "Pos": [1620, 140] },

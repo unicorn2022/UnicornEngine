@@ -69,6 +69,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
+    // Compute 3x3 spatial mean and variance for gentle firefly suppression
+    // and variance bootstrapping on disoccluded pixels (never hard-clamping valid history to 0).
     float4 Mean = float4(0.0, 0.0, 0.0, 0.0);
     float4 M2   = float4(0.0, 0.0, 0.0, 0.0);
     for (int dy = -1; dy <= 1; ++dy)
@@ -82,17 +84,24 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
     Mean /= 9.0;
-    float4 StdDev = sqrt(max(M2 / 9.0 - Mean * Mean, 0.0));
-    float4 ClampMin = max(Mean - StdDev * 3.5, 0.0);
-    float4 ClampMax = Mean + StdDev * 3.5;
+    float4 Var3x3 = max(M2 / 9.0 - Mean * Mean, 0.0);
+    float SpatialLumMean = Luminance(Mean.rgb);
+    float SpatialLumVar  = max(Luminance(Var3x3.rgb), 0.0);
+
+    float CurrLum = Luminance(Curr.rgb);
+    float FireflyCap = max(SpatialLumMean * 4.0 + 1.0, 4.0);
+    if (CurrLum > FireflyCap)
+    {
+        Curr.rgb *= (FireflyCap / CurrLum);
+        CurrLum = FireflyCap;
+    }
 
     float2 MV = MVTex.SampleLevel(NearSamp, UV, 0).xy;
     float2 PrevUV = UV - MV;
 
     bool bValidHistory = (PC.bHasHistory != 0u) && all(PrevUV >= 0.0) && all(PrevUV <= 1.0);
     float4 PrevRad = Curr;
-    float Lum = Luminance(Curr.rgb);
-    float2 PrevMom = float2(Lum, Lum * Lum);
+    float2 PrevMom = float2(CurrLum, CurrLum * CurrLum);
     float HistLen = 1.0;
 
     if (bValidHistory)
@@ -104,23 +113,30 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float4 PrevDN = PrevDNTex.SampleLevel(NearSamp, PrevUV, 0);
         float DepthDiff = abs(PrevDN.x - LinearCm) / max(LinearCm, 10.0);
         float NormDot = dot(PrevDN.yzw, N);
-        if (PrevDN.x <= 1e-4 || DepthDiff > 0.12 || NormDot < 0.85)
+        if (PrevDN.x <= 1e-4 || DepthDiff > 0.10 || NormDot < 0.85)
         {
             bValidHistory = false;
         }
         else
         {
-            PrevRad = clamp(PrevRadTex.SampleLevel(LinSamp, PrevUV, 0), ClampMin, ClampMax);
+            PrevRad = PrevRadTex.SampleLevel(LinSamp, PrevUV, 0);
             float4 PM = PrevMomTex.SampleLevel(LinSamp, PrevUV, 0);
             PrevMom = PM.xy;
-            HistLen = min(PM.z + 1.0, 24.0);
+            HistLen = min(PM.z + 1.0, 48.0);
         }
     }
 
-    float Alpha = bValidHistory ? max(1.0 / HistLen, 0.06) : 1.0;
+    float Alpha = bValidHistory ? max(1.0 / HistLen, 0.03) : 1.0;
     float4 OutColor = lerp(PrevRad, Curr, Alpha);
-    float M1 = lerp(PrevMom.x, Lum, Alpha);
-    float M2Out = lerp(PrevMom.y, Lum * Lum, Alpha);
+    float M1 = lerp(PrevMom.x, CurrLum, Alpha);
+    float M2Out = lerp(PrevMom.y, CurrLum * CurrLum, Alpha);
+
+    // Bootstrap variance spatially when history is short so A-Trous smooths freshly disoccluded pixels
+    if (HistLen < 4.0)
+    {
+        float MinM2 = M1 * M1 + max(SpatialLumVar, 0.04);
+        M2Out = max(M2Out, MinM2);
+    }
 
     OutRad[DTid.xy] = OutColor;
     OutMom[DTid.xy] = float4(M1, M2Out, HistLen, 0.0);

@@ -671,7 +671,7 @@ namespace
             const std::filesystem::path TempSpv = std::filesystem::temp_directory_path() / NameBuf;
 
             FString Cmd = "\"" + SlangExe + "\" \"" + PhysicalPath + "\" -target spirv -profile spirv_1_6 "
-                        + "-entry " + Request.EntryPoint + " -fvk-use-scalar-layout";
+                        + "-entry " + Request.EntryPoint + " -fvk-use-scalar-layout -fvk-use-entrypoint-name";
             for (const auto& Dir : Manager->GetAllPhysicalShaderDirs())
             {
                 Cmd += " -I \"" + Dir + "\"";
@@ -682,7 +682,13 @@ namespace
             }
             Cmd += " -o \"" + TempSpv.string() + "\"";
 
+#ifdef _WIN32
+            // Wrap entire command in quotes so cmd.exe /c does not strip quotes around SlangExe with spaces
+            const FString SysCmd = "\"" + Cmd + "\"";
+            const int Ret = std::system(SysCmd.c_str());
+#else
             const int Ret = std::system(Cmd.c_str());
+#endif
             if (Ret != 0 || !std::filesystem::exists(TempSpv))
             {
                 std::error_code Ec;

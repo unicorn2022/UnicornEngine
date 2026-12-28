@@ -73,7 +73,7 @@ int main()
         check(Asset.GetStageImpl("Visibility") == "GPUDrivenVisibilityPass");
         check(Asset.GetStageImpl("Shadow") == "CascadedShadowPass");
         check(Asset.GetStageImpl("DeferredLighting") == "ClusteredDeferredLightingPass");
-        check(Asset.GetStageImpl("GlobalIllumination") == "HybridGIPass");
+        check(Asset.GetStageImpl("GlobalIllumination") == "ReSTIRGIPass");
         check(Asset.GetStageImpl("GIDenoiser") == "SVGFDenoiserPass");
         check(Asset.GetStageImpl("LightingComposite") == "LightingCompositePass");
         check(Asset.GetStageImpl("DeferredDecal") == "DeferredDecalPass");

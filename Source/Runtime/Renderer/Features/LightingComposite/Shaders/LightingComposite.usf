@@ -21,6 +21,7 @@ struct FLightingCompositePC
     float GIIntensity;
     uint bHasSSGI;
     uint bHasDDGI;
+    float SkyIBLScale;
 };
 
 [[vk::push_constant]]
@@ -58,7 +59,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float AO         = GBC.a;
     float3 KD        = (1.0 - Metallic) * BaseColor * AO;
 
-    float3 SkyFallback = EvaluateHemisphereDiffuseIrradiance(N);
+    float3 SkyFallback = EvaluateHemisphereDiffuseIrradiance(N) * PC.SkyIBLScale;
     float3 IndirectIrr = SkyFallback;
 
     if (PC.BlendMode == 1u && PC.bHasSSGI != 0u) // SSGI-Only

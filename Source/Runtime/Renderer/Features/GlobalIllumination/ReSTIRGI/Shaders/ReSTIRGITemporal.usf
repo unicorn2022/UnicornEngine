@@ -105,7 +105,7 @@ float ComputeJacobian(FReservoir R, float3 CurrPos)
     float3 CurrDir = CurrVec * rsqrt(CurrDistSq);
     float CosPrev = max(abs(dot(R.SampleNormal, PrevDir)), 0.05);
     float CosCurr = max(abs(dot(R.SampleNormal, CurrDir)), 0.05);
-    return clamp((CosCurr / CosPrev) * (PrevDistSq / CurrDistSq), 0.1, 10.0);
+    return clamp((CosCurr / CosPrev) * (PrevDistSq / CurrDistSq), 0.33, 3.0);
 }
 
 [numthreads(8, 8, 1)]
@@ -172,7 +172,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 FReservoir Hist = LoadReservoir(PrevBuf, PrevIdx);
                 if (Hist.Valid != 0u && Hist.M > 0u)
                 {
-                    uint HistM = min(Hist.M, 20u);
+                    uint HistM = min(Hist.M, 30u);
                     float HistPHat = ComputeTargetPdf(Hist, CurrPos, CurrNorm);
                     float J = ComputeJacobian(Hist, CurrPos);
                     float HistWeight = HistPHat * Hist.W * float(HistM) * J;
@@ -193,6 +193,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
     OutR.M = min(OutR.M, 32u);
-    OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? min(OutR.WeightSum / (float(OutR.M) * FinalPHat), 20.0) : 0.0;
+    OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? min(OutR.WeightSum / (float(OutR.M) * FinalPHat), 8.0) : 0.0;
     StoreReservoir(OutBuf, PixelIdx, OutR);
 }

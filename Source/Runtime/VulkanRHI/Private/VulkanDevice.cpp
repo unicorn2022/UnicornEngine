@@ -408,9 +408,14 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     Feat12.bufferDeviceAddress = VK_TRUE;
     Feat12.scalarBlockLayout = VK_TRUE;
 
+    VkPhysicalDeviceVulkan11Features Feat11{};
+    Feat11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+    Feat11.pNext = &Feat12;
+    Feat11.shaderDrawParameters = VK_TRUE;
+
     VkPhysicalDeviceFeatures2 Feat2{};
     Feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-    Feat2.pNext = &Feat12;
+    Feat2.pNext = &Feat11;
     Feat2.features.samplerAnisotropy = VK_TRUE;
     Feat2.features.multiDrawIndirect = VK_TRUE;
     Feat2.features.drawIndirectFirstInstance = VK_TRUE;

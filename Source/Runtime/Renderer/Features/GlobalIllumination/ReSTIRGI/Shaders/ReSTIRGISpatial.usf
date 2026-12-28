@@ -149,8 +149,8 @@ bool CheckVisibility(
         RayDesc Desc;
         Desc.Origin    = StartPos;
         Desc.Direction = Delta / Dist;
-        Desc.TMin      = 2.0;
-        Desc.TMax      = max(Dist - 6.0, 2.01);
+        Desc.TMin      = 1.0;
+        Desc.TMax      = max(Dist - 2.5, 1.01);
 
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
         Q.TraceRayInline(BindlessTLAS, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
@@ -253,16 +253,20 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         // Evaluate neighbor sample shifted to center pixel
         if (NR.Valid != 0u && NR.W > 0.0 && Mi > 0.0)
         {
+            float J_i_to_q = ComputeJacobianBetween(NR.SamplePos, NR.SampleNormal, NR.VisiblePos, CurrPos);
             float p_q_xi = ComputeTargetPdf(NR, CurrPos, CurrNorm);
-            if (p_q_xi > 1e-5)
+            if (J_i_to_q > 3.0 || J_i_to_q < 0.2)
             {
-                if (!CheckVisibility(View, CurrPos + CurrNorm * 6.0, NR.SamplePos, DepthTex, NearSamp))
+                p_q_xi = 0.0;
+            }
+            else if (p_q_xi > 1e-5)
+            {
+                if (!CheckVisibility(View, CurrPos + CurrNorm * 2.0, NR.SamplePos, DepthTex, NearSamp))
                 {
                     p_q_xi = 0.0;
                 }
             }
 
-            float J_i_to_q = ComputeJacobianBetween(NR.SamplePos, NR.SampleNormal, NR.VisiblePos, CurrPos);
             float p_i_xi = ComputeTargetPdf(NR, NPos, NNorm);
             float DenomI = Mi * p_i_xi + (Mc * InvK) * p_q_xi * J_i_to_q;
             float m_i = (DenomI > 1e-6) ? (InvK * (Mi * p_i_xi) / DenomI) : 0.0;
@@ -306,7 +310,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     // Pairwise MIS weights already normalize across center + K neighbors: W = w_sum / p_hat
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
     OutR.M = uint(min(TotalM, 48.0));
-    OutR.W = (OutR.Valid != 0u && FinalPHat > 1e-5) ? min(WeightSum / FinalPHat, 20.0) : 0.0;
+    OutR.W = (OutR.Valid != 0u && FinalPHat > 1e-5) ? min(WeightSum / FinalPHat, 8.0) : 0.0;
     OutR.WeightSum = WeightSum;
     OutR.VisiblePos = CurrPos;
     StoreReservoir(DstBuf, PixelIdx, OutR);

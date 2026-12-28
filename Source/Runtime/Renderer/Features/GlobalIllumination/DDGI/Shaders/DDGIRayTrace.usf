@@ -29,12 +29,16 @@ float3 SphericalFibonacci(uint Idx, uint Total)
     return float3(cos(Phi) * R, sin(Phi) * R, Z);
 }
 
-float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol)
+float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity)
 {
+    if (SunIntensity <= 1e-4)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
     float Up = saturate(RayDir.z);
     float3 Sky = lerp(float3(0.22, 0.28, 0.38), float3(0.38, 0.52, 0.74), pow(Up, 0.6));
     float SunGlow = pow(max(dot(RayDir, SunDir), 0.0), 32.0) * 0.35;
-    return Sky + SunCol * SunGlow;
+    return (Sky + SunCol * SunGlow) * saturate(SunIntensity / 2.0);
 }
 
 float3 ShadeSurfaceHit(
@@ -94,7 +98,7 @@ float4x4 LoadInstanceWorldMat(RWByteAddressBuffer InstBuf, uint InstIdx)
     return LoadMat4TypedRW(InstBuf, InstIdx * 160u);
 }
 
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
     uint ProbeIdx = Gid.x;
@@ -136,7 +140,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
         RayDesc Desc;
         Desc.Origin = ProbePos;
         Desc.Direction = RayDir;
-        Desc.TMin = 2.0;
+        Desc.TMin = 1.0;
         Desc.TMax = MaxProbeDist;
 
         RayQuery<RAY_FLAG_FORCE_OPAQUE> Q;
@@ -172,6 +176,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneInstanceBufIdx)];
             float4x4 WMat = LoadInstanceWorldMat(InstBuf, InstIdx);
             float3 HitN = normalize(mul((float3x3)WMat, LocalN));
+            // Flip back-facing normals to match double-sided scene meshes (e.g. Cornell Box)
             if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
 
             RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTTriMatBufIdx)];
@@ -199,7 +204,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
         }
         else
         {
-            Radiance = EvalSkyDome(RayDir, SunDir, Vol.DirLightColor);
+            Radiance = EvalSkyDome(RayDir, SunDir, Vol.DirLightColor, Vol.DirLightIntensity);
             HitDist = MaxProbeDist;
         }
     }
@@ -239,7 +244,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 
         if (!bHitVoxel)
         {
-            Radiance = EvalSkyDome(RayDir, SunDir, Vol.DirLightColor);
+            Radiance = EvalSkyDome(RayDir, SunDir, Vol.DirLightColor, Vol.DirLightIntensity);
             HitDist = MaxProbeDist;
         }
     }

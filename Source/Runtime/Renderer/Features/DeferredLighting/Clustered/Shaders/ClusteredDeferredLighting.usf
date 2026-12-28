@@ -49,11 +49,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.SceneHDRUavIdx)];
 
+    float DirLightInt    = ViewU.DirLightInt;
+    float SkyIBLScale    = (DirLightInt > 1e-4) ? saturate(DirLightInt / 2.0) : 0.0;
+
     // Reversed-Z sky background (Depth == 0.0)
     if (Depth <= 1e-6)
     {
         float Grad = saturate(1.0 - UV.y);
-        float3 Sky = lerp(float3(0.07, 0.09, 0.14), float3(0.24, 0.38, 0.62), Grad);
+        float3 Sky = lerp(float3(0.07, 0.09, 0.14), float3(0.24, 0.38, 0.62), Grad) * SkyIBLScale;
         OutHDR[DTid.xy] = float4(Sky, 1.0);
         return;
     }
@@ -64,7 +67,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 DirLightDir   = ViewU.DirLightDir;
     float FarZ           = ViewU.FarZ;
     float3 DirLightColor = ViewU.DirLightColor;
-    float DirLightInt    = ViewU.DirLightInt;
     uint ShadowDataIdx   = ViewU.ShadowDataIdx;
 
     float4 GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferAIdx)].SampleLevel(S, UV, 0);
@@ -93,7 +95,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 LDir = normalize(DirLightDir);
     float Shadow = SampleCSMShadow(ShadowDataIdx, WorldPos, N, ViewDepthCm);
     float3 Color = EvaluateShadingModelDirect(ShadingID, N, V, LDir, BaseColor, Metallic, Roughness, DirLightColor * DirLightInt) * Shadow;
-    Color += EvaluateShadingModelIBL(ShadingID, N, V, BaseColor, Metallic, Roughness, AO, PC.bSuppressDiffuseIBL != 0u);
+    Color += EvaluateShadingModelIBL(ShadingID, N, V, BaseColor, Metallic, Roughness, AO, PC.bSuppressDiffuseIBL != 0u) * SkyIBLScale;
     Color += Emissive;
 
     // 2. Lookup 3D cluster & accumulate local dynamic lights in a single pass

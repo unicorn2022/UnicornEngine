@@ -212,12 +212,17 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     }
     else
     {
-        const FString DefaultScene = FPaths::ScenesDir() + "/Sponza/Sponza.uscene";
+        const FString DefaultScene = FPaths::ScenesDir() + "/CornellBox/CornellBox.uscene";
+        const FString FallbackSponza = FPaths::ScenesDir() + "/Sponza/Sponza.uscene";
         const FString SubmoduleGltf = FPaths::ScenesDir() + "/Sponza/Assets/Sponza.gltf";
         const FString LegacySponza = FPaths::ContentDir() + "/Samples/Sponza/Sponza.gltf";
         if (std::filesystem::exists(DefaultScene))
         {
             bWorldLoaded = ActiveWorld->LoadSceneFromFile(DefaultScene, VulkanRHI);
+        }
+        else if (std::filesystem::exists(FallbackSponza))
+        {
+            bWorldLoaded = ActiveWorld->LoadSceneFromFile(FallbackSponza, VulkanRHI);
         }
         else if (std::filesystem::exists(SubmoduleGltf))
         {

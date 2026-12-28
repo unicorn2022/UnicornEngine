@@ -12,7 +12,7 @@ public:
     static constexpr uint32 ProbeCountY = 8;
     static constexpr uint32 ProbeCountZ = 16;
     static constexpr uint32 TotalProbes = ProbeCountX * ProbeCountY * ProbeCountZ; // 2,048
-    static constexpr uint32 RaysPerProbe = 64;
+    static constexpr uint32 RaysPerProbe = 128;
     static constexpr uint32 AtlasProbesX = 64;
     static constexpr uint32 AtlasProbesY = 32; // 64*32 = 2,048
     static constexpr uint32 IrrTileSize = 10;  // 8x8 interior + 1px border
@@ -42,7 +42,7 @@ public:
         uint64 FrameIndex = 0,
         const FGPUScene* GPUScene = nullptr);
 
-    float Hysteresis = 0.94f;
+    float Hysteresis = 0.97f;
     float NormalBiasCm = 14.0f;
     bool IsUsingHardwareRayQuery() const { return bHardwareRayQueryAvailable; }
 

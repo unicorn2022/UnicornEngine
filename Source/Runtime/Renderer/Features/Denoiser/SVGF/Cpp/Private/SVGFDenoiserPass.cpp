@@ -265,9 +265,11 @@ FRDGTextureHandle FSVGFDenoiserPass::AddToRDG(
         });
     };
 
-    AddAtrous("SVGF_Atrous_0", CurrRadH, Tmp1,   1u);
-    AddAtrous("SVGF_Atrous_1", Tmp1,     Tmp2,   2u);
-    AddAtrous("SVGF_Atrous_2", Tmp2,     OutTex, 4u);
+    AddAtrous("SVGF_Atrous_0", CurrRadH, Tmp1,    1u);
+    AddAtrous("SVGF_Atrous_1", Tmp1,     Tmp2,    2u);
+    AddAtrous("SVGF_Atrous_2", Tmp2,     Tmp1,    4u);
+    AddAtrous("SVGF_Atrous_3", Tmp1,     Tmp2,    8u);
+    AddAtrous("SVGF_Atrous_4", Tmp2,     OutTex, 16u);
 
     HistoryReadIdx = CurrIdx;
     bHasHistory = true;

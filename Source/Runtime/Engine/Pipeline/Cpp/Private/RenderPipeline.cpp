@@ -210,7 +210,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("DeferredDecal",        LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  "DeferredDecalPass",            { "DeferredDecalPass" });
     AddStage("Shadow",               LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  "CascadedShadowPass",           { "CascadedShadowPass" });
     AddStage("DeferredLighting",     LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
-    AddStage("GlobalIllumination",   LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  "HybridGIPass",                  { "HybridGIPass", "SSGIPass", "DDGIPass", "ReSTIRGIPass" });
+    AddStage("GlobalIllumination",   LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
     AddStage("GIDenoiser",           LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass" });
     AddStage("LightingComposite",    LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  "LightingCompositePass",         { "LightingCompositePass" });
     AddStage("SkyAndCloud",          LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  "SkyAndCloudPass",              { "SkyAndCloudPass" });
@@ -338,7 +338,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
     {
         auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
         const FString CompImpl = Ctx.GetStageImpl("LightingComposite", "LightingCompositePass");
-        const FString GIImpl = Ctx.GetStageImpl("GlobalIllumination", "HybridGIPass");
+        const FString GIImpl = Ctx.GetStageImpl("GlobalIllumination", "ReSTIRGIPass");
         State.bUseComposite = (CompImpl == "LightingCompositePass");
         if (GIImpl == "SSGIPass")          State.GIMode = EGIBlendMode::SSGI;
         else if (GIImpl == "DDGIPass")     State.GIMode = EGIBlendMode::DDGI;
@@ -374,7 +374,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             Ctx.ViewportState.EnsureCompositeHistory(W, H);
             const uint32 PrevIdx = Ctx.ViewportState.CompositeHistoryIdx;
             const uint32 CurrIdx = 1u - Ctx.ViewportState.CompositeHistoryIdx;
-            if (State.bUseSSGI && Ctx.ViewportState.bCompositeHistoryValid[PrevIdx] && PrevIdx != CurrIdx && Ctx.ViewportState.CompositeHistory[PrevIdx])
+            if ((State.bUseSSGI || State.bUseReSTIR) && Ctx.ViewportState.bCompositeHistoryValid[PrevIdx] && PrevIdx != CurrIdx && Ctx.ViewportState.CompositeHistory[PrevIdx])
             {
                 State.PrevCompositeHDR = Ctx.Builder.RegisterExternalTexture(
                     "CompositeHDR_Prev", Ctx.ViewportState.CompositeHistory[PrevIdx], ERHIAccess::SRVCompute);
@@ -458,7 +458,10 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
         if (State.bUseComposite && State.CurrCompositeHDR.IsValid())
         {
-            LightingCompositePass.AddToRDG(Ctx.Builder, State.GBuffer, State.DirectHDR, State.SSGIHandle, State.DDGIHandle, State.CurrCompositeHDR, Ctx.View, State.GIMode, GIIntensity);
+            const float SkyIBLScale = (Ctx.Scene.DirectionalLight.Intensity > 1e-4f)
+                ? std::min(Ctx.Scene.DirectionalLight.Intensity / 2.0f, 1.0f)
+                : 0.0f;
+            LightingCompositePass.AddToRDG(Ctx.Builder, State.GBuffer, State.DirectHDR, State.SSGIHandle, State.DDGIHandle, State.CurrCompositeHDR, Ctx.View, State.GIMode, GIIntensity, SkyIBLScale);
             State.FinalHDR = State.CurrCompositeHDR;
         }
         Ctx.Blackboard.SetTexture("CompositeHDR", State.FinalHDR);
@@ -535,7 +538,7 @@ void FRenderPipeline::ResetDefaultGraph()
         { "DeferredDecal",        { "DeferredDecalPass",            560.0f, 220.0f } },
         { "Shadow",               { "CascadedShadowPass",            560.0f,  60.0f } },
         { "DeferredLighting",     { "ClusteredDeferredLightingPass", 830.0f, 130.0f } },
-        { "GlobalIllumination",   { "HybridGIPass",                  830.0f, 340.0f } },
+        { "GlobalIllumination",   { "ReSTIRGIPass",                  830.0f, 340.0f } },
         { "GIDenoiser",           { "SVGFDenoiserPass",             1100.0f, 340.0f } },
         { "LightingComposite",    { "LightingCompositePass",        1370.0f, 190.0f } },
         { "SkyAndCloud",          { "SkyAndCloudPass",              1620.0f, 140.0f } },
