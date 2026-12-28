@@ -27,17 +27,24 @@ namespace
         uint32 LocalShadowCount;         //  296..299
         float LocalAtlasResolution;      //  300..303
         float PointFaceViewProj[48][16]; //  304..3375 (8 point lights * 6 cube faces)
+        float CascadeTexelWorld[4];      // 3376..3391 (per-cascade world texel size in cm)
+        float CascadeDepthRange[4];      // 3392..3407 (per-cascade light-space depth range in cm)
+        float SunDirToLight[3];          // 3408..3419 (unit vector pointing toward directional light)
+        float Pad0;                      // 3420..3423
     };
-    static_assert(sizeof(FCSMShadowDataGPU) == 3376, "FCSMShadowDataGPU must be 3376 bytes");
+    static_assert(sizeof(FCSMShadowDataGPU) == 3424, "FCSMShadowDataGPU must be 3424 bytes");
 
     FMatrix ComputeCascadeViewProj(
         const FSceneView& View,
         const FVector& LightRayDir,
         float SplitNear,
         float SplitFar,
-        uint32 QuadrantRes)
+        uint32 QuadrantRes,
+        float BackOffset,
+        float& OutTexelWorld,
+        float& OutDepthRange)
     {
-        const FMatrix InvVP = View.InvViewProjMatrix;
+        const FMatrix InvVP = View.InvViewProjMatrixUnjittered;
         const FVector CornersNDC[8] = {
             { -1, -1, 1 }, { 1, -1, 1 }, { -1, 1, 1 }, { 1, 1, 1 },
             { -1, -1, 0 }, { 1, -1, 0 }, { -1, 1, 0 }, { 1, 1, 0 }
@@ -81,7 +88,6 @@ namespace
             ? FVector(0.0f, 1.0f, 0.0f)
             : FVector::UpVector();
 
-        constexpr float BackOffset = 3000.0f;
         const FMatrix LightOriginView = FMatrix::LookAtLH(FVector::ZeroVector(), Dir, UpHint);
         const FVector CenterLS = LightOriginView.TransformPosition(Center);
         const float TexelWorld = (Radius * 2.0f) / static_cast<float>(QuadrantRes);
@@ -91,6 +97,8 @@ namespace
         const FVector SnappedCenter = InvLightOriginView.TransformPosition(FVector(SnappedX, SnappedY, CenterLS.Z));
 
         const float DepthRange = Radius * 2.0f + BackOffset + 1000.0f;
+        OutTexelWorld = TexelWorld;
+        OutDepthRange = DepthRange;
         const FMatrix LightView = FMatrix::LookAtLH(SnappedCenter - Dir * (Radius + BackOffset), SnappedCenter, UpHint);
         const FMatrix LightProj = FMatrix::OrthoReversedZ(-Radius, Radius, -Radius, Radius, 10.0f, DepthRange);
         return LightProj * LightView;
@@ -219,18 +227,35 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
     Out.PointLightShadowSlots.assign(Scene.PointLights.size(), -1);
 
     const bool bDirShadow = Scene.DirectionalLight.bEnabled && Scene.DirectionalLight.bCastShadow;
-    const float Splits[4] = { 550.0f, 1500.0f, 3800.0f, 10000.0f };
+    float SceneScale = 1.0f;
+    if (Scene.SceneBounds.bIsValid)
+    {
+        const float SceneRadius = (Scene.SceneBounds.Max - Scene.SceneBounds.Min).Size() * 0.5f;
+        SceneScale = std::clamp(SceneRadius / 4000.0f, 1.0f, 12.0f);
+    }
+    const float Splits[4] = {
+        550.0f * SceneScale,
+        1500.0f * SceneScale,
+        3800.0f * SceneScale,
+        10000.0f * SceneScale
+    };
+    const float BackOffset = 3000.0f * SceneScale;
     FMatrix CascadeVPs[4];
+    float CascadeTexelWorld[4]{ 1.0f, 2.0f, 4.0f, 8.0f };
+    float CascadeDepthRange[4]{ 6000.0f, 8000.0f, 12000.0f, 24000.0f };
     const uint32 QuadrantRes = AtlasResolution / 2u;
     if (bDirShadow)
     {
         float PrevSplit = View.NearZ;
         for (uint32 c = 0; c < CascadeCount; ++c)
         {
-            CascadeVPs[c] = ComputeCascadeViewProj(View, Scene.DirectionalLight.Direction, PrevSplit, Splits[c], QuadrantRes);
+            CascadeVPs[c] = ComputeCascadeViewProj(
+                View, Scene.DirectionalLight.Direction, PrevSplit, Splits[c], QuadrantRes, BackOffset,
+                CascadeTexelWorld[c], CascadeDepthRange[c]);
             PrevSplit = Splits[c];
         }
     }
+    const FVector SunToLight = (-Scene.DirectionalLight.Direction).GetSafeNormal();
 
     // Collect up to MaxPointShadowLights point lights requesting dynamic shadows
     TArray<FVector> ShadowLightPositions;
@@ -269,7 +294,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
     }
 
     Builder.AddPass("CascadedShadowPass", {}, Writes,
-        [this, AtlasHandle, LocalAtlasHandle, ActiveShadowBuf, CascadeVPs, Splits, bDirShadow,
+        [this, AtlasHandle, LocalAtlasHandle, ActiveShadowBuf, CascadeVPs, Splits, CascadeTexelWorld, CascadeDepthRange, SunToLight, bDirShadow,
          LocalShadowCount, LocalFaceVPs = std::move(LocalFaceVPs), &Scene, QuadrantRes](FRDGPassExecuteContext& Ctx)
     {
         if (!DepthPSO || !ActiveShadowBuf) return;
@@ -283,8 +308,14 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
             {
                 std::memcpy(GPUData.CascadeViewProj[c], CascadeVPs[c].Data(), sizeof(GPUData.CascadeViewProj[c]));
             }
-            GPUData.CascadeSplits[c] = Splits[c];
+            GPUData.CascadeSplits[c]     = Splits[c];
+            GPUData.CascadeTexelWorld[c] = CascadeTexelWorld[c];
+            GPUData.CascadeDepthRange[c] = CascadeDepthRange[c];
         }
+        GPUData.SunDirToLight[0]       = SunToLight.X;
+        GPUData.SunDirToLight[1]       = SunToLight.Y;
+        GPUData.SunDirToLight[2]       = SunToLight.Z;
+        GPUData.Pad0                   = 0.0f;
         GPUData.ShadowAtlasTexIdx      = AtlasTex->GetBindlessIndex();
         GPUData.ShadowSamplerIdx       = NearestClampSampler->GetBindlessIndex();
         GPUData.AtlasResolution        = static_cast<float>(AtlasResolution);

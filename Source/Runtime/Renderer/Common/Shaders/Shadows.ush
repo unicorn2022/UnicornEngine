@@ -56,11 +56,18 @@ float SampleSingleCascadePCF(
     float3 WorldPos,
     float3 WorldNormal,
     float AtlasRes,
-    float NormalBias)
+    float /*NormalBias*/)
 {
     float4x4 LightVP = LoadCSMMatrix(ShadowBuf, CascadeIdx * 64u);
-    float BiasScale = 1.0 + float(CascadeIdx) * 0.75;
-    float3 BiasedPos = WorldPos + WorldNormal * (NormalBias * BiasScale);
+    float TexelWorld = max(asfloat(ShadowBuf.Load(3376u + CascadeIdx * 4u)), 0.25);
+    float DepthRange = max(asfloat(ShadowBuf.Load(3392u + CascadeIdx * 4u)), 100.0);
+    float3 SunToLight = asfloat(ShadowBuf.Load3(3408u));
+
+    // Adaptive normal offset scaled by actual cascade world texel size and incidence angle
+    float NdotL = clamp(dot(WorldNormal, SunToLight), 0.0, 1.0);
+    float SinTheta = sqrt(saturate(1.0 - NdotL * NdotL));
+    float NormalOffset = TexelWorld * (0.75 + 2.25 * SinTheta);
+    float3 BiasedPos = WorldPos + WorldNormal * NormalOffset;
 
     float4 Clip = mul(LightVP, float4(BiasedPos, 1.0));
     if (Clip.w <= 1e-5)
@@ -83,7 +90,11 @@ float SampleSingleCascadePCF(
     float2 BaseAtlasUV = clamp(QuadOffset + QuadUV * 0.5, QuadMinUV, QuadMaxUV);
     float2 TexelSize = float2(1.0 / AtlasRes, 1.0 / AtlasRes);
     float CompareDepth = NDC.z;
-    float DepthBias = 0.00025 * (1.0 + float(CascadeIdx) * 0.25);
+
+    // Slope-scale depth bias normalized by per-cascade light-space depth range
+    float SlopeScale = clamp(SinTheta / max(NdotL, 0.15), 0.0, 6.0);
+    float WorldDepthBias = TexelWorld * (0.65 + 1.25 * SlopeScale);
+    float DepthBias = max(WorldDepthBias / DepthRange, 0.00015);
 
     // 3x3 bilinear PCF soft shadow filter (Reversed-Z: larger depth = closer to light)
     float LitSum = 0.0;
@@ -133,7 +144,7 @@ float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal
 
     float Shadow = SampleSingleCascadePCF(ShadowBuf, ShadowAtlas, Samp, CascadeIdx, WorldPos, WorldNormal, AtlasRes, NormalBias);
 
-    // Smoothly blend across the last 12% of cascades 0..2 to eliminate seam transitions
+    // Smoothly blend across the last 12% of cascades 0..2, and fade out the last 10% of cascade 3
     if (CascadeIdx < 3u)
     {
         float BlendStart = SplitFar * 0.88;
@@ -142,6 +153,15 @@ float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal
             float T = smoothstep(BlendStart, SplitFar, ViewDepthCm);
             float NextShadow = SampleSingleCascadePCF(ShadowBuf, ShadowAtlas, Samp, CascadeIdx + 1u, WorldPos, WorldNormal, AtlasRes, NormalBias);
             Shadow = lerp(Shadow, NextShadow, T);
+        }
+    }
+    else
+    {
+        float FadeStart = Splits.w * 0.90;
+        if (ViewDepthCm > FadeStart)
+        {
+            float T = smoothstep(FadeStart, Splits.w, ViewDepthCm);
+            Shadow = lerp(Shadow, 1.0, T);
         }
     }
 
