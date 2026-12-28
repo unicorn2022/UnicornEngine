@@ -1208,7 +1208,16 @@ void FVulkanDynamicRHI::ImmediateSubmit(const std::function<void(VkCommandBuffer
     FenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
     vkCreateFence(Device, &FenceInfo, nullptr, &Fence);
 
-    check(vkQueueSubmit2(GraphicsQueue, 1, &SubInfo, Fence) == VK_SUCCESS);
+    VkResult SubmitRes = VK_SUCCESS;
+    {
+        std::lock_guard QueueLock(GraphicsQueueMutex);
+        SubmitRes = vkQueueSubmit2(GraphicsQueue, 1, &SubInfo, Fence);
+    }
+    if (SubmitRes != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogVulkanRHI, Error, "ImmediateSubmit vkQueueSubmit2 失败: VkResult=%d", static_cast<int>(SubmitRes));
+    }
+    check(SubmitRes == VK_SUCCESS);
     vkWaitForFences(Device, 1, &Fence, VK_TRUE, UINT64_MAX);
 
     vkDestroyFence(Device, Fence, nullptr);
@@ -1970,11 +1979,14 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     SubInfo.signalSemaphoreInfoCount = Job.bPresent ? 2u : 1u;
     SubInfo.pSignalSemaphoreInfos = SignalSems;
 
-    check(vkQueueSubmit2(GraphicsQueue, 1, &SubInfo, VK_NULL_HANDLE) == VK_SUCCESS);
-
-    if (Job.bPresent)
     {
-        Viewport->Present(GraphicsQueue, Sync.RenderFinishedSemaphore, ImageIndex);
+        std::lock_guard QueueLock(GraphicsQueueMutex);
+        check(vkQueueSubmit2(GraphicsQueue, 1, &SubInfo, VK_NULL_HANDLE) == VK_SUCCESS);
+
+        if (Job.bPresent)
+        {
+            Viewport->Present(GraphicsQueue, Sync.RenderFinishedSemaphore, ImageIndex);
+        }
     }
 
     CompletedFrames.fetch_add(1, std::memory_order_relaxed);
@@ -2237,6 +2249,7 @@ void FVulkanDynamicRHI::WaitIdle()
 {
     if (Device != VK_NULL_HANDLE)
     {
+        std::lock_guard QueueLock(GraphicsQueueMutex);
         vkDeviceWaitIdle(Device);
     }
 }

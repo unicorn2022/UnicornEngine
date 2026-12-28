@@ -257,6 +257,7 @@ private:
     VkSemaphore TimelineSemaphore = VK_NULL_HANDLE;
     VkCommandPool UploadCommandPool = VK_NULL_HANDLE;
     std::mutex UploadMutex;
+    std::mutex GraphicsQueueMutex;
 
     std::atomic<uint64> NextTimelineValue{ 1 };
     std::atomic<uint64> CompletedFrames{ 0 };

@@ -543,6 +543,7 @@ bool UEditorEngine::OpenSceneFile(const FString& Path)
     FAsyncImportTask* RawTask = Task.get();
     Task->CoordinatorThread = std::thread([RawTask, Path]()
     {
+        SetCurrentThreadName("SceneImportCoordinator");
         auto NewWorld = std::make_shared<UWorld>();
         const bool bOk = NewWorld->PrepareSceneFromFileCPU(Path, RawTask->Progress.get());
         if (bOk && !RawTask->Progress->IsCancelled())
@@ -597,6 +598,7 @@ bool UEditorEngine::ImportModelAsNewScene(const FString& ModelPath)
     FAsyncImportTask* RawTask = Task.get();
     Task->CoordinatorThread = std::thread([RawTask, ModelPath]()
     {
+        SetCurrentThreadName("SceneImportCoordinator");
         auto NewWorld = std::make_shared<UWorld>();
         const bool bOk = NewWorld->PrepareStaticMeshSceneCPU(ModelPath, 1, 16, "", RawTask->Progress.get());
         if (bOk && !RawTask->Progress->IsCancelled())
@@ -661,6 +663,8 @@ void UEditorEngine::PollAsyncSceneImport()
 
     if (ActiveImportTask->GpuState == EGpuCommitState::Uploading)
     {
+        FRenderThread::Get().Flush();
+        VulkanRHI.FlushRHIThread();
         const bool bDone = ActiveImportTask->PendingWorld->StepCommitToGPU(
             VulkanRHI, 12.0, ActiveImportTask->Progress.get());
         if (bDone)
@@ -673,6 +677,9 @@ void UEditorEngine::PollAsyncSceneImport()
 
     if (ActiveImportTask->GpuState == EGpuCommitState::Finalizing)
     {
+        FRenderThread::Get().Flush();
+        VulkanRHI.FlushRHIThread();
+        VulkanRHI.WaitIdle();
         GPUScene.Shutdown();
         if (EditorWorld) EditorWorld->ClearGPUResources();
         EditorWorld = ActiveImportTask->PendingWorld;
