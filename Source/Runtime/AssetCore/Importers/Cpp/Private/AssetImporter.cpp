@@ -88,6 +88,58 @@ namespace
         FString Detail;
     };
 
+    FString ResolveAssimpTexturePath(
+        const aiScene* Scene,
+        const aiString& TexPath,
+        const std::filesystem::path& BaseDir,
+        const FString& ModelName)
+    {
+        const FString Raw = TexPath.C_Str();
+        if (Raw.empty()) return {};
+
+        const aiTexture* Embedded = Scene ? Scene->GetEmbeddedTexture(Raw.c_str()) : nullptr;
+        if (Embedded || (!Raw.empty() && Raw[0] == '*'))
+        {
+            if (Embedded)
+            {
+                std::error_code Ec;
+                const std::filesystem::path OutDir = BaseDir / "ExtractedTextures";
+                std::filesystem::create_directories(OutDir, Ec);
+                const FString SafeIdx = (!Raw.empty() && Raw[0] == '*') ? Raw.substr(1) : "0";
+                FString Ext = (Embedded->mHeight == 0 && Embedded->achFormatHint[0] != '\0')
+                    ? FString(Embedded->achFormatHint) : FString("png");
+                const std::filesystem::path OutPath = OutDir / (ModelName + "_tex_" + SafeIdx + "." + Ext);
+                if (!std::filesystem::exists(OutPath, Ec))
+                {
+                    if (Embedded->mHeight == 0)
+                    {
+                        std::ofstream Out(OutPath, std::ios::binary | std::ios::trunc);
+                        if (Out.is_open())
+                        {
+                            Out.write(reinterpret_cast<const char*>(Embedded->pcData), static_cast<std::streamsize>(Embedded->mWidth));
+                        }
+                    }
+                    else
+                    {
+                        const size_t Count = static_cast<size_t>(Embedded->mWidth) * static_cast<size_t>(Embedded->mHeight);
+                        TArray<uint8> RGBA(Count * 4u);
+                        for (size_t i = 0; i < Count; ++i)
+                        {
+                            RGBA[i * 4 + 0] = Embedded->pcData[i].r;
+                            RGBA[i * 4 + 1] = Embedded->pcData[i].g;
+                            RGBA[i * 4 + 2] = Embedded->pcData[i].b;
+                            RGBA[i * 4 + 3] = Embedded->pcData[i].a;
+                        }
+                        FTextureImporter::SavePNG(OutPath.generic_string(), Embedded->mWidth, Embedded->mHeight, RGBA.data());
+                    }
+                }
+                return OutPath.generic_string();
+            }
+        }
+
+        return (BaseDir / Raw).generic_string();
+    }
+
     FString ToLowerExt(FStringView Path)
     {
         FString Ext = std::filesystem::path(Path).extension().string();
@@ -544,7 +596,7 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
              Mat->GetTexture(aiTextureType_DIFFUSE, 0, &TexPath) == AI_SUCCESS) &&
             TexPath.length > 0)
         {
-            MatData.AlbedoTexturePath = (BaseDir / TexPath.C_Str()).generic_string();
+            MatData.AlbedoTexturePath = ResolveAssimpTexturePath(Scene, TexPath, BaseDir, Mesh->Name);
         }
 
         aiString MRTexPath;
@@ -553,7 +605,7 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
              Mat->GetTexture(aiTextureType_DIFFUSE_ROUGHNESS, 0, &MRTexPath) == AI_SUCCESS) &&
             MRTexPath.length > 0)
         {
-            MatData.MetallicRoughnessTexturePath = (BaseDir / MRTexPath.C_Str()).generic_string();
+            MatData.MetallicRoughnessTexturePath = ResolveAssimpTexturePath(Scene, MRTexPath, BaseDir, Mesh->Name);
         }
 
         const bool bIsGltf = (Ext == ".gltf" || Ext == ".glb");
@@ -596,7 +648,7 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         if (Mat->GetTexture(aiTextureType_EMISSIVE, 0, &EmissiveTexPath) == AI_SUCCESS &&
             EmissiveTexPath.length > 0)
         {
-            MatData.EmissiveTexturePath = (BaseDir / EmissiveTexPath.C_Str()).generic_string();
+            MatData.EmissiveTexturePath = ResolveAssimpTexturePath(Scene, EmissiveTexPath, BaseDir, Mesh->Name);
             const float MaxEm = std::max({ MatData.EmissiveColor[0], MatData.EmissiveColor[1], MatData.EmissiveColor[2] });
             if (MaxEm <= 1e-5f)
             {
@@ -621,7 +673,7 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         if (Mat->GetTexture(aiTextureType_OPACITY, 0, &OpacityTexPath) == AI_SUCCESS &&
             OpacityTexPath.length > 0)
         {
-            MatData.OpacityTexturePath = (BaseDir / OpacityTexPath.C_Str()).generic_string();
+            MatData.OpacityTexturePath = ResolveAssimpTexturePath(Scene, OpacityTexPath, BaseDir, Mesh->Name);
             MatData.bAlphaMasked = true;
             if (MatData.AlphaCutoff <= 0.0f) MatData.AlphaCutoff = 0.5f;
         }
@@ -636,7 +688,7 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         if (Mat->GetTexture(AI_MATKEY_TRANSMISSION_TEXTURE, &TransTexPath) == AI_SUCCESS &&
             TransTexPath.length > 0)
         {
-            MatData.TransmissionTexturePath = (BaseDir / TransTexPath.C_Str()).generic_string();
+            MatData.TransmissionTexturePath = ResolveAssimpTexturePath(Scene, TransTexPath, BaseDir, Mesh->Name);
         }
         float IorVal = 1.5f;
         if (Mat->Get(AI_MATKEY_REFRACTI, IorVal) == AI_SUCCESS && IorVal >= 1.0f)
@@ -652,7 +704,7 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         if (Mat->GetTexture(AI_MATKEY_VOLUME_THICKNESS_TEXTURE, &ThickTexPath) == AI_SUCCESS &&
             ThickTexPath.length > 0)
         {
-            MatData.ThicknessTexturePath = (BaseDir / ThickTexPath.C_Str()).generic_string();
+            MatData.ThicknessTexturePath = ResolveAssimpTexturePath(Scene, ThickTexPath, BaseDir, Mesh->Name);
         }
         float AttenDist = 1.0f;
         if (Mat->Get(AI_MATKEY_VOLUME_ATTENUATION_DISTANCE, AttenDist) == AI_SUCCESS && AttenDist > 0.0f)

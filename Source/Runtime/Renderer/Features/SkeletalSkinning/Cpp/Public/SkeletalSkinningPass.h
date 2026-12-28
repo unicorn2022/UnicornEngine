@@ -62,6 +62,7 @@ private:
     FRenderPassDesc Desc;
     FRHIComputePipelineStateRef SkinningPSO;
     FRHIGraphicsPipelineStateRef GBufferPSO;
+    FRHISamplerRef LinearRepeatSampler;
     FRHIBufferRef RestVertexBuffer;
     FRHIBufferRef SkinnedVertexBuffer;
     FRHIBufferRef IndexBuffer;

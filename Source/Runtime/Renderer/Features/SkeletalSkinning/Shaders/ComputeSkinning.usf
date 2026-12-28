@@ -50,10 +50,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer Bones     = BindlessBuffers[NonUniformResourceIndex(PC.BoneBufIdx)];
 
     uint RestOff = LocalVertIdx * 64u;
-    float3 Pos  = asfloat(RestVB.Load4(RestOff + 0u)).xyz;
-    float3 Norm = asfloat(RestVB.Load4(RestOff + 16u)).xyz;
-    uint4  BIdx = RestVB.Load4(RestOff + 32u);
-    float4 BWgt = asfloat(RestVB.Load4(RestOff + 48u));
+    float4 Pos4  = asfloat(RestVB.Load4(RestOff + 0u));
+    float4 Norm4 = asfloat(RestVB.Load4(RestOff + 16u));
+    float3 Pos   = Pos4.xyz;
+    float3 Norm  = Norm4.xyz;
+    float2 UV    = float2(Pos4.w, Norm4.w);
+    uint4  BIdx  = RestVB.Load4(RestOff + 32u);
+    float4 BWgt  = asfloat(RestVB.Load4(RestOff + 48u));
 
     uint BoneBaseOff = InstanceIdx * max(PC.MaxBonesPerInstance, 1u) * 64u;
     float3 SkPos  = float3(0.0, 0.0, 0.0);
@@ -75,5 +78,5 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     // Output stride = 32B: Pos(0..11), Norm(12..23), UV(24..31)
     uint OutOff = GlobalIdx * 32u;
     SkinnedVB.Store4(OutOff + 0u,  asuint(float4(SkPos, SkNorm.x)));
-    SkinnedVB.Store4(OutOff + 16u, asuint(float4(SkNorm.yz, 0.0, 0.0)));
+    SkinnedVB.Store4(OutOff + 16u, asuint(float4(SkNorm.yz, UV.x, UV.y)));
 }

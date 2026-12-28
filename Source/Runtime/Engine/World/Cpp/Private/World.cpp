@@ -308,12 +308,16 @@ void UWorld::BuildDefaultSceneGraph()
         }
     }
 
-    // 4b. Effects & Billboards folder (delegated to FDemoSceneHelpers)
+    // 4b. Effects & Billboards folder
     if (FSceneNode* EffectsFolder = CreateNode("特效与公告牌", ESceneNodeType::Folder, 0))
     {
         RootEffectsFolderId = EffectsFolder->Id;
         EffectsFolder->bRemovable = false;
-        FDemoSceneHelpers::PopulateDefaultDemoEffects(*this);
+        // Skip procedural demo robot/props when importing a real skeletal asset so only the real asset renders
+        if (!PrimaryMesh || !PrimaryMesh->HasSkeleton())
+        {
+            FDemoSceneHelpers::PopulateDefaultDemoEffects(*this);
+        }
     }
 
     // 4c. Auto-route imported skeletal mesh assets (zero C++ changes needed to play glTF/FBX animations)
@@ -322,7 +326,7 @@ void UWorld::BuildDefaultSceneGraph()
         if (FSceneNode* SkAsset = CreateNode(PrimaryMesh->Name + " (骨骼资产)", ESceneNodeType::SkeletalMesh, RootEffectsFolderId))
         {
             SkAsset->SkelMesh = PrimaryMesh;
-            SkAsset->SkelClipIndex = 0;
+            SkAsset->SkelClipIndex = (PrimaryMesh->RenderData.Skeleton.GetClipCount() > 1) ? 1u : 0u;
             SkAsset->SkelAnimSpeed = 1.0f;
             SkAsset->bRemovable = true;
         }

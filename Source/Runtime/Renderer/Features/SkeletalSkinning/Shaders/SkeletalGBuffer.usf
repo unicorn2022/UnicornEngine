@@ -29,6 +29,7 @@ struct FVSOutput
     [[vk::location(0)]] float3 WorldNormal   : TEXCOORD0;
     [[vk::location(1)]] float4 CurrClipUnjit : TEXCOORD1;
     [[vk::location(2)]] float4 PrevClipUnjit : TEXCOORD2;
+    [[vk::location(3)]] float2 UV            : TEXCOORD3;
 };
 
 struct FGBufferOutput
@@ -61,7 +62,7 @@ FVSOutput MainVS(FVSInput Input)
     uint DrawBufIdx = PackedDraw >> 16u;
     uint InstIdx    = PackedDraw & 0xFFFFu;
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
-    uint BaseOff = InstIdx * 128u;
+    uint BaseOff = InstIdx * 144u;
     float4x4 CurrMVPUnjit = LoadMat4RO(MatBuf, BaseOff);
     float4x4 PrevMVPUnjit = LoadMat4RO(MatBuf, BaseOff + 64u);
     Out.CurrClipUnjit = mul(CurrMVPUnjit, float4(Input.Position, 1.0));
@@ -73,16 +74,41 @@ FVSOutput MainVS(FVSInput Input)
         dot(PC.NormalRow2.xyz, Input.Normal)
     );
     Out.WorldNormal = normalize(WN);
+    Out.UV = Input.UV;
     return Out;
 }
 
 FGBufferOutput MainPS(FVSOutput Input)
 {
     FGBufferOutput Out;
+    uint PackedDraw = asuint(PC.NormalRow2.w);
+    uint DrawBufIdx = PackedDraw >> 16u;
+    uint InstIdx    = PackedDraw & 0xFFFFu;
+    ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
+    uint4 TexParams = MatBuf.Load4(InstIdx * 144u + 128u);
+    uint AlbedoTexIdx = TexParams.x;
+    uint MRTexIdx     = TexParams.y;
+    uint SampIdx      = TexParams.z;
+
+    float3 Albedo = PC.BaseColor.rgb;
+    float Metallic = PC.NormalRow0.w;
+    float Roughness = PC.NormalRow1.w;
+    SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SampIdx)];
+    if (AlbedoTexIdx != 0xFFFFu)
+    {
+        Albedo *= BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].Sample(Samp, Input.UV).rgb;
+    }
+    if (MRTexIdx != 0xFFFFu)
+    {
+        float4 MR = BindlessTextures[NonUniformResourceIndex(MRTexIdx)].Sample(Samp, Input.UV);
+        Roughness = clamp(Roughness * MR.g, 0.05, 1.0);
+        Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
+    }
+
     float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
-    Out.GBufferA = float4(PC.BaseColor.rgb, PC.NormalRow0.w);
-    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.NormalRow1.w, 0.5);
+    Out.GBufferA = float4(Albedo, Metallic);
+    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), Roughness, 0.0);
     Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
     Out.MotionVector = CurrUV - PrevUV;
     return Out;

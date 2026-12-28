@@ -689,6 +689,10 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
             if (N->Type == ESceneNodeType::PostProcessAndGI && EnvironmentNodeId == 0) EnvironmentNodeId = N->Id;
             if (N->Type == ESceneNodeType::SkyAtmosphere && SkyAtmosphereNodeId == 0) SkyAtmosphereNodeId = N->Id;
             if (N->Type == ESceneNodeType::DirectionalLight && PrimarySunNodeId == 0) PrimarySunNodeId = N->Id;
+            if (N->Type == ESceneNodeType::SkeletalMesh && PrimaryMesh && PrimaryMesh->HasSkeleton() && !N->SkelMesh)
+            {
+                N->SkelMesh = PrimaryMesh;
+            }
             if (N->Type == ESceneNodeType::Folder && N->ParentId == 0)
             {
                 if (N->Name == "光照") RootLightsFolderId = N->Id;
