@@ -190,7 +190,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTTriMatBufIdx)];
             uint MatIdx = TriMatBuf.Load(GlobalTriIdx * 4u);
             RWByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneMaterialBufIdx)];
-            FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * 48u);
+            FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * 64u);
 
             float3 Albedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
             uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;

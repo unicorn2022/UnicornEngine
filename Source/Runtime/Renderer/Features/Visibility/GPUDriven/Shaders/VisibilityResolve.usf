@@ -176,8 +176,8 @@ FGBufferOutput MainPS(FVSOutput Input)
     float2 CurrUV = (CurrClip.xy / max(CurrClip.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
 
-    // Load material (48B layout)
-    uint MatOff = MaterialIndex * 48u;
+    // Load material (64B layout, M16-2)
+    uint MatOff = MaterialIndex * 64u;
     float3 BaseColor      = asfloat(MatBuf.Load3(MatOff + 0u));
     float  Metallic       = asfloat(MatBuf.Load(MatOff + 16u));
     float  Roughness      = asfloat(MatBuf.Load(MatOff + 20u));
@@ -186,11 +186,30 @@ FGBufferOutput MainPS(FVSOutput Input)
     uint   AlbedoTexIdx = PackTex & 0xFFFFu;
     uint   MRTexIdx     = PackTex >> 16u;
     float3 Emissive     = asfloat(MatBuf.Load3(MatOff + 32u));
-    uint   EmissiveTexIdx = MatBuf.Load(MatOff + 44u) & 0xFFFFu;
+    uint   PackEmNorm   = MatBuf.Load(MatOff + 44u);
+    uint   EmissiveTexIdx = PackEmNorm & 0xFFFFu;
+    uint   NormalTexIdx   = PackEmNorm >> 16u;
+    float  NormalScale    = asfloat(MatBuf.Load(MatOff + 56u));
 
     float2 dUVdx = clamp(UVdx - UV, -0.25, 0.25);
     float2 dUVdy = clamp(UVdy - UV, -0.25, 0.25);
     SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    // Tangent-space normal mapping via cotangent frame when NormalTexIdx is bound
+    if (NormalTexIdx != 0xFFFFu)
+    {
+        float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb * 2.0 - 1.0;
+        NMap.xy *= NormalScale;
+        float3 WorldPos = mul(WorldMat, float4(LocalPos, 1.0)).xyz;
+        float3 dp1 = ddx(WorldPos);
+        float3 dp2 = ddy(WorldPos);
+        float3 dp2perp = cross(dp2, WorldN);
+        float3 dp1perp = cross(WorldN, dp1);
+        float3 T = dp2perp * dUVdx.x + dp1perp * dUVdy.x;
+        float3 B = dp2perp * dUVdx.y + dp1perp * dUVdy.y;
+        float InvMax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-8));
+        WorldN = normalize(T * (NMap.x * InvMax) + B * (NMap.y * InvMax) + WorldN * NMap.z);
+    }
 
     float3 Albedo = BaseColor;
     if (AlbedoTexIdx != 0xFFFFu)

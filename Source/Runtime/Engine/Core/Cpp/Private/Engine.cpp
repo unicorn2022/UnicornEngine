@@ -294,6 +294,8 @@ int32 UEngine::Run(const FEngineInitParams& Params)
             Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "ReLAXDenoiserPass");
         else if (InitParams.DenoiserOverride == "bilateral")
             Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "BilateralDenoiserPass");
+        else if (InitParams.DenoiserOverride == "dlrr")
+            Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "DLRRDenoiserPass");
         else
             Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "SVGFDenoiserPass");
     }
@@ -301,8 +303,23 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     {
         if (InitParams.TAAOverride == "off")
             Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", "NullRenderPass");
+        else if (InitParams.TAAOverride == "dlss")
+            Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", "DLSSPass");
         else
             Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", "TAAPass");
+    }
+    if (!InitParams.DLSSQualityOverride.empty())
+    {
+        auto& DLSS = FNvidiaDLSSContext::Get();
+        if (InitParams.DLSSQualityOverride == "dlaa") DLSS.SetQualityMode(EDLSSQualityMode::DLAA);
+        else if (InitParams.DLSSQualityOverride == "balanced") DLSS.SetQualityMode(EDLSSQualityMode::Balanced);
+        else if (InitParams.DLSSQualityOverride == "performance") DLSS.SetQualityMode(EDLSSQualityMode::Performance);
+        else if (InitParams.DLSSQualityOverride == "ultraperformance") DLSS.SetQualityMode(EDLSSQualityMode::UltraPerformance);
+        else DLSS.SetQualityMode(EDLSSQualityMode::Quality);
+    }
+    if (!InitParams.RDGAliasingOverride.empty())
+    {
+        FRDGBuilder::SetAliasingEnabled(InitParams.RDGAliasingOverride != "off");
     }
 
     if (InitParams.CameraPreset >= 0)

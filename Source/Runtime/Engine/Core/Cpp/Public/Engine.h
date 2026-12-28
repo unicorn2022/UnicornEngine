@@ -18,8 +18,10 @@ struct FEngineInitParams
     FString VisibilityOverride; // "", "forward", "gpudriven"
     FString LightingOverride;   // "", "standard", "clustered"
     FString GIOverride;         // "", "off", "ssgi", "ddgi", "hybrid", "restir"
-    FString DenoiserOverride;   // "", "off", "svgf", "relax", "bilateral"
-    FString TAAOverride;        // "", "on", "off"
+    FString DenoiserOverride;   // "", "off", "svgf", "relax", "bilateral", "dlrr"
+    FString TAAOverride;        // "", "on", "off", "dlss"
+    FString DLSSQualityOverride;// "", "dlaa", "quality", "balanced", "performance", "ultraperformance"
+    FString RDGAliasingOverride;// "", "on", "off"
     FString DumpFramePath;      // Optional PNG output path for visual regression
     int32 CameraPreset = -1;    // Optional camera preset index (0..3)
     uint32 InstanceCount = 1;

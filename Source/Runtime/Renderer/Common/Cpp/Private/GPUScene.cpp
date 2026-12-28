@@ -120,7 +120,11 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                     {
                         EmIdx = Mesh->MaterialEmissiveTextures[i]->GetBindlessIndex() & 0xFFFFu;
                     }
-                    GM.EmissiveTexIdx = EmIdx;
+                    uint32 NormalIdx = 0xFFFFu;
+                    GM.EmissiveTexIdx = (EmIdx & 0xFFFFu) | (NormalIdx << 16u);
+                    GM.ClearCoat = SrcMats[i].ClearCoatFactor;
+                    GM.ClearCoatRoughness = SrcMats[i].ClearCoatRoughness;
+                    GM.NormalScale = 1.0f;
                     Materials.push_back(GM);
                 }
             }

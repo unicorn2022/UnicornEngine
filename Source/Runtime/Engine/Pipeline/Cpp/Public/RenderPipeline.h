@@ -20,6 +20,8 @@
 #include "SVGFDenoiserPass.h"
 #include "ReLAXDenoiserPass.h"
 #include "BilateralDenoiserPass.h"
+#include "DLRRDenoiserPass.h"
+#include "DLSSPass.h"
 #include "LightingCompositePass.h"
 #include "SkyAndCloudPass.h"
 #include "TranslucencyPass.h"
@@ -170,11 +172,13 @@ public:
     FSVGFDenoiserPass SVGFDenoiserPass;
     FReLAXDenoiserPass ReLAXDenoiserPass;
     FBilateralDenoiserPass BilateralDenoiserPass;
+    FDLRRDenoiserPass DLRRPass;
     FLightingCompositePass LightingCompositePass;
     FSkyAndCloudPass SkyAndCloudPass;
     FTranslucencyPass TranslucencyPass;
     FParticleAndBillboardPass ParticleAndBillboardPass;
     FTAAPass TAAPass;
+    FDLSSPass DLSSPass;
     FToneMappingPass ToneMapPass;
     FPinInspectPass PinInspectPass;
 

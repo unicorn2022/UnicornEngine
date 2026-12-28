@@ -72,7 +72,7 @@ FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
 uint MainPS(FVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
-    uint MatOff = Input.MaterialIndex * 48u;
+    uint MatOff = Input.MaterialIndex * 64u;
     uint Flags = MatBuf.Load(MatOff + 12u);
     if ((Flags & 1u) != 0u)
     {

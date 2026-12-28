@@ -109,7 +109,7 @@ struct FGPUMeshletInstance
 #endif
 };
 
-// 48 bytes GPU material record matching HLSL scalar layout
+// 64 bytes GPU material record matching HLSL scalar layout (M16-2: ClearCoat + NormalScale + NormalTexIdx)
 struct FGPUMaterialData
 {
     float BaseColor[3];
@@ -119,7 +119,11 @@ struct FGPUMaterialData
     float ShadingModelId;
     UNICORN_UINT PackTexIndices; // low16=Albedo, high16=MetallicRoughness
     float EmissiveColor[3];
-    UNICORN_UINT EmissiveTexIdx; // low16=Emissive texture Bindless index
+    UNICORN_UINT EmissiveTexIdx; // low16=EmissiveTexIdx, high16=NormalTexIdx
+    float ClearCoat;
+    float ClearCoatRoughness;
+    float NormalScale;
+    UNICORN_UINT SubsurfaceColorRGB; // packed R8G8B8A8 or reserved flags
 #ifdef __cplusplus
     FGPUMaterialData()
     {
@@ -130,7 +134,11 @@ struct FGPUMaterialData
         ShadingModelId = 1.0f / 255.0f;
         PackTexIndices = 0xFFFFFFFFu;
         EmissiveColor[0] = 0.0f; EmissiveColor[1] = 0.0f; EmissiveColor[2] = 0.0f;
-        EmissiveTexIdx = 0xFFFFu;
+        EmissiveTexIdx = 0xFFFFFFFFu;
+        ClearCoat = 0.0f;
+        ClearCoatRoughness = 0.1f;
+        NormalScale = 1.0f;
+        SubsurfaceColorRGB = 0u;
     }
 #endif
 };
@@ -307,7 +315,7 @@ struct FReSTIRViewUniformGPU
 static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");
 static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 bytes");
 static_assert(sizeof(FGPUMeshletInstance) == 8, "FGPUMeshletInstance must be 8 bytes");
-static_assert(sizeof(FGPUMaterialData) == 48, "FGPUMaterialData must be 48 bytes");
+static_assert(sizeof(FGPUMaterialData) == 64, "FGPUMaterialData must be 64 bytes");
 static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
