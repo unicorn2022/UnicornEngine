@@ -11,34 +11,62 @@
   <main class="main">
     <div class="hero">
       <h1>16 · TemporalAA、后处理链、Engine、编辑器与独立 PIE</h1>
-      <p>独立第 12 阶段 <b><code>TAAPass</code>（Halton 抖动 + 5-tap Catmull-Rom + Karis-YCoCg 方差裁剪 + RCAS）</b>；第 13 阶段 <b><code>ToneMappingPass</code>（Bloom + ACES）</b>；注册制 <code>FRenderPipeline</code>、中文 ImGui Docking 编辑器（含 Live RDG DAG、10 阶段导入弹窗、骨骼序列与状态机面板）、<b>独立进程 PIE</b> 与自动化视觉回归测试。</p>
+      <p>独立第 12 阶段 <b><code>TAAPass</code>（3×3 Closest-Depth 膨胀 + 5-tap Catmull-Rom + Karis-YCoCg 方差裁剪 + RCAS）</b>；第 13 阶段 <b><code>ToneMappingPass</code>（Bloom + ACES）</b>；注册表驱动 <code>FRenderPipeline</code>、中文 ImGui Docking 编辑器（Live RDG DAG、10 阶段导入弹窗、骨骼序列与状态机面板）、<b>独立进程 PIE</b> 与自动化视觉回归测试。</p>
       <div class="badges"><span class="badge blue">第 12 阶段 TAA+RCAS</span><span class="badge">HDR Bloom + ACES</span><span class="badge warn">独立窗口 PIE</span><span class="badge purple">SSIM 视觉回归</span></div>
     </div>
 
-    <section class="card" id="taa">
-      <h2>1. 独立第 12 阶段：TemporalAA（TAA + RCAS）</h2>
-      <div class="step-grid">
-        <div class="step-card">
-          <div class="step-num">STEP 01 · REPROJECT</div>
-          <h4>Closest-Depth 速度膨胀 + Catmull-Rom</h4>
-          <p>在 3×3 邻域选取最近深度像素的 <code>MotionVector</code> 做历史重投影，用 <b>5-tap Catmull-Rom</b> 采样双缓冲历史帧，避免双线性采样造成的模糊累积。</p>
-        </div>
-        <div class="step-card">
-          <div class="step-num">STEP 02 · CLIP</div>
-          <h4>可逆 Karis 色调 + YCoCg 方差裁剪</h4>
-          <p>高对比 HDR 高光容易压垮邻域方差导致拖影。在 <b>Karis Tonemapped YCoCg</b> 空间统计 3×3 均值 <code>μ</code> 与标准差 <code>σ</code>，将历史颜色裁剪至 <code>[μ - γσ, μ + γσ]</code> 后逆变换回线性 HDR。</p>
-        </div>
-        <div class="step-card">
-          <div class="step-num">STEP 03 · RCAS</div>
-          <h4>轻量化自适应锐化</h4>
-          <p><code>TAASharpen.usf</code> 在 TAA 阶段内部独立完成对比度自适应锐化，不与下游 <code>ToneMappingPass</code> 耦合，右键即可切换 <code>NullRenderPass</code> 直观对比。</p>
-        </div>
-      </div>
+    <nav class="toc">
+      <span class="toc-label">本章目录</span>
+      <a href="#taa">1. 第 12 阶段 TemporalAA 全解</a>
+      <a href="#taa-code">2. TAAResolve.usf 源码剖析</a>
+      <a href="#postprocess">3. 第 13 阶段 Bloom + ACES</a>
+      <a href="#engine-pie">4. 注册制管线、编辑器与独立 PIE</a>
+      <a href="#tree">5. 目录结构</a>
+    </nav>
+
+    <section class="card prose" id="taa">
+      <h2>1. 独立第 12 阶段：TemporalAA（TAA + RCAS）五大核心技术</h2>
+      <p>在延迟渲染管线中，硬件 MSAA 需要成倍的 G-Buffer 显存带宽，且<b>完全无法消除 Shader 内部的高光锯齿（Specular Aliasing）与树叶 Alpha-Test 锯齿</b>。TAA 把多帧 Halton(2,3) 亚像素抖动样本在时间域融合起来，用几乎 1 spp 的开销换取近似 8× 超采样画质。但直接混合上一帧会产生模糊、拖尾和萤火虫闪烁——<code>TAAResolve.usf</code> 用 5 个环环相扣的算法逐一破解：</p>
+
+      <ol class="algo-steps">
+        <li><b>3×3 最近深度速度膨胀（Closest-Depth Velocity Dilation）</b>：在前景物体（如电线杆）边缘，部分像素的深度可能落到背景上。如果直接用当前像素的 MV 去找历史帧，就会误拉回背景造成轮廓撕裂。TAA 在 3×3 邻域内选取 <b>Reversed-Z 最大（离相机最近）</b>像素的 Motion Vector，将前景边缘牢固锁定。</li>
+        <li><b>5-Tap Catmull-Rom 双三次历史采样</b>：若每帧都用普通双线性插值（Bilinear）重投影历史帧，等价于反复施加低通滤波，静止几十帧后画面会糊成一团。改用 <b>Catmull-Rom 三次插值核</b>（带负旁瓣锐化补偿），并把中心 4 纹素合并为 1 次硬件 Bilinear 采样，仅需 <b>5 次纹理查询</b>就保留了清晰锐度！</li>
+        <li><b>Karis 可逆色调映射（Reversible Tonemapping）</b>：假设 3×3 邻域里有 1 个极亮 HDR 高光像素（<code>Lum = 100</code>）和 8 个暗部像素（<code>Lum = 0.2</code>）。直接算线性均值会被高光拉爆到 <code>11.3</code>，导致周围像素的裁剪盒过宽并剧烈闪烁。先施加 <code>TonemapKaris(C) = C / (1 + Lum(C))</code> 将 HDR 压缩至 <code>[0, 1)</code>，完成后再用解析逆函数还原：<code>InvTonemapKaris(C) = C / max(1 - Lum(C), 1e-4)</code>。</li>
+        <li><b>YCoCg 色彩空间方差裁剪与射线-AABB 裁切（<code>ClipAABB</code>）</b>：RGB 三通道高度相关，在 RGB 空间构造的 AABB 包围盒过于宽松，依然会漏过拖影鬼影。先转入<b>亮度-色度正交空间 YCoCg</b>，用邻域均值 <code>μ</code> 与标准差 <code>σ</code> 构筑紧致盒 <code>[μ - γσ, μ + γσ]</code>；再沿着<b>历史色 → 盒中心</b>的射线与 AABB 求交（而不是生硬的逐分量 <code>clamp</code>），彻底消灭物体移动拖尾且不扭曲色相！</li>
+        <li><b>未锐化历史回写 + 独立 RCAS 锐化 Pass</b>：<b>锐化结果绝不能写回 TAA 历史缓冲！</b>否则每帧对历史反复锐化会引发振铃爆炸（白边噪点）。因此 <code>ResolveCS</code> 写出未锐化历史供下一帧复用，再由独立的 <code>TAASharpen.usf</code>（RCAS 对比度自适应锐化）生成最终呈现图像。</li>
+      </ol>
     </section>
 
-    <section class="card">
-      <h2>2. 第 13 阶段后处理：ACES Filmic 色调映射曲线</h2>
-      <p><code>ToneMappingPass</code> 执行 1/4 分辨率可分离 9-tap HDR Bloom + ACES Filmic 高光压缩 + sRGB 编码。拖动曝光倍率观察对比：</p>
+    <section class="card prose" id="taa-code">
+      <h2>2. 源码逐块剖析：<code>TAAResolve.usf</code></h2>
+      <div class="code-caption">Source/Runtime/Renderer/Features/TemporalAA/Shaders/TAAResolve.usf</div>
+      <pre class="code">// 1. 可逆 Karis 色调映射（防 HDR Firefly 撑爆方差盒）
+float3 TonemapKaris(float3 C)    { C = max(C, 0.0); return C / (1.0 + Luminance(C)); }
+float3 InvTonemapKaris(float3 C) { C = max(C, 0.0); return C / max(1.0 - Luminance(C), 1e-4); }
+
+// 2. YCoCg 正交空间转换与紧致 Ray-AABB 裁切
+float3 ClipAABB(float3 BoxMin, float3 BoxMax, float3 History)
+{
+    float3 Center = 0.5 * (BoxMax + BoxMin);
+    float3 Extents = 0.5 * (BoxMax - BoxMin) + 1e-5;
+    float3 Offset = History - Center;
+    float3 Unit = abs(Offset / Extents);
+    float MaxUnit = max(Unit.x, max(Unit.y, Unit.z));
+    return (MaxUnit &gt; 1.0) ? (Center + Offset / MaxUnit) : History;
+}
+
+// 3. 5-Tap Catmull-Rom 合并中心 4 纹素的硬件双线性采样权重
+float2 W0 = F * (-0.5 + F * (1.0 - 0.5 * F));
+float2 W1 = 1.0 + F * F * (-2.5 + 1.5 * F);
+float2 W2 = F * (0.5 + F * (2.0 - 1.5 * F));
+float2 W3 = F * F * (-0.5 + 0.5 * F);
+float2 W12 = W1 + W2;
+float2 Offset12 = W2 / max(W12, 1e-5);</pre>
+    </section>
+
+    <section class="card prose" id="postprocess">
+      <h2>3. 第 13 阶段后处理：HDR Bloom 与 ACES Filmic 色调映射</h2>
+      <p><code>ToneMappingPass</code> 首先在 1/4 分辨率上提取超亮像素并执行可分离 9-tap 高斯模糊 Bloom；然后通过 <b>ACES Filmic 有理拟合曲线</b> 把 HDR 线性亮度映射到显示器 <code>[0, 1]</code> 范围——相比 Reinhard 曲线，ACES 在极高亮处会自然向白色去饱和，避免高光死黄/死红并赋予电影级对比度：</p>
       <div class="demo-box">
         <canvas id="acesCanvas" width="840" height="230"></canvas>
         <div class="controls">
@@ -49,24 +77,24 @@
       <div class="formula">ACES(x) = saturate((x·(2.51x + 0.03)) / (x·(2.43x + 0.59) + 0.14))</div>
     </section>
 
-    <section class="card">
-      <h2>3. Engine、中文编辑器与独立窗口 PIE</h2>
+    <section class="card prose" id="engine-pie">
+      <h2>4. 注册制管线、中文编辑器与独立窗口 PIE 架构设计</h2>
       <table>
-        <thead><tr><th>模块</th><th>关键实现与能力</th></tr></thead>
+        <thead><tr><th>模块</th><th>关键设计原理与能力</th></tr></thead>
         <tbody>
-          <tr><td><code>Engine/Pipeline/</code></td><td><code>FRenderPipeline</code> 通过 <code>FRenderStageRegistry</code> + <code>FRDGBlackboard</code> 动态调度 13 个阶段，支持 <code>BuildFrameForViewport</code> 多视口。</td></tr>
-          <tr><td><code>Engine/World/</code></td><td><code>UWorld</code>、13 类 <code>FSceneNode</code>、<code>FAnimationSequence</code>（Transform + SkeletalTracks）、<code>FAnimStateMachine</code>、<code>.uscene</code>（支持 <code>AssetCacheDir</code>）。</td></tr>
-          <tr><td><code>UnicornEditor/Panels/</code></td><td>场景大纲、属性检视器、3D Gizmo（<span class="kbd">W</span>/<span class="kbd">E</span>/<span class="kbd">R</span>）、滚轮无上限相机速度、10 阶段 <code>SSceneImportModal</code>（支持取消与分帧上传）。</td></tr>
-          <tr><td><code>UnicornEditor/Sequencer/</code></td><td><code>SSequencerPanel</code>（Transform 关键帧 + 骨骼片段条/Cross-Fade 重叠高亮/拖拽缩放）+ <code>SAnimStateMachinePanel</code>（可视化节点图、过渡高亮、<code>Speed</code> 快捷测试）。</td></tr>
-          <tr><td><code>RenderGraphEditor/</code></td><td>阶段拓扑视图 + <b>实时编译 RDG DAG 视图</b>切换、右键热切实现/置空、<code>Ctrl+悬停</code> 资源详情与引脚预览。</td></tr>
-          <tr><td><b>独立窗口 PIE</b></td><td>点击「运行 (PIE)」写出 <code>cache/PIE/PIE_Session.uscene</code>（含 <code>AssetCacheDir</code> 秒命中缓存），通过 <code>CreateProcessW</code> 启动同目录 <code>UnicornGame.exe --pie</code> 并同步当前管线参数。支持 <span class="kbd">F1</span>/<span class="kbd">F2</span>/<span class="kbd">F3</span> 切待机/行走/奔跑、<span class="kbd">F4</span> 切驱动模式、<span class="kbd">Space</span> 播放/暂停序列、<span class="kbd">ESC</span> 退出；关闭窗口自动回收句柄与临时文件。</td></tr>
-          <tr><td><b>自动化视觉回归</b></td><td><code>run_regression.bat</code> 调用 <code>tools/verify_regression.py</code>，启用 <code>UNICORN_SYNC_VALIDATION=1</code> 批量导出 5 个固定机位截图并核验 <b>SSIM ≥ 0.985</b> 与 <b>ValidationErrors = 0</b>。</td></tr>
+          <tr><td><code>Engine/Pipeline/</code></td><td><code>FRenderPipeline</code> 通过 <code>FRenderStageRegistry</code> + <code>FRDGBlackboard</code> 动态编排全部 13 个阶段，支持 <code>BuildFrameForViewport</code> 多视口完全隔离。</td></tr>
+          <tr><td><code>Engine/World/</code></td><td><code>UWorld</code>、13 类 <code>FSceneNode</code>、<code>FAnimationSequence</code>（Transform + SkeletalTracks）、<code>FAnimStateMachine</code> 与 <code>.uscene</code>（支持 <code>AssetCacheDir</code> 字段）。</td></tr>
+          <tr><td><code>UnicornEditor/Panels/</code></td><td>场景大纲、属性检视器、3D Gizmo（<span class="kbd">W</span>/<span class="kbd">E</span>/<span class="kbd">R</span>）、滚轮无上限相机速度、10 阶段 <code>SSceneImportModal</code>（多条子进度条 + 取消 + 分帧上传）。</td></tr>
+          <tr><td><code>UnicornEditor/Sequencer/</code></td><td><code>SSequencerPanel</code>（关键帧 + 骨骼片段条/Cross-Fade 重叠高亮/拖拽缩放）+ <code>SAnimStateMachinePanel</code>（可视化节点图与 <code>Speed</code> 参数快捷测试）。</td></tr>
+          <tr><td><code>RenderGraphEditor/</code></td><td>阶段拓扑视图 + <b>实时编译 RDG DAG 视图</b>切换、右键热切实现/置空、<code>Ctrl+悬停</code> 资源详情与引脚预览圆点。</td></tr>
+          <tr><td><b>独立进程 PIE</b></td><td><b>为何不共用编辑器进程再开第二条 Vulkan Swapchain 线程？</b>多窗口多 Swapchain 会成倍增加三线程同步与 WSI 销毁竞态风险。编辑器选择把当前世界序列化为 <code>cache/PIE/PIE_Session.uscene</code>（携带 <code>AssetCacheDir</code> 指针，<b>秒级命中同一份 <code>.uasset</code> 缓存</b>），通过 <code>CreateProcessW</code> 启动独立 <code>UnicornGame.exe --pie</code>。支持 <span class="kbd">F1</span>/<span class="kbd">F2</span>/<span class="kbd">F3</span> 切待机/行走/奔跑、<span class="kbd">F4</span> 切驱动模式、<span class="kbd">Space</span> 播放/暂停、<span class="kbd">ESC</span> 退出；关闭窗口自动 <code>EnumWindows + WM_CLOSE</code> 优雅回收。</td></tr>
+          <tr><td><b>自动化视觉回归门禁</b></td><td><code>run_regression.bat</code> 调用 <code>tools/verify_regression.py</code>，启用 <code>UNICORN_SYNC_VALIDATION=1</code> 导出 5 个固定机位截图并断言 <b>SSIM ≥ 0.985</b> 与 <b>ValidationErrors = 0</b>。</td></tr>
         </tbody>
       </table>
     </section>
 
-    <section class="card">
-      <h2>4. 代码结构</h2>
+    <section class="card" id="tree">
+      <h2>5. 代码结构</h2>
       <pre class="tree">Source/
 ├── Runtime/Renderer/Features/
 │   ├── TemporalAA/          # TAAPass + TAAResolve.usf + TAASharpen.usf (RCAS)

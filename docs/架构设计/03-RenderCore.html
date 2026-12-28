@@ -11,12 +11,24 @@
   <main class="main">
     <div class="hero">
       <h1>03 · RenderCore：三线程模型、RDG 与同源 Shader 系统</h1>
-      <p>引擎的核心调度中枢：<code>GameThread / RenderThread / RHIThread</code> 无竞态流水线、带 <b>UAV/Buffer/WAR 追踪、Barrier 合批与 <code>FRDGBlackboard</code></b> 的 <code>FRDGBuilder</code>、实时 DAG 快照，以及跨平台/线程安全的 <b>HLSL/DXC + Slang</b> 与 <code>SharedGpuTypes.h</code> 同源契约。</p>
+      <p>引擎的核心调度中枢：<code>GameThread / RenderThread / RHIThread</code> 无竞态重叠流水线、具备 <b>RAW/WAW/WAR 依赖分析、死 Pass 裁剪、Barrier 合批与 <code>FRDGBlackboard</code></b> 的 <code>FRDGBuilder</code>、实时 DAG 快照，以及跨平台/线程安全的 <b>HLSL/DXC + Slang</b> 双前端与 <code>SharedGpuTypes.h</code> 同源契约。</p>
       <div class="badges"><span class="badge blue">GT / RT / RHI</span><span class="badge">FRDGBuilder + Blackboard</span><span class="badge warn">SharedGpuTypes.h</span><span class="badge purple">DXC + Slang</span></div>
     </div>
 
-    <section class="card">
-      <h2>1. 技术原理：三线程重叠、RDG 依赖屏障与同源布局</h2>
+    <nav class="toc">
+      <span class="toc-label">本章目录</span>
+      <a href="#threads">1. 三线程重叠流水线与竞态隔离</a>
+      <a href="#rdg">2. FRDGBuilder 编译算法全解</a>
+      <a href="#pool">3. 瞬态池复用与 Blackboard</a>
+      <a href="#contract">4. SharedGpuTypes.h 同源契约</a>
+      <a href="#shader">5. DXC + Slang 双前端与缓存</a>
+      <a href="#tree">6. 目录结构</a>
+    </nav>
+
+    <section class="card prose" id="threads">
+      <h2>1. 三线程重叠流水线与三类真实 Data Race 隔离</h2>
+      <p>如果在一根线程上串行执行“逻辑更新 → 渲染图构建 → Vulkan 命令录制与提交”，一帧的总耗时是 <code>GT + RT + RHI</code>（例如 <code>5 + 8 + 6 = 19 ms ≈ 52 FPS</code>）。通过将三者拆到独立线程并允许帧间重叠，稳态下每帧的周期下降为三者最大值 <code>max(5, 8, 6) = 8 ms ≈ 125 FPS</code>。</p>
+
       <div class="demo-box">
         <canvas id="pipeCanvas" width="840" height="230"></canvas>
         <div class="controls">
@@ -27,57 +39,116 @@
         </div>
       </div>
 
-      <div class="step-grid">
-        <div class="step-card">
-          <div class="step-num">RDG · HAZARD</div>
-          <h4>RAW / WAW / WAR 与 UAV-to-UAV</h4>
-          <p>连续两个 Compute Pass 都以 <code>UAVCompute</code> 读写同一资源时，仅比较 <code>Access != PrevAccess</code> 会漏插屏障！<code>FRDGBuilder</code> 对 UAV-to-UAV 及连续写入强制生成屏障，并追踪 <code>LastReaderPasses</code> 建立 WAR 边，同时把同一 Pass 前的所有 Texture/Buffer 转换合并为<b>单次 Barrier Batch</b>。</p>
-        </div>
-        <div class="step-card">
-          <div class="step-num">RDG · DECOUPLE</div>
-          <h4>FRDGBlackboard 与实时 DAG</h4>
-          <p>各渲染阶段通过 <code>Blackboard.GetOrCreate&lt;T&gt;()</code> 与 <code>PublishPin(Name, Handle)</code> 共享帧内资源句柄，彻底消除硬编码 <code>if/else</code> 引脚路由；<code>CaptureCompiledGraph()</code> 导出当前帧真实节点、资源边与裁剪状态，供编辑器实时绘制 DAG。</p>
-        </div>
-        <div class="step-card">
-          <div class="step-num">SHADER · CONTRACT</div>
-          <h4>SharedGpuTypes.h 同源契约</h4>
-          <p>手算 <code>ByteAddressBuffer.Load(232u)</code> 字节偏移极易在 C++/HLSL 演进时错位。M12 引入 <code>#ifdef __cplusplus</code> 双端共享头文件配合 DXC <code>-fvk-use-scalar-layout</code>，所有矩阵统一经 <code>FShaderMat4</code>（列主序）与 <code>UnpackMat4</code> 传递，并在编译期 <code>static_assert</code> 校验尺寸。</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="card">
-      <h2>2. 代码实现剖析</h2>
-      <div class="code-caption">Source/Runtime/RenderCore/Common/Shaders/SharedGpuTypes.h（C++ / HLSL 双端编译）</div>
-      <pre class="code">struct FDDGIVolumeUniformGPU { /* 288B: VolumeMin/Max, ProbeCount, Basis0..2, InvViewProj, GPUScene Indices, Voxel... */ };
-struct FPointShadowFaceGPU   { FShaderMat4 FaceViewProj; UNICORN_FLOAT4 AtlasRect; }; // 80B
-struct FCSMShadowHeaderGPU   { FShaderMat4 CascadeViewProj[4]; /* ... 352B ... */ };
-struct FCSMShadowDataGPU     { FCSMShadowHeaderGPU Header; FPointShadowFaceGPU PointFaces[48]; }; // 4192B
-
-#ifdef __cplusplus
-static_assert(sizeof(FDDGIVolumeUniformGPU) == 288, "FDDGIVolumeUniformGPU must be 288 bytes");
-static_assert(sizeof(FCSMShadowDataGPU)     == 4192, "FCSMShadowDataGPU must be 4192 bytes");
-#endif</pre>
-
-      <div class="callout tip">
-        <b>跨平台与线程安全 <code>ShaderCompiler.cpp</code></b>：Windows 下使用 DXC COM 接口，非 Windows 下自动切换 POSIX <code>dxc</code> CLI；<code>FSlangShaderCompiler</code> 使用 <code>Hash + ThreadId + AtomicSeq</code> 生成唯一临时 <code>.spv</code> 文件并传递 <code>-I</code> / <code>-D</code>，消除并发编译覆写竞态；所有编译产物连同 <code>#include</code> 依赖树哈希缓存至 <code>cache/Shaders/*.ushader</code>。
-      </div>
+      <p>但三线程并行意味着 GT 正在修改第 <code>N+1</code> 帧场景的同时，RT 正在读取第 <code>N</code> 帧场景，而 RHIThread 正在向第 <code>N-1</code> 帧的 Swapchain 提交。引擎用三套<b>不可变快照/代理</b>彻底消除 Data Race：</p>
       <table>
-        <thead><tr><th>三线程竞态根治（M8）</th><th>机制</th></tr></thead>
+        <thead><tr><th>竞态边界</th><th>无保护时会出现什么</th><th>UnicornEngine 隔离方案</th></tr></thead>
         <tbody>
-          <tr><td>GT → RT 场景数据</td><td><code>FScene::CaptureRenderSnapshot()</code> 深拷贝代理矩阵与可见性，避免 RT 读取 GT 正在修改的 <code>LocalToWorld</code>。</td></tr>
-          <tr><td>特效图热切换</td><td><code>FRenderGraphAsset</code> 快照化，避免 GT 按 <code>1~9</code> 快捷键修改时 RT 并发读写。</td></tr>
-          <tr><td>Swapchain 索引</td><td><code>FRHISwapchainBackBufferProxy</code> 逻辑句柄 + <code>std::atomic&lt;uint32&gt; CurrentImageIndex</code>，由 RHIThread 在 <code>AcquireNextImage</code> 后解析真实图像。</td></tr>
+          <tr><td>GT → RT 场景图</td><td>RT 读到写了一半的 <code>LocalToWorld</code> 矩阵或已删除的节点指针，物体瞬移或崩溃。</td><td><code>FScene::CaptureRenderSnapshot()</code> 深拷贝可见代理矩阵、灯光与动画骨骼矩阵，RT 永远只读本帧快照。</td></tr>
+          <tr><td>GT → RT 特效图</td><td>用户在编辑器按 <code>1~9</code> 热切 GI/降噪实现时，RT 遍历到正在重构的阶段表。</td><td><code>FRenderGraphAsset</code> 快照化，帧起始一次性抓取不可变拓扑。</td></tr>
+          <tr><td>RT → RHI Swapchain</td><td>RT 录制时并不知道 <code>AcquireNextImage</code> 会返回 0/1/2 号图，提前解引用会绑定错 Backbuffer。</td><td>引入 <code>FRHISwapchainBackBufferProxy</code> 逻辑句柄 + <code>std::atomic&lt;uint32&gt; CurrentImageIndex</code>，推迟到 RHIThread 实际回放时解析物理图像。</td></tr>
         </tbody>
       </table>
     </section>
 
-    <section class="card">
-      <h2>3. 代码结构</h2>
+    <section class="card prose" id="rdg">
+      <h2>2. FRDGBuilder 编译算法全解：从声明到精确 Barrier 合批</h2>
+      <p><b>Render Dependency Graph（RDG）</b>的核心思想是<b>声明与执行分离</b>：各渲染阶段在 <code>Setup/AddPass</code> 期只声明“我读哪些虚拟纹理/缓冲（及访问模式）、我写哪些虚拟纹理/缓冲”，并不立刻调用 Vulkan API；直到帧末 <code>Execute()</code> 才由编译器统一做全局优化与屏障推导。</p>
+
+      <ol class="algo-steps">
+        <li><b>构建虚拟资源与 Pass 节点</b>：每次 <code>CreateTexture / CreateBuffer</code> 只记录 <code>FRHITextureDesc</code> 元数据，不分配真实显存；<code>AddPass</code> 把读取表 <code>Reads</code>、写入表 <code>Writes</code> 和执行 Lambda 挂载到节点上。</li>
+        <li><b>反向 BFS 死 Pass 裁剪</b>：从外部提取资源（如 Swapchain Backbuffer / <code>QueueTextureExtraction</code>）以及标记 <code>bNeverCull = true</code> 的副作用节点（如 <code>ParticleSimPass</code> 有状态粒子仿真）出发，沿着生产者-消费者边反向广度优先搜索。未被标记为 <code>bReferenced</code> 的 Pass 会被直接跳过——例如用户切换为 <code>NullRenderPass</code> 时，所有无人消费的中间纹理连显存都不会分配！</li>
+        <li><b>精确依赖与 Hazard 屏障推导</b>：遍历活跃 Pass，为每个虚拟资源维护 <code>CurrentAccess</code>（上一访问状态）：
+          <ul>
+            <li><b>RAW（Write → Read）</b>：写入者与读取者之间插入刷新/失效屏障与 Layout 转换。</li>
+            <li><b>WAW（Write → Write）</b>：即使两次都是 <code>UAVCompute</code>，也必须强制插入内存屏障防止乱序覆写。</li>
+            <li><b>WAR（Read → Write）</b>：跟踪 <code>LastReaderPasses</code>，确保先读后写不提前覆盖旧数据。</li>
+            <li><b>SRV → SRV</b>：连续只读访问且状态一致时跳过屏障，零多余开销。</li>
+          </ul>
+        </li>
+        <li><b>Per-Pass Barrier 合批</b>：把同一个 Pass 开始前的所有纹理转换和缓冲屏障打包进单个 <code>FRHIBarrierBatch</code>，合并为一次 <code>vkCmdPipelineBarrier2</code> 调用，减少 GPU 管线气泡。</li>
+        <li><b>导出 Live DAG 快照</b>：<code>CaptureCompiledGraph()</code> 把本帧活跃/裁剪节点、资源连线与瞬态显存峰值快照化，直接喂给编辑器底部的“特效图编辑器”实时绘制。</li>
+      </ol>
+
+      <div class="code-caption">Source/Runtime/RenderCore/RenderGraph/Cpp/Private/RDGBuilder.cpp</div>
+      <pre class="code">bool FRDGBuilder::IsWriteAccess(ERHIAccess Access)
+{
+    return Access == ERHIAccess::RTV ||
+           Access == ERHIAccess::DSVWrite ||
+           Access == ERHIAccess::UAVGraphics ||
+           Access == ERHIAccess::UAVCompute ||
+           Access == ERHIAccess::CopyDst;
+}
+
+bool FRDGBuilder::NeedsBarrier(ERHIAccess Before, ERHIAccess After)
+{
+    // Always synchronize when state changes, or across consecutive write/UAV accesses
+    // (e.g. UAVCompute -&gt; UAVCompute)
+    return (Before != After) || IsWriteAccess(Before);
+}</pre>
+      <div class="callout tip">
+        <b>为什么 <code>Before == After == UAVCompute</code> 也要插屏障？</b>因为枚举相同不代表数据无依赖！例如 <code>ReSTIRGIInitial</code> 用 UAV 写入 <code>ReservoirBuf</code>，紧接着 <code>ReSTIRGITemporal</code> 同样用 UAV 读写它——若只比较 <code>Before != After</code> 就会漏掉屏障，在 GPU 上产生经典的 <b>Sync Validation Write-After-Write / Read-After-Write Hazard</b>。
+      </div>
+    </section>
+
+    <section class="card prose" id="pool">
+      <h2>3. 瞬态资源池（FRDGTexturePool）与 FRDGBlackboard</h2>
+      <p>如果每帧都临时 <code>vkCreateImage</code> / <code>vkDestroyImage</code> 几十张全屏 HDR 纹理，帧率会瞬间崩盘。<code>FRDGTexturePool</code> 根据每个虚拟资源在活跃 Pass 序列中的生命周期区间 <code>[FirstPass, LastPass]</code> 动态借还物理纹理：</p>
+      <ul>
+        <li>Pass <code>i</code> 首次用到纹理 A → <code>Acquire(Desc, &amp;LastAccess)</code> 从池中寻找分辨率/格式/Mip/Usage 完全匹配的空闲纹理并<b>带回它上一轮归还时的精确 <code>LastAccess</code></b>（避免跨帧复用时漏掉 Layout 转换屏障）。</li>
+        <li>Pass <code>j</code> 是纹理 A 的最后一次使用 → 立刻 <code>Release(Tex, CurrentAccess)</code> 归还到池里，供同一帧后面的 Pass <code>k &gt; j</code> 无缝复用同一块显存！</li>
+      </ul>
+      <p><b><code>FRDGBlackboard</code> 类型安全总线</b>：各渲染阶段之间不再靠冗长的函数参数列表或硬编码 <code>if/else</code> 传递纹理句柄，而是通过强类型结构（如 <code>FVisibilityBlackboard</code>、<code>FShadowBlackboard</code>、<code>FGIBlackboard</code>）调用 <code>Blackboard.GetOrCreate&lt;T&gt;()</code> 读写，同时通过 <code>PublishPin(Name, Handle)</code> 向编辑器暴露可点击预览的中间纹理圆点。</p>
+    </section>
+
+    <section class="card prose" id="contract">
+      <h2>4. M12 跨语言同源契约：<code>SharedGpuTypes.h</code></h2>
+      <p>过去最容易埋下“静默错位 Bug”的地方就是 C++ 写一份结构体、HLSL 里手算 <code>ByteAddressBuffer.Load(232u)</code>。只要给 C++ 结构体多加一个 <code>float</code>，Shader 偏移就全错了，而且编译完全不报错！M12 引入双端共享头文件 <code>SharedGpuTypes.h</code>，配合 DXC/Slang 的 <b><code>-fvk-use-scalar-layout</code></b> 编译标志彻底消灭手算偏移：</p>
+
+      <div class="code-caption">Source/Runtime/RenderCore/Common/Shaders/SharedGpuTypes.h</div>
+      <pre class="code">// Column-major 4x4 matrix matching FMatrix / glm::mat4 memory layout (64 bytes)
+struct FShaderMat4
+{
+#ifdef __cplusplus
+    float M[16]{};
+    void StoreFrom(const FMatrix&amp; Src) { std::memcpy(M, Src.Data(), sizeof(M)); }
+#else
+    float4 C0; float4 C1; float4 C2; float4 C3;
+#endif
+};
+
+// HLSL 端显式按列解包，彻底避开 HLSL 默认行主序/列主序隐式转置陷阱！
+// float4x4 UnpackMat4(FShaderMat4 In) { return float4x4(In.C0.x, In.C1.x, ...); }
+
+struct FDDGIVolumeUniformGPU { /* 288B: VolumeMin/Max, ProbeCount, Basis0..2, Voxel... */ };
+struct FCSMShadowDataGPU     { FCSMShadowHeaderGPU Header; FPointShadowFaceGPU PointFaces[48]; }; // 4192B
+
+#ifdef __cplusplus
+static_assert(sizeof(FShaderMat4)          == 64,   "FShaderMat4 must be 64 bytes");
+static_assert(sizeof(FDDGIVolumeUniformGPU) == 288,  "FDDGIVolumeUniformGPU must be 288 bytes");
+static_assert(sizeof(FCSMShadowDataGPU)    == 4192, "FCSMShadowDataGPU must be 4192 bytes");
+#endif</pre>
+      <ul class="walkthrough">
+        <li><b>为什么不直接在结构体里写 <code>float4x4</code>？</b>因为在 HLSL 中 <code>mul(M, v)</code> 与 C++ <code>M * v</code> 对内存排布（Row-Major vs Column-Major）极其敏感，一旦某个 Shader 忘了加 <code>row_major</code> 或编译标志差异，整个世界就会被转置。用 4 个 <code>float4</code> 列向量 <code>C0..C3</code> + 显式 <code>UnpackMat4</code> 可以让字节布局 100% 确定且可读。</li>
+        <li><b>编译期防线</b>：每次改动结构体字段，只要忘记同步，C++ <code>static_assert</code> 会当场阻断编译。</li>
+      </ul>
+    </section>
+
+    <section class="card prose" id="shader">
+      <h2>5. DXC + Slang 双前端 Shader 编译与 <code>.ushader</code> 缓存</h2>
+      <p>引擎支持从虚拟路径（如 <code>/Features/GlobalIllumination/DDGI/DDGIRayTrace.usf</code>）加载 HLSL 或 Slang 源码，并自动完成依赖分析与磁盘缓存：</p>
+      <ul>
+        <li><b>跨平台编译后端</b>：Windows 下直接调用 <code>dxcapi</code> COM 接口避免频繁拉起子进程；非 Windows 下自动回退 POSIX <code>dxc</code> CLI。</li>
+        <li><b>线程安全 Slang 编译</b>：<code>FSlangShaderCompiler</code> 使用 <code>Hash + ThreadId + AtomicSeq</code> 构造唯一临时 <code>.spv</code> 文件路径，支持多 Worker 并发编译而不互相覆写中间产物。</li>
+        <li><b>递归 <code>#include</code> 内容哈希缓存</b>：把源码文本、全部递归包含的 <code>.ush/.h</code> 内容、入口点与宏定义（如 <code>FOLIAGE_ASSET=1</code>、<code>TRANSMISSIVE_ASSET=1</code>）一起做哈希，命中直接从 <code>cache/Shaders/*.ushader</code> 读取 SPIR-V 字节码与反射信息，冷启动后二次打开秒级完成。</li>
+      </ul>
+    </section>
+
+    <section class="card" id="tree">
+      <h2>6. 代码结构</h2>
       <pre class="tree">Source/Runtime/RenderCore/
 ├── Common/Shaders/
 │   ├── Platform.ush              # Set 0 Bindless 声明（含 READONLY 与 RAY_QUERY 条件宏）
-│   └── SharedGpuTypes.h          # C++/HLSL/Slang 同源 GPU 结构体契约
+│   └── SharedGpuTypes.h          # C++/HLSL/Slang 同源 GPU 结构体契约 (scalar layout)
 ├── RenderGraph/Cpp/
 │   ├── Public/RDGBuilder.h       # FRDGTextureHandle / FRDGBufferHandle / FRDGBlackboard / LiveDAG
 │   ├── Public/RenderPass.h       # FRenderPass / FRenderStageRegistry / FNullRenderPass

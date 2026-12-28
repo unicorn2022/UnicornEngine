@@ -11,31 +11,55 @@
   <main class="main">
     <div class="hero">
       <h1>09 · GIDenoiser 独立 GI 降噪阶段</h1>
-      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，支持右键热切换 <b>SVGF 时空方差引导小波</b>、<b>ReLAX 时域累积</b>、<b>联合双边滤波</b> 或 <b>空实现直通</b>。</p>
+      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，专职把半分辨率低样本随机 GI 辐照度还原为干净稳定的漫反射间接光。支持右键热切换 <b>SVGF 时空方差引导小波</b>、<b>ReLAX 时域累积</b>、<b>联合双边滤波</b> 或 <b>NullRenderPass 直通</b>。</p>
       <div class="badges"><span class="badge blue">SVGF (默认)</span><span class="badge">ReLAX (抗闪烁)</span><span class="badge">Bilateral (零拖影)</span><span class="badge warn">CpuVisible Uniform</span></div>
     </div>
 
-    <section class="card">
-      <h2>1. 技术原理：时域重投影与方差引导 À-Trous 边缘保持滤波</h2>
-      <div class="step-grid">
-        <div class="step-card">
-          <div class="step-num">TEMPORAL</div>
-          <h4>运动矢量重投影 + 亮度矩</h4>
-          <p>用 <code>MotionVector</code> 将当前像素反投影到上一帧历史 GI，通过法线夹角与线性深度阈值拒绝失效历史（Disocclusion）。SVGF 同时累积一阶矩 <code>μ₁</code> 与二阶矩 <code>μ₂</code> 计算局部方差 <code>σ² = max(μ₂ - μ₁², 0)</code>。</p>
-        </div>
-        <div class="step-card">
-          <div class="step-num">SPATIAL · À-TROUS</div>
-          <h4>空洞小波（步长 1 / 2 / 4）</h4>
-          <p>固定 5×5 高斯核要覆盖大范围噪声需要极高采样开销。À-Trous 逐轮将核步长翻倍（<code>step = 2^i</code>），仅需 3 轮 5×5 采样即可达到大半径平滑，同时用 <code>w_n · w_z · w_l</code> 权重阻止跨墙角/跨物体的颜色渗透。</p>
-        </div>
-        <div class="step-card">
-          <div class="step-num">VARIANCE</div>
-          <h4>自适应滤波强度</h4>
-          <p>方差越大（刚解遮挡、样本数少），亮度权重 <code>w_l</code> 越宽松，快速抹平噪点；累积多帧后方差收敛，滤波核自动收紧，保留清晰的接触阴影与间接色渗细节。</p>
+    <nav class="toc">
+      <span class="toc-label">本章目录</span>
+      <a href="#why">1. 噪声与边缘模糊的核心矛盾</a>
+      <a href="#svgf">2. SVGF 时空方差引导数学推导</a>
+      <a href="#compare">3. 三种降噪器对比与交互演示</a>
+      <a href="#code">4. 源码剖析与竖纹排障复盘</a>
+      <a href="#tree">5. 目录结构</a>
+    </nav>
+
+    <section class="card prose" id="why">
+      <h2>1. 噪声与边缘模糊的矛盾：为什么普通高斯模糊不可用？</h2>
+      <p>实时 <code>SSGI</code> 或 <code>ReSTIR GI</code> 每像素每帧只发射 1~4 条射线，得到的间接光辐照度像撒了一层胡椒粉一样布满高频随机噪声。如果直接上普通 5×5 高斯模糊，虽然噪点抹平了，但墙角、门槛、雕塑轮廓处的间接光也会跨边界糊成一片（<b>Color Bleeding / Haloing</b>），整个画面立刻像蒙了层磨砂玻璃。</p>
+      <p>现代 GI 降噪的核心思路是 <b>时间累积（Temporal Accumulation）+ 几何与方差引导的空域边缘保持滤波（Edge-Stopping Spatial Filter）</b>。</p>
+    </section>
+
+    <section class="card prose" id="svgf">
+      <h2>2. SVGF（Spatiotemporal Variance-Guided Filtering）完整数学推导</h2>
+      <ol class="algo-steps">
+        <li><b>运动矢量重投影与 Disocclusion 剔除（<code>SVGFTemporal.usf</code>）</b>：利用无抖动 <code>MotionVector</code> 找到上一帧像素坐标 <code>PrevUV</code>，比对当前与历史的 <b>线性深度差</b> 与 <b>法线点积</b>。如果发现被遮挡物体刚刚暴露（Disocclusion），立刻丢弃旧历史并把累积样本计数 <code>HistoryLen</code> 重置为 1；否则执行指数移动平均（EMA）与 <code>3.5σ</code> 邻域方差裁剪。</li>
+        <li><b>亮度一阶矩与二阶矩估计方差</b>：在时域累积亮度 <code>L = dot(C, (0.2126, 0.7152, 0.0722))</code> 的同时维护一阶矩 <code>μ₁ = E[L]</code> 与二阶矩 <code>μ₂ = E[L²]</code>。局部像素的方差即可零额外邻域开销地算出：
+          <div class="math-block">
+            <div class="math-title">方差估计与自适应亮度权重带宽</div>
+            σ² = max(μ₂ - μ₁², 0)<br>
+            φ_lum = max(4.0 · √(σ²), 0.08)
+          </div>
+          当刚解遮挡时方差很大 → <code>φ_lum</code> 宽松 → 空域滤波大胆抹平噪声；累积几十帧收敛后方差趋近 0 → <code>φ_lum</code> 自动收紧 → 完整保留锐利的间接光阴影细节！
+        </li>
+        <li><b>3 轮 À-Trous（带孔小波）多尺度空域滤波</b>：固定 17×17 大卷积核需要 <b>289 次采样/像素</b>，GPU 根本吃不消；而 À-Trous 每轮只做 <b>3×3 = 9 次采样</b>，但把采样步长按 <code>Step = 1, 2, 4</code> 指数翻倍——3 轮总共只需 <b>27 次采样</b> 就能覆盖等效 17×17 的巨大感受野。</li>
+      </ol>
+
+      <div class="math-block">
+        <div class="math-title">三重联合边缘停止权重（Edge-Stopping Weights）</div>
+        W_depth(p, q)  = exp( -|z_q - z_p| / max(0.08 · z_p, 4.0) )<br>
+        W_normal(p, q) = pow( max(dot(n_q, n_p), 0), 32 )<br>
+        W_lum(p, q)    = exp( -|L_q - L_p| / φ_lum )<br><br>
+        W_total = W_kernel(|dx|) · W_kernel(|dy|) · W_depth · W_normal · W_lum<br>
+        其中一维 B3-Spline 核权重 Kernel = { 1.0, 0.6667, 0.25 }
+        <div class="math-note">
+          <b>为什么法线幂次高达 <code>32</code>？</b>两个墙面呈 90° 夹角时 <code>dot = 0 → W_normal = 0</code>；即使只有 25° 的小倒角（<code>cos 25° ≈ 0.906</code>），<code>0.906³² ≈ 0.04</code>，几乎完全阻断跨折痕渗透。
         </div>
       </div>
+    </section>
 
-      <h3>交互演示：含噪阶跃信号下的 4 种降噪器对比</h3>
+    <section class="card prose" id="compare">
+      <h2>3. 三种降噪器对比与交互演示</h2>
       <div class="demo-box">
         <canvas id="denCanvas" width="840" height="240"></canvas>
         <div class="controls">
@@ -47,26 +71,54 @@
           <span class="stat-pill" id="dnStat"></span>
         </div>
       </div>
-    </section>
 
-    <section class="card">
-      <h2>2. 代码实现剖析</h2>
       <table>
         <thead><tr><th>实现类名</th><th>时域历史</th><th>空域滤波</th><th>适用场景</th></tr></thead>
         <tbody>
           <tr><td><code>SVGFDenoiserPass</code></td><td>MV 重投影 + 3.5σ 方差裁剪 + 亮度矩</td><td>3 轮方差引导 À-Trous</td><td>通用默认，兼顾响应速度与收敛度</td></tr>
           <tr><td><code>ReLAXDenoiserPass</code></td><td>平滑 EMA（<code>Alpha=0.08</code>）</td><td>3 轮深度/法线 À-Trous</td><td>康奈尔箱等小面积 HDR 顶灯防闪烁</td></tr>
           <tr><td><code>BilateralDenoiserPass</code></td><td>无（零拖影）</td><td>2 轮 5×5 联合双边滤波</td><td>高速运动镜头 / 历史对比基准</td></tr>
-          <tr><td><code>NullRenderPass</code></td><td>无</td><td>直通</td><td>直接查看 <code>SSGI / ReSTIR</code> 原始噪点信号</td></tr>
+          <tr><td><code>NullRenderPass</code></td><td>无</td><td>直通</td><td>直接调试查看 <code>SSGI / ReSTIR</code> 原始噪点</td></tr>
         </tbody>
       </table>
-      <div class="callout warn">
-        <b>实战坑点（已修复）</b>：SVGF / ReLAX / Bilateral 与 ReSTIRGI 的每帧视图 Uniform 缓冲必须带有 <code>EBufferUsageFlags::CpuVisible</code>，否则 <code>FVulkanBuffer::UpdateData</code> 会因 <code>MappedPtr == nullptr</code> 静默跳过写入，导致降噪器读到全零/脏矩阵并产生竖纹伪影。
+    </section>
+
+    <section class="card prose" id="code">
+      <h2>4. 源码剖析与真实排障复盘</h2>
+      <div class="code-caption">Source/Runtime/Renderer/Features/Denoiser/SVGF/Shaders/SVGFAtrous.usf</div>
+      <pre class="code">float4 CenterMom = MomTex.Load(int3(Center, 0));
+float Var = max(CenterMom.y - CenterMom.x * CenterMom.x, 0.0);
+float PhiLum = max(sqrt(Var) * 4.0, 0.08);
+float CenterLum = Luminance(CenterRad.rgb);
+
+static const float Kernel[3] = { 1.0, 0.6667, 0.25 };
+int Step = int(PC.StepSize); // 依次为 1, 2, 4
+
+for (int dy = -1; dy &lt;= 1; ++dy) {
+    for (int dx = -1; dx &lt;= 1; ++dx) {
+        int2 Coord = clamp(Center + int2(dx, dy) * Step, int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
+        float4 SRad = SrcTex.Load(int3(Coord, 0));
+        float4 SDN  = DNTex.Load(int3(Coord, 0));
+        if (SDN.x &lt;= 1e-4) continue;
+        float WDepth = exp(-abs(SDN.x - CenterDN.x) / max(CenterDN.x * 0.08, 4.0));
+        float WNorm  = pow(max(dot(SDN.yzw, CenterDN.yzw), 0.0), 32.0);
+        float WLum   = exp(-abs(Luminance(SRad.rgb) - CenterLum) / PhiLum);
+        float W = (Kernel[abs(dx)] * Kernel[abs(dy)]) * WDepth * WNorm * WLum;
+        Sum += SRad * W; WeightSum += W;
+    }
+}
+OutTex[DTid.xy] = (WeightSum &gt; 1e-5) ? (Sum / WeightSum) : CenterRad;</pre>
+
+      <div class="pitfall">
+        <h4>⚠️ 真实工程踩坑：SSGI / SVGF 画面出现规律竖纹伪影</h4>
+        <p><b>故障现象</b>：在 BistroExterior 场景中，关闭 CSM 仍有竖纹，切换成纯 DDGI 竖纹消失，一开 SSGI / SVGF 立刻复现。</p>
+        <p><b>根因</b>：SVGF / ReLAX / Bilateral 与 ReSTIRGI 的每帧视图 Uniform 缓冲创建时漏加了 <code>EBufferUsageFlags::CpuVisible</code>，导致 <code>FVulkanBuffer::UpdateData</code> 因 <code>MappedPtr == nullptr</code> 静默跳过写入，Shader 读到全零或脏内存中的矩阵与分辨率字段。</p>
+        <p><b>修复</b>：为所有降噪与 ReSTIR Uniform 缓冲补齐 <code>CpuVisible</code> 标志并验证每帧写入有效，竖纹彻底消失。</p>
       </div>
     </section>
 
-    <section class="card">
-      <h2>3. 代码结构</h2>
+    <section class="card" id="tree">
+      <h2>5. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/Features/Denoiser/
 ├── SVGF/       # SVGFDenoiserPass + SVGFTemporal.usf + SVGFAtrous.usf
 ├── ReLAX/      # ReLAXDenoiserPass + ReLAXTemporal.usf + ReLAXAtrous.usf

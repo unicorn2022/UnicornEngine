@@ -11,13 +11,30 @@
   <main class="main">
     <div class="hero">
       <h1>10 · LightingComposite 光照合成阶段</h1>
-      <p>合并延迟直接光照（<code>SceneColorHDR</code>）与经 <code>GIDenoiser</code> 降噪后的间接辐照度，并输出乒乓双缓冲 <code>CompositeHDR_History[2]</code> 供下一帧 SSGI / ReSTIR GI 形成无限多次反弹闭环。</p>
+      <p>将延迟直接光照（<code>SceneColorHDR</code>）与经 <code>GIDenoiser</code> 降噪后的间接漫反射辐照度按物理能量守恒解耦合成，并输出每视口独立的乒乓历史双缓冲 <code>CompositeHDR_History[2]</code>，为下一帧 SSGI / ReSTIR GI 形成无限次多弹射闭环。</p>
       <div class="badges"><span class="badge blue">DirectHDR + Indirect GI</span><span class="badge">Multi-Bounce Feedback</span><span class="badge warn">能量守恒</span></div>
     </div>
 
-    <section class="card">
-      <h2>1. 技术原理：解耦合成与多弹射反馈闭环</h2>
-      <p>渲染管线将 <b>直接光</b>（<code>DeferredLighting</code>）、<b>原始间接辐照度</b>（<code>GlobalIllumination</code>）与 <b>降噪</b>（<code>GIDenoiser</code>）解耦，最后在 <code>LightingComposite</code> 中按材质漫反射反照率 <code>(1 - Metallic) · BaseColor · AO</code> 调制间接辐照度。这样无论上游切换哪种 GI 或降噪器，下游合成公式与多弹射历史反馈都保持统一。</p>
+    <nav class="toc">
+      <span class="toc-label">本章目录</span>
+      <a href="#demod">1. 反照率解调与能量守恒</a>
+      <a href="#modes">2. 五种 EGIBlendMode 公式</a>
+      <a href="#feedback">3. 每视口乒乓历史反馈闭环</a>
+      <a href="#tree">4. 目录结构</a>
+    </nav>
+
+    <section class="card prose" id="demod">
+      <h2>1. 为什么要解耦合成？反照率解调（Albedo Demodulation）原理</h2>
+      <p>如果把 <code>BaseColor</code>（例如细腻的砖墙纹理或海报文字）提前乘进 GI 里再送进 <code>GIDenoiser</code> 做大半径 À-Trous 模糊，最终<b>材质纹理本身也会被模糊成一团</b>。因此 UnicornEngine 严格分离两个物理量：</p>
+      <ul>
+        <li><b>GI 与 GIDenoiser 阶段</b>：仅在纯<b>辐照度域（Irradiance，不含表面 Albedo）</b>运行，因为间接光本来就是低频平滑信号。</li>
+        <li><b>LightingComposite 阶段</b>：在降噪结束后才把高频锐利的材质漫反射系数 <code>KD = (1 - Metallic) · BaseColor · AO</code> 乘回去，既抹平了蒙特卡洛噪点，又 100% 保留了纹理锐度！</li>
+      </ul>
+      <p><b>防双算配合</b>：当动态 GI 开启时，<code>RenderPipeline.cpp</code> 自动向延迟光照传递 <code>bSuppressDiffuseIBL = true</code>，确保默认天空球漫反射环境光不会与 GI 叠加造成暗部亮度翻倍。</p>
+    </section>
+
+    <section class="card prose" id="modes">
+      <h2>2. 五种 <code>EGIBlendMode (0..4)</code> 合成公式与交互演示</h2>
       <div class="demo-box">
         <canvas id="compCanvas" width="840" height="200"></canvas>
         <div class="controls">
@@ -34,25 +51,34 @@
           <span class="stat-pill" id="compStat"></span>
         </div>
       </div>
-      <div class="formula">FinalHDR = DirectHDR.rgb + ((1 - Metallic) · BaseColor · AO) · IndirectIrr · GIIntensity</div>
+
+      <div class="code-caption">Source/Runtime/Renderer/Features/LightingComposite/Shaders/LightingComposite.usf</div>
+      <pre class="code">float3 KD = (1.0 - Metallic) * BaseColor * AO;
+float3 SkyFallback = EvaluateHemisphereDiffuseIrradiance(N);
+float3 IndirectIrr = SkyFallback;
+
+if (PC.BlendMode == 1u &amp;&amp; PC.bHasSSGI != 0u)        // SSGI-Only: 命中率不足时平滑回退天空球
+    IndirectIrr = lerp(SkyFallback, SSGI.rgb, saturate(SSGI.a * 0.85));
+else if (PC.BlendMode == 2u &amp;&amp; PC.bHasDDGI != 0u)   // DDGI-Only: 全场景 3D 探针辐照度
+    IndirectIrr = DDGI.rgb;
+else if (PC.BlendMode == 3u)                        // Hybrid: 近屏 SSGI 覆盖远场 DDGI
+    IndirectIrr = lerp(BaseDDGI, SSGI.rgb, saturate(SSGI.a * 0.85));
+else if (PC.BlendMode == 4u &amp;&amp; PC.bHasSSGI != 0u)   // ReSTIR GI: 无蓝天泄漏（室内封闭场景最佳）
+    IndirectIrr = SSGI.rgb;
+
+OutHDR[DTid.xy] = float4(DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity, 1.0);</pre>
     </section>
 
-    <section class="card">
-      <h2>2. 代码实现剖析</h2>
-      <div class="code-caption">Source/Runtime/Engine/Pipeline/Cpp/Private/RenderPipeline.cpp</div>
-      <pre class="code">// 每视口独立维护 CompositeHistory[2]，避免多视口（主视口 + 预览视口）互相污染历史帧
-Ctx.ViewportState.EnsureCompositeHistory(W, H);
-State.PrevCompositeHDR = Ctx.Builder.RegisterExternalTexture("CompositeHDR_Prev", ...);
-State.CurrCompositeHDR = Ctx.Builder.RegisterExternalTexture("CompositeHDR_Curr", ...);
-Ctx.Builder.QueueTextureExtraction(State.CurrCompositeHDR, ERHIAccess::SRVCompute);</pre>
-      <p>合成阶段读取 <code>GBufferC.a</code> 作为局部环境光遮蔽（AO），在金属度高的表面自动衰减漫反射间接光以符合 PBR 能量守恒，同时把结果注册到 <code>FRDGBlackboard</code> 供后续大气、半透明、粒子、TAA 与后处理链消费。</p>
+    <section class="card prose" id="feedback">
+      <h2>3. 每视口 <code>CompositeHistory[2]</code> 乒乓反馈闭环</h2>
+      <p>一次弹射（Single Bounce）在室内死角依然偏暗。<code>RenderPipeline.cpp</code> 为每个视口独立维护两张 <code>CompositeHistory[2]</code> HDR 缓冲，每帧将上一帧合成完成的 <code>CompositeHDR_Prev</code> 喂给 SSGI 和 ReSTIR GI 作为命中表面的出射辐射度源，数学上等价于逐帧递归求解 <b>2 次、3 次……无限次漫反射弹射</b>；且因为按视口隔离，主视口与编辑器调试预览视口绝不会互相污染历史帧。</p>
     </section>
 
-    <section class="card">
-      <h2>3. 代码结构</h2>
+    <section class="card" id="tree">
+      <h2>4. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/Features/LightingComposite/
-├── Cpp/{Public,Private}/LightingCompositePass.*   # EGIBlendMode (0..4)
-└── Shaders/LightingComposite.usf                  # Direct + DiffuseAlbedo * AO * IndirectIrr</pre>
+├── Cpp/{Public,Private}/LightingCompositePass.*   # EGIBlendMode (0..4) 调度
+└── Shaders/LightingComposite.usf                  # Direct + (1-M)*Albedo*AO*IndirectIrr</pre>
     </section>
 
     <div class="page-nav"><a href="09-GIDenoiser.html">← 09 GIDenoiser</a><a href="11-DeferredDecal.html">11 DeferredDecal →</a></div>

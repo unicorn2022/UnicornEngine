@@ -11,27 +11,57 @@
   <main class="main">
     <div class="hero">
       <h1>01 · Core 核心基础模块</h1>
-      <p>提供与 Unreal Engine 对齐的基础类型、左手 Z-Up（1 单位 = 1 cm）数学库、Reversed-Z 透视投影、Halton(2,3) 亚像素抖动、<code>FNamePool</code>、<code>FTaskGraph</code> 并发任务图、路径分层及 <code>zh-CN / en-US</code> 本地化系统。</p>
-      <div class="badges"><span class="badge blue">Source/Runtime/Core/</span><span class="badge">左手 Z-Up</span><span class="badge">1u = 1cm</span><span class="badge purple">Reversed-Z</span></div>
+      <p>整个引擎的数学地基与并发骨架：统一采用与 Unreal Engine 对齐的 <b>左手 Z-Up（1u = 1cm）</b> 坐标系、<b>无限远 Reversed-Z</b> 浮点深度、<b>Halton(2,3)</b> 拟随机亚像素抖动、<code>FNamePool</code> 驻留池、<code>FTaskGraph</code> 工作线程池、路径分层与双语本地化系统。</p>
+      <div class="badges"><span class="badge blue">Source/Runtime/Core/</span><span class="badge">左手 Z-Up</span><span class="badge">1u = 1cm</span><span class="badge purple">Reversed-Z</span><span class="badge warn">FTaskGraph</span></div>
     </div>
 
-    <section class="card">
-      <h2>1. 技术原理：坐标系转换、Reversed-Z 与低差异序列</h2>
-      <div class="step-grid">
-        <div class="step-card">
-          <div class="step-num">PRINCIPLE 01</div>
-          <h4>右手 Y-Up → 左手 Z-Up</h4>
-          <p>Assimp 读取的 glTF/OBJ 默认是 <b>右手 Y-Up</b>（+X 右、+Y 上、-Z 前），而引擎统一采用 <b>UE 左手 Z-Up</b>（+X 前、+Y 右、+Z 上，1u = 1cm）。通过正交基置换 <code>(x,y,z) → (-z, x, y)</code> 同时保持手性翻转与米→厘米缩放，避免每条渲染特征各写一套轴向约定。</p>
+    <nav class="toc">
+      <span class="toc-label">本章目录</span>
+      <a href="#coord">1. 坐标系与手性变换推导</a>
+      <a href="#reversed-z">2. Reversed-Z 浮点深度精度</a>
+      <a href="#halton">3. Halton(2,3) 亚像素抖动</a>
+      <a href="#taskgraph">4. FTaskGraph 与死锁规避</a>
+      <a href="#infra">5. FName / 路径分层 / 本地化</a>
+      <a href="#tree">6. 目录结构</a>
+    </nav>
+
+    <section class="card prose" id="coord">
+      <h2>1. 坐标系约定与右手 Y-Up → 左手 Z-Up 变换推导</h2>
+      <p>绝大多数外部资产格式（glTF 2.0、OBJ、FBX 默认导出）都使用 <b>右手 Y-Up 坐标系</b>（+X 向右、+Y 向上、-Z 向前，单位通常是米），而 UnicornEngine 选择与 Unreal Engine 对齐的 <b>左手 Z-Up 坐标系</b>（+X 向前、+Y 向右、+Z 向上，单位 <code>1.0f = 1 cm</code>）。如果不把坐标系转换彻底收口在导入层，而是允许每个渲染阶段自行猜测轴向，后果就是阴影贴图反转、背面剔除（Backface Culling）把建筑内墙全剔掉、骨骼动画关节绕错轴旋转。</p>
+
+      <div class="compare-grid">
+        <div class="compare-box bad">
+          <h4>常见混乱做法（各 Pass 各自适应）</h4>
+          <ul>
+            <li>Visibility 用 Y-Up，天空盒用 Z-Up，法线贴图还要手动翻转 Y/G。</li>
+            <li>骨骼矩阵、物理碰撞盒、相机控制器各自带一套正负号补丁。</li>
+            <li>排查渲染 Bug 时无法区分是“资产导错了”还是“Shader 算错了”。</li>
+          </ul>
         </div>
-        <div class="step-card">
-          <div class="step-num">PRINCIPLE 02</div>
-          <h4>Reversed-Z 浮点深度精度</h4>
-          <p>传统 Z-Buffer 将近平面映射为 <code>0</code>、远平面映射为 <code>1</code>，而 IEEE-754 浮点数在 <code>0</code> 附近指数密集、在 <code>1</code> 附近稀疏，浪费了大部分精度。<b>Reversed-Z</b> 将近平面映射到 <code>1.0</code>、远平面映射到 <code>0.0</code>（深度比较改用 <code>GreaterOrEqual</code>），使远距离深度分布与浮点指数曲线相互抵消，大场景 Z-Fighting 显著消失。</p>
+        <div class="compare-box good">
+          <h4>UnicornEngine 唯一真理约定</h4>
+          <ul>
+            <li><b>导入边界一次性转换</b>：进入引擎内存的所有顶点、法线、切线、骨骼、动画、灯光和相机全部转为 LH Z-Up（cm）。</li>
+            <li><b>View Space 原生贴合 Vulkan</b>：<code>LookAtLH</code> 把相机前向映射到 <code>+Z_view &gt; 0</code>，<code>PerspectiveReversedZ</code> 直接翻转 <code>Y</code>（<code>Proj[1][1] = -F</code>）匹配 Vulkan NDC Y 向下。</li>
+          </ul>
         </div>
-        <div class="step-card">
-          <div class="step-num">PRINCIPLE 03</div>
-          <h4>Halton(2,3) 低差异抖动</h4>
-          <p>TAA 需要每帧将主几何投影做亚像素偏移以覆盖像素内部采样点。纯随机白噪声容易聚团导致局部闪烁，而以质数 <code>2, 3</code> 为基的 <b>Halton(2,3)</b> 拟随机序列在 8/16 帧周期内均匀覆盖 <code>[-0.5, +0.5]</code> 像素区域，为时域抗锯齿提供最稳的重建样本。</p>
+      </div>
+
+      <h3>置换矩阵、行列式与手性翻转</h3>
+      <p>假设资产空间中一点为 $P_{\text{rh}} = (x, y, z)^T$，我们希望把原 <code>-Z</code>（前）映射到新 <code>+X</code>，原 <code>+X</code>（右）映射到新 <code>+Y</code>，原 <code>+Y</code>（上）映射到新 <code>+Z</code>，并乘以尺度因子 $s$（glTF 米转厘米取 $s = 100$）。对应的线性变换矩阵 $C$ 为：</p>
+
+      <div class="math-block">
+        <div class="math-title">右手 Y-Up → 左手 Z-Up 置换矩阵与相似共轭变换</div>
+        P_ue = C · P_rh = s · [  0   0  -1 ] [ x ] = s · [ -z ]<br>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[  1   0   0 ] [ y ]&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[  x ]<br>
+        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[  0   1   0 ] [ z ]&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;[  y ]<br><br>
+        det(C_rot) = -1  ⇒  反射/手性翻转变换（非纯旋转！）<br>
+        M_ue = C · M_rh · C⁻¹   （适用于骨骼 Local/Offset 矩阵与节点变换矩阵）
+        <div class="math-note">
+          <b>为什么 det(C) = -1 至关重要？</b><br>
+          1. 手性翻转会导致三角形的环绕方向（Winding Order）从逆时针（CCW）变成顺时针（CW），因此导入期必须同步调整索引绕序或管线 <code>FrontFace</code> 约定。<br>
+          2. 对于骨骼变换矩阵 $M_{\text{rh}}$，只乘左边 $C \cdot M_{\text{rh}}$ 会把“输入空间”和“输出空间”错位；必须做<b>相似共轭变换</b> $C \cdot M_{\text{rh}} \cdot C^{-1}$，才能保证“先从 UE 转回 RH，应用 RH 旋转平移，再转回 UE”的几何等价性。<br>
+          3. 由于 $C_{\text{rot}}$ 是正交置换矩阵，$C_{\text{rot}}^{-1} = C_{\text{rot}}^T$，即逆变换为 <code>(x', y', z') → (y', z', -x')</code>。
         </div>
       </div>
 
@@ -50,49 +80,140 @@
           <span class="stat-pill" id="coordOut"></span>
         </div>
       </div>
-      <div class="formula">ConvertPositionToUE(P) = FVector(-P.z * Scale, P.x * Scale, P.y * Scale) &nbsp;|&nbsp; Reversed-Z: z_ndc = near / z_view ∈ [0, 1]</div>
-      <div class="callout tip">
-        <b>关键细节</b>：<code>UnicornMath.h</code> 中 <code>FMatrix</code> 为列主序（与 <code>glm::mat4</code> 内存布局一致）。Halton 抖动仅注入主几何/Visibility 投影矩阵的 <code>M[2][0]</code> 和 <code>M[2][1]</code>（乘以 <code>z_view = w_clip</code> 后等价于 NDC X/Y 平移），而 Motion Vector、UI 和 3D Gizmo 严格使用无抖动矩阵 <code>ViewProjMatrixUnjittered</code>。
+    </section>
+
+    <section class="card prose" id="reversed-z">
+      <h2>2. Reversed-Z 浮点深度精度：为什么能根治大场景 Z-Fighting</h2>
+      <p>在 <code>BistroExterior</code> 或大世界场景中，近平面 <code>NearZ = 10 cm</code>，远处的建筑幕墙、贴花和路边栅栏可能距离相机 <code>200 m ~ 5 km</code>。如果使用传统的 <b>Standard-Z（Near → 0.0, Far → 1.0）</b>，即使使用 32 位浮点深度缓冲 <code>D32_SFLOAT</code>，也会在远处出现剧烈的面片闪烁（Z-Fighting）。</p>
+
+      <h3>问题根源：两个非线性曲线“同向叠加” vs “反向抵消”</h3>
+      <p>IEEE-754 单精度浮点数 <code>float32</code> 由 <b>1 位符号 + 8 位指数 + 23 位尾数</b> 组成。相邻两个可表示浮点数的间距（ULP，Unit in the Last Place）与数值本身大小成正比：</p>
+      <ul>
+        <li>在 <code>[0.5, 1.0)</code> 区间，指数固定，ULP 间距高达 $2^{-24} \approx 5.96 \times 10^{-8}$（只浪费了一半指数位中的绝大多数！）。</li>
+        <li>在 <code>[0.0001, 0.0002)</code> 区间，指数大幅减小，ULP 间距缩小到约 $1.45 \times 10^{-11}$，精度高出近 <b>4000 倍</b>。</li>
+      </ul>
+
+      <div class="math-block">
+        <div class="math-title">Standard-Z 与无限远 Reversed-Z 深度映射对比（Vulkan NDC Z ∈ [0, 1]）</div>
+        【Standard-Z】  z_ndc = f / (f - n) · (1 - n / z_view)<br>
+        &nbsp;&nbsp;• z_view = n  → z_ndc = 0.0   （透视投影最稀疏，却霸占了浮点最密集的 0 附近）<br>
+        &nbsp;&nbsp;• z_view = 10n → z_ndc ≈ 0.90  （90% 的深度区间只装下了 10% 的近景！）<br>
+        &nbsp;&nbsp;• z_view &gt; 100n → 全部挤在 [0.99, 1.00] 区间，恰好撞上浮点精度最差的 1.0 附近<br><br>
+        【Infinite Reversed-Z】  z_ndc = n / z_view   （FarZ = ∞）<br>
+        &nbsp;&nbsp;• z_view = n     → z_ndc = 1.0   （近处 1/z 变化极快，所以 1.0 附近精度依然绰绰有余）<br>
+        &nbsp;&nbsp;• z_view = 100n  → z_ndc = 0.01  （进入浮点指数加密区！）<br>
+        &nbsp;&nbsp;• z_view = 10000n → z_ndc = 0.0001（浮点间距随 z_ndc 同步缩小，相对深度精度近似恒定！）
+        <div class="math-note">
+          <b>具体数值验算（n = 10 cm = 0.1 m）：</b>在 <code>z_view = 1000 m</code>（<code>10000n</code>）处，Standard-Z 的最小可分辨深度差约为 <b>数十厘米</b>（窗框与墙面直接闪烁互穿）；而 Reversed-Z 下 <code>z_ndc = 1e-4</code>，浮点 ULP 为 $7.28 \times 10^{-12}$，换算回世界空间 $\Delta z \approx \frac{z^2}{n} \text{ULP} \approx 0.07\text{ mm}$，精度提升超过 <b>3 个数量级</b>，且深度清空值改为 <code>0.0f</code>、深度测试改为 <code>GreaterOrEqual</code>。
+        </div>
+      </div>
+
+      <h3>源码逐行剖析：<code>FMatrix::PerspectiveReversedZ</code></h3>
+      <div class="code-caption">Source/Runtime/Core/Public/Math/UnicornMath.h</div>
+      <pre class="code">// Column-major 4x4 matrix matching GLM / HLSL-SPIR-V conventions
+static FMatrix PerspectiveReversedZ(float FovYRadians, float Aspect, float NearZ)
+{
+    const float F = 1.0f / std::tan(FovYRadians * 0.5f);
+    glm::mat4 Proj(0.0f);
+    Proj[0][0] = F / Aspect;
+    Proj[1][1] = -F;      // Vulkan Y-down clip space
+    Proj[2][2] = 0.0f;    // Infinite far plane -&gt; Z_ndc = 0.0
+    Proj[2][3] = 1.0f;    // Left-handed: W_clip = +Z_view
+    Proj[3][2] = NearZ;   // At Z_view = NearZ -&gt; Z_ndc = NearZ / NearZ = 1.0
+    return FMatrix(Proj);
+}</pre>
+      <ul class="walkthrough">
+        <li><code>FMatrix</code> 采用<b>列主序</b>（与 <code>glm::mat4</code> 内存一致）：<code>Proj[col][row]</code>。用 <code>(x, y, z, 1)^T</code> 右乘该矩阵后得到裁剪坐标 <code>Clip = (x·F/Aspect, -y·F, NearZ, z)</code>。</li>
+        <li>经过硬件透视除法 <code>Clip.xyz / Clip.w</code>（即除以 <code>z</code>），得到 <code>Z_ndc = NearZ / z</code>。当 <code>z = NearZ</code> 时 <code>Z_ndc = 1.0</code>；当 <code>z → ∞</code> 时 <code>Z_ndc → 0.0</code>。</li>
+        <li><b>为什么同时翻转 <code>Proj[1][1] = -F</code>？</b>Vulkan 的 NDC 空间 <code>Y = -1</code> 在屏幕顶部、<code>Y = +1</code> 在底部，与传统 OpenGL 相反。在投影矩阵里直接翻转 <code>Y</code>，比在每个 Vertex Shader 里手动写 <code>OutPos.y = -OutPos.y</code> 更干净，也不会漏掉后处理、阴影或粒子的任何 Pass。</li>
+        <li>对应的正交投影 <code>OrthoReversedZ</code> 也遵循同一规则（<code>NearZ → 1.0</code>, <code>FarZ → 0.0</code>），供 CSM 级联阴影贴图使用。</li>
+      </ul>
+    </section>
+
+    <section class="card prose" id="halton">
+      <h2>3. Halton(2,3) 低差异序列与投影矩阵抖动注入</h2>
+      <p>为了在 <b>TemporalAA（第 12 阶段）</b> 中突破单像素 1 spp 的采样限制，引擎需要在连续多帧内把整个相机的采样网格做<b>亚像素级微偏移</b>。如果使用普通伪随机数（白噪声），样本容易在局部扎堆而留下空洞，导致画面高频闪烁；因此必须使用<b>低差异拟随机序列（Low-Discrepancy Sequence）</b>——Halton(2,3)。</p>
+
+      <div class="math-block">
+        <div class="math-title">基数逆函数（Radical Inverse）与前 8 帧抖动坐标</div>
+        Φ_b(i) = Σ_{k≥0} d_k · b^{-(k+1)}   （将整数 i 写成 b 进制，然后镜像到小数点右侧）<br><br>
+        Jitter_x(i) = Φ_2(i) - 0.5 ∈ [-0.5, +0.5]  （单位：像素）<br>
+        Jitter_y(i) = Φ_3(i) - 0.5 ∈ [-0.5, +0.5]<br><br>
+        前 8 帧 (i=1..8) 的 (Φ_2, Φ_3) 序列：<br>
+        i=1: (0.500, 0.333)   i=2: (0.250, 0.667)   i=3: (0.750, 0.111)   i=4: (0.125, 0.444)<br>
+        i=5: (0.625, 0.778)   i=6: (0.375, 0.222)   i=7: (0.875, 0.556)   i=8: (0.063, 0.889)
+        <div class="math-note">
+          <b>为什么把抖动注入 <code>Proj[2][0]</code> 和 <code>Proj[2][1]</code>？</b><br>
+          假设像素分辨率为 <code>(W, H)</code>，NDC 空间宽为 <code>2.0</code>（从 -1 到 +1），因此 <code>dx</code> 个像素在 NDC 下等价于 <code>Δndc_x = 2·dx / W</code>。将其写入列主序投影矩阵的 <code>Proj[2][0] += Δndc_x</code>、<code>Proj[2][1] += Δndc_y</code> 后，Vertex Shader 输出裁剪坐标 <code>x'_clip = x_clip + Δndc_x · z_view</code>；因为 <code>w_clip = z_view</code>，硬件透视除法 <code>x'_clip / w_clip</code> 后正好得到精确的屏幕平移 <code>x_ndc + Δndc_x</code>，<b>不需要改动任何一个几何 Shader</b>！
+        </div>
+      </div>
+
+      <div class="pitfall">
+        <h4>⚠️ 真实工程踩坑：抖动污染 Motion Vector 导致静止画面也抖动</h4>
+        <p><b>现象</b>：开启 TAA 后，相机完全静止，墙面细线仍以 8 帧为周期做 1 像素微颤。</p>
+        <p><b>根因</b>：<code>MotionVector</code> 如果使用“当前帧抖动矩阵 − 上一帧抖动矩阵”，即使相机和物体都没动，也会算出非零速度向量，TAA 去重投影历史时相当于每帧都把历史贴图晃动半个像素。</p>
+        <p><b>修复</b>：在 <code>FViewInfo</code> 中严格区分两套矩阵——<code>ViewProjMatrix</code>（含 Halton 抖动，仅用于主几何/Visibility 光栅化与深度反算）与 <code>ViewProjMatrixUnjittered</code> / <code>PrevViewProjMatrixUnjittered</code>（无抖动，专门用于 Motion Vector、3D Gizmo 与 UI）。</p>
       </div>
     </section>
 
-    <section class="card">
-      <h2>2. 代码实现剖析</h2>
-      <div class="code-caption">Source/Runtime/Core/Public/Math/UnicornMath.h &amp; Source/Runtime/Engine/World/Cpp/Private/World.cpp</div>
-      <pre class="code">// 无限远 Reversed-Z 左手透视投影（Near → 1.0, Far → 0.0）
-FMatrix FMatrix::PerspectiveReversedZ(float FovYRad, float Aspect, float NearZ);
+    <section class="card prose" id="taskgraph">
+      <h2>4. FTaskGraph 并发任务图与 Nested ParallelFor 死锁规避</h2>
+      <p>场景导入（多线程 OBJ 分块解析、meshoptimizer 切分 Meshlet、LOD 简化、<code>stb_image</code> 并行纹理解码）都需要复用统一的线程池，避免每次导入都反复创建和销毁操作系统线程。<code>FTaskGraph</code> 在启动时按硬件并发数创建常驻 Worker 线程（如本机 13 个 Worker），提供三个核心原语：</p>
 
-// FTaskGraph 并行扇出：供异步场景导入、OBJ 分块解析、Meshlet/LOD 构建与贴图解码复用
-FTaskGraph::Get().ParallelFor(Count, [&](uint32 Index) { ... });
+      <ol class="algo-steps">
+        <li><b><code>DispatchTask(Func) → FGraphEventRef</code></b>：把闭包与一个完成事件压入共享队列并唤醒一个 Worker，调用方可持有事件异步等待。</li>
+        <li><b><code>WaitForEvents(Events)</code></b>：通过 <code>std::condition_variable</code> 阻塞当前线程，直到依赖事件全部 <code>Signal()</code>。</li>
+        <li><b><code>ParallelFor(Count, Body)</code></b>：把 <code>[0, Count)</code> 切片并派发给线程池并行执行，内部自动等待所有切片完成。</li>
+      </ol>
 
-// 路径分层：公共缓存与场景私有缓存隔离
-FPaths::ShaderCacheDir();            // &lt;Repo&gt;/cache/Shaders/     (.ushader)
-FPaths::PipelineCacheDir();          // &lt;Repo&gt;/cache/Pipelines/   (VulkanPipelineCache.bin)
-FPaths::SceneAssetCacheDir(SceneDir);// &lt;SceneDir&gt;/Cache/Assets/  (.uasset v8)</pre>
+      <div class="code-caption">Source/Runtime/Core/Public/HAL/TaskGraph.h</div>
+      <pre class="code">class FTaskGraph
+{
+public:
+    static FTaskGraph&amp; Get();
+    void Initialize(uint32 NumWorkerThreads = 0);
+    FGraphEventRef DispatchTask(std::function&lt;void()&gt; TaskFunc);
+    void WaitForEvents(TSpan&lt;const FGraphEventRef&gt; Events);
+    void ParallelFor(uint32 Count, const std::function&lt;void(uint32)&gt;&amp; Body);
+    uint32 GetNumWorkers() const { return static_cast&lt;uint32&gt;(Workers.size()); }
+private:
+    TArray&lt;std::thread&gt; Workers;
+    std::queue&lt;std::pair&lt;std::function&lt;void()&gt;, FGraphEventRef&gt;&gt; TaskQueue;
+    std::mutex QueueMutex;
+    std::condition_variable QueueCv;
+};</pre>
 
+      <div class="pitfall">
+        <h4>⚠️ 真实工程踩坑：在 Worker 线程里调用 <code>ParallelFor</code> 会导致线程池饥饿死锁</h4>
+        <p><b>场景</b>：如果把“异步场景导入协调器”也放进 <code>FTaskGraph::DispatchTask</code>，那么多个并发任务占满所有 Worker 后，再调用内部 <code>ParallelFor</code> 并 <code>WaitForEvents</code> 时，<b>所有 Worker 都在等新任务，却没有空闲 Worker 去执行新任务</b>——经典线程池死锁。</p>
+        <p><b>修复</b>：在 <code>AssetCore</code> 中为场景导入使用 <b>1 个独立的 Coordinator 线程</b>编排阶段顺序，只由它向外向 <code>FTaskGraph</code> 扇出无嵌套等待的叶子任务（如并行解析 OBJ 块、并行解码贴图）。</p>
+      </div>
+    </section>
+
+    <section class="card prose" id="infra">
+      <h2>5. FNamePool、路径分层与双语本地化基础设施</h2>
       <table>
-        <thead><tr><th>子系统</th><th>核心符号</th><th>实现要点</th></tr></thead>
+        <thead><tr><th>子系统</th><th>核心符号</th><th>原理与设计收益</th></tr></thead>
         <tbody>
-          <tr><td>数学库 <code>Math/</code></td><td><code>FVector</code>、<code>FRotator</code>、<code>FQuat</code>、<code>FMatrix</code>、<code>FBox</code></td><td>基于 GLM 封装，列主序存储、<code>LookAtLH</code> + <code>PerspectiveReversedZ</code> 与 Vulkan NDC <code>[0,1]</code> 原生匹配。</td></tr>
-          <tr><td>任务图 <code>HAL/</code></td><td><code>FTaskGraph</code>、<code>FGraphEvent</code></td><td>启动时按硬件并发数创建 Worker 线程池（本机 13 线程），支持 <code>DispatchTask</code> / <code>WaitForEvents</code> / <code>ParallelFor</code>，避免频繁创建线程。</td></tr>
-          <tr><td>名称池 <code>UObject/</code></td><td><code>FName</code>、<code>FNamePool</code></td><td>全局字符串驻留池，渲染阶段 ID、Pin 名与资产名比对退化为 <code>O(1)</code> 整数比较。</td></tr>
-          <tr><td>路径分层 <code>Misc/Paths.h</code></td><td><code>ContentDir()</code>、<code>ScenesDir()</code>、<code>CacheDir()</code></td><td>公共 Shader/Pipeline 缓存与场景私有 <code>.uasset</code> 缓存彻底分离，<code>UnicornEngineScene</code> 不会提交大缓存文件。</td></tr>
-          <tr><td>本地化 <code>Localization/</code></td><td><code>LOCTEXT(Key, Default)</code>、<code>FLocalizationManager</code></td><td>启动加载 <code>zh-CN.json / en-US.json</code>（120+ 词条），支持编辑器顶栏实时热切换中英文。</td></tr>
+          <tr><td>名称驻留池 <code>NameTypes.h</code></td><td><code>FName</code>、<code>FNamePool</code></td><td>全局哈希驻留池将字符串映射为唯一整数索引。RDG Pass 名称、<code>Blackboard</code> 引脚名与材质槽比对从 <code>O(N)</code> 字节比较退化为 <code>O(1)</code> 整数相等判断。</td></tr>
+          <tr><td>路径分层 <code>Paths.h</code></td><td><code>ShaderCacheDir()</code><br><code>PipelineCacheDir()</code><br><code>SceneAssetCacheDir()</code></td><td>公共缓存（<code>cache/Shaders/*.ushader</code>、<code>cache/Pipelines/VulkanPipelineCache.bin</code>）与场景私有缓存（<code>Content/Scenes/&lt;Scene&gt;/Cache/Assets/*.uasset</code>）彻底解耦，确保 <code>UnicornEngineScene</code> 仓库永远不会误提交大体积二进制缓存。</td></tr>
+          <tr><td>日志与断言 <code>LogMacros.h</code></td><td><code>UNICORN_LOG</code>、<code>checkf</code></td><td>携带毫秒时间戳、线程名（<code>GameThread/RenderThread/RHIThread</code>）与日志分类，并发排障与断言现场一目了然。</td></tr>
+          <tr><td>双语本地化 <code>LocalizationManager.h</code></td><td><code>LOCTEXT(Key, Default)</code></td><td>启动时加载 <code>Content/Engine/Localization/zh-CN.json</code> 与 <code>en-US.json</code>（120+ 词条），编辑器顶栏可实时热切换中英文而无需重启。</td></tr>
         </tbody>
       </table>
     </section>
 
-    <section class="card">
-      <h2>3. 代码结构</h2>
+    <section class="card" id="tree">
+      <h2>6. 代码结构</h2>
       <pre class="tree">Source/Runtime/Core/
 ├── Public/
-│   ├── CoreMinimal.h                 # 统一类型别名 (int32/uint32/FString/TArray/TMap/TSharedPtr)
-│   ├── HAL/TaskGraph.h               # FTaskGraph 多线程工作池与 ParallelFor
-│   ├── Logging/LogMacros.h           # UNICORN_LOG / DEFINE_LOG_CATEGORY / checkf
-│   ├── Localization/LocalizationManager.h # LOCTEXT / FText / zh-CN &amp; en-US 加载
-│   ├── Math/UnicornMath.h            # FVector / FQuat / FMatrix / FBox (LH Z-Up, Reversed-Z)
-│   ├── Misc/Paths.h                  # 引擎目录、ShaderCache、PipelineCache、SceneAssetCache
-│   └── UObject/NameTypes.h           # FName / FNamePool 字符串驻留
+│   ├── CoreMinimal.h                      # 统一类型别名 (int32/uint32/FString/TArray/TMap/TSharedPtr)
+│   ├── HAL/TaskGraph.h                    # FTaskGraph 多线程工作池与 ParallelFor
+│   ├── Logging/LogMacros.h                # UNICORN_LOG / DEFINE_LOG_CATEGORY / checkf
+│   ├── Localization/LocalizationManager.h # LOCTEXT / FText / zh-CN &amp; en-US 热切换加载
+│   ├── Math/UnicornMath.h                 # FVector / FQuat / FMatrix / LookAtLH / PerspectiveReversedZ
+│   ├── Misc/Paths.h                       # 引擎目录、ShaderCache、PipelineCache、SceneAssetCache
+│   └── UObject/NameTypes.h                # FName / FNamePool 字符串驻留
 └── Private/
     ├── TaskGraph.cpp
     ├── LocalizationManager.cpp

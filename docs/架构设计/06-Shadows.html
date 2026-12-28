@@ -11,29 +11,36 @@
   <main class="main">
     <div class="hero">
       <h1>06 · Shadows 阴影阶段（4 级 CSM + 动态点光阴影图集）</h1>
-      <p>方向光采用 <b>4 级联阴影贴图（CSM）</b>（<code>4096×4096</code>，自适应纹素法线偏移与坡度深度偏移）；局部点光源在 M12 升级为 <b><code>2048×2048</code> 16×16 网格动态 Tile 分配器（<code>512² / 256² / 128²</code>）</b> 与 <b>8-tap Vogel Disk + IGN 软阴影过滤</b>。</p>
+      <p>方向光采用 <b>4 级联阴影贴图（CSM）</b>（<code>4096×4096</code>，PSSM 对数-线性切分、纹素对齐消除游走、自适应法线与坡度偏移）；局部点光源在 M12 升级为 <b><code>2048×2048</code> 16×16 网格动态 Tile 分配器（<code>512² / 256² / 128²</code>）</b> 与 <b>8-tap Vogel Disk + IGN 软阴影</b>。</p>
       <div class="badges"><span class="badge blue">4 级 CSM · 4096</span><span class="badge">动态 Tile 512/256/128</span><span class="badge warn">Vogel Disk + IGN PCF</span></div>
     </div>
 
-    <section class="card">
-      <h2>1. 技术原理：自适应 Bias、动态 Tile 优先级与 Vogel Disk 软阴影</h2>
-      <div class="step-grid">
-        <div class="step-card">
-          <div class="step-num">CSM · ANTI-ACNE</div>
-          <h4>Texel Snap + 自适应法线/坡度偏移</h4>
-          <p>固定世界厘米数的 NormalBias 在近景导致漏光（Peter-Panning）、在远景产生条纹（Shadow Acne）。引擎按每级级联真实世界纹素尺寸 <code>CascadeTexelWorld[c]</code> 和入射角 <code>sin θ</code> 动态缩放偏移，并按 <code>SceneBounds</code> 自动放大远级联覆盖大场景（如 BistroExterior）。</p>
-        </div>
-        <div class="step-card">
-          <div class="step-num">M12 · ATLAS</div>
-          <h4>动态点光源 Tile 分配器</h4>
-          <p>旧版将 <code>2048×2048</code> 固定均分为 8×8（256²），浪费远光分辨率而近光锯齿明显。M12 改为 <code>16×16</code>（128px 基元）网格，按 <code>Score = Radius / Distance</code> 降序分配 <b><code>512²</code> (4×4)、<code>256²</code> (2×2)、<code>128²</code> (1×1)</b>，空间不足时自动降级。</p>
-        </div>
-        <div class="step-card">
-          <div class="step-num">FILTER · PCF</div>
-          <h4>8-tap Vogel Disk + IGN 旋转</h4>
-          <p>规则方格 PCF 容易产生规律锯齿边界。点光源采样结合基于世界坐标的 <b>Interleaved Gradient Noise (IGN)</b> 随机旋转角 <code>φ</code>，将 8 个黄金角螺旋 <b>Vogel Disk</b> 采样点钳制在动态 Tile 边界内执行双线性深度比较。</p>
-        </div>
+    <nav class="toc">
+      <span class="toc-label">本章目录</span>
+      <a href="#pssm">1. PSSM 级联切分与纹素对齐</a>
+      <a href="#bias">2. Shadow Acne 与自适应偏移推导</a>
+      <a href="#atlas">3. 动态点光源 16×16 Atlas 分配</a>
+      <a href="#vogel">4. 8-Tap Vogel Disk + IGN 软阴影</a>
+      <a href="#code">5. 源码剖析</a>
+      <a href="#tree">6. 目录结构</a>
+    </nav>
+
+    <section class="card prose" id="pssm">
+      <h2>1. 透视走样根因、PSSM 级联切分与 Texel Snapping</h2>
+      <p>如果只用一张 <code>2048×2048</code> 的正交 ShadowMap 覆盖 <code>120 m</code> 的室外视锥，每个阴影纹素在世界空间就有 <code>6 cm</code> 宽——近处窗框、灯柱边缘会出现明显的“楼梯块锯齿”（Perspective Aliasing）。<b>CSM（Cascaded Shadow Maps）</b>沿相机观察深度将视锥切成 4 段，近段范围小、分辨率极高，远段范围大、覆盖宽广：</p>
+
+      <div class="math-block">
+        <div class="math-title">PSSM（Parallel-Split Shadow Maps）混合分割公式</div>
+        C_i = λ · n · (f / n)^(i / N)  +  (1 - λ) · [ n + (i / N) · (f - n) ]     (N = 4, i = 1..4)<br><br>
+        • λ = 0：完全均匀线性分割（远景浪费大量纹素）<br>
+        • λ = 1：完全对数分割（极近处过密、中景突变）<br>
+        • 经验值 λ ≈ 0.75：在近景锐利度与远景平滑过渡间取得最佳平衡。<br><br>
+        <b>消除阴影边缘游走（Texel Snapping）：</b><br>
+        每帧用子视锥外接球构造固定半径的正交投影盒（相机旋转时盒宽不变），并把光空间中心吸附到纹素整数倍：<br>
+        TexelWorld = (2 · SphereRadius) / CascadeRes<br>
+        Center_LS.xy = floor(Center_LS.xy / TexelWorld) · TexelWorld
       </div>
+      <p>由于投影盒宽度恒定且中心按整数纹素步进，相机平移或旋转时世界上的物体<b>不再相对于阴影纹素网格滑动</b>，彻底根治阴影边缘闪烁（Shadow Swimming）。</p>
 
       <h3>交互演示：CSM PSSM 级联分割 &amp; 动态 16×16 点光图集分配预览</h3>
       <div class="demo-box">
@@ -44,33 +51,83 @@
           <span class="stat-pill" id="csmStat"></span>
         </div>
       </div>
-      <div class="formula">Score = Light.Radius / max(Distance, 10.0) &nbsp;|&nbsp; ≥0.45 → 512² &nbsp;·&nbsp; ≥0.18 → 256² &nbsp;·&nbsp; 其他 → 128²</div>
     </section>
 
-    <section class="card">
-      <h2>2. 代码实现剖析：SharedGpuTypes.h 与 Shadows.ush</h2>
-      <div class="code-caption">Source/Runtime/Renderer/Common/Shaders/Shadows.ush（彻底消除手算字节偏移）</div>
-      <pre class="code">FCSMShadowHeaderGPU H = ShadowBuf.Load&lt;FCSMShadowHeaderGPU&gt;(0u);
+    <section class="card prose" id="bias">
+      <h2>2. Shadow Acne 与 Peter-Panning：自适应法线 + 坡度偏移推导</h2>
+      <p>由于 ShadowMap 是离散的 2D 网格，一个倾斜的表面在光空间会被量化成锯齿状台阶——表面上有一半像素比自己所属的阴影纹素稍“远”，于是自己遮挡了自己，产生难看的摩尔纹条纹（<b>Shadow Acne</b>）。但如果粗暴加上一个大固定 <code>DepthBias</code>，阴影又会脱离物体脚底（<b>Peter-Panning 悬空漏光</b>）。</p>
+
+      <div class="math-block">
+        <div class="math-title">Shadows.ush 自适应双偏移公式</div>
+        NdotL = clamp(dot(WorldNormal, SunToLight), 0, 1)<br>
+        SinTheta = sqrt(saturate(1 - NdotL²))            （入射越掠射，SinTheta 越接近 1）<br><br>
+        1. <b>世界空间法线偏移（Normal Offset Bias）</b>：<br>
+        &nbsp;&nbsp;&nbsp;NormalOffset = TexelWorld · (0.75 + 2.25 · SinTheta)<br>
+        &nbsp;&nbsp;&nbsp;BiasedPos = WorldPos + WorldNormal · NormalOffset<br><br>
+        2. <b>深度范围归一化斜率偏移（Slope-Scale Depth Bias）</b>：<br>
+        &nbsp;&nbsp;&nbsp;SlopeScale = clamp(SinTheta / max(NdotL, 0.15), 0, 6.0)<br>
+        &nbsp;&nbsp;&nbsp;DepthBias = max(TexelWorld · (0.65 + 1.25 · SlopeScale) / DepthRange, 0.00015)
+        <div class="math-note">
+          <b>为什么必须乘以 <code>TexelWorld</code>？</b>因为 <code>C0</code> 级联一格可能只有 <code>1.5 cm</code>，而 <code>C3</code> 一格可达 <code>25 cm</code>。自适应缩放让近处不产生任何悬空漏光、远处不出现任何自阴影条纹；并且相邻级联在 <code>[0.88·SplitFar, SplitFar]</code> 区间用 <code>smoothstep</code> 交叉淡入淡出，彻底隐藏级联切换缝。
+        </div>
+      </div>
+    </section>
+
+    <section class="card prose" id="atlas">
+      <h2>3. M12 动态点光源 16×16 Shadow Atlas 分配算法</h2>
+      <p>每个全向点光源都需要渲染 CubeMap 的 <b>6 个面</b>。旧版将 <code>2048×2048</code> 图集死板均分为 <code>8×8</code>（固定 <code>256²</code>），导致远处的弱小点光源白白占用大块显存，而近处主角面前的强灯却显得糊成一片。</p>
+      <ol class="algo-steps">
+        <li><b>优先级评分</b>：对每盏开启阴影的点光源计算屏幕重要性 <code>Score = Light.Radius / max(Distance, 10.0)</code> 并降序排序。</li>
+        <li><b>三级目标瓦片尺寸</b>：在 <code>16×16</code> 占用网格（每格 <code>128×128 px</code>）中：<code>Score ≥ 0.45 → 512² (4×4)</code>；<code>≥ 0.18 → 256² (2×2)</code>；其余 <code>→ 128² (1×1)</code>。</li>
+        <li><b>对齐块搜索与自动降级</b>：尝试为该光源连续寻找 6 个空闲对齐块；若图集拥挤放不下，自动向下一档降级（<code>512² → 256² → 128²</code>），确保绝不越界重叠。</li>
+      </ol>
+      <p>分配器 <code>FCascadedShadowPass::AllocatePointShadowAtlasTiles(...)</code> 设计为无 GPU 依赖的纯 CPU 静态函数，已在 <code>EngineTests.cpp</code> 断言验证 <code>512/256/128</code> 共 18 个面零重叠。</p>
+    </section>
+
+    <section class="card prose" id="vogel">
+      <h2>4. 8-Tap Vogel Disk + Interleaved Gradient Noise (IGN) 软阴影</h2>
+      <p>规则的 3×3 方格 PCF 在点光源半影处会产生明显的水平/垂直条带。<code>Shadows.ush</code> 改用<b>黄金角螺旋圆盘（Vogel Disk）</b>配合基于世界坐标的 <b>IGN 随机旋转</b>：</p>
+      <div class="math-block">
+        <div class="math-title">Vogel Disk 均匀圆盘采样与 IGN 旋转</div>
+        GoldenAngle φ_g = π · (3 - √5) ≈ 2.39996323 rad<br>
+        r_i = √((i + 0.5) / N) ,   θ_i = i · φ_g + Φ_IGN(WorldPos)<br>
+        Offset_i = (cos θ_i, sin θ_i) · r_i · FilterRadius
+        <div class="math-note">
+          <b>为什么半径取平方根 <code>√((i+0.5)/N)</code>？</b>圆盘面积与半径平方成正比，取平方根能保证 8 个采样点在圆盘面积上<b>完全等密度分布</b>而不扎堆圆心；再叠加 IGN 的高频蓝噪声式随机旋转角 <code>Φ_IGN</code>，把规整条带打散为极易被 TAA 融合抹平的细腻柔影。
+        </div>
+      </div>
+    </section>
+
+    <section class="card prose" id="code">
+      <h2>5. 源码剖析：<code>SharedGpuTypes.h</code> + <code>Shadows.ush</code></h2>
+      <div class="code-caption">Source/Runtime/Renderer/Common/Shaders/Shadows.ush</div>
+      <pre class="code">// 零手算偏移：直接按 SharedGpuTypes.h 结构体加载 CSM 头与点光面记录
+FCSMShadowHeaderGPU H = ShadowBuf.Load&lt;FCSMShadowHeaderGPU&gt;(0u);
+float4x4 LightVP = UnpackMat4(H.CascadeViewProj[CascadeIdx]);
+float TexelWorld = max(H.CascadeTexelWorld[CascadeIdx], 0.25);
+float DepthRange = max(H.CascadeDepthRange[CascadeIdx], 100.0);
+
+float NdotL = clamp(dot(WorldNormal, SunToLight), 0.0, 1.0);
+float SinTheta = sqrt(saturate(1.0 - NdotL * NdotL));
+float NormalOffset = TexelWorld * (0.75 + 2.25 * SinTheta);
+float3 BiasedPos = WorldPos + WorldNormal * NormalOffset;
+
+// 点光源动态 Tile 采样：Clamp 到当前 Tile 的 [MinUV, MaxUV] 防止串色到相邻光源面
 FPointShadowFaceGPU Face = ShadowBuf.Load&lt;FPointShadowFaceGPU&gt;(352u + FlatIdx * 80u);
-float2 TileOffset = Face.AtlasRect.xy; // 动态分配的 UV 偏移
-float  TileScale  = Face.AtlasRect.z;  // 512/2048, 256/2048 或 128/2048
-float  TileSizePx = max(Face.AtlasRect.w, 64.0);
-float  Phi = InterleavedGradientNoiseWorld(WorldPos) * 6.2831853;
-for (int i = 0; i &lt; 8; ++i)
-    Sum += SampleBilinearShadowTap(LocalAtlas, Samp, BaseUV + VogelDiskSample(i, 8, Phi) * 1.65 * Texel, ...);</pre>
-      <ul>
-        <li><b>Alpha Mask 与骨骼阴影</b>：<code>DrawShadowProxy</code> 支持 <code>bAlphaMasked</code> 分段贴图剔除；<code>CascadedShadowPass</code> 同时消费 <code>FSkeletalSkinningPass::GetShadowDrawItems()</code>，让骨骼角色投射实时动态阴影。</li>
-        <li><b>可测试性</b>：<code>FCascadedShadowPass::AllocatePointShadowAtlasTiles(...)</code> 为纯 CPU 静态方法，已在 <code>EngineTests.cpp</code> 验证 <code>512/256/128</code> 共 18 个面零重叠且不越界。</li>
+float Phi = InterleavedGradientNoiseWorld(WorldPos) * 6.2831853;</pre>
+      <ul class="walkthrough">
+        <li><b>防跨面串色（Atlas Bleeding）</b>：每个级联与点光面都内缩 <code>EdgePad = 1.5 / AtlasRes</code>，双线性采样被严格 <code>clamp</code> 在 <code>[QuadMinUV, QuadMaxUV]</code> 内。</li>
+        <li><b>骨骼与植被阴影联动</b>：<code>CascadedShadowPass</code> 直接消费 <code>FSkeletalSkinningPass::GetShadowDrawItems()</code>，且 <code>CSMDepth.usf</code> 支持 <code>bAlphaMasked</code> 树叶剔除。</li>
       </ul>
     </section>
 
-    <section class="card">
-      <h2>3. 代码结构</h2>
+    <section class="card" id="tree">
+      <h2>6. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/
-├── Common/Shaders/Shadows.ush        # SampleCSMShadow / SamplePointLightShadow / VogelDisk / IGN
+├── Common/Shaders/Shadows.ush                    # SampleCSMShadow / SamplePointLightShadow / VogelDisk / IGN
 └── Features/Shadows/
     ├── Cpp/{Public,Private}/CascadedShadowPass.* # 4 级 CSM + 16×16 动态 Tile 分配器
-    └── Shaders/CSMDepth.usf          # 深度预通道 (支持 Alpha Mask 剔除)</pre>
+    └── Shaders/CSMDepth.usf                      # 深度预通道 (支持 Alpha Mask 剔除)</pre>
     </section>
 
     <div class="page-nav"><a href="05-Visibility.html">← 05 Visibility</a><a href="07-DeferredLighting.html">07 DeferredLighting →</a></div>

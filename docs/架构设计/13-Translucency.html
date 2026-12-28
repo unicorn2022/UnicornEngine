@@ -11,13 +11,46 @@
   <main class="main">
     <div class="hero">
       <h1>13 · Translucency 半透明阶段（SortedForward + Beer-Lambert 体积透射）</h1>
-      <p>在大气与不透明合成后，按与相机距离 <b>从远到近排序</b> 执行前向混合（只读 Reversed-Z 深度测试）。M11 起通过 <code>TRANSMISSIVE_ASSET=1</code> 变体原生支持 <b>glTF <code>KHR_materials_transmission</code> + <code>KHR_materials_volume</code> Beer-Lambert 指数吸收</b>（已在 <code>DragonAttenuation.gltf</code> 实测验证）。</p>
+      <p>延迟渲染的单层 G-Buffer 无法存储前后叠加的多层透明表面。本阶段在大气与不透明合成之后独立执行 <b>从远到近（Back-to-Front）排序前向混合</b>（只读 Reversed-Z 深度），并在 M11 通过 <code>TRANSMISSIVE_ASSET=1</code> 变体原生支持 <b>glTF <code>KHR_materials_transmission + volume</code> 体积吸收</b>（已在 <code>DragonAttenuation.gltf</code> 实测验证）。</p>
       <div class="badges"><span class="badge blue">Back-to-Front 排序</span><span class="badge">IOR Fresnel</span><span class="badge warn">Beer-Lambert 吸收</span></div>
     </div>
 
-    <section class="card">
-      <h2>1. 技术原理：IOR 菲涅尔反射与 Beer-Lambert 体积吸收</h2>
-      <p>物理透射材质（玻璃、玉石、琥珀）不仅在界面产生 Schlick Fresnel 反射，光线穿过厚度为 <code>d</code> 的介质时还会按颜色通道指数衰减：<code>T = exp(-σ · d)</code>，其中消光系数 <code>σ = -ln(AttenuationColor) / AttenuationDistance</code>。<code>FGPUScene</code> 自动将半透明/透射 Meshlet 跳过 GPU-Driven 不透明池，路由至本阶段渲染。</p>
+    <nav class="toc">
+      <span class="toc-label">本章目录</span>
+      <a href="#why">1. 为什么需要独立前向排序 Pass</a>
+      <a href="#physics">2. IOR 菲涅尔与 Beer-Lambert 体积吸收</a>
+      <a href="#code">3. 源码剖析（TRANSMISSIVE_ASSET=1）</a>
+      <a href="#tree">4. 目录结构</a>
+    </nav>
+
+    <section class="card prose" id="why">
+      <h2>1. 为什么延迟 G-Buffer 无法处理半透明？</h2>
+      <p>标准 G-Buffer 每个像素只有 1 个槽位，当玻璃杯放在砖墙前面时，写入玻璃会直接覆盖掉砖墙的材质和深度——后面的砖墙就永远消失了。因此 <code>FGPUScene</code> 在上传期自动把标记为半透明或透射的 Meshlet 分流至 <code>TranslucencyPass</code>：</p>
+      <ul>
+        <li><b>开启深度测试、关闭深度写入（<code>DepthTest=On, DepthWrite=Off</code>）</b>：不透明墙体依然能正确遮挡后面的玻璃，但前面的玻璃不会阻止后面的玻璃片参与混合。</li>
+        <li><b>画家算法由远及近排序</b>：每帧按物体到相机的距离降序排列后依次绘制，确保 Alpha 混合公式 <code>Dst = Src·α + Dst·(1-α)</code> 符合前后透叠顺序。</li>
+      </ul>
+    </section>
+
+    <section class="card prose" id="physics">
+      <h2>2. IOR 菲涅尔反射与 Beer-Lambert 指数体积吸收推导</h2>
+      <p>玻璃、玉石、琥珀等真实透射材质有两个关键光学现象：表面随视角剧烈变化的<b>菲涅尔反射</b>，以及光线穿透介质厚度时不同颜色波长以指数规律衰减的<b>体积吸收</b>：</p>
+      <div class="math-block">
+        <div class="math-title">Schlick Fresnel (IOR) &amp; Beer-Lambert Volume Attenuation</div>
+        ① <b>垂直入射反射率 F₀</b>：由空气（n₁ = 1.0）与介质折射率（n₂ = IOR）决定：<br>
+        &nbsp;&nbsp;&nbsp;F₀ = ( (IOR - 1) / (IOR + 1) )²    （例如玻璃 IOR = 1.5 ⇒ F₀ = 0.04）<br>
+        &nbsp;&nbsp;&nbsp;F(θ) = F₀ + (1 - F₀) · (1 - cos θ)⁵<br><br>
+        ② <b>Beer-Lambert 指数吸收定律</b>：<br>
+        &nbsp;&nbsp;&nbsp;glTF KHR_materials_volume 给出“光走过参考距离 d_atten 后变成颜色 C_atten”：<br>
+        &nbsp;&nbsp;&nbsp;消光系数 σ = -ln(max(C_atten, 1e-4)) / max(d_atten, 1e-4)<br>
+        &nbsp;&nbsp;&nbsp;穿透局部厚度 d（ThicknessFactor × ThicknessTex.g）后的透射率：<br>
+        &nbsp;&nbsp;&nbsp;T(d) = exp( -σ · d )
+        <div class="math-note">
+          <b>直观理解（<code>DragonAttenuation.gltf</code>）</b>：龙爪、薄翼等厚度 <code>d</code> 很小的部位呈透亮的浅色；躯干等厚度 <code>d</code> 很大的部位，吸收系数较高的红/蓝通道迅速趋近于 0，自然透出深邃浓郁的翠绿/琥珀质感！
+        </div>
+      </div>
+
+      <h3>交互演示：IOR 菲涅尔曲线与半透明透叠效果</h3>
       <div class="demo-box">
         <canvas id="tranCanvas" width="840" height="220"></canvas>
         <div class="controls">
@@ -26,14 +59,29 @@
           <span class="stat-pill" id="tranStat"></span>
         </div>
       </div>
-      <div class="formula">F0 = ((IOR - 1) / (IOR + 1))² &nbsp;|&nbsp; F(θ) = F0 + (1 - F0)(1 - cosθ)⁵ &nbsp;|&nbsp; T(d) = exp(-σ · d)</div>
     </section>
 
-    <section class="card">
-      <h2>2. 代码结构</h2>
+    <section class="card prose" id="code">
+      <h2>3. 源码剖析：<code>TranslucentPBR.usf</code> 与 128B 透射材质记录</h2>
+      <div class="code-caption">Source/Runtime/Renderer/Features/Translucency/SortedForward/Shaders/TranslucentPBR.usf</div>
+      <pre class="code">#define UNICORN_READONLY_BINDLESS_BUFFERS  // 顶点阶段只读 SSBO，杜绝 Vulkan Validation 错误
+...
+#ifdef TRANSMISSIVE_ASSET
+    uint ObjOff = PC.ObjectIndex * 128u;
+    float4 BaseColTrans = asfloat(ObjBuf.Load4(ObjOff + 64u));
+    float4 AttenColDist = asfloat(ObjBuf.Load4(ObjOff + 80u));
+    float4 Params       = asfloat(ObjBuf.Load4(ObjOff + 96u)); // x=Rough, y=IOR, z=Thickness, w=Metallic
+    uint4  TexIdx       = ObjBuf.Load4(ObjOff + 112u);         // x=Albedo, y=Thickness, z=Sampler
+    if (TexIdx.y != 0xFFFFu)
+        Thickness *= BindlessTextures[NonUniformResourceIndex(TexIdx.y)].Sample(Samp, Input.UV).g;
+#endif</pre>
+    </section>
+
+    <section class="card" id="tree">
+      <h2>4. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/Features/Translucency/SortedForward/
 ├── Cpp/{Public,Private}/TranslucencyPass.*   # bAlphaBlend=true, 深度只读, TRANSMISSIVE_ASSET 变体
-└── Shaders/TranslucentPBR.usf                # 前向 PBR + IOR Fresnel + Thickness 贴图 + Beer-Lambert 吸收</pre>
+└── Shaders/TranslucentPBR.usf                # 前向 PBR + IOR Fresnel + Thickness 贴图 + Beer-Lambert</pre>
     </section>
 
     <div class="page-nav"><a href="12-SkyAndCloud.html">← 12 SkyAndCloud</a><a href="14-ParticleAndBillboard.html">14 ParticleAndBillboard →</a></div>
