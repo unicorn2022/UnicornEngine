@@ -4,6 +4,103 @@
 #include "AssetImporter.h"
 #include "AssetArchive.h"
 #include "MeshProcessor.h"
+#include <fstream>
+#include <filesystem>
+#include <cmath>
+
+namespace
+{
+    FString Base64Encode(const TArray<uint8>& Bytes)
+    {
+        static constexpr char Tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        FString Out;
+        Out.reserve(((Bytes.size() + 2) / 3) * 4);
+        for (size_t i = 0; i < Bytes.size(); i += 3)
+        {
+            const uint32 A = Bytes[i];
+            const uint32 B = (i + 1 < Bytes.size()) ? Bytes[i + 1] : 0;
+            const uint32 C = (i + 2 < Bytes.size()) ? Bytes[i + 2] : 0;
+            const uint32 N = (A << 16) | (B << 8) | C;
+            Out.push_back(Tbl[(N >> 18) & 63]);
+            Out.push_back(Tbl[(N >> 12) & 63]);
+            Out.push_back((i + 1 < Bytes.size()) ? Tbl[(N >> 6) & 63] : '=');
+            Out.push_back((i + 2 < Bytes.size()) ? Tbl[N & 63] : '=');
+        }
+        return Out;
+    }
+
+    FString WriteMinimalSkinnedGltf(const FString& Path)
+    {
+        TArray<uint8> Bin;
+        auto AppendBytes = [&](const void* Data, size_t Len) -> size_t {
+            while (Bin.size() % 4 != 0) Bin.push_back(0);
+            const size_t Off = Bin.size();
+            const auto* Ptr = static_cast<const uint8*>(Data);
+            Bin.insert(Bin.end(), Ptr, Ptr + Len);
+            return Off;
+        };
+
+        const float Pos[9] = { 0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f };
+        const uint16 Idx[3] = { 0, 1, 2 };
+        const uint16 Joints[12] = { 0,0,0,0,  0,0,0,0,  1,0,0,0 };
+        const float Weights[12] = { 1,0,0,0,  1,0,0,0,  1,0,0,0 };
+        const float InvBind[32] = {
+            1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1,
+            1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1
+        };
+        const float Times[2] = { 0.0f, 1.0f };
+        const float Ang = 0.785398f; // 45 deg
+        const float Rots[8] = {
+            0.0f, 0.0f, 0.0f, 1.0f,
+            0.0f, 0.0f, std::sin(Ang * 0.5f), std::cos(Ang * 0.5f)
+        };
+
+        const size_t OffPos = AppendBytes(Pos, sizeof(Pos));
+        const size_t OffIdx = AppendBytes(Idx, sizeof(Idx));
+        const size_t OffJnt = AppendBytes(Joints, sizeof(Joints));
+        const size_t OffWgt = AppendBytes(Weights, sizeof(Weights));
+        const size_t OffIBM = AppendBytes(InvBind, sizeof(InvBind));
+        const size_t OffTim = AppendBytes(Times, sizeof(Times));
+        const size_t OffRot = AppendBytes(Rots, sizeof(Rots));
+        const FString B64 = Base64Encode(Bin);
+
+        std::filesystem::create_directories(std::filesystem::path(Path).parent_path());
+        std::ofstream Out(Path, std::ios::binary | std::ios::trunc);
+        Out << "{\n"
+            << "  \"asset\": { \"version\": \"2.0\" },\n"
+            << "  \"scene\": 0,\n"
+            << "  \"scenes\": [{ \"nodes\": [0, 2] }],\n"
+            << "  \"nodes\": [\n"
+            << "    { \"name\": \"RootBone\", \"children\": [1] },\n"
+            << "    { \"name\": \"TipBone\", \"translation\": [0, 0.5, 0] },\n"
+            << "    { \"name\": \"SkinnedTri\", \"mesh\": 0, \"skin\": 0 }\n"
+            << "  ],\n"
+            << "  \"skins\": [{ \"joints\": [0, 1], \"inverseBindMatrices\": 4 }],\n"
+            << "  \"meshes\": [{ \"primitives\": [{ \"attributes\": { \"POSITION\": 0, \"JOINTS_0\": 2, \"WEIGHTS_0\": 3 }, \"indices\": 1 }] }],\n"
+            << "  \"animations\": [{ \"name\": \"WaveTest\", \"samplers\": [{ \"input\": 5, \"interpolation\": \"LINEAR\", \"output\": 6 }], \"channels\": [{ \"sampler\": 0, \"target\": { \"node\": 1, \"path\": \"rotation\" } }] }],\n"
+            << "  \"buffers\": [{ \"byteLength\": " << Bin.size() << ", \"uri\": \"data:application/octet-stream;base64," << B64 << "\" }],\n"
+            << "  \"bufferViews\": [\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffPos << ", \"byteLength\": " << sizeof(Pos) << " },\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffIdx << ", \"byteLength\": " << sizeof(Idx) << " },\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffJnt << ", \"byteLength\": " << sizeof(Joints) << " },\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffWgt << ", \"byteLength\": " << sizeof(Weights) << " },\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffIBM << ", \"byteLength\": " << sizeof(InvBind) << " },\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffTim << ", \"byteLength\": " << sizeof(Times) << " },\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffRot << ", \"byteLength\": " << sizeof(Rots) << " }\n"
+            << "  ],\n"
+            << "  \"accessors\": [\n"
+            << "    { \"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\", \"min\": [0,0,0], \"max\": [1,1,0] },\n"
+            << "    { \"bufferView\": 1, \"componentType\": 5123, \"count\": 3, \"type\": \"SCALAR\" },\n"
+            << "    { \"bufferView\": 2, \"componentType\": 5123, \"count\": 3, \"type\": \"VEC4\" },\n"
+            << "    { \"bufferView\": 3, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC4\" },\n"
+            << "    { \"bufferView\": 4, \"componentType\": 5126, \"count\": 2, \"type\": \"MAT4\" },\n"
+            << "    { \"bufferView\": 5, \"componentType\": 5126, \"count\": 2, \"type\": \"SCALAR\", \"min\": [0], \"max\": [1] },\n"
+            << "    { \"bufferView\": 6, \"componentType\": 5126, \"count\": 2, \"type\": \"VEC4\" }\n"
+            << "  ]\n"
+            << "}\n";
+        return Path;
+    }
+}
 
 int main()
 {
@@ -81,6 +178,78 @@ int main()
     TSharedPtr<UStaticMesh> Hit = FAssetArchive::LoadOrCookStaticMesh(SampleObj, Opts);
     check(Hit != nullptr && Hit->RenderData.LODs[0].Meshlets.size() == LOD0.Meshlets.size());
     UNICORN_LOG(LogAssetCore, Display, "[PASS] .uasset v2 分模型缓存往返、哈希失效与 LoadOrCook 测试");
+
+    // 6. Test DragonAttenuation.gltf KHR_materials_transmission + KHR_materials_volume + .uasset v8 roundtrip
+    {
+        const FString DragonPath = FPaths::ScenesDir() + "/StanfordDragon/Assets/DragonAttenuation.gltf";
+        if (std::filesystem::exists(DragonPath))
+        {
+            TSharedPtr<UStaticMesh> Dragon = Importer.ImportStaticMesh(DragonPath, Opts);
+            check(Dragon != nullptr && Dragon->IsValid());
+            bool bFoundTransmissive = false;
+            for (const auto& M : Dragon->RenderData.Materials)
+            {
+                if (M.TransmissionFactor > 0.9f && M.ThicknessFactor > 1.0f && M.IsTranslucent())
+                {
+                    bFoundTransmissive = true;
+                    check(M.AttenuationDistance > 0.0f);
+                    check(!M.ThicknessTexturePath.empty());
+                    break;
+                }
+            }
+            check(bFoundTransmissive);
+
+            const FString DragonCache = FPaths::CacheDir() + "/Assets/TestDragonAtten.uasset";
+            check(FAssetArchive::SaveStaticMesh(*Dragon, DragonCache, 111, 222));
+            auto DragonReloaded = FAssetArchive::LoadStaticMesh(DragonCache, 111, 222);
+            check(DragonReloaded != nullptr);
+            bool bReloadedOk = false;
+            for (const auto& M : DragonReloaded->RenderData.Materials)
+            {
+                if (M.TransmissionFactor > 0.9f && M.ThicknessFactor > 1.0f && M.IsTranslucent())
+                {
+                    bReloadedOk = true;
+                    break;
+                }
+            }
+            check(bReloadedOk);
+            std::filesystem::remove(DragonCache);
+            UNICORN_LOG(LogAssetCore, Display, "[PASS] DragonAttenuation.gltf 透射/体积吸收材质解析与 .uasset v8 往返测试");
+        }
+    }
+
+    // 7. Test Assimp glTF skeleton + keyframe animation import + EvaluatePose + .uasset v8 roundtrip
+    {
+        const FString TmpGltf = FPaths::CacheDir() + "/Assets/TestSkinnedTri.gltf";
+        WriteMinimalSkinnedGltf(TmpGltf);
+        TSharedPtr<UStaticMesh> SkMesh = Importer.ImportStaticMesh(TmpGltf, Opts);
+        check(SkMesh != nullptr && SkMesh->IsValid());
+        check(SkMesh->HasSkeleton());
+        const auto& Skel = SkMesh->RenderData.Skeleton;
+        check(Skel.GetBoneCount() == 2);
+        check(Skel.GetClipCount() >= 1);
+        check(Skel.VertexInfluences.size() == SkMesh->RenderData.LODs[0].Vertices.size());
+
+        TArray<FMatrix> Pose0, PoseHalf;
+        Skel.EvaluatePose(0, 0.0f, Pose0);
+        Skel.EvaluatePose(0, 0.5f, PoseHalf);
+        check(Pose0.size() == 2 && PoseHalf.size() == 2);
+        float Diff = 0.0f;
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+                Diff += std::abs(Pose0[1].M[r][c] - PoseHalf[1].M[r][c]);
+        check(Diff > 1e-3f);
+
+        const FString SkCache = FPaths::CacheDir() + "/Assets/TestSkinnedTri.uasset";
+        check(FAssetArchive::SaveStaticMesh(*SkMesh, SkCache, 333, 444));
+        auto SkReloaded = FAssetArchive::LoadStaticMesh(SkCache, 333, 444);
+        check(SkReloaded != nullptr && SkReloaded->HasSkeleton());
+        check(SkReloaded->RenderData.Skeleton.GetBoneCount() == 2);
+        check(SkReloaded->RenderData.Skeleton.GetClipCount() == Skel.GetClipCount());
+        std::filesystem::remove(TmpGltf);
+        std::filesystem::remove(SkCache);
+        UNICORN_LOG(LogAssetCore, Display, "[PASS] Assimp glTF 骨骼蒙皮/关键帧动画导入、EvaluatePose 与 .uasset v8 往返测试");
+    }
 
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");
     return 0;

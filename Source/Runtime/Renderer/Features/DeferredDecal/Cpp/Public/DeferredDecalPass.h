@@ -26,6 +26,7 @@ public:
 private:
     FRenderPassDesc Desc;
     FRHISamplerRef NearestSampler;
+    FRHISamplerRef LinearClampSampler;
     FRHIComputePipelineStateRef DecalPSO;
     FRHIBufferRef ViewBuffers[GMaxFramesInFlight];
     FRHIBufferRef DecalBuffers[GMaxFramesInFlight];

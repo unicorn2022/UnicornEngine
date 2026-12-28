@@ -70,6 +70,9 @@ struct FSceneNode
 
     // StaticMesh payload
     int32 PrimitiveIndex = -1;
+    bool bIsFoliage = false;
+    float FoliageWindStrength = 14.0f;
+    float FoliageWindSpeed = 1.8f;
 
     // SkyAtmosphere payload
     float CloudCoverage = 0.48f;
@@ -101,6 +104,11 @@ struct FSceneNode
     float DecalRoughness = 0.25f;
     float DecalMetallic = 0.1f;
     EDecalStyle DecalStyle = EDecalStyle::EmblemRing;
+    EDecalBlendMode DecalBlendMode = EDecalBlendMode::Translucent;
+    int32 DecalSortOrder = 0;
+    FString DecalAlbedoTexturePath;
+    FString DecalNormalTexturePath;
+    FString DecalORMTexturePath;
 
     // TranslucentMesh payload
     FVector TranslucentColor = FVector(0.35f, 0.85f, 1.0f);
@@ -116,6 +124,8 @@ struct FSceneNode
     float SkelRoughness = 0.32f;
     float SkelAnimSpeed = 1.0f;
     ESkeletalAnimClip SkelAnimClip = ESkeletalAnimClip::WaveGreeting;
+    TSharedPtr<UStaticMesh> SkelMesh;
+    uint32 SkelClipIndex = 0;
 
     // Vegetation payload
     FVector VegBaseColor = FVector(0.14f, 0.36f, 0.12f);

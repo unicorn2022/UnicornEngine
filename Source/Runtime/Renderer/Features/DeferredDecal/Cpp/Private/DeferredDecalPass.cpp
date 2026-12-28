@@ -11,14 +11,14 @@ namespace
         float DecalUpAndStyle[4];  // 64..79: xyz = up, w = style
         float ColorAndOpacity[4];  // 80..95: rgb = color, w = opacity
         float RoughMetalPad[4];    // 96..111: x = roughness, y = metallic
-        float Pad[4];              // 112..127
+        uint32 TexAndBlend[4];     // 112..127: x=AlbedoIdx, y=NormalIdx, z=ORMIdx, w=BlendMode
     };
     static_assert(sizeof(FGPUDecal) == 128, "FGPUDecal must be 128 bytes");
 
     struct FDecalViewUniformGPU
     {
         float InvViewProjMatrix[16]; // 0..63
-        uint32 Params[4];            // 64..79: x=W, y=H, z=DecalCount, w=0
+        uint32 Params[4];            // 64..79: x=W, y=H, z=DecalCount, w=LinearClampSamplerIdx
     };
     static_assert(sizeof(FDecalViewUniformGPU) == 80, "FDecalViewUniformGPU must be 80 bytes");
 
@@ -67,6 +67,7 @@ FPassMemoryFootprint FDeferredDecalPass::GetMemoryFootprint(const FIntPoint& /*V
 bool FDeferredDecalPass::Initialize(FDynamicRHI& RHI)
 {
     NearestSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
+    LinearClampSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::ClampToEdge, 4.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
     const auto Out = SCM.CompileShader({ "/Features/DeferredDecal/DeferredDecal.usf", "MainCS", EShaderFrequency::Compute });
@@ -92,7 +93,7 @@ bool FDeferredDecalPass::Initialize(FDynamicRHI& RHI)
         });
     }
 
-    return NearestSampler && DecalPSO && ViewBuffers[0] && DecalBuffers[0];
+    return NearestSampler && LinearClampSampler && DecalPSO && ViewBuffers[0] && DecalBuffers[0];
 }
 
 void FDeferredDecalPass::Shutdown()
@@ -103,6 +104,7 @@ void FDeferredDecalPass::Shutdown()
         ViewBuffers[i].reset();
     }
     DecalPSO.reset();
+    LinearClampSampler.reset();
     NearestSampler.reset();
 }
 
@@ -123,17 +125,21 @@ void FDeferredDecalPass::AddToRDG(
     const uint32 DecalCount = static_cast<uint32>(std::min<size_t>(Scene.Decals.size(), MaxDecals));
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
 
+    TArray<FDecalData> SortedDecals = Scene.Decals;
+    std::stable_sort(SortedDecals.begin(), SortedDecals.end(),
+        [](const FDecalData& A, const FDecalData& B) { return A.SortOrder < B.SortOrder; });
+
     FDecalViewUniformGPU U{};
     std::memcpy(U.InvViewProjMatrix, View.InvViewProjMatrix.Data(), sizeof(U.InvViewProjMatrix));
     U.Params[0] = W;
     U.Params[1] = H;
     U.Params[2] = DecalCount;
-    U.Params[3] = 0u;
+    U.Params[3] = LinearClampSampler ? LinearClampSampler->GetBindlessIndex() : NearestSampler->GetBindlessIndex();
 
     TArray<FGPUDecal> Packed(DecalCount);
     for (uint32 i = 0; i < DecalCount; ++i)
     {
-        const auto& Src = Scene.Decals[i];
+        const auto& Src = SortedDecals[i];
         std::memcpy(Packed[i].InvDecalMatrix, Src.InvDecalMatrix.Data(), sizeof(Packed[i].InvDecalMatrix));
         Packed[i].DecalUpAndStyle[0] = Src.DecalUp.X;
         Packed[i].DecalUpAndStyle[1] = Src.DecalUp.Y;
@@ -147,8 +153,10 @@ void FDeferredDecalPass::AddToRDG(
         Packed[i].RoughMetalPad[1]   = Src.Metallic;
         Packed[i].RoughMetalPad[2]   = 0.0f;
         Packed[i].RoughMetalPad[3]   = 0.0f;
-        Packed[i].Pad[0] = 0.0f; Packed[i].Pad[1] = 0.0f;
-        Packed[i].Pad[2] = 0.0f; Packed[i].Pad[3] = 0.0f;
+        Packed[i].TexAndBlend[0]     = Src.AlbedoTexture ? Src.AlbedoTexture->GetBindlessIndex() : 0xFFFFu;
+        Packed[i].TexAndBlend[1]     = Src.NormalTexture ? Src.NormalTexture->GetBindlessIndex() : 0xFFFFu;
+        Packed[i].TexAndBlend[2]     = Src.ORMTexture    ? Src.ORMTexture->GetBindlessIndex()    : 0xFFFFu;
+        Packed[i].TexAndBlend[3]     = static_cast<uint32>(Src.BlendMode);
     }
 
     FRHIBufferRef ActiveViewBuf = ViewBuffers[Slot];

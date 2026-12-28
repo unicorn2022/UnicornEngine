@@ -760,3 +760,34 @@ FShaderCompileOutput FShaderCompilerManager::CompileShader(const FShaderCompileR
         Out.SpirvBytes.size(), Out.Reflection.Bindings.size(), Out.Reflection.PushConstantSizeBytes);
     return Out;
 }
+
+FShaderCompileOutput FShaderCompilerManager::CompilePermutation(const FShaderCompileRequest& BaseRequest, const FShaderPermutationKey& Key)
+{
+    char KeyBuf[256]{};
+    std::snprintf(KeyBuf, sizeof(KeyBuf), "%s|%s|%u|%016llx",
+        BaseRequest.VirtualPath.c_str(),
+        BaseRequest.EntryPoint.c_str(),
+        static_cast<uint32>(BaseRequest.Frequency),
+        static_cast<unsigned long long>(Key.GetHash()));
+    const FString MemKey(KeyBuf);
+
+    {
+        std::lock_guard<std::mutex> Lock(PermutationCacheMutex);
+        auto It = PermutationCache.find(MemKey);
+        if (It != PermutationCache.end())
+        {
+            return It->second;
+        }
+    }
+
+    FShaderCompileRequest Req = BaseRequest;
+    const TArray<FShaderDefine> PermDefines = Key.ToDefines();
+    Req.Defines.insert(Req.Defines.end(), PermDefines.begin(), PermDefines.end());
+    FShaderCompileOutput Out = CompileShader(Req);
+    if (Out.bSuccess)
+    {
+        std::lock_guard<std::mutex> Lock(PermutationCacheMutex);
+        PermutationCache[MemKey] = Out;
+    }
+    return Out;
+}

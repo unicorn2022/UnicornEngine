@@ -13,6 +13,9 @@ struct FPrimitiveSceneProxy
     FMatrix PrevLocalToWorld = FMatrix::Identity();
     bool bCastShadow = true;
     bool bVisible = true;
+    bool bIsFoliage = false;
+    float FoliageWindStrength = 14.0f;
+    float FoliageWindSpeed = 1.8f;
 };
 
 struct FDirectionalLightData
@@ -81,6 +84,14 @@ enum class EDecalStyle : uint32
     WetPuddle    = 3
 };
 
+enum class EDecalBlendMode : uint32
+{
+    Translucent = 0,
+    Stain       = 1,
+    NormalOnly  = 2,
+    Emissive    = 3
+};
+
 struct FDecalData
 {
     FMatrix InvDecalMatrix = FMatrix::Identity();
@@ -90,6 +101,14 @@ struct FDecalData
     float Roughness = 0.25f;
     float Metallic = 0.1f;
     EDecalStyle Style = EDecalStyle::EmblemRing;
+    EDecalBlendMode BlendMode = EDecalBlendMode::Translucent;
+    int32 SortOrder = 0;
+    FRHITextureRef AlbedoTexture;
+    FRHITextureRef NormalTexture;
+    FRHITextureRef ORMTexture;
+    FString AlbedoTexturePath;
+    FString NormalTexturePath;
+    FString ORMTexturePath;
 };
 
 enum class ETranslucentShape : uint32
@@ -109,6 +128,7 @@ struct FTranslucentObjectData
     float IOR = 1.45f;
     float EmissiveIntensity = 0.35f;
     ETranslucentShape Shape = ETranslucentShape::CrystalSphere;
+    TSharedPtr<UStaticMesh> Mesh; // Optional data-driven asset mesh
 };
 
 enum class ESkeletalAnimClip : uint32
@@ -127,6 +147,8 @@ struct FSkeletalMeshData
     float Roughness = 0.32f;
     float AnimSpeed = 1.0f;
     ESkeletalAnimClip AnimClip = ESkeletalAnimClip::WaveGreeting;
+    TSharedPtr<UStaticMesh> Mesh; // Optional data-driven skeletal mesh asset (Assimp bones/animations)
+    uint32 ClipIndex = 0;
 };
 
 struct FVegetationClusterData
@@ -138,6 +160,8 @@ struct FVegetationClusterData
     float WindStrength = 14.0f;
     float WindSpeed = 1.8f;
     float Roughness = 0.52f;
+    FVector2D WindDirection{ 1.0f, 0.35f };
+    TSharedPtr<UStaticMesh> Mesh; // Optional data-driven foliage mesh asset (GPU Instancing)
 };
 
 struct FSceneView

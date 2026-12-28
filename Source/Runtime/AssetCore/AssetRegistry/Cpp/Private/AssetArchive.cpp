@@ -323,6 +323,7 @@ bool FAssetArchive::SaveStaticMesh(
     WritePOD(Out, Mesh.RenderData.LocalBounds);
 
     // Materials
+    uint64 WrittenBytes = 1024;
     const uint32 MatCount = static_cast<uint32>(Mesh.RenderData.Materials.size());
     WritePOD(Out, MatCount);
     for (const auto& M : Mesh.RenderData.Materials)
@@ -336,13 +337,69 @@ bool FAssetArchive::SaveStaticMesh(
         WriteString(Out, M.OpacityTexturePath);
         WriteString(Out, M.MetallicRoughnessTexturePath);
         WriteString(Out, M.EmissiveTexturePath);
+        WriteString(Out, M.TransmissionTexturePath);
+        WriteString(Out, M.ThicknessTexturePath);
         const uint8 AlphaMaskByte = M.bAlphaMasked ? 1u : 0u;
         WritePOD(Out, AlphaMaskByte);
         WritePOD(Out, M.AlphaCutoff);
+        const uint8 ShadingByte = static_cast<uint8>(M.ShadingModel);
+        const uint8 BlendByte = static_cast<uint8>(M.BlendMode);
+        WritePOD(Out, ShadingByte);
+        WritePOD(Out, BlendByte);
+        WritePOD(Out, M.TransmissionFactor);
+        WritePOD(Out, M.IOR);
+        WritePOD(Out, M.ThicknessFactor);
+        WritePOD(Out, M.AttenuationDistance);
+        WritePOD(Out, M.AttenuationColor);
+        WritePOD(Out, M.ClearCoatFactor);
+        WritePOD(Out, M.ClearCoatRoughness);
     }
 
-    // LODs (including per-model Meshlet cluster buffers)
-    uint64 WrittenBytes = 1024;
+    // Skeleton & Animations (v8)
+    const auto& Skel = Mesh.RenderData.Skeleton;
+    const uint8 HasSkel = Skel.IsValid() ? 1u : 0u;
+    WritePOD(Out, HasSkel);
+    if (HasSkel)
+    {
+        WritePOD(Out, Skel.CoordConvertMatrix);
+        WritePOD(Out, Skel.InvCoordConvertMatrix);
+        const uint32 NodeCount = static_cast<uint32>(Skel.Nodes.size());
+        WritePOD(Out, NodeCount);
+        for (const auto& N : Skel.Nodes)
+        {
+            WriteString(Out, N.Name);
+            WritePOD(Out, N.ParentIndex);
+            WritePOD(Out, N.BoneIndex);
+            WritePOD(Out, N.LocalBindMatrix);
+        }
+        const uint32 BoneCount = static_cast<uint32>(Skel.Bones.size());
+        WritePOD(Out, BoneCount);
+        for (const auto& B : Skel.Bones)
+        {
+            WriteString(Out, B.Name);
+            WritePOD(Out, B.NodeIndex);
+            WritePOD(Out, B.OffsetMatrix);
+        }
+        const uint32 ClipCount = static_cast<uint32>(Skel.Clips.size());
+        WritePOD(Out, ClipCount);
+        for (const auto& C : Skel.Clips)
+        {
+            WriteString(Out, C.Name);
+            WritePOD(Out, C.DurationSeconds);
+            WritePOD(Out, C.TicksPerSecond);
+            const uint32 ChCount = static_cast<uint32>(C.Channels.size());
+            WritePOD(Out, ChCount);
+            for (const auto& Ch : C.Channels)
+            {
+                WritePOD(Out, Ch.NodeIndex);
+                WriteArrayChunked(Out, Ch.PositionKeys, WrittenBytes, TotalBytes, nullptr);
+                WriteArrayChunked(Out, Ch.RotationKeys, WrittenBytes, TotalBytes, nullptr);
+                WriteArrayChunked(Out, Ch.ScaleKeys, WrittenBytes, TotalBytes, nullptr);
+            }
+        }
+        WriteArrayChunked(Out, Skel.VertexInfluences, WrittenBytes, TotalBytes, nullptr);
+    }
+
     const uint32 LodCount = static_cast<uint32>(Mesh.RenderData.LODs.size());
     WritePOD(Out, LodCount);
     for (const auto& L : Mesh.RenderData.LODs)
@@ -423,17 +480,88 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, u
     {
         auto& M = Mesh->RenderData.Materials[i];
         uint8 AlphaMaskByte = 0u;
+        uint8 ShadingByte = 0u;
+        uint8 BlendByte = 0u;
         if (!ReadString(In, M.Name) || !ReadPOD(In, M.BaseColor) || !ReadPOD(In, M.Metallic) ||
             !ReadPOD(In, M.Roughness) || !ReadPOD(In, M.EmissiveColor) ||
             !ReadString(In, M.AlbedoTexturePath) ||
             !ReadString(In, M.OpacityTexturePath) ||
             !ReadString(In, M.MetallicRoughnessTexturePath) ||
             !ReadString(In, M.EmissiveTexturePath) ||
-            !ReadPOD(In, AlphaMaskByte) || !ReadPOD(In, M.AlphaCutoff))
+            !ReadString(In, M.TransmissionTexturePath) ||
+            !ReadString(In, M.ThicknessTexturePath) ||
+            !ReadPOD(In, AlphaMaskByte) || !ReadPOD(In, M.AlphaCutoff) ||
+            !ReadPOD(In, ShadingByte) || !ReadPOD(In, BlendByte) ||
+            !ReadPOD(In, M.TransmissionFactor) || !ReadPOD(In, M.IOR) ||
+            !ReadPOD(In, M.ThicknessFactor) || !ReadPOD(In, M.AttenuationDistance) ||
+            !ReadPOD(In, M.AttenuationColor) || !ReadPOD(In, M.ClearCoatFactor) ||
+            !ReadPOD(In, M.ClearCoatRoughness))
         {
             return nullptr;
         }
         M.bAlphaMasked = (AlphaMaskByte != 0u);
+        M.ShadingModel = static_cast<EShadingModelID>(ShadingByte);
+        M.BlendMode = static_cast<EMaterialBlendMode>(BlendByte);
+    }
+
+    uint8 HasSkel = 0u;
+    if (!ReadPOD(In, HasSkel)) return nullptr;
+    if (HasSkel)
+    {
+        auto& Skel = Mesh->RenderData.Skeleton;
+        if (!ReadPOD(In, Skel.CoordConvertMatrix) || !ReadPOD(In, Skel.InvCoordConvertMatrix))
+        {
+            return nullptr;
+        }
+        uint32 NodeCount = 0;
+        if (!ReadPOD(In, NodeCount)) return nullptr;
+        Skel.Nodes.resize(NodeCount);
+        for (uint32 i = 0; i < NodeCount; ++i)
+        {
+            auto& N = Skel.Nodes[i];
+            if (!ReadString(In, N.Name) || !ReadPOD(In, N.ParentIndex) ||
+                !ReadPOD(In, N.BoneIndex) || !ReadPOD(In, N.LocalBindMatrix))
+            {
+                return nullptr;
+            }
+        }
+        uint32 BoneCount = 0;
+        if (!ReadPOD(In, BoneCount)) return nullptr;
+        Skel.Bones.resize(BoneCount);
+        for (uint32 i = 0; i < BoneCount; ++i)
+        {
+            auto& B = Skel.Bones[i];
+            if (!ReadString(In, B.Name) || !ReadPOD(In, B.NodeIndex) || !ReadPOD(In, B.OffsetMatrix))
+            {
+                return nullptr;
+            }
+        }
+        uint32 ClipCount = 0;
+        if (!ReadPOD(In, ClipCount)) return nullptr;
+        Skel.Clips.resize(ClipCount);
+        for (uint32 i = 0; i < ClipCount; ++i)
+        {
+            auto& C = Skel.Clips[i];
+            uint32 ChCount = 0;
+            if (!ReadString(In, C.Name) || !ReadPOD(In, C.DurationSeconds) ||
+                !ReadPOD(In, C.TicksPerSecond) || !ReadPOD(In, ChCount))
+            {
+                return nullptr;
+            }
+            C.Channels.resize(ChCount);
+            for (uint32 j = 0; j < ChCount; ++j)
+            {
+                auto& Ch = C.Channels[j];
+                if (!ReadPOD(In, Ch.NodeIndex) ||
+                    !ReadArray(In, Ch.PositionKeys) ||
+                    !ReadArray(In, Ch.RotationKeys) ||
+                    !ReadArray(In, Ch.ScaleKeys))
+                {
+                    return nullptr;
+                }
+            }
+        }
+        if (!ReadArray(In, Skel.VertexInfluences)) return nullptr;
     }
 
     uint32 LodCount = 0;

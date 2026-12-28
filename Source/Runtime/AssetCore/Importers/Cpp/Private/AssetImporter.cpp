@@ -101,17 +101,114 @@ namespace
     {
         uint32 MaterialIndex = 0;
         TArray<FStaticMeshVertex> Vertices;
+        TArray<FBoneInfluence> Influences;
         TArray<uint32> Indices;
         bool bNeedNormals = false;
         bool bNeedTangents = false;
     };
+
+    inline FMatrix AiMatToFMatrix(const aiMatrix4x4& M)
+    {
+        glm::mat4 Out(1.0f);
+        // Assimp aiMatrix4x4 is row-major; GLM mat4 is column-major
+        Out[0][0] = M.a1; Out[1][0] = M.a2; Out[2][0] = M.a3; Out[3][0] = M.a4;
+        Out[0][1] = M.b1; Out[1][1] = M.b2; Out[2][1] = M.b3; Out[3][1] = M.b4;
+        Out[0][2] = M.c1; Out[1][2] = M.c2; Out[2][2] = M.c3; Out[3][2] = M.c4;
+        Out[0][3] = M.d1; Out[1][3] = M.d2; Out[2][3] = M.d3; Out[3][3] = M.d4;
+        return FMatrix(Out);
+    }
+
+    inline void AddBoneWeight(FBoneInfluence& Inf, uint32 BoneIdx, float Weight)
+    {
+        if (Weight <= 1e-6f) return;
+        // Find empty slot or smallest existing weight
+        int32 MinSlot = 0;
+        float MinW = Inf.BoneWeights[0];
+        for (int32 i = 0; i < 4; ++i)
+        {
+            if (Inf.BoneWeights[i] <= 0.0f)
+            {
+                Inf.BoneIndices[i] = BoneIdx;
+                Inf.BoneWeights[i] = Weight;
+                return;
+            }
+            if (Inf.BoneWeights[i] < MinW)
+            {
+                MinW = Inf.BoneWeights[i];
+                MinSlot = i;
+            }
+        }
+        if (Weight > MinW)
+        {
+            Inf.BoneIndices[MinSlot] = BoneIdx;
+            Inf.BoneWeights[MinSlot] = Weight;
+        }
+    }
+
+    inline void NormalizeBoneInfluence(FBoneInfluence& Inf)
+    {
+        float Sum = Inf.BoneWeights[0] + Inf.BoneWeights[1] + Inf.BoneWeights[2] + Inf.BoneWeights[3];
+        if (Sum > 1e-6f)
+        {
+            const float Inv = 1.0f / Sum;
+            for (int i = 0; i < 4; ++i) Inf.BoneWeights[i] *= Inv;
+        }
+        else
+        {
+            Inf.BoneIndices[0] = 0;
+            Inf.BoneWeights[0] = 1.0f;
+            Inf.BoneWeights[1] = Inf.BoneWeights[2] = Inf.BoneWeights[3] = 0.0f;
+        }
+    }
+
+    bool SceneHasBones(const aiScene* Scene)
+    {
+        if (!Scene) return false;
+        for (unsigned int m = 0; m < Scene->mNumMeshes; ++m)
+        {
+            if (Scene->mMeshes[m] && Scene->mMeshes[m]->HasBones())
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    int32 BuildSkeletonHierarchy(
+        const aiNode* Node,
+        int32 ParentIdx,
+        FSkeletonData& OutSkel,
+        TMap<FString, int32>& NodeNameToIdx)
+    {
+        if (!Node) return -1;
+        const int32 ThisIdx = static_cast<int32>(OutSkel.Nodes.size());
+        FSkeletonNode SN;
+        SN.Name = Node->mName.C_Str();
+        SN.ParentIndex = ParentIdx;
+        SN.BoneIndex = -1;
+        SN.LocalBindMatrix = AiMatToFMatrix(Node->mTransformation);
+        OutSkel.Nodes.push_back(SN);
+        if (!SN.Name.empty())
+        {
+            NodeNameToIdx[SN.Name] = ThisIdx;
+        }
+        for (unsigned int c = 0; c < Node->mNumChildren; ++c)
+        {
+            BuildSkeletonHierarchy(Node->mChildren[c], ThisIdx, OutSkel, NodeNameToIdx);
+        }
+        return ThisIdx;
+    }
 
     void CollectNodeTrianglesByMaterial(
         const aiScene* Scene,
         const aiNode* Node,
         const aiMatrix4x4& ParentTransform,
         const FAssetImportOptions& Options,
-        TArray<FRawMaterialBucket>& Buckets)
+        TArray<FRawMaterialBucket>& Buckets,
+        bool bHasSkeleton,
+        TMap<FString, uint32>* BoneNameToIdx,
+        FSkeletonData* OutSkeleton,
+        const TMap<FString, int32>* NodeNameToIdx)
     {
         const aiMatrix4x4 Global = ParentTransform * Node->mTransformation;
         aiMatrix3x3 NormalMat(Global);
@@ -130,22 +227,33 @@ namespace
 
             const uint32 BaseVertex = static_cast<uint32>(Bucket.Vertices.size());
             Bucket.Vertices.reserve(BaseVertex + Mesh->mNumVertices);
+            if (bHasSkeleton)
+            {
+                Bucket.Influences.resize(BaseVertex + Mesh->mNumVertices);
+                for (unsigned int v = 0; v < Mesh->mNumVertices; ++v)
+                {
+                    Bucket.Influences[BaseVertex + v].BoneWeights[0] = 0.0f;
+                }
+            }
+
+            const bool bMeshSkinned = bHasSkeleton && Mesh->HasBones();
             for (unsigned int v = 0; v < Mesh->mNumVertices; ++v)
             {
-                aiVector3D Pos = Global * Mesh->mVertices[v];
+                // Skinned meshes keep raw mesh-space vertices; skeleton hierarchy holds node transforms
+                const aiVector3D Pos = bMeshSkinned ? Mesh->mVertices[v] : (Global * Mesh->mVertices[v]);
                 const FVector UEPos = ConvertPositionToUE(Pos, Options.UniformScale, Options.bConvertToUECoords);
 
                 FVector UENorm(0.0f, 0.0f, 1.0f);
                 if (Mesh->HasNormals())
                 {
-                    aiVector3D N = NormalMat * Mesh->mNormals[v];
+                    const aiVector3D N = bMeshSkinned ? Mesh->mNormals[v] : (NormalMat * Mesh->mNormals[v]);
                     UENorm = ConvertDirToUE(N, Options.bConvertToUECoords);
                 }
 
                 FVector UETan(1.0f, 0.0f, 0.0f);
                 if (Mesh->HasTangentsAndBitangents())
                 {
-                    aiVector3D T = NormalMat * Mesh->mTangents[v];
+                    const aiVector3D T = bMeshSkinned ? Mesh->mTangents[v] : (NormalMat * Mesh->mTangents[v]);
                     UETan = ConvertDirToUE(T, Options.bConvertToUECoords);
                 }
 
@@ -159,6 +267,58 @@ namespace
                     Vert.UV[1] = Mesh->mTextureCoords[0][v].y;
                 }
                 Bucket.Vertices.push_back(Vert);
+            }
+
+            if (bMeshSkinned && BoneNameToIdx && OutSkeleton && NodeNameToIdx)
+            {
+                for (unsigned int b = 0; b < Mesh->mNumBones; ++b)
+                {
+                    const aiBone* Bone = Mesh->mBones[b];
+                    if (!Bone) continue;
+                    const FString BName = Bone->mName.C_Str();
+                    uint32 GlobalBoneIdx = 0;
+                    auto BIt = BoneNameToIdx->find(BName);
+                    if (BIt == BoneNameToIdx->end())
+                    {
+                        if (OutSkeleton->Bones.size() >= FSkeletonData::MaxGpuBones) continue;
+                        GlobalBoneIdx = static_cast<uint32>(OutSkeleton->Bones.size());
+                        (*BoneNameToIdx)[BName] = GlobalBoneIdx;
+                        FSkeletonBone SB;
+                        SB.Name = BName;
+                        auto NIt = NodeNameToIdx->find(BName);
+                        if (NIt != NodeNameToIdx->end())
+                        {
+                            SB.NodeIndex = NIt->second;
+                            OutSkeleton->Nodes[static_cast<size_t>(NIt->second)].BoneIndex = static_cast<int32>(GlobalBoneIdx);
+                        }
+                        SB.OffsetMatrix = AiMatToFMatrix(Bone->mOffsetMatrix);
+                        OutSkeleton->Bones.push_back(std::move(SB));
+                    }
+                    else
+                    {
+                        GlobalBoneIdx = BIt->second;
+                    }
+
+                    for (unsigned int w = 0; w < Bone->mNumWeights; ++w)
+                    {
+                        const aiVertexWeight& VW = Bone->mWeights[w];
+                        if (VW.mVertexId < Mesh->mNumVertices)
+                        {
+                            AddBoneWeight(Bucket.Influences[BaseVertex + VW.mVertexId], GlobalBoneIdx, VW.mWeight);
+                        }
+                    }
+                }
+                for (unsigned int v = 0; v < Mesh->mNumVertices; ++v)
+                {
+                    NormalizeBoneInfluence(Bucket.Influences[BaseVertex + v]);
+                }
+            }
+            else if (bHasSkeleton)
+            {
+                for (unsigned int v = 0; v < Mesh->mNumVertices; ++v)
+                {
+                    NormalizeBoneInfluence(Bucket.Influences[BaseVertex + v]);
+                }
             }
 
             Bucket.Indices.reserve(Bucket.Indices.size() + static_cast<size_t>(Mesh->mNumFaces) * 3u);
@@ -176,7 +336,8 @@ namespace
 
         for (unsigned int c = 0; c < Node->mNumChildren; ++c)
         {
-            CollectNodeTrianglesByMaterial(Scene, Node->mChildren[c], Global, Options, Buckets);
+            CollectNodeTrianglesByMaterial(Scene, Node->mChildren[c], Global, Options, Buckets,
+                bHasSkeleton, BoneNameToIdx, OutSkeleton, NodeNameToIdx);
         }
     }
 
@@ -464,6 +625,88 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
             MatData.bAlphaMasked = true;
             if (MatData.AlphaCutoff <= 0.0f) MatData.AlphaCutoff = 0.5f;
         }
+
+        // Extended glTF 2.0 / PBR materials (KHR_materials_transmission, volume, ior, clearcoat, unlit)
+        float TransFactor = 0.0f;
+        if (Mat->Get(AI_MATKEY_TRANSMISSION_FACTOR, TransFactor) == AI_SUCCESS)
+        {
+            MatData.TransmissionFactor = std::clamp(TransFactor, 0.0f, 1.0f);
+        }
+        aiString TransTexPath;
+        if (Mat->GetTexture(AI_MATKEY_TRANSMISSION_TEXTURE, &TransTexPath) == AI_SUCCESS &&
+            TransTexPath.length > 0)
+        {
+            MatData.TransmissionTexturePath = (BaseDir / TransTexPath.C_Str()).generic_string();
+        }
+        float IorVal = 1.5f;
+        if (Mat->Get(AI_MATKEY_REFRACTI, IorVal) == AI_SUCCESS && IorVal >= 1.0f)
+        {
+            MatData.IOR = std::clamp(IorVal, 1.0f, 3.0f);
+        }
+        float ThickVal = 0.0f;
+        if (Mat->Get(AI_MATKEY_VOLUME_THICKNESS_FACTOR, ThickVal) == AI_SUCCESS)
+        {
+            MatData.ThicknessFactor = std::max(0.0f, ThickVal);
+        }
+        aiString ThickTexPath;
+        if (Mat->GetTexture(AI_MATKEY_VOLUME_THICKNESS_TEXTURE, &ThickTexPath) == AI_SUCCESS &&
+            ThickTexPath.length > 0)
+        {
+            MatData.ThicknessTexturePath = (BaseDir / ThickTexPath.C_Str()).generic_string();
+        }
+        float AttenDist = 1.0f;
+        if (Mat->Get(AI_MATKEY_VOLUME_ATTENUATION_DISTANCE, AttenDist) == AI_SUCCESS && AttenDist > 0.0f)
+        {
+            MatData.AttenuationDistance = std::max(0.001f, AttenDist);
+        }
+        aiColor4D AttenCol(1.0f, 1.0f, 1.0f, 1.0f);
+        if (aiGetMaterialColor(Mat, AI_MATKEY_VOLUME_ATTENUATION_COLOR, &AttenCol) == AI_SUCCESS)
+        {
+            MatData.AttenuationColor[0] = std::clamp(AttenCol.r, 0.001f, 1.0f);
+            MatData.AttenuationColor[1] = std::clamp(AttenCol.g, 0.001f, 1.0f);
+            MatData.AttenuationColor[2] = std::clamp(AttenCol.b, 0.001f, 1.0f);
+        }
+        float CoatFactor = 0.0f;
+        if (Mat->Get(AI_MATKEY_CLEARCOAT_FACTOR, CoatFactor) == AI_SUCCESS)
+        {
+            MatData.ClearCoatFactor = std::clamp(CoatFactor, 0.0f, 1.0f);
+        }
+        float CoatRough = 0.1f;
+        if (Mat->Get(AI_MATKEY_CLEARCOAT_ROUGHNESS_FACTOR, CoatRough) == AI_SUCCESS)
+        {
+            MatData.ClearCoatRoughness = std::clamp(CoatRough, 0.04f, 1.0f);
+        }
+
+        // BlendMode classification
+        if (MatData.TransmissionFactor > 0.01f ||
+            (Mat->Get(AI_MATKEY_GLTF_ALPHAMODE, AlphaMode) == AI_SUCCESS && std::strcmp(AlphaMode.C_Str(), "BLEND") == 0))
+        {
+            MatData.BlendMode = EMaterialBlendMode::Translucent;
+        }
+        else if (MatData.bAlphaMasked)
+        {
+            MatData.BlendMode = EMaterialBlendMode::Masked;
+        }
+
+        // ShadingModel classification
+        int ShadingModeInt = 0;
+        if (Mat->Get(AI_MATKEY_SHADING_MODEL, ShadingModeInt) == AI_SUCCESS &&
+            (ShadingModeInt == aiShadingMode_NoShading || ShadingModeInt == aiShadingMode_Unlit))
+        {
+            MatData.ShadingModel = EShadingModelID::Unlit;
+        }
+        else if (MatData.ClearCoatFactor > 0.01f)
+        {
+            MatData.ShadingModel = EShadingModelID::ClearCoat;
+        }
+        else if (MatData.ThicknessFactor > 0.01f && MatData.TransmissionFactor <= 0.01f)
+        {
+            MatData.ShadingModel = EShadingModelID::Subsurface;
+        }
+        else
+        {
+            MatData.ShadingModel = EShadingModelID::DefaultLit;
+        }
         Mesh->RenderData.Materials.push_back(std::move(MatData));
     }
 
@@ -472,9 +715,88 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         Mesh->RenderData.Materials.push_back({});
     }
 
+    const bool bHasSkeleton = SceneHasBones(Scene);
+    TMap<FString, int32> NodeNameToIdx;
+    TMap<FString, uint32> BoneNameToIdx;
+    if (bHasSkeleton)
+    {
+        auto& Skel = Mesh->RenderData.Skeleton;
+        const float S = Options.UniformScale;
+        glm::mat4 Conv(0.0f);
+        if (Options.bConvertToUECoords)
+        {
+            // (x, y, z) -> (-z * S, x * S, y * S)
+            Conv[2][0] = -S;
+            Conv[0][1] =  S;
+            Conv[1][2] =  S;
+            Conv[3][3] =  1.0f;
+        }
+        else
+        {
+            Conv[0][0] = S;
+            Conv[1][1] = S;
+            Conv[2][2] = S;
+            Conv[3][3] = 1.0f;
+        }
+        Skel.CoordConvertMatrix = FMatrix(Conv);
+        Skel.InvCoordConvertMatrix = Skel.CoordConvertMatrix.Inverted();
+        BuildSkeletonHierarchy(Scene->mRootNode, -1, Skel, NodeNameToIdx);
+    }
+
     const uint32 MatCount = static_cast<uint32>(Mesh->RenderData.Materials.size());
     TArray<FRawMaterialBucket> AllBuckets(MatCount);
-    CollectNodeTrianglesByMaterial(Scene, Scene->mRootNode, aiMatrix4x4(), Options, AllBuckets);
+    CollectNodeTrianglesByMaterial(Scene, Scene->mRootNode, aiMatrix4x4(), Options, AllBuckets,
+        bHasSkeleton, &BoneNameToIdx, &Mesh->RenderData.Skeleton, &NodeNameToIdx);
+
+    // Import Assimp keyframe animations into FSkeletonData
+    if (bHasSkeleton && Scene->mNumAnimations > 0)
+    {
+        auto& Skel = Mesh->RenderData.Skeleton;
+        Skel.Clips.reserve(Scene->mNumAnimations);
+        for (unsigned int a = 0; a < Scene->mNumAnimations; ++a)
+        {
+            const aiAnimation* Anim = Scene->mAnimations[a];
+            if (!Anim) continue;
+            FSkeletalAnimationClip Clip;
+            Clip.Name = (Anim->mName.length > 0) ? Anim->mName.C_Str() : (FString("Clip_") + std::to_string(a));
+            Clip.TicksPerSecond = (Anim->mTicksPerSecond > 1e-4) ? static_cast<float>(Anim->mTicksPerSecond) : 25.0f;
+            Clip.DurationSeconds = std::max(1e-3f, static_cast<float>(Anim->mDuration) / Clip.TicksPerSecond);
+
+            for (unsigned int c = 0; c < Anim->mNumChannels; ++c)
+            {
+                const aiNodeAnim* NA = Anim->mChannels[c];
+                if (!NA) continue;
+                auto NIt = NodeNameToIdx.find(NA->mNodeName.C_Str());
+                if (NIt == NodeNameToIdx.end()) continue;
+
+                FSkeletalAnimChannel Ch;
+                Ch.NodeIndex = NIt->second;
+                Ch.PositionKeys.reserve(NA->mNumPositionKeys);
+                for (unsigned int k = 0; k < NA->mNumPositionKeys; ++k)
+                {
+                    const auto& Key = NA->mPositionKeys[k];
+                    Ch.PositionKeys.push_back({ static_cast<float>(Key.mTime) / Clip.TicksPerSecond,
+                        FVector(Key.mValue.x, Key.mValue.y, Key.mValue.z) });
+                }
+                Ch.RotationKeys.reserve(NA->mNumRotationKeys);
+                for (unsigned int k = 0; k < NA->mNumRotationKeys; ++k)
+                {
+                    const auto& Key = NA->mRotationKeys[k];
+                    Ch.RotationKeys.push_back({ static_cast<float>(Key.mTime) / Clip.TicksPerSecond,
+                        FQuat(Key.mValue.x, Key.mValue.y, Key.mValue.z, Key.mValue.w) });
+                }
+                Ch.ScaleKeys.reserve(NA->mNumScalingKeys);
+                for (unsigned int k = 0; k < NA->mNumScalingKeys; ++k)
+                {
+                    const auto& Key = NA->mScalingKeys[k];
+                    Ch.ScaleKeys.push_back({ static_cast<float>(Key.mTime) / Clip.TicksPerSecond,
+                        FVector(Key.mValue.x, Key.mValue.y, Key.mValue.z) });
+                }
+                Clip.Channels.push_back(std::move(Ch));
+            }
+            Skel.Clips.push_back(std::move(Clip));
+        }
+    }
 
     TArray<uint32> ActiveIndices;
     uint64 RawTriCount = 0;
@@ -521,6 +843,12 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         TArray<uint32> CompactIndices(B.Indices.size());
         meshopt_remapVertexBuffer(CompactVerts.data(), B.Vertices.data(), OrigVerts, sizeof(FStaticMeshVertex), Remap.data());
         meshopt_remapIndexBuffer(CompactIndices.data(), B.Indices.data(), B.Indices.size(), Remap.data());
+        if (bHasSkeleton && B.Influences.size() == OrigVerts)
+        {
+            TArray<FBoneInfluence> CompactInf(UniqueVerts);
+            meshopt_remapVertexBuffer(CompactInf.data(), B.Influences.data(), OrigVerts, sizeof(FBoneInfluence), Remap.data());
+            B.Influences = std::move(CompactInf);
+        }
         B.Vertices = std::move(CompactVerts);
         B.Indices = std::move(CompactIndices);
 
@@ -545,6 +873,11 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         const uint32 BaseVert = static_cast<uint32>(LOD0.Vertices.size());
         const uint32 FirstIdx = static_cast<uint32>(LOD0.Indices.size());
         LOD0.Vertices.insert(LOD0.Vertices.end(), B.Vertices.begin(), B.Vertices.end());
+        if (bHasSkeleton && B.Influences.size() == B.Vertices.size())
+        {
+            Mesh->RenderData.Skeleton.VertexInfluences.insert(
+                Mesh->RenderData.Skeleton.VertexInfluences.end(), B.Influences.begin(), B.Influences.end());
+        }
         LOD0.Indices.reserve(FirstIdx + B.Indices.size());
         for (uint32 I : B.Indices) LOD0.Indices.push_back(BaseVert + I);
         LOD0.Sections.push_back({ B.MaterialIndex, FirstIdx, static_cast<uint32>(B.Indices.size()) });
@@ -568,8 +901,12 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
             "LOD0 优化与 Meshlet 聚类...");
     }
 
-    FMeshProcessor::OptimizeLOD(LOD0, Options.Progress);
-    if (Options.Progress && Options.Progress->IsCancelled()) return nullptr;
+    // Avoid vertex-cache reordering on skinned meshes so VertexInfluences stay 1:1 with LOD0.Vertices
+    if (!bHasSkeleton)
+    {
+        FMeshProcessor::OptimizeLOD(LOD0, Options.Progress);
+        if (Options.Progress && Options.Progress->IsCancelled()) return nullptr;
+    }
 
     if (Options.bBuildMeshlets)
     {
@@ -585,6 +922,39 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
     }
 
     Mesh->RenderData.LocalBounds = FMeshProcessor::ComputeBounds(LOD0);
+    if (bHasSkeleton && Mesh->RenderData.Skeleton.IsValid())
+    {
+        TArray<FMatrix> BindMats;
+        Mesh->RenderData.Skeleton.EvaluateBindPose(BindMats);
+        if (!BindMats.empty() && Mesh->RenderData.Skeleton.VertexInfluences.size() == LOD0.Vertices.size())
+        {
+            FBox SkinnedBox;
+            SkinnedBox.Min = FVector(1e30f);
+            SkinnedBox.Max = FVector(-1e30f);
+            for (size_t v = 0; v < LOD0.Vertices.size(); ++v)
+            {
+                const auto& V = LOD0.Vertices[v];
+                const auto& Inf = Mesh->RenderData.Skeleton.VertexInfluences[v];
+                const FVector P(V.Position[0], V.Position[1], V.Position[2]);
+                FVector OutP(0.0f);
+                for (int k = 0; k < 4; ++k)
+                {
+                    if (Inf.BoneWeights[k] > 1e-4f && Inf.BoneIndices[k] < BindMats.size())
+                    {
+                        OutP = OutP + BindMats[Inf.BoneIndices[k]].TransformPosition(P) * Inf.BoneWeights[k];
+                    }
+                }
+                SkinnedBox.Min.X = std::min(SkinnedBox.Min.X, OutP.X);
+                SkinnedBox.Min.Y = std::min(SkinnedBox.Min.Y, OutP.Y);
+                SkinnedBox.Min.Z = std::min(SkinnedBox.Min.Z, OutP.Z);
+                SkinnedBox.Max.X = std::max(SkinnedBox.Max.X, OutP.X);
+                SkinnedBox.Max.Y = std::max(SkinnedBox.Max.Y, OutP.Y);
+                SkinnedBox.Max.Z = std::max(SkinnedBox.Max.Z, OutP.Z);
+                SkinnedBox.bIsValid = true;
+            }
+            if (SkinnedBox.bIsValid) Mesh->RenderData.LocalBounds = SkinnedBox;
+        }
+    }
     Mesh->RenderData.LODs.push_back(std::move(LOD0));
 
     if (Options.bGenerateLODs && Mesh->RenderData.LODs[0].Indices.size() >= 180)

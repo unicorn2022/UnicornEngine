@@ -108,4 +108,56 @@ float3 EvaluateDirectPBR(
     return (Diffuse + Specular) * LightRadiance * NdotL;
 }
 
+// ShadingModelID dispatch (0=DefaultLit, 1=ClearCoat, 2=Subsurface, 3=Unlit).
+// Legacy GBufferB.a values (e.g. 0.5 from older passes) map safely to DefaultLit.
+float3 EvaluateShadingModelDirect(
+    uint ShadingModelID,
+    float3 N, float3 V, float3 L,
+    float3 BaseColor, float Metallic, float Roughness,
+    float3 LightRadiance)
+{
+    if (ShadingModelID == 3u) // Unlit
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float3 Color = EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, LightRadiance);
+    if (ShadingModelID == 1u) // ClearCoat secondary dielectric specular lobe
+    {
+        float NdotL = max(dot(N, L), 0.0);
+        if (NdotL > 0.0)
+        {
+            float NdotV = max(dot(N, V), 1e-4);
+            float3 H = normalize(V + L);
+            float CoatR = 0.08;
+            float D = DistributionGGX(max(dot(N, H), 0.0), CoatR);
+            float G = GeometrySmith(NdotV, NdotL, CoatR);
+            float3 F = FresnelSchlick(max(dot(H, V), 0.0), float3(0.04, 0.04, 0.04));
+            Color += (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4) * LightRadiance * NdotL * 0.75;
+        }
+    }
+    else if (ShadingModelID == 2u) // Subsurface wrap diffuse transmission
+    {
+        float Wrap = saturate((dot(N, L) + 0.35) / 1.35);
+        float Back = pow(saturate(dot(V, -L)), 3.0) * 0.35;
+        Color += BaseColor * (1.0 - Metallic) * LightRadiance * (Wrap * 0.25 + Back) / PI;
+    }
+    return Color;
+}
+
+float3 EvaluateShadingModelIBL(
+    uint ShadingModelID,
+    float3 N, float3 V,
+    float3 BaseColor, float Metallic, float Roughness, float AO,
+    bool bSuppressDiffuse)
+{
+    if (ShadingModelID == 3u) // Unlit
+    {
+        return BaseColor;
+    }
+    return bSuppressDiffuse
+        ? EvaluateHemisphereSpecularIBL(N, V, BaseColor, Metallic, Roughness, AO)
+        : EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
+}
+
 #endif

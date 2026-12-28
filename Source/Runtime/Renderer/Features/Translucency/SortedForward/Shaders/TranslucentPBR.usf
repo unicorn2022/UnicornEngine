@@ -51,7 +51,11 @@ FVSOutput MainVS(FVSInput Input)
     ByteAddressBuffer ObjBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ObjectBufIdx)];
 
     float4x4 ViewProj     = LoadMat4(ViewBuf, 0u);
+#ifdef TRANSMISSIVE_ASSET
+    float4x4 LocalToWorld = LoadMat4(ObjBuf, PC.ObjectIndex * 128u);
+#else
     float4x4 LocalToWorld = LoadMat4(ObjBuf, PC.ObjectIndex * 96u);
+#endif
 
     float4 WorldPos = mul(LocalToWorld, float4(Input.Position, 1.0));
     Out.Position    = mul(ViewProj, WorldPos);
@@ -71,6 +75,38 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     float4 SunColCnt  = asfloat(ViewBuf.Load4(96u));
     uint PLCount      = min(asuint(SunColCnt.w), 8u);
 
+#ifdef TRANSMISSIVE_ASSET
+    uint ObjOff = PC.ObjectIndex * 128u;
+    float4 BaseColTrans   = asfloat(ObjBuf.Load4(ObjOff + 64u));
+    float4 AttenColDist   = asfloat(ObjBuf.Load4(ObjOff + 80u));
+    float4 Params         = asfloat(ObjBuf.Load4(ObjOff + 96u)); // x=Rough, y=IOR, z=Thickness, w=Metallic
+    uint4  TexIdx         = ObjBuf.Load4(ObjOff + 112u);         // x=Albedo, y=Thickness, z=Sampler
+
+    float3 BaseColor = BaseColTrans.rgb;
+    float  Trans     = saturate(BaseColTrans.a);
+    float  Roughness = clamp(Params.x, 0.04, 1.0);
+    float  IOR       = clamp(Params.y, 1.0, 2.5);
+    float  Thickness = max(0.0, Params.z);
+    float  Metallic  = saturate(Params.w);
+    SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(TexIdx.z)];
+    if (TexIdx.x != 0xFFFFu)
+    {
+        BaseColor *= BindlessTextures[NonUniformResourceIndex(TexIdx.x)].Sample(Samp, Input.UV).rgb;
+    }
+    if (TexIdx.y != 0xFFFFu)
+    {
+        Thickness *= BindlessTextures[NonUniformResourceIndex(TexIdx.y)].Sample(Samp, Input.UV).g;
+    }
+
+    // Physical Beer-Lambert volume absorption (KHR_materials_volume)
+    float3 AttenCol = max(AttenColDist.rgb, float3(0.001, 0.001, 0.001));
+    float  AttenDist = max(AttenColDist.w, 0.001);
+    float3 Sigma = -log(AttenCol) / AttenDist;
+    float3 VolumeTransmittance = exp(-Sigma * max(Thickness, 0.0));
+    float  Opacity = saturate(1.0 - Trans * 0.65);
+    float  Emissive = 0.0;
+    BaseColor *= VolumeTransmittance;
+#else
     uint ObjOff = PC.ObjectIndex * 96u;
     float4 BaseColOp = asfloat(ObjBuf.Load4(ObjOff + 64u));
     float4 Params    = asfloat(ObjBuf.Load4(ObjOff + 80u)); // x=Rough, y=IOR, z=Emissive, w=Shape
@@ -80,6 +116,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     float Roughness  = clamp(Params.x, 0.04, 1.0);
     float IOR        = clamp(Params.y, 1.0, 2.5);
     float Emissive   = max(0.0, Params.z);
+#endif
 
     float3 V = normalize(CamPosTime.xyz - Input.WorldPos);
     float3 N = normalize(Input.WorldNormal);

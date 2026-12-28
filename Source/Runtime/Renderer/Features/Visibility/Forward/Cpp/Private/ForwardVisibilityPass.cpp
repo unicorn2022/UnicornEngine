@@ -233,13 +233,16 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
 
             for (const auto& Sec : LOD0.Sections)
             {
+                const auto& Mats = Proxy->Mesh->RenderData.Materials;
+                if (Sec.MaterialIndex < Mats.size() && Mats[Sec.MaterialIndex].IsTranslucent())
+                {
+                    continue;
+                }
                 FGBufferPushConstants PC{};
                 std::memcpy(PC.MVP, MVP.Data(), sizeof(PC.MVP));
                 PC.NormalRow0[0] = Proxy->LocalToWorld.M[0][0]; PC.NormalRow0[1] = Proxy->LocalToWorld.M[1][0]; PC.NormalRow0[2] = Proxy->LocalToWorld.M[2][0];
                 PC.NormalRow1[0] = Proxy->LocalToWorld.M[0][1]; PC.NormalRow1[1] = Proxy->LocalToWorld.M[1][1]; PC.NormalRow1[2] = Proxy->LocalToWorld.M[2][1];
                 PC.NormalRow2[0] = Proxy->LocalToWorld.M[0][2]; PC.NormalRow2[1] = Proxy->LocalToWorld.M[1][2]; PC.NormalRow2[2] = Proxy->LocalToWorld.M[2][2];
-
-                const auto& Mats = Proxy->Mesh->RenderData.Materials;
                 uint32 AlbedoIdx = 0xFFFFu;
                 uint32 MRIdx = 0xFFFFu;
                 uint32 EmissiveIdx = 0xFFFFu;

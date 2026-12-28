@@ -1404,6 +1404,13 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             {
                 Node->DecalStyle = static_cast<EDecalStyle>(StyleIdx);
             }
+            int BlendIdx = static_cast<int>(Node->DecalBlendMode);
+            const char* BlendItems[] = { "半透明混合 (Translucent)", "污渍正片叠底 (Stain)", "仅法线 (NormalOnly)", "自发光 (Emissive)" };
+            if (ImGui::Combo("混合模式", &BlendIdx, BlendItems, 4))
+            {
+                Node->DecalBlendMode = static_cast<EDecalBlendMode>(BlendIdx);
+            }
+            ImGui::DragInt("排序权重", &Node->DecalSortOrder, 1.0f, -100, 100);
             float Ext[3] = { Node->DecalHalfExtents.X, Node->DecalHalfExtents.Y, Node->DecalHalfExtents.Z };
             if (ImGui::DragFloat3("投射半尺寸 (cm)", Ext, 2.5f, 5.0f, 2000.0f))
             {
@@ -1440,11 +1447,31 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
     {
         if (ImGui::CollapsingHeader("骨骼角色属性", ImGuiTreeNodeFlags_DefaultOpen))
         {
-            int ClipIdx = static_cast<int>(Node->SkelAnimClip);
-            const char* ClipItems[] = { "待机呼吸 (IdleBreathing)", "行走摆臂 (WalkCycle)", "挥手致意 (WaveGreeting)" };
-            if (ImGui::Combo("动画片段", &ClipIdx, ClipItems, 3))
+            if (Node->SkelMesh && Node->SkelMesh->HasSkeleton())
             {
-                Node->SkelAnimClip = static_cast<ESkeletalAnimClip>(ClipIdx);
+                const auto& Clips = Node->SkelMesh->RenderData.Skeleton.Clips;
+                ImGui::TextDisabled("资产骨骼: %u 根 | 动画片段: %u 个",
+                    Node->SkelMesh->RenderData.Skeleton.GetBoneCount(),
+                    Node->SkelMesh->RenderData.Skeleton.GetClipCount());
+                if (!Clips.empty())
+                {
+                    int AssetClipIdx = static_cast<int>(std::min<uint32>(Node->SkelClipIndex, static_cast<uint32>(Clips.size() - 1)));
+                    TArray<const char*> ClipNames;
+                    for (const auto& C : Clips) ClipNames.push_back(C.Name.c_str());
+                    if (ImGui::Combo("资产动画片段", &AssetClipIdx, ClipNames.data(), static_cast<int>(ClipNames.size())))
+                    {
+                        Node->SkelClipIndex = static_cast<uint32>(AssetClipIdx);
+                    }
+                }
+            }
+            else
+            {
+                int ClipIdx = static_cast<int>(Node->SkelAnimClip);
+                const char* ClipItems[] = { "待机呼吸 (IdleBreathing)", "行走摆臂 (WalkCycle)", "挥手致意 (WaveGreeting)" };
+                if (ImGui::Combo("动画片段", &ClipIdx, ClipItems, 3))
+                {
+                    Node->SkelAnimClip = static_cast<ESkeletalAnimClip>(ClipIdx);
+                }
             }
             ImGui::SliderFloat("播放速度", &Node->SkelAnimSpeed, 0.0f, 4.0f);
             float Col[3] = { Node->SkelColor.X, Node->SkelColor.Y, Node->SkelColor.Z };

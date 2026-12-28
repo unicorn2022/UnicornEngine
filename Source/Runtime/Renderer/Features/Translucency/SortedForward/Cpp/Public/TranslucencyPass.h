@@ -37,7 +37,10 @@ private:
 
     FRenderPassDesc Desc;
     FRHIGraphicsPipelineStateRef TranslucentPSO;
+    FRHIGraphicsPipelineStateRef StaticMeshTranslucentPSO;
+    FRHISamplerRef LinearRepeatSampler;
     FShapeMesh ShapeMeshes[3]; // 0=CrystalSphere, 1=GlassPanel, 2=EnergyCube
     FRHIBufferRef ViewBuffers[GMaxFramesInFlight];
     FRHIBufferRef ObjectBuffers[GMaxFramesInFlight];
+    FRHIBufferRef AssetObjectBuffers[GMaxFramesInFlight];
 };

@@ -35,9 +35,19 @@ namespace
     {
         float LocalToWorld[16];         // 0..63
         float BaseColorAndOpacity[4];   // 64..79
-        float Params[4];                // 80..95: Roughness, IOR, EmissiveIntensity, Shape
+        float Params[4];                // 80..95: Roughness, IOR, EmissiveIntensity, Shape / Transmission
     };
     static_assert(sizeof(FTranslucentObjectGPU) == 96, "FTranslucentObjectGPU must be 96 bytes");
+
+    struct FTransmissiveAssetGPU
+    {
+        float LocalToWorld[16];         // 0..63
+        float BaseColorAndTrans[4];     // 64..79: rgb=BaseColor, w=TransmissionFactor
+        float AttenColorAndDist[4];     // 80..95: rgb=AttenuationColor, w=AttenuationDistance
+        float Params[4];                // 96..111: x=Roughness, y=IOR, z=ThicknessFactor, w=Metallic
+        uint32 TexIndices[4];           // 112..127: x=AlbedoIdx, y=ThickIdx, z=SamplerIdx, w=0
+    };
+    static_assert(sizeof(FTransmissiveAssetGPU) == 128, "FTransmissiveAssetGPU must be 128 bytes");
 
     struct FTranslucentPC
     {
@@ -208,6 +218,30 @@ bool FTranslucencyPass::Initialize(FDynamicRHI& RHI)
     PDesc.DebugName = "TranslucentPBRPSO";
     TranslucentPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f });
+
+    // Data-driven transmissive/volume asset permutation (matches 48B FStaticMeshVertex layout)
+    FShaderPermutationKey AssetPerm;
+    AssetPerm.SetBool("TRANSMISSIVE_ASSET", true);
+    const auto AVSOut = SCM.CompilePermutation({ "/Features/Translucency/SortedForward/TranslucentPBR.usf", "MainVS", EShaderFrequency::Vertex }, AssetPerm);
+    const auto APSOut = SCM.CompilePermutation({ "/Features/Translucency/SortedForward/TranslucentPBR.usf", "MainPS", EShaderFrequency::Pixel }, AssetPerm);
+    if (AVSOut.bSuccess && APSOut.bSuccess)
+    {
+        FVertexLayoutDesc AssetLayout;
+        AssetLayout.Stride = sizeof(FStaticMeshVertex);
+        AssetLayout.Elements = {
+            { 0, offsetof(FStaticMeshVertex, Position), EVertexElementType::Float3 },
+            { 1, offsetof(FStaticMeshVertex, Normal),   EVertexElementType::Float3 },
+            { 2, offsetof(FStaticMeshVertex, UV),       EVertexElementType::Float2 }
+        };
+        FRHIGraphicsPipelineDesc APDesc = PDesc;
+        APDesc.VertexShader = RHI.CreateShader(EShaderFrequency::Vertex, AVSOut.SpirvBytes, "MainVS", "TranslucentAsset_VS");
+        APDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel,  APSOut.SpirvBytes, "MainPS", "TranslucentAsset_PS");
+        APDesc.VertexLayout = AssetLayout;
+        APDesc.DebugName = "TranslucentAssetPBRPSO";
+        StaticMeshTranslucentPSO = RHI.CreateGraphicsPipelineState(APDesc);
+    }
+
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         ViewBuffers[i] = RHI.CreateBuffer({
@@ -220,15 +254,21 @@ bool FTranslucencyPass::Initialize(FDynamicRHI& RHI)
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("Translucent_Objects_") + std::to_string(i)
         });
+        AssetObjectBuffers[i] = RHI.CreateBuffer({
+            MaxTranslucentObjects * sizeof(FTransmissiveAssetGPU), sizeof(FTransmissiveAssetGPU),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("Translucent_Assets_") + std::to_string(i)
+        });
     }
 
-    return TranslucentPSO && CreateProceduralShapes(RHI) && ViewBuffers[0] && ObjectBuffers[0];
+    return TranslucentPSO && StaticMeshTranslucentPSO && LinearRepeatSampler && CreateProceduralShapes(RHI) && ViewBuffers[0] && ObjectBuffers[0] && AssetObjectBuffers[0];
 }
 
 void FTranslucencyPass::Shutdown()
 {
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
+        AssetObjectBuffers[i].reset();
         ObjectBuffers[i].reset();
         ViewBuffers[i].reset();
     }
@@ -238,6 +278,8 @@ void FTranslucencyPass::Shutdown()
         ShapeMeshes[i].IndexBuffer.reset();
         ShapeMeshes[i].IndexCount = 0;
     }
+    LinearRepeatSampler.reset();
+    StaticMeshTranslucentPSO.reset();
     TranslucentPSO.reset();
 }
 
@@ -249,7 +291,84 @@ void FTranslucencyPass::AddToRDG(
     const FSceneView& View,
     uint64 FrameIndex)
 {
-    if (!TranslucentPSO || !TargetHDR.IsValid() || Scene.TranslucentObjects.empty())
+    // Collect data-driven translucent/transmissive sections from visible Scene.Primitives
+    struct FAssetDrawItem
+    {
+        FRHIBufferRef VB;
+        FRHIBufferRef IB;
+        uint32 FirstIndex = 0;
+        uint32 IndexCount = 0;
+        float DistSq = 0.0f;
+        FTransmissiveAssetGPU GPUData{};
+    };
+    TArray<FAssetDrawItem> AssetDraws;
+    const uint32 SampIdx = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : 0u;
+
+    for (const auto& Proxy : Scene.Primitives)
+    {
+        if (!Proxy || !Proxy->bVisible || !Proxy->Mesh || !Proxy->Mesh->VertexBuffer || !Proxy->Mesh->IndexBuffer)
+        {
+            continue;
+        }
+        if (Proxy->Mesh->RenderData.LODs.empty()) continue;
+        const auto& LOD0 = Proxy->Mesh->RenderData.LODs[0];
+        const auto& Mats = Proxy->Mesh->RenderData.Materials;
+        const FVector Center = Proxy->LocalToWorld.TransformPosition(
+            Proxy->Mesh->RenderData.LocalBounds.bIsValid
+                ? (Proxy->Mesh->RenderData.LocalBounds.Min + Proxy->Mesh->RenderData.LocalBounds.Max) * 0.5f
+                : FVector::ZeroVector());
+        const float DistSq = (Center - View.CameraPosition).SizeSquared();
+
+        for (const auto& Sec : LOD0.Sections)
+        {
+            if (Sec.MaterialIndex >= Mats.size() || Sec.IndexCount == 0) continue;
+            const auto& M = Mats[Sec.MaterialIndex];
+            if (!M.IsTranslucent()) continue;
+
+            FAssetDrawItem Item;
+            Item.VB = Proxy->Mesh->VertexBuffer;
+            Item.IB = Proxy->Mesh->IndexBuffer;
+            Item.FirstIndex = Sec.FirstIndex;
+            Item.IndexCount = Sec.IndexCount;
+            Item.DistSq = DistSq;
+            std::memcpy(Item.GPUData.LocalToWorld, Proxy->LocalToWorld.Data(), 64);
+            Item.GPUData.BaseColorAndTrans[0] = M.BaseColor[0];
+            Item.GPUData.BaseColorAndTrans[1] = M.BaseColor[1];
+            Item.GPUData.BaseColorAndTrans[2] = M.BaseColor[2];
+            Item.GPUData.BaseColorAndTrans[3] = (M.TransmissionFactor > 0.01f) ? M.TransmissionFactor : (1.0f - M.BaseColor[3]);
+            Item.GPUData.AttenColorAndDist[0] = M.AttenuationColor[0];
+            Item.GPUData.AttenColorAndDist[1] = M.AttenuationColor[1];
+            Item.GPUData.AttenColorAndDist[2] = M.AttenuationColor[2];
+            Item.GPUData.AttenColorAndDist[3] = M.AttenuationDistance;
+            Item.GPUData.Params[0] = M.Roughness;
+            Item.GPUData.Params[1] = M.IOR;
+            Item.GPUData.Params[2] = M.ThicknessFactor;
+            Item.GPUData.Params[3] = M.Metallic;
+            uint32 AlbedoIdx = 0xFFFFu;
+            uint32 ThickIdx = 0xFFFFu;
+            if (Sec.MaterialIndex < Proxy->Mesh->MaterialAlbedoTextures.size() && Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex])
+            {
+                AlbedoIdx = Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex]->GetBindlessIndex();
+            }
+            if (Sec.MaterialIndex < Proxy->Mesh->MaterialThicknessTextures.size() && Proxy->Mesh->MaterialThicknessTextures[Sec.MaterialIndex])
+            {
+                ThickIdx = Proxy->Mesh->MaterialThicknessTextures[Sec.MaterialIndex]->GetBindlessIndex();
+            }
+            Item.GPUData.TexIndices[0] = AlbedoIdx;
+            Item.GPUData.TexIndices[1] = ThickIdx;
+            Item.GPUData.TexIndices[2] = SampIdx;
+            Item.GPUData.TexIndices[3] = 0u;
+            AssetDraws.push_back(std::move(Item));
+        }
+    }
+    std::stable_sort(AssetDraws.begin(), AssetDraws.end(),
+        [](const FAssetDrawItem& A, const FAssetDrawItem& B) { return A.DistSq > B.DistSq; });
+    if (AssetDraws.size() > MaxTranslucentObjects)
+    {
+        AssetDraws.resize(MaxTranslucentObjects);
+    }
+
+    if (!TranslucentPSO || !TargetHDR.IsValid() || (Scene.TranslucentObjects.empty() && AssetDraws.empty()))
     {
         return;
     }
@@ -319,8 +438,13 @@ void FTranslucencyPass::AddToRDG(
         Shapes[i] = std::min<uint32>(static_cast<uint32>(Obj.Shape), 2u);
     }
 
-    FRHIBufferRef ActiveViewBuf = ViewBuffers[Slot];
-    FRHIBufferRef ActiveObjBuf  = ObjectBuffers[Slot];
+    FRHIBufferRef ActiveViewBuf  = ViewBuffers[Slot];
+    FRHIBufferRef ActiveObjBuf   = ObjectBuffers[Slot];
+    FRHIBufferRef ActiveAssetBuf = AssetObjectBuffers[Slot];
+
+    TArray<FTransmissiveAssetGPU> PackedAssets;
+    PackedAssets.reserve(AssetDraws.size());
+    for (const auto& D : AssetDraws) PackedAssets.push_back(D.GPUData);
 
     TArray<FRDGTextureUsage> Writes = {
         { TargetHDR,  ERHIAccess::RTV },
@@ -328,12 +452,20 @@ void FTranslucencyPass::AddToRDG(
     };
 
     Builder.AddPass("TranslucencyPass", {}, Writes,
-        [this, TargetHDR, SceneDepth, ActiveViewBuf, ActiveObjBuf, V, PackedObj, Shapes, ObjCount, W, H](FRDGPassExecuteContext& Ctx)
+        [this, TargetHDR, SceneDepth, ActiveViewBuf, ActiveObjBuf, ActiveAssetBuf, V, PackedObj, Shapes, ObjCount,
+         AssetDraws = std::move(AssetDraws), PackedAssets = std::move(PackedAssets), W, H](FRDGPassExecuteContext& Ctx)
     {
         if (!ActiveViewBuf || !ActiveObjBuf || !TranslucentPSO) return;
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveViewBuf, &V, sizeof(V));
-        Cmd.UpdateBuffer(ActiveObjBuf, PackedObj.data(), static_cast<uint64>(ObjCount) * sizeof(FTranslucentObjectGPU));
+        if (ObjCount > 0)
+        {
+            Cmd.UpdateBuffer(ActiveObjBuf, PackedObj.data(), static_cast<uint64>(ObjCount) * sizeof(FTranslucentObjectGPU));
+        }
+        if (ActiveAssetBuf && !PackedAssets.empty())
+        {
+            Cmd.UpdateBuffer(ActiveAssetBuf, PackedAssets.data(), static_cast<uint64>(PackedAssets.size()) * sizeof(FTransmissiveAssetGPU));
+        }
 
         FRHIRenderingInfo Info;
         Info.RenderArea = { static_cast<int32>(W), static_cast<int32>(H) };
@@ -345,22 +477,46 @@ void FTranslucencyPass::AddToRDG(
         Cmd.BeginRendering(Info);
         Cmd.SetViewport(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H));
         Cmd.SetScissor(0, 0, W, H);
-        Cmd.SetGraphicsPipeline(TranslucentPSO);
 
-        for (uint32 i = 0; i < ObjCount; ++i)
+        // 1. Procedural translucent shapes (backward compatible)
+        if (ObjCount > 0)
         {
-            const auto& Mesh = ShapeMeshes[Shapes[i]];
-            if (!Mesh.VertexBuffer || !Mesh.IndexBuffer || Mesh.IndexCount == 0u) continue;
-            Cmd.BindVertexBuffer(Mesh.VertexBuffer, 0);
-            Cmd.BindIndexBuffer(Mesh.IndexBuffer, 0, true);
+            Cmd.SetGraphicsPipeline(TranslucentPSO);
+            for (uint32 i = 0; i < ObjCount; ++i)
+            {
+                const auto& Mesh = ShapeMeshes[Shapes[i]];
+                if (!Mesh.VertexBuffer || !Mesh.IndexBuffer || Mesh.IndexCount == 0u) continue;
+                Cmd.BindVertexBuffer(Mesh.VertexBuffer, 0);
+                Cmd.BindIndexBuffer(Mesh.IndexBuffer, 0, true);
 
-            FTranslucentPC PC{};
-            PC.ObjectIndex  = i;
-            PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
-            PC.ObjectBufIdx = ActiveObjBuf->GetBindlessIndex();
-            PC.Pad          = 0u;
-            Cmd.SetPushConstants(&PC, sizeof(PC));
-            Cmd.DrawIndexed(Mesh.IndexCount, 1u, 0u, 0, 0u);
+                FTranslucentPC PC{};
+                PC.ObjectIndex  = i;
+                PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
+                PC.ObjectBufIdx = ActiveObjBuf->GetBindlessIndex();
+                PC.Pad          = 0u;
+                Cmd.SetPushConstants(&PC, sizeof(PC));
+                Cmd.DrawIndexed(Mesh.IndexCount, 1u, 0u, 0, 0u);
+            }
+        }
+
+        // 2. Data-driven transmissive/volume asset meshes (e.g. DragonAttenuation.gltf)
+        if (StaticMeshTranslucentPSO && ActiveAssetBuf && !AssetDraws.empty())
+        {
+            Cmd.SetGraphicsPipeline(StaticMeshTranslucentPSO);
+            for (uint32 i = 0; i < static_cast<uint32>(AssetDraws.size()); ++i)
+            {
+                const auto& D = AssetDraws[i];
+                Cmd.BindVertexBuffer(D.VB, 0);
+                Cmd.BindIndexBuffer(D.IB, 0, true);
+
+                FTranslucentPC PC{};
+                PC.ObjectIndex  = i;
+                PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
+                PC.ObjectBufIdx = ActiveAssetBuf->GetBindlessIndex();
+                PC.Pad          = 1u;
+                Cmd.SetPushConstants(&PC, sizeof(PC));
+                Cmd.DrawIndexed(D.IndexCount, 1u, D.FirstIndex, 0, 0u);
+            }
         }
         Cmd.EndRendering();
     });

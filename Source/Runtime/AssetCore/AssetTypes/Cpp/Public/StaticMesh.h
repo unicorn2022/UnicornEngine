@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Math/UnicornMath.h"
 #include "RHIResources.h"
+#include "SkeletonAsset.h"
 
 struct FStaticMeshVertex
 {
@@ -48,6 +49,21 @@ struct FStaticMeshLOD
     TArray<uint32> MeshletDrawIndices; // Flat vertex indices ordered by meshlet for indirect draw & Resolve
 };
 
+enum class EShadingModelID : uint8
+{
+    DefaultLit = 0,
+    ClearCoat  = 1,
+    Subsurface = 2,
+    Unlit      = 3
+};
+
+enum class EMaterialBlendMode : uint8
+{
+    Opaque      = 0,
+    Masked      = 1,
+    Translucent = 2
+};
+
 struct FMaterialAssetData
 {
     FString Name = "DefaultMaterial";
@@ -59,8 +75,26 @@ struct FMaterialAssetData
     FString OpacityTexturePath;
     FString MetallicRoughnessTexturePath;
     FString EmissiveTexturePath;
+    FString TransmissionTexturePath;
+    FString ThicknessTexturePath;
     bool bAlphaMasked = false;
     float AlphaCutoff = 0.5f;
+
+    // Extended glTF PBR shading model & volume/transmission properties (M11)
+    EShadingModelID ShadingModel = EShadingModelID::DefaultLit;
+    EMaterialBlendMode BlendMode = EMaterialBlendMode::Opaque;
+    float TransmissionFactor = 0.0f;
+    float IOR = 1.5f;
+    float ThicknessFactor = 0.0f;
+    float AttenuationDistance = 1.0f;
+    float AttenuationColor[3]{ 1.0f, 1.0f, 1.0f };
+    float ClearCoatFactor = 0.0f;
+    float ClearCoatRoughness = 0.1f;
+
+    bool IsTranslucent() const
+    {
+        return BlendMode == EMaterialBlendMode::Translucent || TransmissionFactor > 0.01f;
+    }
 };
 
 struct FStaticMeshRenderData
@@ -68,6 +102,7 @@ struct FStaticMeshRenderData
     TArray<FStaticMeshLOD> LODs;
     TArray<FMaterialAssetData> Materials;
     FBox LocalBounds;
+    FSkeletonData Skeleton;
 };
 
 class UStaticMesh
@@ -83,11 +118,13 @@ public:
     TArray<FRHITextureRef> MaterialAlbedoTextures;
     TArray<FRHITextureRef> MaterialMetallicRoughnessTextures;
     TArray<FRHITextureRef> MaterialEmissiveTextures;
+    TArray<FRHITextureRef> MaterialThicknessTextures;
 
     // CPU pre-decoded texture cache (populated by background workers before GPU upload)
     TMap<FString, TSharedPtr<class UTexture2D>> PredecodedTextures;
 
     bool IsValid() const { return !RenderData.LODs.empty() && !RenderData.LODs[0].Vertices.empty(); }
+    bool HasSkeleton() const { return RenderData.Skeleton.IsValid(); }
     void DecodeTexturesCPU(struct FSceneImportProgress* Progress = nullptr);
     void BeginGPUUpload(class FDynamicRHI& RHI, struct FSceneImportProgress* Progress = nullptr);
     bool StepGPUUpload(class FDynamicRHI& RHI, double BudgetMs, struct FSceneImportProgress* Progress = nullptr);

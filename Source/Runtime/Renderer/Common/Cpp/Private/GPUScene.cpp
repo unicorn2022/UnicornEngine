@@ -87,7 +87,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                     GM.Flags = (SrcMats[i].bAlphaMasked ? 1u : 0u) | (CutoffU16 << 16u);
                     GM.Metallic = SrcMats[i].Metallic;
                     GM.Roughness = SrcMats[i].Roughness;
-                    GM.ShadingModelId = 1.0f / 255.0f;
+                    GM.ShadingModelId = static_cast<float>(static_cast<uint32>(SrcMats[i].ShadingModel)) / 255.0f;
                     uint32 AlbedoIdx = 0xFFFFu;
                     uint32 MRIdx = 0xFFFFu;
                     if (i < Mesh->MaterialAlbedoTextures.size() && Mesh->MaterialAlbedoTextures[i])
@@ -112,10 +112,16 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 }
             }
 
-            // 3. Append model meshlet descriptors with global pool offsets
+            // 3. Append opaque/masked model meshlet descriptors with global pool offsets
+            // Translucent/transmissive materials are routed to FTranslucencyPass.
             Meshlets.reserve(Meshlets.size() + LOD0.Meshlets.size());
             for (const auto& ML : LOD0.Meshlets)
             {
+                const uint32 LocalMatIdx = (ML.MaterialIndex < MatCount) ? ML.MaterialIndex : 0u;
+                if (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].IsTranslucent())
+                {
+                    continue;
+                }
                 FGPUMeshlet GML;
                 std::memcpy(GML.BoundsCenter, ML.BoundsCenter, sizeof(GML.BoundsCenter));
                 GML.BoundsRadius = ML.BoundsRadius;
@@ -125,10 +131,11 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 GML.FirstDrawIndex = BaseDrawIndex + ML.FirstDrawIndex;
                 GML.VertexCount = ML.VertexCount;
                 GML.TriangleCount = ML.TriangleCount;
-                GML.MaterialIndex = Range.MaterialBase + (ML.MaterialIndex < MatCount ? ML.MaterialIndex : 0u);
+                GML.MaterialIndex = Range.MaterialBase + LocalMatIdx;
                 GML.Pad = 0;
                 Meshlets.push_back(GML);
             }
+            Range.MeshletCount = static_cast<uint32>(Meshlets.size()) - Range.MeshletOffset;
 
             ModelCache.emplace(Mesh, Range);
         }

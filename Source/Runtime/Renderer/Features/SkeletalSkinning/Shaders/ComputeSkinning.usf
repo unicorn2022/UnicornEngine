@@ -10,7 +10,7 @@ struct FComputeSkinningPC
     uint BoneBufIdx;
     uint VertsPerChar;
     uint InstanceCount;
-    uint Pad0;
+    uint MaxBonesPerInstance;
     uint Pad1;
     uint Pad2;
 };
@@ -55,7 +55,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint4  BIdx = RestVB.Load4(RestOff + 32u);
     float4 BWgt = asfloat(RestVB.Load4(RestOff + 48u));
 
-    uint BoneBaseOff = InstanceIdx * 8u * 64u;
+    uint BoneBaseOff = InstanceIdx * max(PC.MaxBonesPerInstance, 1u) * 64u;
     float3 SkPos  = float3(0.0, 0.0, 0.0);
     float3 SkNorm = float3(0.0, 0.0, 0.0);
 

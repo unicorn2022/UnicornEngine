@@ -3,6 +3,7 @@
 #include "RDGBuilder.h"
 #include "RDGBlackboard.h"
 #include "RenderPass.h"
+#include "ShaderCompiler.h"
 
 int main()
 {
@@ -258,6 +259,21 @@ int main()
         check(Snap.Passes[2].ReadResources.size() == 1 && Snap.Passes[2].ReadResources[0] == "TexA");
         check(Snap.Passes[2].WriteResources.size() == 1 && Snap.Passes[2].WriteResources[0] == "TexB");
         UNICORN_LOG(LogRDG, Display, "[PASS] FRDGBuilder::CaptureCompiledGraph() 实时 DAG 快照测试");
+    }
+
+    // 8. Test FShaderPermutationKey hash uniqueness and define generation
+    {
+        FShaderPermutationKey K1, K2, K3;
+        K1.SetBool("TRANSMISSIVE_ASSET", true);
+        K1.SetValue("SHADING_MODEL", 1);
+        K2.SetValue("SHADING_MODEL", 1);
+        K2.SetBool("TRANSMISSIVE_ASSET", true);
+        K3.SetBool("TRANSMISSIVE_ASSET", false);
+        K3.SetValue("SHADING_MODEL", 1);
+        check(K1.GetHash() == K2.GetHash());
+        check(K1.GetHash() != K3.GetHash());
+        check(K1.ToDefines().size() == 2);
+        UNICORN_LOG(LogRDG, Display, "[PASS] FShaderPermutationKey 变体哈希与宏定义测试");
     }
 
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");

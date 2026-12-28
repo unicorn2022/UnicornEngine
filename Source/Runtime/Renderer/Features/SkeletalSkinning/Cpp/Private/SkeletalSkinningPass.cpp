@@ -30,7 +30,8 @@ namespace
         uint32 BoneBufIdx;
         uint32 VertsPerChar;
         uint32 InstanceCount;
-        uint32 Pad[3];
+        uint32 MaxBonesPerInstance;
+        uint32 Pad[2];
     };
 
     struct FSkeletalDrawPC
@@ -147,7 +148,7 @@ FPassMemoryFootprint FSkeletalSkinningPass::GetMemoryFootprint(const FIntPoint& 
 
 bool FSkeletalSkinningPass::BuildProceduralCharacter(FDynamicRHI& RHI)
 {
-    for (uint32 i = 0; i < MaxBones; ++i)
+    for (uint32 i = 0; i < 8; ++i)
     {
         InvBindPose[i] = FMatrix::Identity();
     }
@@ -248,7 +249,7 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         BoneBuffers[i] = RHI.CreateBuffer({
-            MaxInstances * MaxBones * 64ull, 64,
+            MaxInstances * 8ull * 64ull, 64,
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("Skeletal_Bones_") + std::to_string(i)
         });
@@ -265,6 +266,8 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
 
 void FSkeletalSkinningPass::Shutdown()
 {
+    AssetCaches.clear();
+    LastShadowDrawItems.clear();
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         DrawMatrixBuffers[i].reset();
@@ -278,27 +281,166 @@ void FSkeletalSkinningPass::Shutdown()
     bSkinnedBufInitialized = false;
 }
 
+FSkeletalSkinningPass::FAssetSkinCache* FSkeletalSkinningPass::GetOrCreateAssetCache(FDynamicRHI& RHI, const UStaticMesh* Mesh)
+{
+    if (!Mesh || !Mesh->HasSkeleton() || Mesh->RenderData.LODs.empty())
+    {
+        return nullptr;
+    }
+    auto It = AssetCaches.find(Mesh);
+    if (It != AssetCaches.end())
+    {
+        return &It->second;
+    }
+
+    const auto& LOD0 = Mesh->RenderData.LODs[0];
+    const auto& Skel = Mesh->RenderData.Skeleton;
+    if (LOD0.Vertices.empty() || LOD0.Indices.empty() || Skel.VertexInfluences.size() != LOD0.Vertices.size())
+    {
+        return nullptr;
+    }
+
+    TArray<FSkinnedRestVertex> RestVerts(LOD0.Vertices.size());
+    for (size_t i = 0; i < LOD0.Vertices.size(); ++i)
+    {
+        const auto& V = LOD0.Vertices[i];
+        const auto& Inf = Skel.VertexInfluences[i];
+        RestVerts[i].Pos[0] = V.Position[0];
+        RestVerts[i].Pos[1] = V.Position[1];
+        RestVerts[i].Pos[2] = V.Position[2];
+        RestVerts[i].Pos[3] = 1.0f;
+        RestVerts[i].Normal[0] = V.Normal[0];
+        RestVerts[i].Normal[1] = V.Normal[1];
+        RestVerts[i].Normal[2] = V.Normal[2];
+        RestVerts[i].Normal[3] = V.UV[0];
+        for (int k = 0; k < 4; ++k)
+        {
+            RestVerts[i].BoneIndices[k] = Inf.BoneIndices[k];
+            RestVerts[i].BoneWeights[k] = Inf.BoneWeights[k];
+        }
+    }
+
+    FAssetSkinCache Cache;
+    Cache.VertexCount = static_cast<uint32>(LOD0.Vertices.size());
+    Cache.IndexCount = static_cast<uint32>(LOD0.Indices.size());
+    Cache.BoneCount = std::min<uint32>(Skel.GetBoneCount(), MaxBones);
+    Cache.RestVertexBuffer = RHI.CreateBuffer({
+        static_cast<uint64>(RestVerts.size() * sizeof(FSkinnedRestVertex)), sizeof(FSkinnedRestVertex),
+        EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+        Mesh->Name + "_SkelRestVB"
+    }, RestVerts.data());
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        Cache.SkinnedVertexBuffers[i] = RHI.CreateBuffer({
+            static_cast<uint64>(Cache.VertexCount) * sizeof(FSkinnedOutVertex), sizeof(FSkinnedOutVertex),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::VertexBuffer,
+            Mesh->Name + "_SkelOutVB_" + std::to_string(i)
+        });
+    }
+    Cache.IndexBuffer = RHI.CreateBuffer({
+        static_cast<uint64>(LOD0.Indices.size() * sizeof(uint32)), sizeof(uint32),
+        EBufferUsageFlags::IndexBuffer | EBufferUsageFlags::CpuVisible,
+        Mesh->Name + "_SkelIB"
+    }, LOD0.Indices.data());
+    for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+    {
+        Cache.BoneBuffers[i] = RHI.CreateBuffer({
+            static_cast<uint64>(MaxBones) * sizeof(FMatrix), sizeof(FMatrix),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            Mesh->Name + "_SkelBones_" + std::to_string(i)
+        });
+    }
+    if (!Cache.RestVertexBuffer || !Cache.SkinnedVertexBuffers[0] || !Cache.SkinnedVertexBuffers[1] || !Cache.IndexBuffer)
+    {
+        return nullptr;
+    }
+
+    auto [InsIt, bOk] = AssetCaches.emplace(Mesh, std::move(Cache));
+    return bOk ? &InsIt->second : nullptr;
+}
+
 void FSkeletalSkinningPass::AddSkinningComputeToRDG(
     FRDGBuilder& Builder,
     const FScene& Scene,
     const FSceneView& View,
     uint64 FrameIndex)
 {
-    if (!SkinningPSO || !SkinnedVertexBuffer || Scene.SkeletalMeshes.empty())
+    LastShadowDrawItems.clear();
+    if (!SkinningPSO || !GDynamicRHI || Scene.SkeletalMeshes.empty())
     {
         return;
     }
 
-    const uint32 InstanceCount = static_cast<uint32>(std::min<size_t>(Scene.SkeletalMeshes.size(), MaxInstances));
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+
+    // 1. Data-driven asset skeletal meshes (Assimp bones + keyframe animations, up to 128 bones)
+    for (const auto& Sk : Scene.SkeletalMeshes)
+    {
+        if (!Sk.Mesh || !Sk.Mesh->HasSkeleton()) continue;
+        FAssetSkinCache* Cache = GetOrCreateAssetCache(*GDynamicRHI, Sk.Mesh.get());
+        if (!Cache) continue;
+
+        const uint32 CurrBufIdx = Cache->PingPongIdx;
+        const bool bFirst = !Cache->bHasPrevFrame;
+        Cache->PingPongIdx = 1u - Cache->PingPongIdx;
+        Cache->bHasPrevFrame = true;
+
+        TArray<FMatrix> SkinMats;
+        Sk.Mesh->RenderData.Skeleton.EvaluatePose(Sk.ClipIndex, View.TimeSeconds * Sk.AnimSpeed, SkinMats);
+        if (SkinMats.size() > MaxBones) SkinMats.resize(MaxBones);
+
+        FRHIBufferRef ActiveBoneBuf = Cache->BoneBuffers[Slot];
+        FRHIBufferRef RestVB = Cache->RestVertexBuffer;
+        FRHIBufferRef OutVB = Cache->SkinnedVertexBuffers[CurrBufIdx];
+        const uint32 VertCount = Cache->VertexCount;
+        const uint32 BoneCount = static_cast<uint32>(SkinMats.size());
+
+        LastShadowDrawItems.push_back({ OutVB, Cache->IndexBuffer, Cache->IndexCount, 0u, 0u, Sk.LocalToWorld });
+
+        Builder.AddPass("Skeletal_AssetSkinning", {}, {},
+            [this, ActiveBoneBuf, RestVB, OutVB, SkinMats = std::move(SkinMats), VertCount, BoneCount, bFirst](FRDGPassExecuteContext& Ctx)
+        {
+            if (!ActiveBoneBuf || !RestVB || !OutVB || BoneCount == 0u) return;
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.UpdateBuffer(ActiveBoneBuf, SkinMats.data(), static_cast<uint64>(SkinMats.size() * sizeof(FMatrix)));
+            Cmd.TransitionBuffer(OutVB, bFirst ? ERHIAccess::Unknown : ERHIAccess::VertexBuffer, ERHIAccess::UAVCompute);
+            Cmd.SetComputePipeline(SkinningPSO);
+            FComputeSkinningPC PC{};
+            PC.RestVBBufIdx        = RestVB->GetBindlessIndex();
+            PC.SkinnedVBBufIdx     = OutVB->GetBindlessIndex();
+            PC.BoneBufIdx          = ActiveBoneBuf->GetBindlessIndex();
+            PC.VertsPerChar        = VertCount;
+            PC.InstanceCount       = 1u;
+            PC.MaxBonesPerInstance = MaxBones;
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch((VertCount + 63u) / 64u, 1u, 1u);
+            Cmd.TransitionBuffer(OutVB, ERHIAccess::UAVCompute, ERHIAccess::VertexBuffer);
+        }, /*bNeverCull=*/true);
+    }
+
+    // 2. Procedural fallback characters (for scenes without an imported skeletal mesh asset)
+    TArray<FSkeletalMeshData> ProcMeshes;
+    for (const auto& Sk : Scene.SkeletalMeshes)
+    {
+        if (!Sk.Mesh || !Sk.Mesh->HasSkeleton())
+        {
+            ProcMeshes.push_back(Sk);
+        }
+    }
+    if (ProcMeshes.empty() || !SkinnedVertexBuffer)
+    {
+        return;
+    }
+
+    const uint32 InstanceCount = static_cast<uint32>(std::min<size_t>(ProcMeshes.size(), MaxInstances));
     FRHIBufferRef ActiveBoneBuf = BoneBuffers[Slot];
     const bool bFirstInit = !bSkinnedBufInitialized;
     bSkinnedBufInitialized = true;
 
-    TArray<FMatrix> PackedBones(InstanceCount * MaxBones, FMatrix::Identity());
+    TArray<FMatrix> PackedBones(InstanceCount * 8u, FMatrix::Identity());
     for (uint32 i = 0; i < InstanceCount; ++i)
     {
-        const auto& Sk = Scene.SkeletalMeshes[i];
+        const auto& Sk = ProcMeshes[i];
         const float T = View.TimeSeconds * Sk.AnimSpeed;
 
         float PelvisBob = 0.0f;
@@ -341,13 +483,19 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         const FMatrix M4 = M1 * FMatrix::Translation(GBindJointPos[4] - GBindJointPos[1]) * RotY(RArmPitch) * RotX(RArmRoll);
         const FMatrix M5 = M0 * FMatrix::Translation(GBindJointPos[5] - GBindJointPos[0]) * RotY(LegPitch);
 
-        const uint32 Base = i * MaxBones;
+        const uint32 Base = i * 8u;
         PackedBones[Base + 0] = M0 * InvBindPose[0];
         PackedBones[Base + 1] = M1 * InvBindPose[1];
         PackedBones[Base + 2] = M2 * InvBindPose[2];
         PackedBones[Base + 3] = M3 * InvBindPose[3];
         PackedBones[Base + 4] = M4 * InvBindPose[4];
         PackedBones[Base + 5] = M5 * InvBindPose[5];
+
+        LastShadowDrawItems.push_back({
+            SkinnedVertexBuffer, IndexBuffer, IndicesPerChar, 0u,
+            static_cast<uint64>(i) * VertsPerChar * sizeof(FSkinnedOutVertex),
+            Sk.LocalToWorld
+        });
     }
 
     const uint32 TotalVerts = VertsPerChar * InstanceCount;
@@ -361,11 +509,12 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         Cmd.SetComputePipeline(SkinningPSO);
 
         FComputeSkinningPC PC{};
-        PC.RestVBBufIdx    = RestVertexBuffer->GetBindlessIndex();
-        PC.SkinnedVBBufIdx = SkinnedVertexBuffer->GetBindlessIndex();
-        PC.BoneBufIdx      = ActiveBoneBuf->GetBindlessIndex();
-        PC.VertsPerChar    = VertsPerChar;
-        PC.InstanceCount   = InstanceCount;
+        PC.RestVBBufIdx        = RestVertexBuffer->GetBindlessIndex();
+        PC.SkinnedVBBufIdx     = SkinnedVertexBuffer->GetBindlessIndex();
+        PC.BoneBufIdx          = ActiveBoneBuf->GetBindlessIndex();
+        PC.VertsPerChar        = VertsPerChar;
+        PC.InstanceCount       = InstanceCount;
+        PC.MaxBonesPerInstance = 8u;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch((TotalVerts + 63u) / 64u, 1u, 1u);
         Cmd.TransitionBuffer(SkinnedVertexBuffer, ERHIAccess::UAVCompute, ERHIAccess::VertexBuffer);
@@ -441,11 +590,36 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
         Cmd.BindIndexBuffer(IndexBuffer, 0, true);
 
         const uint32 DrawBufIdx = ActiveMatBuf ? ActiveMatBuf->GetBindlessIndex() : 0u;
+        uint32 ProcDrawIdx = 0u;
         for (uint32 i = 0; i < InstanceCount; ++i)
         {
             const auto& Sk = Instances[i];
-            const uint64 VBOffset = static_cast<uint64>(i) * VertsPerChar * sizeof(FSkinnedOutVertex);
+            if (Sk.Mesh && Sk.Mesh->HasSkeleton())
+            {
+                auto CIt = AssetCaches.find(Sk.Mesh.get());
+                if (CIt == AssetCaches.end()) continue;
+                const auto& Cache = CIt->second;
+                const uint32 CurrBufIdx = 1u - Cache.PingPongIdx;
+                Cmd.BindVertexBuffer(Cache.SkinnedVertexBuffers[CurrBufIdx], 0);
+                Cmd.BindIndexBuffer(Cache.IndexBuffer, 0, true);
+
+                const FMatrix MVP = View.ViewProjMatrix * Sk.LocalToWorld;
+                FSkeletalDrawPC PC{};
+                std::memcpy(PC.MVP, MVP.Data(), sizeof(PC.MVP));
+                PC.NormalRow0[0] = Sk.LocalToWorld.M[0][0]; PC.NormalRow0[1] = Sk.LocalToWorld.M[1][0]; PC.NormalRow0[2] = Sk.LocalToWorld.M[2][0]; PC.NormalRow0[3] = Sk.Metallic;
+                PC.NormalRow1[0] = Sk.LocalToWorld.M[0][1]; PC.NormalRow1[1] = Sk.LocalToWorld.M[1][1]; PC.NormalRow1[2] = Sk.LocalToWorld.M[2][1]; PC.NormalRow1[3] = Sk.Roughness;
+                PC.NormalRow2[0] = Sk.LocalToWorld.M[0][2]; PC.NormalRow2[1] = Sk.LocalToWorld.M[1][2]; PC.NormalRow2[2] = Sk.LocalToWorld.M[2][2];
+                const uint32 PackedDraw = (DrawBufIdx << 16u) | (i & 0xFFFFu);
+                std::memcpy(&PC.NormalRow2[3], &PackedDraw, sizeof(uint32));
+                PC.BaseColor[0]  = Sk.BaseColor.X; PC.BaseColor[1] = Sk.BaseColor.Y; PC.BaseColor[2] = Sk.BaseColor.Z; PC.BaseColor[3] = 1.0f;
+                Cmd.SetPushConstants(&PC, sizeof(PC));
+                Cmd.DrawIndexed(Cache.IndexCount, 1u, 0u, 0, 0u);
+                continue;
+            }
+
+            const uint64 VBOffset = static_cast<uint64>(ProcDrawIdx++) * VertsPerChar * sizeof(FSkinnedOutVertex);
             Cmd.BindVertexBuffer(SkinnedVertexBuffer, VBOffset);
+            Cmd.BindIndexBuffer(IndexBuffer, 0, true);
 
             const FMatrix MVP = View.ViewProjMatrix * Sk.LocalToWorld;
             FSkeletalDrawPC PC{};

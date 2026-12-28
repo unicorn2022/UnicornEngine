@@ -1,4 +1,5 @@
 #include "CascadedShadowPass.h"
+#include "SkeletalSkinningPass.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
 
@@ -211,7 +212,12 @@ void FCascadedShadowPass::Shutdown()
     LinearWrapSampler.reset();
 }
 
-FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FScene& Scene, const FSceneView& View, uint64 FrameIndex)
+FCascadedShadowData FCascadedShadowPass::AddToRDG(
+    FRDGBuilder& Builder,
+    const FScene& Scene,
+    const FSceneView& View,
+    uint64 FrameIndex,
+    const TArray<FSkinnedShadowDrawItem>* SkinnedShadowItems)
 {
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FrameSlot = Slot;
@@ -293,9 +299,15 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
         Writes.push_back({ LocalAtlasHandle, ERHIAccess::DSVWrite });
     }
 
+    TArray<FSkinnedShadowDrawItem> SkinnedCopy;
+    if (SkinnedShadowItems)
+    {
+        SkinnedCopy = *SkinnedShadowItems;
+    }
+
     Builder.AddPass("CascadedShadowPass", {}, Writes,
         [this, AtlasHandle, LocalAtlasHandle, ActiveShadowBuf, CascadeVPs, Splits, CascadeTexelWorld, CascadeDepthRange, SunToLight, bDirShadow,
-         LocalShadowCount, LocalFaceVPs = std::move(LocalFaceVPs), &Scene, QuadrantRes](FRDGPassExecuteContext& Ctx)
+         LocalShadowCount, LocalFaceVPs = std::move(LocalFaceVPs), SkinnedCopy = std::move(SkinnedCopy), &Scene, QuadrantRes](FRDGPassExecuteContext& Ctx)
     {
         if (!DepthPSO || !ActiveShadowBuf) return;
         auto AtlasTex = Ctx.GetTexture(AtlasHandle);
@@ -409,6 +421,21 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(FRDGBuilder& Builder, const FS
                     for (const auto& Proxy : Scene.Primitives)
                     {
                         DrawShadowProxy(CascadeVPs[c], Proxy.get());
+                    }
+                    for (const auto& Sk : SkinnedCopy)
+                    {
+                        if (!Sk.VertexBuffer || !Sk.IndexBuffer || Sk.IndexCount == 0) continue;
+                        Cmd.BindVertexBuffer(Sk.VertexBuffer, Sk.VertexBufferOffset);
+                        Cmd.BindIndexBuffer(Sk.IndexBuffer, 0, true);
+                        const FMatrix LightMVP = CascadeVPs[c] * Sk.LocalToWorld;
+                        FCSMDepthPC PC{};
+                        std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
+                        PC.AlbedoTexIdx = 0xFFFFu;
+                        PC.SamplerIdx   = LinearWrapSampler ? LinearWrapSampler->GetBindlessIndex() : 0u;
+                        PC.AlphaCutoff  = 0.5f;
+                        PC.Flags        = 0u;
+                        Cmd.SetPushConstants(&PC, sizeof(PC));
+                        Cmd.DrawIndexed(Sk.IndexCount, 1u, Sk.FirstIndex);
                     }
                 }
             }

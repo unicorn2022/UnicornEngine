@@ -34,6 +34,57 @@ struct FShaderReflectionData
     uint32 ThreadGroupSizeZ = 0;
 };
 
+struct FShaderPermutationKey
+{
+    TMap<FString, uint32> Values;
+
+    void SetValue(FStringView Name, uint32 Val)
+    {
+        Values[FString(Name)] = Val;
+    }
+
+    void SetBool(FStringView Name, bool bEnabled)
+    {
+        SetValue(Name, bEnabled ? 1u : 0u);
+    }
+
+    uint64 GetHash() const
+    {
+        TArray<std::pair<FString, uint32>> Sorted(Values.begin(), Values.end());
+        std::sort(Sorted.begin(), Sorted.end(), [](const auto& A, const auto& B) {
+            return A.first < B.first;
+        });
+        uint64 H = 14695981039346656037ull;
+        auto Mix = [&H](const void* Data, size_t Len) {
+            const uint8* B = static_cast<const uint8*>(Data);
+            for (size_t i = 0; i < Len; ++i)
+            {
+                H ^= static_cast<uint64>(B[i]);
+                H *= 1099511628211ull;
+            }
+        };
+        for (const auto& [K, V] : Sorted)
+        {
+            Mix(K.data(), K.size());
+            const char Eq = '=';
+            Mix(&Eq, 1);
+            Mix(&V, sizeof(V));
+        }
+        return H;
+    }
+
+    TArray<FShaderDefine> ToDefines() const
+    {
+        TArray<FShaderDefine> Out;
+        Out.reserve(Values.size());
+        for (const auto& [K, V] : Values)
+        {
+            Out.push_back({ K, std::to_string(V) });
+        }
+        return Out;
+    }
+};
+
 struct FShaderCompileRequest
 {
     FString VirtualPath;                // e.g. "/RenderCore/Common/M1TestCube.usf"
@@ -73,6 +124,7 @@ public:
     TArray<FString> GetAllPhysicalShaderDirs() const;
 
     FShaderCompileOutput CompileShader(const FShaderCompileRequest& Request);
+    FShaderCompileOutput CompilePermutation(const FShaderCompileRequest& BaseRequest, const FShaderPermutationKey& Key);
 
 private:
     FShaderCompilerManager();
@@ -83,4 +135,6 @@ private:
     TUniquePtr<IShaderCompiler> DxcCompiler;
     TUniquePtr<IShaderCompiler> SlangCompiler;
     mutable std::shared_mutex MappingMutex;
+    mutable std::mutex PermutationCacheMutex;
+    TMap<FString, FShaderCompileOutput> PermutationCache;
 };

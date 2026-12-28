@@ -22,6 +22,8 @@ private:
     bool BuildProceduralFoliage(class FDynamicRHI& RHI);
 
     FRHIGraphicsPipelineStateRef GBufferPSO;
+    FRHIGraphicsPipelineStateRef AssetInstancedPSO;
+    FRHISamplerRef LinearRepeatSampler;
     FRHIBufferRef VertexBuffer;
     FRHIBufferRef IndexBuffer;
     FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];

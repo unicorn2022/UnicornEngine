@@ -319,7 +319,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         if (Ctx.ImplTypeName == "CascadedShadowPass")
         {
             auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
-            State.ShadowData = CascadedShadowPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            State.ShadowData = CascadedShadowPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex, &SkeletalSkinningPass.GetShadowDrawItems());
             State.bHasShadow = true;
             Ctx.Blackboard.SetTexture("ShadowAtlas", State.ShadowData.ShadowAtlas);
             Ctx.Blackboard.PublishPin("ShadowAtlas", State.ShadowData.ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));

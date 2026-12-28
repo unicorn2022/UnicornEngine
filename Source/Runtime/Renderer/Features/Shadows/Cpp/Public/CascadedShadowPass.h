@@ -33,7 +33,12 @@ public:
     bool Initialize(class FDynamicRHI& RHI);
     void Shutdown();
 
-    FCascadedShadowData AddToRDG(FRDGBuilder& Builder, const FScene& Scene, const FSceneView& View, uint64 FrameIndex = 0);
+    FCascadedShadowData AddToRDG(
+        FRDGBuilder& Builder,
+        const FScene& Scene,
+        const FSceneView& View,
+        uint64 FrameIndex = 0,
+        const TArray<struct FSkinnedShadowDrawItem>* SkinnedShadowItems = nullptr);
 
 private:
     FRenderPassDesc Desc;

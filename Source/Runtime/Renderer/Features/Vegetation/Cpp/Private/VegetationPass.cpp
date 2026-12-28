@@ -123,6 +123,30 @@ bool FVegetationPass::Initialize(FDynamicRHI& RHI)
     PDesc.DebugName = "VegetationGBufferPSO";
     GBufferPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f });
+
+    // Data-driven foliage GPU Instancing permutation (matches 48B FStaticMeshVertex)
+    FShaderPermutationKey FolPerm;
+    FolPerm.SetBool("FOLIAGE_ASSET", true);
+    const auto AVSOut = SCM.CompilePermutation({ "/Features/Vegetation/VegetationGBuffer.usf", "MainVS", EShaderFrequency::Vertex }, FolPerm);
+    const auto APSOut = SCM.CompilePermutation({ "/Features/Vegetation/VegetationGBuffer.usf", "MainPS", EShaderFrequency::Pixel }, FolPerm);
+    if (AVSOut.bSuccess && APSOut.bSuccess)
+    {
+        FVertexLayoutDesc AssetLayout;
+        AssetLayout.Stride = sizeof(FStaticMeshVertex);
+        AssetLayout.Elements = {
+            { 0, offsetof(FStaticMeshVertex, Position), EVertexElementType::Float3 },
+            { 1, offsetof(FStaticMeshVertex, Normal),   EVertexElementType::Float3 },
+            { 2, offsetof(FStaticMeshVertex, UV),       EVertexElementType::Float2 }
+        };
+        FRHIGraphicsPipelineDesc APDesc = PDesc;
+        APDesc.VertexShader = RHI.CreateShader(EShaderFrequency::Vertex, AVSOut.SpirvBytes, "MainVS", "VegetationAsset_VS");
+        APDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel,  APSOut.SpirvBytes, "MainPS", "VegetationAsset_PS");
+        APDesc.VertexLayout = AssetLayout;
+        APDesc.DebugName = "VegetationAssetInstancedPSO";
+        AssetInstancedPSO = RHI.CreateGraphicsPipelineState(APDesc);
+    }
+
     struct FVegetationDrawMatricesGPU
     {
         float CurrMVPUnjit[16];
@@ -141,7 +165,7 @@ bool FVegetationPass::Initialize(FDynamicRHI& RHI)
         });
     }
 
-    return GBufferPSO && BuildProceduralFoliage(RHI) && DrawMatrixBuffers[0];
+    return GBufferPSO && AssetInstancedPSO && LinearRepeatSampler && BuildProceduralFoliage(RHI) && DrawMatrixBuffers[0];
 }
 
 void FVegetationPass::Shutdown()
@@ -152,6 +176,8 @@ void FVegetationPass::Shutdown()
     }
     IndexBuffer.reset();
     VertexBuffer.reset();
+    LinearRepeatSampler.reset();
+    AssetInstancedPSO.reset();
     GBufferPSO.reset();
     IndexCount = 0;
 }
@@ -163,15 +189,42 @@ void FVegetationPass::AddToRDG(
     const FSceneView& View,
     uint64 FrameIndex)
 {
-    if (!GBufferPSO || !VertexBuffer || !IndexBuffer || Scene.VegetationClusters.empty())
+    // Collect asset foliage instances from Scene.VegetationClusters (with Mesh) and Scene.Primitives (bIsFoliage)
+    TMap<const UStaticMesh*, TArray<FVegetationClusterData>> AssetBatches;
+    TArray<FVegetationClusterData> ProcClusters;
+    for (const auto& V : Scene.VegetationClusters)
+    {
+        if (V.Mesh && V.Mesh->VertexBuffer && V.Mesh->IndexBuffer && !V.Mesh->RenderData.LODs.empty())
+        {
+            AssetBatches[V.Mesh.get()].push_back(V);
+        }
+        else
+        {
+            ProcClusters.push_back(V);
+        }
+    }
+    for (const auto& P : Scene.Primitives)
+    {
+        if (P && P->bVisible && P->bIsFoliage && P->Mesh && P->Mesh->VertexBuffer && P->Mesh->IndexBuffer && !P->Mesh->RenderData.LODs.empty())
+        {
+            FVegetationClusterData V;
+            V.LocalToWorld = P->LocalToWorld;
+            V.PrevLocalToWorld = P->PrevLocalToWorld;
+            V.WindStrength = P->FoliageWindStrength;
+            V.WindSpeed = P->FoliageWindSpeed;
+            V.Mesh = P->Mesh;
+            AssetBatches[P->Mesh.get()].push_back(V);
+        }
+    }
+
+    if (!GBufferPSO || !VertexBuffer || !IndexBuffer || (ProcClusters.empty() && AssetBatches.empty()))
     {
         return;
     }
 
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
-    const TArray<FVegetationClusterData> Clusters = Scene.VegetationClusters;
-    const uint32 Count = static_cast<uint32>(std::min<size_t>(Clusters.size(), MaxClusters));
+    const uint32 Count = static_cast<uint32>(std::min<size_t>(ProcClusters.size(), MaxClusters));
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveMatBuf = DrawMatrixBuffers[Slot];
 
@@ -182,15 +235,53 @@ void FVegetationPass::AddToRDG(
         float PrevTime;
         float Pad[3];
     };
-    TArray<FVegetationDrawMatricesGPU> DrawMats(Count);
+    TArray<FVegetationDrawMatricesGPU> DrawMats;
+    DrawMats.reserve(MaxClusters);
     for (uint32 i = 0; i < Count; ++i)
     {
-        const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * Clusters[i].LocalToWorld;
-        const FMatrix PrevUnjit = View.PrevViewProjMatrixUnjittered * Clusters[i].PrevLocalToWorld;
-        std::memcpy(DrawMats[i].CurrMVPUnjit, CurrUnjit.Data(), 64);
-        std::memcpy(DrawMats[i].PrevMVPUnjit, PrevUnjit.Data(), 64);
-        DrawMats[i].PrevTime = View.PrevTimeSeconds;
-        DrawMats[i].Pad[0] = DrawMats[i].Pad[1] = DrawMats[i].Pad[2] = 0.0f;
+        const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * ProcClusters[i].LocalToWorld;
+        const FMatrix PrevUnjit = View.PrevViewProjMatrixUnjittered * ProcClusters[i].PrevLocalToWorld;
+        FVegetationDrawMatricesGPU M{};
+        std::memcpy(M.CurrMVPUnjit, CurrUnjit.Data(), 64);
+        std::memcpy(M.PrevMVPUnjit, PrevUnjit.Data(), 64);
+        M.PrevTime = View.PrevTimeSeconds;
+        DrawMats.push_back(M);
+    }
+
+    struct FAssetBatchRecord
+    {
+        TSharedPtr<UStaticMesh> Mesh;
+        uint32 BaseInstance = 0;
+        uint32 InstanceCount = 0;
+        float LocalMinZ = 0.0f;
+        float LocalMaxZ = 100.0f;
+        float WindStrength = 14.0f;
+        float WindSpeed = 1.8f;
+    };
+    TArray<FAssetBatchRecord> AssetBatchList;
+    for (const auto& [MeshPtr, Insts] : AssetBatches)
+    {
+        if (Insts.empty() || DrawMats.size() >= MaxClusters) break;
+        const uint32 BaseInst = static_cast<uint32>(DrawMats.size());
+        const uint32 BatchCount = static_cast<uint32>(std::min<size_t>(Insts.size(), MaxClusters - DrawMats.size()));
+        for (uint32 k = 0; k < BatchCount; ++k)
+        {
+            const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * Insts[k].LocalToWorld;
+            const FMatrix PrevUnjit = View.PrevViewProjMatrixUnjittered * Insts[k].PrevLocalToWorld;
+            FVegetationDrawMatricesGPU M{};
+            std::memcpy(M.CurrMVPUnjit, CurrUnjit.Data(), 64);
+            std::memcpy(M.PrevMVPUnjit, PrevUnjit.Data(), 64);
+            M.PrevTime = View.PrevTimeSeconds;
+            DrawMats.push_back(M);
+        }
+        const auto& B = MeshPtr->RenderData.LocalBounds;
+        AssetBatchList.push_back({
+            Insts[0].Mesh, BaseInst, BatchCount,
+            B.bIsValid ? B.Min.Z : 0.0f,
+            B.bIsValid ? B.Max.Z : 100.0f,
+            Insts[0].WindStrength,
+            Insts[0].WindSpeed
+        });
     }
 
     TArray<FRDGTextureUsage> Writes = {
@@ -202,7 +293,8 @@ void FVegetationPass::AddToRDG(
     };
 
     Builder.AddPass("Vegetation_GBufferDraw", {}, Writes,
-        [this, GBuffer, Clusters, Count, ActiveMatBuf, DrawMats = std::move(DrawMats), View, W, H](FRDGPassExecuteContext& Ctx)
+        [this, GBuffer, Clusters = std::move(ProcClusters), Count, AssetBatchList = std::move(AssetBatchList),
+         ActiveMatBuf, DrawMats = std::move(DrawMats), View, W, H](FRDGPassExecuteContext& Ctx)
     {
         if (!GBufferPSO || !VertexBuffer || !IndexBuffer) return;
         auto& Cmd = Ctx.RHICmdList;
@@ -225,32 +317,78 @@ void FVegetationPass::AddToRDG(
         Cmd.BeginRendering(Info);
         Cmd.SetViewport(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H));
         Cmd.SetScissor(0, 0, W, H);
-        Cmd.SetGraphicsPipeline(GBufferPSO);
-        Cmd.BindVertexBuffer(VertexBuffer, 0);
-        Cmd.BindIndexBuffer(IndexBuffer, 0, true);
-
         const uint32 DrawBufIdx = ActiveMatBuf ? ActiveMatBuf->GetBindlessIndex() : 0u;
-        for (uint32 i = 0; i < Count; ++i)
+
+        if (Count > 0)
         {
-            const auto& V = Clusters[i];
-            const FMatrix MVP = View.ViewProjMatrix * V.LocalToWorld;
-            FVegetationPC PC{};
-            std::memcpy(PC.MVP, MVP.Data(), sizeof(PC.MVP));
-            PC.BaseColorAndTime[0] = V.BaseColor.X;
-            PC.BaseColorAndTime[1] = V.BaseColor.Y;
-            PC.BaseColorAndTime[2] = V.BaseColor.Z;
-            PC.BaseColorAndTime[3] = View.TimeSeconds;
-            PC.TipColorAndWindS[0] = V.TipColor.X;
-            PC.TipColorAndWindS[1] = V.TipColor.Y;
-            PC.TipColorAndWindS[2] = V.TipColor.Z;
-            PC.TipColorAndWindS[3] = V.WindStrength;
-            PC.WindParams[0] = V.WindSpeed;
-            PC.WindParams[1] = V.Roughness;
-            PC.WindParams[2] = static_cast<float>(i) * 1.73f;
-            const uint32 PackedDraw = (DrawBufIdx << 16u) | (i & 0xFFFFu);
-            std::memcpy(&PC.WindParams[3], &PackedDraw, sizeof(uint32));
-            Cmd.SetPushConstants(&PC, sizeof(PC));
-            Cmd.DrawIndexed(IndexCount, 1u, 0u, 0, 0u);
+            Cmd.SetGraphicsPipeline(GBufferPSO);
+            Cmd.BindVertexBuffer(VertexBuffer, 0);
+            Cmd.BindIndexBuffer(IndexBuffer, 0, true);
+
+            for (uint32 i = 0; i < Count; ++i)
+            {
+                const auto& V = Clusters[i];
+                const FMatrix MVP = View.ViewProjMatrix * V.LocalToWorld;
+                FVegetationPC PC{};
+                std::memcpy(PC.MVP, MVP.Data(), sizeof(PC.MVP));
+                PC.BaseColorAndTime[0] = V.BaseColor.X;
+                PC.BaseColorAndTime[1] = V.BaseColor.Y;
+                PC.BaseColorAndTime[2] = V.BaseColor.Z;
+                PC.BaseColorAndTime[3] = View.TimeSeconds;
+                PC.TipColorAndWindS[0] = V.TipColor.X;
+                PC.TipColorAndWindS[1] = V.TipColor.Y;
+                PC.TipColorAndWindS[2] = V.TipColor.Z;
+                PC.TipColorAndWindS[3] = V.WindStrength;
+                PC.WindParams[0] = V.WindSpeed;
+                PC.WindParams[1] = V.Roughness;
+                PC.WindParams[2] = static_cast<float>(i) * 1.73f;
+                const uint32 PackedDraw = (DrawBufIdx << 16u) | (i & 0xFFFFu);
+                std::memcpy(&PC.WindParams[3], &PackedDraw, sizeof(uint32));
+                Cmd.SetPushConstants(&PC, sizeof(PC));
+                Cmd.DrawIndexed(IndexCount, 1u, 0u, 0, 0u);
+            }
+        }
+
+        // Data-driven GPU Instancing path for any UStaticMesh flagged as foliage
+        if (AssetInstancedPSO && !AssetBatchList.empty())
+        {
+            Cmd.SetGraphicsPipeline(AssetInstancedPSO);
+            const uint32 SampIdx = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : 0u;
+            for (const auto& B : AssetBatchList)
+            {
+                const auto& LOD0 = B.Mesh->RenderData.LODs[0];
+                const auto& Mats = B.Mesh->RenderData.Materials;
+                Cmd.BindVertexBuffer(B.Mesh->VertexBuffer, 0);
+                Cmd.BindIndexBuffer(B.Mesh->IndexBuffer, 0, true);
+                for (const auto& Sec : LOD0.Sections)
+                {
+                    if (Sec.IndexCount == 0) continue;
+                    const auto& M = (Sec.MaterialIndex < Mats.size()) ? Mats[Sec.MaterialIndex] : FMaterialAssetData{};
+                    uint32 AlbedoIdx = 0xFFFFu;
+                    if (Sec.MaterialIndex < B.Mesh->MaterialAlbedoTextures.size() && B.Mesh->MaterialAlbedoTextures[Sec.MaterialIndex])
+                    {
+                        AlbedoIdx = B.Mesh->MaterialAlbedoTextures[Sec.MaterialIndex]->GetBindlessIndex();
+                    }
+                    FVegetationPC PC{};
+                    std::memcpy(PC.MVP, View.ViewProjMatrix.Data(), sizeof(PC.MVP));
+                    PC.BaseColorAndTime[0] = M.BaseColor[0];
+                    PC.BaseColorAndTime[1] = M.BaseColor[1];
+                    PC.BaseColorAndTime[2] = M.BaseColor[2];
+                    PC.BaseColorAndTime[3] = View.TimeSeconds;
+                    PC.TipColorAndWindS[0] = B.LocalMinZ;
+                    PC.TipColorAndWindS[1] = B.LocalMaxZ;
+                    const uint32 PackedTexSamp = (AlbedoIdx & 0xFFFFu) | ((SampIdx & 0xFFFFu) << 16u);
+                    std::memcpy(&PC.TipColorAndWindS[2], &PackedTexSamp, sizeof(uint32));
+                    PC.TipColorAndWindS[3] = B.WindStrength;
+                    PC.WindParams[0] = B.WindSpeed;
+                    PC.WindParams[1] = M.Roughness;
+                    PC.WindParams[2] = M.bAlphaMasked ? M.AlphaCutoff : 0.0f;
+                    const uint32 PackedDraw = (DrawBufIdx << 16u) | (B.BaseInstance & 0xFFFFu);
+                    std::memcpy(&PC.WindParams[3], &PackedDraw, sizeof(uint32));
+                    Cmd.SetPushConstants(&PC, sizeof(PC));
+                    Cmd.DrawIndexed(Sec.IndexCount, B.InstanceCount, Sec.FirstIndex, 0, B.BaseInstance);
+                }
+            }
         }
         Cmd.EndRendering();
     });

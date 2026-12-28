@@ -110,6 +110,10 @@ void UStaticMesh::DecodeTexturesCPU(FSceneImportProgress* Progress)
         {
             EnqueueIfUnique("S:" + Mat.EmissiveTexturePath, Mat.EmissiveTexturePath, "", true, false);
         }
+        if (!Mat.ThicknessTexturePath.empty())
+        {
+            EnqueueIfUnique("L:" + Mat.ThicknessTexturePath, Mat.ThicknessTexturePath, "", false, false);
+        }
     }
 
     const uint32 TotalJobs = static_cast<uint32>(Jobs.size());
@@ -234,6 +238,8 @@ void UStaticMesh::BeginGPUUpload(FDynamicRHI& RHI, FSceneImportProgress* Progres
     MaterialMetallicRoughnessTextures.resize(RenderData.Materials.size());
     MaterialEmissiveTextures.clear();
     MaterialEmissiveTextures.resize(RenderData.Materials.size());
+    MaterialThicknessTextures.clear();
+    MaterialThicknessTextures.resize(RenderData.Materials.size());
 
     // Build deduplicated texture upload queue
     TMap<FString, bool> Seen;
@@ -256,6 +262,10 @@ void UStaticMesh::BeginGPUUpload(FDynamicRHI& RHI, FSceneImportProgress* Progres
         if (!Mat.EmissiveTexturePath.empty())
         {
             Enqueue("S:" + Mat.EmissiveTexturePath, Mat.EmissiveTexturePath, "", true, false);
+        }
+        if (!Mat.ThicknessTexturePath.empty())
+        {
+            Enqueue("L:" + Mat.ThicknessTexturePath, Mat.ThicknessTexturePath, "", false, false);
         }
     }
 
@@ -367,6 +377,11 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
         MaterialEmissiveTextures[i] = BindByKey(
             Mat.EmissiveTexturePath.empty() ? "" : ("S:" + Mat.EmissiveTexturePath),
             CountedEmissive, GPUUploadState.LoadedEmissive);
+        uint32 DummyThick = 0;
+        TMap<FString, bool> CountedThick;
+        MaterialThicknessTextures[i] = BindByKey(
+            Mat.ThicknessTexturePath.empty() ? "" : ("L:" + Mat.ThicknessTexturePath),
+            CountedThick, DummyThick);
     }
 
     const uint32 ACount = GPUUploadState.LoadedAlbedo;

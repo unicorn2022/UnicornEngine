@@ -339,6 +339,9 @@ bool UWorld::SaveSceneToFile(const FString& FilePath)
         Out << "        \"DecalRoughness\": " << N->DecalRoughness << ",\n";
         Out << "        \"DecalMetallic\": " << N->DecalMetallic << ",\n";
         Out << "        \"DecalStyle\": " << static_cast<uint32>(N->DecalStyle) << ",\n";
+        Out << "        \"DecalBlendMode\": " << static_cast<uint32>(N->DecalBlendMode) << ",\n";
+        Out << "        \"DecalSortOrder\": " << N->DecalSortOrder << ",\n";
+        Out << "        \"DecalAlbedoTexturePath\": \"" << EscapeJson(N->DecalAlbedoTexturePath) << "\",\n";
         Out << "        \"TranslucentColor\": "; WriteVec3(Out, N->TranslucentColor); Out << ",\n";
         Out << "        \"TranslucentOpacity\": " << N->TranslucentOpacity << ",\n";
         Out << "        \"TranslucentRoughness\": " << N->TranslucentRoughness << ",\n";
@@ -350,6 +353,8 @@ bool UWorld::SaveSceneToFile(const FString& FilePath)
         Out << "        \"SkelRoughness\": " << N->SkelRoughness << ",\n";
         Out << "        \"SkelAnimSpeed\": " << N->SkelAnimSpeed << ",\n";
         Out << "        \"SkelAnimClip\": " << static_cast<uint32>(N->SkelAnimClip) << ",\n";
+        Out << "        \"SkelClipIndex\": " << N->SkelClipIndex << ",\n";
+        Out << "        \"bIsFoliage\": " << (N->bIsFoliage ? "true" : "false") << ",\n";
         Out << "        \"VegBaseColor\": "; WriteVec3(Out, N->VegBaseColor); Out << ",\n";
         Out << "        \"VegTipColor\": "; WriteVec3(Out, N->VegTipColor); Out << ",\n";
         Out << "        \"VegWindStrength\": " << N->VegWindStrength << ",\n";
@@ -520,6 +525,9 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
                             else if (PK == "DecalRoughness" && R.ReadDouble(D)) N->DecalRoughness = static_cast<float>(D);
                             else if (PK == "DecalMetallic" && R.ReadDouble(D)) N->DecalMetallic = static_cast<float>(D);
                             else if (PK == "DecalStyle" && R.ReadDouble(D)) N->DecalStyle = static_cast<EDecalStyle>(static_cast<uint32>(D));
+                            else if (PK == "DecalBlendMode" && R.ReadDouble(D)) N->DecalBlendMode = static_cast<EDecalBlendMode>(static_cast<uint32>(D));
+                            else if (PK == "DecalSortOrder" && R.ReadDouble(D)) N->DecalSortOrder = static_cast<int32>(D);
+                            else if (PK == "DecalAlbedoTexturePath") R.ReadString(N->DecalAlbedoTexturePath);
                             else if (PK == "TranslucentColor") R.ReadVec3(N->TranslucentColor);
                             else if (PK == "TranslucentOpacity" && R.ReadDouble(D)) N->TranslucentOpacity = static_cast<float>(D);
                             else if (PK == "TranslucentRoughness" && R.ReadDouble(D)) N->TranslucentRoughness = static_cast<float>(D);
@@ -531,6 +539,8 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
                             else if (PK == "SkelRoughness" && R.ReadDouble(D)) N->SkelRoughness = static_cast<float>(D);
                             else if (PK == "SkelAnimSpeed" && R.ReadDouble(D)) N->SkelAnimSpeed = static_cast<float>(D);
                             else if (PK == "SkelAnimClip" && R.ReadDouble(D)) N->SkelAnimClip = static_cast<ESkeletalAnimClip>(static_cast<uint32>(D));
+                            else if (PK == "SkelClipIndex" && R.ReadDouble(D)) N->SkelClipIndex = static_cast<uint32>(D);
+                            else if (PK == "bIsFoliage") R.ReadBool(N->bIsFoliage);
                             else if (PK == "VegBaseColor") R.ReadVec3(N->VegBaseColor);
                             else if (PK == "VegTipColor") R.ReadVec3(N->VegTipColor);
                             else if (PK == "VegWindStrength" && R.ReadDouble(D)) N->VegWindStrength = static_cast<float>(D);
