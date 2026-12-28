@@ -106,5 +106,5 @@
   "Import_CancelBtn": "取消导入",
   "Import_Elapsed": "总耗时",
   "Viewport_CamSpeed_Fmt": "速度 %.0f cm/s",
-  "Viewport_CamSpeed_Tip": "鼠标滚轮调节相机移动速度 (50 ~ 6000 cm/s)\n支持拖拽或双击输入"
+  "Viewport_CamSpeed_Tip": "鼠标滚轮调节相机移动速度 (最小 50 cm/s，无上限)\n支持拖拽或双击输入"
 }

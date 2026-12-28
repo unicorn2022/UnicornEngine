@@ -3,11 +3,12 @@
 #include "Scene.h"
 #include "PhysicsScene.h"
 #include "AnimationSequence.h"
+#include <algorithm>
+#include <cmath>
 
 struct FCameraState
 {
     static constexpr float MinMoveSpeed = 50.0f;
-    static constexpr float MaxMoveSpeed = 6000.0f; // 3x previous 2000 cm/s ceiling
 
     FVector Position = FVector(-400.0f, 0.0f, 185.0f);
     float YawDeg = 0.0f;
@@ -21,7 +22,11 @@ struct FCameraState
     {
         if (std::abs(WheelDelta) < 1e-4f) return;
         const float Factor = std::pow(1.20f, WheelDelta);
-        MoveSpeed = std::clamp(std::round(MoveSpeed * Factor), MinMoveSpeed, MaxMoveSpeed);
+        const float NextSpeed = std::round(MoveSpeed * Factor);
+        if (std::isfinite(NextSpeed))
+        {
+            MoveSpeed = std::max(NextSpeed, MinMoveSpeed);
+        }
     }
 };
 

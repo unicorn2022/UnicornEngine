@@ -106,5 +106,5 @@
   "Import_CancelBtn": "Cancel Import",
   "Import_Elapsed": "Elapsed",
   "Viewport_CamSpeed_Fmt": "Speed %.0f cm/s",
-  "Viewport_CamSpeed_Tip": "Scroll mouse wheel to adjust camera speed (50 ~ 6000 cm/s)\nDrag or double-click to edit"
+  "Viewport_CamSpeed_Tip": "Scroll mouse wheel to adjust camera speed (min 50 cm/s, no max)\nDrag or double-click to edit"
 }

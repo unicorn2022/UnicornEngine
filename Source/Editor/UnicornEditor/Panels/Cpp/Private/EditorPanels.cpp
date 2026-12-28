@@ -8,6 +8,7 @@
 #include <cctype>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace
 {
@@ -725,7 +726,15 @@ FViewportPanelResult SViewportPanel::Draw(
             const FString RLabel = LOCTEXT("Gizmo_Scale", "缩放 (R)").ToString();
             constexpr float BtnGap = 4.0f;
             constexpr float GroupGap = 8.0f;
-            constexpr float SpeedWidgetW = 128.0f;
+            FString SpeedFmt;
+            float SpeedWidgetW = 128.0f;
+            if (bShowCamSpeed)
+            {
+                SpeedFmt = LOCTEXT("Viewport_CamSpeed_Fmt", "速度 %.0f cm/s").ToString();
+                char SpeedTextBuf[128] = {};
+                std::snprintf(SpeedTextBuf, sizeof(SpeedTextBuf), SpeedFmt.c_str(), World->Camera.MoveSpeed);
+                SpeedWidgetW = std::max(128.0f, ImGui::CalcTextSize(SpeedTextBuf).x + 16.0f);
+            }
 
             float TotalBarW = 0.0f;
             if (bShowGizmoBtns)
@@ -760,20 +769,20 @@ FViewportPanelResult SViewportPanel::Draw(
             if (bShowCamSpeed)
             {
                 if (bShowGizmoBtns) ImGui::SameLine(0.0f, GroupGap);
-                const FString SpeedFmt = LOCTEXT("Viewport_CamSpeed_Fmt", "速度 %.0f cm/s").ToString();
-                const FString SpeedTip = LOCTEXT("Viewport_CamSpeed_Tip", "鼠标滚轮调节相机移动速度 (50 ~ 6000 cm/s)\n支持拖拽或双击输入").ToString();
+                const FString SpeedTip = LOCTEXT("Viewport_CamSpeed_Tip", "鼠标滚轮调节相机移动速度 (最小 50 cm/s，无上限)\n支持拖拽或双击输入").ToString();
                 ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 1.0f));
                 ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
                 ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.14f, 0.18f, 0.85f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.18f, 0.24f, 0.32f, 0.92f));
                 ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.18f, 0.52f, 0.85f, 0.92f));
                 ImGui::SetNextItemWidth(SpeedWidgetW);
+                const float DragSpeed = std::max(15.0f, World->Camera.MoveSpeed * 0.02f);
                 ImGui::DragFloat(
                     "##ViewportCamSpeed",
                     &World->Camera.MoveSpeed,
-                    15.0f,
+                    DragSpeed,
                     FCameraState::MinMoveSpeed,
-                    FCameraState::MaxMoveSpeed,
+                    std::numeric_limits<float>::max(),
                     SpeedFmt.c_str(),
                     ImGuiSliderFlags_AlwaysClamp);
                 ImGui::PopStyleColor(3);
