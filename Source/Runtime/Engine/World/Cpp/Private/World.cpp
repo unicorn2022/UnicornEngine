@@ -170,7 +170,7 @@ bool UWorld::PrepareStaticMeshSceneCPU(
         const FVector ToCenter = (SceneCenter - DefaultCamera.Position).GetSafeNormal();
         DefaultCamera.YawDeg = std::atan2(ToCenter.Y, ToCenter.X) * (180.0f / UNICORN_PI);
         DefaultCamera.PitchDeg = std::asin(std::clamp(ToCenter.Z, -0.99f, 0.99f)) * (180.0f / UNICORN_PI);
-        DefaultCamera.MoveSpeed = std::max(150.0f, SceneRadius * 0.85f);
+        DefaultCamera.MoveSpeed = std::clamp(std::max(150.0f, SceneRadius * 0.85f), FCameraState::MinMoveSpeed, FCameraState::MaxMoveSpeed);
     }
     DefaultCamera.FovDeg = 52.0f;
     DefaultCamera.NearZ = 10.0f;
@@ -877,7 +877,9 @@ void UWorld::SyncCameraToNode()
 
 void UWorld::ResetCameraToDefault()
 {
+    const float PreservedMoveSpeed = std::clamp(Camera.MoveSpeed, FCameraState::MinMoveSpeed, FCameraState::MaxMoveSpeed);
     Camera = DefaultCamera;
+    Camera.MoveSpeed = PreservedMoveSpeed;
     SyncCameraToNode();
     bHasPrevViewProj = false;
 }

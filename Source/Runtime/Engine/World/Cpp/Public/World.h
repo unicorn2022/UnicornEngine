@@ -6,6 +6,9 @@
 
 struct FCameraState
 {
+    static constexpr float MinMoveSpeed = 50.0f;
+    static constexpr float MaxMoveSpeed = 6000.0f; // 3x previous 2000 cm/s ceiling
+
     FVector Position = FVector(-400.0f, 0.0f, 185.0f);
     float YawDeg = 0.0f;
     float PitchDeg = 6.0f;
@@ -13,6 +16,13 @@ struct FCameraState
     float NearZ = 10.0f;
     float FarZ = 12000.0f;
     float MoveSpeed = 380.0f;
+
+    void AdjustMoveSpeedByWheel(float WheelDelta)
+    {
+        if (std::abs(WheelDelta) < 1e-4f) return;
+        const float Factor = std::pow(1.20f, WheelDelta);
+        MoveSpeed = std::clamp(std::round(MoveSpeed * Factor), MinMoveSpeed, MaxMoveSpeed);
+    }
 };
 
 enum class ESceneNodeType : uint8

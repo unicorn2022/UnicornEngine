@@ -104,5 +104,7 @@
   "Import_Workers": "线程并行",
   "Import_Cancelling": "正在安全取消后台任务...",
   "Import_CancelBtn": "取消导入",
-  "Import_Elapsed": "总耗时"
+  "Import_Elapsed": "总耗时",
+  "Viewport_CamSpeed_Fmt": "速度 %.0f cm/s",
+  "Viewport_CamSpeed_Tip": "鼠标滚轮调节相机移动速度 (50 ~ 6000 cm/s)\n支持拖拽或双击输入"
 }

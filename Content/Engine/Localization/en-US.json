@@ -104,5 +104,7 @@
   "Import_Workers": "workers",
   "Import_Cancelling": "Cancelling background workers...",
   "Import_CancelBtn": "Cancel Import",
-  "Import_Elapsed": "Elapsed"
+  "Import_Elapsed": "Elapsed",
+  "Viewport_CamSpeed_Fmt": "Speed %.0f cm/s",
+  "Viewport_CamSpeed_Tip": "Scroll mouse wheel to adjust camera speed (50 ~ 6000 cm/s)\nDrag or double-click to edit"
 }

@@ -714,23 +714,75 @@ FViewportPanelResult SViewportPanel::Draw(
             IM_COL32(16, 18, 24, 185), 4.0f);
         DL->AddText(ImVec2(ImgPos.x + 14.0f, ImgPos.y + 11.0f), IM_COL32(232, 238, 246, 255), Overlay);
 
-        // Top-right Gizmo mode selector overlay
-        if (bAllowGizmo && Avail.x > 340.0f)
+        // Top-right Gizmo mode selector & standalone camera speed overlay
+        const bool bShowGizmoBtns = bAllowGizmo && (Avail.x > 360.0f);
+        const bool bShowCamSpeed = (World != nullptr) && (Avail.x > (bShowGizmoBtns ? 480.0f : 220.0f));
+        if (bShowGizmoBtns || bShowCamSpeed)
         {
-            const float BarW = 240.0f;
-            ImGui::SetCursorScreenPos(ImVec2(ImgPos.x + Avail.x - BarW - 10.0f, ImgPos.y + 8.0f));
-            auto DrawModeBtn = [&](const char* Label, EGizmoMode Mode)
+            const float BtnPadX = ImGui::GetStyle().FramePadding.x * 2.0f;
+            const FString WLabel = LOCTEXT("Gizmo_Translate", "移动 (W)").ToString();
+            const FString ELabel = LOCTEXT("Gizmo_Rotate", "旋转 (E)").ToString();
+            const FString RLabel = LOCTEXT("Gizmo_Scale", "缩放 (R)").ToString();
+            constexpr float BtnGap = 4.0f;
+            constexpr float GroupGap = 8.0f;
+            constexpr float SpeedWidgetW = 128.0f;
+
+            float TotalBarW = 0.0f;
+            if (bShowGizmoBtns)
             {
-                const bool bActive = (GizmoMode == Mode);
-                ImGui::PushStyleColor(ImGuiCol_Button, bActive ? ImVec4(0.18f, 0.52f, 0.85f, 0.92f) : ImVec4(0.12f, 0.14f, 0.18f, 0.82f));
-                if (ImGui::SmallButton(Label)) GizmoMode = Mode;
-                ImGui::PopStyleColor();
-            };
-            DrawModeBtn(LOCTEXT("Gizmo_Translate", "移动 (W)").ToString().c_str(), EGizmoMode::Translate);
-            ImGui::SameLine(0.0f, 4.0f);
-            DrawModeBtn(LOCTEXT("Gizmo_Rotate", "旋转 (E)").ToString().c_str(), EGizmoMode::Rotate);
-            ImGui::SameLine(0.0f, 4.0f);
-            DrawModeBtn(LOCTEXT("Gizmo_Scale", "缩放 (R)").ToString().c_str(), EGizmoMode::Scale);
+                TotalBarW += (ImGui::CalcTextSize(WLabel.c_str()).x + BtnPadX)
+                    + BtnGap + (ImGui::CalcTextSize(ELabel.c_str()).x + BtnPadX)
+                    + BtnGap + (ImGui::CalcTextSize(RLabel.c_str()).x + BtnPadX);
+            }
+            if (bShowCamSpeed)
+            {
+                if (bShowGizmoBtns) TotalBarW += GroupGap;
+                TotalBarW += SpeedWidgetW;
+            }
+
+            ImGui::SetCursorScreenPos(ImVec2(ImgPos.x + Avail.x - TotalBarW - 10.0f, ImgPos.y + 8.0f));
+            if (bShowGizmoBtns)
+            {
+                auto DrawModeBtn = [&](const char* Label, EGizmoMode Mode)
+                {
+                    const bool bActive = (GizmoMode == Mode);
+                    ImGui::PushStyleColor(ImGuiCol_Button, bActive ? ImVec4(0.18f, 0.52f, 0.85f, 0.92f) : ImVec4(0.12f, 0.14f, 0.18f, 0.82f));
+                    if (ImGui::SmallButton(Label)) GizmoMode = Mode;
+                    ImGui::PopStyleColor();
+                };
+                DrawModeBtn(WLabel.c_str(), EGizmoMode::Translate);
+                ImGui::SameLine(0.0f, BtnGap);
+                DrawModeBtn(ELabel.c_str(), EGizmoMode::Rotate);
+                ImGui::SameLine(0.0f, BtnGap);
+                DrawModeBtn(RLabel.c_str(), EGizmoMode::Scale);
+            }
+
+            if (bShowCamSpeed)
+            {
+                if (bShowGizmoBtns) ImGui::SameLine(0.0f, GroupGap);
+                const FString SpeedFmt = LOCTEXT("Viewport_CamSpeed_Fmt", "速度 %.0f cm/s").ToString();
+                const FString SpeedTip = LOCTEXT("Viewport_CamSpeed_Tip", "鼠标滚轮调节相机移动速度 (50 ~ 6000 cm/s)\n支持拖拽或双击输入").ToString();
+                ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 1.0f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.14f, 0.18f, 0.85f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.18f, 0.24f, 0.32f, 0.92f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.18f, 0.52f, 0.85f, 0.92f));
+                ImGui::SetNextItemWidth(SpeedWidgetW);
+                ImGui::DragFloat(
+                    "##ViewportCamSpeed",
+                    &World->Camera.MoveSpeed,
+                    15.0f,
+                    FCameraState::MinMoveSpeed,
+                    FCameraState::MaxMoveSpeed,
+                    SpeedFmt.c_str(),
+                    ImGuiSliderFlags_AlwaysClamp);
+                ImGui::PopStyleColor(3);
+                ImGui::PopStyleVar(2);
+                if (ImGui::IsItemHovered())
+                {
+                    ImGui::SetTooltip("%s", SpeedTip.c_str());
+                }
+            }
         }
 
         if (InOutInspect.IsActive())
@@ -1225,7 +1277,6 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
     {
         if (ImGui::CollapsingHeader("摄像机参数", ImGuiTreeNodeFlags_DefaultOpen))
         {
-            ImGui::SliderFloat("移动速度 (cm/s)", &World.Camera.MoveSpeed, 50.0f, 2000.0f);
             ImGui::SliderFloat("FOV (°)", &World.Camera.FovDeg, 25.0f, 95.0f);
             ImGui::DragFloat("NearZ (cm)", &World.Camera.NearZ, 1.0f, 1.0f, 200.0f);
             ImGui::DragFloat("FarZ (cm)", &World.Camera.FarZ, 50.0f, 500.0f, 100000.0f);

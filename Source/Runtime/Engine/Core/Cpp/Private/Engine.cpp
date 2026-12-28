@@ -486,6 +486,13 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
         ActiveWorld->Camera.PitchDeg = std::clamp(ActiveWorld->Camera.PitchDeg - static_cast<float>(Ev.motion.yrel) * Sensitivity, -85.0f, 85.0f);
         ActiveWorld->SyncCameraToNode();
     }
+    else if (Ev.type == SDL_MOUSEWHEEL && ActiveWorld)
+    {
+        const float WheelDelta = (Ev.wheel.direction == SDL_MOUSEWHEEL_FLIPPED)
+            ? -static_cast<float>(Ev.wheel.y)
+            : static_cast<float>(Ev.wheel.y);
+        ActiveWorld->Camera.AdjustMoveSpeedByWheel(WheelDelta);
+    }
     return false;
 }
 

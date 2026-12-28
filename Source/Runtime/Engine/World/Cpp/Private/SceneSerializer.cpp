@@ -241,7 +241,7 @@ namespace
                 else if (K == "FovDeg" && ReadDouble(D)) C.FovDeg = static_cast<float>(D);
                 else if (K == "NearZ" && ReadDouble(D)) C.NearZ = static_cast<float>(D);
                 else if (K == "FarZ" && ReadDouble(D)) C.FarZ = static_cast<float>(D);
-                else if (K == "MoveSpeed" && ReadDouble(D)) C.MoveSpeed = static_cast<float>(D);
+                else if (K == "MoveSpeed" && ReadDouble(D)) C.MoveSpeed = std::clamp(static_cast<float>(D), FCameraState::MinMoveSpeed, FCameraState::MaxMoveSpeed);
                 else SkipValue();
                 Match(',');
             }
