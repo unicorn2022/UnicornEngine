@@ -1,5 +1,4 @@
 {
-  "cmake.cmakePath": "D:/Program/VS/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin/cmake.exe",
   "cmake.useCMakePresets": "always",
   "cmake.configureOnOpen": true,
   "cmake.options.statusBarVisibility": "hidden",
@@ -12,6 +11,5 @@
     "cwd": "${workspaceFolder}"
   },
   "C_Cpp.default.configurationProvider": "ms-vscode.cmake-tools",
-  "C_Cpp.default.compilerPath": "D:/Program/VS/Community/VC/Tools/MSVC/14.40.33807/bin/Hostx64/x64/cl.exe",
   "files.encoding": "utf8"
 }

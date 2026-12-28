@@ -4,10 +4,11 @@
     {
       "label": "Build UnicornGame",
       "type": "shell",
-      "command": "cmd",
+      "command": "powershell",
       "args": [
-        "/c",
-        "call \"D:\\Program\\VS\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul && set VSLANG=1033 && \"D:\\Program\\VS\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe\" --build \"${workspaceFolder}/build\" --target UnicornGame"
+        "-NoProfile",
+        "-Command",
+        "$vs = & \"${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\Installer\\vswhere.exe\" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath; $vcvars = Join-Path $vs 'VC\\Auxiliary\\Build\\vcvars64.bat'; $vcVerFile = Join-Path $vs 'VC\\Auxiliary\\Build\\Microsoft.VCToolsVersion.default.txt'; $vcArg = if (Test-Path $vcVerFile) { '-vcvars_ver=' + (Get-Content $vcVerFile -Raw).Trim() } else { '' }; $cmake = Join-Path $vs 'Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe'; if (!(Test-Path $cmake)) { $cmake = 'cmake' }; cmd /c \"call `\"$vcvars`\" $vcArg >nul && set VSLANG=1033 && `\"$cmake`\" --build `\"${workspaceFolder}/build`\" --target UnicornGame\""
       ],
       "group": {
         "kind": "build",
@@ -19,10 +20,11 @@
     {
       "label": "Configure & Build (MSVC + Ninja)",
       "type": "shell",
-      "command": "cmd",
+      "command": "powershell",
       "args": [
-        "/c",
-        "call \"D:\\Program\\VS\\Community\\VC\\Auxiliary\\Build\\vcvars64.bat\" >nul && set VSLANG=1033 && \"D:\\Program\\VS\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe\" --preset windows-msvc-ninja && \"D:\\Program\\VS\\Community\\Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe\" --build \"${workspaceFolder}/build\" --target UnicornGame CoreTests RDGTests AssetTests"
+        "-NoProfile",
+        "-Command",
+        "$vs = & \"${env:ProgramFiles(x86)}\\Microsoft Visual Studio\\Installer\\vswhere.exe\" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath; $vcvars = Join-Path $vs 'VC\\Auxiliary\\Build\\vcvars64.bat'; $vcVerFile = Join-Path $vs 'VC\\Auxiliary\\Build\\Microsoft.VCToolsVersion.default.txt'; $vcArg = if (Test-Path $vcVerFile) { '-vcvars_ver=' + (Get-Content $vcVerFile -Raw).Trim() } else { '' }; $cmake = Join-Path $vs 'Common7\\IDE\\CommonExtensions\\Microsoft\\CMake\\CMake\\bin\\cmake.exe'; if (!(Test-Path $cmake)) { $cmake = 'cmake' }; cmd /c \"call `\"$vcvars`\" $vcArg >nul && set VSLANG=1033 && `\"$cmake`\" --preset windows-msvc-ninja && `\"$cmake`\" --build `\"${workspaceFolder}/build`\" --target UnicornGame CoreTests RDGTests AssetTests\""
       ],
       "group": "build",
       "problemMatcher": ["$msCompile"],

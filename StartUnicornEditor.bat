@@ -11,7 +11,19 @@ if exist "%EXE_PATH%" goto launch
 set "EXE_PATH=%~dp0build\bin\UnicornEditorApp.exe"
 if exist "%EXE_PATH%" goto launch
 
-set "CMAKE_EXE=D:\Program\VS\Community\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+set "CMAKE_EXE="
+set "VS_INSTALL_DIR="
+set "VSWHERE=%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe"
+if exist "%VSWHERE%" (
+    for /f "usebackq delims=" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VS_INSTALL_DIR=%%i"
+)
+if defined VS_INSTALL_DIR if exist "%VS_INSTALL_DIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe" (
+    set "CMAKE_EXE=%VS_INSTALL_DIR%\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe"
+)
+if not defined CMAKE_EXE (
+    for /f "delims=" %%i in ('where cmake 2^>nul') do if not defined CMAKE_EXE set "CMAKE_EXE=%%i"
+)
+if not defined CMAKE_EXE goto missing_cmake
 if not exist "%CMAKE_EXE%" goto missing_cmake
 
 echo [UnicornEngine Editor] 未找到可执行文件，正在自动配置并编译 UnicornEditorApp...
@@ -26,7 +38,7 @@ if not exist "%EXE_PATH%" goto build_fail
 goto launch
 
 :missing_cmake
-echo [UnicornEngine Editor] 错误: 未找到 CMake "%CMAKE_EXE%"，请先手动编译工程。
+echo [UnicornEngine Editor] 错误: 未找到 CMake，请先安装 Visual Studio CMake 组件或将其加入 PATH。
 pause
 exit /b 1
 

@@ -45,13 +45,12 @@
         "strategy": "external"
       },
       "environment": {
-        "VSLANG": "1033",
-        "PATH": "D:/Program/VS/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja;$penv{PATH}"
+        "VSLANG": "1033"
       },
       "cacheVariables": {
-        "CMAKE_C_COMPILER": "D:/Program/VS/Community/VC/Tools/MSVC/14.40.33807/bin/Hostx64/x64/cl.exe",
-        "CMAKE_CXX_COMPILER": "D:/Program/VS/Community/VC/Tools/MSVC/14.40.33807/bin/Hostx64/x64/cl.exe",
-        "CMAKE_MAKE_PROGRAM": "D:/Program/VS/Community/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja/ninja.exe",
+        "CMAKE_C_COMPILER": "cl.exe",
+        "CMAKE_CXX_COMPILER": "cl.exe",
+        "CMAKE_MAKE_PROGRAM": "ninja.exe",
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT": "Embedded",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
