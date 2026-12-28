@@ -82,5 +82,15 @@
   "Seq_AddTrack": "+ Add Selected Track",
   "Seq_AddKey": "◆ Add Keyframe (K)",
   "Seq_Save": "Save Sequence",
-  "Seq_Reload": "Reload Sequence"
+  "Seq_Reload": "Reload Sequence",
+  "Import_Title": "Importing Scene / Model",
+  "Import_Stage_Parsing": "Parsing scene descriptor (.uscene)...",
+  "Import_Stage_Geometry": "Parsing geometry & materials...",
+  "Import_Stage_Meshlets": "Building LODs & Meshlets in parallel...",
+  "Import_Stage_Textures": "Decoding material textures in parallel...",
+  "Import_Stage_GPU": "Uploading meshes & textures to GPU...",
+  "Import_Stage_Finalizing": "Switching scene & resetting pipeline...",
+  "Import_Cancelling": "Cancelling background workers...",
+  "Import_CancelBtn": "Cancel Import",
+  "Import_Elapsed": "Elapsed"
 }

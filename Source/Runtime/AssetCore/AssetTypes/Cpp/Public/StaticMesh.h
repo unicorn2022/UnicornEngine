@@ -83,8 +83,12 @@ public:
     TArray<FRHITextureRef> MaterialMetallicRoughnessTextures;
     TArray<FRHITextureRef> MaterialEmissiveTextures;
 
+    // CPU pre-decoded texture cache (populated by background workers before GPU upload)
+    TMap<FString, TSharedPtr<class UTexture2D>> PredecodedTextures;
+
     bool IsValid() const { return !RenderData.LODs.empty() && !RenderData.LODs[0].Vertices.empty(); }
-    void UploadToGPU(class FDynamicRHI& RHI);
+    void DecodeTexturesCPU(struct FSceneImportProgress* Progress = nullptr);
+    void UploadToGPU(class FDynamicRHI& RHI, struct FSceneImportProgress* Progress = nullptr);
 };
 
 class UTexture2D

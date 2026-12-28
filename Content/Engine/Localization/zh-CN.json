@@ -82,5 +82,15 @@
   "Seq_AddTrack": "+ 添加选中节点轨道",
   "Seq_AddKey": "◆ 插入关键帧 (K)",
   "Seq_Save": "保存序列",
-  "Seq_Reload": "加载序列"
+  "Seq_Reload": "加载序列",
+  "Import_Title": "正在导入场景 / 模型",
+  "Import_Stage_Parsing": "正在解析场景描述 (.uscene)...",
+  "Import_Stage_Geometry": "正在多线程解析几何与材质...",
+  "Import_Stage_Meshlets": "正在并行构建 LOD 与 Meshlet...",
+  "Import_Stage_Textures": "正在并行解码材质贴图...",
+  "Import_Stage_GPU": "正在上传网格与贴图至 GPU...",
+  "Import_Stage_Finalizing": "正在切换场景并重置管线...",
+  "Import_Cancelling": "正在安全取消后台任务...",
+  "Import_CancelBtn": "取消导入",
+  "Import_Elapsed": "已用时间"
 }

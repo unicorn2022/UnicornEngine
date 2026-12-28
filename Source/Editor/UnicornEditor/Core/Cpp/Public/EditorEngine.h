@@ -5,6 +5,9 @@
 #include "RenderGraphEditorPanel.h"
 #include "SequencerPanel.h"
 
+#include <chrono>
+#include <thread>
+
 struct VkDescriptorPool_T;
 struct VkDescriptorSet_T;
 struct VkSampler_T;
@@ -29,8 +32,25 @@ private:
     void ExitPIE();
     bool OpenSceneFile(const FString& Path);
     bool ImportModelAsNewScene(const FString& ModelPath);
+    void PollAsyncSceneImport();
     bool SaveCurrentScene(const FString& TargetPath);
     void ShowSceneToast(const FString& Message);
+
+    struct FAsyncImportTask
+    {
+        std::thread CoordinatorThread;
+        std::shared_ptr<struct FSceneImportProgress> Progress;
+        TSharedPtr<UWorld> PendingWorld;
+        std::atomic<bool> bCpuFinished{ false };
+        std::atomic<bool> bCpuSucceeded{ false };
+        bool bGpuCommitPending = false;
+        FString SourcePath;
+        bool bIsModelImport = false;
+        std::chrono::steady_clock::time_point StartTime;
+    };
+
+    TUniquePtr<FAsyncImportTask> ActiveImportTask;
+    SSceneImportModal ImportModal;
 
     VkDescriptorPool_T* ImGuiDescriptorPool = nullptr;
     VkSampler_T* ViewportImGuiSampler = nullptr;

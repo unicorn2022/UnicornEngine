@@ -287,6 +287,20 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadOrCookStaticMesh(
     const FAssetImportOptions& Options,
     const FString& CacheDirOverride)
 {
+    if (Options.Progress)
+    {
+        Options.Progress->SetStage(
+            ESceneImportStage::ImportingGeometry,
+            0.12f,
+            std::filesystem::path(SourceModelPath).filename().string(),
+            0,
+            1);
+        if (Options.Progress->IsCancelled())
+        {
+            return nullptr;
+        }
+    }
+
     const uint64 SourceHash = ComputeSourceModelHash(SourceModelPath);
     const uint64 OptionsHash = ComputeImportOptionsHash(Options);
     const FString CachePath = GetModelCachePath(SourceModelPath, CacheDirOverride);
@@ -295,12 +309,25 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadOrCookStaticMesh(
     {
         if (TSharedPtr<UStaticMesh> Cached = LoadStaticMesh(CachePath, SourceHash, OptionsHash))
         {
+            if (Options.Progress)
+            {
+                Options.Progress->SetStage(
+                    ESceneImportStage::ProcessingMeshlets,
+                    0.65f,
+                    Cached->Name + " (.uasset)",
+                    1,
+                    1);
+            }
             return Cached;
         }
     }
 
     FAssimpImporter Importer;
     TSharedPtr<UStaticMesh> Imported = Importer.ImportStaticMesh(SourceModelPath, Options);
+    if (Options.Progress && Options.Progress->IsCancelled())
+    {
+        return nullptr;
+    }
     if (Imported && Imported->IsValid() && SourceHash != 0)
     {
         SaveStaticMesh(*Imported, CachePath, SourceHash, OptionsHash);

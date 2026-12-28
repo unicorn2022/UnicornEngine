@@ -1,4 +1,5 @@
 #include "World.h"
+#include "AssetImporter.h"
 #include "Misc/Paths.h"
 
 #include <algorithm>
@@ -401,8 +402,22 @@ bool UWorld::SaveSceneToFile(const FString& FilePath)
     return true;
 }
 
-bool UWorld::LoadSceneFromFile(const FString& FilePath, FDynamicRHI& RHI)
+bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgress* Progress)
 {
+    if (Progress)
+    {
+        Progress->SetStage(
+            ESceneImportStage::ParsingScene,
+            0.03f,
+            std::filesystem::path(FilePath).filename().string(),
+            0,
+            1);
+        if (Progress->IsCancelled())
+        {
+            return false;
+        }
+    }
+
     std::ifstream In(FilePath, std::ios::binary);
     if (!In.is_open())
     {
@@ -622,7 +637,21 @@ bool UWorld::LoadSceneFromFile(const FString& FilePath, FDynamicRHI& RHI)
     SceneDirectory = SceneDirObj.generic_string();
     const FString SceneCacheDir = FPaths::SceneAssetCacheDir(SceneDirectory);
 
-    if (!LoadStaticMeshScene(ResolvedModelPath.generic_string(), ReqInst, ReqLights, RHI, SceneCacheDir))
+    if (Progress)
+    {
+        Progress->SetStage(
+            ESceneImportStage::ParsingScene,
+            0.10f,
+            std::filesystem::path(ModelRelPath).filename().string(),
+            1,
+            1);
+        if (Progress->IsCancelled())
+        {
+            return false;
+        }
+    }
+
+    if (!PrepareStaticMeshSceneCPU(ResolvedModelPath.generic_string(), ReqInst, ReqLights, SceneCacheDir, Progress))
     {
         return false;
     }
@@ -680,5 +709,15 @@ bool UWorld::LoadSceneFromFile(const FString& FilePath, FDynamicRHI& RHI)
     UpdateSceneGraphAndSyncScene(0.0f);
     UNICORN_LOG(LogTemp, Display, "已加载场景 [.uscene]: %s (节点=%zu, 轨道=%zu, 缓存目录=%s)",
         SceneFilePath.c_str(), Nodes.size(), AnimationSequence.Tracks.size(), SceneCacheDir.c_str());
+    return true;
+}
+
+bool UWorld::LoadSceneFromFile(const FString& FilePath, FDynamicRHI& RHI)
+{
+    if (!PrepareSceneFromFileCPU(FilePath, nullptr))
+    {
+        return false;
+    }
+    CommitToGPU(RHI, nullptr);
     return true;
 }

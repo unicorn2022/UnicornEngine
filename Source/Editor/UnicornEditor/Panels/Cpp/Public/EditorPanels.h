@@ -93,3 +93,14 @@ public:
         uint64 PeakTransientBytes,
         uint64 ValidationErrors);
 };
+
+struct FSceneImportProgress;
+
+class SSceneImportModal
+{
+public:
+    void Draw(FSceneImportProgress* Progress, float ElapsedSeconds);
+
+private:
+    float SmoothedProgress = 0.0f;
+};

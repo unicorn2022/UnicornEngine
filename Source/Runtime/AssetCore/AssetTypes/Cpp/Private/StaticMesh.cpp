@@ -1,12 +1,103 @@
 #include "StaticMesh.h"
 #include "AssetImporter.h"
 #include "DynamicRHI.h"
+#include "HAL/TaskGraph.h"
 
-void UStaticMesh::UploadToGPU(FDynamicRHI& RHI)
+void UStaticMesh::DecodeTexturesCPU(FSceneImportProgress* Progress)
+{
+    PredecodedTextures.clear();
+    if (!IsValid() || RenderData.Materials.empty())
+    {
+        return;
+    }
+
+    struct FTexDecodeJob
+    {
+        FString Key;
+        FString Path;
+        bool bSRGB = true;
+    };
+
+    TArray<FTexDecodeJob> Jobs;
+    TMap<FString, uint32> Seen;
+    auto EnqueueIfUnique = [&](const FString& TexPath, bool bSRGB)
+    {
+        if (TexPath.empty()) return;
+        const FString Key = (bSRGB ? "S:" : "L:") + TexPath;
+        if (Seen.find(Key) == Seen.end())
+        {
+            Seen.emplace(Key, static_cast<uint32>(Jobs.size()));
+            Jobs.push_back({ Key, TexPath, bSRGB });
+        }
+    };
+
+    for (const auto& Mat : RenderData.Materials)
+    {
+        EnqueueIfUnique(Mat.AlbedoTexturePath, true);
+        EnqueueIfUnique(Mat.MetallicRoughnessTexturePath, false);
+        EnqueueIfUnique(Mat.EmissiveTexturePath, true);
+    }
+
+    const uint32 TotalJobs = static_cast<uint32>(Jobs.size());
+    if (TotalJobs == 0)
+    {
+        if (Progress)
+        {
+            Progress->SetStage(ESceneImportStage::DecodingTextures, 0.85f, "", 0, 0);
+        }
+        return;
+    }
+
+    if (Progress)
+    {
+        Progress->SetStage(ESceneImportStage::DecodingTextures, 0.65f, "", 0, TotalJobs);
+    }
+
+    TArray<TSharedPtr<UTexture2D>> Decoded(TotalJobs);
+    std::atomic<uint32> Completed{ 0 };
+
+    FTaskGraph::Get().ParallelFor(TotalJobs, [&](uint32 Idx)
+    {
+        if (Progress && Progress->IsCancelled())
+        {
+            return;
+        }
+        const auto& Job = Jobs[Idx];
+        Decoded[Idx] = FTextureImporter::LoadTextureRGBA8(Job.Path, Job.bSRGB);
+
+        const uint32 Done = Completed.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (Progress)
+        {
+            const float P = 0.65f + 0.20f * (static_cast<float>(Done) / static_cast<float>(TotalJobs));
+            Progress->UpdateProgress(P, Done, TotalJobs, std::filesystem::path(Job.Path).filename().string());
+        }
+    });
+
+    if (Progress && Progress->IsCancelled())
+    {
+        PredecodedTextures.clear();
+        return;
+    }
+
+    for (uint32 i = 0; i < TotalJobs; ++i)
+    {
+        if (Decoded[i])
+        {
+            PredecodedTextures.emplace(Jobs[i].Key, std::move(Decoded[i]));
+        }
+    }
+}
+
+void UStaticMesh::UploadToGPU(FDynamicRHI& RHI, FSceneImportProgress* Progress)
 {
     if (!IsValid())
     {
         return;
+    }
+
+    if (Progress)
+    {
+        Progress->SetStage(ESceneImportStage::UploadingToGPU, 0.86f, Name + " (Mesh)", 0, 1);
     }
 
     const auto& LOD0 = RenderData.LODs[0];
@@ -43,7 +134,16 @@ void UStaticMesh::UploadToGPU(FDynamicRHI& RHI)
         {
             return It->second;
         }
-        TSharedPtr<UTexture2D> Img = FTextureImporter::LoadTextureRGBA8(TexPath, bSRGB);
+        TSharedPtr<UTexture2D> Img;
+        auto PreIt = PredecodedTextures.find(Key);
+        if (PreIt != PredecodedTextures.end())
+        {
+            Img = PreIt->second;
+        }
+        else
+        {
+            Img = FTextureImporter::LoadTextureRGBA8(TexPath, bSRGB);
+        }
         if (!Img || Img->PixelsRGBA8.empty())
         {
             return nullptr;
@@ -66,12 +166,21 @@ void UStaticMesh::UploadToGPU(FDynamicRHI& RHI)
     uint32 LoadedAlbedoCount = 0;
     uint32 LoadedMRCount = 0;
     uint32 LoadedEmissiveCount = 0;
+    const uint32 TotalMats = static_cast<uint32>(RenderData.Materials.size());
     for (size_t i = 0; i < RenderData.Materials.size(); ++i)
     {
         MaterialAlbedoTextures[i] = LoadOrGet(RenderData.Materials[i].AlbedoTexturePath, /*bSRGB=*/true, LoadedAlbedoCount);
         MaterialMetallicRoughnessTextures[i] = LoadOrGet(RenderData.Materials[i].MetallicRoughnessTexturePath, /*bSRGB=*/false, LoadedMRCount);
         MaterialEmissiveTextures[i] = LoadOrGet(RenderData.Materials[i].EmissiveTexturePath, /*bSRGB=*/true, LoadedEmissiveCount);
+        if (Progress && TotalMats > 0)
+        {
+            const uint32 Done = static_cast<uint32>(i + 1);
+            const float P = 0.86f + 0.10f * (static_cast<float>(Done) / static_cast<float>(TotalMats));
+            Progress->UpdateProgress(P, Done, TotalMats, RenderData.Materials[i].Name);
+        }
     }
+
+    PredecodedTextures.clear();
 
     if (LoadedAlbedoCount > 0 || LoadedMRCount > 0 || LoadedEmissiveCount > 0)
     {

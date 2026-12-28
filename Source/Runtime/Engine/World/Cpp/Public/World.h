@@ -113,6 +113,19 @@ class UWorld
 public:
     UWorld();
 
+    bool PrepareStaticMeshSceneCPU(
+        const FString& ModelPath,
+        uint32 InstanceCount,
+        uint32 LightCount,
+        const FString& CacheDirOverride = "",
+        struct FSceneImportProgress* Progress = nullptr);
+
+    bool PrepareSceneFromFileCPU(
+        const FString& FilePath,
+        struct FSceneImportProgress* Progress = nullptr);
+
+    void CommitToGPU(class FDynamicRHI& RHI, struct FSceneImportProgress* Progress = nullptr);
+
     bool LoadStaticMeshScene(
         const FString& ModelPath,
         uint32 InstanceCount,

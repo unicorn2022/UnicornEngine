@@ -30,6 +30,7 @@ public:
 
     FGraphEventRef DispatchTask(std::function<void()> TaskFunc);
     void WaitForEvents(TSpan<const FGraphEventRef> Events);
+    void ParallelFor(uint32 Count, const std::function<void(uint32)>& Body);
 
     uint32 GetNumWorkers() const { return static_cast<uint32>(Workers.size()); }
     bool IsInitialized() const { return bInitialized; }

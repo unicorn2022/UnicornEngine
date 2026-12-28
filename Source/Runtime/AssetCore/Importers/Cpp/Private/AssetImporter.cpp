@@ -5,6 +5,7 @@
 #include <assimp/scene.h>
 #include <assimp/postprocess.h>
 #include <assimp/GltfMaterial.h>
+#include <assimp/ProgressHandler.hpp>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
@@ -31,6 +32,37 @@ namespace
         }
         return FVector(-D.z, D.x, D.y).GetSafeNormal();
     }
+
+    class FAssimpImportProgressHandler final : public Assimp::ProgressHandler
+    {
+    public:
+        FAssimpImportProgressHandler(FSceneImportProgress* InProgress, FString InDetail)
+            : Progress(InProgress), Detail(std::move(InDetail))
+        {
+        }
+
+        bool Update(float Percentage) override
+        {
+            if (!Progress)
+            {
+                return true;
+            }
+            if (Progress->IsCancelled())
+            {
+                return false;
+            }
+            if (Percentage >= 0.0f)
+            {
+                const float Clamped = std::clamp(Percentage, 0.0f, 1.0f);
+                Progress->UpdateProgress(0.10f + 0.30f * Clamped, static_cast<uint32>(Clamped * 100.0f), 100u, Detail);
+            }
+            return true;
+        }
+
+    private:
+        FSceneImportProgress* Progress = nullptr;
+        FString Detail;
+    };
 
     FString ToLowerExt(FStringView Path)
     {
@@ -126,6 +158,13 @@ bool FAssimpImporter::CanImport(FStringView FilePath) const
 TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePath, const FAssetImportOptions& Options)
 {
     Assimp::Importer Importer;
+    const FString FileName = std::filesystem::path(FilePath).filename().string();
+    if (Options.Progress)
+    {
+        Options.Progress->SetStage(ESceneImportStage::ImportingGeometry, 0.10f, FileName, 0, 100);
+        Importer.SetProgressHandler(new FAssimpImportProgressHandler(Options.Progress, FileName));
+    }
+
     const FString Ext = ToLowerExt(FilePath);
     unsigned int Flags =
         aiProcess_Triangulate |
@@ -135,6 +174,11 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         aiProcess_FlipUVs;
 
     const aiScene* Scene = Importer.ReadFile(FilePath.c_str(), Flags);
+    if (Options.Progress && Options.Progress->IsCancelled())
+    {
+        UNICORN_LOG(LogAssetCore, Display, "用户取消了模型导入: %s", FilePath.c_str());
+        return nullptr;
+    }
     if (!Scene || !Scene->mRootNode || (Scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE))
     {
         UNICORN_LOG(LogAssetCore, Error, "Assimp 导入失败 [%s]: %s", FilePath.c_str(), Importer.GetErrorString());
@@ -256,10 +300,18 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         return nullptr;
     }
 
-    FMeshProcessor::OptimizeLOD(LOD0);
+    FMeshProcessor::OptimizeLOD(LOD0, Options.Progress);
+    if (Options.Progress && Options.Progress->IsCancelled())
+    {
+        return nullptr;
+    }
     if (Options.bBuildMeshlets)
     {
-        FMeshProcessor::BuildMeshlets(LOD0);
+        FMeshProcessor::BuildMeshlets(LOD0, Options.Progress);
+        if (Options.Progress && Options.Progress->IsCancelled())
+        {
+            return nullptr;
+        }
     }
 
     Mesh->RenderData.LocalBounds = FMeshProcessor::ComputeBounds(LOD0);
@@ -267,6 +319,10 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
 
     if (Options.bGenerateLODs && Mesh->RenderData.LODs[0].Indices.size() >= 180)
     {
+        if (Options.Progress)
+        {
+            Options.Progress->UpdateProgress(0.62f, 1, 1, Mesh->Name + " (LOD1)");
+        }
         FStaticMeshLOD LOD1 = FMeshProcessor::GenerateSimplifiedLOD(Mesh->RenderData.LODs[0], 0.5f);
         if (!LOD1.Indices.empty())
         {

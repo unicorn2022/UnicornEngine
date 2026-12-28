@@ -24,12 +24,12 @@ UWorld::UWorld()
 {
 }
 
-bool UWorld::LoadStaticMeshScene(
+bool UWorld::PrepareStaticMeshSceneCPU(
     const FString& ModelPath,
     uint32 InstanceCount,
     uint32 LightCount,
-    FDynamicRHI& RHI,
-    const FString& CacheDirOverride)
+    const FString& CacheDirOverride,
+    FSceneImportProgress* Progress)
 {
     LoadedModelPath = ModelPath;
     RequestedInstances = std::max(1u, InstanceCount);
@@ -40,6 +40,7 @@ bool UWorld::LoadStaticMeshScene(
     ImportOpts.UniformScale = 100.0f;
     ImportOpts.bGenerateLODs = true;
     ImportOpts.bBuildMeshlets = true;
+    ImportOpts.Progress = Progress;
 
     FString EffectiveCacheDir = CacheDirOverride;
     if (EffectiveCacheDir.empty())
@@ -58,12 +59,21 @@ bool UWorld::LoadStaticMeshScene(
     }
 
     PrimaryMesh = FAssetArchive::LoadOrCookStaticMesh(ModelPath, ImportOpts, EffectiveCacheDir);
+    if (Progress && Progress->IsCancelled())
+    {
+        return false;
+    }
     if (!PrimaryMesh || !PrimaryMesh->IsValid())
     {
         UNICORN_LOG(LogTemp, Error, "UWorld 加载场景模型失败: %s", ModelPath.c_str());
         return false;
     }
-    PrimaryMesh->UploadToGPU(RHI);
+
+    PrimaryMesh->DecodeTexturesCPU(Progress);
+    if (Progress && Progress->IsCancelled())
+    {
+        return false;
+    }
 
     Scene.Primitives.clear();
     Scene.PointLights.clear();
@@ -170,6 +180,29 @@ bool UWorld::LoadStaticMeshScene(
 
     BuildDefaultSceneGraph();
     UpdateSceneGraphAndSyncScene(0.0f);
+    return true;
+}
+
+void UWorld::CommitToGPU(FDynamicRHI& RHI, FSceneImportProgress* Progress)
+{
+    if (PrimaryMesh && PrimaryMesh->IsValid())
+    {
+        PrimaryMesh->UploadToGPU(RHI, Progress);
+    }
+}
+
+bool UWorld::LoadStaticMeshScene(
+    const FString& ModelPath,
+    uint32 InstanceCount,
+    uint32 LightCount,
+    FDynamicRHI& RHI,
+    const FString& CacheDirOverride)
+{
+    if (!PrepareStaticMeshSceneCPU(ModelPath, InstanceCount, LightCount, CacheDirOverride, nullptr))
+    {
+        return false;
+    }
+    CommitToGPU(RHI, nullptr);
     return true;
 }
 

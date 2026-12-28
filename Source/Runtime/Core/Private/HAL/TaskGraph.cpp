@@ -113,6 +113,43 @@ void FTaskGraph::WaitForEvents(TSpan<const FGraphEventRef> Events)
     }
 }
 
+void FTaskGraph::ParallelFor(uint32 Count, const std::function<void(uint32)>& Body)
+{
+    if (Count == 0 || !Body)
+    {
+        return;
+    }
+    if (Count == 1 || !bInitialized.load(std::memory_order_acquire))
+    {
+        for (uint32 i = 0; i < Count; ++i)
+        {
+            Body(i);
+        }
+        return;
+    }
+
+    const uint32 WorkerCount = std::min<uint32>(Count, std::max<uint32>(1u, GetNumWorkers()));
+    std::atomic<uint32> NextIndex{ 0 };
+    TArray<FGraphEventRef> Events;
+    Events.reserve(WorkerCount);
+    for (uint32 w = 0; w < WorkerCount; ++w)
+    {
+        Events.push_back(DispatchTask([&NextIndex, Count, &Body]()
+        {
+            while (true)
+            {
+                const uint32 Idx = NextIndex.fetch_add(1, std::memory_order_relaxed);
+                if (Idx >= Count)
+                {
+                    break;
+                }
+                Body(Idx);
+            }
+        }));
+    }
+    WaitForEvents(Events);
+}
+
 void FTaskGraph::WorkerLoop(uint32 WorkerIndex)
 {
     const FString Name = "TaskWorker_" + std::to_string(WorkerIndex);

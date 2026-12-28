@@ -1,4 +1,5 @@
 #include "EditorPanels.h"
+#include "AssetImporter.h"
 #include "Localization/LocalizationManager.h"
 
 #include <imgui.h>
@@ -1475,4 +1476,119 @@ void SProfilerPanel::Draw(
         ImGui::EndTable();
     }
     ImGui::End();
+}
+
+void SSceneImportModal::Draw(FSceneImportProgress* Progress, float ElapsedSeconds)
+{
+    if (!Progress)
+    {
+        SmoothedProgress = 0.0f;
+        return;
+    }
+
+    ImGui::OpenPopup("##SceneImportProgressModal");
+
+    const ImGuiViewport* MainVP = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(
+        ImVec2(MainVP->WorkPos.x + MainVP->WorkSize.x * 0.5f, MainVP->WorkPos.y + MainVP->WorkSize.y * 0.5f),
+        ImGuiCond_Always,
+        ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_Always);
+
+    ImGuiWindowFlags Flags =
+        ImGuiWindowFlags_NoResize |
+        ImGuiWindowFlags_NoMove |
+        ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoSavedSettings;
+
+    const FString Title = LOCTEXT("Import_Title", "正在导入场景 / 模型").ToString() + "###SceneImportProgressModal";
+    if (ImGui::BeginPopupModal(Title.c_str(), nullptr, Flags))
+    {
+        FString TargetName, DetailText, ErrorText;
+        Progress->CopyTexts(TargetName, DetailText, ErrorText);
+
+        const ESceneImportStage Stage = Progress->GetStage();
+        const bool bCancelling = Progress->IsCancelled();
+        const float TargetP = std::clamp(Progress->Progress01.load(std::memory_order_acquire), 0.0f, 1.0f);
+        if (TargetP < SmoothedProgress)
+        {
+            SmoothedProgress = TargetP;
+        }
+        else
+        {
+            SmoothedProgress += (TargetP - SmoothedProgress) * 0.25f;
+            if (std::abs(TargetP - SmoothedProgress) < 0.002f)
+            {
+                SmoothedProgress = TargetP;
+            }
+        }
+
+        const char* StageText = "";
+        if (bCancelling)
+        {
+            StageText = LOCTEXT("Import_Cancelling", "正在安全取消后台任务...").ToString().c_str();
+        }
+        else
+        {
+            switch (Stage)
+            {
+            case ESceneImportStage::ParsingScene:       StageText = LOCTEXT("Import_Stage_Parsing", "正在解析场景描述 (.uscene)...").ToString().c_str(); break;
+            case ESceneImportStage::ImportingGeometry:  StageText = LOCTEXT("Import_Stage_Geometry", "正在多线程解析几何与材质...").ToString().c_str(); break;
+            case ESceneImportStage::ProcessingMeshlets: StageText = LOCTEXT("Import_Stage_Meshlets", "正在并行构建 LOD 与 Meshlet...").ToString().c_str(); break;
+            case ESceneImportStage::DecodingTextures:   StageText = LOCTEXT("Import_Stage_Textures", "正在并行解码材质贴图...").ToString().c_str(); break;
+            case ESceneImportStage::UploadingToGPU:     StageText = LOCTEXT("Import_Stage_GPU", "正在上传网格与贴图至 GPU...").ToString().c_str(); break;
+            case ESceneImportStage::Finalizing:         StageText = LOCTEXT("Import_Stage_Finalizing", "正在切换场景并重置管线...").ToString().c_str(); break;
+            default:                                    StageText = "..."; break;
+            }
+        }
+
+        ImGui::TextUnformatted(TargetName.c_str());
+        ImGui::Spacing();
+        ImGui::TextColored(ImVec4(0.45f, 0.85f, 1.0f, 1.0f), "%s", StageText);
+
+        const uint32 Done = Progress->CompletedItems.load(std::memory_order_acquire);
+        const uint32 Total = Progress->TotalItems.load(std::memory_order_acquire);
+        char Overlay[64]{};
+        if (Total > 0)
+        {
+            std::snprintf(Overlay, sizeof(Overlay), "%.0f%% (%u / %u)", SmoothedProgress * 100.0f, Done, Total);
+        }
+        else
+        {
+            std::snprintf(Overlay, sizeof(Overlay), "%.0f%%", SmoothedProgress * 100.0f);
+        }
+        ImGui::ProgressBar(SmoothedProgress, ImVec2(-1.0f, 22.0f), Overlay);
+
+        if (!DetailText.empty())
+        {
+            ImGui::TextDisabled("%s", DetailText.c_str());
+        }
+        else
+        {
+            ImGui::TextDisabled(" ");
+        }
+
+        ImGui::Separator();
+        ImGui::Text("%s: %.1fs", LOCTEXT("Import_Elapsed", "已用时间").ToString().c_str(), ElapsedSeconds);
+
+        const bool bCanCancel = !bCancelling &&
+            Stage != ESceneImportStage::UploadingToGPU &&
+            Stage != ESceneImportStage::Finalizing;
+
+        ImGui::SameLine();
+        const float BtnWidth = 110.0f;
+        const float Avail = ImGui::GetContentRegionAvail().x;
+        if (Avail > BtnWidth)
+        {
+            ImGui::SetCursorPosX(ImGui::GetCursorPosX() + Avail - BtnWidth);
+        }
+        ImGui::BeginDisabled(!bCanCancel);
+        if (ImGui::Button(LOCTEXT("Import_CancelBtn", "取消导入").ToString().c_str(), ImVec2(BtnWidth, 0.0f)))
+        {
+            Progress->RequestCancel();
+        }
+        ImGui::EndDisabled();
+
+        ImGui::EndPopup();
+    }
 }
