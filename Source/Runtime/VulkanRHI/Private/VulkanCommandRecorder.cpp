@@ -326,7 +326,10 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
                 DrawStats.Triangles += (static_cast<uint64>(C.IndexCount) / 3) * C.InstanceCount;
                 break;
             }
+            case ERHICommandType::DrawIndirect:
+            case ERHICommandType::DrawIndexedIndirect:
             case ERHICommandType::DrawIndexedIndirectCount:
+            case ERHICommandType::DrawMeshTasksIndirect:
                 ++DrawStats.DrawCalls;
                 break;
             case ERHICommandType::Dispatch:
@@ -722,12 +725,38 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             vkCmdDrawIndexed(Cmd, C.IndexCount, C.InstanceCount, C.FirstIndex, C.VertexOffset, C.FirstInstance);
             break;
         }
+        case ERHICommandType::DrawIndirect:
+        {
+            const auto& C = *static_cast<const FRHICmdDrawIndirect*>(Payload);
+            auto* ArgBuf = static_cast<FVulkanBuffer*>(C.ArgBuffer);
+            vkCmdDrawIndirect(Cmd, ArgBuf->Buffer, C.ArgOffset, C.DrawCount, C.Stride);
+            break;
+        }
+        case ERHICommandType::DrawIndexedIndirect:
+        {
+            const auto& C = *static_cast<const FRHICmdDrawIndirect*>(Payload);
+            auto* ArgBuf = static_cast<FVulkanBuffer*>(C.ArgBuffer);
+            vkCmdDrawIndexedIndirect(Cmd, ArgBuf->Buffer, C.ArgOffset, C.DrawCount, C.Stride);
+            break;
+        }
         case ERHICommandType::DrawIndexedIndirectCount:
         {
             const auto& C = *static_cast<const FRHICmdDrawIndexedIndirectCount*>(Payload);
             auto* ArgBuf = static_cast<FVulkanBuffer*>(C.ArgBuffer);
             auto* CntBuf = static_cast<FVulkanBuffer*>(C.CountBuffer);
             vkCmdDrawIndexedIndirectCount(Cmd, ArgBuf->Buffer, C.ArgOffset, CntBuf->Buffer, C.CountOffset, C.MaxDrawCount, C.Stride);
+            break;
+        }
+        case ERHICommandType::DrawMeshTasksIndirect:
+        {
+#ifdef VK_EXT_mesh_shader
+            if (vkCmdDrawMeshTasksIndirectEXT)
+            {
+                const auto& C = *static_cast<const FRHICmdDrawIndirect*>(Payload);
+                auto* ArgBuf = static_cast<FVulkanBuffer*>(C.ArgBuffer);
+                vkCmdDrawMeshTasksIndirectEXT(Cmd, ArgBuf->Buffer, C.ArgOffset, C.DrawCount, C.Stride);
+            }
+#endif
             break;
         }
         case ERHICommandType::Dispatch:

@@ -240,6 +240,26 @@ void FRHICommandList::DrawIndexed(uint32 IndexCount, uint32 InstanceCount, uint3
     Cmd->FirstInstance = FirstInstance;
 }
 
+void FRHICommandList::DrawIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride)
+{
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndirect>(ERHICommandType::DrawIndirect);
+    Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
+    Cmd->ArgOffset = ArgOffset;
+    Cmd->DrawCount = DrawCount;
+    Cmd->Stride = Stride;
+}
+
+void FRHICommandList::DrawIndexedIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride)
+{
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndirect>(ERHICommandType::DrawIndexedIndirect);
+    Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
+    Cmd->ArgOffset = ArgOffset;
+    Cmd->DrawCount = DrawCount;
+    Cmd->Stride = Stride;
+}
+
 void FRHICommandList::DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, const FRHIBufferRef& CountBuffer, uint64 CountOffset, uint32 MaxDrawCount, uint32 Stride)
 {
     EnsurePacket();
@@ -249,6 +269,16 @@ void FRHICommandList::DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, u
     Cmd->ArgOffset = ArgOffset;
     Cmd->CountOffset = CountOffset;
     Cmd->MaxDrawCount = MaxDrawCount;
+    Cmd->Stride = Stride;
+}
+
+void FRHICommandList::DrawMeshTasksIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride)
+{
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndirect>(ERHICommandType::DrawMeshTasksIndirect);
+    Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
+    Cmd->ArgOffset = ArgOffset;
+    Cmd->DrawCount = DrawCount;
     Cmd->Stride = Stride;
 }
 

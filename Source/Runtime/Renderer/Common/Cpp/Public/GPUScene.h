@@ -68,6 +68,8 @@ public:
     FRHIBufferRef MaterialBuffer;
     FRHIBufferRef VertexPoolBuffer;
     FRHIBufferRef IndexPoolBuffer;
+    FRHIBufferRef MeshletUniqueVerticesBuffer;
+    FRHIBufferRef MeshletLocalTrianglesBuffer;
 
     // Hardware RayQuery lookup buffers & acceleration structures
     FRHIBufferRef RTIndexBuffer;

@@ -44,6 +44,8 @@ public:
 struct FRHIGraphicsPipelineDesc
 {
     TSharedPtr<FRHIShader> VertexShader;
+    TSharedPtr<FRHIShader> TaskShader;
+    TSharedPtr<FRHIShader> MeshShader;
     TSharedPtr<FRHIShader> PixelShader;
     FVertexLayoutDesc VertexLayout;
     TArray<EPixelFormat> ColorAttachmentFormats;

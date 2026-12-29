@@ -3,6 +3,7 @@
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
+#include "/Engine/Common/RayQueryAlphaMask.ush"
 
 struct FReSTIRTemporalPC
 {
@@ -110,7 +111,59 @@ float ComputeJacobian(FReservoir R, float3 CurrPos)
     float3 CurrDir = CurrVec * rsqrt(CurrDistSq);
     float CosPrev = max(abs(dot(R.SampleNormal, PrevDir)), 0.05);
     float CosCurr = max(abs(dot(R.SampleNormal, CurrDir)), 0.05);
-    return clamp((CosCurr / CosPrev) * (PrevDistSq / CurrDistSq), 0.33, 3.0);
+    return (CosCurr / CosPrev) * (PrevDistSq / CurrDistSq);
+}
+
+bool CheckTemporalVisibility(in FReSTIRViewUniformGPU View, float3 StartPos, float3 EndPos, float RayBias)
+{
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+    if (View.bUseHardwareRayQuery != 0u)
+    {
+        float3 Delta = EndPos - StartPos;
+        float Dist = length(Delta);
+        if (Dist <= max(0.6, RayBias * 1.5)) return true;
+
+        RayDesc Desc;
+        Desc.Origin    = StartPos;
+        Desc.Direction = Delta / Dist;
+        Desc.TMin      = max(0.15, RayBias * 0.5);
+        Desc.TMax      = max(Dist - max(0.4, RayBias), 0.2);
+
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
+        Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(View.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
+        while (Q.Proceed())
+        {
+            if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (View.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu &&
+                    View.GPUSceneRTIndexBufIdx != 0xFFFFFFFFu &&
+                    View.GPUSceneVertexBufIdx != 0xFFFFFFFFu &&
+                    View.GPUSceneRTTriMatBufIdx != 0xFFFFFFFFu &&
+                    View.GPUSceneMaterialBufIdx != 0xFFFFFFFFu)
+                {
+                    RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
+                    RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
+                    RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
+                    RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
+                    RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
+                    SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
+                    if (EvalRayQueryAlphaMaskCandidate(
+                        Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
+                        InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp))
+                    {
+                        Q.CommitNonOpaqueTriangleHit();
+                    }
+                }
+                else
+                {
+                    Q.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        return Q.CommittedStatus() == COMMITTED_NOTHING;
+    }
+#endif
+    return true;
 }
 
 [numthreads(8, 8, 1)]
@@ -145,17 +198,19 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 CurrNorm = DN.yzw;
     uint Rng = HashU32(DTid.x * 3571u + DTid.y * 7919u + FrameIdx * 104729u + 17u);
 
+    const uint MaxM = 32u;
+    uint CurrM = min(Curr.M, MaxM);
     FReservoir OutR;
     OutR.SamplePos = Curr.SamplePos;
     OutR.SampleNormal = Curr.SampleNormal;
     OutR.SampleRadiance = Curr.SampleRadiance;
     OutR.VisiblePos = CurrPos;
     OutR.Valid = Curr.Valid;
-    OutR.M = Curr.M;
+    OutR.M = CurrM;
     float CurrPHat = ComputeTargetPdf(Curr, CurrPos, CurrNorm);
-    OutR.WeightSum = CurrPHat * Curr.W * float(Curr.M);
+    OutR.WeightSum = CurrPHat * Curr.W * float(CurrM);
 
-    if (PC.bHasHistory != 0u)
+    if (PC.bHasHistory != 0u && CurrM < MaxM)
     {
         SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
         Texture2D MVTex = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)];
@@ -177,19 +232,26 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 FReservoir Hist = LoadReservoir(PrevBuf, PrevIdx);
                 if (Hist.Valid != 0u && Hist.M > 0u)
                 {
-                    uint HistM = min(Hist.M, 30u);
+                    // M21-6: Pre-clamp HistM BEFORE accumulating HistWeight & verify occlusion
+                    uint HistM = min(Hist.M, MaxM - CurrM);
                     float HistPHat = ComputeTargetPdf(Hist, CurrPos, CurrNorm);
                     float J = ComputeJacobian(Hist, CurrPos);
-                    float HistWeight = HistPHat * Hist.W * float(HistM) * J;
-
-                    OutR.WeightSum += HistWeight;
-                    OutR.M += HistM;
-                    if (HistWeight > 0.0 && Rand01(Rng) * OutR.WeightSum <= HistWeight)
+                    if (HistM > 0u && HistPHat > 1e-5 && J >= (1.0 / 3.0) && J <= 3.0)
                     {
-                        OutR.SamplePos = Hist.SamplePos;
-                        OutR.SampleNormal = Hist.SampleNormal;
-                        OutR.SampleRadiance = Hist.SampleRadiance;
-                        OutR.Valid = 1u;
+                        float RayBias = max(0.25, DN.x * 0.0005);
+                        if (CheckTemporalVisibility(ViewU, CurrPos + CurrNorm * RayBias, Hist.SamplePos, RayBias))
+                        {
+                            float HistWeight = HistPHat * Hist.W * float(HistM) * J;
+                            OutR.WeightSum += HistWeight;
+                            OutR.M += HistM;
+                            if (HistWeight > 0.0 && Rand01(Rng) * OutR.WeightSum <= HistWeight)
+                            {
+                                OutR.SamplePos = Hist.SamplePos;
+                                OutR.SampleNormal = Hist.SampleNormal;
+                                OutR.SampleRadiance = Hist.SampleRadiance;
+                                OutR.Valid = 1u;
+                            }
+                        }
                     }
                 }
             }
@@ -197,7 +259,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
-    OutR.M = min(OutR.M, 32u);
-    OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? min(OutR.WeightSum / (float(OutR.M) * FinalPHat), 128.0) : 0.0;
+    OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? (OutR.WeightSum / (float(OutR.M) * FinalPHat)) : 0.0;
+    if (!isfinite(OutR.W)) OutR.W = 0.0;
     StoreReservoir(OutBuf, PixelIdx, OutR);
 }

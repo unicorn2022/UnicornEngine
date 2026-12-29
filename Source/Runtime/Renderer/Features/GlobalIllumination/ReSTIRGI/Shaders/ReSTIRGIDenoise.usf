@@ -71,46 +71,90 @@ FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
     return R;
 }
 
+groupshared float3 SResolveIrr[8][8];
+groupshared float  SResolveValid[8][8];
+
 [numthreads(8, 8, 1)]
-void ResolveCS(uint3 DTid : SV_DispatchThreadID)
+void ResolveCS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID)
 {
     RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
     FReSTIRViewUniformGPU ViewU = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
     uint HalfW = ViewU.HalfW;
     uint HalfH = ViewU.HalfH;
-    if (DTid.x >= HalfW || DTid.y >= HalfH)
-    {
-        return;
-    }
+    bool bInBounds = (DTid.x < HalfW && DTid.y < HalfH);
 
     Texture2D CurrDN = BindlessTextures[NonUniformResourceIndex(ResolvePC.CurrDNIdx)];
     RWTexture2D<float4> OutFinal = BindlessStorageImages[NonUniformResourceIndex(ResolvePC.OutCurrFinalUavIdx)];
 
-    float4 DN = CurrDN.Load(int3(DTid.xy, 0));
+    float4 DN = bInBounds ? CurrDN.Load(int3(DTid.xy, 0)) : float4(0.0, 0.0, 0.0, 0.0);
+    float3 CurrIrr = float3(0.0, 0.0, 0.0);
+    float ValidConf = 0.0;
+
+    if (bInBounds && DN.x > 1e-4)
+    {
+        uint PixelIdx = DTid.y * HalfW + DTid.x;
+        RWByteAddressBuffer ResBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ResBufIdx)];
+        FReservoir R = LoadReservoir(ResBuf, PixelIdx);
+        if (R.Valid != 0u && R.W > 0.0)
+        {
+            float3 ToS = R.SamplePos - R.VisiblePos;
+            float DistSq = dot(ToS, ToS);
+            if (DistSq > 1e-2)
+            {
+                float3 Dir = ToS * rsqrt(DistSq);
+                float NdotL = max(dot(DN.yzw, Dir), 0.0);
+                CurrIrr = R.SampleRadiance * (NdotL * R.W / PI);
+                if (!all(isfinite(CurrIrr))) CurrIrr = float3(0.0, 0.0, 0.0);
+                else ValidConf = 1.0;
+            }
+        }
+    }
+
+    // M21-8: Adaptive local moment (Mean + k * Sigma) firefly suppression instead of fixed 12/16 hard clamp
+    SResolveIrr[GTid.y][GTid.x] = CurrIrr;
+    SResolveValid[GTid.y][GTid.x] = (ValidConf > 0.5) ? 1.0 : 0.0;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (!bInBounds)
+    {
+        return;
+    }
     if (DN.x <= 1e-4)
     {
         OutFinal[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
-    uint PixelIdx = DTid.y * HalfW + DTid.x;
-    RWByteAddressBuffer ResBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ResBufIdx)];
-    FReservoir R = LoadReservoir(ResBuf, PixelIdx);
-
-    float3 CurrIrr = float3(0.0, 0.0, 0.0);
-    float ValidConf = 0.0;
-    if (R.Valid != 0u && R.W > 0.0)
+    float M1 = 0.0;
+    float M2 = 0.0;
+    float Count = 0.0;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
     {
-        float3 ToS = R.SamplePos - R.VisiblePos;
-        float DistSq = dot(ToS, ToS);
-        if (DistSq > 1e-2)
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
         {
-            float3 Dir = ToS * rsqrt(DistSq);
-            float NdotL = max(dot(DN.yzw, Dir), 0.0);
-            CurrIrr = R.SampleRadiance * (NdotL * R.W / PI);
-            float Lum = Luminance(CurrIrr);
-            if (Lum > 16.0) CurrIrr *= (16.0 / Lum);
-            ValidConf = 1.0;
+            int nx = clamp(int(GTid.x) + dx, 0, 7);
+            int ny = clamp(int(GTid.y) + dy, 0, 7);
+            if (SResolveValid[ny][nx] > 0.5)
+            {
+                float L = Luminance(SResolveIrr[ny][nx]);
+                M1 += L;
+                M2 += L * L;
+                Count += 1.0;
+            }
+        }
+    }
+    if (Count >= 3.0)
+    {
+        float Mean = M1 / Count;
+        float Variance = max(M2 / Count - Mean * Mean, 0.0);
+        float Sigma = sqrt(Variance);
+        float Limit = max(Mean + 4.5 * max(Sigma, 0.25), 2.0);
+        float CurrLum = Luminance(CurrIrr);
+        if (CurrLum > Limit)
+        {
+            CurrIrr *= (Limit / CurrLum);
         }
     }
 

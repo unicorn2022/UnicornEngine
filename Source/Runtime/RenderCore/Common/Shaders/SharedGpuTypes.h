@@ -90,7 +90,7 @@ struct FGPUMeshlet
     UNICORN_UINT VertexCount;
     UNICORN_UINT TriangleCount;
     UNICORN_UINT MaterialIndex;
-    UNICORN_UINT Pad;
+    UNICORN_UINT FirstUniqueVertex;
 #ifdef __cplusplus
     FGPUMeshlet()
     {
@@ -175,6 +175,29 @@ struct FGPUDrawIndexedIndirectCommand
     FGPUDrawIndexedIndirectCommand()
         : IndexCount(0), InstanceCount(0), FirstIndex(0), VertexOffset(0), FirstInstance(0) {}
 #endif
+};
+
+// 12 bytes matching VkDrawMeshTasksIndirectCommandEXT
+struct FGPUDrawMeshTasksIndirectCommand
+{
+    UNICORN_UINT GroupCountX;
+    UNICORN_UINT GroupCountY;
+    UNICORN_UINT GroupCountZ;
+};
+
+// 8 bytes per-compacted-triangle metadata for Compute Index Compaction VisRaster fallback
+struct FCompactedTriMetaGPU
+{
+    UNICORN_UINT PackedVisID;
+    UNICORN_UINT MaterialIndex;
+};
+
+// 80 bytes LightingComposite uniform buffer (camera pos + inverse VP for Fresnel KD)
+struct FLightingCompositeUniformGPU
+{
+    FShaderMat4 InvViewProj;
+    UNICORN_FLOAT3 CameraPos;
+    float Pad0;
 };
 
 // 16 bytes per-TLAS-instance ray tracing lookup info
@@ -383,6 +406,9 @@ static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 b
 static_assert(sizeof(FGPUMeshletInstance) == 8, "FGPUMeshletInstance must be 8 bytes");
 static_assert(sizeof(FGPUMaterialData) == 64, "FGPUMaterialData must be 64 bytes");
 static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
+static_assert(sizeof(FGPUDrawMeshTasksIndirectCommand) == 12, "FGPUDrawMeshTasksIndirectCommand must be 12 bytes");
+static_assert(sizeof(FCompactedTriMetaGPU) == 8, "FCompactedTriMetaGPU must be 8 bytes");
+static_assert(sizeof(FLightingCompositeUniformGPU) == 80, "FLightingCompositeUniformGPU must be 80 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
 static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");
@@ -691,6 +717,9 @@ static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 b
 static_assert(sizeof(FGPUMeshletInstance) == 8, "FGPUMeshletInstance must be 8 bytes");
 static_assert(sizeof(FGPUMaterialData) == 64, "FGPUMaterialData must be 64 bytes");
 static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
+static_assert(sizeof(FGPUDrawMeshTasksIndirectCommand) == 12, "FGPUDrawMeshTasksIndirectCommand must be 12 bytes");
+static_assert(sizeof(FCompactedTriMetaGPU) == 8, "FCompactedTriMetaGPU must be 8 bytes");
+static_assert(sizeof(FLightingCompositeUniformGPU) == 80, "FLightingCompositeUniformGPU must be 80 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
 static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");

@@ -382,7 +382,7 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         PC.OutAtlasUavIdx    = Ctx.GetTexture(CurrIrrH)->GetBindlessUAVIndex();
         PC.LinearSamplerIdx  = LinearClampSampler->GetBindlessIndex();
         Cmd.SetPushConstants(&PC, sizeof(PC));
-        Cmd.Dispatch((IrrAtlasW + 7u) / 8u, (IrrAtlasH + 7u) / 8u, 1u);
+        Cmd.Dispatch(TotalProbes, 1u, 1u);
     });
 
     // Pass 3: Update Chebyshev Visibility Atlas (16x16 + 1px border)
@@ -400,7 +400,7 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         PC.OutAtlasUavIdx    = Ctx.GetTexture(CurrVisH)->GetBindlessUAVIndex();
         PC.LinearSamplerIdx  = LinearClampSampler->GetBindlessIndex();
         Cmd.SetPushConstants(&PC, sizeof(PC));
-        Cmd.Dispatch((VisAtlasW + 7u) / 8u, (VisAtlasH + 7u) / 8u, 1u);
+        Cmd.Dispatch(TotalProbes, 1u, 1u);
     });
 
     // Pass 4: Trilinear 8-probe gather with Chebyshev variance visibility test

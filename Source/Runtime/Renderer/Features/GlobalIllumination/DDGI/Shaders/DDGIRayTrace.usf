@@ -269,9 +269,10 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
         }
     }
 
-    // Clamp extreme fireflies for stable temporal integration
+    // Guard against NaN/Inf and extreme numeric spikes without crushing emissive color bleeding
     float Lum = dot(Radiance, float3(0.2126, 0.7152, 0.0722));
-    if (Lum > 12.0) Radiance *= (12.0 / Lum);
+    if (!all(isfinite(Radiance))) Radiance = float3(0.0, 0.0, 0.0);
+    else if (Lum > 64.0) Radiance *= (64.0 / Lum);
 
     RWByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
     FDDGIRayPayloadGPU OutRay;

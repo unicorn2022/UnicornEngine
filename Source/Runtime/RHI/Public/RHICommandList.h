@@ -69,7 +69,10 @@ enum class ERHICommandType : uint8
     BindIndexBuffer,
     Draw,
     DrawIndexed,
+    DrawIndirect,
+    DrawIndexedIndirect,
     DrawIndexedIndirectCount,
+    DrawMeshTasksIndirect,
     Dispatch,
     FillBuffer,
     CopyBuffer,
@@ -311,6 +314,14 @@ struct FRHICmdDrawIndexedIndirectCount
     uint32 Stride = 0;
 };
 
+struct FRHICmdDrawIndirect
+{
+    FRHIBuffer* ArgBuffer = nullptr;
+    uint64 ArgOffset = 0;
+    uint32 DrawCount = 1;
+    uint32 Stride = 0;
+};
+
 struct FRHICmdDispatch
 {
     uint32 GroupCountX = 1;
@@ -548,7 +559,10 @@ public:
     void BindIndexBuffer(const FRHIBufferRef& Buffer, uint64 Offset = 0, bool bUInt32 = true);
     void Draw(uint32 VertexCount, uint32 InstanceCount = 1, uint32 FirstVertex = 0, uint32 FirstInstance = 0);
     void DrawIndexed(uint32 IndexCount, uint32 InstanceCount = 1, uint32 FirstIndex = 0, int32 VertexOffset = 0, uint32 FirstInstance = 0);
+    void DrawIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride);
+    void DrawIndexedIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride);
     void DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, const FRHIBufferRef& CountBuffer, uint64 CountOffset, uint32 MaxDrawCount, uint32 Stride);
+    void DrawMeshTasksIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride);
     void Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 GroupCountZ);
     void FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value);
     void CopyBuffer(const FRHIBufferRef& Src, uint64 SrcOffset, const FRHIBufferRef& Dst, uint64 DstOffset, uint64 SizeBytes);

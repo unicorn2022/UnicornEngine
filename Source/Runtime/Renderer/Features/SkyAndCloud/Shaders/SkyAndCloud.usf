@@ -125,9 +125,9 @@ float SampleCloudDensity(float3 WorldPosCm, float TimeSec, float Coverage, float
     }
 
     float3 WindOffset = float3(TimeSec * WindSpeed * 0.06, TimeSec * WindSpeed * 0.025, 0.0);
-    float3 SampleCoord = WorldPosCm * 0.0000032 + WindOffset; // ~3.1 km macro cells
+    float3 SampleCoord = WorldPosCm * 0.0000048 + WindOffset; // ~2.1 km macro cells for atrium sky visibility
     float Shape = Fbm4(SampleCoord);
-    float Threshold = lerp(0.72, 0.30, saturate(Coverage));
+    float Threshold = lerp(0.68, 0.28, saturate(Coverage));
     float Raw = saturate((Shape - Threshold) / max(1.0 - Threshold, 0.08));
     return Raw * HeightProfile * DensityScale;
 }
@@ -143,9 +143,9 @@ float4 RayMarchVolumetricClouds(
     float DensityScale,
     float WindSpeed)
 {
-    // Cloud slab: 1500m - 4200m (1 unit = 1 cm)
-    const float CloudBottom = 150000.0;
-    const float CloudTop    = 420000.0;
+    // Cloud slab: 900m - 2600m (1 unit = 1 cm)
+    const float CloudBottom = 90000.0;
+    const float CloudTop    = 260000.0;
     if (RayDir.z <= 0.015 || Coverage <= 0.005 || DensityScale <= 0.005)
     {
         return float4(0.0, 0.0, 0.0, 1.0);
@@ -188,7 +188,7 @@ float4 RayMarchVolumetricClouds(
             float3 StepCol = SunRad * BeerSun * (0.45 + 1.8 * Phase) * (0.4 + 0.6 * Powder)
                            + AmbientCol * lerp(0.55, 1.15, H);
 
-            float Alpha = 1.0 - exp(-D * StepLen * 0.000018);
+            float Alpha = 1.0 - exp(-D * StepLen * 0.000045);
             LightAccum += Transmittance * StepCol * Alpha;
             Transmittance *= (1.0 - Alpha);
             if (Transmittance < 0.02)
@@ -260,10 +260,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    // Subtle aerial perspective fog on distant geometry (decoupled from ground hemisphere)
+    // Subtle aerial perspective fog starting beyond 18m so indoor rooms stay crisp and high-contrast
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
     float Dist = length(WorldPos - CamPos);
-    float FogFactor = min(0.35, 1.0 - exp(-Dist * FogDensity));
+    float EffDist = max(0.0, Dist - 1800.0);
+    float FogFactor = min(0.28, 1.0 - exp(-EffDist * FogDensity * 0.65));
     float3 FogRayDir = normalize(float3(RayDir.x, RayDir.y, max(RayDir.z, 0.05)));
     float3 HorizonFogCol = EvaluateSkyAtmosphere(FogRayDir, SunDir, SunColor, SunIntensity);
     float3 FinalColor = lerp(InputHDR.rgb, HorizonFogCol, FogFactor);

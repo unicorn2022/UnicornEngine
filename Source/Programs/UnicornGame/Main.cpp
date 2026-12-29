@@ -1,4 +1,5 @@
 #include "Engine.h"
+#include "GPUDrivenVisibilityPass.h"
 #include "GameExporter.h"
 #include "Misc/Paths.h"
 
@@ -95,6 +96,7 @@ namespace
             else if (std::strcmp(Argv[i], "--taa") == 0) P.TAAOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--dlss-quality") == 0) P.DLSSQualityOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--rdg-aliasing") == 0) P.RDGAliasingOverride = Argv[++i];
+            else if (std::strcmp(Argv[i], "--no-mesh-shader") == 0) FGPUDrivenVisibilityPass::GForceDisableMeshShader = true;
             else if (std::strcmp(Argv[i], "--camera-preset") == 0) P.CameraPreset = std::atoi(Argv[++i]);
             else if (std::strcmp(Argv[i], "--dump-frame") == 0) P.DumpFramePath = Argv[++i];
             else if (std::strcmp(Argv[i], "--width") == 0) P.InitialW = static_cast<uint32>(std::max(64, std::atoi(Argv[++i])));

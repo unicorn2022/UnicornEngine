@@ -345,9 +345,7 @@ float3 ShadeRTHit(
     if (MaxBounces == 1u)
     {
         float3 R1 = Emissive + EvalDirectAndSun(View, HitPos, HitN, Albedo);
-        float Lum1 = Luminance(R1);
-        if (Lum1 > 12.0) R1 *= (12.0 / Lum1);
-        return R1;
+        return all(isfinite(R1)) ? R1 : float3(0.0, 0.0, 0.0);
     }
 
     // Bounce >= 3: for visible non-emissive surfaces, reuse previous frame's full outgoing radiance
@@ -372,9 +370,7 @@ float3 ShadeRTHit(
                     {
                         float FeedbackGain = 1.0 - pow(0.55, float(MaxBounces - 1u));
                         float3 PrevLo = PrevColorTex.SampleLevel(NearSamp, PrevUV, 0).rgb * FeedbackGain;
-                        float PLum = Luminance(PrevLo);
-                        if (PLum > 12.0) PrevLo *= (12.0 / PLum);
-                        return PrevLo;
+                        return all(isfinite(PrevLo)) ? PrevLo : float3(0.0, 0.0, 0.0);
                     }
                 }
             }
@@ -505,9 +501,7 @@ float3 ShadeRTHit(
     }
 #endif
 
-    float Lum = Luminance(Radiance);
-    if (Lum > 12.0) Radiance *= (12.0 / Lum);
-    return Radiance;
+    return all(isfinite(Radiance)) ? Radiance : float3(0.0, 0.0, 0.0);
 }
 
 [numthreads(8, 8, 1)]
@@ -634,10 +628,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     float CosLight = abs(dot(LNorm, -Dir));
                     if (NdotL <= 1e-4 || CosLight <= 1e-4) continue;
 
-                    float3 ClampedEm = LEm;
-                    float EmLum = Luminance(ClampedEm);
-                    if (EmLum > 16.0) ClampedEm *= (16.0 / EmLum);
-
+                    float3 ClampedEm = all(isfinite(LEm)) ? LEm : float3(0.0, 0.0, 0.0);
                     float p1 = AreaPdf * max(DistSq, 1e-2) / max(CosLight, 0.05);
                     float PHat = Luminance(ClampedEm) * NdotL;
                     float w = PHat / max(p1, 1e-5);

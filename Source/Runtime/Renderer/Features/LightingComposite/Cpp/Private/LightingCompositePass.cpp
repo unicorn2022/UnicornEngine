@@ -1,6 +1,7 @@
 #include "LightingCompositePass.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
+#include "SharedGpuTypes.h"
 
 namespace
 {
@@ -23,6 +24,7 @@ namespace
         uint32 bHasSSGI;
         uint32 bHasDDGI;
         float SkyIBLScale;
+        uint32 UniformBufIdx;
     };
 }
 
@@ -73,11 +75,23 @@ bool FLightingCompositePass::Initialize(FDynamicRHI& RHI)
     }
     CompositePSO = RHI.CreateComputePipelineState(
         RHI.CreateShader(EShaderFrequency::Compute, Out.SpirvBytes, "MainCS", "LightingComposite_CS"), "LightingComposite_PSO");
-    return LinearClampSampler && NearestClampSampler && CompositePSO;
+    for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+    {
+        UniformBuffers[i] = RHI.CreateBuffer({
+            sizeof(FLightingCompositeUniformGPU), sizeof(FLightingCompositeUniformGPU),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("LightingComposite_Uniform_") + std::to_string(i)
+        });
+    }
+    return LinearClampSampler && NearestClampSampler && CompositePSO && UniformBuffers[0];
 }
 
 void FLightingCompositePass::Shutdown()
 {
+    for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+    {
+        UniformBuffers[i].reset();
+    }
     CompositePSO.reset();
     NearestClampSampler.reset();
     LinearClampSampler.reset();
@@ -115,10 +129,21 @@ void FLightingCompositePass::AddToRDG(
     if (bHasSSGI) Reads.push_back({ SSGIIrradiance, ERHIAccess::SRVCompute });
     if (bHasDDGI) Reads.push_back({ DDGIIrradiance, ERHIAccess::SRVCompute });
 
+    const uint32 Slot = static_cast<uint32>(FrameCounter++ % GMaxFramesInFlight);
+    FRHIBufferRef ActiveUB = UniformBuffers[Slot];
+    FLightingCompositeUniformGPU U{};
+    U.InvViewProj.StoreFrom(View.InvViewProjMatrix);
+    U.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
+    U.Pad0 = 0.0f;
+
     Builder.AddPass("LightingCompositePass", Reads, { { OutputCompositeHDR, ERHIAccess::UAVCompute } },
-        [this, DirectHDR, GBuffer, SSGIIrradiance, DDGIIrradiance, OutputCompositeHDR, W, H, Mode, GIIntensity, SkyIBLScale, bHasSSGI, bHasDDGI](FRDGPassExecuteContext& Ctx)
+        [this, ActiveUB, U, DirectHDR, GBuffer, SSGIIrradiance, DDGIIrradiance, OutputCompositeHDR, W, H, Mode, GIIntensity, SkyIBLScale, bHasSSGI, bHasDDGI](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
+        if (ActiveUB)
+        {
+            Cmd.UpdateBuffer(ActiveUB, &U, sizeof(U));
+        }
         Cmd.SetComputePipeline(CompositePSO);
         const uint32 DirectIdx = Ctx.GetTexture(DirectHDR)->GetBindlessIndex();
         FLightingCompositePC PC{};
@@ -139,6 +164,7 @@ void FLightingCompositePass::AddToRDG(
         PC.bHasSSGI          = bHasSSGI ? 1u : 0u;
         PC.bHasDDGI          = bHasDDGI ? 1u : 0u;
         PC.SkyIBLScale       = std::clamp(SkyIBLScale, 0.0f, 1.0f);
+        PC.UniformBufIdx     = ActiveUB ? ActiveUB->GetBindlessIndex() : UINT32_MAX;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
     });

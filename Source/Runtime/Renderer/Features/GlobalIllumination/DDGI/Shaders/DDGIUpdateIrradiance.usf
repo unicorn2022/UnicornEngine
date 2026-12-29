@@ -1,5 +1,7 @@
 // ============================================================================
 // DDGI Octahedral Irradiance Atlas Update (8x8 interior + 1px mirrored border)
+// M21-7: One workgroup per probe; preload rays into groupshared memory and
+// mirror interior texels directly to borders/corners (eliminates 56% redundant rays).
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
@@ -22,8 +24,10 @@ ConstantBuffer<FDDGIUpdatePC> PC;
 static const uint ATLAS_PROBES_X = 64u;
 static const uint TILE_SIZE = 10u;
 static const uint INTERIOR = 8u;
-static const uint ATLAS_W = 640u;
-static const uint ATLAS_H = 320u;
+
+groupshared float3 SRayDir[128];
+groupshared float3 SRayRad[128];
+groupshared float3 SInterior[8][8];
 
 float3 SphericalFibonacci(uint Idx, uint Total)
 {
@@ -34,38 +38,10 @@ float3 SphericalFibonacci(uint Idx, uint Total)
     return float3(cos(Phi) * R, sin(Phi) * R, Z);
 }
 
-uint2 MirrorBorderCoord(uint2 Local)
-{
-    bool bLeft   = (Local.x == 0u);
-    bool bRight  = (Local.x == TILE_SIZE - 1u);
-    bool bTop    = (Local.y == 0u);
-    bool bBottom = (Local.y == TILE_SIZE - 1u);
-
-    if ((bLeft || bRight) && (bTop || bBottom))
-    {
-        return uint2(bLeft ? INTERIOR : 1u, bTop ? INTERIOR : 1u);
-    }
-    if (bTop)    return uint2(TILE_SIZE - 1u - Local.x, 1u);
-    if (bBottom) return uint2(TILE_SIZE - 1u - Local.x, INTERIOR);
-    if (bLeft)   return uint2(1u, TILE_SIZE - 1u - Local.y);
-    if (bRight)  return uint2(INTERIOR, TILE_SIZE - 1u - Local.y);
-    return Local;
-}
-
 [numthreads(8, 8, 1)]
-void MainCS(uint3 DTid : SV_DispatchThreadID)
+void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint GI : SV_GroupIndex)
 {
-    if (DTid.x >= ATLAS_W || DTid.y >= ATLAS_H)
-    {
-        return;
-    }
-
-    uint TileX = DTid.x / TILE_SIZE;
-    uint TileY = DTid.y / TILE_SIZE;
-    uint ProbeIdx = TileY * ATLAS_PROBES_X + TileX;
-    uint2 Local = uint2(DTid.x % TILE_SIZE, DTid.y % TILE_SIZE);
-    uint2 InteriorCoord = MirrorBorderCoord(Local) - uint2(1u, 1u);
-
+    uint ProbeIdx = Gid.x;
     RWByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
     FDDGIVolumeUniformGPU Vol = VolBuf.Load<FDDGIVolumeUniformGPU>(0u);
     if (ProbeIdx >= Vol.ProbeCountX * Vol.ProbeCountY * Vol.ProbeCountZ)
@@ -73,43 +49,82 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
+    uint RayCount = min(Vol.RaysPerProbe, 128u);
     float3 Basis0 = Vol.RandomBasis0;
-    float Hysteresis = Vol.Hysteresis;
     float3 Basis1 = Vol.RandomBasis1;
     float3 Basis2 = Vol.RandomBasis2;
-    uint RayCount = Vol.RaysPerProbe;
+    float Hysteresis = Vol.Hysteresis;
     uint bHasPrev = Vol.bHasPrevAtlas;
+
+    // Collaboratively preload all probe rays into groupshared memory
+    RWByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
+    for (uint r = GI; r < RayCount; r += 64u)
+    {
+        float3 LocalDir = SphericalFibonacci(r, RayCount);
+        SRayDir[r] = normalize(Basis0 * LocalDir.x + Basis1 * LocalDir.y + Basis2 * LocalDir.z);
+        FDDGIRayPayloadGPU RP = RayBuf.Load<FDDGIRayPayloadGPU>((ProbeIdx * RayCount + r) * sizeof(FDDGIRayPayloadGPU));
+        SRayRad[r] = float3(RP.RadianceR, RP.RadianceG, RP.RadianceB);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Compute ONLY the 8x8 interior texels
+    uint TileX = ProbeIdx % ATLAS_PROBES_X;
+    uint TileY = ProbeIdx / ATLAS_PROBES_X;
+    uint2 TileOrigin = uint2(TileX * TILE_SIZE, TileY * TILE_SIZE);
+    uint2 InteriorCoord = GTid.xy;
+    uint2 OutCoord = TileOrigin + InteriorCoord + uint2(1u, 1u);
 
     float2 OctUV = (float2(InteriorCoord) + 0.5) / float(INTERIOR);
     float3 TexelDir = DecodeOctNormal(OctUV);
 
-    RWByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
     float3 Accum = float3(0.0, 0.0, 0.0);
     float WeightSum = 0.0;
-
-    for (uint r = 0u; r < RayCount; ++r)
+    for (uint i = 0u; i < RayCount; ++i)
     {
-        float3 LocalDir = SphericalFibonacci(r, RayCount);
-        float3 RayDir = normalize(Basis0 * LocalDir.x + Basis1 * LocalDir.y + Basis2 * LocalDir.z);
-        float W = max(dot(RayDir, TexelDir), 0.0);
+        float W = max(dot(SRayDir[i], TexelDir), 0.0);
         if (W > 1e-4)
         {
-            FDDGIRayPayloadGPU RP = RayBuf.Load<FDDGIRayPayloadGPU>((ProbeIdx * RayCount + r) * sizeof(FDDGIRayPayloadGPU));
-            float3 Rad = float3(RP.RadianceR, RP.RadianceG, RP.RadianceB);
-            Accum += Rad * W;
+            Accum += SRayRad[i] * W;
             WeightSum += W;
         }
     }
 
     float3 NewIrr = (WeightSum > 1e-4) ? (Accum / WeightSum) : float3(0.0, 0.0, 0.0);
-
     RWTexture2D<float4> OutAtlas = BindlessStorageImages[NonUniformResourceIndex(PC.OutAtlasUavIdx)];
     if (bHasPrev != 0u)
     {
         Texture2D PrevAtlas = BindlessTextures[NonUniformResourceIndex(PC.PrevAtlasIdx)];
-        float3 PrevIrr = PrevAtlas.Load(int3(DTid.xy, 0)).rgb;
+        float3 PrevIrr = PrevAtlas.Load(int3(OutCoord, 0)).rgb;
         NewIrr = lerp(NewIrr, PrevIrr, Hysteresis);
     }
 
-    OutAtlas[DTid.xy] = float4(NewIrr, 1.0);
+    SInterior[InteriorCoord.y][InteriorCoord.x] = NewIrr;
+    OutAtlas[OutCoord] = float4(NewIrr, 1.0);
+    GroupMemoryBarrierWithGroupSync();
+
+    // Mirror 1px borders and corners directly from groupshared interior texels (zero redundant convolution)
+    if (InteriorCoord.y == 0u)
+    {
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 2u - InteriorCoord.x, 0u)] = float4(SInterior[0][InteriorCoord.x], 1.0);
+    }
+    if (InteriorCoord.y == INTERIOR - 1u)
+    {
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 2u - InteriorCoord.x, TILE_SIZE - 1u)] = float4(SInterior[INTERIOR - 1u][InteriorCoord.x], 1.0);
+    }
+    if (InteriorCoord.x == 0u)
+    {
+        OutAtlas[TileOrigin + uint2(0u, TILE_SIZE - 2u - InteriorCoord.y)] = float4(SInterior[InteriorCoord.y][0], 1.0);
+    }
+    if (InteriorCoord.x == INTERIOR - 1u)
+    {
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 1u, TILE_SIZE - 2u - InteriorCoord.y)] = float4(SInterior[InteriorCoord.y][INTERIOR - 1u], 1.0);
+    }
+
+    if (GI == 0u)
+    {
+        OutAtlas[TileOrigin + uint2(0u, 0u)] = float4(SInterior[INTERIOR - 1u][INTERIOR - 1u], 1.0);
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 1u, 0u)] = float4(SInterior[INTERIOR - 1u][0], 1.0);
+        OutAtlas[TileOrigin + uint2(0u, TILE_SIZE - 1u)] = float4(SInterior[0][INTERIOR - 1u], 1.0);
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 1u, TILE_SIZE - 1u)] = float4(SInterior[0][0], 1.0);
+    }
 }

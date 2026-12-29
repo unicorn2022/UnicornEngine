@@ -1,0 +1,206 @@
+// ============================================================================
+// Compute Triangle/Index Compaction & Indirect Argument Builder (M21-4)
+// Used for:
+//   - BuildMeshTaskArgsCS: builds VkDrawMeshTasksIndirectCommandEXT (1 group)
+//   - CompactTrianglesCS: fallback path for devices without VK_EXT_mesh_shader;
+//     compacts surviving triangles into a single DrawIndexedIndirect command
+//     with degenerate / frustum / sub-pixel culling.
+//   - CompactVisRasterVS / PS: single-draw indirect rasterization matching
+//     VisibilityResolve.usf's packed R32_UINT encoding.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+#ifdef UNICORN_READONLY_BINDLESS_BUFFERS
+#define UNICORN_COMPACT_BUF ByteAddressBuffer
+#else
+#define UNICORN_COMPACT_BUF RWByteAddressBuffer
+#endif
+
+struct FCompactPC
+{
+    float4x4 ViewProj;
+    uint InstanceBufferIdx;
+    uint MeshletBufferIdx;
+    uint MeshletInstanceBufferIdx;
+    uint VertexPoolIdx;
+    uint IndexPoolIdx;
+    uint VisibleListIdx;
+    uint VisibleCountIdx;
+    uint MeshTaskArgsIdx;
+    uint CompactedIndexBufIdx;
+    uint CompactedMetaBufIdx;
+    uint CompactedDrawArgsIdx;
+    uint MaterialBufferIdx;
+    uint LinearSamplerIdx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+    uint MaxCompactedTris;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FCompactPC> PC;
+
+#ifndef UNICORN_READONLY_BINDLESS_BUFFERS
+[numthreads(1, 1, 1)]
+void BuildMeshTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    RWByteAddressBuffer TaskArgs  = BindlessBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
+    uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
+    FGPUDrawMeshTasksIndirectCommand Cmd;
+    Cmd.GroupCountX = (TotalVisible + 31u) / 32u;
+    Cmd.GroupCountY = 1u;
+    Cmd.GroupCountZ = 1u;
+    TaskArgs.Store<FGPUDrawMeshTasksIndirectCommand>(0u, Cmd);
+}
+
+[numthreads(64, 1, 1)]
+void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+    RWByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
+    if (Gid.x >= TotalVisible)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
+    uint MeshletInstID = VisListBuf.Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
+
+    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    RWByteAddressBuffer IdxBuf    = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
+    RWByteAddressBuffer OutIdxBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedIndexBufIdx)];
+    RWByteAddressBuffer OutMeta   = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    RWByteAddressBuffer OutArgs   = BindlessBuffers[NonUniformResourceIndex(PC.CompactedDrawArgsIdx)];
+
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    float4x4 MVP = mul(PC.ViewProj, WorldMat);
+    float2 VPSize = float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
+
+    for (uint t = GTid.x; t < ML.TriangleCount; t += 64u)
+    {
+        FTriangleIndicesGPU Tri = IdxBuf.Load<FTriangleIndicesGPU>((ML.FirstDrawIndex + t * 3u) * sizeof(FUIntElemGPU));
+        uint GI0 = Inst.BaseVertex + Tri.I0;
+        uint GI1 = Inst.BaseVertex + Tri.I1;
+        uint GI2 = Inst.BaseVertex + Tri.I2;
+
+        float3 P0 = VtxBuf.Load<FStaticMeshVertexGPU>(GI0 * sizeof(FStaticMeshVertexGPU)).Position;
+        float3 P1 = VtxBuf.Load<FStaticMeshVertexGPU>(GI1 * sizeof(FStaticMeshVertexGPU)).Position;
+        float3 P2 = VtxBuf.Load<FStaticMeshVertexGPU>(GI2 * sizeof(FStaticMeshVertexGPU)).Position;
+
+        float4 C0 = mul(MVP, float4(P0, 1.0));
+        float4 C1 = mul(MVP, float4(P1, 1.0));
+        float4 C2 = mul(MVP, float4(P2, 1.0));
+
+        // Conservative frustum / sub-pixel culling only when all vertices are strictly in front of near plane
+        if (C0.w > 1e-4 && C1.w > 1e-4 && C2.w > 1e-4)
+        {
+            float2 N0 = C0.xy / C0.w;
+            float2 N1 = C1.xy / C1.w;
+            float2 N2 = C2.xy / C2.w;
+            float2 MinN = min(min(N0, N1), N2);
+            float2 MaxN = max(max(N0, N1), N2);
+            if (MaxN.x < -1.0 || MinN.x > 1.0 || MaxN.y < -1.0 || MinN.y > 1.0)
+            {
+                continue;
+            }
+            float MaxZ = max(max(C0.z / C0.w, C1.z / C1.w), C2.z / C2.w);
+            if (MaxZ < 0.0)
+            {
+                continue;
+            }
+            float2 S0 = (N0 * 0.5 + 0.5) * VPSize;
+            float2 S1 = (N1 * 0.5 + 0.5) * VPSize;
+            float2 S2 = (N2 * 0.5 + 0.5) * VPSize;
+            float Area2 = abs((S1.x - S0.x) * (S2.y - S0.y) - (S2.x - S0.x) * (S1.y - S0.y));
+            if (Area2 < 1e-4)
+            {
+                continue;
+            }
+        }
+
+        uint PrevIndexCount = 0u;
+        OutArgs.InterlockedAdd(0u, 3u, PrevIndexCount);
+        uint TriSlot = PrevIndexCount / 3u;
+        if (TriSlot >= PC.MaxCompactedTris)
+        {
+            continue;
+        }
+
+        FTriangleIndicesGPU OutTri;
+        OutTri.I0 = GI0;
+        OutTri.I1 = GI1;
+        OutTri.I2 = GI2;
+        OutIdxBuf.Store<FTriangleIndicesGPU>(TriSlot * sizeof(FTriangleIndicesGPU), OutTri);
+
+        FCompactedTriMetaGPU Meta;
+        Meta.PackedVisID = ((MeshletInstID + 1u) << 7u) | (t & 0x7Fu);
+        Meta.MaterialIndex = ML.MaterialIndex;
+        OutMeta.Store<FCompactedTriMetaGPU>(TriSlot * sizeof(FCompactedTriMetaGPU), Meta);
+    }
+}
+#endif // !UNICORN_READONLY_BINDLESS_BUFFERS
+
+struct FCompactVSOutput
+{
+    float4 Position : SV_POSITION;
+    [[vk::location(0)]] float2 UV : TEXCOORD0;
+};
+
+FCompactVSOutput CompactVisRasterVS(uint VertexID : SV_VertexID)
+{
+    UNICORN_COMPACT_BUF MetaBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    UNICORN_COMPACT_BUF MLInstBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    UNICORN_COMPACT_BUF InstBuf    = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    UNICORN_COMPACT_BUF CompIdxBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedIndexBufIdx)];
+    UNICORN_COMPACT_BUF VtxBuf     = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+
+    uint TriSlot = VertexID / 3u;
+    uint GlobalVertIdx = CompIdxBuf.Load<FUIntElemGPU>(VertexID * sizeof(FUIntElemGPU)).Value;
+    FStaticMeshVertexGPU V = VtxBuf.Load<FStaticMeshVertexGPU>(GlobalVertIdx * sizeof(FStaticMeshVertexGPU));
+
+    FCompactedTriMetaGPU Meta = MetaBuf.Load<FCompactedTriMetaGPU>(TriSlot * sizeof(FCompactedTriMetaGPU));
+    uint MeshletInstID = (Meta.PackedVisID >> 7u) - 1u;
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+
+    FCompactVSOutput Out;
+    Out.Position = mul(PC.ViewProj, mul(WorldMat, float4(V.Position, 1.0)));
+    Out.UV = V.UV;
+    return Out;
+}
+
+uint CompactVisRasterPS(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
+{
+    UNICORN_COMPACT_BUF MetaBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    UNICORN_COMPACT_BUF MatBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+
+    FCompactedTriMetaGPU Meta = MetaBuf.Load<FCompactedTriMetaGPU>(PrimID * sizeof(FCompactedTriMetaGPU));
+    FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(Meta.MaterialIndex * sizeof(FGPUMaterialData));
+    uint Flags = Mat.Flags;
+    if ((Flags & 1u) != 0u)
+    {
+        uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+        if (AlbedoIdx != 0xFFFFu)
+        {
+            float Cutoff = float(Flags >> 16u) / 65535.0;
+            SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+            float Alpha = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].Sample(Samp, Input.UV).a;
+            if (Alpha < Cutoff)
+            {
+                discard;
+            }
+        }
+    }
+
+    return Meta.PackedVisID;
+}

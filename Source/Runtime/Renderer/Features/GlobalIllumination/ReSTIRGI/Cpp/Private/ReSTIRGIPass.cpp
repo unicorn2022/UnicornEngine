@@ -152,7 +152,7 @@ bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
     RTKey.SetBool("USE_RAY_QUERY", bHardwareRayQueryAvailable);
 
     InitialPSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIInitial.usf",  "MainCS",    "ReSTIRGI_InitialPSO", &RTKey);
-    TemporalPSO = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf", "MainCS",    "ReSTIRGI_TemporalPSO");
+    TemporalPSO = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf", "MainCS",    "ReSTIRGI_TemporalPSO", &RTKey);
     SpatialPSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGISpatial.usf",  "MainCS",    "ReSTIRGI_SpatialPSO", &RTKey);
     ResolvePSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIDenoise.usf",  "ResolveCS", "ReSTIRGI_ResolvePSO");
     DenoisePSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIAtrous.usf",   "MainCS",    "ReSTIRGI_AtrousPSO");

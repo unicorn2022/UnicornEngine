@@ -233,29 +233,16 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
 
 void EmitMeshletDrawCommand(uint MeshletInstID)
 {
-    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
-    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
-    RWByteAddressBuffer ArgsBuf   = BindlessBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
-    RWByteAddressBuffer CntBuf    = BindlessBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
-
-    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
-    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
-    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
-    uint BaseVertex     = Inst.BaseVertex;
-    uint FirstDrawIndex = ML.FirstDrawIndex;
-    uint TriangleCount  = ML.TriangleCount;
+    RWByteAddressBuffer ArgsBuf = BindlessBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
+    RWByteAddressBuffer CntBuf  = BindlessBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
 
     uint DrawIdx = 0;
     CntBuf.InterlockedAdd(0, 1u, DrawIdx);
 
-    FGPUDrawIndexedIndirectCommand DrawCmd;
-    DrawCmd.IndexCount    = TriangleCount * 3u;
-    DrawCmd.InstanceCount = 1u;
-    DrawCmd.FirstIndex    = FirstDrawIndex;
-    DrawCmd.VertexOffset  = int(BaseVertex);
-    DrawCmd.FirstInstance = MeshletInstID;
-    ArgsBuf.Store<FGPUDrawIndexedIndirectCommand>(DrawIdx * sizeof(FGPUDrawIndexedIndirectCommand), DrawCmd);
+    // M21-4: Emit compact visible MeshletInstID list (consumed by Task+Mesh Shader or Compute Index Compaction)
+    FUIntElemGPU Elem;
+    Elem.Value = MeshletInstID;
+    ArgsBuf.Store<FUIntElemGPU>(DrawIdx * sizeof(FUIntElemGPU), Elem);
 }
 
 [numthreads(64, 1, 1)]

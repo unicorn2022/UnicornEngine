@@ -2,6 +2,7 @@
 // Lighting Composite Pass (Direct PBR + Specular IBL + SSGI/DDGI Indirect)
 // ============================================================================
 #include "/Engine/Common/BRDF.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FLightingCompositePC
 {
@@ -22,6 +23,7 @@ struct FLightingCompositePC
     uint bHasSSGI;
     uint bHasDDGI;
     float SkyIBLScale;
+    uint UniformBufIdx;
 };
 
 [[vk::push_constant]]
@@ -162,8 +164,23 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 BaseColor = GBA.rgb;
     float Metallic   = GBA.a;
     float3 N         = DecodeOctNormal(GBB.xy);
+    float Roughness  = clamp(GBB.z, 0.05, 1.0);
     float AO         = GBC.a;
-    float3 KD        = (1.0 - Metallic) * BaseColor * AO;
+
+    // M21-8: Energy-conserving diffuse Fresnel attenuation: (1 - EnvBRDFApprox(F0, Roughness, NdotV))
+    float3 FresnelWeight = float3(1.0, 1.0, 1.0);
+    if (PC.UniformBufIdx != 0xFFFFFFFFu)
+    {
+        RWByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+        FLightingCompositeUniformGPU U = UBuf.Load<FLightingCompositeUniformGPU>(0u);
+        float4x4 InvVP = UnpackMat4(U.InvViewProj);
+        float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVP);
+        float3 V = normalize(U.CameraPos - WorldPos);
+        float NdotV = max(dot(N, V), 1e-4);
+        float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+        FresnelWeight = saturate(1.0 - EnvBRDFApprox(F0, Roughness, NdotV));
+    }
+    float3 KD        = (1.0 - Metallic) * FresnelWeight * BaseColor * AO;
 
     float3 SkyFallback = EvaluateHemisphereDiffuseIrradiance(N) * PC.SkyIBLScale;
     float3 IndirectIrr = SkyFallback;

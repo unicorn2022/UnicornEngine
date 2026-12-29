@@ -335,6 +335,7 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
     }
 
     // Probe optional extensions (Mesh Shader / Ray Query + Acceleration Structure)
+    bool bHasMeshShaderExt = false;
     bool bHasASExt = false;
     bool bHasRQExt = false;
     bool bHasDeferredHostOps = false;
@@ -344,7 +345,7 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
     vkEnumerateDeviceExtensionProperties(PhysicalDevice, nullptr, &ExtCount, Exts.data());
     for (const auto& E : Exts)
     {
-        if (std::strcmp(E.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME) == 0) Capabilities.bMeshShader = true;
+        if (std::strcmp(E.extensionName, VK_EXT_MESH_SHADER_EXTENSION_NAME) == 0) bHasMeshShaderExt = true;
         if (std::strcmp(E.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) bHasASExt = true;
         if (std::strcmp(E.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) bHasRQExt = true;
         if (std::strcmp(E.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) bHasDeferredHostOps = true;
@@ -355,6 +356,32 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
         if (std::strcmp(E.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0) bUseKHRCalibratedTimestamps = true;
 #endif
     }
+
+    Capabilities.bMeshShader = false;
+#ifdef VK_EXT_mesh_shader
+    if (bHasMeshShaderExt)
+    {
+        VkPhysicalDeviceMeshShaderFeaturesEXT MsFeats{};
+        MsFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+        VkPhysicalDeviceFeatures2 QueryMsFeats{};
+        QueryMsFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        QueryMsFeats.pNext = &MsFeats;
+        vkGetPhysicalDeviceFeatures2(PhysicalDevice, &QueryMsFeats);
+
+        VkPhysicalDeviceMeshShaderPropertiesEXT MsProps{};
+        MsProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT;
+        VkPhysicalDeviceProperties2 QueryMsProps{};
+        QueryMsProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        QueryMsProps.pNext = &MsProps;
+        vkGetPhysicalDeviceProperties2(PhysicalDevice, &QueryMsProps);
+
+        if (MsFeats.taskShader == VK_TRUE && MsFeats.meshShader == VK_TRUE &&
+            MsProps.maxMeshOutputVertices >= 64u && MsProps.maxMeshOutputPrimitives >= 124u)
+        {
+            Capabilities.bMeshShader = true;
+        }
+    }
+#endif
 
     if (bHasASExt && bHasRQExt && bHasDeferredHostOps)
     {
@@ -443,13 +470,28 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     RqFeats.rayQuery = VK_TRUE;
     RqFeats.pNext = &AsFeats;
 
+    void** FeatureTail = &Feat13.pNext;
     if (Capabilities.bRayQuery)
     {
         DeviceExtensions.push_back(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME);
         DeviceExtensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
         DeviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
-        Feat13.pNext = &RqFeats;
+        *FeatureTail = &RqFeats;
+        FeatureTail = &AsFeats.pNext;
     }
+
+#ifdef VK_EXT_mesh_shader
+    VkPhysicalDeviceMeshShaderFeaturesEXT MsFeats{};
+    MsFeats.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT;
+    MsFeats.taskShader = VK_TRUE;
+    MsFeats.meshShader = VK_TRUE;
+    if (Capabilities.bMeshShader)
+    {
+        DeviceExtensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        *FeatureTail = &MsFeats;
+        FeatureTail = &MsFeats.pNext;
+    }
+#endif
 #ifdef VK_KHR_calibrated_timestamps
     if (bUseKHRCalibratedTimestamps)
     {

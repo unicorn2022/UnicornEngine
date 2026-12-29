@@ -40,4 +40,6 @@ private:
     FRHISamplerRef LinearClampSampler;
     FRHISamplerRef NearestClampSampler;
     FRHIComputePipelineStateRef CompositePSO;
+    FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
+    uint64 FrameCounter = 0;
 };

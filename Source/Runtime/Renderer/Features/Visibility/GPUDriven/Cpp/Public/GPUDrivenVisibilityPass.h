@@ -24,6 +24,8 @@ public:
     const FRenderPassDesc& GetDesc() const override { return Desc; }
     FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const override;
     FGPUCullStats GetLastCullStats() const;
+    static bool GForceDisableMeshShader;
+    bool IsUsingMeshShader() const { return bUseMeshShaderPath; }
 
     // Orchestrates 5 RDG passes:
     //   1. Phase1 Cull & Raster (Frustum + Prev-frame Hi-Z -> VisibilityBuffer + SceneDepth)
@@ -50,7 +52,12 @@ private:
     FRHIComputePipelineStateRef HiZMip0PSO;
     FRHIComputePipelineStateRef HiZDownsamplePSO;
     FRHIGraphicsPipelineStateRef VisRasterPSO;
+    FRHIGraphicsPipelineStateRef VisMeshPSO;
+    FRHIGraphicsPipelineStateRef CompactVisRasterPSO;
     FRHIGraphicsPipelineStateRef VisResolvePSO;
+    FRHIComputePipelineStateRef BuildMeshTaskArgsPSO;
+    FRHIComputePipelineStateRef CompactTrianglesPSO;
+    bool bUseMeshShaderPath = false;
     FRHISamplerRef NearestClampSampler;
     FRHISamplerRef LinearRepeatSampler;
 
@@ -67,6 +74,11 @@ private:
     // Persistent GPU-Driven culling & indirect buffers (grown on demand)
     FRHIBufferRef DrawArgsBuffer;
     FRHIBufferRef DrawCountBuffer;
+    FRHIBufferRef MeshTaskArgsBuffer;
+    FRHIBufferRef CompactedIndexBuffer;
+    FRHIBufferRef CompactedMetaBuffer;
+    FRHIBufferRef CompactedDrawArgsBuffer;
+    uint32 CompactedTriCapacity = 0;
     FRHIBufferRef OccludedListBuffer;
     FRHIBufferRef OccludedCountBuffer;
     FRHIBufferRef CameraMatrixBuffers[GMaxFramesInFlight]; // 128B each: ViewProj + PrevViewProj (ring-buffered per frame in flight)

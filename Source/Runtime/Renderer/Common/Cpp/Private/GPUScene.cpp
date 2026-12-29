@@ -48,6 +48,8 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
     TArray<FStaticMeshVertex> Vertices;
     TArray<uint32> Indices;
+    TArray<uint32> MeshletUniqueVerts;
+    TArray<uint32> MeshletLocalTris;
     TArray<FGPUMeshlet> Meshlets;
     TArray<FGPUMaterialData> Materials;
     TArray<FString> MaterialEmissiveTexPaths;
@@ -162,6 +164,8 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 {
                     continue;
                 }
+                const uint32 OutFirstDrawIndex = static_cast<uint32>(Indices.size());
+                //Wait: BaseDrawIndex already holds LOD0.MeshletDrawIndices verbatim; keep FirstDrawIndex aligned!
                 FGPUMeshlet GML;
                 std::memcpy(GML.BoundsCenter, ML.BoundsCenter, sizeof(GML.BoundsCenter));
                 GML.BoundsRadius = ML.BoundsRadius;
@@ -172,8 +176,17 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 GML.VertexCount = ML.VertexCount;
                 GML.TriangleCount = ML.TriangleCount;
                 GML.MaterialIndex = Range.MaterialBase + LocalMatIdx;
-                GML.Pad = 0;
-                Meshlets.push_back(GML);
+                GML.FirstUniqueVertex = static_cast<uint32>(MeshletUniqueVerts.size());
+                (void)OutFirstDrawIndex;
+
+                // Ensure MeshletLocalTris aligns with GML.FirstDrawIndex / 3
+                const uint32 TargetFirstTri = GML.FirstDrawIndex / 3u;
+                if (MeshletLocalTris.size() < TargetFirstTri)
+                {
+                    MeshletLocalTris.resize(TargetFirstTri, 0u);
+                }
+                uint32 LocalVertMap[64]{};
+                uint32 LocalVertCount = 0;
 
                 // Collect opaque/masked triangles for hardware RayQuery BLAS & material lookup
                 if (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].bAlphaMasked)
@@ -185,12 +198,37 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                     const uint32 BaseIdx = ML.FirstDrawIndex + t * 3u;
                     if (BaseIdx + 2u < LOD0.MeshletDrawIndices.size())
                     {
-                        RTOpaqueIndices.push_back(LOD0.MeshletDrawIndices[BaseIdx + 0u]);
-                        RTOpaqueIndices.push_back(LOD0.MeshletDrawIndices[BaseIdx + 1u]);
-                        RTOpaqueIndices.push_back(LOD0.MeshletDrawIndices[BaseIdx + 2u]);
+                        const uint32 I0 = LOD0.MeshletDrawIndices[BaseIdx + 0u];
+                        const uint32 I1 = LOD0.MeshletDrawIndices[BaseIdx + 1u];
+                        const uint32 I2 = LOD0.MeshletDrawIndices[BaseIdx + 2u];
+                        RTOpaqueIndices.push_back(I0);
+                        RTOpaqueIndices.push_back(I1);
+                        RTOpaqueIndices.push_back(I2);
                         RTTriangleMaterials.push_back(GML.MaterialIndex);
+
+                        auto FindOrAddLocal = [&](uint32 VIdx) -> uint32
+                        {
+                            for (uint32 u = 0; u < LocalVertCount; ++u)
+                            {
+                                if (LocalVertMap[u] == VIdx) return u;
+                            }
+                            if (LocalVertCount < 64u)
+                            {
+                                const uint32 Slot = LocalVertCount++;
+                                LocalVertMap[Slot] = VIdx;
+                                MeshletUniqueVerts.push_back(VIdx);
+                                return Slot;
+                            }
+                            return 0u;
+                        };
+                        const uint32 L0 = FindOrAddLocal(I0);
+                        const uint32 L1 = FindOrAddLocal(I1);
+                        const uint32 L2 = FindOrAddLocal(I2);
+                        MeshletLocalTris.push_back(L0 | (L1 << 8u) | (L2 << 16u));
                     }
                 }
+                GML.VertexCount = LocalVertCount;
+                Meshlets.push_back(GML);
             }
             Range.MeshletCount = static_cast<uint32>(Meshlets.size()) - Range.MeshletOffset;
             Range.RTTriangleCount = static_cast<uint32>(RTOpaqueIndices.size() / 3u) - Range.RTFirstTriangle;
@@ -250,6 +288,8 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
     const uint64 VBBytes = Vertices.size() * sizeof(FStaticMeshVertex);
     const uint64 IBBytes = Indices.size() * sizeof(uint32);
+    const uint64 UVBytes = MeshletUniqueVerts.size() * sizeof(uint32);
+    const uint64 LTBytes = MeshletLocalTris.size() * sizeof(uint32);
     const uint64 MLBytes = Meshlets.size() * sizeof(FGPUMeshlet);
     const uint64 InstBytes = Instances.size() * sizeof(FGPUSceneInstance);
     const uint64 MLInstBytes = MeshletInstances.size() * sizeof(FGPUMeshletInstance);
@@ -267,6 +307,19 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
           EBufferUsageFlags::IndexBuffer | EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress,
           "GPUScene_IndexPool" },
         Indices.data());
+
+    if (!MeshletUniqueVerts.empty())
+    {
+        MeshletUniqueVerticesBuffer = RHI.CreateBuffer(
+            { UVBytes, sizeof(uint32), EBufferUsageFlags::StorageBuffer, "GPUScene_MeshletUniqueVerts" },
+            MeshletUniqueVerts.data());
+    }
+    if (!MeshletLocalTris.empty())
+    {
+        MeshletLocalTrianglesBuffer = RHI.CreateBuffer(
+            { LTBytes, sizeof(uint32), EBufferUsageFlags::StorageBuffer, "GPUScene_MeshletLocalTris" },
+            MeshletLocalTris.data());
+    }
 
     MeshletBuffer = RHI.CreateBuffer(
         { MLBytes, sizeof(FGPUMeshlet),
@@ -297,7 +350,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
     UniqueMeshletCount = static_cast<uint32>(Meshlets.size());
     InstanceCount = static_cast<uint32>(Instances.size());
     MeshletInstanceCount = static_cast<uint32>(MeshletInstances.size());
-    GpuPersistentBytes = VBBytes + IBBytes + MLBytes + InstBytes + MLInstBytes + MatBytes;
+    GpuPersistentBytes = VBBytes + IBBytes + UVBytes + LTBytes + MLBytes + InstBytes + MLInstBytes + MatBytes;
 
     // Upload RayQuery triangle index / material / instance lookup buffers + BLAS/TLAS
     if (!RTOpaqueIndices.empty() && !RTInstanceInfos.empty())
@@ -961,6 +1014,8 @@ void FGPUScene::Shutdown()
     MaterialBuffer.reset();
     VertexPoolBuffer.reset();
     IndexPoolBuffer.reset();
+    MeshletUniqueVerticesBuffer.reset();
+    MeshletLocalTrianglesBuffer.reset();
     InstanceCount = 0;
     UniqueModelCount = 0;
     UniqueMeshletCount = 0;

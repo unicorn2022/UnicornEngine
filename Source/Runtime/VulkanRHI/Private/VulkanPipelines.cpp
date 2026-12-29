@@ -3,6 +3,8 @@
 FVulkanGraphicsPipelineState::~FVulkanGraphicsPipelineState()
 {
     Desc.VertexShader.reset();
+    Desc.TaskShader.reset();
+    Desc.MeshShader.reset();
     Desc.PixelShader.reset();
     if (GDynamicRHI && Pipeline != VK_NULL_HANDLE)
     {
@@ -37,20 +39,45 @@ FVulkanComputePipelineState::~FVulkanComputePipelineState()
 
 FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc)
 {
+    const bool bMeshPipeline = (Desc.MeshShader != nullptr);
     auto VS = std::static_pointer_cast<FVulkanShader>(Desc.VertexShader);
+    auto TaskSh = std::static_pointer_cast<FVulkanShader>(Desc.TaskShader);
+    auto MeshSh = std::static_pointer_cast<FVulkanShader>(Desc.MeshShader);
     auto PS = std::static_pointer_cast<FVulkanShader>(Desc.PixelShader);
-    check(VS && PS);
+    check(PS && (bMeshPipeline ? (MeshSh != nullptr) : (VS != nullptr)));
 
-    VkPipelineShaderStageCreateInfo Stages[2]{};
-    Stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    Stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    Stages[0].module = VS->Module;
-    Stages[0].pName = VS->EntryPoint.c_str();
+    VkPipelineShaderStageCreateInfo Stages[3]{};
+    uint32 StageCount = 0;
+    if (bMeshPipeline)
+    {
+        if (TaskSh)
+        {
+            Stages[StageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            Stages[StageCount].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
+            Stages[StageCount].module = TaskSh->Module;
+            Stages[StageCount].pName = TaskSh->EntryPoint.c_str();
+            ++StageCount;
+        }
+        Stages[StageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        Stages[StageCount].stage = VK_SHADER_STAGE_MESH_BIT_EXT;
+        Stages[StageCount].module = MeshSh->Module;
+        Stages[StageCount].pName = MeshSh->EntryPoint.c_str();
+        ++StageCount;
+    }
+    else
+    {
+        Stages[StageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        Stages[StageCount].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        Stages[StageCount].module = VS->Module;
+        Stages[StageCount].pName = VS->EntryPoint.c_str();
+        ++StageCount;
+    }
 
-    Stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    Stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    Stages[1].module = PS->Module;
-    Stages[1].pName = PS->EntryPoint.c_str();
+    Stages[StageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    Stages[StageCount].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    Stages[StageCount].module = PS->Module;
+    Stages[StageCount].pName = PS->EntryPoint.c_str();
+    ++StageCount;
 
     VkVertexInputBindingDescription Binding{};
     Binding.binding = 0;
@@ -161,10 +188,10 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
     VkGraphicsPipelineCreateInfo PipeInfo{};
     PipeInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     PipeInfo.pNext = &RenderingInfo;
-    PipeInfo.stageCount = 2;
+    PipeInfo.stageCount = StageCount;
     PipeInfo.pStages = Stages;
-    PipeInfo.pVertexInputState = &VI;
-    PipeInfo.pInputAssemblyState = &IA;
+    PipeInfo.pVertexInputState = bMeshPipeline ? nullptr : &VI;
+    PipeInfo.pInputAssemblyState = bMeshPipeline ? nullptr : &IA;
     PipeInfo.pViewportState = &VP;
     PipeInfo.pRasterizationState = &RS;
     PipeInfo.pMultisampleState = &MS;

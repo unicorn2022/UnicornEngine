@@ -21,7 +21,7 @@ float2 DDGIProbeAtlasUV(uint ProbeIdx, float3 Dir, float TileSize, float Interio
     float2 Oct = EncodeOctNormal(normalize(Dir));
     uint TileX = ProbeIdx % DDGI_ATLAS_PROBES_X;
     uint TileY = ProbeIdx / DDGI_ATLAS_PROBES_X;
-    float2 LocalPx = float2(1.0, 1.0) + float2(0.5, 0.5) + Oct * (Interior - 1.0);
+    float2 LocalPx = float2(1.0, 1.0) + Oct * Interior;
     return (float2(float(TileX), float(TileY)) * TileSize + LocalPx) / float2(AtlasW, AtlasH);
 }
 

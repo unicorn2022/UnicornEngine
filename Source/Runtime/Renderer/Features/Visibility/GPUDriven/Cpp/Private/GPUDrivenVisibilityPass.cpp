@@ -62,6 +62,44 @@ namespace
     };
     static_assert(sizeof(FResolvePC) == 44, "FResolvePC must be 44 bytes");
 
+    struct FMeshVisPC
+    {
+        float ViewProj[16];
+        uint32 InstanceBufferIdx;
+        uint32 MeshletBufferIdx;
+        uint32 MeshletInstanceBufferIdx;
+        uint32 MaterialBufferIdx;
+        uint32 LinearSamplerIdx;
+        uint32 VertexPoolIdx;
+        uint32 UniqueVertBufIdx;
+        uint32 LocalTriBufIdx;
+        uint32 VisibleListIdx;
+        uint32 VisibleCountIdx;
+    };
+    static_assert(sizeof(FMeshVisPC) == 104, "FMeshVisPC must be 104 bytes");
+
+    struct FCompactPC
+    {
+        float ViewProj[16];
+        uint32 InstanceBufferIdx;
+        uint32 MeshletBufferIdx;
+        uint32 MeshletInstanceBufferIdx;
+        uint32 VertexPoolIdx;
+        uint32 IndexPoolIdx;
+        uint32 VisibleListIdx;
+        uint32 VisibleCountIdx;
+        uint32 MeshTaskArgsIdx;
+        uint32 CompactedIndexBufIdx;
+        uint32 CompactedMetaBufIdx;
+        uint32 CompactedDrawArgsIdx;
+        uint32 MaterialBufferIdx;
+        uint32 LinearSamplerIdx;
+        uint32 ViewportWidth;
+        uint32 ViewportHeight;
+        uint32 MaxCompactedTris;
+    };
+    static_assert(sizeof(FCompactPC) == 128, "FCompactPC must be 128 bytes");
+
     struct FCameraMatricesGPU
     {
         float ViewProj[16];              //   0..63  (jittered for raster/resolve barycentrics)
@@ -74,6 +112,8 @@ namespace
     };
     static_assert(sizeof(FCameraMatricesGPU) == 336, "FCameraMatricesGPU must be 336 bytes");
 }
+
+bool FGPUDrivenVisibilityPass::GForceDisableMeshShader = false;
 
 FGPUDrivenVisibilityPass::FGPUDrivenVisibilityPass()
 {
@@ -202,7 +242,68 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
 
     EnsureCullBuffers(RHI, 64);
 
-    return Phase1CullPSO && Phase2CullPSO && HiZMip0PSO && HiZDownsamplePSO && VisRasterPSO && VisResolvePSO && CameraMatrixBuffers[0];
+    // M21-4: Compile MeshTaskArgs + Compute Triangle Compaction fallback
+    const auto BuildTaskArgsOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "BuildMeshTaskArgsCS", EShaderFrequency::Compute });
+    const auto CompactTrisOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "CompactTrianglesCS", EShaderFrequency::Compute });
+    FShaderCompileRequest CompactVSReq{ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "CompactVisRasterVS", EShaderFrequency::Vertex };
+    CompactVSReq.Defines.push_back({ "UNICORN_READONLY_BINDLESS_BUFFERS", "1" });
+    FShaderCompileRequest CompactPSReq{ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "CompactVisRasterPS", EShaderFrequency::Pixel };
+    CompactPSReq.Defines.push_back({ "UNICORN_READONLY_BINDLESS_BUFFERS", "1" });
+    const auto CompactVSOut     = SCM.CompileShader(CompactVSReq);
+    const auto CompactPSOut     = SCM.CompileShader(CompactPSReq);
+    if (BuildTaskArgsOut.bSuccess && CompactTrisOut.bSuccess && CompactVSOut.bSuccess && CompactPSOut.bSuccess)
+    {
+        BuildMeshTaskArgsPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, BuildTaskArgsOut.SpirvBytes, "BuildMeshTaskArgsCS", "GPUDriven_BuildMeshTaskArgsCS"), "GPUDriven_BuildMeshTaskArgsPSO");
+        CompactTrianglesPSO  = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, CompactTrisOut.SpirvBytes,   "CompactTrianglesCS",  "GPUDriven_CompactTrisCS"),       "GPUDriven_CompactTrisPSO");
+
+        FRHIGraphicsPipelineDesc CDesc;
+        CDesc.VertexShader = RHI.CreateShader(EShaderFrequency::Vertex, CompactVSOut.SpirvBytes, "CompactVisRasterVS", "GPUDriven_CompactVis_VS");
+        CDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel,  CompactPSOut.SpirvBytes, "CompactVisRasterPS", "GPUDriven_CompactVis_PS");
+        CDesc.ColorAttachmentFormats = { EPixelFormat::R32_UINT };
+        CDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
+        CDesc.CullMode = ECullMode::None;
+        CDesc.bDepthTestEnable = true;
+        CDesc.bDepthWriteEnable = true;
+        CDesc.DepthCompareOp = ECompareOp::GreaterOrEqual;
+        CDesc.DebugName = "GPUDriven_CompactVisRasterPSO";
+        CompactVisRasterPSO = RHI.CreateGraphicsPipelineState(CDesc);
+    }
+
+    // M21-4: Compile true Task + Mesh Shader pipeline when hardware supports VK_EXT_mesh_shader
+    bUseMeshShaderPath = false;
+    if (RHI.GetCapabilities().bMeshShader && !GForceDisableMeshShader && BuildMeshTaskArgsPSO)
+    {
+        const auto MeshASOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityMeshShader.usf", "MainAS", EShaderFrequency::Task });
+        const auto MeshMSOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityMeshShader.usf", "MainMS", EShaderFrequency::Mesh });
+        const auto MeshPSOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityMeshShader.usf", "MainPS", EShaderFrequency::Pixel });
+        if (MeshASOut.bSuccess && MeshMSOut.bSuccess && MeshPSOut.bSuccess)
+        {
+            FRHIGraphicsPipelineDesc MDesc;
+            MDesc.TaskShader  = RHI.CreateShader(EShaderFrequency::Task,  MeshASOut.SpirvBytes, "MainAS", "GPUDriven_VisMesh_AS");
+            MDesc.MeshShader  = RHI.CreateShader(EShaderFrequency::Mesh,  MeshMSOut.SpirvBytes, "MainMS", "GPUDriven_VisMesh_MS");
+            MDesc.PixelShader = RHI.CreateShader(EShaderFrequency::Pixel, MeshPSOut.SpirvBytes, "MainPS", "GPUDriven_VisMesh_PS");
+            MDesc.ColorAttachmentFormats = { EPixelFormat::R32_UINT };
+            MDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
+            MDesc.CullMode = ECullMode::None;
+            MDesc.bDepthTestEnable = true;
+            MDesc.bDepthWriteEnable = true;
+            MDesc.DepthCompareOp = ECompareOp::GreaterOrEqual;
+            MDesc.DebugName = "GPUDriven_VisMeshPSO";
+            VisMeshPSO = RHI.CreateGraphicsPipelineState(MDesc);
+            if (VisMeshPSO)
+            {
+                bUseMeshShaderPath = true;
+            }
+        }
+    }
+
+    UNICORN_LOG(LogRDG, Display, "GPUDriven 可见性光栅化路径: %s (HardwareMeshShader=%d, ForceDisable=%d)",
+        bUseMeshShaderPath ? "VK_EXT_mesh_shader (Task+Mesh)" : "Compute Triangle Compaction + Single DrawIndirect",
+        RHI.GetCapabilities().bMeshShader ? 1 : 0,
+        GForceDisableMeshShader ? 1 : 0);
+
+    return Phase1CullPSO && Phase2CullPSO && HiZMip0PSO && HiZDownsamplePSO && VisRasterPSO && VisResolvePSO &&
+           CompactTrianglesPSO && CompactVisRasterPSO && CameraMatrixBuffers[0];
 }
 
 FGPUCullStats FGPUDrivenVisibilityPass::GetLastCullStats() const
@@ -240,6 +341,11 @@ void FGPUDrivenVisibilityPass::Shutdown()
     ReleaseHiZResources();
     DrawArgsBuffer.reset();
     DrawCountBuffer.reset();
+    MeshTaskArgsBuffer.reset();
+    CompactedIndexBuffer.reset();
+    CompactedMetaBuffer.reset();
+    CompactedDrawArgsBuffer.reset();
+    CompactedTriCapacity = 0;
     OccludedListBuffer.reset();
     OccludedCountBuffer.reset();
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
@@ -253,7 +359,11 @@ void FGPUDrivenVisibilityPass::Shutdown()
     BufferInstanceCapacity = 0;
 
     VisResolvePSO.reset();
+    CompactVisRasterPSO.reset();
+    VisMeshPSO.reset();
     VisRasterPSO.reset();
+    CompactTrianglesPSO.reset();
+    BuildMeshTaskArgsPSO.reset();
     HiZDownsamplePSO.reset();
     HiZMip0PSO.reset();
     Phase2CullPSO.reset();
@@ -306,14 +416,42 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
 
     const uint32 NewCap = std::max(64u, std::max(RequiredInstances, BufferInstanceCapacity * 2));
     DrawArgsBuffer = RHI.CreateBuffer(
-        { NewCap * sizeof(FGPUDrawIndexedIndirectCommand), sizeof(FGPUDrawIndexedIndirectCommand),
+        { NewCap * sizeof(uint32), sizeof(uint32),
           EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
-          "GPUDriven_DrawArgs" });
+          "GPUDriven_VisibleList" });
 
     DrawCountBuffer = RHI.CreateBuffer(
         { 16, 4,
           EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer | EBufferUsageFlags::TransferSrc,
           "GPUDriven_DrawCount" });
+
+    if (!MeshTaskArgsBuffer)
+    {
+        MeshTaskArgsBuffer = RHI.CreateBuffer(
+            { sizeof(FGPUDrawMeshTasksIndirectCommand), sizeof(FGPUDrawMeshTasksIndirectCommand),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
+              "GPUDriven_MeshTaskArgs" });
+    }
+    if (!CompactedDrawArgsBuffer)
+    {
+        CompactedDrawArgsBuffer = RHI.CreateBuffer(
+            { 16, 4,
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
+              "GPUDriven_CompactedDrawArgs" });
+    }
+    const uint32 ReqTris = std::max(65536u, NewCap * 124u);
+    if (!CompactedIndexBuffer || CompactedTriCapacity < ReqTris)
+    {
+        CompactedTriCapacity = std::min(ReqTris, 2000000u);
+        CompactedIndexBuffer = RHI.CreateBuffer(
+            { static_cast<uint64>(CompactedTriCapacity) * 3ull * sizeof(uint32), sizeof(uint32),
+              EBufferUsageFlags::StorageBuffer,
+              "GPUDriven_CompactedIndices" });
+        CompactedMetaBuffer = RHI.CreateBuffer(
+            { static_cast<uint64>(CompactedTriCapacity) * sizeof(FCompactedTriMetaGPU), sizeof(FCompactedTriMetaGPU),
+              EBufferUsageFlags::StorageBuffer,
+              "GPUDriven_CompactedTriMeta" });
+    }
 
     OccludedListBuffer = RHI.CreateBuffer(
         { NewCap * sizeof(uint32), sizeof(uint32),
@@ -498,38 +636,105 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         {
             Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::CopySrc);
             Cmd.CopyBuffer(DrawCountBuffer, 0, ActiveReadbackBuf, 0, 4);
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::CopySrc, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::CopySrc, ERHIAccess::SRVCompute);
         }
         else
         {
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
         }
 
-        FRHIRenderingInfo Info;
-        Info.RenderArea = View.ViewportSize;
-        Info.ColorAttachments = {
-            { Ctx.GetTexture(VisBuffer), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
-        };
-        Info.DepthAttachment = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Clear, EStoreOp::Store, 0.0f };
+        const bool bMeshNow = bUseMeshShaderPath && VisMeshPSO && BuildMeshTaskArgsPSO &&
+                              GPUScene.MeshletUniqueVerticesBuffer && GPUScene.MeshletLocalTrianglesBuffer;
+        if (bMeshNow)
+        {
+            Cmd.TransitionBuffer(MeshTaskArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+            FCompactPC CPC{};
+            CPC.VisibleCountIdx = DrawCountBuffer->GetBindlessIndex();
+            CPC.MeshTaskArgsIdx = MeshTaskArgsBuffer->GetBindlessIndex();
+            Cmd.SetComputePipeline(BuildMeshTaskArgsPSO);
+            Cmd.SetPushConstants(&CPC, sizeof(CPC));
+            Cmd.Dispatch(1u, 1u, 1u);
+            Cmd.TransitionBuffer(MeshTaskArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::SRVCompute);
 
-        Cmd.BeginRendering(Info);
-        Cmd.SetViewport(0, 0, static_cast<float>(View.ViewportSize.X), static_cast<float>(View.ViewportSize.Y));
-        Cmd.SetScissor(0, 0, static_cast<uint32>(View.ViewportSize.X), static_cast<uint32>(View.ViewportSize.Y));
-        Cmd.SetGraphicsPipeline(VisRasterPSO);
-        Cmd.BindVertexBuffer(GPUScene.VertexPoolBuffer, 0);
-        Cmd.BindIndexBuffer(GPUScene.IndexPoolBuffer, 0, true);
+            FRHIRenderingInfo Info;
+            Info.RenderArea = View.ViewportSize;
+            Info.ColorAttachments = {
+                { Ctx.GetTexture(VisBuffer), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
+            };
+            Info.DepthAttachment = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Clear, EStoreOp::Store, 0.0f };
 
-        FVisRasterPC RPC{};
-        std::memcpy(RPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(RPC.ViewProj));
-        RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
-        RPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
-        RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
-        RPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
-        RPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
-        Cmd.SetPushConstants(&RPC, sizeof(RPC));
+            Cmd.BeginRendering(Info);
+            Cmd.SetViewport(0, 0, static_cast<float>(View.ViewportSize.X), static_cast<float>(View.ViewportSize.Y));
+            Cmd.SetScissor(0, 0, static_cast<uint32>(View.ViewportSize.X), static_cast<uint32>(View.ViewportSize.Y));
+            Cmd.SetGraphicsPipeline(VisMeshPSO);
 
-        Cmd.DrawIndexedIndirectCount(DrawArgsBuffer, 0, DrawCountBuffer, 0, BufferInstanceCapacity, sizeof(FGPUDrawIndexedIndirectCommand));
-        Cmd.EndRendering();
+            FMeshVisPC MPC{};
+            std::memcpy(MPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(MPC.ViewProj));
+            MPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+            MPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+            MPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            MPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+            MPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
+            MPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            MPC.UniqueVertBufIdx         = GPUScene.MeshletUniqueVerticesBuffer->GetBindlessIndex();
+            MPC.LocalTriBufIdx           = GPUScene.MeshletLocalTrianglesBuffer->GetBindlessIndex();
+            MPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
+            MPC.VisibleCountIdx          = DrawCountBuffer->GetBindlessIndex();
+            Cmd.SetPushConstants(&MPC, sizeof(MPC));
+            Cmd.DrawMeshTasksIndirect(MeshTaskArgsBuffer, 0, 1, sizeof(FGPUDrawMeshTasksIndirectCommand));
+            Cmd.EndRendering();
+        }
+        else
+        {
+            const uint32 InitArgs[4]{ 0u, 1u, 0u, 0u };
+            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::CopyDst);
+            Cmd.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(CompactedIndexBuffer, ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(CompactedMetaBuffer, ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::SRVCompute);
+
+            FCompactPC CPC{};
+            std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
+            CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+            CPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+            CPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            CPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            CPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
+            CPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
+            CPC.VisibleCountIdx          = DrawCountBuffer->GetBindlessIndex();
+            CPC.CompactedIndexBufIdx     = CompactedIndexBuffer->GetBindlessIndex();
+            CPC.CompactedMetaBufIdx      = CompactedMetaBuffer->GetBindlessIndex();
+            CPC.CompactedDrawArgsIdx     = CompactedDrawArgsBuffer->GetBindlessIndex();
+            CPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+            CPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
+            CPC.ViewportWidth            = static_cast<uint32>(View.ViewportSize.X);
+            CPC.ViewportHeight           = static_cast<uint32>(View.ViewportSize.Y);
+            CPC.MaxCompactedTris         = CompactedTriCapacity;
+            Cmd.SetComputePipeline(CompactTrianglesPSO);
+            Cmd.SetPushConstants(&CPC, sizeof(CPC));
+            Cmd.Dispatch(InstCount, 1u, 1u);
+
+            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(CompactedIndexBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+            Cmd.TransitionBuffer(CompactedMetaBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+
+            FRHIRenderingInfo Info;
+            Info.RenderArea = View.ViewportSize;
+            Info.ColorAttachments = {
+                { Ctx.GetTexture(VisBuffer), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
+            };
+            Info.DepthAttachment = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Clear, EStoreOp::Store, 0.0f };
+
+            Cmd.BeginRendering(Info);
+            Cmd.SetViewport(0, 0, static_cast<float>(View.ViewportSize.X), static_cast<float>(View.ViewportSize.Y));
+            Cmd.SetScissor(0, 0, static_cast<uint32>(View.ViewportSize.X), static_cast<uint32>(View.ViewportSize.Y));
+            Cmd.SetGraphicsPipeline(CompactVisRasterPSO);
+            Cmd.SetPushConstants(&CPC, sizeof(CPC));
+            Cmd.DrawIndirect(CompactedDrawArgsBuffer, 0, 1, 16);
+            Cmd.EndRendering();
+        }
     });
 
     // ------------------------------------------------------------------------
@@ -586,38 +791,105 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         {
             Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::CopySrc);
             Cmd.CopyBuffer(DrawCountBuffer, 0, ActiveReadbackBuf, 4, 4);
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::CopySrc, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::CopySrc, ERHIAccess::SRVCompute);
         }
         else
         {
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
         }
 
-        FRHIRenderingInfo Info;
-        Info.RenderArea = View.ViewportSize;
-        Info.ColorAttachments = {
-            { Ctx.GetTexture(VisBuffer), ELoadOp::Load, EStoreOp::Store }
-        };
-        Info.DepthAttachment = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Load, EStoreOp::Store, 0.0f };
+        const bool bMeshNow = bUseMeshShaderPath && VisMeshPSO && BuildMeshTaskArgsPSO &&
+                              GPUScene.MeshletUniqueVerticesBuffer && GPUScene.MeshletLocalTrianglesBuffer;
+        if (bMeshNow)
+        {
+            Cmd.TransitionBuffer(MeshTaskArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+            FCompactPC CPC{};
+            CPC.VisibleCountIdx = DrawCountBuffer->GetBindlessIndex();
+            CPC.MeshTaskArgsIdx = MeshTaskArgsBuffer->GetBindlessIndex();
+            Cmd.SetComputePipeline(BuildMeshTaskArgsPSO);
+            Cmd.SetPushConstants(&CPC, sizeof(CPC));
+            Cmd.Dispatch(1u, 1u, 1u);
+            Cmd.TransitionBuffer(MeshTaskArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::SRVCompute);
 
-        Cmd.BeginRendering(Info);
-        Cmd.SetViewport(0, 0, static_cast<float>(View.ViewportSize.X), static_cast<float>(View.ViewportSize.Y));
-        Cmd.SetScissor(0, 0, static_cast<uint32>(View.ViewportSize.X), static_cast<uint32>(View.ViewportSize.Y));
-        Cmd.SetGraphicsPipeline(VisRasterPSO);
-        Cmd.BindVertexBuffer(GPUScene.VertexPoolBuffer, 0);
-        Cmd.BindIndexBuffer(GPUScene.IndexPoolBuffer, 0, true);
+            FRHIRenderingInfo Info;
+            Info.RenderArea = View.ViewportSize;
+            Info.ColorAttachments = {
+                { Ctx.GetTexture(VisBuffer), ELoadOp::Load, EStoreOp::Store }
+            };
+            Info.DepthAttachment = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Load, EStoreOp::Store, 0.0f };
 
-        FVisRasterPC RPC{};
-        std::memcpy(RPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(RPC.ViewProj));
-        RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
-        RPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
-        RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
-        RPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
-        RPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
-        Cmd.SetPushConstants(&RPC, sizeof(RPC));
+            Cmd.BeginRendering(Info);
+            Cmd.SetViewport(0, 0, static_cast<float>(View.ViewportSize.X), static_cast<float>(View.ViewportSize.Y));
+            Cmd.SetScissor(0, 0, static_cast<uint32>(View.ViewportSize.X), static_cast<uint32>(View.ViewportSize.Y));
+            Cmd.SetGraphicsPipeline(VisMeshPSO);
 
-        Cmd.DrawIndexedIndirectCount(DrawArgsBuffer, 0, DrawCountBuffer, 0, BufferInstanceCapacity, sizeof(FGPUDrawIndexedIndirectCommand));
-        Cmd.EndRendering();
+            FMeshVisPC MPC{};
+            std::memcpy(MPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(MPC.ViewProj));
+            MPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+            MPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+            MPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            MPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+            MPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
+            MPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            MPC.UniqueVertBufIdx         = GPUScene.MeshletUniqueVerticesBuffer->GetBindlessIndex();
+            MPC.LocalTriBufIdx           = GPUScene.MeshletLocalTrianglesBuffer->GetBindlessIndex();
+            MPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
+            MPC.VisibleCountIdx          = DrawCountBuffer->GetBindlessIndex();
+            Cmd.SetPushConstants(&MPC, sizeof(MPC));
+            Cmd.DrawMeshTasksIndirect(MeshTaskArgsBuffer, 0, 1, sizeof(FGPUDrawMeshTasksIndirectCommand));
+            Cmd.EndRendering();
+        }
+        else
+        {
+            const uint32 InitArgs[4]{ 0u, 1u, 0u, 0u };
+            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::CopyDst);
+            Cmd.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(CompactedIndexBuffer, ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(CompactedMetaBuffer, ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::SRVCompute);
+
+            FCompactPC CPC{};
+            std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
+            CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+            CPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+            CPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            CPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            CPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
+            CPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
+            CPC.VisibleCountIdx          = DrawCountBuffer->GetBindlessIndex();
+            CPC.CompactedIndexBufIdx     = CompactedIndexBuffer->GetBindlessIndex();
+            CPC.CompactedMetaBufIdx      = CompactedMetaBuffer->GetBindlessIndex();
+            CPC.CompactedDrawArgsIdx     = CompactedDrawArgsBuffer->GetBindlessIndex();
+            CPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+            CPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
+            CPC.ViewportWidth            = static_cast<uint32>(View.ViewportSize.X);
+            CPC.ViewportHeight           = static_cast<uint32>(View.ViewportSize.Y);
+            CPC.MaxCompactedTris         = CompactedTriCapacity;
+            Cmd.SetComputePipeline(CompactTrianglesPSO);
+            Cmd.SetPushConstants(&CPC, sizeof(CPC));
+            Cmd.Dispatch(InstCount, 1u, 1u);
+
+            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(CompactedIndexBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+            Cmd.TransitionBuffer(CompactedMetaBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+
+            FRHIRenderingInfo Info;
+            Info.RenderArea = View.ViewportSize;
+            Info.ColorAttachments = {
+                { Ctx.GetTexture(VisBuffer), ELoadOp::Load, EStoreOp::Store }
+            };
+            Info.DepthAttachment = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Load, EStoreOp::Store, 0.0f };
+
+            Cmd.BeginRendering(Info);
+            Cmd.SetViewport(0, 0, static_cast<float>(View.ViewportSize.X), static_cast<float>(View.ViewportSize.Y));
+            Cmd.SetScissor(0, 0, static_cast<uint32>(View.ViewportSize.X), static_cast<uint32>(View.ViewportSize.Y));
+            Cmd.SetGraphicsPipeline(CompactVisRasterPSO);
+            Cmd.SetPushConstants(&CPC, sizeof(CPC));
+            Cmd.DrawIndirect(CompactedDrawArgsBuffer, 0, 1, 16);
+            Cmd.EndRendering();
+        }
     });
 
     // ------------------------------------------------------------------------
