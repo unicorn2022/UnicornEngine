@@ -251,6 +251,41 @@ void SRenderGraphEditor::Draw(
     ImGui::SameLine();
     ImGui::TextDisabled("|");
     ImGui::SameLine();
+    auto& TopGraph = Pipeline.GetGraphAsset();
+    const ERenderPipelineMode TopMode = TopGraph.GetPipelineMode();
+    const bool bRasterMode = (TopMode == ERenderPipelineMode::Rasterization);
+    if (bRasterMode) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.68f, 1.0f));
+    if (ImGui::Button("光栅化管线"))
+    {
+        if (!bRasterMode)
+        {
+            TopGraph.SetPipelineMode(ERenderPipelineMode::Rasterization);
+            Pipeline.ResetHistoryResources();
+            InOutInspect.Clear();
+            SelectedStageId = "Visibility";
+            StatusToast = "已切换至光栅化管线";
+            StatusToastTimer = 2.5f;
+        }
+    }
+    if (bRasterMode) ImGui::PopStyleColor();
+    ImGui::SameLine();
+    if (!bRasterMode) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.36f, 0.14f, 1.0f));
+    if (ImGui::Button("纯光追管线"))
+    {
+        if (bRasterMode)
+        {
+            TopGraph.SetPipelineMode(ERenderPipelineMode::RayTracing);
+            Pipeline.ResetHistoryResources();
+            InOutInspect.Clear();
+            SelectedStageId = "RayTracingCore";
+            StatusToast = "已切换至纯光追管线（零光栅化）";
+            StatusToastTimer = 2.5f;
+        }
+    }
+    if (!bRasterMode) ImGui::PopStyleColor();
+    ImGui::SameLine();
+    ImGui::TextDisabled("|");
+    ImGui::SameLine();
     const bool bStageActive = (ViewMode == ERenderGraphViewMode::StageView);
     if (bStageActive) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.68f, 1.0f));
     if (ImGui::Button(LOCTEXT("RG_ViewStage", "阶段拓扑").ToString().c_str()))
@@ -329,7 +364,17 @@ void SRenderGraphEditor::Draw(
     }
 
     auto& Graph = Pipeline.GetGraphAsset();
-    const auto& Slots = FRenderStageRegistry::Get().GetAllStageSlots();
+    const ERenderPipelineMode ActiveMode = Graph.GetPipelineMode();
+    const auto& AllSlots = FRenderStageRegistry::Get().GetAllStageSlots();
+    TArray<FRenderStageSlot> FilteredSlots;
+    for (const auto& S : AllSlots)
+    {
+        if (IsStageActiveInMode(S.Domain, ActiveMode))
+        {
+            FilteredSlots.push_back(S);
+        }
+    }
+    const auto& Slots = FilteredSlots;
     const TArray<FString> PublishedPins = Pipeline.GetPublishedPinNames();
     const float DpiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
     const float Scale = DpiScale * Zoom;
@@ -350,8 +395,8 @@ void SRenderGraphEditor::Draw(
         return { Min, Max };
     };
 
-    // Fixed 12-stage topology edges
-    static const FStageEdge GEdges[] = {
+    // Separate pipeline-domain topology edges (Rasterization vs Standalone Pure RayTracing)
+    static const FStageEdge GRasterEdges[] = {
         { "SkeletalSkinning",   "Visibility",           false },
         { "SkeletalSkinning",   "Shadow",               false },
         { "Visibility",         "DeferredDecal",        false },
@@ -372,9 +417,20 @@ void SRenderGraphEditor::Draw(
         { "GIDenoiser",         "Translucency",         true  },
         { "DeferredLighting",   "ParticleAndBillboard", true  }
     };
+    static const FStageEdge GRayTracingEdges[] = {
+        { "SkeletalSkinning",       "RayTracingCore",         false },
+        { "RayTracingCore",         "RayTracingAccumulation", false },
+        { "RayTracingAccumulation", "PostProcess",            false }
+    };
 
-    for (const auto& Edge : GEdges)
+    const FStageEdge* EdgePtr = (ActiveMode == ERenderPipelineMode::RayTracing) ? GRayTracingEdges : GRasterEdges;
+    const size_t EdgeCount = (ActiveMode == ERenderPipelineMode::RayTracing)
+        ? (sizeof(GRayTracingEdges) / sizeof(GRayTracingEdges[0]))
+        : (sizeof(GRasterEdges) / sizeof(GRasterEdges[0]));
+
+    for (size_t ei = 0; ei < EdgeCount; ++ei)
     {
+        const auto& Edge = EdgePtr[ei];
         const FRenderPass* FromP = Pipeline.GetActivePass(Edge.FromStage);
         const FRenderPass* ToP   = Pipeline.GetActivePass(Edge.ToStage);
         const auto [A0, A1] = GetNodeRect(Edge.FromStage, FromP);

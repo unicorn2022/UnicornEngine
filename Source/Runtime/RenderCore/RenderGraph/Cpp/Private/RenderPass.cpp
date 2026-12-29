@@ -121,6 +121,18 @@ void FRenderGraphAsset::EnsureStageEntry(const FString& StageId, const FString& 
     }
 }
 
+void FRenderGraphAsset::SetPipelineMode(ERenderPipelineMode InMode)
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    PipelineMode = InMode;
+}
+
+ERenderPipelineMode FRenderGraphAsset::GetPipelineMode() const
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    return PipelineMode;
+}
+
 TMap<FString, FStageConfigEntry> FRenderGraphAsset::SnapshotStages() const
 {
     std::lock_guard<std::mutex> Lock(StagesMutex);
@@ -151,9 +163,25 @@ bool FRenderGraphAsset::LoadFromFile(const FString& FilePath)
     Ss << File.rdbuf();
     const FString Text = Ss.str();
 
-    // Lightweight parser matching our canonical Default.ugraph schema
+    // Lightweight parser matching our canonical Default.ugraph / PathTracing.ugraph schema
     std::lock_guard<std::mutex> Lock(StagesMutex);
     Stages.clear();
+    PipelineMode = ERenderPipelineMode::Rasterization;
+    const size_t ModeKey = Text.find("\"PipelineMode\"");
+    if (ModeKey != FString::npos)
+    {
+        const size_t Colon = Text.find(':', ModeKey);
+        const size_t MQ1 = Text.find('"', Colon + 1);
+        const size_t MQ2 = Text.find('"', MQ1 + 1);
+        if (MQ1 != FString::npos && MQ2 != FString::npos)
+        {
+            const FString ModeStr = Text.substr(MQ1 + 1, MQ2 - MQ1 - 1);
+            if (ModeStr == "RayTracing" || ModeStr == "PurePathTracing" || ModeStr == "PathTracing")
+            {
+                PipelineMode = ERenderPipelineMode::RayTracing;
+            }
+        }
+    }
     const size_t StagesPos = Text.find("\"Stages\"");
     if (StagesPos == FString::npos)
     {
@@ -234,6 +262,7 @@ bool FRenderGraphAsset::SaveToFile(const FString& FilePath) const
     File << "{\n";
     File << "  \"GraphVersion\": " << GraphVersion << ",\n";
     File << "  \"Name\": \"" << Name << "\",\n";
+    File << "  \"PipelineMode\": \"" << (PipelineMode == ERenderPipelineMode::RayTracing ? "RayTracing" : "Rasterization") << "\",\n";
     File << "  \"Stages\": {\n";
     size_t Idx = 0;
     for (const auto& [StageId, Entry] : Stages)

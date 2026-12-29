@@ -36,6 +36,12 @@ struct FEngineInitParams
     FString TAAOverride;        // "", "on", "off", "dlss"
     FString DLSSQualityOverride;// "", "dlaa", "quality", "balanced", "performance", "ultraperformance"
     FString RDGAliasingOverride;// "", "on", "off"
+    FString PipelineModeOverride; // "", "raster", "pathtrace"
+    FString PTCoreOverride;       // "", "unbiased", "direct"
+    FString PTAccumOverride;      // "", "progressive", "off"
+    uint32 PTSPP = 0;
+    uint32 PTBounces = 0;
+    uint32 PTAccumFrames = 0;
     FString DumpFramePath;      // Optional PNG output path for visual regression
     int32 CameraPreset = -1;    // Optional camera preset index (0..3)
     uint32 InstanceCount = 1;

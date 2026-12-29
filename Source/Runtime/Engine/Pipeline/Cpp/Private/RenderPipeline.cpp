@@ -63,6 +63,8 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !ParticleAndBillboardPass.Initialize(RHI) ||
         !TAAPass.Initialize(RHI) ||
         !DLSSPass.Initialize(RHI) ||
+        !UnbiasedPathTracerPass.Initialize(RHI) ||
+        !ProgressiveAccumPass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
     {
@@ -91,6 +93,8 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         }
     }
 
+    GraphAsset.EnsureStageEntry("RayTracingCore", "UnbiasedPathTracerPass", 340.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("RayTracingAccumulation", "ProgressiveAccumulationPass", 660.0f, 200.0f);
     bInitialized = true;
     return true;
 }
@@ -102,6 +106,7 @@ void FRenderPipeline::ResetHistoryResources()
     SVGFDenoiserPass.ResetHistoryResources();
     ReLAXDenoiserPass.ResetHistoryResources();
     TAAPass.ResetHistoryResources();
+    ProgressiveAccumPass.ResetHistoryResources();
     for (auto& [Id, State] : ViewportStates)
     {
         State.Reset();
@@ -114,6 +119,8 @@ void FRenderPipeline::Shutdown()
     ResetHistoryResources();
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
+    ProgressiveAccumPass.Shutdown();
+    UnbiasedPathTracerPass.Shutdown();
     DLSSPass.Shutdown();
     TAAPass.Shutdown();
     ParticleAndBillboardPass.Shutdown();
@@ -188,31 +195,34 @@ void FRenderPipeline::RegisterAllStages()
     PassTimestampNames.clear();
     StageExecutors.clear();
 
-    auto AddStage = [&](const FString& Id, FText Name, bool bAllowNull, const FString& DefaultImpl, TArray<FString> Impls)
+    auto AddStage = [&](const FString& Id, FText Name, bool bAllowNull, EPipelineDomain Domain, const FString& DefaultImpl, TArray<FString> Impls)
     {
         FRenderStageSlot Slot;
         Slot.StageId = Id;
         Slot.DisplayName = Name;
         Slot.bAllowNullImplementation = bAllowNull;
+        Slot.Domain = Domain;
         Slot.DefaultPassTypeName = DefaultImpl;
         Slot.AvailablePassTypeNames = std::move(Impls);
         Reg.RegisterStageSlot(Slot);
         NullPasses.emplace(Id, std::make_unique<FNullRenderPass>(Id));
     };
 
-    AddStage("SkeletalSkinning",     LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  "SkeletalSkinningPass",         { "SkeletalSkinningPass" });
-    AddStage("Visibility",           LOCTEXT("Stage_Visibility", "可见性阶段"),           false, "GPUDrivenVisibilityPass",      { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" });
-    AddStage("DeferredDecal",        LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  "DeferredDecalPass",            { "DeferredDecalPass" });
-    AddStage("Shadow",               LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  "CascadedShadowPass",           { "CascadedShadowPass" });
-    AddStage("DeferredLighting",     LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
-    AddStage("GlobalIllumination",   LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
-    AddStage("GIDenoiser",           LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass" });
-    AddStage("LightingComposite",    LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  "LightingCompositePass",         { "LightingCompositePass" });
-    AddStage("SkyAndCloud",          LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  "SkyAndCloudPass",              { "SkyAndCloudPass" });
-    AddStage("Translucency",         LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  "TranslucencyPass",             { "TranslucencyPass" });
-    AddStage("ParticleAndBillboard", LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
-    AddStage("TemporalAA",           LOCTEXT("Stage_TemporalAA", "时域抗锯齿阶段"),       true,  "TAAPass",                      { "TAAPass", "DLSSPass" });
-    AddStage("PostProcess",          LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  "ToneMappingPass",              { "ToneMappingPass" });
+    AddStage("SkeletalSkinning",       LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  EPipelineDomain::Shared,        "SkeletalSkinningPass",         { "SkeletalSkinningPass" });
+    AddStage("Visibility",             LOCTEXT("Stage_Visibility", "可见性阶段"),           false, EPipelineDomain::Rasterization, "GPUDrivenVisibilityPass",      { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" });
+    AddStage("DeferredDecal",          LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  EPipelineDomain::Rasterization, "DeferredDecalPass",            { "DeferredDecalPass" });
+    AddStage("Shadow",                 LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  EPipelineDomain::Rasterization, "CascadedShadowPass",           { "CascadedShadowPass" });
+    AddStage("DeferredLighting",       LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, EPipelineDomain::Rasterization, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
+    AddStage("GlobalIllumination",     LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  EPipelineDomain::Rasterization, "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
+    AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass" });
+    AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
+    AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Rasterization, "SkyAndCloudPass",              { "SkyAndCloudPass" });
+    AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Rasterization, "TranslucencyPass",             { "TranslucencyPass" });
+    AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Rasterization, "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
+    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域抗锯齿阶段"),       true,  EPipelineDomain::Rasterization, "TAAPass",                      { "TAAPass", "DLSSPass" });
+    AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "UnbiasedPathTracerPass",       { "UnbiasedPathTracerPass", "DirectRayTracingPass" });
+    AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
+    AddStage("PostProcess",            LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  EPipelineDomain::Shared,        "ToneMappingPass",              { "ToneMappingPass" });
 }
 
 void FRenderPipeline::RegisterBuiltinPasses()
@@ -261,6 +271,12 @@ void FRenderPipeline::RegisterBuiltinPasses()
         { "TAA_Resolve", "TAA_RCAS" });
     RegisterPassInstance("DLSSPass", &DLSSPass,
         { "NVIDIA_DLSS_SR_Evaluate" });
+    RegisterPassInstance("UnbiasedPathTracerPass", &UnbiasedPathTracerPass,
+        { "PurePathTracingPass" });
+    RegisterPassInstance("DirectRayTracingPass", &DirectRayTracingPass,
+        { "PurePathTracingPass" });
+    RegisterPassInstance("ProgressiveAccumulationPass", &ProgressiveAccumPass,
+        { "PurePathTracing_Accumulate" });
     RegisterPassInstance("ToneMappingPass", &ToneMapPass,
         { "Bloom_Extract",
           "Bloom_Downsample_1", "Bloom_Downsample_2", "Bloom_Downsample_3", "Bloom_Downsample_4",
@@ -534,26 +550,67 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         }
         Ctx.Blackboard.PublishPin("TemporalAAHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
+
+    RegisterStageExecutor("RayTracingCore", [this](FRenderStageBuildContext& Ctx)
+    {
+        if (GDynamicRHI)
+        {
+            Ctx.GPUScene.AddDynamicSyncToRDG(Ctx.Builder, *GDynamicRHI, Ctx.Scene, SkeletalSkinningPass.GetRTInputs(), Ctx.FrameIndex);
+        }
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        const bool bDirectOnly = (Ctx.ImplTypeName == "DirectRayTracingPass");
+        State.PathTracingHDR = UnbiasedPathTracerPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.GPUScene, Ctx.View, Ctx.FrameIndex, bDirectOnly);
+        State.FinalHDR = State.PathTracingHDR;
+        Ctx.Blackboard.SetTexture("PathTracingHDR", State.PathTracingHDR);
+        Ctx.Blackboard.PublishPin("PathTracingHDR", State.PathTracingHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+    });
+
+    RegisterStageExecutor("RayTracingAccumulation", [this](FRenderStageBuildContext& Ctx)
+    {
+        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        if (Ctx.ImplTypeName == "ProgressiveAccumulationPass" && State.PathTracingHDR.IsValid())
+        {
+            // Lightweight state hash covering lights, instance count, and PT parameters
+            uint64 Hash = 1469598103934665603ull;
+            auto Mix = [&](uint64 V) { Hash ^= V; Hash *= 1099511628211ull; };
+            const FString CoreImpl = Ctx.GetStageImpl("RayTracingCore", "UnbiasedPathTracerPass");
+            Mix(CoreImpl == "DirectRayTracingPass" ? 1ull : 2ull);
+            Mix(UnbiasedPathTracerPass.SamplesPerPixel);
+            Mix(UnbiasedPathTracerPass.MaxBounces);
+            Mix(UnbiasedPathTracerPass.RRStartBounce);
+            Mix(UnbiasedPathTracerPass.bEnableEmissiveNEE ? 1ull : 0ull);
+            Mix(Ctx.Scene.DirectionalLight.bEnabled ? 1ull : 0ull);
+            Mix(static_cast<uint64>(Ctx.Scene.DirectionalLight.Intensity * 1000.0f));
+            Mix(static_cast<uint64>(Ctx.Scene.PointLights.size()));
+            Mix(static_cast<uint64>(Ctx.Scene.Primitives.size()));
+            State.FinalHDR = ProgressiveAccumPass.AddToRDG(Ctx.Builder, State.PathTracingHDR, Ctx.View, Hash);
+        }
+        Ctx.Blackboard.SetTexture("AccumulatedHDR", State.FinalHDR);
+        Ctx.Blackboard.PublishPin("AccumulatedHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+    });
 }
 
 void FRenderPipeline::ResetDefaultGraph()
 {
     GraphAsset.GraphVersion = 1;
     GraphAsset.Name = "Default";
+    GraphAsset.SetPipelineMode(ERenderPipelineMode::Rasterization);
     GraphAsset.ResetStages({
-        { "SkeletalSkinning",     { "SkeletalSkinningPass",           40.0f,  230.0f } },
-        { "Visibility",           { "GPUDrivenVisibilityPass",       290.0f, 200.0f } },
-        { "DeferredDecal",        { "DeferredDecalPass",            560.0f, 220.0f } },
-        { "Shadow",               { "CascadedShadowPass",            560.0f,  60.0f } },
-        { "DeferredLighting",     { "ClusteredDeferredLightingPass", 830.0f, 130.0f } },
-        { "GlobalIllumination",   { "ReSTIRGIPass",                  830.0f, 340.0f } },
-        { "GIDenoiser",           { "SVGFDenoiserPass",             1100.0f, 340.0f } },
-        { "LightingComposite",    { "LightingCompositePass",        1370.0f, 190.0f } },
-        { "SkyAndCloud",          { "SkyAndCloudPass",              1620.0f, 140.0f } },
-        { "Translucency",         { "TranslucencyPass",             1620.0f, 290.0f } },
-        { "ParticleAndBillboard", { "ParticleAndBillboardPass",     1620.0f, 440.0f } },
-        { "TemporalAA",           { "TAAPass",                      1880.0f, 200.0f } },
-        { "PostProcess",          { "ToneMappingPass",              2140.0f, 200.0f } }
+        { "SkeletalSkinning",       { "SkeletalSkinningPass",           40.0f,  230.0f } },
+        { "Visibility",             { "GPUDrivenVisibilityPass",       290.0f, 200.0f } },
+        { "DeferredDecal",          { "DeferredDecalPass",            560.0f, 220.0f } },
+        { "Shadow",                 { "CascadedShadowPass",            560.0f,  60.0f } },
+        { "DeferredLighting",       { "ClusteredDeferredLightingPass", 830.0f, 130.0f } },
+        { "GlobalIllumination",     { "ReSTIRGIPass",                  830.0f, 340.0f } },
+        { "GIDenoiser",             { "SVGFDenoiserPass",             1100.0f, 340.0f } },
+        { "LightingComposite",      { "LightingCompositePass",        1370.0f, 190.0f } },
+        { "SkyAndCloud",            { "SkyAndCloudPass",              1620.0f, 140.0f } },
+        { "Translucency",           { "TranslucencyPass",             1620.0f, 290.0f } },
+        { "ParticleAndBillboard",   { "ParticleAndBillboardPass",     1620.0f, 440.0f } },
+        { "TemporalAA",             { "TAAPass",                      1880.0f, 200.0f } },
+        { "RayTracingCore",         { "UnbiasedPathTracerPass",       340.0f, 200.0f } },
+        { "RayTracingAccumulation", { "ProgressiveAccumulationPass",  660.0f, 200.0f } },
+        { "PostProcess",            { "ToneMappingPass",              2140.0f, 200.0f } }
     });
 }
 
@@ -593,9 +650,11 @@ void FRenderPipeline::BuildFrame(
     EPinInspectMode InspectMode,
     const FString& InspectPinName,
     uint64 FrameIndex,
-    const TMap<FString, FString>* InStageImplsSnapshot)
+    const TMap<FString, FString>* InStageImplsSnapshot,
+    ERenderPipelineMode InPipelineMode,
+    bool bUseAssetMode)
 {
-    BuildFrameForViewport("Main", Builder, Scene, GPUScene, View, OutputTarget, InspectMode, InspectPinName, FrameIndex, InStageImplsSnapshot);
+    BuildFrameForViewport("Main", Builder, Scene, GPUScene, View, OutputTarget, InspectMode, InspectPinName, FrameIndex, InStageImplsSnapshot, InPipelineMode, bUseAssetMode);
 }
 
 void FRenderPipeline::BuildFrameForViewport(
@@ -608,7 +667,9 @@ void FRenderPipeline::BuildFrameForViewport(
     EPinInspectMode InspectMode,
     const FString& InspectPinName,
     uint64 FrameIndex,
-    const TMap<FString, FString>* InStageImplsSnapshot)
+    const TMap<FString, FString>* InStageImplsSnapshot,
+    ERenderPipelineMode InPipelineMode,
+    bool bUseAssetMode)
 {
     if (!bInitialized)
     {
@@ -616,17 +677,18 @@ void FRenderPipeline::BuildFrameForViewport(
     }
 
     // Use the immutable per-frame stage snapshot passed from GameThread (never race on GraphAsset)
+    const ERenderPipelineMode ActiveMode = bUseAssetMode ? GraphAsset.GetPipelineMode() : InPipelineMode;
     const TMap<FString, FString> LocalSnapshot = InStageImplsSnapshot ? TMap<FString, FString>{} : GraphAsset.SnapshotStageImpls();
     const TMap<FString, FString>& StageImpls = InStageImplsSnapshot ? *InStageImplsSnapshot : LocalSnapshot;
     FRenderViewportState& VPState = ViewportStates[ViewportId];
     FRDGBlackboard Blackboard;
     auto& State = Blackboard.GetOrCreate<FFramePipelineState>();
 
-    // Execute every registered stage slot in order via its registered executor
+    // Execute every registered stage slot in the ACTIVE pipeline domain strictly in order
     const auto& Slots = FRenderStageRegistry::Get().GetAllStageSlots();
     for (const auto& Slot : Slots)
     {
-        if (Slot.StageId == "PostProcess")
+        if (Slot.StageId == "PostProcess" || !IsStageActiveInMode(Slot.Domain, ActiveMode))
         {
             continue;
         }
@@ -714,8 +776,13 @@ TArray<FString> FRenderPipeline::GetPublishedPinNames() const
 TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& RHI, const FIntPoint& ViewportSize) const
 {
     TArray<FStageRuntimeStats> Out;
+    const ERenderPipelineMode ActiveMode = GraphAsset.GetPipelineMode();
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
+        if (!IsStageActiveInMode(Slot.Domain, ActiveMode))
+        {
+            continue;
+        }
         FStageRuntimeStats S;
         S.StageId = Slot.StageId;
         S.ImplTypeName = GraphAsset.GetStageImpl(Slot.StageId, "NullRenderPass");

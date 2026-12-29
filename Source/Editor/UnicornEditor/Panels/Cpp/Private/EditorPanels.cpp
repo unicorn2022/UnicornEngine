@@ -1195,21 +1195,76 @@ namespace
         FString& InOutSelectedStageId)
     {
         auto& Registry = FRenderStageRegistry::Get();
-        const auto& Slots = Registry.GetAllStageSlots();
-        if (Slots.empty())
+        auto& Graph = Pipeline.GetGraphAsset();
+        const auto& AllSlots = Registry.GetAllStageSlots();
+        if (AllSlots.empty())
         {
             ImGui::TextDisabled("暂无已注册的渲染阶段。");
             return;
         }
 
-        const FRenderStageSlot* ActiveSlot = Registry.FindStageSlot(InOutSelectedStageId);
+        // 0. Top-level Pipeline Mode Switcher (Rasterization vs Standalone Pure RayTracing)
+        ERenderPipelineMode ActiveMode = Graph.GetPipelineMode();
+        ImGui::TextUnformatted("渲染管线模式");
+        const bool bRaster = (ActiveMode == ERenderPipelineMode::Rasterization);
+        if (bRaster) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.68f, 1.0f));
+        if (ImGui::Button("光栅化管线", ImVec2(ImGui::GetContentRegionAvail().x * 0.48f, 0.0f)))
+        {
+            if (!bRaster)
+            {
+                Graph.SetPipelineMode(ERenderPipelineMode::Rasterization);
+                Pipeline.ResetHistoryResources();
+                ActiveMode = ERenderPipelineMode::Rasterization;
+                InOutSelectedStageId = "Visibility";
+            }
+        }
+        if (bRaster) ImGui::PopStyleColor();
+        ImGui::SameLine();
+        if (!bRaster) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.36f, 0.14f, 1.0f));
+        if (ImGui::Button("纯光追管线", ImVec2(-1.0f, 0.0f)))
+        {
+            if (bRaster)
+            {
+                Graph.SetPipelineMode(ERenderPipelineMode::RayTracing);
+                Pipeline.ResetHistoryResources();
+                ActiveMode = ERenderPipelineMode::RayTracing;
+                InOutSelectedStageId = "RayTracingCore";
+            }
+        }
+        if (!bRaster) ImGui::PopStyleColor();
+        if (ActiveMode == ERenderPipelineMode::RayTracing)
+        {
+            ImGui::TextDisabled("纯光追独立模式（零光栅化，用于 Ground Truth 参考）。");
+        }
+        ImGui::Separator();
+
+        // Filter stages strictly to the active pipeline domain
+        TArray<FRenderStageSlot> Slots;
+        for (const auto& S : AllSlots)
+        {
+            if (IsStageActiveInMode(S.Domain, ActiveMode))
+            {
+                Slots.push_back(S);
+            }
+        }
+        if (Slots.empty())
+        {
+            ImGui::TextDisabled("当前管线暂无可用阶段。");
+            return;
+        }
+
+        const FRenderStageSlot* ActiveSlot = nullptr;
+        for (const auto& S : Slots)
+        {
+            if (S.StageId == InOutSelectedStageId) { ActiveSlot = &S; break; }
+        }
         if (!ActiveSlot)
         {
             ActiveSlot = &Slots[0];
             InOutSelectedStageId = ActiveSlot->StageId;
         }
 
-        // 1. Stage selector
+        // 1. Stage selector (filtered to active pipeline mode)
         const FString StagePreview = ActiveSlot->DisplayName.ToString() + " (" + ActiveSlot->StageId + ")";
         if (ImGui::BeginCombo("当前阶段", StagePreview.c_str()))
         {
@@ -1228,7 +1283,6 @@ namespace
         }
 
         // 2. Active implementation switcher
-        auto& Graph = Pipeline.GetGraphAsset();
         const FString CurrentImpl = Graph.GetStageImpl(ActiveSlot->StageId, "NullRenderPass");
         const FRenderPass* ActivePass = Pipeline.GetPassByTypeName(ActiveSlot->StageId, CurrentImpl);
         if (ImGui::BeginCombo("当前实现", CurrentImpl.c_str()))
@@ -1301,6 +1355,54 @@ namespace
         else if (StageId == "DeferredDecal")
         {
             ImGui::TextDisabled("活跃延迟贴花: %zu", World.Scene.Decals.size());
+        }
+        else if (StageId == "RayTracingCore")
+        {
+            int32 Spp = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.SamplesPerPixel);
+            if (ImGui::SliderInt("每像素采样数 (SPP)", &Spp, 1, 16))
+            {
+                Pipeline.UnbiasedPathTracerPass.SamplesPerPixel = static_cast<uint32>(Spp);
+                Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+            }
+            if (CurrentImpl == "UnbiasedPathTracerPass")
+            {
+                int32 Bounces = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.MaxBounces);
+                if (ImGui::SliderInt("最大弹射次数", &Bounces, 1, 16))
+                {
+                    Pipeline.UnbiasedPathTracerPass.MaxBounces = static_cast<uint32>(Bounces);
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
+                int32 RRStart = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.RRStartBounce);
+                if (ImGui::SliderInt("Russian Roulette 起始弹射", &RRStart, 1, 8))
+                {
+                    Pipeline.UnbiasedPathTracerPass.RRStartBounce = static_cast<uint32>(RRStart);
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
+            }
+            if (ImGui::Checkbox("启用自发光 NEE + MIS", &Pipeline.UnbiasedPathTracerPass.bEnableEmissiveNEE))
+            {
+                Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+            }
+            if (ImGui::Checkbox("启用物理天空环境光", &Pipeline.UnbiasedPathTracerPass.bEnableSky))
+            {
+                Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+            }
+            ImGui::TextDisabled("硬件光追 (RayQuery): %s", Pipeline.UnbiasedPathTracerPass.IsHardwareRayQueryAvailable() ? "可用" : "不可用");
+        }
+        else if (StageId == "RayTracingAccumulation")
+        {
+            const uint32 AccumF = Pipeline.ProgressiveAccumPass.GetAccumulatedFrames();
+            const uint32 TotalSamples = AccumF * Pipeline.UnbiasedPathTracerPass.SamplesPerPixel;
+            ImGui::Text("已累积帧数: %u (总样本: %u SPP)", AccumF, TotalSamples);
+            int32 MaxF = static_cast<int32>(Pipeline.ProgressiveAccumPass.MaxAccumFrames);
+            if (ImGui::InputInt("最大累积帧 (0=无限)", &MaxF))
+            {
+                Pipeline.ProgressiveAccumPass.MaxAccumFrames = static_cast<uint32>(std::max(0, MaxF));
+            }
+            if (ImGui::Button("重置累积缓冲"))
+            {
+                Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+            }
         }
         else if (StageId == "Shadow")
         {

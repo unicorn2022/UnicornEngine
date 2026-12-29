@@ -1,0 +1,55 @@
+// ============================================================================
+// Progressive FP32 Unbiased Arithmetic Mean Accumulation (M23 Ground Truth)
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FAccumPC
+{
+    uint CurrHDRIdx;
+    uint AccumUavIdx;
+    uint OutHDRUavIdx;
+    uint Width;
+    uint Height;
+    uint FrameCount;
+    uint MaxFrames;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FAccumPC> PC;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.Width || DTid.y >= PC.Height)
+    {
+        return;
+    }
+
+    Texture2D CurrHDR = BindlessTextures[NonUniformResourceIndex(PC.CurrHDRIdx)];
+    RWTexture2D<float4> AccumTex = BindlessStorageImages[NonUniformResourceIndex(PC.AccumUavIdx)];
+    RWTexture2D<float4> OutHDR   = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
+
+    float3 Curr = CurrHDR.Load(int3(DTid.xy, 0)).rgb;
+    if (!all(isfinite(Curr))) Curr = float3(0.0, 0.0, 0.0);
+
+    float3 Result;
+    if (PC.FrameCount == 0u)
+    {
+        Result = Curr;
+        AccumTex[DTid.xy] = float4(Result, 1.0);
+    }
+    else if (PC.MaxFrames > 0u && PC.FrameCount >= PC.MaxFrames)
+    {
+        Result = AccumTex[DTid.xy].rgb;
+    }
+    else
+    {
+        float3 Prev = AccumTex[DTid.xy].rgb;
+        if (!all(isfinite(Prev))) Prev = Curr;
+        Result = Prev + (Curr - Prev) / float(PC.FrameCount + 1u);
+        AccumTex[DTid.xy] = float4(Result, 1.0);
+    }
+
+    OutHDR[DTid.xy] = float4(Result, 1.0);
+}

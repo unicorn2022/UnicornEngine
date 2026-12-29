@@ -62,11 +62,32 @@ struct FRenderPassDesc
     TArray<FPassPrivateResourceDesc> PrivateResources;
 };
 
+enum class ERenderPipelineMode : uint8
+{
+    Rasterization = 0,
+    RayTracing    = 1
+};
+
+enum class EPipelineDomain : uint8
+{
+    Rasterization = 0,
+    RayTracing    = 1,
+    Shared        = 2
+};
+
+inline bool IsStageActiveInMode(EPipelineDomain Domain, ERenderPipelineMode Mode)
+{
+    return (Domain == EPipelineDomain::Shared) ||
+           (Domain == EPipelineDomain::Rasterization && Mode == ERenderPipelineMode::Rasterization) ||
+           (Domain == EPipelineDomain::RayTracing    && Mode == ERenderPipelineMode::RayTracing);
+}
+
 struct FRenderStageSlot
 {
     FString StageId;
     FText DisplayName;
     bool bAllowNullImplementation = true;
+    EPipelineDomain Domain = EPipelineDomain::Rasterization;
     FString DefaultPassTypeName;
     TArray<FString> AvailablePassTypeNames;
 };
@@ -137,10 +158,13 @@ public:
     bool GetStagePos(const FString& StageId, float& OutX, float& OutY) const;
     void SetStagePos(const FString& StageId, float PosX, float PosY);
     void EnsureStageEntry(const FString& StageId, const FString& ImplTypeName, float PosX, float PosY);
+    void SetPipelineMode(ERenderPipelineMode InMode);
+    ERenderPipelineMode GetPipelineMode() const;
     TMap<FString, FStageConfigEntry> SnapshotStages() const;
     TMap<FString, FString> SnapshotStageImpls() const;
 
 private:
     mutable std::mutex StagesMutex;
+    ERenderPipelineMode PipelineMode = ERenderPipelineMode::Rasterization;
     TMap<FString, FStageConfigEntry> Stages;
 };

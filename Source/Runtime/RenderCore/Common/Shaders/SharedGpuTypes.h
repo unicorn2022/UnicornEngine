@@ -200,6 +200,44 @@ struct FLightingCompositeUniformGPU
     float Pad0;
 };
 
+// 224 bytes standalone pure Path Tracing uniform buffer (M23 Ground Truth)
+struct FPathTracingUniformGPU
+{
+    FShaderMat4 InvViewProj;               //   0..63
+    UNICORN_FLOAT3 CameraPos;              //  64..75
+    float NearZ;                           //  76..79
+    UNICORN_FLOAT3 DirLightDir;            //  80..91
+    float DirLightIntensity;               //  92..95
+    UNICORN_FLOAT3 DirLightColor;          //  96..107
+    UNICORN_UINT PointLightBufIdx;         // 108..111
+    UNICORN_UINT PointLightCount;          // 112..115
+    UNICORN_UINT ViewportW;                // 116..119
+    UNICORN_UINT ViewportH;                // 120..123
+    UNICORN_UINT FrameIndex;               // 124..127
+    UNICORN_UINT SamplesPerPixel;          // 128..131
+    UNICORN_UINT MaxBounces;               // 132..135
+    UNICORN_UINT RRStartBounce;            // 136..139
+    UNICORN_UINT ModeFlags;                // 140..143 (bit0=DirectOnly, bit1=EmissiveNEE, bit2=EnableSky)
+    UNICORN_UINT TLASSlot;                 // 144..147
+    UNICORN_UINT LinearRepeatSamplerIdx;   // 148..151
+    UNICORN_UINT GPUSceneInstanceBufIdx;   // 152..155
+    UNICORN_UINT GPUSceneVertexBufIdx;     // 156..159
+    UNICORN_UINT GPUSceneRTIndexBufIdx;    // 160..163
+    UNICORN_UINT GPUSceneRTTriMatBufIdx;   // 164..167
+    UNICORN_UINT GPUSceneMaterialBufIdx;   // 168..171
+    UNICORN_UINT GPUSceneRTInstInfoBufIdx; // 172..175
+    UNICORN_UINT EmissiveTriBufIdx;        // 176..179
+    UNICORN_UINT EmissiveTriCount;         // 180..183
+    UNICORN_UINT SkinnedRTInstBufIdx;      // 184..187
+    UNICORN_UINT SkinnedRTInstCount;       // 188..191
+    UNICORN_FLOAT3 SkyTint;                // 192..203
+    float CloudCoverage;                   // 204..207
+    float CloudDensity;                    // 208..211
+    float WindSpeed;                       // 212..215
+    float TimeSec;                         // 216..219
+    UNICORN_UINT Pad0;                     // 220..223
+};
+
 // 16 bytes per-TLAS-instance ray tracing lookup info
 struct FRTInstanceInfo
 {
@@ -409,6 +447,7 @@ static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndi
 static_assert(sizeof(FGPUDrawMeshTasksIndirectCommand) == 12, "FGPUDrawMeshTasksIndirectCommand must be 12 bytes");
 static_assert(sizeof(FCompactedTriMetaGPU) == 8, "FCompactedTriMetaGPU must be 8 bytes");
 static_assert(sizeof(FLightingCompositeUniformGPU) == 80, "FLightingCompositeUniformGPU must be 80 bytes");
+static_assert(sizeof(FPathTracingUniformGPU) == 224, "FPathTracingUniformGPU must be 224 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
 static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");
@@ -720,6 +759,7 @@ static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndi
 static_assert(sizeof(FGPUDrawMeshTasksIndirectCommand) == 12, "FGPUDrawMeshTasksIndirectCommand must be 12 bytes");
 static_assert(sizeof(FCompactedTriMetaGPU) == 8, "FCompactedTriMetaGPU must be 8 bytes");
 static_assert(sizeof(FLightingCompositeUniformGPU) == 80, "FLightingCompositeUniformGPU must be 80 bytes");
+static_assert(sizeof(FPathTracingUniformGPU) == 224, "FPathTracingUniformGPU must be 224 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
 static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");

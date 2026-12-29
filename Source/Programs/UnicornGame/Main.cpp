@@ -96,6 +96,12 @@ namespace
             else if (std::strcmp(Argv[i], "--taa") == 0) P.TAAOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--dlss-quality") == 0) P.DLSSQualityOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--rdg-aliasing") == 0) P.RDGAliasingOverride = Argv[++i];
+            else if (std::strcmp(Argv[i], "--pipeline") == 0) P.PipelineModeOverride = Argv[++i];
+            else if (std::strcmp(Argv[i], "--pt-core") == 0) P.PTCoreOverride = Argv[++i];
+            else if (std::strcmp(Argv[i], "--pt-accum") == 0) P.PTAccumOverride = Argv[++i];
+            else if (std::strcmp(Argv[i], "--pt-spp") == 0) P.PTSPP = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 1, 16));
+            else if (std::strcmp(Argv[i], "--pt-bounces") == 0) P.PTBounces = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 1, 16));
+            else if (std::strcmp(Argv[i], "--pt-accum-frames") == 0) P.PTAccumFrames = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
             else if (std::strcmp(Argv[i], "--no-mesh-shader") == 0) FGPUDrivenVisibilityPass::GForceDisableMeshShader = true;
             else if (std::strcmp(Argv[i], "--camera-preset") == 0) P.CameraPreset = std::atoi(Argv[++i]);
             else if (std::strcmp(Argv[i], "--dump-frame") == 0) P.DumpFramePath = Argv[++i];

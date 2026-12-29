@@ -27,6 +27,7 @@
 #include "TranslucencyPass.h"
 #include "ParticleAndBillboardPass.h"
 #include "TAAPass.h"
+#include "PathTracingPass.h"
 
 struct FStageRuntimeStats
 {
@@ -82,6 +83,7 @@ struct FFramePipelineState
     FRDGTextureHandle DDGIHandle;
     FRDGTextureHandle DDGIAtlasHandle;
     FRDGTextureHandle FinalHDR;
+    FRDGTextureHandle PathTracingHDR;
     EGIBlendMode GIMode = EGIBlendMode::Off;
     bool bUseSSGI = false;
     bool bUseDDGI = false;
@@ -135,7 +137,9 @@ public:
         EPinInspectMode InspectMode = EPinInspectMode::RawPassthrough,
         const FString& InspectPinName = "",
         uint64 FrameIndex = 0,
-        const TMap<FString, FString>* InStageImplsSnapshot = nullptr);
+        const TMap<FString, FString>* InStageImplsSnapshot = nullptr,
+        ERenderPipelineMode InPipelineMode = ERenderPipelineMode::Rasterization,
+        bool bUseAssetMode = true);
 
     void BuildFrameForViewport(
         const FString& ViewportId,
@@ -147,7 +151,9 @@ public:
         EPinInspectMode InspectMode = EPinInspectMode::RawPassthrough,
         const FString& InspectPinName = "",
         uint64 FrameIndex = 0,
-        const TMap<FString, FString>* InStageImplsSnapshot = nullptr);
+        const TMap<FString, FString>* InStageImplsSnapshot = nullptr,
+        ERenderPipelineMode InPipelineMode = ERenderPipelineMode::Rasterization,
+        bool bUseAssetMode = true);
 
     void SetLatestCompiledGraph(FRDGCompiledGraphSnapshot Snapshot);
     FRDGCompiledGraphSnapshot GetLatestCompiledGraph() const;
@@ -183,6 +189,9 @@ public:
     FParticleAndBillboardPass ParticleAndBillboardPass;
     FTAAPass TAAPass;
     FDLSSPass DLSSPass;
+    FUnbiasedPathTracerPass UnbiasedPathTracerPass;
+    FDirectRayTracingPass DirectRayTracingPass;
+    FProgressiveAccumulationPass ProgressiveAccumPass;
     FToneMappingPass ToneMapPass;
     FPinInspectPass PinInspectPass;
 

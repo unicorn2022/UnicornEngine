@@ -1,0 +1,11 @@
+{
+  "GraphVersion": 1,
+  "Name": "PathTracing",
+  "PipelineMode": "RayTracing",
+  "Stages": {
+    "SkeletalSkinning":       { "Impl": "SkeletalSkinningPass",        "Pos": [40, 200] },
+    "RayTracingCore":         { "Impl": "UnbiasedPathTracerPass",      "Pos": [340, 200] },
+    "RayTracingAccumulation": { "Impl": "ProgressiveAccumulationPass", "Pos": [660, 200] },
+    "PostProcess":            { "Impl": "ToneMappingPass",             "Pos": [980, 200] }
+  }
+}

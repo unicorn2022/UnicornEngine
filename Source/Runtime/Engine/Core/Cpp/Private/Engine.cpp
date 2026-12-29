@@ -812,6 +812,39 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     {
         FRDGBuilder::SetAliasingEnabled(InitParams.RDGAliasingOverride != "off");
     }
+    if (!InitParams.PipelineModeOverride.empty())
+    {
+        if (InitParams.PipelineModeOverride == "pathtrace" || InitParams.PipelineModeOverride == "raytracing")
+            Pipeline.GetGraphAsset().SetPipelineMode(ERenderPipelineMode::RayTracing);
+        else
+            Pipeline.GetGraphAsset().SetPipelineMode(ERenderPipelineMode::Rasterization);
+    }
+    if (!InitParams.PTCoreOverride.empty())
+    {
+        Pipeline.GetGraphAsset().SetStageImpl("RayTracingCore",
+            (InitParams.PTCoreOverride == "direct") ? "DirectRayTracingPass" : "UnbiasedPathTracerPass");
+    }
+    if (!InitParams.PTAccumOverride.empty())
+    {
+        Pipeline.GetGraphAsset().SetStageImpl("RayTracingAccumulation",
+            (InitParams.PTAccumOverride == "off") ? "NullRenderPass" : "ProgressiveAccumulationPass");
+    }
+    if (InitParams.PTSPP > 0)
+    {
+        Pipeline.UnbiasedPathTracerPass.SamplesPerPixel = std::clamp(InitParams.PTSPP, 1u, 16u);
+    }
+    if (InitParams.PTBounces > 0)
+    {
+        Pipeline.UnbiasedPathTracerPass.MaxBounces = std::clamp(InitParams.PTBounces, 1u, 16u);
+    }
+    if (InitParams.PTAccumFrames > 0)
+    {
+        Pipeline.ProgressiveAccumPass.MaxAccumFrames = InitParams.PTAccumFrames;
+        if (!InitParams.DumpFramePath.empty() && InitParams.SmokeFrames < InitParams.PTAccumFrames)
+        {
+            InitParams.SmokeFrames = InitParams.PTAccumFrames;
+        }
+    }
 
     if (InitParams.CameraPreset >= 0)
     {
@@ -1226,9 +1259,11 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     const FIntPoint VPSize = bUseOffscreenDump
         ? FIntPoint(static_cast<int32>(DumpTarget->GetDesc().Width), static_cast<int32>(DumpTarget->GetDesc().Height))
         : VulkanRHI.GetViewport()->GetSize();
+    const ERenderPipelineMode FramePipelineMode = Pipeline.GetGraphAsset().GetPipelineMode();
     TMap<FString, FString> FrameStageImpls = Pipeline.GetGraphAsset().SnapshotStageImpls();
     const auto TAAIt = FrameStageImpls.find("TemporalAA");
-    const bool bEnableJitter = (TAAIt == FrameStageImpls.end() || TAAIt->second.empty() || TAAIt->second == "TAAPass");
+    const bool bEnableJitter = (FramePipelineMode == ERenderPipelineMode::Rasterization) &&
+                               (TAAIt == FrameStageImpls.end() || TAAIt->second.empty() || TAAIt->second == "TAAPass");
     const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec, bEnableJitter);
     FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
     FrameScene.SceneBounds = ActiveWorld->SceneBounds;
@@ -1241,7 +1276,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     }
 
     ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
-        [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess](FRHICommandListImmediate& RHICmdList)
+        [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), FramePipelineMode, View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess](FRHICommandListImmediate& RHICmdList)
     {
         FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
         FRDGTextureHandle TargetHandle;
@@ -1257,7 +1292,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
             Builder.QueueTextureExtraction(TargetHandle, ERHIAccess::Present);
         }
 
-        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, "", FrameIndex, &FrameStageImpls);
+        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, "", FrameIndex, &FrameStageImpls, FramePipelineMode, /*bUseAssetMode=*/false);
 
         Builder.Compile();
         Pipeline.SetLatestCompiledGraph(Builder.CaptureCompiledGraph(FrameIndex));

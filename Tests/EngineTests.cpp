@@ -289,6 +289,35 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] M21-1 动态物体急停后 PrevWorldMatrix 严格归零（零幽灵 Motion Vector）");
     }
 
+    // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
+    {
+        check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));
+        check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::RayTracing));
+        check(IsStageActiveInMode(EPipelineDomain::Rasterization, ERenderPipelineMode::Rasterization));
+        check(!IsStageActiveInMode(EPipelineDomain::Rasterization, ERenderPipelineMode::RayTracing));
+        check(IsStageActiveInMode(EPipelineDomain::RayTracing, ERenderPipelineMode::RayTracing));
+        check(!IsStageActiveInMode(EPipelineDomain::RayTracing, ERenderPipelineMode::Rasterization));
+
+        FRenderGraphAsset PTGraph;
+        PTGraph.Name = "PathTracingTest";
+        PTGraph.SetPipelineMode(ERenderPipelineMode::RayTracing);
+        PTGraph.ResetStages({
+            { "RayTracingCore", { "UnbiasedPathTracerPass", 340.0f, 200.0f } },
+            { "RayTracingAccumulation", { "ProgressiveAccumulationPass", 660.0f, 200.0f } }
+        });
+        const FString TestPath = FPaths::CacheDir() + "/Tests/PTGraphRoundtrip.ugraph";
+        check(PTGraph.SaveToFile(TestPath));
+
+        FRenderGraphAsset Loaded;
+        check(Loaded.LoadFromFile(TestPath));
+        check(Loaded.GetPipelineMode() == ERenderPipelineMode::RayTracing);
+        check(Loaded.GetStageImpl("RayTracingCore") == "UnbiasedPathTracerPass");
+        check(Loaded.GetStageImpl("RayTracingAccumulation") == "ProgressiveAccumulationPass");
+        std::error_code Ec;
+        std::filesystem::remove(TestPath, Ec);
+        UNICORN_LOG(LogTemp, Display, "[PASS] M23-1 顶层管线模式隔离与 PathTracing .ugraph 往返序列化测试");
+    }
+
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");
     return 0;
 }

@@ -244,6 +244,7 @@ def main() -> int:
     parser.add_argument("--output-dir", default="Tests/regression/output", help="Output PNG & report directory")
     parser.add_argument("--update-golden", action="store_true", help="Render and overwrite golden reference PNGs")
     parser.add_argument("--ssim-threshold", type=float, default=0.985, help="Minimum passing SSIM")
+    parser.add_argument("--gt-compare", action="store_true", help="Compare Raster ReSTIR GI against standalone Pure Path Tracing 256 SPP Ground Truth")
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
@@ -262,6 +263,50 @@ def main() -> int:
             env.setdefault("VK_ADD_LAYER_PATH", str(layer_bin))
 
     t_start = time.monotonic()
+    if args.gt_compare:
+        scene_path = (repo_root / "Content/Scenes/CornellBox/CornellBox.uscene").resolve()
+        gt_png = output_dir / "gt_cornell_256spp.png"
+        rt_png = output_dir / "raster_cornell_restir.png"
+        for label, out_png, extra in [
+            ("PurePathTracing (256 SPP)", gt_png, ["--pipeline", "pathtrace", "--pt-spp", "4", "--pt-bounces", "8", "--pt-accum-frames", "64"]),
+            ("Rasterization (ReSTIR GI)", rt_png, ["--pipeline", "raster", "--gi", "restir", "--taa", "on", "--smoke-frames", "32"]),
+        ]:
+            cmd = [str(exe), "--scene", str(scene_path), "--camera-preset", "0", "--width", "960", "--height", "540", "--dump-frame", str(out_png), *extra]
+            proc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            val_err = parse_validation_errors(combined)
+            print(f"[GT-Compare] {label}: rc={proc.returncode} ValErr={val_err} -> {out_png.name}")
+            if proc.returncode != 0 or val_err != 0 or not out_png.exists():
+                return 1
+        img_gt_u8 = np.asarray(Image.open(gt_png).convert("RGB"))
+        img_rt_u8 = np.asarray(Image.open(rt_png).convert("RGB"))
+        img_gt = img_gt_u8.astype(np.float64)
+        img_rt = img_rt_u8.astype(np.float64)
+        diff = img_rt - img_gt
+        rmse = float(np.sqrt(np.mean(diff * diff)))
+        mae = float(np.mean(np.abs(diff)))
+        psnr = compute_psnr(img_gt_u8, img_rt_u8)
+        ssim = compute_ssim(img_gt_u8, img_rt_u8)
+        gt_luma = float(np.mean(0.2126 * img_gt[..., 0] + 0.7152 * img_gt[..., 1] + 0.0722 * img_gt[..., 2]))
+        rt_luma = float(np.mean(0.2126 * img_rt[..., 0] + 0.7152 * img_rt[..., 1] + 0.0722 * img_rt[..., 2]))
+        report_md = output_dir / "gt_comparison_report.md"
+        lines = [
+            "# M23 Ground Truth Comparison Report (CornellBox)",
+            "",
+            "| Metric | Value |",
+            "| :--- | :---: |",
+            f"| Pure Path Tracing (256 SPP) Mean Luma | `{gt_luma:.2f}` |",
+            f"| Rasterization (ReSTIR GI) Mean Luma | `{rt_luma:.2f}` |",
+            f"| RMSE | `{rmse:.3f}` |",
+            f"| MAE | `{mae:.3f}` |",
+            f"| PSNR | `{psnr:.2f} dB` |",
+            f"| SSIM | `{ssim:.5f}` |",
+            "",
+        ]
+        report_md.write_text("\n".join(lines), encoding="utf-8")
+        print("\n".join(lines))
+        return 0
+
     rows: list[str] = []
     all_passed = True
 

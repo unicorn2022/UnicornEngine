@@ -66,6 +66,12 @@ StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid -
 | `--denoiser <off\|svgf\|relax\|bilateral\|dlrr>` | 覆盖 GI 降噪器实现 |
 | `--taa <on\|off\|dlss>` | 覆盖时域抗锯齿/超分实现 |
 | `--dlss-quality <dlaa\|quality\|balanced\|performance\|ultraperformance>` | 设置 DLSS/DLRR 质量档位 |
+| `--pipeline <raster\|pathtrace>` | 切换顶层渲染管线（光栅化管线 / 独立纯光追 Ground Truth 管线） |
+| `--pt-core <unbiased\|direct>` | 选择纯光追核心算法（无偏路径追踪 / 仅直接光照） |
+| `--pt-accum <progressive\|off>` | 开关纯光追 FP32 渐进式累积 |
+| `--pt-spp <1..16>` / `--pt-bounces <1..16>` | 设置纯光追每帧采样数与最大弹射次数 |
+| `--pt-accum-frames <N>` | 设置纯光追目标累积帧数 |
+| `--no-mesh-shader` | 强制关闭 `VK_EXT_mesh_shader`，验证 Compute 三角形紧缩 + `DrawIndirect` 回退路径 |
 | `--rdg-aliasing <on\|off>` | 开关 RDG 瞬态显存别名规划 |
 | `--export-platform <windows\|android\|web>` | 无头跨平台导出游戏包（配合 `--out <dir>`、`--game-name <name>`） |
 | `--out <dir>` / `--game-name <name>` | 指定导出输出目录与游戏名称 |
@@ -112,3 +118,5 @@ StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid -
 - 🚧 **Milestone 17（脚手架/Fallback，真 NGX 接入见 M22-1）**：`DLSS-SR / DLRR` 接口与双分辨率解耦、`DLRRGuidePack.usf` 已搭建；当前未链接真实 NGX SDK，运行期自动回退 `SVGF/ReLAX + TAA`（`[Fallback Stub]`），默认测试场景已接入康奈尔盒与 ReSTIR GI 回归用例
 - ✅ **ReSTIR GI 自发光采样与编辑器体验优化**：构建世界空间功率加权 `EmissiveTriangleBuffer`（CDF），实现自发光三角形 NEE+MIS 与屏幕空间多反弹反馈；特效图点击阶段在右侧属性检视器实时调节参数
 - 🚧 **Milestone 18（仅 Windows `.exe` 已闭环；Android/Web/WebGPURHI 真实现见 M22-2/3/4）**：导出代码隔离在 `Source/Export/{Common,Windows,Android,Web}`，`FPaths` 支持独立运行根目录与 `GameManifest.json`、离线预编译 `Shaders/Compiled/*.spv`、编辑器 `文件 → 导出游戏...` 异步弹窗与无头 `--export-platform` CLI。其中 **Windows `.exe` 独立包**已实测脱离源码与 `VULKAN_SDK` 启动并零报错渲染；Android 仅生成 Gradle/NDK 工程模板（未产出 `.apk`），Web 为静态网格 WebGPU 预览页（非引擎 WASM 运行时），`WebGPURHI` 为能力声明占位（`[Stub]`）
+- ✅ **Milestone 19~21（工程诚实度、并发安全、GPU-Driven 与辐射度学整改）**：真实 VMA 物理显存别名、Linear Staging Ring Buffer、异步 BLAS/TLAS 与双槽 `BindlessTLAS`、Per-Instance 蒙皮 RDG、`VK_EXT_mesh_shader`（`Task+Mesh+PS`）主路径与 Compute 三角形紧缩回退、解析重心差分 `Bdx/Bdy`、光追 Alpha-Masked 裁切、ReSTIR GI 无偏 Pairwise MIS 与前置 `HistM` 限幅、DDGI UV 修复与 `groupshared` 更新、`EnvBRDFApprox` 菲涅尔能量守恒；57 个 Shader 文件契约检查 0 违规、`UNICORN_SYNC_VALIDATION=1` 下 `ValidationErrors=0`、回归测试 10/10 PASS
+- ✅ **Milestone 23（独立纯光追 Ground Truth 管线与 UI 顶层管线切换）**：纯光追模式下零光栅化独立执行（`UnbiasedPathTracerPass` / `DirectRayTracingPass` + FP32 `ProgressiveAccumulationPass` + 复用 `ToneMappingACES.slang`）；编辑器支持顶层 **`光栅化管线` | `纯光追管线`** 切换并严格按管线域过滤阶段列表与特效图拓扑；新增 `--gt-compare` 自动化定量对照（CornellBox 256 SPP：`PSNR=16.14 dB`、`SSIM=0.80071`）
