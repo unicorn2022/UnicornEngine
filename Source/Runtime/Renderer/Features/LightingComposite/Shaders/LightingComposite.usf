@@ -168,6 +168,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float AO         = GBC.a;
 
     // M21-8: Energy-conserving diffuse Fresnel attenuation: (1 - EnvBRDFApprox(F0, Roughness, NdotV))
+    float3 SpecBRDF = float3(0.0, 0.0, 0.0);
     float3 FresnelWeight = float3(1.0, 1.0, 1.0);
     if (PC.UniformBufIdx != 0xFFFFFFFFu)
     {
@@ -178,7 +179,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float3 V = normalize(U.CameraPos - WorldPos);
         float NdotV = max(dot(N, V), 1e-4);
         float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
-        FresnelWeight = saturate(1.0 - EnvBRDFApprox(F0, Roughness, NdotV));
+        SpecBRDF = EnvBRDFApprox(F0, Roughness, NdotV);
+        FresnelWeight = saturate(1.0 - SpecBRDF);
     }
     float3 KD        = (1.0 - Metallic) * FresnelWeight * BaseColor * AO;
 
@@ -212,6 +214,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         IndirectIrr = SampleHalfResBilateral(SSGITex, DepthTex, GBBTex, NearSamp, LinSamp, DTid.xy, UV, Depth, N, PC.ViewportWidth, PC.ViewportHeight).rgb;
     }
 
-    float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity;
+    // Energy-conserving metallic indirect specular GI so high-metal accessories (e.g. gold trims)
+    // reflect local warm GI instead of collapsing to pitch black; dielectrics (Metallic=0) are untouched.
+    float3 SpecIndirect = SpecBRDF * Metallic * IndirectIrr * AO * PC.GIIntensity;
+    float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity + SpecIndirect;
     OutHDR[DTid.xy] = float4(FinalColor, 1.0);
 }

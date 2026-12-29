@@ -746,7 +746,7 @@ FViewportPanelResult SViewportPanel::Draw(
             if (Pipeline.GetGraphAsset().GetPipelineMode() == ERenderPipelineMode::RayTracing)
             {
                 std::snprintf(GeoOverlay, sizeof(GeoOverlay),
-                    "TLAS 硬件光追 | 面片: %s | 顶点: %s | 实例: %u | 零光栅化",
+                    "TLAS 硬件光追 | 面片: %s | 顶点: %s | 实例: %u | 光追核心+大气/半透明/粒子/后处理",
                     TrisBuf, VertsBuf, SceneStats.TotalInstances);
             }
             else if (SceneStats.bHasGpuCullStats && SceneStats.TotalClusters > 0)

@@ -26,9 +26,21 @@ public:
         uint64 FrameIndex);
 
 private:
+    struct FShapeMesh
+    {
+        FRHIBufferRef VertexBuffer;
+        FRHIBufferRef IndexBuffer;
+        uint32 IndexCount = 0;
+    };
+
+    bool CreateProceduralShapes(class FDynamicRHI& RHI);
+
     FRenderPassDesc Desc;
+    FRHIGraphicsPipelineStateRef TranslucentPSO;
     FRHIGraphicsPipelineStateRef StaticMeshTranslucentPSO;
     FRHISamplerRef LinearRepeatSampler;
+    FShapeMesh ShapeMeshes[3]; // 0=Sphere, 1=GlassPanel, 2=CrystalCube
     FRHIBufferRef ViewBuffers[GMaxFramesInFlight];
+    FRHIBufferRef ObjectBuffers[GMaxFramesInFlight];
     FRHIBufferRef AssetObjectBuffers[GMaxFramesInFlight];
 };

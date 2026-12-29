@@ -947,6 +947,8 @@ void FGPUScene::AddDynamicSyncToRDG(
                     SG.AlbedoTexIdx = SIn.AlbedoTexIdx;
                     SG.BaseColor = { SIn.BaseColor.X, SIn.BaseColor.Y, SIn.BaseColor.Z };
                     SG.Roughness = SIn.Roughness;
+                    SG.TriMatBufIdx = SIn.TriMaterialBuffer ? SIn.TriMaterialBuffer->GetBindlessIndex() : UINT32_MAX;
+                    SG.MatBufIdx = SIn.MaterialBuffer ? SIn.MaterialBuffer->GetBindlessIndex() : UINT32_MAX;
                     SkinnedGPU.push_back(SG);
                 }
 

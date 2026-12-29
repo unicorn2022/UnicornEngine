@@ -105,6 +105,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     float Roughness  = clamp(Params.x, 0.04, 1.0);
     float IOR        = clamp(Params.y, 1.0, 2.5);
     float Emissive   = max(0.0, Params.z);
+    float Metallic   = 0.0;
 #endif
 
     float3 V = normalize(CamPosTime.xyz - Input.WorldPos);
@@ -127,7 +128,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     // Direct sun specular + faint tinted diffuse
     float3 LSun = normalize(SunDirInt.xyz);
     float3 SunRad = SunColCnt.rgb * SunDirInt.w;
-    float3 Direct = EvaluateDirectPBR(N, V, LSun, SunRad, BaseColor, 0.0, Roughness) * float3(0.45, 0.45, 0.45);
+    float3 Direct = EvaluateDirectPBR(N, V, LSun, BaseColor, Metallic, Roughness, SunRad) * 0.45;
     float3 HSun = normalize(LSun + V);
     float SpecSun = pow(saturate(dot(N, HSun)), lerp(256.0, 12.0, Roughness));
     Direct += SunRad * SpecSun * (0.25 + Fresnel.x);

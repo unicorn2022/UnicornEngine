@@ -210,18 +210,18 @@ void FRenderPipeline::RegisterAllStages()
 
     AddStage("SkeletalSkinning",       LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  EPipelineDomain::Shared,        "SkeletalSkinningPass",         { "SkeletalSkinningPass" });
     AddStage("Visibility",             LOCTEXT("Stage_Visibility", "可见性阶段"),           false, EPipelineDomain::Rasterization, "GPUDrivenVisibilityPass",      { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" });
-    AddStage("DeferredDecal",          LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  EPipelineDomain::Rasterization, "DeferredDecalPass",            { "DeferredDecalPass" });
+    AddStage("DeferredDecal",          LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  EPipelineDomain::Shared,        "DeferredDecalPass",            { "DeferredDecalPass" });
     AddStage("Shadow",                 LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  EPipelineDomain::Rasterization, "CascadedShadowPass",           { "CascadedShadowPass" });
     AddStage("DeferredLighting",       LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, EPipelineDomain::Rasterization, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
     AddStage("GlobalIllumination",     LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  EPipelineDomain::Rasterization, "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
     AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass" });
     AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
-    AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Rasterization, "SkyAndCloudPass",              { "SkyAndCloudPass" });
-    AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Rasterization, "TranslucencyPass",             { "TranslucencyPass" });
-    AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Rasterization, "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
-    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域抗锯齿阶段"),       true,  EPipelineDomain::Rasterization, "TAAPass",                      { "TAAPass", "DLSSPass" });
     AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "UnbiasedPathTracerPass",       { "UnbiasedPathTracerPass", "DirectRayTracingPass" });
     AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
+    AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
+    AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" });
+    AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Shared,        "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
+    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域抗锯齿阶段"),       true,  EPipelineDomain::Rasterization, "TAAPass",                      { "TAAPass", "DLSSPass" });
     AddStage("PostProcess",            LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  EPipelineDomain::Shared,        "ToneMappingPass",              { "ToneMappingPass" });
 }
 
@@ -276,9 +276,9 @@ void FRenderPipeline::RegisterBuiltinPasses()
     RegisterPassInstance("DLSSPass", &DLSSPass,
         { "NVIDIA_DLSS_SR_Evaluate" });
     RegisterPassInstance("UnbiasedPathTracerPass", &UnbiasedPathTracerPass,
-        { "PurePathTracingPass" });
+        { "PurePathTracingPass", "PurePathTracing_DepthBlit" });
     RegisterPassInstance("DirectRayTracingPass", &DirectRayTracingPass,
-        { "PurePathTracingPass" });
+        { "PurePathTracingPass", "PurePathTracing_DepthBlit" });
     RegisterPassInstance("ProgressiveAccumulationPass", &ProgressiveAccumPass,
         { "PurePathTracing_Accumulate" });
     RegisterPassInstance("ToneMappingPass", &ToneMapPass,
@@ -341,7 +341,11 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         if (Ctx.ImplTypeName == "DeferredDecalPass")
         {
             auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
-            DeferredDecalPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            // In RayTracing mode there is no GBuffer; decals are evaluated directly inside PathTracing.usf
+            if (State.GBuffer.GBufferA.IsValid())
+            {
+                DeferredDecalPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            }
         }
     });
 
@@ -565,10 +569,18 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         }
         auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
         const bool bDirectOnly = (Ctx.ImplTypeName == "DirectRayTracingPass");
-        State.PathTracingHDR = UnbiasedPathTracerPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.GPUScene, Ctx.View, Ctx.FrameIndex, bDirectOnly);
+        const bool bEnableDecals = (Ctx.GetStageImpl("DeferredDecal", "DeferredDecalPass") == "DeferredDecalPass");
+        State.PathTracingHDR = UnbiasedPathTracerPass.AddToRDG(
+            Ctx.Builder, Ctx.Scene, Ctx.GPUScene, Ctx.View, Ctx.FrameIndex,
+            bDirectOnly, &State.GBuffer.SceneDepth, bEnableDecals);
         State.FinalHDR = State.PathTracingHDR;
         Ctx.Blackboard.SetTexture("PathTracingHDR", State.PathTracingHDR);
         Ctx.Blackboard.PublishPin("PathTracingHDR", State.PathTracingHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        if (State.GBuffer.SceneDepth.IsValid())
+        {
+            Ctx.Blackboard.SetTexture("SceneDepth", State.GBuffer.SceneDepth);
+            Ctx.Blackboard.PublishPin("SceneDepth", State.GBuffer.SceneDepth, static_cast<uint32>(EPinInspectMode::SceneDepth));
+        }
     });
 
     RegisterStageExecutor("RayTracingAccumulation", [this](FRenderStageBuildContext& Ctx)
@@ -590,6 +602,8 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             Mix(static_cast<uint64>(Ctx.Scene.DirectionalLight.Intensity * 1000.0f));
             Mix(static_cast<uint64>(Ctx.Scene.PointLights.size()));
             Mix(static_cast<uint64>(Ctx.Scene.Primitives.size()));
+            Mix(Ctx.GetStageImpl("DeferredDecal", "DeferredDecalPass") == "DeferredDecalPass" ? 1ull : 0ull);
+            Mix(static_cast<uint64>(Ctx.Scene.Decals.size()));
             State.FinalHDR = ProgressiveAccumPass.AddToRDG(Ctx.Builder, State.PathTracingHDR, Ctx.View, Hash);
         }
         Ctx.Blackboard.SetTexture("AccumulatedHDR", State.FinalHDR);

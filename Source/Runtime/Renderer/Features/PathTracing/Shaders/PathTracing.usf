@@ -11,7 +11,7 @@ struct FPathTracingPC
 {
     uint UniformBufIdx;
     uint OutHDRUavIdx;
-    uint Pad0;
+    uint OutDepthUavIdx;
     uint Pad1;
 };
 
@@ -186,6 +186,125 @@ bool PT_SampleEmissiveTriangle(
     return (OutAreaPdf > 1e-20);
 }
 
+float PT_Hash21(float2 P)
+{
+    P = frac(P * float2(123.34, 456.21));
+    P += dot(P, P + 45.32);
+    return frac(P.x * P.y);
+}
+
+float PT_Noise2D(float2 P)
+{
+    float2 I = floor(P);
+    float2 F = frac(P);
+    F = F * F * (3.0 - 2.0 * F);
+    return lerp(lerp(PT_Hash21(I), PT_Hash21(I + float2(1, 0)), F.x),
+                lerp(PT_Hash21(I + float2(0, 1)), PT_Hash21(I + float2(1, 1)), F.x), F.y);
+}
+
+void PT_ApplyDecals(
+    in FPathTracingUniformGPU U,
+    float3 WorldPos,
+    inout float3 N,
+    inout float3 BaseColor,
+    inout float Metallic,
+    inout float Roughness)
+{
+    if (U.DecalBufIdx == 0xFFFFFFFFu || U.DecalCount == 0u)
+    {
+        return;
+    }
+    RWByteAddressBuffer DecalBuf = BindlessBuffers[NonUniformResourceIndex(U.DecalBufIdx)];
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(U.LinearClampSamplerIdx)];
+    for (uint i = 0u; i < U.DecalCount; ++i)
+    {
+        FDecalEntryGPU DE = DecalBuf.Load<FDecalEntryGPU>(i * sizeof(FDecalEntryGPU));
+        float4x4 InvDecal = UnpackMat4(DE.InvWorld);
+        float3 LocalPos = mul(InvDecal, float4(WorldPos, 1.0)).xyz;
+        if (abs(LocalPos.x) > 1.0 || abs(LocalPos.y) > 1.0 || abs(LocalPos.z) > 1.0)
+        {
+            continue;
+        }
+        float ZFade = smoothstep(1.0, 0.70, abs(LocalPos.z));
+        float AngleFade = smoothstep(0.15, 0.55, abs(dot(N, normalize(DE.UpStyle.xyz))));
+        float2 P = LocalPos.xy;
+        float2 DecalUV = P * 0.5 + 0.5;
+        float R = length(P);
+        int Style = int(round(DE.UpStyle.w));
+
+        float Pattern = 0.0;
+        float3 DecalCol = DE.ColOpacity.rgb;
+        float TargetRough = DE.RoughMetal.x;
+        float TargetMetal = DE.RoughMetal.y;
+        uint AlbedoTexIdx = DE.TexBlend[0];
+        uint NormalTexIdx = DE.TexBlend[1];
+        uint ORMTexIdx    = DE.TexBlend[2];
+        uint BlendMode    = DE.TexBlend[3];
+
+        if (AlbedoTexIdx != 0xFFFFu)
+        {
+            float4 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].SampleLevel(LinSamp, DecalUV, 0.0);
+            DecalCol *= TexCol.rgb;
+            Pattern = TexCol.a;
+        }
+        else if (Style == 0)
+        {
+            float Ring1 = exp(-pow((R - 0.78) * 18.0, 2.0));
+            float Ring2 = exp(-pow((R - 0.52) * 22.0, 2.0));
+            float Diamond = exp(-pow((abs(P.x) + abs(P.y) - 0.42) * 16.0, 2.0));
+            float Core = exp(-R * R * 26.0) * 0.9;
+            Pattern = saturate(Ring1 + Ring2 * 0.85 + Diamond * 0.9 + Core) * smoothstep(1.0, 0.88, R);
+        }
+        else if (Style == 1)
+        {
+            float NVal = PT_Noise2D(P * 4.5 + 3.1) * 0.35 + PT_Noise2D(P * 9.0) * 0.15;
+            Pattern = smoothstep(0.95, 0.25, R + (NVal - 0.25) * 0.6);
+            DecalCol = lerp(DecalCol * 0.18, DecalCol * 0.65, smoothstep(0.2, 0.75, R));
+            TargetRough = 0.92;
+            TargetMetal = 0.0;
+        }
+        else if (Style == 2)
+        {
+            float2 Grid = abs(frac(P * 4.0) - 0.5);
+            float Lines = 1.0 - smoothstep(0.02, 0.06, min(Grid.x, Grid.y));
+            float Border = smoothstep(0.88, 0.95, max(abs(P.x), abs(P.y)));
+            Pattern = saturate(Lines * 0.75 + Border);
+        }
+        else
+        {
+            float NVal = PT_Noise2D(P * 3.0 + 7.4) * 0.65 + PT_Noise2D(P * 7.2) * 0.35;
+            Pattern = smoothstep(0.92, 0.45, R + (NVal - 0.5) * 0.55);
+            DecalCol = BaseColor * lerp(1.0, 0.48, Pattern);
+            TargetMetal = 0.05;
+        }
+        if (ORMTexIdx != 0xFFFFu)
+        {
+            float4 ORM = BindlessTextures[NonUniformResourceIndex(ORMTexIdx)].SampleLevel(LinSamp, DecalUV, 0.0);
+            TargetRough = clamp(TargetRough * ORM.g, 0.04, 1.0);
+            TargetMetal = clamp(TargetMetal * ORM.b, 0.0, 1.0);
+        }
+        float Alpha = saturate(Pattern * DE.ColOpacity.w * ZFade * AngleFade);
+        if (Alpha > 0.005)
+        {
+            if (BlendMode == 1u)
+            {
+                BaseColor = lerp(BaseColor, BaseColor * DecalCol, Alpha);
+            }
+            else if (BlendMode != 2u)
+            {
+                BaseColor = lerp(BaseColor, DecalCol, Alpha);
+                Metallic  = lerp(Metallic, TargetMetal, Alpha);
+                Roughness = lerp(Roughness, TargetRough, Alpha);
+            }
+            if (NormalTexIdx != 0xFFFFu)
+            {
+                float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleLevel(LinSamp, DecalUV, 0.0).xyz * 2.0 - 1.0;
+                N = normalize(N + float3(NMap.xy, 0.0) * Alpha);
+            }
+        }
+    }
+}
+
 #if defined(UNICORN_ENABLE_RAY_QUERY)
 bool PT_TraceShadow(
     in FPathTracingUniformGPU U,
@@ -217,9 +336,10 @@ bool PT_TraceShadow(
     {
         if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
-            if (EvalRayQueryAlphaMaskCandidate(
+            if (EvalRayQueryAlphaMaskCandidateWithSkinned(
                 Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
-                InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp))
+                InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp))
             {
                 Q.CommitNonOpaqueTriangleHit();
             }
@@ -260,6 +380,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
+    RWTexture2D<float4> OutDepth = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthUavIdx)];
 
 #if defined(UNICORN_ENABLE_RAY_QUERY)
     if (U.GPUSceneInstanceBufIdx == 0xFFFFFFFFu ||
@@ -270,6 +391,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         U.GPUSceneRTInstInfoBufIdx == 0xFFFFFFFFu)
     {
         OutHDR[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        OutDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 
@@ -282,7 +404,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(U.LinearRepeatSamplerIdx)];
 
     float4x4 InvVP = UnpackMat4(U.InvViewProj);
+    float4x4 VPUnjit = UnpackMat4(U.ViewProjUnjit);
     float2 InvSize = float2(1.0 / max(float(U.ViewportW), 1.0), 1.0 / max(float(U.ViewportH), 1.0));
+    float PrimaryDepth = 0.0;
     bool bDirectOnly  = (U.ModeFlags & 1u) != 0u;
     bool bEmissiveNEE = (U.ModeFlags & 2u) != 0u && U.EmissiveTriBufIdx != 0xFFFFFFFFu && U.EmissiveTriCount > 0u;
     bool bEnableSky   = (U.ModeFlags & 4u) != 0u;
@@ -363,7 +487,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float3 Emissive = float3(0.0, 0.0, 0.0);
             float TriArea = 0.0;
 
-            if (!LoadSkinnedRTHit(InstIdx, PrimIdx, Bary, RayDir, U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp, HitN, BaseColor))
+            if (!LoadSkinnedRTHitFull(InstIdx, PrimIdx, Bary, RayDir, U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp, HitN, BaseColor, Metallic, Roughness, Emissive, TriArea))
             {
                 float W0 = 1.0 - Bary.x - Bary.y;
                 FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
@@ -430,6 +554,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     }
                 }
             }
+
+            if (s == 0u && bounce == 0u)
+            {
+                float4 HitClip = mul(VPUnjit, float4(HitPos, 1.0));
+                PrimaryDepth = saturate(HitClip.z / max(HitClip.w, 1e-5));
+            }
+            PT_ApplyDecals(U, HitPos, HitN, BaseColor, Metallic, Roughness);
 
             float3 V = -RayDir;
             float EmLum = PT_Luminance(Emissive);
@@ -626,7 +757,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 FinalRad = SampleSum / float(SPP);
     if (!all(isfinite(FinalRad))) FinalRad = float3(0.0, 0.0, 0.0);
     OutHDR[DTid.xy] = float4(FinalRad, 1.0);
+    OutDepth[DTid.xy] = float4(PrimaryDepth, 0.0, 0.0, 1.0);
 #else
     OutHDR[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    OutDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
 #endif
 }

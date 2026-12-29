@@ -1,0 +1,36 @@
+// ============================================================================
+// Fullscreen Primary Depth Blit: R32_SFLOAT (from PathTracing) -> D32_SFLOAT
+// Enables downstream Translucency, Particle soft-fade, and SkyAndCloud passes
+// to share the exact same Reversed-Z SceneDepth in Ray Tracing mode.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FDepthBlitPC
+{
+    uint DepthTexIdx;
+    uint Width;
+    uint Height;
+    uint Pad;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FDepthBlitPC> PC;
+
+struct FVSOutput
+{
+    float4 Position : SV_POSITION;
+    [[vk::location(0)]] float2 UV : TEXCOORD0;
+};
+
+FVSOutput MainVS(uint VertexID : SV_VertexID)
+{
+    FVSOutput Out;
+    GenerateFullscreenTriangle(VertexID, Out.Position, Out.UV);
+    return Out;
+}
+
+float MainPS(FVSOutput Input) : SV_Depth
+{
+    int2 Coord = clamp(int2(Input.Position.xy), int2(0, 0), int2(int(PC.Width) - 1, int(PC.Height) - 1));
+    return BindlessTextures[NonUniformResourceIndex(PC.DepthTexIdx)].Load(int3(Coord, 0)).r;
+}

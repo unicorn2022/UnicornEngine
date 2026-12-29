@@ -49,6 +49,9 @@ private:
     FRenderPassDesc Desc;
     FRHIComputePipelineStateRef Phase1CullPSO;
     FRHIComputePipelineStateRef Phase2CullPSO;
+    FRHIComputePipelineStateRef CullBlockScanPSO;
+    FRHIComputePipelineStateRef CullGlobalScanPSO;
+    FRHIComputePipelineStateRef CullScatterPSO;
     FRHIComputePipelineStateRef HiZMip0PSO;
     FRHIComputePipelineStateRef HiZDownsamplePSO;
     FRHIGraphicsPipelineStateRef VisRasterPSO;
@@ -81,6 +84,10 @@ private:
     uint32 CompactedTriCapacity = 0;
     FRHIBufferRef OccludedListBuffer;
     FRHIBufferRef OccludedCountBuffer;
+    FRHIBufferRef CullFlagsBuffer;
+    FRHIBufferRef CullLocalPrefixBuffer;
+    FRHIBufferRef CullBlockSumsBuffer;
+    uint32 CullBlockCapacity = 0;
     FRHIBufferRef CameraMatrixBuffers[GMaxFramesInFlight]; // 128B each: ViewProj + PrevViewProj (ring-buffered per frame in flight)
     FRHIBufferRef CullReadbackBuffers[GMaxFramesInFlight]; // 16B each: [0]=Phase1Visible, [1]=Phase2Visible (zero-stall host readback)
     uint32 ReadbackSlotTotal[GMaxFramesInFlight]{};

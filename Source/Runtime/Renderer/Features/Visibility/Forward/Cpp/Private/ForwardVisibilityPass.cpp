@@ -125,7 +125,7 @@ bool FForwardVisibilityPass::Initialize(FDynamicRHI& RHI)
     PDesc.CullMode = ECullMode::None;
     PDesc.bDepthTestEnable = true;
     PDesc.bDepthWriteEnable = true;
-    PDesc.DepthCompareOp = ECompareOp::GreaterOrEqual;
+    PDesc.DepthCompareOp = ECompareOp::Greater;
     PDesc.DebugName = "ForwardGBufferBasePassPSO";
 
     BasePassPSO = RHI.CreateGraphicsPipelineState(PDesc);

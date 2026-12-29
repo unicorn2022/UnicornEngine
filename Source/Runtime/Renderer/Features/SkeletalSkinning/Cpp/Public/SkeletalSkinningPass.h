@@ -17,6 +17,8 @@ struct FSkinnedRTInstanceInput
 {
     FRHIBufferRef VertexBuffer;
     FRHIBufferRef IndexBuffer;
+    FRHIBufferRef TriMaterialBuffer;
+    FRHIBufferRef MaterialBuffer;
     FRDGBufferHandle VertexBufferHandle;
     uint32 VertexCount = 0;
     uint32 TriangleCount = 0;
@@ -62,6 +64,9 @@ private:
     {
         FRHIBufferRef RestVertexBuffer;
         FRHIBufferRef IndexBuffer;
+        FRHIBufferRef RTTriangleMaterialBuffer;
+        FRHIBufferRef RTMaterialBuffer;
+        uint32 CachedTextureBindingSignature = 0;
         uint32 VertexCount = 0;
         uint32 IndexCount = 0;
         uint32 BoneCount = 0;

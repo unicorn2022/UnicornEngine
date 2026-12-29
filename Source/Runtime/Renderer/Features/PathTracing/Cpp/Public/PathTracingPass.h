@@ -25,7 +25,9 @@ public:
         const FGPUScene& GPUScene,
         const FSceneView& View,
         uint64 FrameIndex,
-        bool bDirectOnly = false);
+        bool bDirectOnly = false,
+        FRDGTextureHandle* OutSceneDepth = nullptr,
+        bool bEnableDecals = false);
 
     uint32 SamplesPerPixel = 1;
     uint32 MaxBounces = 8;
@@ -38,9 +40,12 @@ private:
     FRenderPassDesc Desc;
     bool bHardwareRayQueryAvailable = false;
     FRHIComputePipelineStateRef PathTracingPSO;
+    FRHIGraphicsPipelineStateRef DepthBlitPSO;
     FRHISamplerRef LinearRepeatSampler;
+    FRHISamplerRef LinearClampSampler;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
     FRHIBufferRef PointLightBuffers[GMaxFramesInFlight];
+    FRHIBufferRef DecalBuffers[GMaxFramesInFlight];
 };
 
 class FDirectRayTracingPass final : public FRenderPass

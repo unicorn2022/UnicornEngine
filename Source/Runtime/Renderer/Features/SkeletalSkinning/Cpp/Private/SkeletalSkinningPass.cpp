@@ -1,6 +1,7 @@
 #include "SkeletalSkinningPass.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
+#include "SharedGpuTypes.h"
 #include <cmath>
 #include <cstring>
 
@@ -182,7 +183,7 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
     PDesc.bFrontCounterClockwise = true;
     PDesc.bDepthTestEnable = true;
     PDesc.bDepthWriteEnable = true;
-    PDesc.DepthCompareOp = ECompareOp::GreaterOrEqual;
+    PDesc.DepthCompareOp = ECompareOp::Greater;
     PDesc.DebugName = "SkeletalGBufferPSO";
     GBufferPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
@@ -199,7 +200,7 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         DrawMatrixBuffers[i] = RHI.CreateBuffer({
-            128ull * sizeof(FSkeletalDrawMatricesGPU), sizeof(FSkeletalDrawMatricesGPU),
+            512ull * sizeof(FSkeletalDrawMatricesGPU), sizeof(FSkeletalDrawMatricesGPU),
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("Skeletal_DrawMatrices_") + std::to_string(i)
         });
@@ -230,9 +231,80 @@ FSkeletalSkinningPass::FAssetRestCache* FSkeletalSkinningPass::GetOrCreateRestCa
     {
         return nullptr;
     }
+    auto BuildRTMaterials = [&](FAssetRestCache& Target, uint32 Sig)
+    {
+        const auto& SrcMats = Mesh->RenderData.Materials;
+        TArray<FGPUMaterialData> GpuMats;
+        if (SrcMats.empty())
+        {
+            GpuMats.push_back(FGPUMaterialData{});
+        }
+        else
+        {
+            GpuMats.reserve(SrcMats.size());
+            for (size_t i = 0; i < SrcMats.size(); ++i)
+            {
+                const auto& M = SrcMats[i];
+                FGPUMaterialData GM;
+                GM.BaseColor[0] = M.BaseColor[0];
+                GM.BaseColor[1] = M.BaseColor[1];
+                GM.BaseColor[2] = M.BaseColor[2];
+                const uint32 CutoffU16 = static_cast<uint32>(std::clamp(M.AlphaCutoff, 0.0f, 1.0f) * 65535.0f);
+                GM.Flags = (M.bAlphaMasked ? 1u : 0u) | (CutoffU16 << 16u);
+                GM.Metallic = M.Metallic;
+                GM.Roughness = M.Roughness;
+                GM.ShadingModelId = static_cast<float>(static_cast<uint32>(M.ShadingModel)) / 255.0f;
+                uint32 AlbedoIdx = 0xFFFFu;
+                uint32 MRIdx = 0xFFFFu;
+                if (i < Mesh->MaterialAlbedoTextures.size() && Mesh->MaterialAlbedoTextures[i])
+                    AlbedoIdx = Mesh->MaterialAlbedoTextures[i]->GetBindlessIndex() & 0xFFFFu;
+                if (i < Mesh->MaterialMetallicRoughnessTextures.size() && Mesh->MaterialMetallicRoughnessTextures[i])
+                    MRIdx = Mesh->MaterialMetallicRoughnessTextures[i]->GetBindlessIndex() & 0xFFFFu;
+                GM.PackTexIndices = AlbedoIdx | (MRIdx << 16u);
+                GM.EmissiveColor[0] = M.EmissiveColor[0];
+                GM.EmissiveColor[1] = M.EmissiveColor[1];
+                GM.EmissiveColor[2] = M.EmissiveColor[2];
+                uint32 EmIdx = 0xFFFFu;
+                uint32 NormalIdx = 0xFFFFu;
+                if (i < Mesh->MaterialEmissiveTextures.size() && Mesh->MaterialEmissiveTextures[i])
+                    EmIdx = Mesh->MaterialEmissiveTextures[i]->GetBindlessIndex() & 0xFFFFu;
+                if (i < Mesh->MaterialNormalTextures.size() && Mesh->MaterialNormalTextures[i])
+                    NormalIdx = Mesh->MaterialNormalTextures[i]->GetBindlessIndex() & 0xFFFFu;
+                GM.EmissiveTexIdx = (EmIdx & 0xFFFFu) | (NormalIdx << 16u);
+                GM.ClearCoat = M.ClearCoatFactor;
+                GM.ClearCoatRoughness = M.ClearCoatRoughness;
+                GM.NormalScale = 1.0f;
+                GpuMats.push_back(GM);
+            }
+        }
+        Target.RTMaterialBuffer = RHI.CreateBuffer({
+            static_cast<uint64>(GpuMats.size() * sizeof(FGPUMaterialData)), sizeof(FGPUMaterialData),
+            EBufferUsageFlags::StorageBuffer,
+            Mesh->Name + "_SkelRTMaterials"
+        }, GpuMats.data());
+        Target.CachedTextureBindingSignature = Sig;
+    };
+
+    auto ComputeTexSig = [&]() -> uint32
+    {
+        uint32 H = 2166136261u;
+        auto Mix = [&](uint32 V) { H ^= V; H *= 16777619u; };
+        Mix(static_cast<uint32>(Mesh->RenderData.Materials.size()));
+        for (const auto& T : Mesh->MaterialAlbedoTextures) Mix(T ? (T->GetBindlessIndex() + 1u) : 0u);
+        for (const auto& T : Mesh->MaterialMetallicRoughnessTextures) Mix(T ? (T->GetBindlessIndex() + 1u) : 0u);
+        for (const auto& T : Mesh->MaterialNormalTextures) Mix(T ? (T->GetBindlessIndex() + 1u) : 0u);
+        for (const auto& T : Mesh->MaterialEmissiveTextures) Mix(T ? (T->GetBindlessIndex() + 1u) : 0u);
+        return H;
+    };
+
     auto It = AssetRestCaches.find(Mesh);
     if (It != AssetRestCaches.end())
     {
+        const uint32 Sig = ComputeTexSig();
+        if (!It->second.RTMaterialBuffer || It->second.CachedTextureBindingSignature != Sig)
+        {
+            BuildRTMaterials(It->second, Sig);
+        }
         return &It->second;
     }
 
@@ -283,6 +355,26 @@ FSkeletalSkinningPass::FAssetRestCache* FSkeletalSkinningPass::GetOrCreateRestCa
     {
         return nullptr;
     }
+
+    const uint32 TriCount = Rest.IndexCount / 3u;
+    const uint32 MatCount = static_cast<uint32>(std::max<size_t>(1, Mesh->RenderData.Materials.size()));
+    TArray<uint32> TriMats(TriCount, 0u);
+    for (const auto& Sec : LOD0.Sections)
+    {
+        const uint32 MatIdx = (Sec.MaterialIndex < MatCount) ? Sec.MaterialIndex : 0u;
+        const uint32 FirstTri = Sec.FirstIndex / 3u;
+        const uint32 EndTri = std::min(TriCount, (Sec.FirstIndex + Sec.IndexCount) / 3u);
+        for (uint32 t = FirstTri; t < EndTri; ++t)
+        {
+            TriMats[t] = MatIdx;
+        }
+    }
+    Rest.RTTriangleMaterialBuffer = RHI.CreateBuffer({
+        static_cast<uint64>(std::max<uint32>(1u, TriCount) * sizeof(uint32)), sizeof(uint32),
+        EBufferUsageFlags::StorageBuffer,
+        Mesh->Name + "_SkelRTTriMats"
+    }, TriMats.empty() ? nullptr : TriMats.data());
+    BuildRTMaterials(Rest, ComputeTexSig());
 
     auto [InsIt, bOk] = AssetRestCaches.emplace(Mesh, std::move(Rest));
     return bOk ? &InsIt->second : nullptr;
@@ -393,6 +485,8 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         FSkinnedRTInstanceInput RTIn;
         RTIn.VertexBuffer = OutVB;
         RTIn.IndexBuffer = Rest->IndexBuffer;
+        RTIn.TriMaterialBuffer = Rest->RTTriangleMaterialBuffer;
+        RTIn.MaterialBuffer = Rest->RTMaterialBuffer;
         RTIn.VertexBufferHandle = OutVBHandle;
         RTIn.VertexCount = Rest->VertexCount;
         RTIn.TriangleCount = Rest->IndexCount / 3u;
@@ -462,7 +556,7 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
     };
     const uint32 SampIdx = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : 0u;
     TArray<FSkeletalDrawMatricesGPU> DrawMats;
-    DrawMats.reserve(128);
+    DrawMats.reserve(512);
     TArray<uint32> InstanceDrawBase(InstanceCount, 0u);
     for (uint32 i = 0; i < InstanceCount; ++i)
     {
@@ -476,7 +570,7 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
             const auto& Mats = Sk.Mesh->RenderData.Materials;
             for (const auto& Sec : Secs)
             {
-                if (DrawMats.size() >= 128) break;
+                if (DrawMats.size() >= 512) break;
                 FSkeletalDrawMatricesGPU DM{};
                 std::memcpy(DM.CurrMVPUnjit, CurrUnjit.Data(), 64);
                 std::memcpy(DM.PrevMVPUnjit, PrevUnjit.Data(), 64);
@@ -503,7 +597,7 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
                 DrawMats.push_back(DM);
             }
         }
-        else if (DrawMats.size() < 128)
+        else if (DrawMats.size() < 512)
         {
             FSkeletalDrawMatricesGPU DM{};
             std::memcpy(DM.CurrMVPUnjit, CurrUnjit.Data(), 64);

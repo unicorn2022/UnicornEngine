@@ -285,7 +285,7 @@ void SRenderGraphEditor::Draw(
             InOutInspect.Clear();
             SelectedStageId = "RayTracingCore";
             ResetView();
-            StatusToast = "已切换至纯光追管线（零光栅化）";
+            StatusToast = "已切换至光追管线（光追核心 + 大气/半透明/粒子/后处理）";
             StatusToastTimer = 2.5f;
         }
     }
@@ -399,10 +399,14 @@ void SRenderGraphEditor::Draw(
             if (It == RayTracingNodePos.end())
             {
                 FVec2 Def{ 40.0f, 120.0f };
-                if (StageId == "SkeletalSkinning")       Def = { 40.0f,  120.0f };
-                else if (StageId == "RayTracingCore")    Def = { 340.0f, 120.0f };
-                else if (StageId == "RayTracingAccumulation") Def = { 660.0f, 120.0f };
-                else if (StageId == "PostProcess")       Def = { 980.0f, 120.0f };
+                if (StageId == "SkeletalSkinning")             Def = { 40.0f,  180.0f };
+                else if (StageId == "DeferredDecal")           Def = { 40.0f,  340.0f };
+                else if (StageId == "RayTracingCore")          Def = { 320.0f, 200.0f };
+                else if (StageId == "RayTracingAccumulation")  Def = { 620.0f, 200.0f };
+                else if (StageId == "SkyAndCloud")             Def = { 920.0f, 100.0f };
+                else if (StageId == "Translucency")            Def = { 920.0f, 240.0f };
+                else if (StageId == "ParticleAndBillboard")    Def = { 920.0f, 380.0f };
+                else if (StageId == "PostProcess")             Def = { 1220.0f, 200.0f };
                 It = RayTracingNodePos.emplace(StageId, Def).first;
             }
             OutX = It->second.X;
@@ -447,8 +451,15 @@ void SRenderGraphEditor::Draw(
     };
     static const FStageEdge GRayTracingEdges[] = {
         { "SkeletalSkinning",       "RayTracingCore",         false },
+        { "DeferredDecal",          "RayTracingCore",         true  },
         { "RayTracingCore",         "RayTracingAccumulation", false },
-        { "RayTracingAccumulation", "PostProcess",            false }
+        { "RayTracingAccumulation", "SkyAndCloud",            false },
+        { "SkyAndCloud",            "Translucency",           false },
+        { "Translucency",           "ParticleAndBillboard",   false },
+        { "ParticleAndBillboard",   "PostProcess",            false },
+        { "RayTracingCore",         "SkyAndCloud",            true  },
+        { "RayTracingCore",         "Translucency",           true  },
+        { "RayTracingCore",         "ParticleAndBillboard",   true  }
     };
 
     const FStageEdge* EdgePtr = (ActiveMode == ERenderPipelineMode::RayTracing) ? GRayTracingEdges : GRasterEdges;

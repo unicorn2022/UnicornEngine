@@ -10,9 +10,19 @@ namespace
     {
         uint32 UniformBufIdx;
         uint32 OutHDRUavIdx;
-        uint32 Pad0;
+        uint32 OutDepthUavIdx;
         uint32 Pad1;
     };
+
+    struct FDepthBlitPC
+    {
+        uint32 DepthTexIdx;
+        uint32 Width;
+        uint32 Height;
+        uint32 Pad;
+    };
+
+    constexpr uint32 MaxPTDecals = 64u;
 
     struct FAccumPC
     {
@@ -56,6 +66,7 @@ bool FUnbiasedPathTracerPass::Initialize(FDynamicRHI& RHI)
 {
     bHardwareRayQueryAvailable = RHI.GetCapabilities().bRayQuery;
     LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 4.0f });
+    LinearClampSampler  = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::ClampToEdge, 1.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
     FShaderCompileRequest Req{ "/Features/PathTracing/PathTracing.usf", "MainCS", EShaderFrequency::Compute };
@@ -72,6 +83,23 @@ bool FUnbiasedPathTracerPass::Initialize(FDynamicRHI& RHI)
     PathTracingPSO = RHI.CreateComputePipelineState(
         RHI.CreateShader(EShaderFrequency::Compute, Out.SpirvBytes, "MainCS", "PathTracing_CS"), "PathTracing_PSO");
 
+    const auto BlitVSOut = SCM.CompileShader({ "/Features/PathTracing/PathTracingDepthBlit.usf", "MainVS", EShaderFrequency::Vertex });
+    const auto BlitPSOut = SCM.CompileShader({ "/Features/PathTracing/PathTracingDepthBlit.usf", "MainPS", EShaderFrequency::Pixel });
+    if (BlitVSOut.bSuccess && BlitPSOut.bSuccess)
+    {
+        FRHIGraphicsPipelineDesc BDesc;
+        BDesc.VertexShader = RHI.CreateShader(EShaderFrequency::Vertex, BlitVSOut.SpirvBytes, "MainVS", "PTDepthBlit_VS");
+        BDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel,  BlitPSOut.SpirvBytes, "MainPS", "PTDepthBlit_PS");
+        BDesc.ColorAttachmentFormats = {};
+        BDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
+        BDesc.CullMode = ECullMode::None;
+        BDesc.bDepthTestEnable = true;
+        BDesc.bDepthWriteEnable = true;
+        BDesc.DepthCompareOp = ECompareOp::Always;
+        BDesc.DebugName = "PTDepthBlit_PSO";
+        DepthBlitPSO = RHI.CreateGraphicsPipelineState(BDesc);
+    }
+
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         UniformBuffers[i] = RHI.CreateBuffer({
@@ -84,19 +112,28 @@ bool FUnbiasedPathTracerPass::Initialize(FDynamicRHI& RHI)
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("PathTracing_PointLights_") + std::to_string(i)
         });
+        DecalBuffers[i] = RHI.CreateBuffer({
+            MaxPTDecals * sizeof(FDecalEntryGPU), sizeof(FDecalEntryGPU),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("PathTracing_Decals_") + std::to_string(i)
+        });
     }
 
-    return LinearRepeatSampler && PathTracingPSO && UniformBuffers[0] && PointLightBuffers[0];
+    return LinearRepeatSampler && LinearClampSampler && PathTracingPSO && DepthBlitPSO &&
+           UniformBuffers[0] && PointLightBuffers[0] && DecalBuffers[0];
 }
 
 void FUnbiasedPathTracerPass::Shutdown()
 {
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
+        DecalBuffers[i].reset();
         PointLightBuffers[i].reset();
         UniformBuffers[i].reset();
     }
+    DepthBlitPSO.reset();
     PathTracingPSO.reset();
+    LinearClampSampler.reset();
     LinearRepeatSampler.reset();
 }
 
@@ -106,14 +143,26 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     const FGPUScene& GPUScene,
     const FSceneView& View,
     uint64 FrameIndex,
-    bool bDirectOnly)
+    bool bDirectOnly,
+    FRDGTextureHandle* OutSceneDepth,
+    bool bEnableDecals)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
 
     FRDGTextureHandle OutHDR = Builder.CreateTexture("PathTracingHDR",
         { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled | ETextureUsageFlags::RenderTarget });
+    FRDGTextureHandle LinearDepthTex = Builder.CreateTexture("PathTracingDepthR32F",
+        { W, H, 1, 1, EPixelFormat::R32_SFLOAT,
           ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+    FRDGTextureHandle SceneDepthD32 = Builder.CreateTexture("SceneDepth",
+        { W, H, 1, 1, EPixelFormat::D32_SFLOAT,
+          ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
+    if (OutSceneDepth)
+    {
+        *OutSceneDepth = SceneDepthD32;
+    }
 
     if (!PathTracingPSO || !bHardwareRayQueryAvailable || !GPUScene.HasAccelerationStructure())
     {
@@ -123,6 +172,7 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveUB = UniformBuffers[Slot];
     FRHIBufferRef ActiveLB = PointLightBuffers[Slot];
+    FRHIBufferRef ActiveDB = DecalBuffers[Slot];
 
     const uint32 LightCount = static_cast<uint32>(std::min<size_t>(Scene.PointLights.size(), MaxPTPointLights));
     TArray<FDDGIPointLightGPU> PackedLights(LightCount);
@@ -135,8 +185,31 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
         PackedLights[i].Intensity = Src.Intensity;
     }
 
+    TArray<FDecalEntryGPU> PackedDecals;
+    if (bEnableDecals && !Scene.Decals.empty())
+    {
+        TArray<FDecalData> SortedDecals = Scene.Decals;
+        std::stable_sort(SortedDecals.begin(), SortedDecals.end(),
+            [](const FDecalData& A, const FDecalData& B) { return A.SortOrder < B.SortOrder; });
+        const uint32 DecalCount = static_cast<uint32>(std::min<size_t>(SortedDecals.size(), MaxPTDecals));
+        PackedDecals.resize(DecalCount);
+        for (uint32 i = 0; i < DecalCount; ++i)
+        {
+            const auto& Src = SortedDecals[i];
+            PackedDecals[i].InvWorld.StoreFrom(Src.InvDecalMatrix);
+            PackedDecals[i].UpStyle = { Src.DecalUp.X, Src.DecalUp.Y, Src.DecalUp.Z, static_cast<float>(static_cast<uint32>(Src.Style)) };
+            PackedDecals[i].ColOpacity = { Src.Color.X, Src.Color.Y, Src.Color.Z, Src.Opacity };
+            PackedDecals[i].RoughMetal = { Src.Roughness, Src.Metallic, 0.0f, 0.0f };
+            PackedDecals[i].TexBlend[0] = Src.AlbedoTexture ? Src.AlbedoTexture->GetBindlessIndex() : 0xFFFFu;
+            PackedDecals[i].TexBlend[1] = Src.NormalTexture ? Src.NormalTexture->GetBindlessIndex() : 0xFFFFu;
+            PackedDecals[i].TexBlend[2] = Src.ORMTexture    ? Src.ORMTexture->GetBindlessIndex()    : 0xFFFFu;
+            PackedDecals[i].TexBlend[3] = static_cast<uint32>(Src.BlendMode);
+        }
+    }
+
     FPathTracingUniformGPU U{};
     U.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
+    U.ViewProjUnjit.StoreFrom(View.ViewProjMatrixUnjittered);
     U.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
     U.NearZ = View.NearZ;
     const FVector LDir = (-Scene.DirectionalLight.Direction).GetSafeNormal();
@@ -155,6 +228,7 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     U.ModeFlags = (bDirectOnly ? 1u : 0u) | (bEnableEmissiveNEE ? 2u : 0u) | (bEnableSky ? 4u : 0u) | (RisM << 16u);
     U.TLASSlot = GPUScene.GetActiveTLASSlot();
     U.LinearRepeatSamplerIdx = LinearRepeatSampler->GetBindlessIndex();
+    U.LinearClampSamplerIdx  = LinearClampSampler->GetBindlessIndex();
     U.GPUSceneInstanceBufIdx   = GPUScene.InstanceBuffer ? GPUScene.InstanceBuffer->GetBindlessIndex() : UINT32_MAX;
     U.GPUSceneVertexBufIdx     = GPUScene.VertexPoolBuffer ? GPUScene.VertexPoolBuffer->GetBindlessIndex() : UINT32_MAX;
     U.GPUSceneRTIndexBufIdx    = GPUScene.RTIndexBuffer ? GPUScene.RTIndexBuffer->GetBindlessIndex() : UINT32_MAX;
@@ -166,14 +240,20 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     FRHIBufferRef SkinRTBuf    = GPUScene.GetActiveSkinnedRTBuffer();
     U.SkinnedRTInstBufIdx      = (SkinRTBuf && GPUScene.GetActiveSkinnedRTCount() > 0u) ? SkinRTBuf->GetBindlessIndex() : UINT32_MAX;
     U.SkinnedRTInstCount       = GPUScene.GetActiveSkinnedRTCount();
+    U.DecalBufIdx              = (ActiveDB && !PackedDecals.empty()) ? ActiveDB->GetBindlessIndex() : UINT32_MAX;
+    U.DecalCount               = static_cast<uint32>(PackedDecals.size());
     U.SkyTint                  = { 1.0f, 1.0f, 1.0f };
     U.CloudCoverage            = Scene.SkyAtmosphere.CloudCoverage;
     U.CloudDensity             = Scene.SkyAtmosphere.CloudDensity;
     U.WindSpeed                = Scene.SkyAtmosphere.WindSpeed;
     U.TimeSec                  = View.TimeSeconds;
 
-    Builder.AddPass("PurePathTracingPass", {}, { { OutHDR, ERHIAccess::UAVCompute } },
-        [this, ActiveUB, ActiveLB, U, PackedLights = std::move(PackedLights), OutHDR, W, H](FRDGPassExecuteContext& Ctx)
+    Builder.AddPass("PurePathTracingPass", {},
+        { { OutHDR, ERHIAccess::UAVCompute }, { LinearDepthTex, ERHIAccess::UAVCompute } },
+        [this, ActiveUB, ActiveLB, ActiveDB, U,
+         PackedLights = std::move(PackedLights),
+         PackedDecals = std::move(PackedDecals),
+         OutHDR, LinearDepthTex, W, H](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveUB, &U, sizeof(U));
@@ -181,13 +261,44 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
         {
             Cmd.UpdateBuffer(ActiveLB, PackedLights.data(), PackedLights.size() * sizeof(FDDGIPointLightGPU));
         }
+        if (ActiveDB && !PackedDecals.empty())
+        {
+            Cmd.UpdateBuffer(ActiveDB, PackedDecals.data(), PackedDecals.size() * sizeof(FDecalEntryGPU));
+        }
         Cmd.SetComputePipeline(PathTracingPSO);
         FPathTracingPC PC{};
-        PC.UniformBufIdx = ActiveUB->GetBindlessIndex();
-        PC.OutHDRUavIdx  = Ctx.GetTexture(OutHDR)->GetBindlessUAVIndex();
+        PC.UniformBufIdx  = ActiveUB->GetBindlessIndex();
+        PC.OutHDRUavIdx   = Ctx.GetTexture(OutHDR)->GetBindlessUAVIndex();
+        PC.OutDepthUavIdx = Ctx.GetTexture(LinearDepthTex)->GetBindlessUAVIndex();
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
     });
+
+    if (DepthBlitPSO && OutSceneDepth)
+    {
+        Builder.AddPass("PurePathTracing_DepthBlit",
+            { { LinearDepthTex, ERHIAccess::SRVGraphics } },
+            { { SceneDepthD32, ERHIAccess::DSVWrite } },
+            [this, LinearDepthTex, SceneDepthD32, W, H](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            FRHIRenderingInfo Info;
+            Info.RenderArea = { static_cast<int32>(W), static_cast<int32>(H) };
+            Info.ColorAttachments = {};
+            Info.DepthAttachment = { Ctx.GetTexture(SceneDepthD32), ELoadOp::Clear, EStoreOp::Store, 0.0f };
+            Cmd.BeginRendering(Info);
+            Cmd.SetViewport(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H));
+            Cmd.SetScissor(0, 0, W, H);
+            Cmd.SetGraphicsPipeline(DepthBlitPSO);
+            FDepthBlitPC PC{};
+            PC.DepthTexIdx = Ctx.GetTexture(LinearDepthTex)->GetBindlessIndex();
+            PC.Width = W;
+            PC.Height = H;
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Draw(3u, 1u, 0u, 0u);
+            Cmd.EndRendering();
+        });
+    }
 
     return OutHDR;
 }
@@ -302,7 +413,7 @@ FRDGTextureHandle FProgressiveAccumulationPass::AddToRDG(
 
     FRDGTextureHandle OutHDR = Builder.CreateTexture("AccumulatedHDR",
         { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
-          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled | ETextureUsageFlags::RenderTarget });
 
     if (!GDynamicRHI || !AccumPSO || !InputHDR.IsValid() || !EnsureAccumTexture(*GDynamicRHI, W, H))
     {
