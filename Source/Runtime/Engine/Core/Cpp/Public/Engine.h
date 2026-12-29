@@ -58,6 +58,8 @@ protected:
     static void ApplyWindowIcon(SDL_Window* Window);
     void ResetAllTransientPools();
     uint64 GetTransientPoolPeakBytes() const;
+    void UpdateSceneBGM(const UWorld* World);
+    void StopSceneBGM();
 
     FEngineInitParams InitParams;
     SDL_Window* Window = nullptr;
@@ -73,6 +75,7 @@ protected:
     uint32 LastExecutedPasses = 0;
     bool bLookingWithMouse = false;
     bool bRunning = true;
+    FString ActiveBgmPath;
 };
 
 class UGameEngine : public UEngine

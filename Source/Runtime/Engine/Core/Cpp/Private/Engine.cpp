@@ -10,12 +10,78 @@
 #include <SDL_vulkan.h>
 #ifdef _WIN32
 #include <windows.h>
+#include <mmsystem.h>
 #endif
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #endif
 #include <fstream>
 #include <sstream>
+
+void UEngine::StopSceneBGM()
+{
+#ifdef _WIN32
+    if (!ActiveBgmPath.empty())
+    {
+        mciSendStringW(L"stop UnicornSceneBGM", nullptr, 0, nullptr);
+        mciSendStringW(L"close UnicornSceneBGM", nullptr, 0, nullptr);
+        ActiveBgmPath.clear();
+    }
+#endif
+}
+
+void UEngine::UpdateSceneBGM(const UWorld* World)
+{
+    if (InitParams.SmokeFrames > 0)
+    {
+        return;
+    }
+#ifdef _WIN32
+    if (!World || World->BgmRelativePath.empty())
+    {
+        StopSceneBGM();
+        return;
+    }
+    std::error_code Ec;
+    std::filesystem::path P(World->BgmRelativePath);
+    if (!P.is_absolute() && !World->SceneDirectory.empty())
+    {
+        P = std::filesystem::path(World->SceneDirectory) / P;
+    }
+    if (!std::filesystem::exists(P, Ec))
+    {
+        UNICORN_LOG(LogTemp, Warning, "未找到场景 BGM 文件: %s", P.generic_string().c_str());
+        StopSceneBGM();
+        return;
+    }
+    const FString Resolved = std::filesystem::weakly_canonical(P, Ec).generic_string();
+    const FString TargetKey = Ec ? P.generic_string() : Resolved;
+    if (TargetKey == ActiveBgmPath)
+    {
+        return;
+    }
+    StopSceneBGM();
+
+    const int WLen = MultiByteToWideChar(CP_UTF8, 0, TargetKey.c_str(), -1, nullptr, 0);
+    if (WLen <= 1) return;
+    std::wstring WPath(static_cast<size_t>(WLen), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, TargetKey.c_str(), -1, WPath.data(), WLen);
+    WPath.pop_back();
+
+    const std::wstring OpenCmd = L"open \"" + WPath + L"\" type mpegvideo alias UnicornSceneBGM";
+    if (mciSendStringW(OpenCmd.c_str(), nullptr, 0, nullptr) == 0)
+    {
+        mciSendStringW(L"setaudio UnicornSceneBGM volume to 650", nullptr, 0, nullptr);
+        mciSendStringW(L"play UnicornSceneBGM repeat", nullptr, 0, nullptr);
+        ActiveBgmPath = TargetKey;
+        UNICORN_LOG(LogTemp, Display, "已开始循环播放场景 BGM: %s", TargetKey.c_str());
+    }
+    else
+    {
+        UNICORN_LOG(LogTemp, Warning, "无法打开场景 BGM: %s", TargetKey.c_str());
+    }
+#endif
+}
 
 float UEngine::GetWindowDpiScale() const
 {
@@ -302,6 +368,7 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     {
         ActiveWorld->SaveSceneToFile(InitParams.ExportScenePath);
     }
+    UpdateSceneBGM(ActiveWorld.get());
 
     GPUScene.UploadFromScene(VulkanRHI, ActiveWorld->Scene);
 
@@ -462,6 +529,7 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     }
 
     const auto ShutdownStart = std::chrono::steady_clock::now();
+    StopSceneBGM();
     FRenderThread::Get().Stop();
     VulkanRHI.FlushRHIThread();
     VulkanRHI.WaitIdle();

@@ -848,6 +848,7 @@ void UEditorEngine::PollAsyncSceneImport()
         if (EditorWorld) EditorWorld->ClearGPUResources();
         EditorWorld = ActiveImportTask->PendingWorld;
         ActiveWorld = EditorWorld;
+        UpdateSceneBGM(ActiveWorld.get());
         GPUScene.UploadFromScene(VulkanRHI, ActiveWorld->Scene);
         Pipeline.ResetHistoryResources();
         ResetAllTransientPools();

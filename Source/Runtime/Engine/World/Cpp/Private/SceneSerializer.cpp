@@ -307,6 +307,10 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
     Out << "  \"SceneVersion\": 1,\n";
     Out << "  \"Name\": \"" << EscapeJson(SceneName) << "\",\n";
     Out << "  \"ModelRelativePath\": \"" << EscapeJson(ModelRelStr) << "\",\n";
+    if (!BgmRelativePath.empty())
+    {
+        Out << "  \"BgmRelativePath\": \"" << EscapeJson(BgmRelativePath) << "\",\n";
+    }
     if (!ExportCacheDir.empty())
     {
         Out << "  \"AssetCacheDir\": \"" << EscapeJson(std::filesystem::path(ExportCacheDir).generic_string()) << "\",\n";
@@ -531,6 +535,7 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
     if (!R.Match('{')) return false;
 
     FString ModelRelPath;
+    FString LoadedBgmRelPath;
     FString ExplicitCacheDir;
     uint32 ReqInst = 1;
     uint32 ReqLights = 16;
@@ -551,6 +556,7 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
         double D = 0;
 
         if (Key == "ModelRelativePath") R.ReadString(ModelRelPath);
+        else if (Key == "BgmRelativePath") R.ReadString(LoadedBgmRelPath);
         else if (Key == "AssetCacheDir") R.ReadString(ExplicitCacheDir);
         else if (Key == "RequestedInstances" && R.ReadDouble(D)) ReqInst = static_cast<uint32>(std::max(1.0, D));
         else if (Key == "RequestedLights" && R.ReadDouble(D)) ReqLights = static_cast<uint32>(std::clamp(D, 0.0, 1024.0));
@@ -900,6 +906,7 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
 
     PointLightIntensityScale = LightScale;
     bEnablePointLights = bEnLights;
+    BgmRelativePath = LoadedBgmRelPath;
     if (bHasDefCam) DefaultCamera = LoadedDefCam;
     if (bHasCam) Camera = LoadedCam;
     bHasPrevViewProj = false;

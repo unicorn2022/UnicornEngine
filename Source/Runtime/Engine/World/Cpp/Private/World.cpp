@@ -1202,6 +1202,7 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->bEnablePointLights = bEnablePointLights;
     Copy->bIsLargeInterior = bIsLargeInterior;
     Copy->LoadedModelPath = LoadedModelPath;
+    Copy->BgmRelativePath = BgmRelativePath;
     Copy->SceneFilePath = SceneFilePath;
     Copy->SceneDirectory = SceneDirectory;
     Copy->PrimaryMesh = PrimaryMesh;
@@ -1252,4 +1253,5 @@ void UWorld::ClearGPUResources()
     Nodes.clear();
     AuxiliaryMeshes.clear();
     PrimaryMesh.reset();
+    BgmRelativePath.clear();
 }

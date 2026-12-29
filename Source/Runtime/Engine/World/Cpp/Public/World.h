@@ -217,6 +217,7 @@ public:
     bool bEnablePointLights = true;
     bool bIsLargeInterior = false;
     FString LoadedModelPath;
+    FString BgmRelativePath;
     FString SceneFilePath;
     FString SceneDirectory;
     TSharedPtr<UStaticMesh> PrimaryMesh;
