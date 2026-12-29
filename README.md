@@ -85,7 +85,7 @@ StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid -
 ## 文档
 
 - [模块交互式架构设计网页](docs/架构设计/index.html)（共 18 页离线可交互 HTML：覆盖全部核心、13 阶段渲染模块与剖析/导出/质量门禁体系）
-- [开发计划 M1~M6](docs/01-开发计划.md) · [开发计划 M7~M12](docs/02-开发计划.md) · [开发计划 M13~M18](docs/03-开发计划.md) · [开发计划 M19~M22（质量与诚实度专项整改）](docs/04-开发计划.md)
+- [开发计划 M1~M6](docs/01-开发计划.md) · [开发计划 M7~M12](docs/02-开发计划.md) · [开发计划 M13~M18](docs/03-开发计划.md) · [开发计划 M19~M24（质量整改、独立纯光追管线与 Linux 支持）](docs/04-开发计划.md)
 
 ## 当前进度
 
