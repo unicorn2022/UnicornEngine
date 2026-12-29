@@ -61,7 +61,7 @@ struct FSkeletonLocalPose
 
 struct FSkeletonData
 {
-    static constexpr uint32 MaxGpuBones = 128;
+    static constexpr uint32 MaxGpuBones = 256;
 
     TArray<FSkeletonNode> Nodes;
     TArray<FSkeletonBone> Bones;

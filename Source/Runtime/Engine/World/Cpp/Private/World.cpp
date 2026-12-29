@@ -194,15 +194,30 @@ void UWorld::BeginCommitToGPU(FDynamicRHI& RHI, FSceneImportProgress* Progress)
     {
         Progress->SkipStage(ESceneImportStage::UploadingToGPU, "无网格需上传");
     }
+    for (const auto& AuxMesh : AuxiliaryMeshes)
+    {
+        if (AuxMesh && AuxMesh->IsValid())
+        {
+            AuxMesh->BeginGPUUpload(RHI, nullptr);
+        }
+    }
 }
 
 bool UWorld::StepCommitToGPU(FDynamicRHI& RHI, double BudgetMs, FSceneImportProgress* Progress)
 {
+    bool bAllDone = true;
     if (PrimaryMesh && PrimaryMesh->IsValid())
     {
-        return PrimaryMesh->StepGPUUpload(RHI, BudgetMs, Progress);
+        bAllDone = PrimaryMesh->StepGPUUpload(RHI, BudgetMs, Progress) && bAllDone;
     }
-    return true;
+    for (const auto& AuxMesh : AuxiliaryMeshes)
+    {
+        if (AuxMesh && AuxMesh->IsValid())
+        {
+            bAllDone = AuxMesh->StepGPUUpload(RHI, BudgetMs, nullptr) && bAllDone;
+        }
+    }
+    return bAllDone;
 }
 
 void UWorld::CommitToGPU(FDynamicRHI& RHI, FSceneImportProgress* Progress)
@@ -210,6 +225,13 @@ void UWorld::CommitToGPU(FDynamicRHI& RHI, FSceneImportProgress* Progress)
     if (PrimaryMesh && PrimaryMesh->IsValid())
     {
         PrimaryMesh->UploadToGPU(RHI, Progress);
+    }
+    for (const auto& AuxMesh : AuxiliaryMeshes)
+    {
+        if (AuxMesh && AuxMesh->IsValid())
+        {
+            AuxMesh->UploadToGPU(RHI, nullptr);
+        }
     }
 }
 
@@ -1183,6 +1205,7 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->SceneFilePath = SceneFilePath;
     Copy->SceneDirectory = SceneDirectory;
     Copy->PrimaryMesh = PrimaryMesh;
+    Copy->AuxiliaryMeshes = AuxiliaryMeshes;
     Copy->BaseLightIntensities = BaseLightIntensities;
     Copy->NextNodeId = NextNodeId;
     Copy->RootLightsFolderId = RootLightsFolderId;
@@ -1227,5 +1250,6 @@ void UWorld::ClearGPUResources()
 {
     Scene.Primitives.clear();
     Nodes.clear();
+    AuxiliaryMeshes.clear();
     PrimaryMesh.reset();
 }

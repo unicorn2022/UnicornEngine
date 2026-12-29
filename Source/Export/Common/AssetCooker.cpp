@@ -61,6 +61,8 @@ namespace
             const fs::path UnderRoot = fs::path(FPaths::ProjectDir()) / ScenePath;
             if (fs::exists(UnderRoot, Ec)) return fs::absolute(UnderRoot, Ec);
         }
+        const fs::path DefaultLuoTianyi = fs::path(FPaths::ScenesDir()) / "LuoTianyiDate" / "LuoTianyiDate.uscene";
+        if (fs::exists(DefaultLuoTianyi, Ec)) return DefaultLuoTianyi;
         const fs::path DefaultCornell = fs::path(FPaths::ScenesDir()) / "CornellBox" / "CornellBox.uscene";
         if (fs::exists(DefaultCornell, Ec)) return DefaultCornell;
         return fs::path(FPaths::ScenesDir()) / "Sponza" / "Sponza.uscene";

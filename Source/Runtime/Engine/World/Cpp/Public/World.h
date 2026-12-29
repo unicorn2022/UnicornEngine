@@ -126,6 +126,7 @@ struct FSceneNode
     float SkelAnimSpeed = 1.0f;
     ESkeletalAnimClip SkelAnimClip = ESkeletalAnimClip::WaveGreeting;
     TSharedPtr<UStaticMesh> SkelMesh;
+    FString SkelModelRelativePath;
     uint32 SkelClipIndex = 0;
     ESkeletalAnimMode SkelAnimMode = ESkeletalAnimMode::SingleClip;
     FSkeletalPoseEval SkelPoseEval;
@@ -219,6 +220,7 @@ public:
     FString SceneFilePath;
     FString SceneDirectory;
     TSharedPtr<UStaticMesh> PrimaryMesh;
+    TArray<TSharedPtr<UStaticMesh>> AuxiliaryMeshes;
 
     // Scene Graph storage & well-known root IDs
     TArray<TSharedPtr<FSceneNode>> Nodes;
