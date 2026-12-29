@@ -29,9 +29,13 @@ struct UEngine::FBgmPlaybackState
 {
     SDL_AudioDeviceID DeviceId = 0;
     std::vector<int16_t> PcmInterleaved;
+    std::vector<float> WaveformPeaks;
+    FString TrackName;
     std::atomic<size_t> SampleCursor{ 0 };
     std::atomic<bool> bReady{ false };
+    std::atomic<bool> bPaused{ false };
     std::atomic<bool> bCancel{ false };
+    double DurationSec = 0.0;
     float Gain = 0.65f;
     std::thread DecodeThread;
 };
@@ -41,7 +45,8 @@ namespace
     void BgmAudioCallback(void* UserData, Uint8* Stream, int Len)
     {
         auto* State = static_cast<UEngine::FBgmPlaybackState*>(UserData);
-        if (!State || !State->bReady.load(std::memory_order_acquire) || State->PcmInterleaved.empty())
+        if (!State || !State->bReady.load(std::memory_order_acquire) ||
+            State->bPaused.load(std::memory_order_acquire) || State->PcmInterleaved.empty())
         {
             std::memset(Stream, 0, static_cast<size_t>(Len));
             return;
@@ -231,6 +236,7 @@ void UEngine::UpdateSceneBGM(const UWorld* World)
     WPath.pop_back();
 
     auto NewState = std::make_unique<FBgmPlaybackState>();
+    NewState->TrackName = std::filesystem::path(TargetKey).filename().string();
     FBgmPlaybackState* RawState = NewState.get();
     ActiveBgmPath = TargetKey;
     BgmState = std::move(NewState);
@@ -252,7 +258,34 @@ void UEngine::UpdateSceneBGM(const UWorld* World)
 
         const size_t SampleCount = Decoded.size();
         const double DurationSec = static_cast<double>(SampleCount) / (48000.0 * 2.0);
+        // Precompute 512 normalized stereo-peak envelope bins (< 3ms, read-only thereafter)
+        constexpr size_t NumBins = 512u;
+        std::vector<float> Peaks(NumBins, 0.0f);
+        const size_t TotalFrames = SampleCount / 2u;
+        if (TotalFrames > 0u)
+        {
+            float MaxPeak = 1e-4f;
+            for (size_t bi = 0; bi < NumBins; ++bi)
+            {
+                const size_t F0 = (bi * TotalFrames) / NumBins;
+                const size_t F1 = std::max(F0 + 1u, ((bi + 1u) * TotalFrames) / NumBins);
+                const size_t Step = std::max<size_t>(1u, (F1 - F0) / 128u);
+                float BinMax = 0.0f;
+                for (size_t fi = F0; fi < F1; fi += Step)
+                {
+                    const float L = std::abs(static_cast<float>(Decoded[fi * 2u])) / 32768.0f;
+                    const float R = std::abs(static_cast<float>(Decoded[fi * 2u + 1u])) / 32768.0f;
+                    BinMax = std::max(BinMax, std::max(L, R));
+                }
+                Peaks[bi] = BinMax;
+                MaxPeak = std::max(MaxPeak, BinMax);
+            }
+            const float InvMax = 1.0f / MaxPeak;
+            for (float& V : Peaks) V = std::clamp(V * InvMax, 0.03f, 1.0f);
+        }
+        RawState->WaveformPeaks = std::move(Peaks);
         RawState->PcmInterleaved = std::move(Decoded);
+        RawState->DurationSec = DurationSec;
         RawState->SampleCursor.store(0, std::memory_order_relaxed);
 
         SDL_AudioSpec Desired{};
@@ -283,6 +316,122 @@ void UEngine::UpdateSceneBGM(const UWorld* World)
             TargetKey.c_str(), DurationSec, SampleCount);
     });
 #endif
+}
+
+double UEngine::GetSceneBgmTimeSeconds() const
+{
+    if (!BgmState || !BgmState->bReady.load(std::memory_order_acquire) || BgmState->PcmInterleaved.empty())
+    {
+        return -1.0;
+    }
+    const size_t Cursor = BgmState->SampleCursor.load(std::memory_order_relaxed);
+    return static_cast<double>(Cursor) / (48000.0 * 2.0);
+}
+
+double UEngine::GetSceneBgmDurationSeconds() const
+{
+    if (!BgmState || !BgmState->bReady.load(std::memory_order_acquire))
+    {
+        return 0.0;
+    }
+    return BgmState->DurationSec;
+}
+
+FSceneBgmStatus UEngine::GetSceneBgmStatus() const
+{
+    FSceneBgmStatus Out;
+    if (!BgmState)
+    {
+        if (ActiveWorld && !ActiveWorld->BgmRelativePath.empty())
+        {
+            Out.bHasBgm = true;
+            Out.TrackName = std::filesystem::path(ActiveWorld->BgmRelativePath).filename().string();
+        }
+        return Out;
+    }
+    Out.bHasBgm = true;
+    Out.TrackName = BgmState->TrackName;
+    if (BgmState->bReady.load(std::memory_order_acquire) && !BgmState->PcmInterleaved.empty())
+    {
+        Out.bReady = true;
+        Out.bPlaying = !BgmState->bPaused.load(std::memory_order_acquire);
+        const size_t Cursor = BgmState->SampleCursor.load(std::memory_order_relaxed);
+        Out.CurrentTimeSec = static_cast<float>(static_cast<double>(Cursor) / (48000.0 * 2.0));
+        Out.DurationSec = static_cast<float>(BgmState->DurationSec);
+        Out.WaveformPeaks = &BgmState->WaveformPeaks;
+    }
+    return Out;
+}
+
+void UEngine::SeekSceneBGM(double TimeSec)
+{
+    if (!BgmState || !BgmState->bReady.load(std::memory_order_acquire) || BgmState->PcmInterleaved.empty())
+    {
+        return;
+    }
+    const size_t TotalFrames = BgmState->PcmInterleaved.size() / 2u;
+    if (TotalFrames == 0u) return;
+    const double Clamped = std::max(0.0, TimeSec);
+    size_t TargetFrame = static_cast<size_t>(Clamped * 48000.0) % TotalFrames;
+    BgmState->SampleCursor.store(TargetFrame * 2u, std::memory_order_relaxed);
+}
+
+void UEngine::SyncSceneBGMWithSequence(UWorld* World, bool bUserScrubbed)
+{
+    if (InitParams.SmokeFrames > 0 || !World || !BgmState || !bAudioSubsystemReady)
+    {
+        return;
+    }
+    if (!World->AnimationSequence.HasAnyTracks() || World->BgmRelativePath.empty())
+    {
+        return;
+    }
+
+    auto& Seq = World->AnimationSequence;
+    const bool bReady = BgmState->bReady.load(std::memory_order_acquire);
+    if (!bReady)
+    {
+        // Hold sequence at t=0 until BGM decoding finishes so beat 1 starts 1:1 in sync
+        if (Seq.bPlaying && Seq.CurrentTime < 0.05f)
+        {
+            Seq.CurrentTime = 0.0f;
+            Seq.EvaluateAndApply(*World, 0.0f);
+        }
+        return;
+    }
+
+    const double BgmDur = BgmState->DurationSec;
+    const bool bSameLength = (BgmDur > 1.0 && std::abs(static_cast<double>(Seq.Duration) - BgmDur) < 3.0);
+
+    // Mirror pause/play state to audio callback
+    BgmState->bPaused.store(!Seq.bPlaying, std::memory_order_release);
+
+    if (bUserScrubbed)
+    {
+        SeekSceneBGM(static_cast<double>(Seq.CurrentTime));
+        return;
+    }
+
+    if (Seq.bPlaying && bSameLength && std::abs(Seq.PlaybackRate - 1.0f) < 1e-3f)
+    {
+        const double BgmTime = GetSceneBgmTimeSeconds();
+        if (BgmTime >= 0.0)
+        {
+            const double Drift = std::abs(static_cast<double>(Seq.CurrentTime) - BgmTime);
+            const double WrapDrift = std::min(Drift, std::abs(Drift - BgmDur));
+            if (WrapDrift > 0.35 && Drift < BgmDur - 0.5)
+            {
+                // External jump detected (e.g., timeline click/scrub) -> snap audio to sequence
+                SeekSceneBGM(static_cast<double>(Seq.CurrentTime));
+            }
+            else
+            {
+                // Lock visual animation strictly to the real-time SDL2 audio clock (zero drift!)
+                Seq.CurrentTime = std::clamp(static_cast<float>(BgmTime), 0.0f, Seq.Duration);
+                Seq.EvaluateAndApply(*World, Seq.CurrentTime);
+            }
+        }
+    }
 }
 
 float UEngine::GetWindowDpiScale() const
@@ -742,6 +891,10 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         LastFrameTime = Now;
 
         TickAndRenderFrame(DeltaSec, TimeSec, FrameIndex++);
+        if (!bDeterministicStep && InitParams.SmokeFrames == 0 && ActiveWorld)
+        {
+            SyncSceneBGMWithSequence(ActiveWorld.get(), /*bUserScrubbed=*/false);
+        }
 
         if (InitParams.SmokeFrames > 0 && FrameIndex >= InitParams.SmokeFrames)
         {

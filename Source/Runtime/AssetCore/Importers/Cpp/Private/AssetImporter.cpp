@@ -1272,6 +1272,8 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
                 }
                 Clip.Channels.push_back(std::move(Ch));
             }
+            UNICORN_LOG(LogAssetCore, Display, "骨骼动画片段 [%u]: %s (%.2fs, %zu 通道)",
+                a, Clip.Name.c_str(), Clip.DurationSeconds, Clip.Channels.size());
             Skel.Clips.push_back(std::move(Clip));
         }
     }

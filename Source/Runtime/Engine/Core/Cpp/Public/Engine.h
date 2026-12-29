@@ -9,8 +9,20 @@
 #include "RenderPipeline.h"
 
 #include <memory>
+#include <vector>
 
 struct SDL_Window;
+
+struct FSceneBgmStatus
+{
+    bool bHasBgm = false;
+    bool bReady = false;
+    bool bPlaying = false;
+    FString TrackName;
+    float CurrentTimeSec = 0.0f;
+    float DurationSec = 0.0f;
+    const std::vector<float>* WaveformPeaks = nullptr; // 512 bins in [0, 1]
+};
 
 struct FEngineInitParams
 {
@@ -64,6 +76,11 @@ protected:
     uint64 GetTransientPoolPeakBytes() const;
     void UpdateSceneBGM(const UWorld* World);
     void StopSceneBGM();
+    double GetSceneBgmTimeSeconds() const;
+    double GetSceneBgmDurationSeconds() const;
+    void SeekSceneBGM(double TimeSec);
+    void SyncSceneBGMWithSequence(UWorld* World, bool bUserScrubbed = false);
+    FSceneBgmStatus GetSceneBgmStatus() const;
 
     FEngineInitParams InitParams;
     SDL_Window* Window = nullptr;

@@ -10,18 +10,15 @@ namespace
         if (Keys.size() == 1 || TimeSec <= Keys.front().TimeSeconds) return Keys.front().Value;
         if (TimeSec >= Keys.back().TimeSeconds) return Keys.back().Value;
 
-        for (size_t i = 0; i + 1 < Keys.size(); ++i)
-        {
-            const auto& K0 = Keys[i];
-            const auto& K1 = Keys[i + 1];
-            if (TimeSec >= K0.TimeSeconds && TimeSec <= K1.TimeSeconds)
-            {
-                const float Span = std::max(K1.TimeSeconds - K0.TimeSeconds, 1e-6f);
-                const float T = std::clamp((TimeSec - K0.TimeSeconds) / Span, 0.0f, 1.0f);
-                return K0.Value + (K1.Value - K0.Value) * T;
-            }
-        }
-        return Keys.back().Value;
+        auto It = std::upper_bound(Keys.begin(), Keys.end(), TimeSec,
+            [](float T, const FAnimVec3Key& K) { return T < K.TimeSeconds; });
+        if (It == Keys.begin()) return Keys.front().Value;
+        if (It == Keys.end())   return Keys.back().Value;
+        const auto& K0 = *(It - 1);
+        const auto& K1 = *It;
+        const float Span = std::max(K1.TimeSeconds - K0.TimeSeconds, 1e-6f);
+        const float T = std::clamp((TimeSec - K0.TimeSeconds) / Span, 0.0f, 1.0f);
+        return K0.Value + (K1.Value - K0.Value) * T;
     }
 
     FQuat ShortestPathSlerp(const FQuat& A, const FQuat& B, float Alpha)
@@ -42,18 +39,15 @@ namespace
         if (Keys.size() == 1 || TimeSec <= Keys.front().TimeSeconds) return Keys.front().Value;
         if (TimeSec >= Keys.back().TimeSeconds) return Keys.back().Value;
 
-        for (size_t i = 0; i + 1 < Keys.size(); ++i)
-        {
-            const auto& K0 = Keys[i];
-            const auto& K1 = Keys[i + 1];
-            if (TimeSec >= K0.TimeSeconds && TimeSec <= K1.TimeSeconds)
-            {
-                const float Span = std::max(K1.TimeSeconds - K0.TimeSeconds, 1e-6f);
-                const float T = std::clamp((TimeSec - K0.TimeSeconds) / Span, 0.0f, 1.0f);
-                return ShortestPathSlerp(K0.Value, K1.Value, T);
-            }
-        }
-        return Keys.back().Value;
+        auto It = std::upper_bound(Keys.begin(), Keys.end(), TimeSec,
+            [](float T, const FAnimQuatKey& K) { return T < K.TimeSeconds; });
+        if (It == Keys.begin()) return Keys.front().Value;
+        if (It == Keys.end())   return Keys.back().Value;
+        const auto& K0 = *(It - 1);
+        const auto& K1 = *It;
+        const float Span = std::max(K1.TimeSeconds - K0.TimeSeconds, 1e-6f);
+        const float T = std::clamp((TimeSec - K0.TimeSeconds) / Span, 0.0f, 1.0f);
+        return ShortestPathSlerp(K0.Value, K1.Value, T);
     }
     void DecomposeLocalMatrix(const FMatrix& M, FVector& OutPos, FQuat& OutRot, FVector& OutScale)
     {

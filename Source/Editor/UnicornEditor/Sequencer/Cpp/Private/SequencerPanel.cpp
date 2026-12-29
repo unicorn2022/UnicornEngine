@@ -1,4 +1,5 @@
 #include "SequencerPanel.h"
+#include "Engine.h"
 #include "Localization/LocalizationManager.h"
 #include "Misc/Paths.h"
 
@@ -74,7 +75,7 @@ namespace
     float ChooseMajorTickStep(float Duration, float TimelineWidth)
     {
         const float MinPxPerTick = 64.0f;
-        const float Candidates[] = { 0.25f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f, 15.0f, 30.0f, 60.0f };
+        const float Candidates[] = { 0.25f, 0.5f, 1.0f, 2.0f, 5.0f, 10.0f, 15.0f, 30.0f, 60.0f, 120.0f };
         for (float Step : Candidates)
         {
             if ((Step / std::max(0.1f, Duration)) * TimelineWidth >= MinPxPerTick)
@@ -82,7 +83,24 @@ namespace
                 return Step;
             }
         }
-        return 60.0f;
+        return 120.0f;
+    }
+
+    void FormatTimeMMSS(float Seconds, char* OutBuf, size_t BufSize, bool bIncludeTenths)
+    {
+        const float Clamped = std::max(0.0f, Seconds);
+        const int TotalSec = static_cast<int>(Clamped);
+        const int Min = TotalSec / 60;
+        const int Sec = TotalSec % 60;
+        if (bIncludeTenths)
+        {
+            const int Tenths = static_cast<int>((Clamped - static_cast<float>(TotalSec)) * 10.0f) % 10;
+            std::snprintf(OutBuf, BufSize, "%02d:%02d.%d", Min, Sec, Tenths);
+        }
+        else
+        {
+            std::snprintf(OutBuf, BufSize, "%d:%02d", Min, Sec);
+        }
     }
 
     ImU32 SkelSectionColor(uint32 ClipIndex, bool bSelected, bool bEnabled)
@@ -151,7 +169,11 @@ namespace
     }
 }
 
-FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelectedNodeId, float DeltaSec)
+FSequencerPanelResult SSequencerPanel::Draw(
+    UWorld& World,
+    uint64& InOutSelectedNodeId,
+    float DeltaSec,
+    const FSceneBgmStatus* BgmStatus)
 {
     FSequencerPanelResult Res;
     if (StatusToastTimer > 0.0f)
@@ -220,11 +242,39 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
 
     ImGui::SameLine();
     ImGui::SetNextItemWidth(68.0f);
-    if (ImGui::DragFloat("时长(s)##SeqDur", &Seq.Duration, 0.1f, 0.5f, 120.0f, "%.1f"))
+    if (ImGui::DragFloat("时长(s)##SeqDur", &Seq.Duration, 0.1f, 0.5f, 600.0f, "%.1f"))
     {
-        Seq.Duration = std::clamp(Seq.Duration, 0.5f, 120.0f);
+        Seq.Duration = std::clamp(Seq.Duration, 0.5f, 600.0f);
         Seq.CurrentTime = std::clamp(Seq.CurrentTime, 0.0f, Seq.Duration);
         Res.bSequenceModifiedOrScrubbed = true;
+    }
+
+    ImGui::SameLine();
+    {
+        char CurBuf[24]{};
+        char DurBuf[24]{};
+        FormatTimeMMSS(Seq.CurrentTime, CurBuf, sizeof(CurBuf), true);
+        FormatTimeMMSS(Seq.Duration, DurBuf, sizeof(DurBuf), true);
+        ImGui::TextColored(ImVec4(0.86f, 0.92f, 1.0f, 1.0f), "%s / %s", CurBuf, DurBuf);
+    }
+
+    if (BgmStatus && BgmStatus->bHasBgm)
+    {
+        ImGui::SameLine();
+        if (BgmStatus->bReady)
+        {
+            char ACur[24]{};
+            char ADur[24]{};
+            FormatTimeMMSS(BgmStatus->CurrentTimeSec, ACur, sizeof(ACur), true);
+            FormatTimeMMSS(BgmStatus->DurationSec, ADur, sizeof(ADur), true);
+            ImGui::TextColored(
+                BgmStatus->bPlaying ? ImVec4(0.32f, 0.88f, 0.96f, 1.0f) : ImVec4(0.75f, 0.78f, 0.84f, 1.0f),
+                "| ♪ %s %s / %s", BgmStatus->TrackName.c_str(), ACur, ADur);
+        }
+        else
+        {
+            ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.36f, 1.0f), "| ♪ %s (解码中...)", BgmStatus->TrackName.c_str());
+        }
     }
 
     ImGui::SameLine();
@@ -376,9 +426,11 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
     const float AvailH = std::max(80.0f, ImGui::GetContentRegionAvail().y - InspectorH);
     const float LeftColW = 240.0f;
     const float RulerH = 26.0f;
+    const float AudioRowH = 38.0f;
     const float RowH = 28.0f;
     const float SkelRowH = 34.0f;
     const float SafeDuration = std::max(0.1f, Seq.Duration);
+    const bool bShowAudioTrack = (BgmStatus && BgmStatus->bHasBgm);
 
     ImGui::BeginChild("##SeqScrollArea", ImVec2(0.0f, AvailH), false, ImGuiWindowFlags_HorizontalScrollbar);
 
@@ -386,7 +438,8 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
     const float TotalW = std::max(460.0f, ImGui::GetContentRegionAvail().x);
     const float TimelineW = std::max(200.0f, TotalW - LeftColW - 12.0f);
     const float TimelineX = AreaOrigin.x + LeftColW + 6.0f;
-    const float TotalRowsH = static_cast<float>(Seq.SkeletalTracks.size()) * SkelRowH +
+    const float TotalRowsH = (bShowAudioTrack ? AudioRowH : 0.0f) +
+                             static_cast<float>(Seq.SkeletalTracks.size()) * SkelRowH +
                              static_cast<float>(Seq.Tracks.size()) * RowH;
     const float ContentH = std::max(AvailH - 6.0f, RulerH + std::max(RowH, TotalRowsH) + 8.0f);
 
@@ -429,10 +482,13 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
             ImVec2(X, AreaOrigin.y + RulerH),
             bMajor ? IM_COL32(140, 150, 168, 255) : IM_COL32(72, 80, 96, 200),
             bMajor ? 1.2f : 1.0f);
-        if (bMajor && X < TimelineX + TimelineW - 18.0f)
+        if (bMajor && X < TimelineX + TimelineW - 24.0f)
         {
             char TickLabel[32]{};
-            std::snprintf(TickLabel, sizeof(TickLabel), "%.1fs", T);
+            if (SafeDuration >= 60.0f)
+                FormatTimeMMSS(T, TickLabel, sizeof(TickLabel), false);
+            else
+                std::snprintf(TickLabel, sizeof(TickLabel), "%.1fs", T);
             DL->AddText(ImVec2(X + 3.0f, AreaOrigin.y + 3.0f), IM_COL32(196, 204, 218, 255), TickLabel);
         }
     }
@@ -462,6 +518,104 @@ FSequencerPanelResult SSequencerPanel::Draw(UWorld& World, uint64& InOutSelected
     uint64 PendingRemoveTrackId = 0;
     uint64 PendingRemoveSkelTrackId = 0;
     float CurY = AreaOrigin.y + RulerH;
+
+    // 2.0 Audio BGM Waveform Track (shows real decoded PCM peaks & live playback progress!)
+    if (bShowAudioTrack)
+    {
+        const float RowY = CurY;
+        CurY += AudioRowH;
+
+        DL->AddRectFilled(
+            ImVec2(AreaOrigin.x, RowY),
+            ImVec2(AreaOrigin.x + LeftColW, RowY + AudioRowH - 1.0f),
+            IM_COL32(22, 42, 52, 255));
+        char AudioTitle[128]{};
+        std::snprintf(AudioTitle, sizeof(AudioTitle), "[音] %s", BgmStatus->TrackName.c_str());
+        DL->AddText(ImVec2(AreaOrigin.x + 8.0f, RowY + 4.0f), IM_COL32(126, 232, 250, 255), AudioTitle);
+        char AudioSub[64]{};
+        if (BgmStatus->bReady)
+        {
+            char ACur[24]{};
+            char ADur[24]{};
+            FormatTimeMMSS(BgmStatus->CurrentTimeSec, ACur, sizeof(ACur), false);
+            FormatTimeMMSS(BgmStatus->DurationSec, ADur, sizeof(ADur), false);
+            std::snprintf(AudioSub, sizeof(AudioSub), "%s / %s %s",
+                ACur, ADur, BgmStatus->bPlaying ? "(播放中)" : "(已暂停)");
+        }
+        else
+        {
+            std::snprintf(AudioSub, sizeof(AudioSub), "后台解码中...");
+        }
+        DL->AddText(ImVec2(AreaOrigin.x + 8.0f, RowY + 20.0f), IM_COL32(170, 205, 218, 220), AudioSub);
+
+        // Timeline audio lane background
+        DL->AddRectFilled(
+            ImVec2(TimelineX, RowY),
+            ImVec2(TimelineX + TimelineW, RowY + AudioRowH - 1.0f),
+            IM_COL32(15, 24, 30, 255));
+        for (float T = 0.0f; T <= SafeDuration + 0.001f; T += MajorStep)
+        {
+            const float X = TimeToX(T);
+            DL->AddLine(ImVec2(X, RowY), ImVec2(X, RowY + AudioRowH), IM_COL32(42, 62, 74, 140), 1.0f);
+        }
+
+        const float BgmDur = (BgmStatus->bReady && BgmStatus->DurationSec > 0.1f)
+            ? BgmStatus->DurationSec
+            : SafeDuration;
+        const float AX0 = TimeToX(0.0f);
+        const float AX1 = std::max(AX0 + 8.0f, TimeToX(std::min(BgmDur, SafeDuration)));
+        const float AY0 = RowY + 3.0f;
+        const float AY1 = RowY + AudioRowH - 4.0f;
+        const float AMidY = 0.5f * (AY0 + AY1);
+        const float AHalfH = std::max(4.0f, 0.5f * (AY1 - AY0) - 2.0f);
+        DL->AddRectFilled(ImVec2(AX0, AY0), ImVec2(AX1, AY1), IM_COL32(22, 68, 84, 210), 4.0f);
+        DL->AddRect(ImVec2(AX0, AY0), ImVec2(AX1, AY1), IM_COL32(84, 204, 228, 185), 4.0f, 0, 1.1f);
+
+        // Played highlight tint
+        const float AudioCurX = BgmStatus->bReady ? TimeToX(BgmStatus->CurrentTimeSec) : AX0;
+        if (AudioCurX > AX0 + 1.0f)
+        {
+            DL->AddRectFilled(
+                ImVec2(AX0, AY0),
+                ImVec2(std::min(AudioCurX, AX1), AY1),
+                IM_COL32(48, 186, 206, 78), 4.0f);
+        }
+
+        // Draw 512-bin real PCM waveform envelope
+        if (BgmStatus->bReady && BgmStatus->WaveformPeaks && !BgmStatus->WaveformPeaks->empty())
+        {
+            const auto& Peaks = *BgmStatus->WaveformPeaks;
+            const size_t N = Peaks.size();
+            const float SpanW = std::max(1.0f, AX1 - AX0);
+            const float StepPx = std::max(2.0f, SpanW / static_cast<float>(N));
+            for (float px = 0.0f; px < SpanW; px += StepPx)
+            {
+                const size_t Bin = std::min(N - 1u, static_cast<size_t>((px / SpanW) * static_cast<float>(N)));
+                const float Amp = Peaks[Bin] * AHalfH;
+                const float X = AX0 + px;
+                const ImU32 BarCol = (X <= AudioCurX)
+                    ? IM_COL32(102, 240, 255, 235)
+                    : IM_COL32(72, 168, 192, 175);
+                DL->AddLine(ImVec2(X, AMidY - Amp), ImVec2(X, AMidY + Amp), BarCol, 1.3f);
+            }
+        }
+
+        // Live audio progress indicator line
+        if (BgmStatus->bReady)
+        {
+            DL->AddLine(ImVec2(AudioCurX, AY0), ImVec2(AudioCurX, AY1), IM_COL32(255, 224, 96, 255), 2.0f);
+        }
+
+        // Click/drag anywhere on the audio track lane to seek both BGM & sequence together!
+        ImGui::SetCursorScreenPos(ImVec2(TimelineX, RowY));
+        ImGui::InvisibleButton("##SeqAudioScrub", ImVec2(TimelineW, AudioRowH));
+        if (ImGui::IsItemActive() || (ImGui::IsItemHovered() && bMouseClickedL))
+        {
+            bScrubbingRuler = true;
+            Seq.CurrentTime = XToTime(MousePos.x);
+            Res.bSequenceModifiedOrScrubbed = true;
+        }
+    }
 
     if (Seq.Tracks.empty() && Seq.SkeletalTracks.empty())
     {

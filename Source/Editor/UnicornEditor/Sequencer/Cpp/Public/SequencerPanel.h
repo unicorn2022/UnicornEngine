@@ -7,12 +7,18 @@ struct FSequencerPanelResult
     bool bSequenceModifiedOrScrubbed = false;
 };
 
+struct FSceneBgmStatus;
+
 // UE Sequencer-style visual timeline panel for Transform keyframe animation
 // and Skeletal Animation clip tracks with overlapping Cross-Fade blending.
 class SSequencerPanel
 {
 public:
-    FSequencerPanelResult Draw(UWorld& World, uint64& InOutSelectedNodeId, float DeltaSec);
+    FSequencerPanelResult Draw(
+        UWorld& World,
+        uint64& InOutSelectedNodeId,
+        float DeltaSec,
+        const FSceneBgmStatus* BgmStatus = nullptr);
 
 private:
     enum class ESectionDragMode : uint8

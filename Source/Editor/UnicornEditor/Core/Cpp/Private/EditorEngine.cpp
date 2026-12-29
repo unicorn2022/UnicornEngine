@@ -1165,7 +1165,8 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         RenderGraphEditor.SetSelectedStageId(SelectedStage);
         bRequestFocusDetails = false;
 
-        const auto SeqRes = SequencerPanel.Draw(*ActiveWorld, OutlinerPanel.SelectedNodeId, DeltaSec);
+        const FSceneBgmStatus BgmStatus = GetSceneBgmStatus();
+        const auto SeqRes = SequencerPanel.Draw(*ActiveWorld, OutlinerPanel.SelectedNodeId, DeltaSec, &BgmStatus);
         AnimStateMachinePanel.Draw(*ActiveWorld, OutlinerPanel.SelectedNodeId, DeltaSec);
 
         // Global 'K' hotkey inserts/updates a Transform keyframe on the selected node
@@ -1187,6 +1188,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         if (SeqRes.bSequenceModifiedOrScrubbed)
         {
             ActiveWorld->AnimationSequence.EvaluateAndApply(*ActiveWorld, ActiveWorld->AnimationSequence.CurrentTime);
+            SyncSceneBGMWithSequence(ActiveWorld.get(), /*bUserScrubbed=*/true);
         }
         else if (ActiveWorld->AnimationSequence.bAutoKey &&
                  !ActiveWorld->AnimationSequence.bPlaying &&
