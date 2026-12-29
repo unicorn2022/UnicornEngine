@@ -16,7 +16,7 @@ struct FSkinnedShadowDrawItem
 class FSkeletalSkinningPass final : public FRenderPass
 {
 public:
-    static constexpr uint32 MaxBones     = FSkeletonData::MaxGpuBones; // 128
+    static constexpr uint32 MaxBones     = FSkeletonData::MaxGpuBones; // 512
     static constexpr uint32 MaxInstances = 16;
 
     FSkeletalSkinningPass();

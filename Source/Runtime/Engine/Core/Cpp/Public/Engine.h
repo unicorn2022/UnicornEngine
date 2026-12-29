@@ -8,6 +8,8 @@
 #include "World.h"
 #include "RenderPipeline.h"
 
+#include <memory>
+
 struct SDL_Window;
 
 struct FEngineInitParams
@@ -41,7 +43,9 @@ struct FEngineInitParams
 class UEngine
 {
 public:
-    virtual ~UEngine() = default;
+    struct FBgmPlaybackState;
+    UEngine();
+    virtual ~UEngine();
 
     int32 Run(const FEngineInitParams& Params);
 
@@ -76,6 +80,8 @@ protected:
     bool bLookingWithMouse = false;
     bool bRunning = true;
     FString ActiveBgmPath;
+    std::unique_ptr<FBgmPlaybackState> BgmState;
+    bool bAudioSubsystemReady = false;
 };
 
 class UGameEngine : public UEngine

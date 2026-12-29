@@ -10,24 +10,182 @@
 #include <SDL_vulkan.h>
 #ifdef _WIN32
 #include <windows.h>
-#include <mmsystem.h>
+#include <combaseapi.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <wrl/client.h>
 #endif
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
 #endif
+#include <atomic>
 #include <fstream>
 #include <sstream>
+#include <thread>
+#include <vector>
+
+struct UEngine::FBgmPlaybackState
+{
+    SDL_AudioDeviceID DeviceId = 0;
+    std::vector<int16_t> PcmInterleaved;
+    std::atomic<size_t> SampleCursor{ 0 };
+    std::atomic<bool> bReady{ false };
+    std::atomic<bool> bCancel{ false };
+    float Gain = 0.65f;
+    std::thread DecodeThread;
+};
+
+namespace
+{
+    void BgmAudioCallback(void* UserData, Uint8* Stream, int Len)
+    {
+        auto* State = static_cast<UEngine::FBgmPlaybackState*>(UserData);
+        if (!State || !State->bReady.load(std::memory_order_acquire) || State->PcmInterleaved.empty())
+        {
+            std::memset(Stream, 0, static_cast<size_t>(Len));
+            return;
+        }
+        int16_t* Out = reinterpret_cast<int16_t*>(Stream);
+        const size_t TotalOutSamples = static_cast<size_t>(Len) / sizeof(int16_t);
+        const size_t PcmCount = State->PcmInterleaved.size();
+        const int16_t* Pcm = State->PcmInterleaved.data();
+        const float Gain = State->Gain;
+        size_t Cursor = State->SampleCursor.load(std::memory_order_relaxed);
+
+        for (size_t i = 0; i < TotalOutSamples; ++i)
+        {
+            const float V = static_cast<float>(Pcm[Cursor]) * Gain;
+            Out[i] = static_cast<int16_t>(std::clamp(V, -32768.0f, 32767.0f));
+            ++Cursor;
+            if (Cursor >= PcmCount)
+            {
+                Cursor = 0;
+            }
+        }
+        State->SampleCursor.store(Cursor, std::memory_order_relaxed);
+    }
+
+#ifdef _WIN32
+    bool DecodeAudioFileToPcm48kStereo(
+        const std::wstring& WPath,
+        std::vector<int16_t>& OutPcm,
+        std::atomic<bool>& bCancel)
+    {
+        using Microsoft::WRL::ComPtr;
+        const HRESULT CoHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool bShouldCoUninit = SUCCEEDED(CoHr);
+        const HRESULT MfHr = MFStartup(MF_VERSION);
+        if (FAILED(MfHr))
+        {
+            if (bShouldCoUninit) CoUninitialize();
+            return false;
+        }
+
+        bool bOk = false;
+        {
+            ComPtr<IMFSourceReader> Reader;
+            if (SUCCEEDED(MFCreateSourceReaderFromURL(WPath.c_str(), nullptr, &Reader)) && Reader)
+            {
+                Reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+                Reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE);
+
+                ComPtr<IMFMediaType> OutType;
+                if (SUCCEEDED(MFCreateMediaType(&OutType)) && OutType)
+                {
+                    OutType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+                    OutType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+                    OutType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+                    OutType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+                    OutType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+                    OutType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+                    OutType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 48000 * 4);
+
+                    if (SUCCEEDED(Reader->SetCurrentMediaType(
+                            static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+                            nullptr,
+                            OutType.Get())))
+                    {
+                        OutPcm.clear();
+                        OutPcm.reserve(48000u * 2u * 180u);
+                        bOk = true;
+                        while (!bCancel.load(std::memory_order_acquire))
+                        {
+                            DWORD StreamFlags = 0;
+                            ComPtr<IMFSample> Sample;
+                            const HRESULT Hr = Reader->ReadSample(
+                                static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+                                0, nullptr, &StreamFlags, nullptr, &Sample);
+                            if (FAILED(Hr))
+                            {
+                                bOk = false;
+                                break;
+                            }
+                            if ((StreamFlags & MF_SOURCE_READERF_ENDOFSTREAM) != 0)
+                            {
+                                break;
+                            }
+                            if (!Sample)
+                            {
+                                continue;
+                            }
+                            ComPtr<IMFMediaBuffer> Buffer;
+                            if (SUCCEEDED(Sample->ConvertToContiguousBuffer(&Buffer)) && Buffer)
+                            {
+                                BYTE* Data = nullptr;
+                                DWORD CurLen = 0;
+                                if (SUCCEEDED(Buffer->Lock(&Data, nullptr, &CurLen)) && Data && CurLen > 0)
+                                {
+                                    const size_t SampleCount = static_cast<size_t>(CurLen) / sizeof(int16_t);
+                                    const int16_t* Src = reinterpret_cast<const int16_t*>(Data);
+                                    OutPcm.insert(OutPcm.end(), Src, Src + SampleCount);
+                                    Buffer->Unlock();
+                                }
+                            }
+                        }
+                        if (bCancel.load(std::memory_order_acquire) || OutPcm.empty())
+                        {
+                            bOk = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        MFShutdown();
+        if (bShouldCoUninit) CoUninitialize();
+        return bOk;
+    }
+#endif
+}
+
+UEngine::UEngine() = default;
+
+UEngine::~UEngine()
+{
+    StopSceneBGM();
+}
 
 void UEngine::StopSceneBGM()
 {
-#ifdef _WIN32
-    if (!ActiveBgmPath.empty())
+    if (BgmState)
     {
-        mciSendStringW(L"stop UnicornSceneBGM", nullptr, 0, nullptr);
-        mciSendStringW(L"close UnicornSceneBGM", nullptr, 0, nullptr);
-        ActiveBgmPath.clear();
+        BgmState->bCancel.store(true, std::memory_order_release);
+        BgmState->bReady.store(false, std::memory_order_release);
+        if (BgmState->DecodeThread.joinable())
+        {
+            BgmState->DecodeThread.join();
+        }
+        if (BgmState->DeviceId != 0)
+        {
+            SDL_PauseAudioDevice(BgmState->DeviceId, 1);
+            SDL_CloseAudioDevice(BgmState->DeviceId);
+            BgmState->DeviceId = 0;
+        }
+        BgmState->PcmInterleaved.clear();
+        BgmState.reset();
     }
-#endif
+    ActiveBgmPath.clear();
 }
 
 void UEngine::UpdateSceneBGM(const UWorld* World)
@@ -37,6 +195,10 @@ void UEngine::UpdateSceneBGM(const UWorld* World)
         return;
     }
 #ifdef _WIN32
+    if (!bAudioSubsystemReady)
+    {
+        return;
+    }
     if (!World || World->BgmRelativePath.empty())
     {
         StopSceneBGM();
@@ -68,18 +230,58 @@ void UEngine::UpdateSceneBGM(const UWorld* World)
     MultiByteToWideChar(CP_UTF8, 0, TargetKey.c_str(), -1, WPath.data(), WLen);
     WPath.pop_back();
 
-    const std::wstring OpenCmd = L"open \"" + WPath + L"\" type mpegvideo alias UnicornSceneBGM";
-    if (mciSendStringW(OpenCmd.c_str(), nullptr, 0, nullptr) == 0)
-    {
-        mciSendStringW(L"setaudio UnicornSceneBGM volume to 650", nullptr, 0, nullptr);
-        mciSendStringW(L"play UnicornSceneBGM repeat", nullptr, 0, nullptr);
-        ActiveBgmPath = TargetKey;
-        UNICORN_LOG(LogTemp, Display, "已开始循环播放场景 BGM: %s", TargetKey.c_str());
-    }
-    else
-    {
-        UNICORN_LOG(LogTemp, Warning, "无法打开场景 BGM: %s", TargetKey.c_str());
-    }
+    auto NewState = std::make_unique<FBgmPlaybackState>();
+    FBgmPlaybackState* RawState = NewState.get();
+    ActiveBgmPath = TargetKey;
+    BgmState = std::move(NewState);
+
+    RawState->DecodeThread = std::thread([RawState, WPath = std::move(WPath), TargetKey]() {
+        std::vector<int16_t> Decoded;
+        if (!DecodeAudioFileToPcm48kStereo(WPath, Decoded, RawState->bCancel))
+        {
+            if (!RawState->bCancel.load(std::memory_order_acquire))
+            {
+                UNICORN_LOG(LogTemp, Warning, "Media Foundation 解码场景 BGM 失败: %s", TargetKey.c_str());
+            }
+            return;
+        }
+        if (RawState->bCancel.load(std::memory_order_acquire))
+        {
+            return;
+        }
+
+        const size_t SampleCount = Decoded.size();
+        const double DurationSec = static_cast<double>(SampleCount) / (48000.0 * 2.0);
+        RawState->PcmInterleaved = std::move(Decoded);
+        RawState->SampleCursor.store(0, std::memory_order_relaxed);
+
+        SDL_AudioSpec Desired{};
+        Desired.freq = 48000;
+        Desired.format = AUDIO_S16SYS;
+        Desired.channels = 2;
+        Desired.samples = 2048;
+        Desired.callback = BgmAudioCallback;
+        Desired.userdata = RawState;
+
+        SDL_AudioSpec Obtained{};
+        const SDL_AudioDeviceID Dev = SDL_OpenAudioDevice(nullptr, 0, &Desired, &Obtained, 0);
+        if (Dev == 0)
+        {
+            UNICORN_LOG(LogTemp, Warning, "SDL_OpenAudioDevice 失败: %s", SDL_GetError());
+            return;
+        }
+        if (RawState->bCancel.load(std::memory_order_acquire))
+        {
+            SDL_CloseAudioDevice(Dev);
+            return;
+        }
+        RawState->DeviceId = Dev;
+        RawState->bReady.store(true, std::memory_order_release);
+        SDL_PauseAudioDevice(Dev, 0);
+        UNICORN_LOG(LogTemp, Display,
+            "已通过 Media Foundation + SDL2 Audio 独立线程循环播放 BGM: %s (48000 Hz, 2ch, %.2fs, %zu 样本)",
+            TargetKey.c_str(), DurationSec, SampleCount);
+    });
 #endif
 }
 
@@ -246,7 +448,26 @@ int32 UEngine::Run(const FEngineInitParams& Params)
 #endif
 #endif
 
-    if (SDL_Init(SDL_INIT_VIDEO) != 0)
+    const bool bWantAudio = (InitParams.SmokeFrames == 0);
+    if (bWantAudio)
+    {
+        if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO) == 0)
+        {
+            bAudioSubsystemReady = true;
+        }
+        else
+        {
+            UNICORN_LOG(LogTemp, Warning, "SDL_Init(VIDEO|AUDIO) 失败: %s，降级为无音频模式", SDL_GetError());
+            bAudioSubsystemReady = false;
+            if (SDL_Init(SDL_INIT_VIDEO) != 0)
+            {
+                UNICORN_LOG(LogTemp, Error, "SDL_Init 失败: %s", SDL_GetError());
+                FTaskGraph::Get().Shutdown();
+                return 1;
+            }
+        }
+    }
+    else if (SDL_Init(SDL_INIT_VIDEO) != 0)
     {
         UNICORN_LOG(LogTemp, Error, "SDL_Init 失败: %s", SDL_GetError());
         FTaskGraph::Get().Shutdown();

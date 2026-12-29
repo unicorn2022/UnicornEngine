@@ -24,6 +24,18 @@ namespace
         return Keys.back().Value;
     }
 
+    FQuat ShortestPathSlerp(const FQuat& A, const FQuat& B, float Alpha)
+    {
+        glm::quat Q0 = glm::normalize(A.ToGLM());
+        glm::quat Q1 = glm::normalize(B.ToGLM());
+        if (glm::dot(Q0, Q1) < 0.0f)
+        {
+            Q1 = -Q1;
+        }
+        const glm::quat Q = glm::normalize(glm::slerp(Q0, Q1, Alpha));
+        return FQuat(Q.x, Q.y, Q.z, Q.w);
+    }
+
     FQuat SampleQuatKeys(const TArray<FAnimQuatKey>& Keys, float TimeSec, const FQuat& DefaultVal)
     {
         if (Keys.empty()) return DefaultVal;
@@ -38,10 +50,7 @@ namespace
             {
                 const float Span = std::max(K1.TimeSeconds - K0.TimeSeconds, 1e-6f);
                 const float T = std::clamp((TimeSec - K0.TimeSeconds) / Span, 0.0f, 1.0f);
-                const glm::quat Q0 = glm::normalize(K0.Value.ToGLM());
-                const glm::quat Q1 = glm::normalize(K1.Value.ToGLM());
-                const glm::quat Q = glm::normalize(glm::slerp(Q0, Q1, T));
-                return FQuat(Q.x, Q.y, Q.z, Q.w);
+                return ShortestPathSlerp(K0.Value, K1.Value, T);
             }
         }
         return Keys.back().Value;
@@ -66,18 +75,6 @@ namespace
         const glm::mat3 RotMat(C0 / Sx, C1 / Sy, C2 / Sz);
         const glm::quat Q = glm::normalize(glm::quat_cast(RotMat));
         OutRot = FQuat(Q.x, Q.y, Q.z, Q.w);
-    }
-
-    FQuat ShortestPathSlerp(const FQuat& A, const FQuat& B, float Alpha)
-    {
-        glm::quat Q0 = glm::normalize(A.ToGLM());
-        glm::quat Q1 = glm::normalize(B.ToGLM());
-        if (glm::dot(Q0, Q1) < 0.0f)
-        {
-            Q1 = -Q1;
-        }
-        const glm::quat Q = glm::normalize(glm::slerp(Q0, Q1, Alpha));
-        return FQuat(Q.x, Q.y, Q.z, Q.w);
     }
 }
 
