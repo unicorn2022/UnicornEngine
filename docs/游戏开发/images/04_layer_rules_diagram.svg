@@ -1,0 +1,262 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1400 860" width="1400" height="860">
+  <defs>
+    <style>
+      text { font-family: "Microsoft YaHei", "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif; }
+      .title { font-size: 26px; font-weight: 700; fill: #F1F5F9; }
+      .subtitle { font-size: 13px; fill: #94A3B8; }
+      .layer-title { font-size: 16px; font-weight: 700; fill: #F8FAFC; }
+      .layer-z { font-size: 12px; fill: #CBD5E1; font-family: Consolas, "Courier New", monospace; }
+      .label { font-size: 13px; font-weight: 600; fill: #E2E8F0; }
+      .small { font-size: 11.5px; fill: #CBD5E1; }
+      .formula { font-size: 12.5px; font-weight: 700; font-family: Consolas, "Microsoft YaHei", sans-serif; }
+      .card-title { font-size: 15px; font-weight: 700; fill: #F8FAFC; }
+    </style>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0B1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="cloudBand" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="50%" stop-color="#818CF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.12"/>
+    </linearGradient>
+    <linearGradient id="tier1Grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#334155"/>
+      <stop offset="100%" stop-color="#1E293B"/>
+    </linearGradient>
+    <linearGradient id="tier2Grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#172554"/>
+    </linearGradient>
+    <linearGradient id="tier3Grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#312E81"/>
+      <stop offset="100%" stop-color="#1E1B4B"/>
+    </linearGradient>
+    <linearGradient id="tier4Grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0C4A6E"/>
+      <stop offset="100%" stop-color="#075985"/>
+    </linearGradient>
+    <linearGradient id="mirrorGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#082F49" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#0284C7" stop-opacity="0.25"/>
+    </linearGradient>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#F59E0B"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowEmerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrowRose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#FB7185"/>
+    </marker>
+    <marker id="arrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#C084FC"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="1400" height="860" fill="url(#bgGrad)"/>
+
+  <!-- Subtle Grid -->
+  <g stroke="#1E293B" stroke-width="1" opacity="0.6">
+    <line x1="60" y1="120" x2="900" y2="120"/>
+    <line x1="60" y1="280" x2="900" y2="280"/>
+    <line x1="60" y1="440" x2="900" y2="440"/>
+    <line x1="60" y1="600" x2="900" y2="600"/>
+    <line x1="60" y1="760" x2="900" y2="760"/>
+  </g>
+
+  <!-- Header -->
+  <text x="44" y="48" class="title">四层垂直空间、行动判定公式与特殊位面交互规则图</text>
+  <text x="44" y="74" class="subtitle">UnicornEngine 左手 Z-Up（1 cm）坐标系映射 · 契合《佳昕大定理》第二章《一个游戏》核心玩法规则</text>
+  <rect x="1140" y="26" width="220" height="36" rx="18" fill="#1E293B" stroke="#334155"/>
+  <circle cx="1162" cy="44" r="6" fill="#38BDF8"/>
+  <text x="1176" y="49" font-size="12" fill="#E2E8F0" font-weight="600">Project FourTiers · 规则蓝图</text>
+
+  <!-- Left Axis: Z-Up -->
+  <line x1="68" y1="730" x2="68" y2="112" stroke="#475569" stroke-width="2" marker-end="url(#arrowCyan)"/>
+  <text x="54" y="106" font-size="12" fill="#38BDF8" font-weight="700">Z-Up</text>
+
+  <!-- Cloud band for Tier 4 -->
+  <rect x="92" y="128" width="600" height="92" rx="14" fill="url(#cloudBand)"/>
+  <text x="556" y="149" font-size="11.5" fill="#7DD3FC" opacity="0.9">☁ 穿入 SkyAndCloud 体积云层</text>
+
+  <!-- Mirror World Region (Right of Main Arena) -->
+  <rect x="720" y="128" width="225" height="618" rx="14" fill="url(#mirrorGrad)" stroke="#38BDF8" stroke-width="1.5" stroke-dasharray="7 5"/>
+  <text x="748" y="160" font-size="15" font-weight="700" fill="#7DD3FC">镜中世界（奥丁专属位面）</text>
+  <text x="748" y="182" font-size="11.5" fill="#BAE6FD">几何同构 · 仅通过「镜子」</text>
+  <text x="748" y="199" font-size="11.5" fill="#BAE6FD">与对应层实体玩家交互</text>
+
+  <!-- Tier 4 -->
+  <g transform="translate(95, 168)">
+    <rect width="580" height="58" rx="10" fill="url(#tier4Grad)" stroke="#38BDF8" stroke-width="1.8"/>
+    <text x="18" y="26" class="layer-title">第 4 层 · 天穹禁域</text>
+    <text x="18" y="46" class="layer-z">Z = +1450 cm · 常规跳跃不可达</text>
+    <rect x="440" y="15" width="122" height="28" rx="14" fill="#0EA5E9" fill-opacity="0.25" stroke="#38BDF8"/>
+    <text x="457" y="34" font-size="12" fill="#E0F2FE" font-weight="600">仅夏弥「飞」可达</text>
+  </g>
+
+  <!-- Tier 3 -->
+  <g transform="translate(95, 326)">
+    <rect width="580" height="58" rx="10" fill="url(#tier3Grad)" stroke="#818CF8" stroke-width="1.8"/>
+    <text x="18" y="26" class="layer-title">第 3 层 · 穹顶浮台</text>
+    <text x="18" y="46" class="layer-z">Z = +900 cm · 常规跳跃最高层</text>
+    <rect x="440" y="15" width="122" height="28" rx="14" fill="#6366F1" fill-opacity="0.25" stroke="#818CF8"/>
+    <text x="458" y="34" font-size="12" fill="#E0E7FF" font-weight="600">常规压制制高点</text>
+  </g>
+
+  <!-- Tier 2 -->
+  <g transform="translate(95, 484)">
+    <rect width="580" height="58" rx="10" fill="url(#tier2Grad)" stroke="#60A5FA" stroke-width="1.8"/>
+    <text x="18" y="26" class="layer-title">第 2 层 · 悬空石廊</text>
+    <text x="18" y="46" class="layer-z">Z = +450 cm · 环形浮桥与掩体</text>
+    <rect x="440" y="15" width="122" height="28" rx="14" fill="#3B82F6" fill-opacity="0.25" stroke="#60A5FA"/>
+    <text x="456" y="34" font-size="12" fill="#DBEAFE" font-weight="600">中层拉扯与镜门</text>
+  </g>
+
+  <!-- Tier 1 -->
+  <g transform="translate(95, 642)">
+    <rect width="580" height="62" rx="10" fill="url(#tier1Grad)" stroke="#94A3B8" stroke-width="2"/>
+    <text x="18" y="28" class="layer-title">第 1 层 · 黑曜石基底</text>
+    <text x="18" y="48" class="layer-z">Z = 0 cm · 全员初始出生层 · 下坠终点</text>
+    <rect x="440" y="17" width="122" height="28" rx="14" fill="#475569" fill-opacity="0.55" stroke="#94A3B8"/>
+    <text x="462" y="36" font-size="12" fill="#F1F5F9" font-weight="600">王权强制落点</text>
+  </g>
+
+  <!-- Jump arrows (Tier 1 -> 2 -> 3) -->
+  <path d="M 185 642 L 185 546" stroke="#34D399" stroke-width="3" marker-end="url(#arrowEmerald)"/>
+  <path d="M 185 484 L 185 388" stroke="#34D399" stroke-width="3" marker-end="url(#arrowEmerald)"/>
+  <rect x="118" y="576" width="110" height="26" rx="6" fill="#064E3B" stroke="#34D399" stroke-width="1"/>
+  <text x="130" y="594" font-size="12" fill="#A7F3D0" font-weight="700">跳跃：层数 +1</text>
+  <rect x="118" y="418" width="110" height="26" rx="6" fill="#064E3B" stroke="#34D399" stroke-width="1"/>
+  <text x="130" y="436" font-size="12" fill="#A7F3D0" font-weight="700">跳跃（上限3）</text>
+
+  <!-- Blocked normal jump 3 -> 4 -->
+  <path d="M 185 326 L 185 232" stroke="#64748B" stroke-width="2" stroke-dasharray="6 5"/>
+  <line x1="173" y1="274" x2="197" y2="294" stroke="#FB7185" stroke-width="3"/>
+  <line x1="197" y1="274" x2="173" y2="294" stroke="#FB7185" stroke-width="3"/>
+  <text x="206" y="286" font-size="11.5" fill="#94A3B8">普通跳跃禁止</text>
+
+  <!-- Xia Mi Fly 1/2/3 -> 4 -->
+  <path d="M 330 326 C 330 278, 330 255, 330 230" stroke="#38BDF8" stroke-width="3" marker-end="url(#arrowCyan)"/>
+  <rect x="262" y="254" width="136" height="28" rx="6" fill="#0C4A6E" stroke="#38BDF8" stroke-width="1"/>
+  <text x="275" y="273" font-size="12" fill="#BAE6FD" font-weight="700">夏弥「飞」1SP 直达</text>
+
+  <!-- Basic Attack Range (delta 0~1, knock down 1 tier) -->
+  <path d="M 390 484 C 390 438, 390 412, 390 388" stroke="#FB7185" stroke-width="2.6" marker-end="url(#arrowRose)"/>
+  <rect x="330" y="416" width="144" height="44" rx="6" fill="#4C0519" stroke="#FB7185" stroke-width="1"/>
+  <text x="342" y="435" font-size="12" fill="#FECDD3" font-weight="700">普攻：范围 Δ层 ∈ [0,1]</text>
+  <text x="342" y="452" font-size="11" fill="#FDA4AF">造成 2 伤 + 击落 1 层</text>
+
+  <!-- Downward Dive (Drop Attack) Tier 4 -> 1 & Tier 3 -> 1 -->
+  <path d="M 520 226 C 565 360, 565 500, 520 638" fill="none" stroke="#F59E0B" stroke-width="3.5" marker-end="url(#arrowAmber)"/>
+  <rect x="466" y="405" width="194" height="58" rx="8" fill="#451A03" stroke="#F59E0B" stroke-width="1.3"/>
+  <text x="480" y="427" class="formula" fill="#FDE68A">下坠伤害 = 己方层 - 目标层 + 1</text>
+  <text x="480" y="446" font-size="11.5" fill="#FCD34D">例：4→1 = 4伤 · 3→1 = 3伤</text>
+  <text x="480" y="460" font-size="10.5" fill="#FBBF24">释放后自身落至目标所在层</text>
+
+  <!-- Mirror Portal on Tier 2 -->
+  <g transform="translate(690, 474)">
+    <rect width="26" height="78" rx="8" fill="#38BDF8" fill-opacity="0.35" stroke="#7DD3FC" stroke-width="2.5"/>
+    <line x1="13" y1="8" x2="13" y2="70" stroke="#E0F2FE" stroke-width="1.5" opacity="0.8"/>
+  </g>
+  <!-- Interaction across Mirror -->
+  <path d="M 652 513 L 686 513" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <path d="M 720 513 L 760 513" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <circle cx="808" cy="513" r="24" fill="#0369A1" stroke="#7DD3FC" stroke-width="2"/>
+  <text x="792" y="518" font-size="12.5" font-weight="700" fill="#F0F9FF">奥丁</text>
+  <text x="744" y="564" font-size="11.5" fill="#BAE6FD">• 镜子可被敌方击碎</text>
+  <text x="744" y="582" font-size="11.5" fill="#BAE6FD">• 无镜时奥丁不可被攻击</text>
+  <text x="744" y="600" font-size="11.5" fill="#BAE6FD">• 仅开放放置镜子的单层</text>
+
+  <!-- Mirror silhouette hints in other tiers -->
+  <circle cx="808" cy="355" r="20" fill="#0C4A6E" stroke="#38BDF8" stroke-dasharray="4 3" opacity="0.5"/>
+  <text x="790" y="360" font-size="11" fill="#7DD3FC" opacity="0.8">无镜</text>
+  <circle cx="808" cy="672" r="20" fill="#0C4A6E" stroke="#38BDF8" stroke-dasharray="4 3" opacity="0.5"/>
+  <text x="790" y="677" font-size="11" fill="#7DD3FC" opacity="0.8">无镜</text>
+
+  <!-- Right Panel: Rule Cards -->
+  <g transform="translate(972, 128)">
+    <!-- Card 1: 屏障规则 -->
+    <rect width="388" height="196" rx="12" fill="#1E293B" stroke="#334155" stroke-width="1.5"/>
+    <rect x="0" y="0" width="388" height="38" rx="12" fill="#0F172A"/>
+    <rect x="0" y="24" width="388" height="14" fill="#0F172A"/>
+    <circle cx="22" cy="19" r="6" fill="#38BDF8"/>
+    <text x="36" y="24" class="card-title">屏障与冰封国度穿透规则</text>
+    <text x="18" y="64" class="small">• 每层屏障等效 1 HP，吸收单次攻击溢出伤害</text>
+    <text x="18" y="84" class="small">  （例：1 层屏障挡住 4 点伤害后仅破盾，不扣本体血）</text>
+    <!-- Mini Barrier diagram -->
+    <g transform="translate(22, 102)">
+      <rect x="0" y="0" width="160" height="72" rx="8" fill="#0F172A" stroke="#FB7185" stroke-dasharray="4 2"/>
+      <text x="12" y="22" font-size="12" fill="#FDA4AF" font-weight="700">普攻 / 1 SP 技能</text>
+      <text x="12" y="42" font-size="11.5" fill="#CBD5E1">内外互攻必须优先</text>
+      <text x="12" y="59" font-size="11.5" fill="#CBD5E1">击破屏障（含反弹限制）</text>
+
+      <rect x="176" y="0" width="168" height="72" rx="8" fill="#0F172A" stroke="#34D399"/>
+      <text x="188" y="22" font-size="12" fill="#6EE7B7" font-weight="700">2 SP / 3 SP 技能</text>
+      <text x="188" y="42" font-size="11.5" fill="#CBD5E1">直接穿透屏障命中本体</text>
+      <text x="188" y="59" font-size="11.5" fill="#94A3B8">冰封国度：未破每回合 -1HP</text>
+    </g>
+  </g>
+
+  <g transform="translate(972, 344)">
+    <!-- Card 2: 隐身与状态优先级 -->
+    <rect width="388" height="192" rx="12" fill="#1E293B" stroke="#334155" stroke-width="1.5"/>
+    <rect x="0" y="0" width="388" height="38" rx="12" fill="#0F172A"/>
+    <rect x="0" y="24" width="388" height="14" fill="#0F172A"/>
+    <circle cx="22" cy="19" r="6" fill="#C084FC"/>
+    <text x="36" y="24" class="card-title">隐身、控制与结算优先级</text>
+    <text x="18" y="64" class="small">1. <tspan fill="#FDE68A" font-weight="700">强控 / 昏迷</tspan>：下次行动仅允许「破」或「等」</text>
+    <text x="18" y="88" class="small">2. <tspan fill="#C084FC" font-weight="700">隐身状态</tspan>：免疫所有伤害且无法伤害他人</text>
+    <text x="32" y="108" class="small" fill="#94A3B8">· 例外：酒德麻衣「狙击」可隐身打显形、被动互打隐身</text>
+    <text x="32" y="128" class="small" fill="#94A3B8">· 解除：主动退出 / 被他人耗 1 行动逼出 / 受伤自动破隐</text>
+    <text x="18" y="152" class="small">3. <tspan fill="#38BDF8" font-weight="700">回合末结算</tspan>：全部玩家行动完毕后，统一计算</text>
+    <text x="32" y="172" class="small" fill="#94A3B8">每层环境 Buff（如上杉越「黑日」）与持续 DOT</text>
+  </g>
+
+  <g transform="translate(972, 556)">
+    <!-- Card 3: 7大单次行动速览 -->
+    <rect width="388" height="190" rx="12" fill="#1E293B" stroke="#334155" stroke-width="1.5"/>
+    <rect x="0" y="0" width="388" height="38" rx="12" fill="#0F172A"/>
+    <rect x="0" y="24" width="388" height="14" fill="#0F172A"/>
+    <circle cx="22" cy="19" r="6" fill="#F59E0B"/>
+    <text x="36" y="24" class="card-title">单次行动与资源约束（0..3 SP / 10 HP）</text>
+    <g transform="translate(18, 56)" font-size="12" fill="#E2E8F0">
+      <rect x="0" y="0" width="170" height="28" rx="6" fill="#0F172A"/>
+      <text x="10" y="19"><tspan fill="#FB7185" font-weight="700">普攻</tspan>：2伤 + 击落1层</text>
+
+      <rect x="182" y="0" width="170" height="28" rx="6" fill="#0F172A"/>
+      <text x="192" y="19"><tspan fill="#34D399" font-weight="700">跳跃</tspan>：层+1（最高3）</text>
+
+      <rect x="0" y="36" width="170" height="28" rx="6" fill="#0F172A"/>
+      <text x="10" y="55"><tspan fill="#38BDF8" font-weight="700">攒气</tspan>：SP+1（上限3）</text>
+
+      <rect x="182" y="36" width="170" height="28" rx="6" fill="#0F172A"/>
+      <text x="192" y="55"><tspan fill="#F59E0B" font-weight="700">下坠</tspan>：Δ层+1 伤并落地</text>
+
+      <rect x="0" y="72" width="170" height="28" rx="6" fill="#0F172A"/>
+      <text x="10" y="91"><tspan fill="#C084FC" font-weight="700">技能</tspan>：消耗 1~3 SP</text>
+
+      <rect x="182" y="72" width="170" height="28" rx="6" fill="#0F172A"/>
+      <text x="192" y="91"><tspan fill="#FDE68A" font-weight="700">破/等</tspan>：解控 / 跳过</text>
+    </g>
+    <text x="18" y="176" font-size="11.5" fill="#94A3B8">黑王 BOSS：30 HP · 永久龙化 · 每回合 max(1, ⌊存活人数/2⌋) 次判定</text>
+  </g>
+
+  <!-- Footer legend -->
+  <g transform="translate(95, 780)">
+    <text x="0" y="20" font-size="12" fill="#94A3B8" font-weight="700">图例：</text>
+    <line x1="56" y1="16" x2="92" y2="16" stroke="#34D399" stroke-width="3" marker-end="url(#arrowEmerald)"/>
+    <text x="102" y="20" font-size="12" fill="#CBD5E1">常规跳跃</text>
+    <line x1="184" y1="16" x2="220" y2="16" stroke="#38BDF8" stroke-width="3" marker-end="url(#arrowCyan)"/>
+    <text x="230" y="20" font-size="12" fill="#CBD5E1">特殊位移 / 镜面交互</text>
+    <line x1="382" y1="16" x2="418" y2="16" stroke="#FB7185" stroke-width="3" marker-end="url(#arrowRose)"/>
+    <text x="428" y="20" font-size="12" fill="#CBD5E1">普攻范围 (Δ=0~1)</text>
+    <line x1="566" y1="16" x2="602" y2="16" stroke="#F59E0B" stroke-width="3" marker-end="url(#arrowAmber)"/>
+    <text x="612" y="20" font-size="12" fill="#CBD5E1">高空俯冲下坠</text>
+    <text x="860" y="20" font-size="11.5" fill="#64748B">UnicornEngine Game Design · docs/游戏开发/images/04_layer_rules_diagram.svg</text>
+  </g>
+</svg>
