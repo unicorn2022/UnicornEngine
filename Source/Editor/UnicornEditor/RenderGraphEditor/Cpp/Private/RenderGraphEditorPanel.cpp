@@ -420,13 +420,17 @@ void SRenderGraphEditor::Draw(
         DL->AddRectFilled(N0, N1, BodyCol, 6.0f * Scale);
         DL->AddRectFilled(N0, ImVec2(N1.x, N0.y + HeaderH), StageHeaderColor(Slot.StageId, bIsNull), 6.0f * Scale, ImDrawFlags_RoundCornersTop);
 
+        const bool bSelected = (Slot.StageId == SelectedStageId);
         if (bIsNull)
         {
-            DrawDashedRect(DL, N0, N1, bNodeHovered ? IM_COL32(180, 190, 205, 220) : IM_COL32(115, 122, 134, 180), 6.0f * Scale, 1.5f);
+            DrawDashedRect(DL, N0, N1, bSelected ? IM_COL32(255, 205, 75, 255) : (bNodeHovered ? IM_COL32(180, 190, 205, 220) : IM_COL32(115, 122, 134, 180)), 6.0f * Scale, bSelected ? 2.4f : 1.5f);
         }
         else
         {
-            DL->AddRect(N0, N1, bNodeHovered ? IM_COL32(95, 215, 255, 255) : IM_COL32(92, 102, 118, 220), 6.0f * Scale, 0, bNodeHovered ? 2.2f : 1.3f);
+            const ImU32 BorderCol = bSelected
+                ? IM_COL32(255, 205, 75, 255)
+                : (bNodeHovered ? IM_COL32(95, 215, 255, 255) : IM_COL32(92, 102, 118, 220));
+            DL->AddRect(N0, N1, BorderCol, 6.0f * Scale, 0, bSelected ? 2.6f : (bNodeHovered ? 2.2f : 1.3f));
         }
 
         const float FontSize = std::max(11.0f, 14.0f * Scale);
@@ -503,11 +507,15 @@ void SRenderGraphEditor::Draw(
             }
             if (ImGui::IsMouseClicked(ImGuiMouseButton_Right))
             {
+                SelectedStageId = Slot.StageId;
+                bStageJustClicked = true;
                 ContextMenuStageId = Slot.StageId;
                 ImGui::OpenPopup("##StageContextMenu");
             }
             if (!IO.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && DraggingStageId.empty())
             {
+                SelectedStageId = Slot.StageId;
+                bStageJustClicked = true;
                 DraggingStageId = Slot.StageId;
             }
         }

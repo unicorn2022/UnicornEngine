@@ -859,9 +859,11 @@ FViewportPanelResult SViewportPanel::Draw(
 // ============================================================================
 bool SOutlinerPanel::NodeMatchesFilter(const UWorld& World, uint64 NodeId, const FString& FilterLower) const
 {
-    if (FilterLower.empty()) return true;
     const FSceneNode* N = World.FindNode(NodeId);
     if (!N) return false;
+    if (N->Type == ESceneNodeType::PostProcessAndGI || N->Type == ESceneNodeType::SkyAtmosphere)
+        return false;
+    if (FilterLower.empty()) return true;
     if (ToLowerAscii(N->Name).find(FilterLower) != FString::npos) return true;
     for (uint64 ChildId : N->ChildIds)
     {
@@ -873,7 +875,10 @@ bool SOutlinerPanel::NodeMatchesFilter(const UWorld& World, uint64 NodeId, const
 void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& FilterLower)
 {
     FSceneNode* Node = World.FindNode(NodeId);
-    if (!Node || !NodeMatchesFilter(World, NodeId, FilterLower))
+    if (!Node ||
+        Node->Type == ESceneNodeType::PostProcessAndGI ||
+        Node->Type == ESceneNodeType::SkyAtmosphere ||
+        !NodeMatchesFilter(World, NodeId, FilterLower))
     {
         return;
     }
@@ -1018,11 +1023,24 @@ void SOutlinerPanel::Draw(UWorld& World)
         return;
     }
 
-    // Default selection to Primary Sun on startup
-    if (SelectedNodeId == 0 || !World.FindNode(SelectedNodeId))
+    // Default selection to Primary Sun on startup (never select hidden pseudo-nodes)
+    const FSceneNode* CurrSel = (SelectedNodeId != 0) ? World.FindNode(SelectedNodeId) : nullptr;
+    if (!CurrSel ||
+        CurrSel->Type == ESceneNodeType::PostProcessAndGI ||
+        CurrSel->Type == ESceneNodeType::SkyAtmosphere)
     {
-        SelectedNodeId = (World.PrimarySunNodeId != 0) ? World.PrimarySunNodeId :
-                         (!World.Nodes.empty() ? World.Nodes[0]->Id : 0);
+        SelectedNodeId = (World.PrimarySunNodeId != 0) ? World.PrimarySunNodeId : 0;
+        if (SelectedNodeId == 0)
+        {
+            for (const auto& N : World.Nodes)
+            {
+                if (N && N->Type != ESceneNodeType::PostProcessAndGI && N->Type != ESceneNodeType::SkyAtmosphere)
+                {
+                    SelectedNodeId = N->Id;
+                    break;
+                }
+            }
+        }
     }
 
     // Top bar: "+ 添加节点" menu + search input
@@ -1081,11 +1099,6 @@ void SOutlinerPanel::Draw(UWorld& World)
         {
             if (FSceneNode* V = World.AddVegetationNode(FVector(SpawnPos.X, SpawnPos.Y, World.SceneBounds.Min.Z), World.RootEffectsFolderId))
                 SelectedNodeId = V->Id;
-        }
-        if (ImGui::MenuItem("大气与体积云 (SkyAtmosphere)"))
-        {
-            if (FSceneNode* Sky = World.AddSkyAtmosphereNode(0))
-                SelectedNodeId = Sky->Id;
         }
         ImGui::Separator();
         if (ImGui::MenuItem("分组节点 (Folder)"))
@@ -1337,120 +1350,9 @@ void SDetailsPanel::Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOut
             }
         }
     }
-    else if (Node->Type == ESceneNodeType::PostProcessAndGI)
+    else if (Node->Type == ESceneNodeType::PostProcessAndGI || Node->Type == ESceneNodeType::SkyAtmosphere)
     {
-        if (ImGui::CollapsingHeader(LOCTEXT("Details_GI", "全局光照 (GI)").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            const FString ActiveGI = Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination", "NullRenderPass");
-            ImGui::TextDisabled("当前模式: %s", ActiveGI.c_str());
-            ImGui::TextDisabled("DDGI 后端: %s",
-                Pipeline.DDGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "32x16x32 体素回退");
-            ImGui::TextDisabled("ReSTIR 后端: %s",
-                Pipeline.ReSTIRGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "SS-ReSTIR (屏幕空间回退)");
-            float GIInt = Pipeline.GetGIIntensity();
-            if (ImGui::SliderFloat("GI 强度", &GIInt, 0.0f, 3.0f))
-            {
-                Pipeline.SetGIIntensity(GIInt);
-            }
-            ImGui::SliderFloat("SSGI 半径 (cm)", &Pipeline.SSGIPass.RayRadiusCm, 60.0f, 800.0f);
-            ImGui::SliderFloat("DDGI 滞后系数", &Pipeline.DDGIPass.Hysteresis, 0.50f, 0.99f);
-        }
-
-        if (ImGui::CollapsingHeader(LOCTEXT("Details_PostProcess", "后处理与曝光").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            const FString ActiveTAA = Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "NullRenderPass");
-            ImGui::TextDisabled("TAA 阶段: %s", ActiveTAA.c_str());
-            ImGui::SliderFloat("TAA 历史权重", &Pipeline.TAAPass.HistoryWeight, 0.0f, 0.98f);
-            ImGui::SliderFloat("TAA RCAS 锐化", &Pipeline.TAAPass.Sharpness, 0.0f, 1.0f);
-            float Exp = Pipeline.GetExposure();
-            if (ImGui::SliderFloat("曝光度 (Exposure)", &Exp, 0.2f, 4.0f))
-            {
-                Pipeline.SetExposure(Exp);
-            }
-            ImGui::Checkbox("启用 HDR Bloom", &Pipeline.ToneMapPass.bEnableBloom);
-            ImGui::SliderFloat("Bloom 阈值", &Pipeline.ToneMapPass.BloomThreshold, 0.2f, 4.0f);
-            ImGui::SliderFloat("Bloom 强度", &Pipeline.ToneMapPass.BloomIntensity, 0.0f, 1.2f);
-        }
-
-        if (ImGui::CollapsingHeader("NVIDIA DLSS / DLRR 超分与神经降噪", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            auto& DLSS = FNvidiaDLSSContext::Get();
-            const FString ActiveTAA = Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "NullRenderPass");
-            const FString ActiveDen = Pipeline.GetGraphAsset().GetStageImpl("GIDenoiser", "NullRenderPass");
-
-            const char* TAAItems[] = { "TAAPass", "DLSSPass", "NullRenderPass" };
-            int TAAIdx = (ActiveTAA == "DLSSPass") ? 1 : (ActiveTAA == "NullRenderPass" ? 2 : 0);
-            if (ImGui::Combo("超分 / AA 实现", &TAAIdx, TAAItems, 3))
-            {
-                Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", TAAItems[TAAIdx]);
-                DLSS.RequestHistoryReset();
-            }
-
-            const char* DenItems[] = { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass", "NullRenderPass" };
-            int DenIdx = 0;
-            for (int i = 0; i < 5; ++i)
-                if (ActiveDen == DenItems[i]) { DenIdx = i; break; }
-            if (ImGui::Combo("GI 降噪实现", &DenIdx, DenItems, 5))
-            {
-                Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", DenItems[DenIdx]);
-                DLSS.RequestHistoryReset();
-            }
-
-            const char* QualItems[] = { "DLAA (1.0x)", "Quality (0.67x)", "Balanced (0.58x)", "Performance (0.50x)", "UltraPerformance (0.33x)" };
-            int QualIdx = static_cast<int>(DLSS.GetQualityMode());
-            if (ImGui::Combo("DLSS 质量档位", &QualIdx, QualItems, 5))
-            {
-                DLSS.SetQualityMode(static_cast<EDLSSQualityMode>(QualIdx));
-                DLSS.RequestHistoryReset();
-            }
-
-            float Sharp = DLSS.GetSharpness();
-            if (ImGui::SliderFloat("DLSS 锐化", &Sharp, 0.0f, 1.0f))
-                DLSS.SetSharpness(Sharp);
-
-            bool bAutoExp = DLSS.GetAutoExposure();
-            if (ImGui::Checkbox("自动曝光 (AutoExposure)", &bAutoExp))
-                DLSS.SetAutoExposure(bAutoExp);
-
-            ImGui::SameLine();
-            if (ImGui::SmallButton("重置时域历史"))
-                DLSS.RequestHistoryReset();
-
-            const FDLSSOptimalSettings Opt = DLSS.GetOptimalSettings(FIntPoint(1280, 720), DLSS.GetQualityMode());
-            ImGui::TextDisabled("基准分辨率映射: %dx%d -> %dx%d | MipBias=%.2f | Halton周期=%u",
-                Opt.RenderSize.X, Opt.RenderSize.Y, Opt.DisplaySize.X, Opt.DisplaySize.Y,
-                Opt.MipLodBias, Opt.HaltonPhaseCount);
-            if (DLSS.IsSuperResAvailable() || DLSS.IsRayReconAvailable())
-            {
-                ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f),
-                    "硬件状态: SR=%s | RR(DLRR)=%s",
-                    DLSS.IsSuperResAvailable() ? "Active" : "Fallback",
-                    DLSS.IsRayReconAvailable() ? "Active" : "Fallback");
-            }
-            else
-            {
-                ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f),
-                    "硬件状态: NGX SDK 未启用/不可用，已无缝回退至 SVGF + TAA");
-            }
-        }
-
-        if (ImGui::CollapsingHeader("全局光源控制", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            ImGui::Checkbox("启用所有点光源", &World.bEnablePointLights);
-            ImGui::Checkbox("播放动画序列", &World.AnimationSequence.bPlaying);
-            ImGui::SliderFloat("点光源全局倍率", &World.PointLightIntensityScale, 0.0f, 4.0f);
-            ImGui::TextDisabled("当前活跃点光源: %zu", World.Scene.PointLights.size());
-        }
-    }
-    else if (Node->Type == ESceneNodeType::SkyAtmosphere)
-    {
-        if (ImGui::CollapsingHeader("大气与体积云属性", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            ImGui::SliderFloat("云量覆盖率", &Node->CloudCoverage, 0.0f, 1.0f);
-            ImGui::SliderFloat("云层密度", &Node->CloudDensity, 0.0f, 2.5f);
-            ImGui::SliderFloat("风速", &Node->WindSpeed, 0.0f, 6.0f);
-            ImGui::SliderFloat("空气透视雾浓度", &Node->AerialFogDensity, 0.0f, 0.0005f, "%.6f");
-        }
+        ImGui::TextWrapped("渲染阶段参数已迁至左侧【阶段配置】面板，请在特效图编辑器中点击对应阶段进行配置。");
     }
     else if (Node->Type == ESceneNodeType::ParticleEmitter)
     {
@@ -2263,6 +2165,318 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
             }
         }
     }
+}
+
+void SStageConfigPanel::Draw(
+    UWorld& World,
+    FRenderPipeline& Pipeline,
+    const FGPUScene& GPUScene,
+    FString& InOutSelectedStageId,
+    uint32 LeftDockId,
+    bool bRequestFocus)
+{
+    if (LeftDockId != 0)
+    {
+        ImGui::SetNextWindowDockID(LeftDockId, ImGuiCond_FirstUseEver);
+    }
+    if (bRequestFocus)
+    {
+        ImGui::SetNextWindowFocus();
+    }
+
+    const FString Title = LOCTEXT("Panel_StageConfig", "阶段配置").ToString() + "###StageConfigPanel";
+    if (!ImGui::Begin(Title.c_str()))
+    {
+        ImGui::End();
+        return;
+    }
+
+    auto& Registry = FRenderStageRegistry::Get();
+    const auto& Slots = Registry.GetAllStageSlots();
+    if (Slots.empty())
+    {
+        ImGui::TextDisabled("暂无已注册的渲染阶段。");
+        ImGui::End();
+        return;
+    }
+
+    const FRenderStageSlot* ActiveSlot = Registry.FindStageSlot(InOutSelectedStageId);
+    if (!ActiveSlot)
+    {
+        ActiveSlot = &Slots[0];
+        InOutSelectedStageId = ActiveSlot->StageId;
+    }
+
+    // 1. Stage selector
+    const FString StagePreview = ActiveSlot->DisplayName.ToString() + " (" + ActiveSlot->StageId + ")";
+    if (ImGui::BeginCombo("当前阶段", StagePreview.c_str()))
+    {
+        for (const auto& S : Slots)
+        {
+            const bool bSel = (S.StageId == InOutSelectedStageId);
+            const FString Label = S.DisplayName.ToString() + " (" + S.StageId + ")";
+            if (ImGui::Selectable(Label.c_str(), bSel))
+            {
+                InOutSelectedStageId = S.StageId;
+                ActiveSlot = &S;
+            }
+            if (bSel) ImGui::SetItemDefaultFocus();
+        }
+        ImGui::EndCombo();
+    }
+
+    // 2. Active implementation switcher
+    auto& Graph = Pipeline.GetGraphAsset();
+    const FString CurrentImpl = Graph.GetStageImpl(ActiveSlot->StageId, "NullRenderPass");
+    const FRenderPass* ActivePass = Pipeline.GetPassByTypeName(ActiveSlot->StageId, CurrentImpl);
+    if (ImGui::BeginCombo("当前实现", CurrentImpl.c_str()))
+    {
+        for (const auto& ImplName : ActiveSlot->AvailablePassTypeNames)
+        {
+            const FRenderPass* P = Pipeline.GetPassByTypeName(ActiveSlot->StageId, ImplName);
+            const FString Label = P ? (P->GetDesc().DisplayName.ToString() + " (" + ImplName + ")") : ImplName;
+            const bool bSel = (CurrentImpl == ImplName);
+            if (ImGui::Selectable(Label.c_str(), bSel))
+            {
+                Graph.SetStageImpl(ActiveSlot->StageId, ImplName);
+                if (ActiveSlot->StageId == "GIDenoiser" || ActiveSlot->StageId == "TemporalAA")
+                {
+                    FNvidiaDLSSContext::Get().RequestHistoryReset();
+                }
+            }
+            if (bSel) ImGui::SetItemDefaultFocus();
+        }
+        if (ActiveSlot->bAllowNullImplementation)
+        {
+            ImGui::Separator();
+            const bool bSel = (CurrentImpl == "NullRenderPass");
+            if (ImGui::Selectable("NullRenderPass (关闭 / 零开销直通)", bSel))
+            {
+                Graph.SetStageImpl(ActiveSlot->StageId, "NullRenderPass");
+                if (ActiveSlot->StageId == "GIDenoiser" || ActiveSlot->StageId == "TemporalAA")
+                {
+                    FNvidiaDLSSContext::Get().RequestHistoryReset();
+                }
+            }
+        }
+        ImGui::EndCombo();
+    }
+
+    if (ActivePass)
+    {
+        ImGui::Spacing();
+        ImGui::TextWrapped("%s", ActivePass->GetDesc().BriefDescription.ToString().c_str());
+    }
+    ImGui::Separator();
+
+    // 3. Stage-specific live settings
+    const FString& StageId = ActiveSlot->StageId;
+    if (StageId == "SkeletalSkinning")
+    {
+        ImGui::TextDisabled("活跃骨骼角色: %zu", World.Scene.SkeletalMeshes.size());
+        ImGui::Checkbox("播放动画序列", &World.AnimationSequence.bPlaying);
+    }
+    else if (StageId == "Visibility")
+    {
+        const auto Cull = Pipeline.GetGPUCullStats();
+        ImGui::TextDisabled("唯一模型: %u | 实例: %u", GPUScene.GetUniqueModelCount(), GPUScene.GetInstanceCount());
+        if (Cull.TotalClusters > 0)
+        {
+            const float CullRate = 100.0f * (1.0f - static_cast<float>(Cull.VisibleClusters) / static_cast<float>(Cull.TotalClusters));
+            ImGui::TextDisabled("Clusters: %u / %u (剔除 %.1f%%)", Cull.VisibleClusters, Cull.TotalClusters, CullRate);
+        }
+        ImGui::Checkbox("播放动画序列", &World.AnimationSequence.bPlaying);
+    }
+    else if (StageId == "DeferredDecal")
+    {
+        ImGui::TextDisabled("活跃延迟贴花: %zu", World.Scene.Decals.size());
+    }
+    else if (StageId == "Shadow")
+    {
+        uint32 ShadowPointLights = 0;
+        for (const auto& L : World.Scene.PointLights)
+            if (L.bCastShadow && L.Intensity > 0.0f) ++ShadowPointLights;
+        ImGui::TextDisabled("CSM 级联阴影: 4 级 (4096 图集)");
+        ImGui::TextDisabled("阴影点光源: %u / %u", std::min(ShadowPointLights, FCascadedShadowPass::MaxPointShadowLights), FCascadedShadowPass::MaxPointShadowLights);
+        ImGui::Checkbox("启用所有点光源", &World.bEnablePointLights);
+        ImGui::SliderFloat("点光源全局倍率", &World.PointLightIntensityScale, 0.0f, 4.0f);
+    }
+    else if (StageId == "DeferredLighting")
+    {
+        ImGui::Checkbox("启用所有点光源", &World.bEnablePointLights);
+        ImGui::SliderFloat("点光源全局倍率", &World.PointLightIntensityScale, 0.0f, 4.0f);
+        ImGui::TextDisabled("当前活跃点光源: %zu", World.Scene.PointLights.size());
+    }
+    else if (StageId == "GlobalIllumination")
+    {
+        ImGui::TextDisabled("DDGI 后端: %s",
+            Pipeline.DDGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "32x16x32 体素回退");
+        ImGui::TextDisabled("ReSTIR 后端: %s",
+            Pipeline.ReSTIRGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "SS-ReSTIR (屏幕空间回退)");
+        ImGui::TextDisabled("自发光三角形光源: %u (NEE + MIS)", GPUScene.GetEmissiveTriangleCount());
+        ImGui::Separator();
+
+        float GIInt = Pipeline.GetGIIntensity();
+        if (ImGui::SliderFloat("GI 强度", &GIInt, 0.0f, 3.0f))
+        {
+            Pipeline.SetGIIntensity(GIInt);
+        }
+        if (ImGui::CollapsingHeader("ReSTIR GI 参数", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::SliderFloat("射线半径 (cm)", &Pipeline.ReSTIRGIPass.RayRadiusCm, 60.0f, 1200.0f);
+            ImGui::SliderFloat("厚度阈值 (cm)", &Pipeline.ReSTIRGIPass.ThicknessCm, 10.0f, 200.0f);
+            int Steps = static_cast<int>(Pipeline.ReSTIRGIPass.RaySteps);
+            if (ImGui::SliderInt("SS 步进次数", &Steps, 8, 32))
+            {
+                Pipeline.ReSTIRGIPass.RaySteps = static_cast<uint32>(Steps);
+            }
+            if (ImGui::SmallButton("重置 ReSTIR 历史"))
+            {
+                Pipeline.ReSTIRGIPass.ResetHistoryResources();
+            }
+        }
+        if (ImGui::CollapsingHeader("SSGI / DDGI 参数", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::SliderFloat("SSGI 半径 (cm)", &Pipeline.SSGIPass.RayRadiusCm, 60.0f, 800.0f);
+            ImGui::SliderFloat("DDGI 滞后系数", &Pipeline.DDGIPass.Hysteresis, 0.50f, 0.99f);
+            ImGui::SliderFloat("DDGI 法线偏移 (cm)", &Pipeline.DDGIPass.NormalBiasCm, 1.0f, 40.0f);
+        }
+    }
+    else if (StageId == "GIDenoiser")
+    {
+        auto& DLSS = FNvidiaDLSSContext::Get();
+        if (CurrentImpl == "DLRRDenoiserPass")
+        {
+            const char* QualItems[] = { "DLAA (1.0x)", "Quality (0.67x)", "Balanced (0.58x)", "Performance (0.50x)", "UltraPerformance (0.33x)" };
+            int QualIdx = static_cast<int>(DLSS.GetQualityMode());
+            if (ImGui::Combo("DLRR 质量档位", &QualIdx, QualItems, 5))
+            {
+                DLSS.SetQualityMode(static_cast<EDLSSQualityMode>(QualIdx));
+                DLSS.RequestHistoryReset();
+            }
+            bool bAutoExp = DLSS.GetAutoExposure();
+            if (ImGui::Checkbox("自动曝光 (AutoExposure)", &bAutoExp))
+                DLSS.SetAutoExposure(bAutoExp);
+            if (ImGui::SmallButton("重置 DLRR 历史"))
+                DLSS.RequestHistoryReset();
+
+            if (DLSS.IsRayReconAvailable())
+                ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "硬件状态: DLRR Active");
+            else
+                ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "硬件状态: NGX SDK 未启用/不可用，自动回退 SVGF");
+        }
+        else
+        {
+            ImGui::TextDisabled("当前传统降噪器: %s", CurrentImpl.c_str());
+            if (ImGui::SmallButton("重置降噪历史"))
+            {
+                Pipeline.ResetHistoryResources();
+            }
+        }
+    }
+    else if (StageId == "LightingComposite")
+    {
+        float GIInt = Pipeline.GetGIIntensity();
+        if (ImGui::SliderFloat("GI 合成强度", &GIInt, 0.0f, 3.0f))
+        {
+            Pipeline.SetGIIntensity(GIInt);
+        }
+        ImGui::TextDisabled("当前活跃点光源: %zu", World.Scene.PointLights.size());
+    }
+    else if (StageId == "SkyAndCloud")
+    {
+        FSceneNode* SkyNode = World.FindNode(World.SkyAtmosphereNodeId);
+        if (!SkyNode)
+        {
+            for (auto& N : World.Nodes)
+            {
+                if (N && N->Type == ESceneNodeType::SkyAtmosphere)
+                {
+                    SkyNode = N.get();
+                    World.SkyAtmosphereNodeId = N->Id;
+                    break;
+                }
+            }
+        }
+        if (SkyNode)
+        {
+            ImGui::Checkbox("启用大气与体积云", &SkyNode->bEnabled);
+            ImGui::SliderFloat("云量覆盖率", &SkyNode->CloudCoverage, 0.0f, 1.0f);
+            ImGui::SliderFloat("云层密度", &SkyNode->CloudDensity, 0.0f, 2.5f);
+            ImGui::SliderFloat("风速", &SkyNode->WindSpeed, 0.0f, 6.0f);
+            ImGui::SliderFloat("空气透视雾浓度", &SkyNode->AerialFogDensity, 0.0f, 0.0005f, "%.6f");
+        }
+        else if (ImGui::Button("创建并启用大气与体积云参数"))
+        {
+            World.AddSkyAtmosphereNode(0);
+        }
+    }
+    else if (StageId == "Translucency")
+    {
+        ImGui::TextDisabled("活跃半透明物体: %zu", World.Scene.TranslucentObjects.size());
+    }
+    else if (StageId == "ParticleAndBillboard")
+    {
+        ImGui::TextDisabled("活跃粒子发射器: %zu | 公告牌: %zu", World.Scene.ParticleEmitters.size(), World.Scene.Billboards.size());
+    }
+    else if (StageId == "TemporalAA")
+    {
+        if (ImGui::CollapsingHeader("TAA 参数", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            ImGui::SliderFloat("TAA 历史权重", &Pipeline.TAAPass.HistoryWeight, 0.0f, 0.98f);
+            ImGui::SliderFloat("TAA RCAS 锐化", &Pipeline.TAAPass.Sharpness, 0.0f, 1.0f);
+        }
+        if (ImGui::CollapsingHeader("NVIDIA DLSS-SR 超分辨率", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            auto& DLSS = FNvidiaDLSSContext::Get();
+            const char* QualItems[] = { "DLAA (1.0x)", "Quality (0.67x)", "Balanced (0.58x)", "Performance (0.50x)", "UltraPerformance (0.33x)" };
+            int QualIdx = static_cast<int>(DLSS.GetQualityMode());
+            if (ImGui::Combo("DLSS 质量档位", &QualIdx, QualItems, 5))
+            {
+                DLSS.SetQualityMode(static_cast<EDLSSQualityMode>(QualIdx));
+                DLSS.RequestHistoryReset();
+            }
+            float Sharp = DLSS.GetSharpness();
+            if (ImGui::SliderFloat("DLSS 锐化", &Sharp, 0.0f, 1.0f))
+                DLSS.SetSharpness(Sharp);
+            bool bAutoExp = DLSS.GetAutoExposure();
+            if (ImGui::Checkbox("自动曝光 (AutoExposure)", &bAutoExp))
+                DLSS.SetAutoExposure(bAutoExp);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("重置时域历史"))
+                DLSS.RequestHistoryReset();
+
+            const FDLSSOptimalSettings Opt = DLSS.GetOptimalSettings(FIntPoint(1280, 720), DLSS.GetQualityMode());
+            ImGui::TextDisabled("基准分辨率: %dx%d -> %dx%d | MipBias=%.2f | Halton=%u",
+                Opt.RenderSize.X, Opt.RenderSize.Y, Opt.DisplaySize.X, Opt.DisplaySize.Y,
+                Opt.MipLodBias, Opt.HaltonPhaseCount);
+            if (DLSS.IsSuperResAvailable() || DLSS.IsRayReconAvailable())
+            {
+                ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f),
+                    "硬件状态: SR=%s | RR(DLRR)=%s",
+                    DLSS.IsSuperResAvailable() ? "Active" : "Fallback",
+                    DLSS.IsRayReconAvailable() ? "Active" : "Fallback");
+            }
+            else
+            {
+                ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f),
+                    "硬件状态: NGX SDK 未启用/不可用，已无缝回退至 TAA");
+            }
+        }
+    }
+    else if (StageId == "PostProcess")
+    {
+        float Exp = Pipeline.GetExposure();
+        if (ImGui::SliderFloat("曝光度 (Exposure)", &Exp, 0.2f, 4.0f))
+        {
+            Pipeline.SetExposure(Exp);
+        }
+        ImGui::Checkbox("启用 HDR Bloom", &Pipeline.ToneMapPass.bEnableBloom);
+        ImGui::SliderFloat("Bloom 阈值", &Pipeline.ToneMapPass.BloomThreshold, 0.2f, 4.0f);
+        ImGui::SliderFloat("Bloom 强度", &Pipeline.ToneMapPass.BloomIntensity, 0.0f, 1.2f);
+    }
+
+    ImGui::End();
 }
 
 void SProfilerPanel::Draw(

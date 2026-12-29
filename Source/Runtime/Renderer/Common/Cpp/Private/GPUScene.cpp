@@ -403,14 +403,81 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             VoxelAccum.data());
         bHasVoxelGridData = (VoxelGridBuffer != nullptr && OccupiedCount > 0);
         GpuPersistentBytes += VoxelBytes;
+
+        // Build world-space power-weighted emissive triangle CDF table for explicit NEE / ReSTIR GI
+        constexpr uint32 MaxEmissiveTriangles = 4096u;
+        TArray<FGPUEmissiveTriangle> EmissiveTris;
+        float TotalEmPower = 0.0f;
+        for (size_t i = 0; i < RTInstanceInfos.size() && EmissiveTris.size() < MaxEmissiveTriangles; ++i)
+        {
+            const auto& Info = RTInstanceInfos[i];
+            const FMatrix& WMat = InstanceWorldMatrices[i];
+            for (uint32 t = 0; t < Info.TriangleCount && EmissiveTris.size() < MaxEmissiveTriangles; ++t)
+            {
+                const uint32 TriIdx = Info.RTFirstTriangle + t;
+                const uint32 MatIdx = RTTriangleMaterials[TriIdx];
+                if (MatIdx >= Materials.size()) continue;
+                const auto& Mat = Materials[MatIdx];
+                const float EmLum = 0.2126f * Mat.EmissiveColor[0] + 0.7152f * Mat.EmissiveColor[1] + 0.0722f * Mat.EmissiveColor[2];
+                if (EmLum <= 1e-3f) continue;
+
+                const uint32 I0 = Info.BaseVertex + RTOpaqueIndices[TriIdx * 3u + 0u];
+                const uint32 I1 = Info.BaseVertex + RTOpaqueIndices[TriIdx * 3u + 1u];
+                const uint32 I2 = Info.BaseVertex + RTOpaqueIndices[TriIdx * 3u + 2u];
+                const auto& V0 = Vertices[I0];
+                const auto& V1 = Vertices[I1];
+                const auto& V2 = Vertices[I2];
+                const FVector WV0 = WMat.TransformPosition(FVector(V0.Position[0], V0.Position[1], V0.Position[2]));
+                const FVector WV1 = WMat.TransformPosition(FVector(V1.Position[0], V1.Position[1], V1.Position[2]));
+                const FVector WV2 = WMat.TransformPosition(FVector(V2.Position[0], V2.Position[1], V2.Position[2]));
+                const float Area = 0.5f * FVector::CrossProduct(WV1 - WV0, WV2 - WV0).Size();
+                if (Area <= 1e-3f) continue;
+
+                const float Power = Area * EmLum;
+                TotalEmPower += Power;
+
+                FGPUEmissiveTriangle E{};
+                E.V0 = { WV0.X, WV0.Y, WV0.Z };
+                E.Area = Area;
+                E.V1 = { WV1.X, WV1.Y, WV1.Z };
+                E.CumulativeCDF = TotalEmPower;
+                E.V2 = { WV2.X, WV2.Y, WV2.Z };
+                E.Power = Power;
+                E.Emissive = { Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2] };
+                E.TotalPower = 0.0f;
+                EmissiveTris.push_back(E);
+            }
+        }
+        EmissiveTriangleBuffer.reset();
+        EmissiveTriangleCount = 0;
+        if (!EmissiveTris.empty() && TotalEmPower > 1e-5f)
+        {
+            const float InvTotal = 1.0f / TotalEmPower;
+            for (auto& E : EmissiveTris)
+            {
+                E.CumulativeCDF *= InvTotal;
+                E.TotalPower = TotalEmPower;
+            }
+            EmissiveTris.back().CumulativeCDF = 1.0f;
+            const uint64 EmBytes = static_cast<uint64>(EmissiveTris.size() * sizeof(FGPUEmissiveTriangle));
+            EmissiveTriangleBuffer = RHI.CreateBuffer(
+                { EmBytes, sizeof(FGPUEmissiveTriangle), EBufferUsageFlags::StorageBuffer, "GPUScene_EmissiveTriangles" },
+                EmissiveTris.data());
+            if (EmissiveTriangleBuffer)
+            {
+                EmissiveTriangleCount = static_cast<uint32>(EmissiveTris.size());
+                GpuPersistentBytes += EmBytes;
+            }
+        }
     }
 
     UNICORN_LOG(LogRDG, Display,
-        "FGPUScene 分模型去重上传完成 | 唯一模型=%u | 唯一Meshlet=%u | 场景实例=%u | 簇实例=%u | 顶点=%zu | 展开索引=%zu | 材质=%zu | TLAS=%s | Voxel=%s | 持久显存=%.2f KB",
+        "FGPUScene 分模型去重上传完成 | 唯一模型=%u | 唯一Meshlet=%u | 场景实例=%u | 簇实例=%u | 顶点=%zu | 展开索引=%zu | 材质=%zu | TLAS=%s | Voxel=%s | 自发光三角=%u | 持久显存=%.2f KB",
         UniqueModelCount, UniqueMeshletCount, InstanceCount, MeshletInstanceCount,
         Vertices.size(), Indices.size(), Materials.size(),
         TLAS ? "YES" : "NO",
         bHasVoxelGridData ? "32x16x32" : "NO",
+        EmissiveTriangleCount,
         static_cast<double>(GpuPersistentBytes) / 1024.0);
 }
 
@@ -472,6 +539,8 @@ void FGPUScene::Shutdown()
     RTInstanceInfoBuffer.reset();
     RTTriangleMaterialBuffer.reset();
     RTIndexBuffer.reset();
+    EmissiveTriangleBuffer.reset();
+    EmissiveTriangleCount = 0;
     VoxelGridBuffer.reset();
     bHasVoxelGridData = false;
     MeshletInstanceBuffer.reset();

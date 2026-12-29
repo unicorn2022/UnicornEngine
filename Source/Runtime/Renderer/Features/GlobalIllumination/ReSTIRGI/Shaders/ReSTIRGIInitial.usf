@@ -111,8 +111,151 @@ float4x4 LoadInstanceWorldMat(RWByteAddressBuffer InstBuf, uint InstIdx)
     );
 }
 
-float3 ShadeRTHit(in FReSTIRViewUniformGPU View, float3 HitPos, float3 HitN, float3 Albedo, float3 Emissive)
+bool SampleEmissiveTriangle(
+    RWByteAddressBuffer EmBuf,
+    uint Count,
+    float U,
+    float2 BaryU,
+    out float3 OutPos,
+    out float3 OutNorm,
+    out float3 OutEmissive,
+    out float OutAreaPdf)
 {
+    if (Count == 0u)
+    {
+        OutPos = 0; OutNorm = float3(0, 0, 1); OutEmissive = 0; OutAreaPdf = 0;
+        return false;
+    }
+
+    uint Lo = 0u;
+    uint Hi = Count - 1u;
+    [loop]
+    for (uint iter = 0u; iter < 16u && Lo < Hi; ++iter)
+    {
+        uint Mid = (Lo + Hi) >> 1u;
+        FGPUEmissiveTriangle MidTri = EmBuf.Load<FGPUEmissiveTriangle>(Mid * 64u);
+        if (U <= MidTri.CumulativeCDF) Hi = Mid;
+        else Lo = Mid + 1u;
+    }
+
+    FGPUEmissiveTriangle Tri = EmBuf.Load<FGPUEmissiveTriangle>(Lo * 64u);
+    float S = sqrt(saturate(BaryU.x));
+    float B0 = 1.0 - S;
+    float B1 = BaryU.y * S;
+    float B2 = 1.0 - B0 - B1;
+
+    OutPos = Tri.V0 * B0 + Tri.V1 * B1 + Tri.V2 * B2;
+    float3 EdgeCross = cross(Tri.V1 - Tri.V0, Tri.V2 - Tri.V0);
+    float Len = length(EdgeCross);
+    OutNorm = (Len > 1e-6) ? (EdgeCross / Len) : float3(0.0, 0.0, -1.0);
+    OutEmissive = Tri.Emissive;
+    OutAreaPdf = Tri.Power / max(Tri.TotalPower * Tri.Area, 1e-6);
+    return (OutAreaPdf > 1e-8);
+}
+
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+bool TraceShadowRay(float3 Origin, float3 Dir, float MaxT)
+{
+    if (MaxT <= 1.0) return true;
+    RayDesc Desc;
+    Desc.Origin    = Origin;
+    Desc.Direction = Dir;
+    Desc.TMin      = 1.0;
+    Desc.TMax      = MaxT;
+
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
+    Q.TraceRayInline(BindlessTLAS, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
+    while (Q.Proceed()) {}
+    return Q.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+float3 EvalEmissiveNEEAtHit(
+    in FReSTIRViewUniformGPU View,
+    float3 HitPos,
+    float3 HitN,
+    float3 Albedo,
+    inout uint Rng)
+{
+    if (View.EmissiveTriBufIdx == 0xFFFFFFFFu || View.EmissiveTriCount == 0u)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    RWByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
+    float3 LPos, LNorm, LEm;
+    float AreaPdf;
+    if (!SampleEmissiveTriangle(EmBuf, View.EmissiveTriCount, Rand01(Rng), float2(Rand01(Rng), Rand01(Rng)), LPos, LNorm, LEm, AreaPdf))
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float3 ToL = LPos - HitPos;
+    float DistSq = dot(ToL, ToL);
+    if (DistSq < 1e-2) return float3(0.0, 0.0, 0.0);
+    float Dist = sqrt(DistSq);
+    float3 Dir = ToL / Dist;
+    float NdotL = dot(HitN, Dir);
+    float CosLight = abs(dot(LNorm, -Dir));
+    if (NdotL <= 1e-4 || CosLight <= 1e-4) return float3(0.0, 0.0, 0.0);
+
+    if (!TraceShadowRay(HitPos + HitN * 1.5, Dir, max(Dist - 2.5, 1.01)))
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float3 Contrib = (Albedo / PI) * LEm * (NdotL * CosLight / max(DistSq * AreaPdf, 1e-4));
+    float Lum = Luminance(Contrib);
+    if (Lum > 24.0) Contrib *= (24.0 / Lum);
+    return Contrib;
+}
+#endif
+
+float3 ShadeRTHit(
+    in FReSTIRViewUniformGPU View,
+    float3 HitPos,
+    float3 HitN,
+    float3 Albedo,
+    float3 Emissive,
+    float4x4 PrevViewProj,
+    float NearZ,
+    uint bHasPrevColor,
+    Texture2D PrevColorTex,
+    Texture2D DepthTex,
+    Texture2D GBBTex,
+    SamplerState LinSamp,
+    SamplerState NearSamp,
+    inout uint Rng)
+{
+    float EmLum = Luminance(Emissive);
+    // For visible non-emissive surfaces, reuse previous frame's full outgoing radiance
+    // (Direct + Multi-Bounce) to propagate infinite bounces cleanly without double counting.
+    if (bHasPrevColor != 0u && EmLum <= 1e-3)
+    {
+        float4 PrevClip = mul(PrevViewProj, float4(HitPos, 1.0));
+        if (PrevClip.w > 1e-4)
+        {
+            float2 PrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+            if (all(PrevUV >= 0.002) && all(PrevUV <= 0.998))
+            {
+                float SceneD = DepthTex.SampleLevel(NearSamp, PrevUV, 0).r;
+                if (SceneD > 1e-6)
+                {
+                    float HitLinZ   = NearZ / max(PrevClip.z / PrevClip.w, 1e-6);
+                    float SceneLinZ = NearZ / max(SceneD, 1e-6);
+                    float3 SceneN   = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, PrevUV, 0).xy);
+                    if (abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.08 && abs(dot(HitN, SceneN)) > 0.65)
+                    {
+                        float3 PrevLo = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb * 0.92;
+                        float PLum = Luminance(PrevLo);
+                        if (PLum > 12.0) PrevLo *= (12.0 / PLum);
+                        return PrevLo;
+                    }
+                }
+            }
+        }
+    }
+
+    // Offscreen / first-frame fallback: direct sun + point lights + 1-ray emissive NEE (2-bounce!)
     float3 SunDir = normalize(View.DirLightDir);
     float3 Radiance = Emissive;
 
@@ -141,6 +284,13 @@ float3 ShadeRTHit(in FReSTIRViewUniformGPU View, float3 HitPos, float3 HitN, flo
             }
         }
     }
+
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+    if (EmLum <= 1e-3)
+    {
+        Radiance += EvalEmissiveNEEAtHit(View, HitPos, HitN, Albedo, Rng);
+    }
+#endif
 
     float Lum = Luminance(Radiance);
     if (Lum > 12.0) Radiance *= (12.0 / Lum);
@@ -219,9 +369,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         View.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu)
     {
         bUsedRT = true;
-        const uint RTCandidates = 4u;
+        const bool bHasEmissive = (View.EmissiveTriBufIdx != 0xFFFFFFFFu && View.EmissiveTriCount > 0u);
+        const uint NumNEE   = bHasEmissive ? 2u : 0u;
+        const uint NumBRDF  = 4u;
+        const uint TotalCand = NumNEE + NumBRDF;
         const float MaxRayT = max(RayRadiusCm * 3.0, 2000.0);
         float3 SunDir = normalize(View.DirLightDir);
+        Texture2D PrevColorTex        = BindlessTextures[NonUniformResourceIndex(PC.PrevColorIdx)];
         RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
         RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
         RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
@@ -230,9 +384,65 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
         SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
 
+        float EmTotalPower = 0.0;
+        if (bHasEmissive)
+        {
+            RWByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
+            EmTotalPower = EmBuf.Load<FGPUEmissiveTriangle>(0u).TotalPower;
+
+            // Strategy 1: Explicit power-weighted emissive triangle NEE with MIS
+            float BaseEmU = Rand01(Rng);
+            for (uint c = 0u; c < NumNEE; ++c)
+            {
+                float EmU = frac(BaseEmU + float(c) / float(NumNEE));
+                float3 LPos, LNorm, LEm;
+                float AreaPdf;
+                M += 1u;
+                if (!SampleEmissiveTriangle(EmBuf, View.EmissiveTriCount, EmU, float2(Rand01(Rng), Rand01(Rng)), LPos, LNorm, LEm, AreaPdf))
+                {
+                    continue;
+                }
+
+                float3 ToL = LPos - WorldPos;
+                float DistSq = dot(ToL, ToL);
+                if (DistSq < 1e-2) continue;
+                float Dist = sqrt(DistSq);
+                float3 Dir = ToL / Dist;
+                float NdotL = dot(N, Dir);
+                float CosLight = abs(dot(LNorm, -Dir));
+                if (NdotL <= 1e-4 || CosLight <= 1e-4) continue;
+
+                if (!TraceShadowRay(WorldPos + N * 1.5, Dir, max(Dist - 2.5, 1.01)))
+                {
+                    continue;
+                }
+
+                float3 HitRad = LEm;
+                float Lum = Luminance(HitRad);
+                if (Lum > 12.0) HitRad *= (12.0 / Lum);
+
+                float p1 = AreaPdf * DistSq / CosLight;
+                float p2 = NdotL / PI;
+                float pMix = (float(NumNEE) * p1 + float(NumBRDF) * p2) / float(TotalCand);
+                float PHat = Luminance(HitRad) * NdotL;
+                float CandidateW = PHat / max(pMix, 1e-5);
+
+                WeightSum += CandidateW;
+                if (CandidateW > 0.0 && Rand01(Rng) * WeightSum <= CandidateW)
+                {
+                    SelPos = LPos;
+                    SelNorm = (dot(LNorm, -Dir) >= 0.0) ? LNorm : -LNorm;
+                    SelRad = HitRad;
+                    SelPHat = PHat;
+                    Valid = 1u;
+                }
+            }
+        }
+
+        // Strategy 2: Stratified cosine hemisphere BRDF rays with MIS + Multi-Bounce
         float BaseU = Rand01(Rng);
         float BaseV = Rand01(Rng);
-        for (uint c = 0u; c < RTCandidates; ++c)
+        for (uint c = 0u; c < NumBRDF; ++c)
         {
             float2 U = float2(
                 frac(BaseU + float(c) * 0.25),
@@ -253,10 +463,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float3 HitPos  = RayOrigin + RayDir * 10000.0;
             float3 HitNorm = -RayDir;
             float3 HitRad  = EvalSkyDome(RayDir, SunDir, View.DirLightColor, View.DirLightIntensity);
+            float HitT     = 10000.0;
+            float EmLumHit = 0.0;
+            float TriArea  = 0.0;
 
             if (Q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
-                float HitT = Q.CommittedRayT();
+                HitT = Q.CommittedRayT();
                 HitPos = RayOrigin + RayDir * HitT;
                 uint InstIdx = Q.CommittedInstanceID();
                 uint PrimIdx = Q.CommittedPrimitiveIndex();
@@ -277,10 +490,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float2 HitUV  = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
                 float4x4 WMat = LoadInstanceWorldMat(InstBuf, InstIdx);
+                float3 WV0 = mul(WMat, float4(V0.Position, 1.0)).xyz;
+                float3 WV1 = mul(WMat, float4(V1.Position, 1.0)).xyz;
+                float3 WV2 = mul(WMat, float4(V2.Position, 1.0)).xyz;
+                TriArea = 0.5 * length(cross(WV1 - WV0, WV2 - WV0));
+
                 HitNorm = normalize(mul((float3x3)WMat, LocalN));
                 if (dot(HitNorm, RayDir) > 0.0) HitNorm = -HitNorm;
 
-                uint MatIdx = TriMatBuf.Load(GlobalTriIdx * 4u);
+                uint MatIdx = TriMatBuf.Load<uint>(GlobalTriIdx * 4u);
                 FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * 64u);
 
                 float3 Albedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
@@ -295,14 +513,26 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 {
                     Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, HitUV, 2.0).rgb;
                 }
+                EmLumHit = Luminance(Emissive);
 
-                HitRad = ShadeRTHit(View, HitPos, HitNorm, Albedo, Emissive);
+                HitRad = ShadeRTHit(
+                    View, HitPos, HitNorm, Albedo, Emissive,
+                    PrevViewProj, NearZ, bHasPrevColor,
+                    PrevColorTex, DepthTex, GBBTex, LinSamp, NearSamp, Rng);
             }
 
             float NdotL = max(dot(N, RayDir), 1e-4);
+            float p2 = NdotL / PI;
+            float p1 = 0.0;
+            if (bHasEmissive && EmLumHit > 1e-3 && TriArea > 1e-3 && EmTotalPower > 1e-5)
+            {
+                float CosLight = max(abs(dot(HitNorm, -RayDir)), 1e-4);
+                float AreaPdf = EmLumHit / EmTotalPower;
+                p1 = AreaPdf * (HitT * HitT) / CosLight;
+            }
+            float pMix = (float(NumNEE) * p1 + float(NumBRDF) * p2) / float(TotalCand);
             float PHat = Luminance(HitRad) * NdotL;
-            float SourcePDF = NdotL / PI;
-            float CandidateW = PHat / max(SourcePDF, 1e-5);
+            float CandidateW = PHat / max(pMix, 1e-5);
 
             WeightSum += CandidateW;
             M += 1u;

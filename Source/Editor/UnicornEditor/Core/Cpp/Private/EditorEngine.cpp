@@ -1098,7 +1098,9 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         ImGuiID RightID = ImGui::DockBuilderSplitNode(MainID, ImGuiDir_Right, 0.23f, nullptr, &MainID);
         ImGuiID BottomRightID = ImGui::DockBuilderSplitNode(BottomID, ImGuiDir_Right, 0.34f, nullptr, &BottomID);
 
+        LeftDockNodeId = LeftID;
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Outliner", "场景大纲").ToString() + "###OutlinerPanel").c_str(), LeftID);
+        ImGui::DockBuilderDockWindow((LOCTEXT("Panel_StageConfig", "阶段配置").ToString() + "###StageConfigPanel").c_str(), LeftID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Viewport", "主视口").ToString() + "###ViewportPanel").c_str(), MainID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Details", "属性检视器").ToString() + "###DetailsPanel").c_str(), RightID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_RenderGraph", "特效图编辑器").ToString() + "###RenderGraphPanel").c_str(), BottomID);
@@ -1177,6 +1179,17 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         }
     }
     RenderGraphEditor.Draw(Pipeline, CachedStageStats, ViewportRTSize, InspectSelection);
+    if (RenderGraphEditor.ConsumeStageClicked())
+    {
+        bRequestFocusStageConfig = true;
+    }
+    if (ActiveWorld)
+    {
+        FString SelectedStage = RenderGraphEditor.GetSelectedStageId();
+        StageConfigPanel.Draw(*ActiveWorld, Pipeline, GPUScene, SelectedStage, LeftDockNodeId, bRequestFocusStageConfig);
+        RenderGraphEditor.SetSelectedStageId(SelectedStage);
+        bRequestFocusStageConfig = false;
+    }
     ProfilerPanel.Draw(CachedStageStats, CachedSceneStats, LastExecutedPasses, LastCulledPasses,
         GetTransientPoolPeakBytes(), VulkanRHI.GetValidationErrorCount(), bRequestFocusProfilerTimeline);
     bRequestFocusProfilerTimeline = false;

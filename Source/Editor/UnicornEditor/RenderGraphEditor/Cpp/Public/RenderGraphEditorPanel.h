@@ -41,6 +41,15 @@ public:
         Zoom = 0.72f;
     }
 
+    const FString& GetSelectedStageId() const { return SelectedStageId; }
+    void SetSelectedStageId(const FString& InStageId) { SelectedStageId = InStageId; }
+    bool ConsumeStageClicked()
+    {
+        const bool b = bStageJustClicked;
+        bStageJustClicked = false;
+        return b;
+    }
+
 private:
     void DrawLiveCompiledDAG(
         FRenderPipeline& Pipeline,
@@ -63,6 +72,8 @@ private:
     ERenderGraphViewMode ViewMode = ERenderGraphViewMode::StageView;
     FString ContextMenuStageId;
     FString DraggingStageId;
+    FString SelectedStageId = "GlobalIllumination";
+    bool bStageJustClicked = false;
     FString StatusToast;
     float StatusToastTimer = 0.0f;
 };

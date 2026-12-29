@@ -28,6 +28,8 @@ public:
                RTTriangleMaterialBuffer != nullptr && RTInstanceInfoBuffer != nullptr;
     }
     bool HasVoxelGrid() const { return VoxelGridBuffer != nullptr && bHasVoxelGridData; }
+    bool HasEmissiveTriangles() const { return EmissiveTriangleBuffer != nullptr && EmissiveTriangleCount > 0; }
+    uint32 GetEmissiveTriangleCount() const { return EmissiveTriangleCount; }
 
     uint32 GetInstanceCount() const { return InstanceCount; }
     uint32 GetUniqueModelCount() const { return UniqueModelCount; }
@@ -46,6 +48,7 @@ public:
     FRHIBufferRef RTIndexBuffer;
     FRHIBufferRef RTTriangleMaterialBuffer;
     FRHIBufferRef RTInstanceInfoBuffer;
+    FRHIBufferRef EmissiveTriangleBuffer;
     TArray<FRHIAccelerationStructureRef> ModelBLASList;
     FRHIAccelerationStructureRef TLAS;
 
@@ -60,6 +63,7 @@ private:
     uint32 UniqueModelCount = 0;
     uint32 UniqueMeshletCount = 0;
     uint32 MeshletInstanceCount = 0;
+    uint32 EmissiveTriangleCount = 0;
     uint64 GpuPersistentBytes = 0;
     TArray<FGPUSceneInstance> CachedInstances;
     TArray<const FPrimitiveSceneProxy*> InstanceProxies;

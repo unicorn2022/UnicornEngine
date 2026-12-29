@@ -90,7 +90,10 @@ private:
     SViewportPanel ViewportPanel;
     SOutlinerPanel OutlinerPanel;
     SDetailsPanel DetailsPanel;
+    SStageConfigPanel StageConfigPanel;
     SProfilerPanel ProfilerPanel;
+    uint32 LeftDockNodeId = 0;
+    bool bRequestFocusStageConfig = false;
     FPinInspectSelection InspectSelection;
     TArray<FStageRuntimeStats> CachedStageStats;
     FSceneGeometryStats CachedSceneStats;

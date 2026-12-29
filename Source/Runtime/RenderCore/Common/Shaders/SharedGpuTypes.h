@@ -316,9 +316,22 @@ struct FReSTIRViewUniformGPU
     UNICORN_UINT GPUSceneRTTriMatBufIdx;   // 312..315
     UNICORN_UINT GPUSceneMaterialBufIdx;   // 316..319
     UNICORN_UINT GPUSceneRTInstInfoBufIdx; // 320..323
-    UNICORN_UINT Pad0;                     // 324..327
-    UNICORN_UINT Pad1;                     // 328..331
+    UNICORN_UINT EmissiveTriBufIdx;        // 324..327
+    UNICORN_UINT EmissiveTriCount;         // 328..331
     UNICORN_UINT Pad2;                     // 332..335
+};
+
+// 64 bytes world-space emissive triangle for explicit NEE / ReSTIR light sampling
+struct FGPUEmissiveTriangle
+{
+    UNICORN_FLOAT3 V0;        //  0..11
+    float Area;               // 12..15
+    UNICORN_FLOAT3 V1;        // 16..27
+    float CumulativeCDF;      // 28..31 (monotone in (0, 1])
+    UNICORN_FLOAT3 V2;        // 32..43
+    float Power;              // 44..47 (Area * Luminance(Emissive))
+    UNICORN_FLOAT3 Emissive;  // 48..59
+    float TotalPower;         // 60..63 (sum of Power over all emissive triangles)
 };
 
 #ifdef __cplusplus
@@ -334,6 +347,7 @@ static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80
 static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
 static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");
 static_assert(sizeof(FReSTIRViewUniformGPU) == 336, "FReSTIRViewUniformGPU must be 336 bytes");
+static_assert(sizeof(FGPUEmissiveTriangle) == 64, "FGPUEmissiveTriangle must be 64 bytes");
 #endif
 
 // ----------------------------------------------------------------------------
@@ -534,6 +548,7 @@ static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80
 static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
 static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");
 static_assert(sizeof(FReSTIRViewUniformGPU) == 336, "FReSTIRViewUniformGPU must be 336 bytes");
+static_assert(sizeof(FGPUEmissiveTriangle) == 64, "FGPUEmissiveTriangle must be 64 bytes");
 static_assert(sizeof(FStaticMeshVertexGPU) == 48, "FStaticMeshVertexGPU must be 48 bytes");
 static_assert(sizeof(FClusterViewUniformGPU) == 256, "FClusterViewUniformGPU must be 256 bytes");
 static_assert(sizeof(FClusterLightGPU) == 48, "FClusterLightGPU must be 48 bytes");

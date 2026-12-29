@@ -86,6 +86,18 @@ public:
     void Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOutSelectedNodeId);
 };
 
+class SStageConfigPanel
+{
+public:
+    void Draw(
+        UWorld& World,
+        FRenderPipeline& Pipeline,
+        const FGPUScene& GPUScene,
+        FString& InOutSelectedStageId,
+        uint32 LeftDockId,
+        bool bRequestFocus);
+};
+
 class SProfilerPanel
 {
 public:
