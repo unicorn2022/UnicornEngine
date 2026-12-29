@@ -530,16 +530,21 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     Capabilities.bBufferDeviceAddress = true;
     Capabilities.bCalibratedTimestamps = false;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     auto VerifyDomains = [](uint32 Count, const VkTimeDomainEXT* Domains) -> bool
     {
-        bool bHasDev = false, bHasQpc = false;
+        bool bHasDev = false, bHasHost = false;
+#ifdef _WIN32
+        const VkTimeDomainEXT TargetHost = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT;
+#else
+        const VkTimeDomainEXT TargetHost = VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT;
+#endif
         for (uint32 i = 0; i < Count; ++i)
         {
             if (Domains[i] == VK_TIME_DOMAIN_DEVICE_EXT) bHasDev = true;
-            if (Domains[i] == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT) bHasQpc = true;
+            if (Domains[i] == TargetHost) bHasHost = true;
         }
-        return bHasDev && bHasQpc;
+        return bHasDev && bHasHost;
     };
 
 #ifdef VK_KHR_calibrated_timestamps
@@ -583,7 +588,7 @@ bool FVulkanDynamicRHI::SampleCalibratedTimestamps(uint64& OutGpuTicks, uint64& 
 {
     OutGpuTicks = 0;
     OutCpuUs = 0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     if (!Capabilities.bCalibratedTimestamps || Device == VK_NULL_HANDLE)
     {
         return false;
@@ -592,7 +597,11 @@ bool FVulkanDynamicRHI::SampleCalibratedTimestamps(uint64& OutGpuTicks, uint64& 
     Infos[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
     Infos[0].timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
     Infos[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+#ifdef _WIN32
     Infos[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT;
+#else
+    Infos[1].timeDomain = VK_TIME_DOMAIN_CLOCK_MONOTONIC_RAW_EXT;
+#endif
     uint64 Timestamps[2]{};
     uint64 MaxDeviation = 0;
     VkResult Res = VK_ERROR_EXTENSION_NOT_PRESENT;

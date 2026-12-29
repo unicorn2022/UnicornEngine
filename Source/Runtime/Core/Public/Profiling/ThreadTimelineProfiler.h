@@ -156,6 +156,7 @@ private:
     std::chrono::steady_clock::time_point EpochTime;
     int64 EpochQpc = 0;
     int64 QpcFreq = 1;
+    uint64 EpochMonotonicRawNs = 0;
     std::atomic<bool> bGpuLaneCalibrated{ false };
     mutable std::mutex Mutex;
     FFrameBucket Buckets[MaxFrames]{};

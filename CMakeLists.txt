@@ -50,6 +50,10 @@ endif()
 # Strict UnicornEngine compiler flags (applied after third-party to avoid /utf-8 vs /source-charset:utf-8 conflict)
 if(MSVC)
     add_compile_options(/utf-8 /W3 /permissive- /Zc:__cplusplus)
+elseif(UNIX AND NOT APPLE)
+    set(CMAKE_BUILD_RPATH "$ORIGIN")
+    set(CMAKE_INSTALL_RPATH "$ORIGIN")
+    add_compile_options(-Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-unknown-pragmas)
 endif()
 
 # Core runtime modules

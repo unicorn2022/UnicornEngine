@@ -1,7 +1,12 @@
 #include "CoreMinimal.h"
 #include "Logging/LogMacros.h"
 
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
 
 DEFINE_LOG_CATEGORY(LogCore);
 DEFINE_LOG_CATEGORY(LogTemp);
@@ -34,6 +39,7 @@ void SetCurrentThreadName(const char* Name)
     // Also set OS thread name for debugger / Tracy / profiling clarity
     if (Name)
     {
+#ifdef _WIN32
         const int WideLen = MultiByteToWideChar(CP_UTF8, 0, Name, -1, nullptr, 0);
         if (WideLen > 0)
         {
@@ -41,6 +47,11 @@ void SetCurrentThreadName(const char* Name)
             MultiByteToWideChar(CP_UTF8, 0, Name, -1, WideName.data(), WideLen);
             SetThreadDescription(GetCurrentThread(), WideName.c_str());
         }
+#elif defined(__linux__)
+        char ShortName[16]{};
+        std::strncpy(ShortName, Name, sizeof(ShortName) - 1);
+        pthread_setname_np(pthread_self(), ShortName);
+#endif
     }
 }
 
@@ -112,11 +123,13 @@ namespace
 {
     void EnsureConsoleUtf8()
     {
+#ifdef _WIN32
         static std::once_flag Once;
         std::call_once(Once, []() {
             SetConsoleOutputCP(CP_UTF8);
             SetConsoleCP(CP_UTF8);
         });
+#endif
     }
 }
 
@@ -145,7 +158,11 @@ void FLogSystem::LogMessage(const FLogCategoryBase& Category, ELogVerbosity Verb
     const auto TimeT = std::chrono::system_clock::to_time_t(Now);
     const auto Ms = std::chrono::duration_cast<std::chrono::milliseconds>(Now.time_since_epoch()) % 1000;
     std::tm LocalTm{};
+#ifdef _WIN32
     localtime_s(&LocalTm, &TimeT);
+#else
+    localtime_r(&TimeT, &LocalTm);
+#endif
 
     char FullLine[2304];
     const int LineLen = std::snprintf(FullLine, sizeof(FullLine),
@@ -157,6 +174,7 @@ void FLogSystem::LogMessage(const FLogCategoryBase& Category, ELogVerbosity Verb
     {
         const size_t SafeLen = std::min(static_cast<size_t>(LineLen), sizeof(FullLine) - 1);
         const bool bIsError = (Verbosity >= ELogVerbosity::Error);
+#ifdef _WIN32
         HANDLE ConsoleHandle = GetStdHandle(bIsError ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
         DWORD ConsoleMode = 0;
 
@@ -180,6 +198,31 @@ void FLogSystem::LogMessage(const FLogCategoryBase& Category, ELogVerbosity Verb
             std::fwrite(FullLine, 1, SafeLen, Out);
             std::fflush(Out);
         }
+#else
+        FILE* Out = bIsError ? stderr : stdout;
+        std::lock_guard Lock(GLogMutex);
+        if (isatty(fileno(Out)))
+        {
+            const char* Color = "";
+            if (Verbosity == ELogVerbosity::Warning) Color = "\033[33m";
+            else if (Verbosity >= ELogVerbosity::Error) Color = "\033[31m";
+            if (Color[0] != '\0')
+            {
+                std::fputs(Color, Out);
+                std::fwrite(FullLine, 1, SafeLen, Out);
+                std::fputs("\033[0m", Out);
+            }
+            else
+            {
+                std::fwrite(FullLine, 1, SafeLen, Out);
+            }
+        }
+        else
+        {
+            std::fwrite(FullLine, 1, SafeLen, Out);
+        }
+        std::fflush(Out);
+#endif
     }
 
     if (Verbosity == ELogVerbosity::Fatal)

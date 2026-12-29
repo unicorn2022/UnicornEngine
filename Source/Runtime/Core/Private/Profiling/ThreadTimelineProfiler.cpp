@@ -8,6 +8,8 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <time.h>
 #endif
 
 namespace
@@ -33,6 +35,12 @@ FThreadTimelineProfiler::FThreadTimelineProfiler()
     QueryPerformanceCounter(&Now);
     QpcFreq = (Freq.QuadPart > 0) ? Freq.QuadPart : 1;
     EpochQpc = Now.QuadPart;
+#elif defined(__linux__)
+    struct timespec Ts{};
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &Ts) == 0)
+    {
+        EpochMonotonicRawNs = static_cast<uint64>(Ts.tv_sec) * 1000000000ULL + static_cast<uint64>(Ts.tv_nsec);
+    }
 #endif
 }
 
@@ -48,6 +56,9 @@ uint64 FThreadTimelineProfiler::QpcToUs(uint64 QpcTicks) const
     const int64 Delta = static_cast<int64>(QpcTicks) - EpochQpc;
     if (Delta <= 0) return 0;
     return static_cast<uint64>((static_cast<long double>(Delta) * 1000000.0L) / static_cast<long double>(QpcFreq));
+#elif defined(__linux__)
+    if (QpcTicks <= EpochMonotonicRawNs) return 0;
+    return (QpcTicks - EpochMonotonicRawNs) / 1000ULL;
 #else
     (void)QpcTicks;
     return NowUs();
@@ -60,6 +71,16 @@ uint64 FThreadTimelineProfiler::NowUs() const
     LARGE_INTEGER Now{};
     QueryPerformanceCounter(&Now);
     return QpcToUs(static_cast<uint64>(Now.QuadPart));
+#elif defined(__linux__)
+    struct timespec Ts{};
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &Ts) == 0)
+    {
+        const uint64 RawNs = static_cast<uint64>(Ts.tv_sec) * 1000000000ULL + static_cast<uint64>(Ts.tv_nsec);
+        return QpcToUs(RawNs);
+    }
+    const auto Now = std::chrono::steady_clock::now();
+    return static_cast<uint64>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Now - EpochTime).count());
 #else
     const auto Now = std::chrono::steady_clock::now();
     return static_cast<uint64>(

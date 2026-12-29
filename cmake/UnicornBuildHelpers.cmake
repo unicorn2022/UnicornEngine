@@ -1,6 +1,7 @@
 include_guard(GLOBAL)
 
 function(unicorn_setup_vulkan_sdk)
+    if(WIN32)
     if(UNICORN_VULKAN_SDK AND EXISTS "${UNICORN_VULKAN_SDK}/Include/vulkan/vulkan.h")
         file(TO_CMAKE_PATH "${UNICORN_VULKAN_SDK}" UNICORN_VULKAN_SDK)
     elseif(DEFINED ENV{VULKAN_SDK} AND EXISTS "$ENV{VULKAN_SDK}/Include/vulkan/vulkan.h")
@@ -79,6 +80,100 @@ function(unicorn_setup_vulkan_sdk)
         INTERFACE_INCLUDE_DIRECTORIES "${UNICORN_VULKAN_SDK}/Include"
         INTERFACE_LINK_LIBRARIES "${UNICORN_VULKAN_SDK}/Lib/spirv-cross-core.lib;${UNICORN_VULKAN_SDK}/Lib/spirv-cross-glsl.lib"
     )
+    else()
+    # Linux / UNIX Vulkan SDK & system dependency discovery
+    find_package(Threads REQUIRED)
+    set(_VK_SEARCH_ROOTS "")
+    if(UNICORN_VULKAN_SDK)
+        list(APPEND _VK_SEARCH_ROOTS "${UNICORN_VULKAN_SDK}")
+    endif()
+    if(DEFINED ENV{VULKAN_SDK} AND NOT "$ENV{VULKAN_SDK}" STREQUAL "")
+        list(APPEND _VK_SEARCH_ROOTS "$ENV{VULKAN_SDK}")
+    endif()
+    list(APPEND _VK_SEARCH_ROOTS "/usr" "/usr/local")
+
+    find_path(UNICORN_VULKAN_INCLUDE_DIR
+        NAMES vulkan/vulkan.h
+        HINTS ${_VK_SEARCH_ROOTS}
+        PATH_SUFFIXES include Include
+    )
+    if(NOT UNICORN_VULKAN_INCLUDE_DIR)
+        message(FATAL_ERROR "未找到 vulkan/vulkan.h，请安装 libvulkan-dev 或设置 VULKAN_SDK 环境变量。")
+    endif()
+
+    find_path(UNICORN_VOLK_INCLUDE_DIR
+        NAMES volk.h
+        HINTS ${_VK_SEARCH_ROOTS} "${UNICORN_VULKAN_INCLUDE_DIR}"
+        PATH_SUFFIXES volk Volk include/volk include/Volk include
+    )
+    find_path(UNICORN_VMA_INCLUDE_DIR
+        NAMES vk_mem_alloc.h
+        HINTS ${_VK_SEARCH_ROOTS} "${UNICORN_VULKAN_INCLUDE_DIR}"
+        PATH_SUFFIXES vma include/vma include
+    )
+    find_path(UNICORN_GLM_INCLUDE_DIR
+        NAMES glm/glm.hpp
+        HINTS ${_VK_SEARCH_ROOTS} "${UNICORN_VULKAN_INCLUDE_DIR}"
+        PATH_SUFFIXES include
+    )
+
+    set(_VK_INCLUDES "${UNICORN_VULKAN_INCLUDE_DIR}")
+    foreach(_DIR "${UNICORN_VOLK_INCLUDE_DIR}" "${UNICORN_VMA_INCLUDE_DIR}" "${UNICORN_GLM_INCLUDE_DIR}")
+        if(_DIR)
+            list(APPEND _VK_INCLUDES "${_DIR}")
+        endif()
+    endforeach()
+    list(REMOVE_DUPLICATES _VK_INCLUDES)
+
+    add_library(Unicorn_VulkanSDK INTERFACE)
+    add_library(Unicorn::VulkanSDK ALIAS Unicorn_VulkanSDK)
+    target_include_directories(Unicorn_VulkanSDK INTERFACE ${_VK_INCLUDES})
+    target_compile_definitions(Unicorn_VulkanSDK INTERFACE
+        VK_NO_PROTOTYPES
+        GLM_FORCE_RADIANS
+        GLM_FORCE_DEPTH_ZERO_TO_ONE
+        GLM_ENABLE_EXPERIMENTAL
+    )
+    target_link_libraries(Unicorn_VulkanSDK INTERFACE Threads::Threads ${CMAKE_DL_LIBS})
+
+    # SDL2 target (system or SDK package)
+    find_package(SDL2 REQUIRED)
+    add_library(Unicorn_SDL2 INTERFACE)
+    add_library(Unicorn::SDL2 ALIAS Unicorn_SDL2)
+    target_compile_definitions(Unicorn_SDL2 INTERFACE "SDL_MAIN_HANDLED")
+    if(TARGET SDL2::SDL2)
+        target_link_libraries(Unicorn_SDL2 INTERFACE SDL2::SDL2)
+    else()
+        target_include_directories(Unicorn_SDL2 INTERFACE ${SDL2_INCLUDE_DIRS})
+        target_link_libraries(Unicorn_SDL2 INTERFACE ${SDL2_LIBRARIES})
+    endif()
+
+    # DXC on Linux is invoked cleanly via CLI (virtual-include expansion avoids COM ABI mismatch)
+    add_library(Unicorn_DXC INTERFACE)
+    add_library(Unicorn::DXC ALIAS Unicorn_DXC)
+
+    # SPIRV-Cross reflection target
+    find_path(UNICORN_SPIRV_CROSS_INCLUDE_DIR
+        NAMES spirv_cross/spirv_reflect.hpp
+        HINTS ${_VK_SEARCH_ROOTS}
+        PATH_SUFFIXES include
+    )
+    find_library(UNICORN_SPIRV_CROSS_REFLECT_LIB NAMES spirv-cross-reflect HINTS ${_VK_SEARCH_ROOTS} PATH_SUFFIXES lib lib64)
+    find_library(UNICORN_SPIRV_CROSS_CORE_LIB    NAMES spirv-cross-core    HINTS ${_VK_SEARCH_ROOTS} PATH_SUFFIXES lib lib64)
+    find_library(UNICORN_SPIRV_CROSS_GLSL_LIB    NAMES spirv-cross-glsl    HINTS ${_VK_SEARCH_ROOTS} PATH_SUFFIXES lib lib64)
+    if(NOT UNICORN_SPIRV_CROSS_INCLUDE_DIR OR NOT UNICORN_SPIRV_CROSS_REFLECT_LIB OR NOT UNICORN_SPIRV_CROSS_CORE_LIB OR NOT UNICORN_SPIRV_CROSS_GLSL_LIB)
+        message(FATAL_ERROR "未找到 SPIRV-Cross 头文件或库，请安装 libspirv-cross-c-shared-dev / spirv-cross 或设置 VULKAN_SDK。")
+    endif()
+    add_library(Unicorn_SpirvCross INTERFACE)
+    add_library(Unicorn::SpirvCross ALIAS Unicorn_SpirvCross)
+    target_include_directories(Unicorn_SpirvCross INTERFACE "${UNICORN_SPIRV_CROSS_INCLUDE_DIR}")
+    target_link_libraries(Unicorn_SpirvCross INTERFACE
+        "${UNICORN_SPIRV_CROSS_REFLECT_LIB}"
+        "${UNICORN_SPIRV_CROSS_CORE_LIB}"
+        "${UNICORN_SPIRV_CROSS_GLSL_LIB}"
+    )
+    message(STATUS "[UnicornEngine] Linux Vulkan Include: ${UNICORN_VULKAN_INCLUDE_DIR}")
+    endif()
 endfunction()
 
 # Automatically discover module sources in either flat Public/Private layout
@@ -141,13 +236,15 @@ function(unicorn_add_module TARGET_NAME MODULE_DIR)
 endfunction()
 
 function(unicorn_copy_runtime_dlls TARGET_NAME)
-    add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${UNICORN_VULKAN_SDK}/Bin/SDL2.dll"
-            "$<TARGET_FILE_DIR:${TARGET_NAME}>"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${UNICORN_VULKAN_SDK}/Bin/dxcompiler.dll"
-            "$<TARGET_FILE_DIR:${TARGET_NAME}>"
-        COMMENT "正在拷贝 SDL2.dll 与 dxcompiler.dll 至输出目录..."
-    )
+    if(WIN32)
+        add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${UNICORN_VULKAN_SDK}/Bin/SDL2.dll"
+                "$<TARGET_FILE_DIR:${TARGET_NAME}>"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${UNICORN_VULKAN_SDK}/Bin/dxcompiler.dll"
+                "$<TARGET_FILE_DIR:${TARGET_NAME}>"
+            COMMENT "正在拷贝 SDL2.dll 与 dxcompiler.dll 至输出目录..."
+        )
+    endif()
 endfunction()

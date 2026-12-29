@@ -15,6 +15,11 @@
 #define NOMINMAX
 #endif
 #include <Windows.h>
+#elif defined(__linux__) || defined(__unix__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace
@@ -100,6 +105,24 @@ namespace
                 }
                 Close();
             }
+#elif defined(__linux__) || defined(__unix__)
+            PosixFd = ::open(FilePath.c_str(), O_RDONLY);
+            if (PosixFd >= 0)
+            {
+                struct stat St{};
+                if (::fstat(PosixFd, &St) == 0 && St.st_size > 0)
+                {
+                    FileSize = static_cast<uint64>(St.st_size);
+                    void* Ptr = ::mmap(nullptr, static_cast<size_t>(FileSize), PROT_READ, MAP_PRIVATE, PosixFd, 0);
+                    if (Ptr != MAP_FAILED)
+                    {
+                        ::madvise(Ptr, static_cast<size_t>(FileSize), MADV_SEQUENTIAL);
+                        MappedPtr = static_cast<const char*>(Ptr);
+                        return true;
+                    }
+                }
+                Close();
+            }
 #endif
             // Fallback: read entire file into memory buffer
             std::ifstream In(std::filesystem::path(FilePath), std::ios::binary | std::ios::ate);
@@ -136,6 +159,16 @@ namespace
                 CloseHandle(hFile);
                 hFile = INVALID_HANDLE_VALUE;
             }
+#elif defined(__linux__) || defined(__unix__)
+            if (MappedPtr && FallbackBuf.empty() && FileSize > 0)
+            {
+                ::munmap(const_cast<char*>(MappedPtr), static_cast<size_t>(FileSize));
+            }
+            if (PosixFd >= 0)
+            {
+                ::close(PosixFd);
+                PosixFd = -1;
+            }
 #endif
             MappedPtr = nullptr;
             FileSize = 0;
@@ -150,6 +183,8 @@ namespace
 #ifdef _WIN32
         HANDLE hFile = INVALID_HANDLE_VALUE;
         HANDLE hMapping = nullptr;
+#elif defined(__linux__) || defined(__unix__)
+        int PosixFd = -1;
 #endif
         const char* MappedPtr = nullptr;
         uint64 FileSize = 0;

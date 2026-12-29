@@ -16,6 +16,9 @@
 #include <windows.h>
 #include <commdlg.h>
 #pragma comment(lib, "Comdlg32.lib")
+#else
+#include <cstdio>
+#include <unistd.h>
 #endif
 
 namespace
@@ -94,6 +97,29 @@ namespace
         }
         return bOk;
     }
+#else
+    bool RunZenityFileDialog(const FString& Cmd, FString& OutPath)
+    {
+        FILE* Pipe = ::popen(Cmd.c_str(), "r");
+        if (!Pipe) return false;
+        char Buf[4096]{};
+        FString Result;
+        while (std::fgets(Buf, sizeof(Buf), Pipe))
+        {
+            Result += Buf;
+        }
+        const int Rc = ::pclose(Pipe);
+        while (!Result.empty() && (Result.back() == '\n' || Result.back() == '\r'))
+        {
+            Result.pop_back();
+        }
+        if (Rc == 0 && !Result.empty())
+        {
+            OutPath = std::filesystem::path(Result).generic_string();
+            return true;
+        }
+        return false;
+    }
 #endif
 
     struct FImDrawDataSnapshot
@@ -169,6 +195,12 @@ namespace
                 FillConsoleOutputAttribute(HOut, Csbi.wAttributes, CellCount, Home, &Written);
                 SetConsoleCursorPosition(HOut, Home);
             }
+        }
+#else
+        if (isatty(STDOUT_FILENO))
+        {
+            std::fputs("\033[2J\033[H", stdout);
+            std::fflush(stdout);
         }
 #endif
     }
@@ -301,10 +333,17 @@ bool UEditorEngine::InitImGui()
     // Load Simplified Chinese font at native physical pixel size with priority fallback
     const float FontPx = std::round(16.0f * DpiScale);
     const char* FontCandidates[] = {
+#ifdef _WIN32
         "C:/Windows/Fonts/NotoSansSC-VF.ttf",
         "C:/Windows/Fonts/Noto Sans SC (TrueType).otf",
         "C:/Windows/Fonts/msyh.ttc",
         "C:/Windows/Fonts/simhei.ttf"
+#else
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+#endif
     };
     bool bLoadedChinese = false;
     for (const char* FontPath : FontCandidates)
@@ -540,6 +579,10 @@ void UEditorEngine::EnterPIE()
     FString CmdArgs = "\"" + WideToUtf8(GameExePath.wstring()) + "\" --scene \"" + PIESnapshotPath + "\" --pie --width 1280 --height 720";
 
     const auto& GA = Pipeline.GetGraphAsset();
+    if (GA.GetPipelineMode() == ERenderPipelineMode::RayTracing)
+    {
+        CmdArgs += " --pipeline pathtrace";
+    }
     const FString Vis = GA.GetStageImpl("Visibility");
     if (Vis == "ForwardVisibilityPass") CmdArgs += " --visibility forward";
     else if (Vis == "GPUDrivenVisibilityPass") CmdArgs += " --visibility gpudriven";
@@ -970,6 +1013,17 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         {
             OpenSceneFile(Chosen);
         }
+#else
+        FString Chosen;
+        const FString InitDir = (ActiveWorld && !ActiveWorld->SceneDirectory.empty()) ? ActiveWorld->SceneDirectory : FPaths::ScenesDir();
+        if (RunZenityFileDialog("zenity --file-selection --title=\"Open Scene\" --filename=\"" + InitDir + "/\" --file-filter=\"*.uscene\" 2>/dev/null", Chosen))
+        {
+            OpenSceneFile(Chosen);
+        }
+        else
+        {
+            ShowSceneToast("Linux 文件选择器不可用（请安装 zenity 或通过 --scene 启动）");
+        }
 #endif
     };
     auto TriggerImportModel = [&]()
@@ -979,6 +1033,16 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         if (ShowOpenFileDialog(L"3D 模型 (*.gltf;*.glb;*.fbx;*.obj;*.dae)\0*.gltf;*.glb;*.fbx;*.obj;*.dae\0所有文件 (*.*)\0*.*\0\0", FPaths::ScenesDir(), Chosen))
         {
             ImportModelAsNewScene(Chosen);
+        }
+#else
+        FString Chosen;
+        if (RunZenityFileDialog("zenity --file-selection --title=\"Import Model\" --filename=\"" + FPaths::ScenesDir() + "/\" --file-filter=\"*.gltf *.glb *.fbx *.obj *.dae\" 2>/dev/null", Chosen))
+        {
+            ImportModelAsNewScene(Chosen);
+        }
+        else
+        {
+            ShowSceneToast("Linux 文件选择器不可用（请安装 zenity 或通过 --model 启动）");
         }
 #endif
     };
@@ -993,6 +1057,20 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         if (ShowSaveFileDialog(L"Unicorn 场景 (*.uscene)\0*.uscene\0\0", L"uscene", InitDir, DefName, Chosen))
         {
             SaveCurrentScene(Chosen);
+        }
+#else
+        FString Chosen;
+        const FString InitDir = (ActiveWorld && !ActiveWorld->SceneDirectory.empty()) ? ActiveWorld->SceneDirectory : FPaths::ScenesDir();
+        const FString DefName = (ActiveWorld && !ActiveWorld->SceneFilePath.empty())
+            ? std::filesystem::path(ActiveWorld->SceneFilePath).filename().string()
+            : "NewScene.uscene";
+        if (RunZenityFileDialog("zenity --file-selection --save --confirm-overwrite --title=\"Save Scene\" --filename=\"" + InitDir + "/" + DefName + "\" 2>/dev/null", Chosen))
+        {
+            SaveCurrentScene(Chosen);
+        }
+        else
+        {
+            ShowSceneToast("Linux 文件选择器不可用（请安装 zenity）");
         }
 #endif
     };

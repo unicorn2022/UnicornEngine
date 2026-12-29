@@ -8,6 +8,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#elif defined(__linux__)
+#include <limits.h>
+#include <unistd.h>
 #endif
 
 // Centralized UE-style path helpers. Supports both dev workspace (UNICORN_SOURCE_DIR)
@@ -21,6 +24,14 @@ struct FPaths
         const DWORD Len = GetModuleFileNameA(nullptr, Buf, static_cast<DWORD>(sizeof(Buf)));
         if (Len > 0)
         {
+            return std::filesystem::path(Buf).parent_path().generic_string();
+        }
+#elif defined(__linux__)
+        char Buf[PATH_MAX]{};
+        const ssize_t Len = readlink("/proc/self/exe", Buf, sizeof(Buf) - 1);
+        if (Len > 0)
+        {
+            Buf[Len] = '\0';
             return std::filesystem::path(Buf).parent_path().generic_string();
         }
 #endif

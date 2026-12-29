@@ -557,6 +557,79 @@ namespace
         ComPtr<IDxcCompiler3> Compiler;
     };
 #else
+    FString ExpandVirtualIncludesForCli(
+        const FString& PhysicalPath,
+        FShaderCompilerManager* Manager,
+        std::unordered_set<FString>& Visited,
+        TArray<FString>& OutTrackedPaths)
+    {
+        std::error_code Ec;
+        const FString Canon = std::filesystem::weakly_canonical(ToFsPath(PhysicalPath), Ec).generic_string();
+        const FString Key = Ec ? PhysicalPath : Canon;
+        if (!Visited.insert(Key).second)
+        {
+            return {};
+        }
+        const FString Content = ReadTextFileUtf8(PhysicalPath);
+        if (Content.empty())
+        {
+            return {};
+        }
+        std::istringstream In(Content);
+        std::ostringstream Out;
+        Out << "#line 1 \"" << PhysicalPath << "\"\n";
+        FString Line;
+        size_t LineNo = 1;
+        while (std::getline(In, Line))
+        {
+            ++LineNo;
+            if (!Line.empty() && Line.back() == '\r') Line.pop_back();
+            const size_t IncPos = Line.find("#include");
+            if (IncPos != FString::npos)
+            {
+                const size_t Q1 = Line.find('"', IncPos);
+                const size_t Q2 = (Q1 != FString::npos) ? Line.find('"', Q1 + 1) : FString::npos;
+                if (Q1 != FString::npos && Q2 != FString::npos && Q2 > Q1 + 1)
+                {
+                    const FString IncPath = Line.substr(Q1 + 1, Q2 - Q1 - 1);
+                    if (!IncPath.empty() && IncPath[0] == '/')
+                    {
+                        FString Resolved;
+                        if (Manager && Manager->ResolveVirtualPath(IncPath, Resolved))
+                        {
+                            OutTrackedPaths.push_back(Resolved);
+                            Out << ExpandVirtualIncludesForCli(Resolved, Manager, Visited, OutTrackedPaths) << "\n";
+                            Out << "#line " << LineNo << " \"" << PhysicalPath << "\"\n";
+                            continue;
+                        }
+                    }
+                }
+            }
+            Out << Line << "\n";
+        }
+        return Out.str();
+    }
+
+    FString FindPosixShaderTool(const char* ToolName, const char* ExtraSdkEnv = nullptr)
+    {
+        const char* EnvVulkan = std::getenv("VULKAN_SDK");
+        if (EnvVulkan)
+        {
+            const FString Cand = FString(EnvVulkan) + "/bin/" + ToolName;
+            if (std::filesystem::exists(ToFsPath(Cand))) return Cand;
+        }
+        if (ExtraSdkEnv)
+        {
+            const char* EnvExtra = std::getenv(ExtraSdkEnv);
+            if (EnvExtra)
+            {
+                const FString Cand = FString(EnvExtra) + "/bin/" + ToolName;
+                if (std::filesystem::exists(ToFsPath(Cand))) return Cand;
+            }
+        }
+        return ToolName; // fallback to PATH
+    }
+
     class FDxcShaderCompiler final : public IShaderCompiler
     {
     public:
@@ -573,12 +646,26 @@ namespace
             const uint64 Hash = HashString64(PhysicalPath + "|" + Request.EntryPoint);
             const uint64 TidHash = static_cast<uint64>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
             const uint64 Seq = TempSeq.fetch_add(1, std::memory_order_relaxed);
-            char NameBuf[128]{};
-            std::snprintf(NameBuf, sizeof(NameBuf), "unicorn_dxc_%016llx_%016llx_%llu.spv",
+            char BaseBuf[128]{};
+            std::snprintf(BaseBuf, sizeof(BaseBuf), "unicorn_dxc_%016llx_%016llx_%llu",
                 static_cast<unsigned long long>(Hash), static_cast<unsigned long long>(TidHash), static_cast<unsigned long long>(Seq));
-            const std::filesystem::path TempSpv = std::filesystem::temp_directory_path() / NameBuf;
+            const std::filesystem::path TempSrc = std::filesystem::temp_directory_path() / (FString(BaseBuf) + ".hlsl");
+            const std::filesystem::path TempSpv = std::filesystem::temp_directory_path() / (FString(BaseBuf) + ".spv");
 
-            FString Cmd = "dxc \"" + PhysicalPath + "\" -E " + Request.EntryPoint
+            std::unordered_set<FString> Visited;
+            const FString Expanded = ExpandVirtualIncludesForCli(PhysicalPath, Manager, Visited, Out.IncludedPhysicalPaths);
+            if (Expanded.empty())
+            {
+                Out.ErrorMessage = "无法读取或展开 Shader 文件: " + PhysicalPath;
+                return Out;
+            }
+            {
+                std::ofstream SrcOut(TempSrc, std::ios::binary);
+                SrcOut.write(Expanded.data(), static_cast<std::streamsize>(Expanded.size()));
+            }
+
+            const FString DxcExe = FindPosixShaderTool("dxc");
+            FString Cmd = "\"" + DxcExe + "\" \"" + TempSrc.string() + "\" -E " + Request.EntryPoint
                         + " -T " + ToDxcTargetProfileUtf8(Request.Frequency)
                         + " -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -O3";
             for (const auto& Dir : Manager->GetAllPhysicalShaderDirs())
@@ -592,9 +679,10 @@ namespace
             Cmd += " -Fo \"" + TempSpv.string() + "\"";
 
             const int Ret = std::system(Cmd.c_str());
+            std::error_code Ec;
+            std::filesystem::remove(TempSrc, Ec);
             if (Ret != 0 || !std::filesystem::exists(TempSpv))
             {
-                std::error_code Ec;
                 std::filesystem::remove(TempSpv, Ec);
                 Out.ErrorMessage = "POSIX dxc CLI 编译失败: " + PhysicalPath;
                 return Out;
@@ -606,7 +694,6 @@ namespace
             Out.SpirvBytes.resize(Size);
             File.read(reinterpret_cast<char*>(Out.SpirvBytes.data()), Size);
             File.close();
-            std::error_code Ec;
             std::filesystem::remove(TempSpv, Ec);
             Out.bSuccess = !Out.SpirvBytes.empty();
             return Out;
@@ -634,9 +721,6 @@ namespace
 
 #ifdef _WIN32
             const char* SlangName = "slangc.exe";
-#else
-            const char* SlangName = "slangc";
-#endif
             FString SlangExe;
             const char* EnvVulkan = std::getenv("VULKAN_SDK");
             if (EnvVulkan)
@@ -658,6 +742,9 @@ namespace
                 Out.ErrorMessage = "当前环境未检测到 slangc（Vulkan SDK 1.3.296+ 自带 Slang，或可设置 SLANG_SDK 环境变量）。";
                 return Out;
             }
+#else
+            const FString SlangExe = FindPosixShaderTool("slangc", "SLANG_SDK");
+#endif
 
             static std::atomic<uint64> TempSeq{ 0 };
             const uint64 Hash = HashString64(PhysicalPath + "|" + Request.EntryPoint);
