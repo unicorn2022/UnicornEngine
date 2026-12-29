@@ -134,7 +134,8 @@ public:
         FRDGTextureHandle OutputTarget,
         EPinInspectMode InspectMode = EPinInspectMode::RawPassthrough,
         const FString& InspectPinName = "",
-        uint64 FrameIndex = 0);
+        uint64 FrameIndex = 0,
+        const TMap<FString, FString>* InStageImplsSnapshot = nullptr);
 
     void BuildFrameForViewport(
         const FString& ViewportId,
@@ -145,7 +146,8 @@ public:
         FRDGTextureHandle OutputTarget,
         EPinInspectMode InspectMode = EPinInspectMode::RawPassthrough,
         const FString& InspectPinName = "",
-        uint64 FrameIndex = 0);
+        uint64 FrameIndex = 0,
+        const TMap<FString, FString>* InStageImplsSnapshot = nullptr);
 
     void SetLatestCompiledGraph(FRDGCompiledGraphSnapshot Snapshot);
     FRDGCompiledGraphSnapshot GetLatestCompiledGraph() const;

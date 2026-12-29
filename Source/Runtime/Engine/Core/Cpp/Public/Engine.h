@@ -34,6 +34,7 @@ struct FEngineInitParams
     bool bCameraSweep = false;
     bool bPlaySequence = false;
     bool bPIEMode = false;
+    bool bStressHotSwitch = false;
     uint32 PointShadowCount = 0;
 };
 

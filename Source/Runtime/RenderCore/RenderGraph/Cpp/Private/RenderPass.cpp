@@ -85,6 +85,48 @@ FString FRenderGraphAsset::GetStageImpl(const FString& StageId, const FString& F
     return Fallback;
 }
 
+bool FRenderGraphAsset::HasStage(const FString& StageId) const
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    return Stages.find(StageId) != Stages.end();
+}
+
+bool FRenderGraphAsset::GetStagePos(const FString& StageId, float& OutX, float& OutY) const
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    auto It = Stages.find(StageId);
+    if (It == Stages.end()) return false;
+    OutX = It->second.PosX;
+    OutY = It->second.PosY;
+    return true;
+}
+
+void FRenderGraphAsset::SetStagePos(const FString& StageId, float PosX, float PosY)
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    auto It = Stages.find(StageId);
+    if (It != Stages.end())
+    {
+        It->second.PosX = PosX;
+        It->second.PosY = PosY;
+    }
+}
+
+void FRenderGraphAsset::EnsureStageEntry(const FString& StageId, const FString& ImplTypeName, float PosX, float PosY)
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    if (Stages.find(StageId) == Stages.end())
+    {
+        Stages[StageId] = { ImplTypeName, PosX, PosY };
+    }
+}
+
+TMap<FString, FStageConfigEntry> FRenderGraphAsset::SnapshotStages() const
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    return Stages;
+}
+
 TMap<FString, FString> FRenderGraphAsset::SnapshotStageImpls() const
 {
     std::lock_guard<std::mutex> Lock(StagesMutex);

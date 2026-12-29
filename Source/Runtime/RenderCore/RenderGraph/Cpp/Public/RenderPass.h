@@ -126,7 +126,6 @@ class FRenderGraphAsset
 public:
     uint32 GraphVersion = 1;
     FString Name = "Default";
-    TMap<FString, FStageConfigEntry> Stages;
 
     bool LoadFromFile(const FString& FilePath);
     bool SaveToFile(const FString& FilePath) const;
@@ -134,8 +133,14 @@ public:
     void ResetStages(TMap<FString, FStageConfigEntry> NewStages);
     void SetStageImpl(const FString& StageId, const FString& ImplTypeName);
     FString GetStageImpl(const FString& StageId, const FString& Fallback = "NullRenderPass") const;
+    bool HasStage(const FString& StageId) const;
+    bool GetStagePos(const FString& StageId, float& OutX, float& OutY) const;
+    void SetStagePos(const FString& StageId, float PosX, float PosY);
+    void EnsureStageEntry(const FString& StageId, const FString& ImplTypeName, float PosX, float PosY);
+    TMap<FString, FStageConfigEntry> SnapshotStages() const;
     TMap<FString, FString> SnapshotStageImpls() const;
 
 private:
     mutable std::mutex StagesMutex;
+    TMap<FString, FStageConfigEntry> Stages;
 };

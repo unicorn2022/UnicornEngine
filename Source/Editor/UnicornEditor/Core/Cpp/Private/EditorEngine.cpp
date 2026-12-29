@@ -1416,10 +1416,12 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
     }
 
     FScene FrameScene;
+    TMap<FString, FString> FrameStageImpls;
     {
         UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::SceneSync, "快照场景");
         FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
         FrameScene.SceneBounds = ActiveWorld->SceneBounds;
+        FrameStageImpls = Pipeline.GetGraphAsset().SnapshotStageImpls();
     }
     const FRHITextureRef FrameViewportRT = ViewportRT;
     const ERHIAccess PrevVPAccess = bViewportRTInitialized ? ERHIAccess::SRVGraphics : ERHIAccess::Unknown;
@@ -1429,7 +1431,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
     {
         UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::CommandRecordReplay, "入队渲染命令");
         ENQUEUE_RENDER_COMMAND(RenderEditorFrame)(
-            [this, FrameScene = std::move(FrameScene), SceneView, SwapSize,
+            [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), SceneView, SwapSize,
              FrameViewportRT, PrevVPAccess, FrameInspect, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
         {
             FScopedThreadTimelineSpan RTFrameSpan(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "RenderThread Frame", 0);
@@ -1444,7 +1446,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
 
             {
                 UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::RenderThread, ESpanCategory::RDGBuildCompile, "RDG 构建");
-                Pipeline.BuildFrame(Builder, FrameScene, GPUScene, SceneView, VPHandle, FrameInspect.Mode, FrameInspect.PinName, FrameIndex);
+                Pipeline.BuildFrame(Builder, FrameScene, GPUScene, SceneView, VPHandle, FrameInspect.Mode, FrameInspect.PinName, FrameIndex, &FrameStageImpls);
 
                 Builder.AddPass("EditorImGuiComposite",
                     { { VPHandle, ERHIAccess::SRVGraphics } },

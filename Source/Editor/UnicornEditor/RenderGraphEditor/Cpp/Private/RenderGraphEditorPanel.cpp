@@ -341,9 +341,8 @@ void SRenderGraphEditor::Draw(
 
     auto GetNodeRect = [&](const FString& StageId, const FRenderPass* Pass) -> std::pair<ImVec2, ImVec2>
     {
-        auto It = Graph.Stages.find(StageId);
-        const float GX = (It != Graph.Stages.end()) ? It->second.PosX : 60.0f;
-        const float GY = (It != Graph.Stages.end()) ? It->second.PosY : 60.0f;
+        float GX = 60.0f, GY = 60.0f;
+        Graph.GetStagePos(StageId, GX, GY);
         const size_t OutCount = (Pass && !Pass->GetDesc().bIsNullImplementation) ? Pass->GetDesc().Outputs.size() : 0;
         const float H = NodeBaseH + static_cast<float>(std::min<size_t>(OutCount, 6)) * 19.0f;
         const ImVec2 Min(CanvasP0.x + PanOffset.X + GX * Scale, CanvasP0.y + PanOffset.Y + GY * Scale);
@@ -526,11 +525,10 @@ void SRenderGraphEditor::Draw(
     {
         if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
         {
-            auto It = Graph.Stages.find(DraggingStageId);
-            if (It != Graph.Stages.end())
+            float GX = 60.0f, GY = 60.0f;
+            if (Graph.GetStagePos(DraggingStageId, GX, GY))
             {
-                It->second.PosX += IO.MouseDelta.x / Scale;
-                It->second.PosY += IO.MouseDelta.y / Scale;
+                Graph.SetStagePos(DraggingStageId, GX + IO.MouseDelta.x / Scale, GY + IO.MouseDelta.y / Scale);
             }
         }
         else

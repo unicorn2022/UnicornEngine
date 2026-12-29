@@ -177,6 +177,7 @@ struct FSkeletalPoseEval
 
 struct FSkeletalMeshData
 {
+    uint64 InstanceId = 0;
     FMatrix LocalToWorld = FMatrix::Identity();
     FMatrix PrevLocalToWorld = FMatrix::Identity();
     FVector BaseColor = FVector(0.76f, 0.78f, 0.84f);

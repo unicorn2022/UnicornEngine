@@ -157,17 +157,16 @@ FVulkanShader::~FVulkanShader()
 FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData)
 {
     VkBufferUsageFlags Usage = 0;
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::VertexBuffer))        Usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndexBuffer))         Usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::UniformBuffer))       Usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))       Usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::VertexBuffer))        Usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndexBuffer))         Usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::UniformBuffer))       Usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))       Usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndirectBuffer))      Usage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferSrc))         Usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferDst))         Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress))          Usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureInput))   Usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureInput))   Usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureStorage)) Usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))                Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (InitialData)                                                         Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
     const bool bCpuVisible = EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::CpuVisible);

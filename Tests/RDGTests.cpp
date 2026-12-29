@@ -347,6 +347,50 @@ int main()
             static_cast<unsigned long long>(Builder.GetAliasedSavedBytes()));
     }
 
+    // 10. Test M20 FRenderGraphAsset thread-safe concurrent access & SkeletalSkinning-style buffer RDG deps
+    {
+        FRenderGraphAsset Asset;
+        Asset.EnsureStageEntry("GlobalIllumination", "ReSTIRGIPass", 100.0f, 200.0f);
+        Asset.EnsureStageEntry("Visibility", "GPUDrivenVisibilityPass", 0.0f, 0.0f);
+
+        std::thread Writer([&]() {
+            for (int i = 0; i < 2000; ++i)
+            {
+                Asset.SetStageImpl("GlobalIllumination", (i % 2 == 0) ? "ReSTIRGIPass" : "SSGIPass");
+                Asset.SetStagePos("GlobalIllumination", static_cast<float>(i), 200.0f);
+            }
+        });
+        std::thread Reader([&]() {
+            for (int i = 0; i < 2000; ++i)
+            {
+                auto Snap = Asset.SnapshotStageImpls();
+                const auto It = Snap.find("GlobalIllumination");
+                check(It != Snap.end() && (It->second == "ReSTIRGIPass" || It->second == "SSGIPass"));
+                float X = 0.0f, Y = 0.0f;
+                check(Asset.GetStagePos("GlobalIllumination", X, Y));
+            }
+        });
+        Writer.join();
+        Reader.join();
+
+        FRDGBuilder Builder(/*Pool=*/nullptr, /*bEnableTimestamps=*/false);
+        FRHIBufferDesc VBDesc{ 1024, 32, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::VertexBuffer, "SkinnedVB" };
+        FRHITextureDesc TexDesc{ 64, 64, 1, 1, EPixelFormat::R8G8B8A8_UNORM, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled, "GBufferA" };
+        FRDGBufferHandle SkinnedVB = Builder.CreateBuffer("SkinnedVB_Inst_0", VBDesc);
+        FRDGTextureHandle GBufferA = Builder.CreateTexture("GBufferA", TexDesc);
+        Builder.QueueTextureExtraction(GBufferA, ERHIAccess::SRVGraphics);
+
+        Builder.AddPass("Skeletal_AssetSkinning_0", {}, {}, {}, { { SkinnedVB, ERHIAccess::UAVCompute } },
+            [](FRDGPassExecuteContext&) {}, /*bNeverCull=*/false);
+        Builder.AddPass("Skeletal_GBufferDraw", {}, { { GBufferA, ERHIAccess::RTV } }, { { SkinnedVB, ERHIAccess::VertexBuffer } }, {},
+            [](FRDGPassExecuteContext&) {}, /*bNeverCull=*/false);
+
+        Builder.Compile();
+        check(Builder.GetCulledPassCount() == 0);
+        check(Builder.DoesPassDependOn("Skeletal_GBufferDraw", "Skeletal_AssetSkinning_0"));
+        UNICORN_LOG(LogRDG, Display, "[PASS] M20 FRenderGraphAsset 并发读写与骨骼蒙皮真 RDG 依赖测试");
+    }
+
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");
     return 0;
 }

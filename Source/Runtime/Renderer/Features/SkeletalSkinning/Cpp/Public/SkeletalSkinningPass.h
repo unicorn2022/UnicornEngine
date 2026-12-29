@@ -43,28 +43,36 @@ public:
     const TArray<FSkinnedShadowDrawItem>& GetShadowDrawItems() const { return LastShadowDrawItems; }
 
 private:
-    struct FAssetSkinCache
+    struct FAssetRestCache
     {
         FRHIBufferRef RestVertexBuffer;
-        FRHIBufferRef SkinnedVertexBuffers[2]; // Ping-pong Curr & Prev for exact vertex motion vectors
         FRHIBufferRef IndexBuffer;
-        FRHIBufferRef BoneBuffers[GMaxFramesInFlight];
         uint32 VertexCount = 0;
         uint32 IndexCount = 0;
         uint32 BoneCount = 0;
+    };
+
+    struct FInstanceSkinState
+    {
+        const UStaticMesh* SourceMesh = nullptr;
+        FRHIBufferRef SkinnedVertexBuffers[2]; // Per-instance ping-pong Curr & Prev
+        FRHIBufferRef BoneBuffers[GMaxFramesInFlight];
+        ERHIAccess LastSkinnedAccess[2]{ ERHIAccess::Unknown, ERHIAccess::Unknown };
         uint32 PingPongIdx = 0;
         bool bHasPrevFrame = false;
     };
 
-    FAssetSkinCache* GetOrCreateAssetCache(class FDynamicRHI& RHI, const UStaticMesh* Mesh);
+    FAssetRestCache* GetOrCreateRestCache(class FDynamicRHI& RHI, const UStaticMesh* Mesh);
+    FInstanceSkinState* GetOrCreateInstanceState(class FDynamicRHI& RHI, uint64 InstanceKey, const UStaticMesh* Mesh, const FAssetRestCache& Rest);
 
     FRenderPassDesc Desc;
     FRHIComputePipelineStateRef SkinningPSO;
     FRHIGraphicsPipelineStateRef GBufferPSO;
     FRHISamplerRef LinearRepeatSampler;
-    FRHIBufferRef BoneBuffers[GMaxFramesInFlight];
     FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];
 
-    TMap<const UStaticMesh*, FAssetSkinCache> AssetCaches;
+    TMap<const UStaticMesh*, FAssetRestCache> AssetRestCaches;
+    TMap<uint64, FInstanceSkinState> InstanceStates;
+    TMap<uint64, FRDGBufferHandle> FrameSkinnedVBHandles;
     TArray<FSkinnedShadowDrawItem> LastShadowDrawItems;
 };

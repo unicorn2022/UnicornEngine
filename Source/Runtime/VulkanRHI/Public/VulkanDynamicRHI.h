@@ -217,6 +217,8 @@ public:
     uint64 GetCompletedFramesCount() const override { return CompletedFrames.load(std::memory_order_relaxed); }
     uint32 GetRHIThreadIdHash() const override { return RHIThreadIdHash.load(std::memory_order_relaxed); }
     float GetPassGpuTimeMs(FStringView PassName) const override;
+    float GetLastFrameGpuTotalMs() const override;
+    uint64 GetRuntimeImmediateSubmitCount() const override { return RuntimeImmediateSubmitCount.load(std::memory_order_relaxed); }
 
     void EnqueueDeferredDeletion(std::function<void()> DestroyFunc);
     void FlushDeferredDeletions(bool bForceAll = false);
@@ -279,15 +281,39 @@ private:
         bool bHasCalibration = false;
         TArray<FTimestampRecord> PendingTimestamps;
         uint64 SubmittedTimelineValue = 0;
+        VkBuffer StagingBuffer = VK_NULL_HANDLE;
+        VmaAllocation StagingAllocation = VK_NULL_HANDLE;
+        void* StagingMappedPtr = nullptr;
+        uint64 StagingCapacity = 0;
+        uint64 StagingHead = 0;
     };
+
+    bool EnsureFrameStagingSpace(FFrameSync& Sync, uint64 NeededBytes, uint64 Alignment, uint64& OutOffset);
+
+    struct FPendingASBuild
+    {
+        bool bIsTLAS = false;
+        VkAccelerationStructureKHR DstHandle = VK_NULL_HANDLE;
+        VkAccelerationStructureGeometryKHR Geom{};
+        VkAccelerationStructureBuildGeometryInfoKHR BuildInfo{};
+        uint32 PrimitiveCount = 0;
+        TArray<FRHIBufferRef> KeepAliveBuffers;
+        FRHIAccelerationStructureRef KeepAliveAS;
+    };
+    void FlushPendingASBuilds(VkCommandBuffer Cmd);
+    std::mutex PendingASMutex;
+    TArray<FPendingASBuild> PendingASBuilds;
 
     static constexpr uint32 GMaxTimestampQueriesPerFrame = 256;
     float TimestampPeriodNs = 1.0f;
+    float LastFrameGpuTotalMs = 0.0f;
     bool bHasEXTCalibratedTimestamps = false;
     bool bUseKHRCalibratedTimestamps = false;
     bool SampleCalibratedTimestamps(uint64& OutGpuTicks, uint64& OutCpuUs) const;
     mutable std::mutex TimestampMutex;
     TMap<FString, float> PassGpuTimesMs;
+    std::atomic<uint64> RuntimeImmediateSubmitCount{ 0 };
+    std::mutex BindlessDescriptorMutex;
 
     struct FTexMemReqKey
     {

@@ -500,7 +500,7 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     VulkanRHI.GetGpuMemoryHeapBudget(VmaAllocBytes, VmaUsageBytes);
 
     UNICORN_LOG(LogTemp, Display,
-        "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | VMA物理显存=%.2f MB (使用=%.2f MB) | RDG别名=%s | 退出=%.2f ms | ValidationErrors=%llu",
+        "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | VMA物理显存=%.2f MB (使用=%.2f MB) | RDG别名=%s | RuntimeImmediateSubmits=%llu | RealGpuFrame=%.2f ms | 退出=%.2f ms | ValidationErrors=%llu",
         Pipeline.GetGraphAsset().GetStageImpl("Visibility").c_str(),
         Pipeline.GetGraphAsset().GetStageImpl("DeferredLighting").c_str(),
         Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination").c_str(),
@@ -517,6 +517,8 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         static_cast<double>(VmaAllocBytes) / (1024.0 * 1024.0),
         static_cast<double>(VmaUsageBytes) / (1024.0 * 1024.0),
         FRDGBuilder::IsAliasingEnabled() ? "ON" : "OFF",
+        static_cast<unsigned long long>(VulkanRHI.GetRuntimeImmediateSubmitCount()),
+        VulkanRHI.GetLastFrameGpuTotalMs(),
         ShutdownMs,
         static_cast<unsigned long long>(ValErrors));
 
@@ -765,11 +767,26 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     ActiveWorld->SyncCameraToNode();
     ActiveWorld->Tick(DeltaSec, TimeSec);
 
+    if (InitParams.bStressHotSwitch && FrameIndex > 0 && (FrameIndex % 25ull) == 0ull)
+    {
+        const uint64 Step = FrameIndex / 25ull;
+        static const char* VisModes[] = { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" };
+        static const char* LightModes[] = { "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" };
+        static const char* GIModes[] = { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass", "NullRenderPass" };
+        static const char* DenoiseModes[] = { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass" };
+        Pipeline.GetGraphAsset().SetStageImpl("Visibility", VisModes[Step % 2]);
+        Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting", LightModes[(Step / 2) % 2]);
+        Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", GIModes[Step % 5]);
+        Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", DenoiseModes[Step % 3]);
+    }
+
     const bool bUseOffscreenDump = !InitParams.DumpFramePath.empty() && (DumpTarget != nullptr);
     const FIntPoint VPSize = bUseOffscreenDump
         ? FIntPoint(static_cast<int32>(DumpTarget->GetDesc().Width), static_cast<int32>(DumpTarget->GetDesc().Height))
         : VulkanRHI.GetViewport()->GetSize();
-    const bool bEnableJitter = (Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass") == "TAAPass");
+    TMap<FString, FString> FrameStageImpls = Pipeline.GetGraphAsset().SnapshotStageImpls();
+    const auto TAAIt = FrameStageImpls.find("TemporalAA");
+    const bool bEnableJitter = (TAAIt == FrameStageImpls.end() || TAAIt->second.empty() || TAAIt->second == "TAAPass");
     const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec, bEnableJitter);
     FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
     FrameScene.SceneBounds = ActiveWorld->SceneBounds;
@@ -782,7 +799,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     }
 
     ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
-        [this, FrameScene = std::move(FrameScene), View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess](FRHICommandListImmediate& RHICmdList)
+        [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess](FRHICommandListImmediate& RHICmdList)
     {
         FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
         FRDGTextureHandle TargetHandle;
@@ -798,7 +815,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
             Builder.QueueTextureExtraction(TargetHandle, ERHIAccess::Present);
         }
 
-        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, "", FrameIndex);
+        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, "", FrameIndex, &FrameStageImpls);
 
         Builder.Compile();
         Pipeline.SetLatestCompiledGraph(Builder.CaptureCompiledGraph(FrameIndex));

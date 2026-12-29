@@ -44,6 +44,8 @@ public:
     virtual uint64 GetCompletedFramesCount() const = 0;
     virtual uint32 GetRHIThreadIdHash() const = 0;
     virtual float GetPassGpuTimeMs(FStringView /*PassName*/) const { return 0.0f; }
+    virtual float GetLastFrameGpuTotalMs() const { return 0.0f; }
+    virtual uint64 GetRuntimeImmediateSubmitCount() const { return 0; }
 };
 
 extern FDynamicRHI* GDynamicRHI;

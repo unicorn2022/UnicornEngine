@@ -76,6 +76,7 @@ namespace
         {
             if (std::strcmp(Argv[i], "--camera-sweep") == 0) { P.bCameraSweep = true; continue; }
             if (std::strcmp(Argv[i], "--play-sequence") == 0) { P.bPlaySequence = true; continue; }
+            if (std::strcmp(Argv[i], "--stress-hot-switch") == 0) { P.bStressHotSwitch = true; continue; }
             if (std::strcmp(Argv[i], "--pie") == 0)
             {
                 P.bPIEMode = true;

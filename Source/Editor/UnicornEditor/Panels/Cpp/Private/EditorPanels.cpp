@@ -1,5 +1,6 @@
 #include "EditorPanels.h"
 #include "AssetImporter.h"
+#include "DynamicRHI.h"
 #include "Localization/LocalizationManager.h"
 
 #include <imgui.h>
@@ -2621,12 +2622,17 @@ void SProfilerPanel::Draw(
             ImGui::TextColored(ValidationErrors == 0 ? ImVec4(0.35f, 0.92f, 0.55f, 1.0f) : ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
                 "%llu", static_cast<unsigned long long>(ValidationErrors));
 
+            const float RealGpuFrameMs = GDynamicRHI ? GDynamicRHI->GetLastFrameGpuTotalMs() : 0.0f;
+            float SumPassMs = 0.0f;
+            for (const auto& S : Stats) { if (!S.bIsNull) SumPassMs += S.GpuTimeMs; }
+            ImGui::TextDisabled("真实 GPU 帧总跨度 (FrameBegin~End): %.2f ms   |   各阶段跨度累计 (含并行重叠): %.2f ms",
+                RealGpuFrameMs, SumPassMs);
             ImGui::Separator();
             if (ImGui::BeginTable("##ProfilerTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
             {
                 ImGui::TableSetupColumn(LOCTEXT("Profiler_Stage", "阶段").ToString().c_str());
                 ImGui::TableSetupColumn(LOCTEXT("Profiler_Impl", "当前实现").ToString().c_str());
-                ImGui::TableSetupColumn(LOCTEXT("Profiler_Time", "GPU 耗时 (ms)").ToString().c_str());
+                ImGui::TableSetupColumn(LOCTEXT("Profiler_Time", "单阶段跨度 (ms)").ToString().c_str());
                 ImGui::TableSetupColumn(LOCTEXT("Profiler_VRAM", "持久化显存").ToString().c_str());
                 ImGui::TableHeadersRow();
 

@@ -81,15 +81,13 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
     {
         ResetDefaultGraph();
     }
-    else if (GraphAsset.Stages.find("TemporalAA") == GraphAsset.Stages.end())
+    else if (!GraphAsset.HasStage("TemporalAA"))
     {
-        GraphAsset.SetStageImpl("TemporalAA", "TAAPass");
-        GraphAsset.Stages["TemporalAA"].PosX = 1880.0f;
-        GraphAsset.Stages["TemporalAA"].PosY = 200.0f;
-        auto ItPP = GraphAsset.Stages.find("PostProcess");
-        if (ItPP != GraphAsset.Stages.end() && ItPP->second.PosX < 2100.0f)
+        GraphAsset.EnsureStageEntry("TemporalAA", "TAAPass", 1880.0f, 200.0f);
+        float PX = 0.0f, PY = 0.0f;
+        if (GraphAsset.GetStagePos("PostProcess", PX, PY) && PX < 2100.0f)
         {
-            ItPP->second.PosX = 2140.0f;
+            GraphAsset.SetStagePos("PostProcess", 2140.0f, PY);
         }
     }
 
@@ -176,10 +174,7 @@ void FRenderPipeline::RegisterCustomStage(
     {
         const FString ImplName = !Slot.DefaultPassTypeName.empty() ? Slot.DefaultPassTypeName : Pass->GetDesc().TypeName;
         RegisterPassInstance(ImplName, Pass, std::move(TimestampNames));
-        if (GraphAsset.Stages.find(Slot.StageId) == GraphAsset.Stages.end())
-        {
-            GraphAsset.Stages[Slot.StageId] = { ImplName, DefaultPosX, DefaultPosY };
-        }
+        GraphAsset.EnsureStageEntry(Slot.StageId, ImplName, DefaultPosX, DefaultPosY);
     }
     RegisterStageExecutor(Slot.StageId, std::move(Executor));
 }
@@ -592,9 +587,10 @@ void FRenderPipeline::BuildFrame(
     FRDGTextureHandle OutputTarget,
     EPinInspectMode InspectMode,
     const FString& InspectPinName,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    const TMap<FString, FString>* InStageImplsSnapshot)
 {
-    BuildFrameForViewport("Main", Builder, Scene, GPUScene, View, OutputTarget, InspectMode, InspectPinName, FrameIndex);
+    BuildFrameForViewport("Main", Builder, Scene, GPUScene, View, OutputTarget, InspectMode, InspectPinName, FrameIndex, InStageImplsSnapshot);
 }
 
 void FRenderPipeline::BuildFrameForViewport(
@@ -606,15 +602,17 @@ void FRenderPipeline::BuildFrameForViewport(
     FRDGTextureHandle OutputTarget,
     EPinInspectMode InspectMode,
     const FString& InspectPinName,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    const TMap<FString, FString>* InStageImplsSnapshot)
 {
     if (!bInitialized)
     {
         return;
     }
 
-    // Take a single immutable snapshot of stage implementations for this entire frame
-    const TMap<FString, FString> StageImpls = GraphAsset.SnapshotStageImpls();
+    // Use the immutable per-frame stage snapshot passed from GameThread (never race on GraphAsset)
+    const TMap<FString, FString> LocalSnapshot = InStageImplsSnapshot ? TMap<FString, FString>{} : GraphAsset.SnapshotStageImpls();
+    const TMap<FString, FString>& StageImpls = InStageImplsSnapshot ? *InStageImplsSnapshot : LocalSnapshot;
     FRenderViewportState& VPState = ViewportStates[ViewportId];
     FRDGBlackboard Blackboard;
     auto& State = Blackboard.GetOrCreate<FFramePipelineState>();

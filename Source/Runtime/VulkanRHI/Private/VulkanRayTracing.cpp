@@ -119,31 +119,6 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildBottomLevelAS(const FRHIBLA
     });
     const uint64 AlignedScratchAddr = AlignUpU64(Scratch->GetDeviceAddress(), MinASScratchAlignment);
 
-    BuildInfo.dstAccelerationStructure = Handle;
-    BuildInfo.scratchData.deviceAddress = AlignedScratchAddr;
-
-    VkAccelerationStructureBuildRangeInfoKHR Range{};
-    Range.primitiveCount = Geom.TriangleCount;
-    const VkAccelerationStructureBuildRangeInfoKHR* RangePtr = &Range;
-
-    ImmediateSubmit([&](VkCommandBuffer Cmd) {
-        vkCmdBuildAccelerationStructuresKHR(Cmd, 1, &BuildInfo, &RangePtr);
-
-        VkMemoryBarrier2 Barrier{};
-        Barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        Barrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-        Barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-        Barrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
-                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        Barrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-        VkDependencyInfo Dep{};
-        Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dep.memoryBarrierCount = 1;
-        Dep.pMemoryBarriers = &Barrier;
-        vkCmdPipelineBarrier2(Cmd, &Dep);
-    });
-
     VkAccelerationStructureDeviceAddressInfoKHR AddrInfo{};
     AddrInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
     AddrInfo.accelerationStructure = Handle;
@@ -154,6 +129,22 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildBottomLevelAS(const FRHIBLA
     Out->DeviceAddress = vkGetAccelerationStructureDeviceAddressKHR(Device, &AddrInfo);
     Out->Device = Device;
     Out->DebugName = NameStr;
+
+    FPendingASBuild Pending;
+    Pending.bIsTLAS = false;
+    Pending.DstHandle = Handle;
+    Pending.Geom = AsGeom;
+    Pending.BuildInfo = BuildInfo;
+    Pending.BuildInfo.dstAccelerationStructure = Handle;
+    Pending.BuildInfo.scratchData.deviceAddress = AlignedScratchAddr;
+    Pending.BuildInfo.pGeometries = nullptr; // Fixed up at record time
+    Pending.PrimitiveCount = Geom.TriangleCount;
+    Pending.KeepAliveBuffers = { Scratch, Geom.VertexBuffer, Geom.IndexBuffer };
+    Pending.KeepAliveAS = Out;
+    {
+        std::lock_guard Lock(PendingASMutex);
+        PendingASBuilds.push_back(std::move(Pending));
+    }
     return Out;
 }
 
@@ -244,29 +235,6 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildTopLevelAS(TSpan<const FRHI
     });
     const uint64 AlignedScratchAddr = AlignUpU64(Scratch->GetDeviceAddress(), MinASScratchAlignment);
 
-    BuildInfo.dstAccelerationStructure = Handle;
-    BuildInfo.scratchData.deviceAddress = AlignedScratchAddr;
-
-    VkAccelerationStructureBuildRangeInfoKHR Range{};
-    Range.primitiveCount = PrimCount;
-    const VkAccelerationStructureBuildRangeInfoKHR* RangePtr = &Range;
-
-    ImmediateSubmit([&](VkCommandBuffer Cmd) {
-        vkCmdBuildAccelerationStructuresKHR(Cmd, 1, &BuildInfo, &RangePtr);
-
-        VkMemoryBarrier2 Barrier{};
-        Barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        Barrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-        Barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-        Barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
-        Barrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-        VkDependencyInfo Dep{};
-        Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
-        Dep.memoryBarrierCount = 1;
-        Dep.pMemoryBarriers = &Barrier;
-        vkCmdPipelineBarrier2(Cmd, &Dep);
-    });
-
     VkAccelerationStructureDeviceAddressInfoKHR AddrInfo{};
     AddrInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
     AddrInfo.accelerationStructure = Handle;
@@ -277,7 +245,105 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildTopLevelAS(TSpan<const FRHI
     Out->DeviceAddress = vkGetAccelerationStructureDeviceAddressKHR(Device, &AddrInfo);
     Out->Device = Device;
     Out->DebugName = NameStr;
+
+    FPendingASBuild Pending;
+    Pending.bIsTLAS = true;
+    Pending.DstHandle = Handle;
+    Pending.Geom = AsGeom;
+    Pending.BuildInfo = BuildInfo;
+    Pending.BuildInfo.dstAccelerationStructure = Handle;
+    Pending.BuildInfo.scratchData.deviceAddress = AlignedScratchAddr;
+    Pending.BuildInfo.pGeometries = nullptr; // Fixed up at record time
+    Pending.PrimitiveCount = PrimCount;
+    Pending.KeepAliveBuffers = { Scratch, InstBuf };
+    Pending.KeepAliveAS = Out;
+    {
+        std::lock_guard Lock(PendingASMutex);
+        PendingASBuilds.push_back(std::move(Pending));
+    }
     return Out;
+}
+
+void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd)
+{
+    if (!Capabilities.bRayQuery || !vkCmdBuildAccelerationStructuresKHR)
+    {
+        return;
+    }
+
+    TArray<FPendingASBuild> LocalBuilds;
+    {
+        std::lock_guard Lock(PendingASMutex);
+        if (PendingASBuilds.empty())
+        {
+            return;
+        }
+        LocalBuilds.swap(PendingASBuilds);
+    }
+
+    bool bBuiltBLAS = false;
+    for (auto& B : LocalBuilds)
+    {
+        if (B.bIsTLAS) continue;
+        B.BuildInfo.dstAccelerationStructure = B.DstHandle;
+        B.BuildInfo.pGeometries = &B.Geom;
+        VkAccelerationStructureBuildRangeInfoKHR Range{};
+        Range.primitiveCount = B.PrimitiveCount;
+        const VkAccelerationStructureBuildRangeInfoKHR* RangePtr = &Range;
+        vkCmdBuildAccelerationStructuresKHR(Cmd, 1, &B.BuildInfo, &RangePtr);
+        bBuiltBLAS = true;
+    }
+
+    if (bBuiltBLAS)
+    {
+        VkMemoryBarrier2 Barrier{};
+        Barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        Barrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        Barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        Barrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                               VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        Barrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        VkDependencyInfo Dep{};
+        Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        Dep.memoryBarrierCount = 1;
+        Dep.pMemoryBarriers = &Barrier;
+        vkCmdPipelineBarrier2(Cmd, &Dep);
+    }
+
+    bool bBuiltTLAS = false;
+    for (auto& B : LocalBuilds)
+    {
+        if (!B.bIsTLAS) continue;
+        B.BuildInfo.dstAccelerationStructure = B.DstHandle;
+        B.BuildInfo.pGeometries = &B.Geom;
+        VkAccelerationStructureBuildRangeInfoKHR Range{};
+        Range.primitiveCount = B.PrimitiveCount;
+        const VkAccelerationStructureBuildRangeInfoKHR* RangePtr = &Range;
+        vkCmdBuildAccelerationStructuresKHR(Cmd, 1, &B.BuildInfo, &RangePtr);
+        bBuiltTLAS = true;
+    }
+
+    if (bBuiltTLAS)
+    {
+        VkMemoryBarrier2 Barrier{};
+        Barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        Barrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        Barrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        Barrier.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                               VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        Barrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        VkDependencyInfo Dep{};
+        Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        Dep.memoryBarrierCount = 1;
+        Dep.pMemoryBarriers = &Barrier;
+        vkCmdPipelineBarrier2(Cmd, &Dep);
+    }
+
+    // Keep scratch/instance buffers alive until GPU timeline finishes this command buffer
+    EnqueueDeferredDeletion([Held = std::move(LocalBuilds)]() mutable {
+        Held.clear();
+    });
 }
 
 void FVulkanDynamicRHI::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS)
@@ -292,6 +358,7 @@ void FVulkanDynamicRHI::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS)
         return;
     }
 
+    std::lock_guard Lock(BindlessDescriptorMutex);
     VkWriteDescriptorSetAccelerationStructureKHR AsWrite{};
     AsWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
     AsWrite.accelerationStructureCount = 1;

@@ -182,6 +182,7 @@ void FVulkanDynamicRHI::FreeBindlessStorageBufferSlot(uint32 Slot)
 
 void FVulkanDynamicRHI::UpdateBindlessTexture(uint32 Slot, VkImageView View, bool bIsDepth)
 {
+    std::lock_guard Lock(BindlessDescriptorMutex);
     VkDescriptorImageInfo ImgInfo{};
     ImgInfo.imageView = View;
     ImgInfo.imageLayout = bIsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -199,6 +200,7 @@ void FVulkanDynamicRHI::UpdateBindlessTexture(uint32 Slot, VkImageView View, boo
 
 void FVulkanDynamicRHI::UpdateBindlessSampler(uint32 Slot, VkSampler Sampler)
 {
+    std::lock_guard Lock(BindlessDescriptorMutex);
     VkDescriptorImageInfo ImgInfo{};
     ImgInfo.sampler = Sampler;
 
@@ -215,6 +217,7 @@ void FVulkanDynamicRHI::UpdateBindlessSampler(uint32 Slot, VkSampler Sampler)
 
 void FVulkanDynamicRHI::UpdateBindlessStorageImage(uint32 Slot, VkImageView View)
 {
+    std::lock_guard Lock(BindlessDescriptorMutex);
     VkDescriptorImageInfo ImgInfo{};
     ImgInfo.imageView = View;
     ImgInfo.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
@@ -232,6 +235,7 @@ void FVulkanDynamicRHI::UpdateBindlessStorageImage(uint32 Slot, VkImageView View
 
 void FVulkanDynamicRHI::UpdateBindlessStorageBuffer(uint32 Slot, VkBuffer Buffer, uint64 Range)
 {
+    std::lock_guard Lock(BindlessDescriptorMutex);
     VkDescriptorBufferInfo BufInfo{};
     BufInfo.buffer = Buffer;
     BufInfo.offset = 0;

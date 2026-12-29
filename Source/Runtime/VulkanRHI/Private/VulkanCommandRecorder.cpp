@@ -171,6 +171,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         WaitInfo.pSemaphores = &TimelineSemaphore;
         WaitInfo.pValues = &Sync.SubmittedTimelineValue;
         vkWaitSemaphores(Device, &WaitInfo, UINT64_MAX);
+        Sync.StagingHead = 0;
 
         // Harvest completed GPU timestamps for this slot
         if (Sync.TimestampQueryPool != VK_NULL_HANDLE)
@@ -197,6 +198,12 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
                             const double DeltaNs = static_cast<double>(Results[Rec.EndQuery] - Results[Rec.StartQuery]) * TimestampPeriodNs;
                             PassGpuTimesMs[Rec.PassName] = static_cast<float>(DeltaNs * 1e-6);
                         }
+                    }
+                    if (Sync.FrameBeginQuery < Count && Sync.FrameEndQuery < Count &&
+                        Results[Sync.FrameEndQuery] >= Results[Sync.FrameBeginQuery])
+                    {
+                        const double TotalNs = static_cast<double>(Results[Sync.FrameEndQuery] - Results[Sync.FrameBeginQuery]) * TimestampPeriodNs;
+                        LastFrameGpuTotalMs = static_cast<float>(TotalNs * 1e-6);
                     }
                 }
 
@@ -353,6 +360,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
                 break;
             }
         });
+        FlushPendingASBuilds(Sync.CommandBuffer);
         RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync, ImageIndex);
         if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex < GMaxTimestampQueriesPerFrame)
         {
@@ -753,10 +761,61 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
         case ERHICommandType::UpdateBuffer:
         {
             const auto* C = static_cast<const FRHICmdUpdateBuffer*>(Payload);
-            if (C->Buffer && C->SizeBytes > 0)
+            if (!C->Buffer || C->SizeBytes == 0)
             {
-                C->Buffer->UpdateData(C + 1, C->SizeBytes, C->Offset);
+                break;
             }
+            auto* Dst = static_cast<FVulkanBuffer*>(C->Buffer);
+            if (Dst->Buffer == VK_NULL_HANDLE || C->Offset + C->SizeBytes > Dst->SizeBytes)
+            {
+                break;
+            }
+            uint64 StagingOffset = 0;
+            if (!EnsureFrameStagingSpace(Sync, C->SizeBytes, 16, StagingOffset))
+            {
+                UNICORN_LOG(LogVulkanRHI, Error, "Staging Ring Buffer 分配失败 (%llu B)", static_cast<unsigned long long>(C->SizeBytes));
+                break;
+            }
+            std::memcpy(static_cast<uint8*>(Sync.StagingMappedPtr) + StagingOffset, C + 1, static_cast<size_t>(C->SizeBytes));
+            vmaFlushAllocation(Allocator, Sync.StagingAllocation, StagingOffset, C->SizeBytes);
+
+            VkBufferMemoryBarrier2 PreBarrier{};
+            PreBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+            PreBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            PreBarrier.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            PreBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            PreBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            PreBarrier.buffer = Dst->Buffer;
+            PreBarrier.offset = C->Offset;
+            PreBarrier.size = C->SizeBytes;
+
+            VkDependencyInfo PreDep{};
+            PreDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            PreDep.bufferMemoryBarrierCount = 1;
+            PreDep.pBufferMemoryBarriers = &PreBarrier;
+            vkCmdPipelineBarrier2(Cmd, &PreDep);
+
+            VkBufferCopy Region{};
+            Region.srcOffset = StagingOffset;
+            Region.dstOffset = C->Offset;
+            Region.size = C->SizeBytes;
+            vkCmdCopyBuffer(Cmd, Sync.StagingBuffer, Dst->Buffer, 1, &Region);
+
+            VkBufferMemoryBarrier2 PostBarrier{};
+            PostBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+            PostBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            PostBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            PostBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+            PostBarrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            PostBarrier.buffer = Dst->Buffer;
+            PostBarrier.offset = C->Offset;
+            PostBarrier.size = C->SizeBytes;
+
+            VkDependencyInfo PostDep{};
+            PostDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            PostDep.bufferMemoryBarrierCount = 1;
+            PostDep.pBufferMemoryBarriers = &PostBarrier;
+            vkCmdPipelineBarrier2(Cmd, &PostDep);
             break;
         }
         case ERHICommandType::BeginTimestamp:
@@ -765,7 +824,7 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 const auto* C = static_cast<const FRHICmdTimestamp*>(Payload);
                 const char* Name = reinterpret_cast<const char*>(C + 1);
                 const uint32 Q = Sync.NextQueryIndex++;
-                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Sync.TimestampQueryPool, Q);
+                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, Sync.TimestampQueryPool, Q);
                 Sync.PendingTimestamps.push_back({ FString(Name, C->NameLen), Q, Q });
             }
             break;
@@ -776,7 +835,7 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 const char* Name = reinterpret_cast<const char*>(C + 1);
                 const FString PassName(Name, C->NameLen);
                 const uint32 Q = Sync.NextQueryIndex++;
-                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, Sync.TimestampQueryPool, Q);
+                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, Sync.TimestampQueryPool, Q);
                 for (auto It = Sync.PendingTimestamps.rbegin(); It != Sync.PendingTimestamps.rend(); ++It)
                 {
                     if (It->PassName == PassName && It->EndQuery == It->StartQuery)
@@ -808,4 +867,10 @@ float FVulkanDynamicRHI::GetPassGpuTimeMs(FStringView PassName) const
     std::lock_guard Lock(TimestampMutex);
     const auto It = PassGpuTimesMs.find(FString(PassName));
     return (It != PassGpuTimesMs.end()) ? It->second : 0.0f;
+}
+
+float FVulkanDynamicRHI::GetLastFrameGpuTotalMs() const
+{
+    std::lock_guard Lock(TimestampMutex);
+    return LastFrameGpuTotalMs;
 }

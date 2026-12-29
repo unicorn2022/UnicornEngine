@@ -716,7 +716,81 @@ bool FVulkanDynamicRHI::CreateFrameSyncObjects()
         {
             return false;
         }
+        // Per-frame Linear Staging Ring Buffer (8 MB initial, auto-grow on demand)
+        constexpr uint64 InitialStagingBytes = 8ull * 1024 * 1024;
+        VkBufferCreateInfo BufInfo{};
+        BufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        BufInfo.size = InitialStagingBytes;
+        BufInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        BufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VmaAllocationCreateInfo VmaInfo{};
+        VmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
+        VmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+        VmaAllocationInfo ResultInfo{};
+        if (vmaCreateBuffer(Allocator, &BufInfo, &VmaInfo, &Sync.StagingBuffer, &Sync.StagingAllocation, &ResultInfo) != VK_SUCCESS)
+        {
+            return false;
+        }
+        Sync.StagingMappedPtr = ResultInfo.pMappedData;
+        Sync.StagingCapacity = InitialStagingBytes;
+        Sync.StagingHead = 0;
     }
+    return true;
+}
+
+bool FVulkanDynamicRHI::EnsureFrameStagingSpace(FFrameSync& Sync, uint64 NeededBytes, uint64 Alignment, uint64& OutOffset)
+{
+    if (NeededBytes == 0 || Allocator == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+    const uint64 Align = std::max<uint64>(Alignment, 16ull);
+    const uint64 AlignedHead = (Sync.StagingHead + Align - 1ull) & ~(Align - 1ull);
+    if (Sync.StagingBuffer != VK_NULL_HANDLE && Sync.StagingMappedPtr && AlignedHead + NeededBytes <= Sync.StagingCapacity)
+    {
+        OutOffset = AlignedHead;
+        Sync.StagingHead = AlignedHead + NeededBytes;
+        return true;
+    }
+
+    const uint64 MinAlloc = (NeededBytes + (1024ull * 1024 - 1ull)) & ~(1024ull * 1024 - 1ull);
+    const uint64 NewCapacity = std::max(Sync.StagingCapacity * 2ull, std::max<uint64>(MinAlloc, 8ull * 1024 * 1024));
+
+    if (Sync.StagingBuffer != VK_NULL_HANDLE)
+    {
+        VmaAllocator VmaAlloc = Allocator;
+        VkBuffer OldBuf = Sync.StagingBuffer;
+        VmaAllocation OldAlloc = Sync.StagingAllocation;
+        EnqueueDeferredDeletion([VmaAlloc, OldBuf, OldAlloc]() {
+            if (VmaAlloc != VK_NULL_HANDLE && OldBuf != VK_NULL_HANDLE)
+            {
+                vmaDestroyBuffer(VmaAlloc, OldBuf, OldAlloc);
+            }
+        });
+    }
+
+    VkBufferCreateInfo BufInfo{};
+    BufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    BufInfo.size = NewCapacity;
+    BufInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    BufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo VmaInfo{};
+    VmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
+    VmaInfo.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    VmaAllocationInfo ResultInfo{};
+    if (vmaCreateBuffer(Allocator, &BufInfo, &VmaInfo, &Sync.StagingBuffer, &Sync.StagingAllocation, &ResultInfo) != VK_SUCCESS)
+    {
+        Sync.StagingBuffer = VK_NULL_HANDLE;
+        Sync.StagingAllocation = VK_NULL_HANDLE;
+        Sync.StagingMappedPtr = nullptr;
+        Sync.StagingCapacity = 0;
+        Sync.StagingHead = 0;
+        return false;
+    }
+    Sync.StagingMappedPtr = ResultInfo.pMappedData;
+    Sync.StagingCapacity = NewCapacity;
+    OutOffset = 0;
+    Sync.StagingHead = NeededBytes;
     return true;
 }
 
@@ -763,6 +837,11 @@ void FVulkanDynamicRHI::FlushDeferredDeletions(bool bForceAll)
 
 void FVulkanDynamicRHI::ImmediateSubmit(const std::function<void(VkCommandBuffer)>& RecordFn)
 {
+    if (CompletedFrames.load(std::memory_order_relaxed) > 0)
+    {
+        const uint64 Count = RuntimeImmediateSubmitCount.fetch_add(1, std::memory_order_relaxed) + 1;
+        UNICORN_LOG(LogVulkanRHI, Warning, "检测到运行期帧循环 ImmediateSubmit (累计=%llu)", static_cast<unsigned long long>(Count));
+    }
     std::lock_guard Lock(UploadMutex);
     VkCommandBufferAllocateInfo AllocInfo{};
     AllocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
@@ -825,6 +904,10 @@ void FVulkanDynamicRHI::Shutdown()
 {
     StopRHIThread();
     WaitIdle();
+    {
+        std::lock_guard Lock(PendingASMutex);
+        PendingASBuilds.clear();
+    }
     FlushDeferredDeletions(true);
     {
         std::lock_guard Lock(BindlessSlotMutex);
@@ -843,6 +926,7 @@ void FVulkanDynamicRHI::Shutdown()
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         auto& Sync = FrameSyncs[i];
+        if (Sync.StagingBuffer && Allocator) vmaDestroyBuffer(Allocator, Sync.StagingBuffer, Sync.StagingAllocation);
         if (Sync.ImageAvailableSemaphore) vkDestroySemaphore(Device, Sync.ImageAvailableSemaphore, nullptr);
         if (Sync.TimestampQueryPool) vkDestroyQueryPool(Device, Sync.TimestampQueryPool, nullptr);
         if (Sync.CommandPool) vkDestroyCommandPool(Device, Sync.CommandPool, nullptr);
