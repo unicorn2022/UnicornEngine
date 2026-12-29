@@ -841,9 +841,102 @@ bool FShaderCompilerManager::ReflectSpirv(TSpan<const uint8> SpirvBytes, FShader
     }
 }
 
+FString FShaderCompilerManager::ComputePrecompiledSpirvFilename(const FShaderCompileRequest& Request)
+{
+    uint64 Key = HashString64(Request.VirtualPath);
+    Key = HashFNV1a64("\0", 1, Key);
+    Key = HashString64(Request.EntryPoint, Key);
+    const uint8 FreqByte = static_cast<uint8>(Request.Frequency);
+    Key = HashFNV1a64(&FreqByte, 1, Key);
+
+    TArray<FShaderDefine> SortedDefines = Request.Defines;
+    std::sort(SortedDefines.begin(), SortedDefines.end(), [](const FShaderDefine& A, const FShaderDefine& B) {
+        return (A.Name != B.Name) ? (A.Name < B.Name) : (A.Value < B.Value);
+    });
+    for (const auto& D : SortedDefines)
+    {
+        Key = HashString64(D.Name, Key);
+        Key = HashFNV1a64("=", 1, Key);
+        Key = HashString64(D.Value, Key);
+        Key = HashFNV1a64(";", 1, Key);
+    }
+
+    FString Stem = ToFsPath(Request.VirtualPath).stem().string();
+    for (char& C : Stem)
+    {
+        if (!std::isalnum(static_cast<unsigned char>(C)) && C != '_' && C != '-') C = '_';
+    }
+    char Hex[17]{};
+    std::snprintf(Hex, sizeof(Hex), "%016llx", static_cast<unsigned long long>(Key));
+    return Stem + "_" + Request.EntryPoint + "_" + Hex + ".spv";
+}
+
+uint32 FShaderCompilerManager::ExportCachedSpirvToDir(const FString& OutDir) const
+{
+    std::error_code Ec;
+    const std::filesystem::path SrcDir = ToFsPath(FPaths::ShaderCacheDir() + "/Precompiled");
+    const std::filesystem::path DstDir = ToFsPath(OutDir);
+    std::filesystem::create_directories(DstDir, Ec);
+    if (!std::filesystem::exists(SrcDir, Ec))
+    {
+        return 0;
+    }
+
+    uint32 Count = 0;
+    for (const auto& Entry : std::filesystem::directory_iterator(SrcDir, Ec))
+    {
+        if (Entry.is_regular_file(Ec) && Entry.path().extension() == ".spv")
+        {
+            std::filesystem::copy_file(
+                Entry.path(),
+                DstDir / Entry.path().filename(),
+                std::filesystem::copy_options::overwrite_existing,
+                Ec);
+            if (!Ec) ++Count;
+        }
+    }
+    return Count;
+}
+
+uint32 FShaderCompilerManager::PrecompilePipelineShadersToDir(const FString& OutDir)
+{
+    // Export any already-compiled sidecar SPIR-V files directly to OutDir.
+    // Note: callers exporting from an active dev tree can run a quick smoke pass to warm new shaders.
+    return ExportCachedSpirvToDir(OutDir);
+}
+
 FShaderCompileOutput FShaderCompilerManager::CompileShader(const FShaderCompileRequest& Request)
 {
     FShaderCompileOutput Out;
+
+    // 1. Check offline precompiled SPIR-V first (enables standalone packaged builds without Source/ or Vulkan SDK)
+    const FString PrecompName = ComputePrecompiledSpirvFilename(Request);
+    const std::filesystem::path PrecompPath = ToFsPath(FPaths::PrecompiledShadersDir() + "/" + PrecompName);
+    std::error_code Ec;
+    if (std::filesystem::exists(PrecompPath, Ec))
+    {
+        std::ifstream In(PrecompPath, std::ios::binary | std::ios::ate);
+        if (In.is_open())
+        {
+            const auto Size = static_cast<size_t>(In.tellg());
+            if (Size >= 4 && (Size % 4) == 0)
+            {
+                In.seekg(0, std::ios::beg);
+                Out.SpirvBytes.resize(Size);
+                In.read(reinterpret_cast<char*>(Out.SpirvBytes.data()), Size);
+                Out.Language = (GetLowerExtension(Request.VirtualPath) == ".slang")
+                    ? EShaderSourceLanguage::Slang
+                    : EShaderSourceLanguage::HLSL;
+                ReflectSpirv(Out.SpirvBytes, Out.Reflection);
+                Out.bSuccess = true;
+                UNICORN_LOG(LogShader, Display, "加载预编译 SPIR-V [%s:%s] (%zu 字节, 绑定=%zu, PushConst=%uB)",
+                    Request.VirtualPath.c_str(), Request.EntryPoint.c_str(),
+                    Out.SpirvBytes.size(), Out.Reflection.Bindings.size(), Out.Reflection.PushConstantSizeBytes);
+                return Out;
+            }
+        }
+    }
+
     FString PhysicalPath;
     if (!ResolveVirtualPath(Request.VirtualPath, PhysicalPath))
     {
@@ -852,9 +945,26 @@ FShaderCompileOutput FShaderCompilerManager::CompileShader(const FShaderCompileR
         return Out;
     }
 
+    auto ExportSidecar = [&](const FShaderCompileOutput& Compiled) {
+        if (!Compiled.bSuccess || Compiled.SpirvBytes.empty() || FPaths::IsPackagedBuild()) return;
+        std::error_code SideEc;
+        const std::filesystem::path SideDir = ToFsPath(FPaths::ShaderCacheDir() + "/Precompiled");
+        std::filesystem::create_directories(SideDir, SideEc);
+        const std::filesystem::path SidePath = SideDir / PrecompName;
+        if (!std::filesystem::exists(SidePath, SideEc))
+        {
+            std::ofstream SideOut(SidePath, std::ios::binary | std::ios::trunc);
+            if (SideOut.is_open())
+            {
+                SideOut.write(reinterpret_cast<const char*>(Compiled.SpirvBytes.data()), Compiled.SpirvBytes.size());
+            }
+        }
+    };
+
     const FString CachePath = ComputeShaderCachePath(Request);
     if (TryLoadShaderCache(CachePath, Out))
     {
+        ExportSidecar(Out);
         UNICORN_LOG(LogShader, Display, "命中 Shader 缓存 [%s:%s] (%s -> SPIR-V %zu 字节, 绑定=%zu, PushConst=%uB)",
             Request.VirtualPath.c_str(), Request.EntryPoint.c_str(),
             (Out.Language == EShaderSourceLanguage::Slang) ? "Slang" : "HLSL/DXC",
@@ -876,6 +986,7 @@ FShaderCompileOutput FShaderCompilerManager::CompileShader(const FShaderCompileR
     // Unified reflection口径 via SPIRV-Cross regardless of HLSL or Slang source
     ReflectSpirv(Out.SpirvBytes, Out.Reflection);
     SaveShaderCache(CachePath, PhysicalPath, Out);
+    ExportSidecar(Out);
 
     UNICORN_LOG(LogShader, Display, "编译成功并缓存 [%s:%s] (%s -> SPIR-V %zu 字节, 绑定=%zu, PushConst=%uB)",
         Request.VirtualPath.c_str(), Request.EntryPoint.c_str(),

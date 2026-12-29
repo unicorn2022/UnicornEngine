@@ -46,8 +46,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWTexture2D<float4> OutRad = BindlessStorageImages[NonUniformResourceIndex(PC.OutRadUavIdx)];
     RWTexture2D<float4> OutDN  = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthNormUavIdx)];
 
-    float Depth = DepthTex.SampleLevel(NearSamp, UV, 0).r;
-    float3 N = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, UV, 0).xy);
+    uint FullW = 1u, FullH = 1u;
+    DepthTex.GetDimensions(FullW, FullH);
+    uint2 FullPx = min(DTid.xy * 2u, uint2(FullW - 1u, FullH - 1u));
+    UV = (float2(FullPx) + 0.5) / float2(float(FullW), float(FullH));
+
+    float Depth = DepthTex.Load(int3(FullPx, 0)).r;
+    float3 N = DecodeOctNormal(GBBTex.Load(int3(FullPx, 0)).xy);
     float LinearCm = (Depth > 1e-6) ? min(NearZ / max(Depth, 1e-6), 60000.0) : 0.0;
     OutDN[DTid.xy] = float4(LinearCm, N.x, N.y, N.z);
 
@@ -61,7 +66,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float4 OutColor = Curr;
     if (PC.bHasHistory != 0u)
     {
-        float2 MV = MVTex.SampleLevel(NearSamp, UV, 0).xy;
+        float2 MV = MVTex.Load(int3(FullPx, 0)).xy;
         float2 PrevUV = UV - MV;
         if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
         {

@@ -5,6 +5,7 @@
 #include "RenderGraphEditorPanel.h"
 #include "SequencerPanel.h"
 #include "AnimStateMachinePanel.h"
+#include "GameExporter.h"
 
 #include <chrono>
 #include <thread>
@@ -102,4 +103,12 @@ private:
     FString SceneStatusToast;
     float SceneStatusToastTimer = 0.0f;
     float SmoothedFps = 60.0f;
+
+    // M18 Cross-platform game export modal state
+    bool bShowExportModal = false;
+    FGameExportConfig ExportConfig;
+    FExportProgress ExportProgress;
+    char ExportGameNameBuf[128] = "UnicornDemo";
+    char ExportOutputDirBuf[512] = "";
+    char ExportIconPathBuf[512] = "";
 };

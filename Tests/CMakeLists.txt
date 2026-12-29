@@ -11,5 +11,5 @@ target_link_libraries(AssetTests PRIVATE Unicorn::AssetCore)
 add_test(NAME AssetTests COMMAND AssetTests)
 
 add_executable(EngineTests EngineTests.cpp)
-target_link_libraries(EngineTests PRIVATE Unicorn::Engine)
+target_link_libraries(EngineTests PRIVATE Unicorn::Engine Unicorn::Export Unicorn::WebGPURHI)
 add_test(NAME EngineTests COMMAND EngineTests)

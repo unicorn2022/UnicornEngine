@@ -126,6 +126,11 @@ public:
     FShaderCompileOutput CompileShader(const FShaderCompileRequest& Request);
     FShaderCompileOutput CompilePermutation(const FShaderCompileRequest& BaseRequest, const FShaderPermutationKey& Key);
 
+    // M18 Offline Precompiled SPIR-V export/lookup for standalone packaged builds
+    static FString ComputePrecompiledSpirvFilename(const FShaderCompileRequest& Request);
+    uint32 ExportCachedSpirvToDir(const FString& OutDir) const;
+    uint32 PrecompilePipelineShadersToDir(const FString& OutDir);
+
 private:
     FShaderCompilerManager();
 

@@ -56,8 +56,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWTexture2D<float4> OutMom = BindlessStorageImages[NonUniformResourceIndex(PC.OutMomUavIdx)];
     RWTexture2D<float4> OutDN  = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthNormUavIdx)];
 
-    float Depth = DepthTex.SampleLevel(NearSamp, UV, 0).r;
-    float3 N = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, UV, 0).xy);
+    uint FullW = 1u, FullH = 1u;
+    DepthTex.GetDimensions(FullW, FullH);
+    uint2 FullPx = min(DTid.xy * 2u, uint2(FullW - 1u, FullH - 1u));
+    UV = (float2(FullPx) + 0.5) / float2(float(FullW), float(FullH));
+
+    float Depth = DepthTex.Load(int3(FullPx, 0)).r;
+    float3 N = DecodeOctNormal(GBBTex.Load(int3(FullPx, 0)).xy);
     float LinearCm = (Depth > 1e-6) ? min(NearZ / max(Depth, 1e-6), 60000.0) : 0.0;
     OutDN[DTid.xy] = float4(LinearCm, N.x, N.y, N.z);
 
@@ -82,12 +87,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             bool bAccept = (dx == 0 && dy == 0);
             if (!bAccept)
             {
-                float2 TapUV = (float2(C) + 0.5) / float2(float(HalfW), float(HalfH));
-                float SD = DepthTex.SampleLevel(NearSamp, TapUV, 0).r;
+                uint2 TapFullPx = min(uint2(C) * 2u, uint2(FullW - 1u, FullH - 1u));
+                float SD = DepthTex.Load(int3(TapFullPx, 0)).r;
                 if (SD > 1e-6)
                 {
                     float SLinCm = min(NearZ / max(SD, 1e-6), 60000.0);
-                    float3 SN = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, TapUV, 0).xy);
+                    float3 SN = DecodeOctNormal(GBBTex.Load(int3(TapFullPx, 0)).xy);
                     float RelD = abs(SLinCm - LinearCm) / max(LinearCm, 10.0);
                     bAccept = (RelD < 0.05 && dot(SN, N) > 0.85);
                 }
@@ -114,7 +119,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         CurrLum = FireflyCap;
     }
 
-    float2 MV = MVTex.SampleLevel(NearSamp, UV, 0).xy;
+    float2 MV = MVTex.Load(int3(FullPx, 0)).xy;
     float2 PrevUV = UV - MV;
 
     bool bValidHistory = (PC.bHasHistory != 0u) && all(PrevUV >= 0.0) && all(PrevUV <= 1.0);

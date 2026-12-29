@@ -1,13 +1,87 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include <filesystem>
 
-// Centralized UE-style path helpers. All runtime-generated caches live under <ProjectRoot>/cache/.
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+// Centralized UE-style path helpers. Supports both dev workspace (UNICORN_SOURCE_DIR)
+// and standalone packaged game builds (GameManifest.json beside the executable).
 struct FPaths
 {
+    static FString GetExecutableDir()
+    {
+#ifdef _WIN32
+        char Buf[MAX_PATH * 2]{};
+        const DWORD Len = GetModuleFileNameA(nullptr, Buf, static_cast<DWORD>(sizeof(Buf)));
+        if (Len > 0)
+        {
+            return std::filesystem::path(Buf).parent_path().generic_string();
+        }
+#endif
+        std::error_code Ec;
+        return std::filesystem::current_path(Ec).generic_string();
+    }
+
+    static bool& PackagedBuildFlagRef()
+    {
+        static bool bPackaged = false;
+        return bPackaged;
+    }
+
+    static FString& RuntimeRootRef()
+    {
+        static FString Root = []() -> FString {
+            const FString ExeDir = GetExecutableDir();
+            std::error_code Ec;
+            if (!ExeDir.empty() && std::filesystem::exists(std::filesystem::path(ExeDir) / "GameManifest.json", Ec))
+            {
+                PackagedBuildFlagRef() = true;
+                return ExeDir;
+            }
+            if (!ExeDir.empty() &&
+                std::filesystem::exists(std::filesystem::path(ExeDir) / "Content", Ec) &&
+                !std::filesystem::exists(std::filesystem::path(ExeDir) / "Source", Ec))
+            {
+                PackagedBuildFlagRef() = true;
+                return ExeDir;
+            }
+            return FString(UNICORN_SOURCE_DIR);
+        }();
+        return Root;
+    }
+
+    static void InitializeRuntimeRoot(const FString& ExplicitRoot = "")
+    {
+        if (!ExplicitRoot.empty())
+        {
+            RuntimeRootRef() = std::filesystem::path(ExplicitRoot).generic_string();
+            std::error_code Ec;
+            PackagedBuildFlagRef() = std::filesystem::exists(std::filesystem::path(ExplicitRoot) / "GameManifest.json", Ec);
+            return;
+        }
+        (void)RuntimeRootRef();
+    }
+
+    static bool IsPackagedBuild()
+    {
+        (void)RuntimeRootRef();
+        return PackagedBuildFlagRef();
+    }
+
     static FString ProjectDir()
     {
-        return FString(UNICORN_SOURCE_DIR);
+        return RuntimeRootRef();
+    }
+
+    static FString GameManifestPath()
+    {
+        return ProjectDir() + "/GameManifest.json";
     }
 
     static FString ContentDir()
@@ -18,6 +92,12 @@ struct FPaths
     static FString ScenesDir()
     {
         return ContentDir() + "/Scenes";
+    }
+
+    // Offline precompiled SPIR-V directory for standalone packaged builds
+    static FString PrecompiledShadersDir()
+    {
+        return ProjectDir() + "/Shaders/Compiled";
     }
 
     static FString CacheDir()

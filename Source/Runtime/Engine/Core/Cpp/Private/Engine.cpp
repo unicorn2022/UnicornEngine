@@ -8,7 +8,14 @@
 #include <SDL.h>
 #include <SDL_syswm.h>
 #include <SDL_vulkan.h>
+#ifdef _WIN32
 #include <windows.h>
+#endif
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
+#include <fstream>
+#include <sstream>
 
 float UEngine::GetWindowDpiScale() const
 {
@@ -121,9 +128,46 @@ void UEngine::UpdateCameraInput(UWorld& World, float DeltaSec, bool bAllowWASD)
 
 int32 UEngine::Run(const FEngineInitParams& Params)
 {
+    FPaths::InitializeRuntimeRoot();
     InitParams = Params;
     SetCurrentThreadName("GameThread");
     GTIdHash = static_cast<uint32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+
+    // M18 Packaged Build: auto-read GameManifest.json beside the executable when CLI args omit overrides
+    if (FPaths::IsPackagedBuild())
+    {
+        std::ifstream MF(FPaths::GameManifestPath(), std::ios::binary);
+        if (MF.is_open())
+        {
+            std::ostringstream SS;
+            SS << MF.rdbuf();
+            const FString Text = SS.str();
+            auto ReadStr = [&](const char* Key) -> FString {
+                const FString Tok = FString("\"") + Key + "\"";
+                size_t P = Text.find(Tok);
+                if (P == FString::npos) return {};
+                P = Text.find(':', P + Tok.size());
+                if (P == FString::npos) return {};
+                P = Text.find('"', P + 1);
+                if (P == FString::npos) return {};
+                size_t E = Text.find('"', P + 1);
+                return (E == FString::npos) ? FString{} : Text.substr(P + 1, E - P - 1);
+            };
+            if (InitParams.ScenePath.empty() && InitParams.ModelPath.empty())
+            {
+                const FString DefScene = ReadStr("DefaultScene");
+                if (!DefScene.empty())
+                {
+                    InitParams.ScenePath = (std::filesystem::path(FPaths::ProjectDir()) / DefScene).generic_string();
+                }
+            }
+            if (InitParams.WindowTitle == "UnicornEngine Game (M4)" || InitParams.WindowTitle == "UnicornEngine Game")
+            {
+                const FString Title = ReadStr("WindowTitle");
+                if (!Title.empty()) InitParams.WindowTitle = Title;
+            }
+        }
+    }
 
     FLocalizationManager::Get().LoadDefaultEngineLanguages();
     FTaskGraph::Get().Initialize();
@@ -632,6 +676,32 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
             ? -static_cast<float>(Ev.wheel.y)
             : static_cast<float>(Ev.wheel.y);
         ActiveWorld->Camera.AdjustMoveSpeedByWheel(WheelDelta);
+    }
+    // M18-4 Android dual-zone touch input (left screen: move, right screen: camera look)
+    else if (Ev.type == SDL_FINGERMOTION && ActiveWorld)
+    {
+        const float MoveSpeed = ActiveWorld->Camera.MoveSpeed;
+        if (Ev.tfinger.x < 0.5f)
+        {
+            const float YawRad = ActiveWorld->Camera.YawDeg * (3.14159265f / 180.0f);
+            const float PitchRad = ActiveWorld->Camera.PitchDeg * (3.14159265f / 180.0f);
+            const FVector Forward(
+                std::cos(PitchRad) * std::cos(YawRad),
+                std::cos(PitchRad) * std::sin(YawRad),
+                std::sin(PitchRad));
+            const FVector Right = FVector::CrossProduct(FVector(0.0f, 0.0f, 1.0f), Forward).GetSafeNormal();
+            ActiveWorld->Camera.Position = ActiveWorld->Camera.Position
+                + (Forward * (-Ev.tfinger.dy * 10.0f) + Right * (Ev.tfinger.dx * 10.0f)) * MoveSpeed * 0.08f;
+            ActiveWorld->SyncCameraToNode();
+        }
+        else
+        {
+            constexpr float TouchLookSens = 140.0f;
+            ActiveWorld->Camera.YawDeg += Ev.tfinger.dx * TouchLookSens;
+            ActiveWorld->Camera.PitchDeg = std::clamp(ActiveWorld->Camera.PitchDeg - Ev.tfinger.dy * TouchLookSens, -85.0f, 85.0f);
+            ActiveWorld->SyncCameraToNode();
+        }
+        return true;
     }
     return false;
 }

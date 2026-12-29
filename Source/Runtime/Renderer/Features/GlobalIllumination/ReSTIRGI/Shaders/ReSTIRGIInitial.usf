@@ -287,10 +287,12 @@ float3 ShadeRTHit(
                     float HitLinZ   = NearZ / max(PrevClip.z / PrevClip.w, 1e-6);
                     float SceneLinZ = NearZ / max(SceneD, 1e-6);
                     float3 SceneN   = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, PrevUV, 0).xy);
-                    if (abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.03 && dot(HitN, SceneN) > 0.65)
+                    float3 ToCam    = normalize(View.CameraPos - HitPos);
+                    if (dot(SceneN, ToCam) < 0.0) SceneN = -SceneN;
+                    if (abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.03 && dot(HitN, SceneN) > 0.75)
                     {
                         float FeedbackGain = 1.0 - pow(0.55, float(MaxBounces - 1u));
-                        float3 PrevLo = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb * FeedbackGain;
+                        float3 PrevLo = PrevColorTex.SampleLevel(NearSamp, PrevUV, 0).rgb * FeedbackGain;
                         float PLum = Luminance(PrevLo);
                         if (PLum > 12.0) PrevLo *= (12.0 / PLum);
                         return PrevLo;
@@ -428,14 +430,18 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer OutRes = BindlessBuffers[NonUniformResourceIndex(PC.OutReservoirBufIdx)];
     RWTexture2D<float4> OutDN  = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthNormUavIdx)];
 
-    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
     SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
     Texture2D DepthTex    = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
     Texture2D GBBTex      = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)];
 
+    uint FullW = 1u, FullH = 1u;
+    DepthTex.GetDimensions(FullW, FullH);
+    uint2 FullPx = min(DTid.xy * 2u, uint2(FullW - 1u, FullH - 1u));
+    float2 UV = (float2(FullPx) + 0.5) / float2(float(FullW), float(FullH));
+
     float NearZ = View.NearZ;
-    float Depth = DepthTex.SampleLevel(NearSamp, UV, 0).r;
+    float Depth = DepthTex.Load(int3(FullPx, 0)).r;
     if (Depth <= 1e-6)
     {
         OutDN[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -456,7 +462,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
     float3 V = normalize(CameraPos - WorldPos);
-    float3 N = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, UV, 0).xy);
+    float3 N = DecodeOctNormal(GBBTex.Load(int3(FullPx, 0)).xy);
     if (dot(N, V) < 0.0) N = -N;
     float LinearCm = NearZ / max(Depth, 1e-6);
 

@@ -1019,6 +1019,19 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
                 TriggerSaveScene();
             if (ImGui::MenuItem("场景另存为 (.uscene)..."))
                 TriggerSaveSceneAs();
+            if (ImGui::MenuItem("导出游戏 (M18)..."))
+            {
+                bShowExportModal = true;
+                if (ExportOutputDirBuf[0] == '\0')
+                {
+                    const FString DefaultOut = FPaths::ProjectDir() + "/Exports";
+                    std::snprintf(ExportOutputDirBuf, sizeof(ExportOutputDirBuf), "%s", DefaultOut.c_str());
+                }
+                if (ExportConfig.ScenePath.empty() && ActiveWorld)
+                {
+                    ExportConfig.ScenePath = ActiveWorld->SceneFilePath;
+                }
+            }
             ImGui::Separator();
             if (ImGui::MenuItem(LOCTEXT("Menu_SaveGraph", "保存特效图 (.ugraph)").ToString().c_str()))
                 Pipeline.SaveGraphAsset(DefaultGraphPath);
@@ -1200,6 +1213,81 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         const float ElapsedSec = std::chrono::duration<float>(
             std::chrono::steady_clock::now() - ActiveImportTask->StartTime).count();
         ImportModal.Draw(ActiveImportTask->Progress.get(), ElapsedSec);
+    }
+
+    // M18 Cross-platform Game Export Modal
+    if (bShowExportModal)
+    {
+        ImGui::OpenPopup("导出游戏 (Windows / Android / Web)###GameExportModal");
+    }
+    if (ImGui::BeginPopupModal("导出游戏 (Windows / Android / Web)###GameExportModal", &bShowExportModal, ImGuiWindowFlags_AlwaysAutoResize))
+    {
+        const bool bBusy = ExportProgress.bRunning.load();
+        int PlatformIdx = static_cast<int>(ExportConfig.Platform);
+        const char* PlatformItems[] = { "Windows (.exe 独立包)", "Android (.apk Gradle/NDK 工程)", "Web (WASM + WebGPU 路线 W2)" };
+        ImGui::BeginDisabled(bBusy);
+        if (ImGui::Combo("目标平台", &PlatformIdx, PlatformItems, 3))
+        {
+            ExportConfig.Platform = static_cast<EExportPlatform>(PlatformIdx);
+        }
+        int QualityIdx = static_cast<int>(ExportConfig.QualityPreset);
+        const char* QualityItems[] = { "低 (Low)", "中 (Medium)", "高 (High)" };
+        if (ImGui::Combo("画质预设", &QualityIdx, QualityItems, 3))
+        {
+            ExportConfig.QualityPreset = static_cast<EExportQualityPreset>(QualityIdx);
+        }
+        ImGui::InputText("游戏名称", ExportGameNameBuf, sizeof(ExportGameNameBuf));
+        ImGui::InputText("输出目录", ExportOutputDirBuf, sizeof(ExportOutputDirBuf));
+        ImGui::InputText("自定义图标 (.ico)", ExportIconPathBuf, sizeof(ExportIconPathBuf));
+        int Res[2] = { static_cast<int>(ExportConfig.Width), static_cast<int>(ExportConfig.Height) };
+        if (ImGui::InputInt2("默认分辨率", Res))
+        {
+            ExportConfig.Width = static_cast<uint32>(std::max(320, Res[0]));
+            ExportConfig.Height = static_cast<uint32>(std::max(240, Res[1]));
+        }
+        ImGui::Checkbox("打包离线预编译 SPIR-V Shader", &ExportConfig.bIncludePrecompiledShaders);
+        ImGui::EndDisabled();
+
+        ImGui::Separator();
+        if (bBusy || ExportProgress.bFinished.load())
+        {
+            ImGui::ProgressBar(ExportProgress.Fraction.load(), ImVec2(460.0f, 0.0f));
+            ImGui::TextWrapped("%s", ExportProgress.GetStage().c_str());
+        }
+
+        ImGui::Spacing();
+        if (!bBusy)
+        {
+            if (ImGui::Button("开始导出", ImVec2(120.0f, 0.0f)))
+            {
+                ExportConfig.GameName = ExportGameNameBuf;
+                ExportConfig.OutputDir = ExportOutputDirBuf;
+                ExportConfig.IconPath = ExportIconPathBuf;
+                if (ActiveWorld && !ActiveWorld->SceneFilePath.empty())
+                {
+                    ExportConfig.ScenePath = ActiveWorld->SceneFilePath;
+                }
+                ExportProgress.Reset();
+                const FGameExportConfig CfgCopy = ExportConfig;
+                FTaskGraph::Get().DispatchTask([this, CfgCopy]() {
+                    FGameExporterRegistry::Get().Export(CfgCopy, &ExportProgress);
+                });
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("关闭", ImVec2(100.0f, 0.0f)))
+            {
+                bShowExportModal = false;
+                ImGui::CloseCurrentPopup();
+            }
+        }
+        else
+        {
+            if (ImGui::Button("取消导出", ImVec2(120.0f, 0.0f)))
+            {
+                ExportProgress.bCancelRequested.store(true);
+            }
+        }
+        ImGui::EndPopup();
     }
 
     ImGui::Render();

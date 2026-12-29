@@ -6,6 +6,9 @@
 #include "CascadedShadowPass.h"
 #include "ShaderCompiler.h"
 #include "SharedGpuTypes.h"
+#include "GameManifest.h"
+#include "GameExporter.h"
+#include "WebGPUDynamicRHI.h"
 #include <cmath>
 #include <filesystem>
 
@@ -193,6 +196,41 @@ int main()
         check(OutOn.bSuccess && !OutOn.SpirvBytes.empty());
         UNICORN_LOG(LogTemp, Display, "[PASS] DDGIRayTrace.usf 双变体编译与 SPIR-V 反射测试 (Voxel=%zuB, RayQuery=%zuB)",
             OutOff.SpirvBytes.size(), OutOn.SpirvBytes.size());
+    }
+
+    // 6. Test M18 GameManifest roundtrip, Exporter Registry (Win/Android/Web) & WebGPURHI profile
+    {
+        FGameManifest M;
+        M.GameName = "UnitTestGame";
+        M.DefaultScene = "Content/Scenes/CornellBox/CornellBox.uscene";
+        M.Platform = "android";
+        M.Width = 1280;
+        M.Height = 720;
+        M.bEnableDLSS = false;
+        M.bEnableRayQuery = false;
+
+        const FString Json = M.ToJson();
+        FGameManifest Loaded;
+        check(Loaded.FromJson(Json));
+        check(Loaded.GameName == M.GameName);
+        check(Loaded.DefaultScene == M.DefaultScene);
+        check(Loaded.Platform == "android");
+        check(Loaded.Width == 1280 && Loaded.Height == 720);
+        check(!Loaded.bEnableDLSS && !Loaded.bEnableRayQuery);
+
+        auto& Reg = FGameExporterRegistry::Get();
+        check(Reg.GetExporter(EExportPlatform::Windows) != nullptr);
+        check(Reg.GetExporter(EExportPlatform::Android) != nullptr);
+        check(Reg.GetExporter(EExportPlatform::Web) != nullptr);
+
+        FWebGPUDynamicRHI WebRHI;
+        check(WebRHI.Initialize(nullptr, 640, 360, false));
+        check(!WebRHI.GetCapabilities().bRayQuery);
+        check(!WebRHI.GetCapabilities().bDescriptorIndexing);
+        auto Buf = WebRHI.CreateBuffer({ 256, 16, EBufferUsageFlags::StorageBuffer, "TestWGPUBuf" });
+        check(Buf && Buf->GetSize() == 256);
+        WebRHI.Shutdown();
+        UNICORN_LOG(LogTemp, Display, "[PASS] M18 GameManifest / 三端导出器注册表 / WebGPURHI 能力验证测试");
     }
 
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");
