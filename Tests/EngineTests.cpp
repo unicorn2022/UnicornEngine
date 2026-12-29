@@ -230,7 +230,30 @@ int main()
         auto Buf = WebRHI.CreateBuffer({ 256, 16, EBufferUsageFlags::StorageBuffer, "TestWGPUBuf" });
         check(Buf && Buf->GetSize() == 256);
         WebRHI.Shutdown();
-        UNICORN_LOG(LogTemp, Display, "[PASS] M18 GameManifest / 三端导出器注册表 / WebGPURHI 能力验证测试");
+
+        // Smoke test actual Web export (index.html + scene_web.js + README.md + StartWebPreview.bat)
+        const std::filesystem::path SmokeOut = FPaths::CacheDir() + "/Tests/WebExportSmoke";
+        std::error_code Ec;
+        std::filesystem::remove_all(SmokeOut, Ec);
+        FGameExportConfig WebCfg;
+        WebCfg.Platform = EExportPlatform::Web;
+        WebCfg.OutputDir = SmokeOut.generic_string();
+        WebCfg.ScenePath = FPaths::ScenesDir() + "/CornellBox/CornellBox.uscene";
+        WebCfg.GameName = "SmokeWeb";
+        WebCfg.bIncludePrecompiledShaders = false;
+        const FExportResult WebRes = Reg.Export(WebCfg, nullptr);
+        check(WebRes.bSuccess);
+        const std::filesystem::path WebPkg = SmokeOut / "SmokeWeb_Web";
+        check(std::filesystem::exists(WebPkg / "index.html"));
+        check(std::filesystem::exists(WebPkg / "scene_web.js"));
+        check(std::filesystem::exists(WebPkg / "README.md"));
+        check(std::filesystem::exists(WebPkg / "StartWebPreview.bat"));
+        check(std::filesystem::exists(WebPkg / "serve_local.py"));
+        check(std::filesystem::exists(WebPkg / "GameManifest.json"));
+        check(std::filesystem::file_size(WebPkg / "README.md") > 100);
+        check(std::filesystem::file_size(WebPkg / "scene_web.js") > 100);
+        std::filesystem::remove_all(SmokeOut, Ec);
+        UNICORN_LOG(LogTemp, Display, "[PASS] M18 GameManifest / 三端导出器注册表 / Web 导出包完整性 / WebGPURHI 能力验证测试");
     }
 
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");

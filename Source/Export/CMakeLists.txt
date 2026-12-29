@@ -18,4 +18,5 @@ target_include_directories(Export PUBLIC
 target_link_libraries(Export PUBLIC
     Unicorn::Core
     Unicorn::RenderCore
+    Unicorn::AssetCore
 )
