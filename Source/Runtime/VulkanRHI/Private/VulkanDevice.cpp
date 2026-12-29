@@ -6,6 +6,10 @@
 #include <SDL_vulkan.h>
 #include <filesystem>
 #include <fstream>
+#if defined(UNICORN_ENABLE_DLSS) && UNICORN_ENABLE_DLSS
+#include <nvsdk_ngx.h>
+#include <nvsdk_ngx_vk.h>
+#endif
 
 DEFINE_LOG_CATEGORY(LogVulkanRHI);
 
@@ -183,6 +187,33 @@ bool FVulkanDynamicRHI::CreateInstance(void* SDLWindow)
     }
     TArray<const char*> Extensions(ExtCount);
     SDL_Vulkan_GetInstanceExtensions(static_cast<SDL_Window*>(SDLWindow), &ExtCount, Extensions.data());
+
+#if defined(UNICORN_ENABLE_DLSS) && UNICORN_ENABLE_DLSS
+    {
+        unsigned int NgxInstCount = 0, NgxDevCount = 0;
+        const char** NgxInstExts = nullptr;
+        const char** NgxDevExts = nullptr;
+        if (NVSDK_NGX_SUCCEED(NVSDK_NGX_VULKAN_RequiredExtensions(&NgxInstCount, &NgxInstExts, &NgxDevCount, &NgxDevExts)))
+        {
+            uint32 AvailCount = 0;
+            vkEnumerateInstanceExtensionProperties(nullptr, &AvailCount, nullptr);
+            TArray<VkExtensionProperties> AvailExts(AvailCount);
+            if (AvailCount > 0) vkEnumerateInstanceExtensionProperties(nullptr, &AvailCount, AvailExts.data());
+            for (unsigned int i = 0; i < NgxInstCount; ++i)
+            {
+                const char* Req = NgxInstExts[i];
+                if (!Req) continue;
+                bool bFound = false;
+                for (const auto& E : AvailExts)
+                    if (std::strcmp(E.extensionName, Req) == 0) { bFound = true; break; }
+                bool bDup = false;
+                for (const char* Cur : Extensions)
+                    if (std::strcmp(Cur, Req) == 0) { bDup = true; break; }
+                if (bFound && !bDup) Extensions.push_back(Req);
+            }
+        }
+    }
+#endif
 
     TArray<const char*> Layers;
 #if UNICORN_ENABLE_VALIDATION
@@ -503,6 +534,35 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     if (bHasEXTCalibratedTimestamps)
     {
         DeviceExtensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    }
+#endif
+
+#if defined(UNICORN_ENABLE_DLSS) && UNICORN_ENABLE_DLSS
+    {
+        unsigned int NgxInstCount = 0, NgxDevCount = 0;
+        const char** NgxInstExts = nullptr;
+        const char** NgxDevExts = nullptr;
+        if (NVSDK_NGX_SUCCEED(NVSDK_NGX_VULKAN_RequiredExtensions(&NgxInstCount, &NgxInstExts, &NgxDevCount, &NgxDevExts)))
+        {
+            uint32 AvailCount = 0;
+            vkEnumerateDeviceExtensionProperties(PhysicalDevice, nullptr, &AvailCount, nullptr);
+            TArray<VkExtensionProperties> AvailExts(AvailCount);
+            if (AvailCount > 0) vkEnumerateDeviceExtensionProperties(PhysicalDevice, nullptr, &AvailCount, AvailExts.data());
+            for (unsigned int i = 0; i < NgxDevCount; ++i)
+            {
+                const char* Req = NgxDevExts[i];
+                if (!Req) continue;
+                // Vulkan 1.2 core bufferDeviceAddress is already enabled; VUID-VkDeviceCreateInfo-pNext-04748 forbids VK_EXT_buffer_device_address alongside it.
+                if (std::strcmp(Req, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) continue;
+                bool bFound = false;
+                for (const auto& E : AvailExts)
+                    if (std::strcmp(E.extensionName, Req) == 0) { bFound = true; break; }
+                bool bDup = false;
+                for (const char* Cur : DeviceExtensions)
+                    if (std::strcmp(Cur, Req) == 0) { bDup = true; break; }
+                if (bFound && !bDup) DeviceExtensions.push_back(Req);
+            }
+        }
     }
 #endif
 

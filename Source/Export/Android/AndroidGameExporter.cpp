@@ -1,4 +1,5 @@
 #include "AndroidGameExporter.h"
+#include "Misc/Paths.h"
 #include "AssetCooker.h"
 #include "GameManifest.h"
 #include "ShaderCompiler.h"
@@ -145,10 +146,15 @@ FExportResult FAndroidGameExporter::Export(const FGameExportConfig& Config, FExp
     Manifest.SaveToFile((AssetsDir / "GameManifest.json").generic_string());
     ++Res.CopiedFiles;
 
-    const char* NdkHome = std::getenv("ANDROID_NDK_HOME");
-    const char* SdkRoot = std::getenv("ANDROID_SDK_ROOT");
+    const char* NdkEnv = std::getenv("ANDROID_NDK_HOME");
+    const char* SdkEnv = std::getenv("ANDROID_SDK_ROOT");
+    const FString ThirdPartyNdk = FPaths::ProjectDir() + "/ThirdParty/android_ndk-src";
+    const FString ThirdPartyGradle = FPaths::ProjectDir() + "/ThirdParty/gradle_dist-src";
+    const bool bHasNdk = (NdkEnv && NdkEnv[0] != '\0') || fs::exists(ThirdPartyNdk, Ec);
+    const bool bHasSdk = (SdkEnv && SdkEnv[0] != '\0');
+    const bool bHasGradle = fs::exists(OutRoot / "gradlew.bat", Ec) || fs::exists(OutRoot / "gradlew", Ec) || fs::exists(ThirdPartyGradle, Ec);
     bool bBuiltApk = false;
-    if (Config.bRunPlatformToolchain && NdkHome && SdkRoot && fs::exists(OutRoot / "gradlew", Ec))
+    if (Config.bRunPlatformToolchain && bHasNdk && bHasSdk && bHasGradle)
     {
         if (Progress) Progress->SetStage(0.90f, "检测到 Android NDK/SDK，正在执行 gradlew assembleRelease...");
         const FString Cmd = "cd /d \"" + OutRoot.string() + "\" && gradlew.bat assembleRelease";

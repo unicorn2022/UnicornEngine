@@ -3,9 +3,11 @@ setlocal
 chcp 65001 >nul
 title UnicornEngine
 
-cd /d "%~dp0"
+for %%I in ("%~dp0..") do set "REPO_ROOT=%%~fI"
+cd /d "%REPO_ROOT%"
 
-set "EXE_PATH=%~dp0build\bin\UnicornGame.exe"
+set "EXE_PATH=%REPO_ROOT%\build-vs\bin\RelWithDebInfo\UnicornGame.exe"
+if not exist "%EXE_PATH%" set "EXE_PATH=%REPO_ROOT%\build\bin\UnicornGame.exe"
 
 if not exist "%EXE_PATH%" (
     echo [UnicornEngine] 未找到可执行文件: %EXE_PATH%
@@ -55,16 +57,16 @@ if not exist "%EXE_PATH%" (
     )
     set "VSLANG=1033"
     if defined NINJA_EXE (
-        "%CMAKE_EXE%" -S "%~dp0" -B "%~dp0build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded -DFETCHCONTENT_UPDATES_DISCONNECTED=ON -DCMAKE_MAKE_PROGRAM="%NINJA_EXE%"
+        "%CMAKE_EXE%" -S "%REPO_ROOT%" -B "%REPO_ROOT%\build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded -DFETCHCONTENT_UPDATES_DISCONNECTED=ON -DCMAKE_MAKE_PROGRAM="%NINJA_EXE%"
     ) else (
-        "%CMAKE_EXE%" -S "%~dp0" -B "%~dp0build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
+        "%CMAKE_EXE%" -S "%REPO_ROOT%" -B "%REPO_ROOT%\build" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded -DFETCHCONTENT_UPDATES_DISCONNECTED=ON
     )
     if errorlevel 1 (
         echo [UnicornEngine] CMake 配置失败。
         pause
         exit /b 1
     )
-    "%CMAKE_EXE%" --build "%~dp0build" --target UnicornGame
+    "%CMAKE_EXE%" --build "%REPO_ROOT%\build" --target UnicornGame
     if errorlevel 1 (
         echo [UnicornEngine] 编译失败。
         pause

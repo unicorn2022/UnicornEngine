@@ -4,3 +4,6 @@ target_link_libraries(VulkanRHI
     PUBLIC  Unicorn::RHI
     PRIVATE Unicorn::VulkanSDK Unicorn::SDL2
 )
+if(TARGET Unicorn::NvidiaDLSS)
+    target_link_libraries(VulkanRHI PRIVATE Unicorn::NvidiaDLSS)
+endif()

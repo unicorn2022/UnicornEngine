@@ -18,6 +18,15 @@ function(unicorn_setup_third_party)
     if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/imgui-src/imgui.h")
         set(FETCHCONTENT_SOURCE_DIR_IMGUI "${CMAKE_SOURCE_DIR}/ThirdParty/imgui-src" CACHE PATH "" FORCE)
     endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/nvidia_dlss-src/include/nvsdk_ngx_vk.h")
+        set(FETCHCONTENT_SOURCE_DIR_NVIDIA_DLSS "${CMAKE_SOURCE_DIR}/ThirdParty/nvidia_dlss-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/wgpu_native-src/include/webgpu/webgpu.h")
+        set(FETCHCONTENT_SOURCE_DIR_WGPU_NATIVE "${CMAKE_SOURCE_DIR}/ThirdParty/wgpu_native-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/emsdk-src/emsdk.py")
+        set(FETCHCONTENT_SOURCE_DIR_EMSDK "${CMAKE_SOURCE_DIR}/ThirdParty/emsdk-src" CACHE PATH "" FORCE)
+    endif()
 
     # ------------------------------------------------------------------------
     # 1. meshoptimizer (Vertex cache, overdraw, auto LOD, Meshlet builder)
@@ -107,5 +116,157 @@ function(unicorn_setup_third_party)
         )
         target_compile_definitions(Unicorn_ImGui PUBLIC IMGUI_IMPL_VULKAN_USE_VOLK)
         target_link_libraries(Unicorn_ImGui PUBLIC Unicorn::VulkanSDK Unicorn::SDL2)
+    endif()
+
+    # ------------------------------------------------------------------------
+    # 5. NVIDIA DLSS / NGX SDK (M22-1: DLSS-SR + DLSS-RR / DLRR)
+    # ------------------------------------------------------------------------
+    if(UNICORN_FETCH_DLSS AND NOT (WIN32 OR (UNIX AND NOT APPLE)))
+        message(STATUS "[UnicornEngine] NVIDIA DLSS SDK 仅支持 Windows/Linux x86_64，当前平台跳过下载。")
+    elseif(UNICORN_FETCH_DLSS)
+        FetchContent_Declare(
+            nvidia_dlss
+            GIT_REPOSITORY https://github.com/NVIDIA/DLSS.git
+            GIT_TAG        v310.5.3
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_GetProperties(nvidia_dlss)
+        if(NOT nvidia_dlss_POPULATED)
+            message(STATUS "[UnicornEngine] 正在下载 NVIDIA DLSS/NGX SDK (v310.5.3) 至 ThirdParty/nvidia_dlss-src ...")
+            FetchContent_Populate(nvidia_dlss)
+        endif()
+        set(UNICORN_NGX_SDK_DIR "${nvidia_dlss_SOURCE_DIR}" CACHE PATH "Path to NVIDIA NGX SDK" FORCE)
+    endif()
+
+    if(UNICORN_NGX_SDK_DIR AND EXISTS "${UNICORN_NGX_SDK_DIR}/include/nvsdk_ngx_vk.h")
+        set(_NGX_LIB "")
+        set(_NGX_DLLS "")
+        if(WIN32)
+            foreach(_CAND
+                "${UNICORN_NGX_SDK_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib"
+                "${UNICORN_NGX_SDK_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
+                if(EXISTS "${_CAND}")
+                    set(_NGX_LIB "${_CAND}")
+                    break()
+                endif()
+            endforeach()
+            foreach(_DLL
+                "${UNICORN_NGX_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll"
+                "${UNICORN_NGX_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll")
+                if(EXISTS "${_DLL}")
+                    list(APPEND _NGX_DLLS "${_DLL}")
+                endif()
+            endforeach()
+        elseif(UNIX AND NOT APPLE)
+            foreach(_CAND "${UNICORN_NGX_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a")
+                if(EXISTS "${_CAND}")
+                    set(_NGX_LIB "${_CAND}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+
+        if(_NGX_LIB)
+            if(NOT TARGET Unicorn::NvidiaDLSS)
+                add_library(Unicorn_NvidiaDLSS INTERFACE)
+                add_library(Unicorn::NvidiaDLSS ALIAS Unicorn_NvidiaDLSS)
+                target_include_directories(Unicorn_NvidiaDLSS INTERFACE "${UNICORN_NGX_SDK_DIR}/include")
+                target_link_libraries(Unicorn_NvidiaDLSS INTERFACE "${_NGX_LIB}")
+            endif()
+            set(UNICORN_ENABLE_DLSS ON CACHE BOOL "Enable NVIDIA DLSS-SR and DLSS-RR (DLRR)" FORCE)
+            set(UNICORN_DLSS_RUNTIME_DLLS "${_NGX_DLLS}" CACHE INTERNAL "DLSS runtime DLLs to copy")
+            message(STATUS "[UnicornEngine] NVIDIA DLSS/NGX SDK 已就绪: ${UNICORN_NGX_SDK_DIR} (Lib=${_NGX_LIB})")
+        else()
+            message(WARNING "[UnicornEngine] 已找到 NGX 头文件，但未找到适配当前平台的静态库: ${UNICORN_NGX_SDK_DIR}")
+        endif()
+    endif()
+
+    # ------------------------------------------------------------------------
+    # 6. gfx-rs wgpu-native (M22-3: Real Native WebGPURHI Backend)
+    # ------------------------------------------------------------------------
+    set(_UNICORN_WGPU_READY OFF)
+    if(UNICORN_FETCH_WGPU AND (WIN32 OR (UNIX AND NOT APPLE)))
+        if(WIN32)
+            set(_WGPU_URL "https://github.com/gfx-rs/wgpu-native/releases/download/v27.0.4.1/wgpu-windows-x86_64-msvc-release.zip")
+        else()
+            set(_WGPU_URL "https://github.com/gfx-rs/wgpu-native/releases/download/v27.0.4.1/wgpu-linux-x86_64-release.zip")
+        endif()
+        FetchContent_Declare(
+            wgpu_native
+            URL "${_WGPU_URL}"
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_GetProperties(wgpu_native)
+        if(NOT wgpu_native_POPULATED)
+            message(STATUS "[UnicornEngine] 正在下载 wgpu-native (v27.0.4.1) 至 ThirdParty/wgpu_native-src ...")
+            FetchContent_Populate(wgpu_native)
+        endif()
+
+        if(EXISTS "${wgpu_native_SOURCE_DIR}/include/webgpu/webgpu.h")
+            if(WIN32 AND EXISTS "${wgpu_native_SOURCE_DIR}/lib/wgpu_native.dll.lib" AND EXISTS "${wgpu_native_SOURCE_DIR}/lib/wgpu_native.dll")
+                if(NOT TARGET Unicorn::WebGPU)
+                    add_library(Unicorn_WebGPU SHARED IMPORTED GLOBAL)
+                    add_library(Unicorn::WebGPU ALIAS Unicorn_WebGPU)
+                    set_target_properties(Unicorn_WebGPU PROPERTIES
+                        IMPORTED_IMPLIB "${wgpu_native_SOURCE_DIR}/lib/wgpu_native.dll.lib"
+                        IMPORTED_LOCATION "${wgpu_native_SOURCE_DIR}/lib/wgpu_native.dll"
+                        INTERFACE_INCLUDE_DIRECTORIES "${wgpu_native_SOURCE_DIR}/include"
+                    )
+                endif()
+                set(UNICORN_WGPU_RUNTIME_DLL "${wgpu_native_SOURCE_DIR}/lib/wgpu_native.dll" CACHE INTERNAL "wgpu_native runtime DLL")
+                set(_UNICORN_WGPU_READY ON)
+            elseif(UNIX AND NOT APPLE AND EXISTS "${wgpu_native_SOURCE_DIR}/lib/libwgpu_native.so")
+                if(NOT TARGET Unicorn::WebGPU)
+                    add_library(Unicorn_WebGPU SHARED IMPORTED GLOBAL)
+                    add_library(Unicorn::WebGPU ALIAS Unicorn_WebGPU)
+                    set_target_properties(Unicorn_WebGPU PROPERTIES
+                        IMPORTED_LOCATION "${wgpu_native_SOURCE_DIR}/lib/libwgpu_native.so"
+                        INTERFACE_INCLUDE_DIRECTORIES "${wgpu_native_SOURCE_DIR}/include"
+                    )
+                endif()
+                set(_UNICORN_WGPU_READY ON)
+            endif()
+        endif()
+    endif()
+    set(UNICORN_HAS_WGPU_NATIVE "${_UNICORN_WGPU_READY}" CACHE INTERNAL "Whether wgpu-native SDK is available")
+    if(_UNICORN_WGPU_READY)
+        message(STATUS "[UnicornEngine] wgpu-native SDK 已就绪: ${wgpu_native_SOURCE_DIR}")
+    endif()
+
+    # ------------------------------------------------------------------------
+    # 7. Optional Export SDKs: Emscripten (M22-4) & Android NDK/Gradle (M22-2)
+    # ------------------------------------------------------------------------
+    if(UNICORN_FETCH_EMSDK)
+        FetchContent_Declare(
+            emsdk
+            GIT_REPOSITORY https://github.com/emscripten-core/emsdk.git
+            GIT_TAG        3.1.74
+            GIT_SHALLOW    TRUE
+        )
+        FetchContent_GetProperties(emsdk)
+        if(NOT emsdk_POPULATED)
+            message(STATUS "[UnicornEngine] 正在下载 Emscripten SDK (3.1.74) 至 ThirdParty/emsdk-src ...")
+            FetchContent_Populate(emsdk)
+        endif()
+    endif()
+
+    if(UNICORN_FETCH_ANDROID_NDK)
+        if(WIN32)
+            set(_NDK_URL "https://dl.google.com/android/repository/android-ndk-r27c-windows.zip")
+        else()
+            set(_NDK_URL "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip")
+        endif()
+        FetchContent_Declare(android_ndk URL "${_NDK_URL}" DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+        FetchContent_GetProperties(android_ndk)
+        if(NOT android_ndk_POPULATED)
+            message(STATUS "[UnicornEngine] 正在下载 Android NDK r27c 至 ThirdParty/android_ndk-src ...")
+            FetchContent_Populate(android_ndk)
+        endif()
+        FetchContent_Declare(gradle_dist URL "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip" DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
+        FetchContent_GetProperties(gradle_dist)
+        if(NOT gradle_dist_POPULATED)
+            message(STATUS "[UnicornEngine] 正在下载 Gradle 8.11.1 至 ThirdParty/gradle_dist-src ...")
+            FetchContent_Populate(gradle_dist)
+        endif()
     endif()
 endfunction()

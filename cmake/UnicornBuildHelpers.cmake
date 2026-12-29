@@ -246,5 +246,25 @@ function(unicorn_copy_runtime_dlls TARGET_NAME)
                 "$<TARGET_FILE_DIR:${TARGET_NAME}>"
             COMMENT "正在拷贝 SDL2.dll 与 dxcompiler.dll 至输出目录..."
         )
+        if(UNICORN_DLSS_RUNTIME_DLLS)
+            foreach(_DLL ${UNICORN_DLSS_RUNTIME_DLLS})
+                if(EXISTS "${_DLL}")
+                    add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
+                        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                            "${_DLL}"
+                            "$<TARGET_FILE_DIR:${TARGET_NAME}>"
+                        COMMENT "正在拷贝 DLSS 运行时库 ${_DLL}..."
+                    )
+                endif()
+            endforeach()
+        endif()
+        if(UNICORN_WGPU_RUNTIME_DLL AND EXISTS "${UNICORN_WGPU_RUNTIME_DLL}")
+            add_custom_command(TARGET ${TARGET_NAME} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${UNICORN_WGPU_RUNTIME_DLL}"
+                    "$<TARGET_FILE_DIR:${TARGET_NAME}>"
+                COMMENT "正在拷贝 wgpu_native.dll 至输出目录..."
+            )
+        endif()
     endif()
 endfunction()

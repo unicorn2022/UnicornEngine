@@ -164,7 +164,7 @@ bool PT_SampleEmissiveTriangle(
     uint Lo = 0u;
     uint Hi = Count - 1u;
     [loop]
-    for (uint iter = 0u; iter < 16u && Lo < Hi; ++iter)
+    for (uint iter = 0u; iter < 18u && Lo < Hi; ++iter)
     {
         uint Mid = (Lo + Hi) >> 1u;
         FGPUEmissiveTriangle MidTri = EmBuf.Load<FGPUEmissiveTriangle>(Mid * sizeof(FGPUEmissiveTriangle));
@@ -244,7 +244,8 @@ bool PT_TraceShadow(
     uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
     FGPUMaterialData HitMat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
     float3 HitEm = float3(HitMat.EmissiveColor[0], HitMat.EmissiveColor[1], HitMat.EmissiveColor[2]);
-    return (PT_Luminance(HitEm) >= 0.08 && Q.CommittedRayT() > MaxDist * 0.85);
+    float HitT = Q.CommittedRayT();
+    return (PT_Luminance(HitEm) >= 0.08 && (HitT > MaxDist * 0.80 || (MaxDist - HitT) < 40.0));
 }
 #endif
 
@@ -285,6 +286,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     bool bDirectOnly  = (U.ModeFlags & 1u) != 0u;
     bool bEmissiveNEE = (U.ModeFlags & 2u) != 0u && U.EmissiveTriBufIdx != 0xFFFFFFFFu && U.EmissiveTriCount > 0u;
     bool bEnableSky   = (U.ModeFlags & 4u) != 0u;
+    uint RisMCfg      = clamp((U.ModeFlags >> 16u) & 0xFFu, 1u, 64u);
+    uint RisM         = (U.EmissiveTriCount <= 4u) ? 1u : RisMCfg;
+    float MisScale    = (RisM > 1u) ? 4.0 : 1.0;
     uint SPP = max(U.SamplesPerPixel, 1u);
     uint MaxBounces = bDirectOnly ? 1u : max(U.MaxBounces, 1u);
     float3 SunDir = normalize(U.DirLightDir);
@@ -439,7 +443,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     float CosLight = max(abs(dot(HitN, V)), 0.05);
                     float AreaPdf = EmLum / EmTotalPower;
                     float LightPdf = AreaPdf * max(HitT * HitT, 1e-2) / CosLight;
-                    MisW = PrevBsdfPdf / max(PrevBsdfPdf + LightPdf, 1e-6);
+                    MisW = PrevBsdfPdf / max(PrevBsdfPdf + MisScale * LightPdf, 1e-6);
                 }
                 Radiance += Throughput * Emissive * MisW;
             }
@@ -490,36 +494,77 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 }
             }
 
-            // 3. Direct NEE: Power-weighted emissive triangle CDF + Balance Heuristic MIS
+            // 3. Direct NEE: Unbiased Talbot RIS over power-weighted emissive triangle CDF + deterministic Balance MIS
             if (bEmissiveNEE)
             {
                 RWByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(U.EmissiveTriBufIdx)];
-                float3 LPos, LNorm, LEm;
-                float AreaPdf;
-                if (PT_SampleEmissiveTriangle(EmBuf, U.EmissiveTriCount, PT_Rand(Rng), float2(PT_Rand(Rng), PT_Rand(Rng)), LPos, LNorm, LEm, AreaPdf))
+                float Wsum = 0.0;
+                float SelPhat = 0.0;
+                float SelAreaPdf = 0.0;
+                float SelDist = 0.0;
+                float SelDistSq = 0.0;
+                float SelCosL = 0.0;
+                float3 SelLDir = float3(0.0, 0.0, 1.0);
+                float3 SelEm = float3(0.0, 0.0, 0.0);
+                float3 SelBSDF = float3(0.0, 0.0, 0.0);
+                float SelSpecPdf = 0.0;
+                float SelDiffPdf = 0.0;
+
+                [loop]
+                for (uint m = 0u; m < RisM; ++m)
                 {
-                    float3 ToL = LPos - HitPos;
-                    float DistSq = dot(ToL, ToL);
-                    if (DistSq > 1e-2)
+                    float3 CPos, CNorm, CEm;
+                    float CAreaPdf;
+                    if (PT_SampleEmissiveTriangle(EmBuf, U.EmissiveTriCount, PT_Rand(Rng), float2(PT_Rand(Rng), PT_Rand(Rng)), CPos, CNorm, CEm, CAreaPdf))
                     {
-                        float Dist = sqrt(DistSq);
-                        float3 LDir = ToL / Dist;
-                        float NdotL = dot(HitN, LDir);
-                        float CosL = abs(dot(LNorm, -LDir));
-                        if (NdotL > 1e-4 && CosL > 1e-4)
+                        float3 ToL = CPos - HitPos;
+                        float DistSq = dot(ToL, ToL);
+                        if (DistSq > 1e-2)
                         {
-                            if (PT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
-                                HitPos + HitN * RayBias, LDir, Dist, RayBias, true))
+                            float Dist = sqrt(DistSq);
+                            float3 LDir = ToL / Dist;
+                            float NdotL = dot(HitN, LDir);
+                            float CosL = abs(dot(CNorm, -LDir));
+                            if (NdotL > 1e-4 && CosL > 1e-4)
                             {
-                                float LightPdf = AreaPdf * DistSq / max(CosL, 0.05);
                                 float SpecPdf, DiffPdf;
-                                float3 BSDF = PT_EvalPBR_BSDF_Cos(HitN, V, LDir, BaseColor, Metallic, Roughness, SpecPdf, DiffPdf);
-                                float SpecProb = clamp(0.5 * Metallic + 0.25 * (1.0 - Roughness), 0.1, 0.9);
-                                float BsdfPdf = SpecProb * SpecPdf + (1.0 - SpecProb) * DiffPdf;
-                                float MisW = LightPdf / max(LightPdf + BsdfPdf, 1e-6);
-                                Radiance += Throughput * BSDF * LEm * (MisW / max(LightPdf, 1e-6));
+                                float3 CandBSDF = PT_EvalPBR_BSDF_Cos(HitN, V, LDir, BaseColor, Metallic, Roughness, SpecPdf, DiffPdf);
+                                float Geom = CosL / max(DistSq, 1.0);
+                                float Phat = PT_Luminance(CandBSDF * CEm) * Geom;
+                                float W = Phat / max(CAreaPdf, 1e-20);
+                                if (W > 0.0)
+                                {
+                                    Wsum += W;
+                                    if (PT_Rand(Rng) * Wsum < W)
+                                    {
+                                        SelPhat = Phat;
+                                        SelAreaPdf = CAreaPdf;
+                                        SelDist = Dist;
+                                        SelDistSq = DistSq;
+                                        SelCosL = CosL;
+                                        SelLDir = LDir;
+                                        SelEm = CEm;
+                                        SelBSDF = CandBSDF;
+                                        SelSpecPdf = SpecPdf;
+                                        SelDiffPdf = DiffPdf;
+                                    }
+                                }
                             }
                         }
+                    }
+                }
+
+                if (Wsum > 0.0 && SelPhat > 1e-20)
+                {
+                    if (PT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
+                        HitPos + HitN * RayBias, SelLDir, SelDist, RayBias, true))
+                    {
+                        float InvAreaPdf = Wsum / (float(RisM) * SelPhat);
+                        float LightPdfBase = SelAreaPdf * max(SelDistSq, 1e-2) / max(SelCosL, 0.05);
+                        float SpecProb = clamp(0.5 * Metallic + 0.25 * (1.0 - Roughness), 0.1, 0.9);
+                        float BsdfPdf = SpecProb * SelSpecPdf + (1.0 - SpecProb) * SelDiffPdf;
+                        float MisW = (MisScale * LightPdfBase) / max(MisScale * LightPdfBase + BsdfPdf, 1e-6);
+                        Radiance += Throughput * SelBSDF * SelEm * (SelCosL / max(SelDistSq, 1.0)) * InvAreaPdf * MisW;
                     }
                 }
             }

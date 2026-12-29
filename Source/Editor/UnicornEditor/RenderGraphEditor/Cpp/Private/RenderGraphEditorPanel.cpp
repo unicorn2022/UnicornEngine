@@ -57,6 +57,8 @@ namespace
         if (StageId == "Translucency")        return IM_COL32(52, 168, 178, 255);
         if (StageId == "ParticleAndBillboard")return IM_COL32(192, 118, 52, 255);
         if (StageId == "TemporalAA")          return IM_COL32(84, 154, 198, 255);
+        if (StageId == "RayTracingCore")      return IM_COL32(204, 118, 42, 255);
+        if (StageId == "RayTracingAccumulation") return IM_COL32(42, 152, 168, 255);
         if (StageId == "PostProcess")         return IM_COL32(118, 74, 158, 255);
         return IM_COL32(62, 122, 108, 255);
     }
@@ -79,6 +81,8 @@ namespace
         if (PinName == "TranslucentHDR") return EPinInspectMode::HDRACES;
         if (PinName == "ParticleHDR")    return EPinInspectMode::HDRACES;
         if (PinName == "TemporalAAHDR")  return EPinInspectMode::HDRACES;
+        if (PinName == "PathTracingHDR") return EPinInspectMode::HDRACES;
+        if (PinName == "AccumulatedHDR") return EPinInspectMode::HDRACES;
         return EPinInspectMode::RawPassthrough;
     }
 
@@ -91,7 +95,8 @@ namespace
                PinName == "GIIrradiance" || PinName == "DDGIAtlas" ||
                PinName == "CompositeHDR" || PinName == "SkyAndCloudHDR" ||
                PinName == "TranslucentHDR" || PinName == "ParticleHDR" ||
-               PinName == "TemporalAAHDR";
+               PinName == "TemporalAAHDR" || PinName == "PathTracingHDR" ||
+               PinName == "AccumulatedHDR";
     }
 
     void DrawDashedRect(ImDrawList* DL, ImVec2 P0, ImVec2 P1, ImU32 Color, float Rounding, float Thickness, float DashLen = 7.0f)
@@ -263,6 +268,7 @@ void SRenderGraphEditor::Draw(
             Pipeline.ResetHistoryResources();
             InOutInspect.Clear();
             SelectedStageId = "Visibility";
+            ResetView();
             StatusToast = "已切换至光栅化管线";
             StatusToastTimer = 2.5f;
         }
@@ -278,6 +284,7 @@ void SRenderGraphEditor::Draw(
             Pipeline.ResetHistoryResources();
             InOutInspect.Clear();
             SelectedStageId = "RayTracingCore";
+            ResetView();
             StatusToast = "已切换至纯光追管线（零光栅化）";
             StatusToastTimer = 2.5f;
         }
@@ -384,10 +391,31 @@ void SRenderGraphEditor::Draw(
     TMap<FString, const FStageRuntimeStats*> StatMap;
     for (const auto& S : Stats) StatMap[S.StageId] = &S;
 
+    auto GetStageLayoutPos = [&](const FString& StageId, float& OutX, float& OutY)
+    {
+        if (ActiveMode == ERenderPipelineMode::RayTracing)
+        {
+            auto It = RayTracingNodePos.find(StageId);
+            if (It == RayTracingNodePos.end())
+            {
+                FVec2 Def{ 40.0f, 120.0f };
+                if (StageId == "SkeletalSkinning")       Def = { 40.0f,  120.0f };
+                else if (StageId == "RayTracingCore")    Def = { 340.0f, 120.0f };
+                else if (StageId == "RayTracingAccumulation") Def = { 660.0f, 120.0f };
+                else if (StageId == "PostProcess")       Def = { 980.0f, 120.0f };
+                It = RayTracingNodePos.emplace(StageId, Def).first;
+            }
+            OutX = It->second.X;
+            OutY = It->second.Y;
+            return;
+        }
+        Graph.GetStagePos(StageId, OutX, OutY);
+    };
+
     auto GetNodeRect = [&](const FString& StageId, const FRenderPass* Pass) -> std::pair<ImVec2, ImVec2>
     {
         float GX = 60.0f, GY = 60.0f;
-        Graph.GetStagePos(StageId, GX, GY);
+        GetStageLayoutPos(StageId, GX, GY);
         const size_t OutCount = (Pass && !Pass->GetDesc().bIsNullImplementation) ? Pass->GetDesc().Outputs.size() : 0;
         const float H = NodeBaseH + static_cast<float>(std::min<size_t>(OutCount, 6)) * 19.0f;
         const ImVec2 Min(CanvasP0.x + PanOffset.X + GX * Scale, CanvasP0.y + PanOffset.Y + GY * Scale);
@@ -581,10 +609,19 @@ void SRenderGraphEditor::Draw(
     {
         if (ImGui::IsMouseDown(ImGuiMouseButton_Left))
         {
-            float GX = 60.0f, GY = 60.0f;
-            if (Graph.GetStagePos(DraggingStageId, GX, GY))
+            if (ActiveMode == ERenderPipelineMode::RayTracing)
             {
-                Graph.SetStagePos(DraggingStageId, GX + IO.MouseDelta.x / Scale, GY + IO.MouseDelta.y / Scale);
+                auto& Pos = RayTracingNodePos[DraggingStageId];
+                Pos.X += IO.MouseDelta.x / Scale;
+                Pos.Y += IO.MouseDelta.y / Scale;
+            }
+            else
+            {
+                float GX = 60.0f, GY = 60.0f;
+                if (Graph.GetStagePos(DraggingStageId, GX, GY))
+                {
+                    Graph.SetStagePos(DraggingStageId, GX + IO.MouseDelta.x / Scale, GY + IO.MouseDelta.y / Scale);
+                }
             }
         }
         else

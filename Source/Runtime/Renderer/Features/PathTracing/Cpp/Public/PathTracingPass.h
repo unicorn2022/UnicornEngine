@@ -30,6 +30,7 @@ public:
     uint32 SamplesPerPixel = 1;
     uint32 MaxBounces = 8;
     uint32 RRStartBounce = 3;
+    uint32 EmissiveRISCandidates = 32;
     bool bEnableEmissiveNEE = true;
     bool bEnableSky = true;
 

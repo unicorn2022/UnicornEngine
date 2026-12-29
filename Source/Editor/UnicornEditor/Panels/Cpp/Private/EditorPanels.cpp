@@ -707,10 +707,22 @@ FViewportPanelResult SViewportPanel::Draw(
         // Subtle overlay badge (FPS, resolution, active pipeline)
         ImDrawList* DL = ImGui::GetWindowDrawList();
         char Overlay[256]{};
-        std::snprintf(Overlay, sizeof(Overlay), "FPS: %.1f | %dx%d | %s + %s",
-            Fps, CurrentRTSize.X, CurrentRTSize.Y,
-            Pipeline.GetGraphAsset().GetStageImpl("Visibility").c_str(),
-            Pipeline.GetGraphAsset().GetStageImpl("DeferredLighting").c_str());
+        if (Pipeline.GetGraphAsset().GetPipelineMode() == ERenderPipelineMode::RayTracing)
+        {
+            std::snprintf(Overlay, sizeof(Overlay), "FPS: %.1f | %dx%d | 纯光追: %s + %s (Accum=%u, SPP=%u)",
+                Fps, CurrentRTSize.X, CurrentRTSize.Y,
+                Pipeline.GetGraphAsset().GetStageImpl("RayTracingCore").c_str(),
+                Pipeline.GetGraphAsset().GetStageImpl("RayTracingAccumulation").c_str(),
+                Pipeline.ProgressiveAccumPass.GetAccumulatedFrames(),
+                Pipeline.UnbiasedPathTracerPass.SamplesPerPixel);
+        }
+        else
+        {
+            std::snprintf(Overlay, sizeof(Overlay), "FPS: %.1f | %dx%d | %s + %s",
+                Fps, CurrentRTSize.X, CurrentRTSize.Y,
+                Pipeline.GetGraphAsset().GetStageImpl("Visibility").c_str(),
+                Pipeline.GetGraphAsset().GetStageImpl("DeferredLighting").c_str());
+        }
         const ImVec2 TextSize = ImGui::CalcTextSize(Overlay);
         DL->AddRectFilled(
             ImVec2(ImgPos.x + 8.0f, ImgPos.y + 8.0f),
@@ -731,7 +743,13 @@ FViewportPanelResult SViewportPanel::Draw(
             FmtCount(SceneStats.VisibleTriangles, VisTrisBuf, sizeof(VisTrisBuf));
             FmtCount(SceneStats.TotalVertices, VertsBuf, sizeof(VertsBuf));
             char GeoOverlay[320]{};
-            if (SceneStats.bHasGpuCullStats && SceneStats.TotalClusters > 0)
+            if (Pipeline.GetGraphAsset().GetPipelineMode() == ERenderPipelineMode::RayTracing)
+            {
+                std::snprintf(GeoOverlay, sizeof(GeoOverlay),
+                    "TLAS 硬件光追 | 面片: %s | 顶点: %s | 实例: %u | 零光栅化",
+                    TrisBuf, VertsBuf, SceneStats.TotalInstances);
+            }
+            else if (SceneStats.bHasGpuCullStats && SceneStats.TotalClusters > 0)
             {
                 const float CullPct = (static_cast<float>(SceneStats.CulledClusters) / static_cast<float>(SceneStats.TotalClusters)) * 100.0f;
                 std::snprintf(GeoOverlay, sizeof(GeoOverlay),
@@ -1358,6 +1376,16 @@ namespace
         }
         else if (StageId == "RayTracingCore")
         {
+            if (CurrentImpl == "UnbiasedPathTracerPass")
+            {
+                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "算法: 单向蒙特卡洛路径追踪");
+                ImGui::TextDisabled("Unidirectional PT + RIS-NEE + Balance MIS + RR");
+            }
+            else
+            {
+                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "算法: 直接光线追踪");
+                ImGui::TextDisabled("Direct RT + RIS-NEE + 硬件阴影射线");
+            }
             int32 Spp = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.SamplesPerPixel);
             if (ImGui::SliderInt("每像素采样数 (SPP)", &Spp, 1, 16))
             {
@@ -1382,6 +1410,15 @@ namespace
             if (ImGui::Checkbox("启用自发光 NEE + MIS", &Pipeline.UnbiasedPathTracerPass.bEnableEmissiveNEE))
             {
                 Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+            }
+            if (Pipeline.UnbiasedPathTracerPass.bEnableEmissiveNEE)
+            {
+                int32 RisM = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.EmissiveRISCandidates);
+                if (ImGui::SliderInt("RIS 自发光候选数 (M)", &RisM, 1, 64))
+                {
+                    Pipeline.UnbiasedPathTracerPass.EmissiveRISCandidates = static_cast<uint32>(RisM);
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
             }
             if (ImGui::Checkbox("启用物理天空环境光", &Pipeline.UnbiasedPathTracerPass.bEnableSky))
             {
@@ -1622,7 +1659,7 @@ namespace
         else if (StageId == "PostProcess")
         {
             float Exp = Pipeline.GetExposure();
-            if (ImGui::SliderFloat("曝光度 (Exposure)", &Exp, 0.2f, 4.0f))
+            if (ImGui::SliderFloat("曝光度 (Exposure)", &Exp, 0.1f, 16.0f))
             {
                 Pipeline.SetExposure(Exp);
             }

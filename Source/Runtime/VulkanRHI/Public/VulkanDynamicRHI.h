@@ -252,6 +252,15 @@ public:
     void UpdateBindlessStorageImage(uint32 Slot, VkImageView View);
     void UpdateBindlessStorageBuffer(uint32 Slot, VkBuffer Buffer, uint64 Range);
     void SetObjectDebugName(uint64 Handle, VkObjectType Type, const FString& Name) const;
+    bool GetNativeVulkanHandles(void*& OutInstance, void*& OutPhysicalDevice, void*& OutDevice, void*& OutGetInstProcAddr, void*& OutGetDevProcAddr) const override
+    {
+        OutInstance = Instance;
+        OutPhysicalDevice = PhysicalDevice;
+        OutDevice = Device;
+        OutGetInstProcAddr = reinterpret_cast<void*>(vkGetInstanceProcAddr);
+        OutGetDevProcAddr = reinterpret_cast<void*>(vkGetDeviceProcAddr);
+        return (Instance != VK_NULL_HANDLE && PhysicalDevice != VK_NULL_HANDLE && Device != VK_NULL_HANDLE);
+    }
 
     static VkFormat ToVkFormat(EPixelFormat Format);
     static EPixelFormat FromVkFormat(VkFormat Format);

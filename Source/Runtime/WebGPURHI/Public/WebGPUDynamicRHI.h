@@ -43,5 +43,10 @@ private:
     uint64 CompletedFrames = 0;
     uint64 ValidationErrors = 0;
     uint32 MainThreadIdHash = 0;
+    void* NativeInstance = nullptr;
+    void* NativeAdapter = nullptr;
+    void* NativeDevice = nullptr;
+    void* NativeQueue = nullptr;
+    bool bUsingNativeWgpu = false;
     bool bInitialized = false;
 };

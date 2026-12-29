@@ -240,14 +240,14 @@ def parse_validation_errors(output: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="UnicornEngine visual regression runner")
     parser.add_argument("--exe", default=None, help="Path to UnicornGame executable")
-    parser.add_argument("--golden-dir", default="Tests/regression/golden", help="Golden PNG directory")
-    parser.add_argument("--output-dir", default="Tests/regression/output", help="Output PNG & report directory")
+    parser.add_argument("--golden-dir", default="docs/Tests/regression/golden", help="Golden PNG directory")
+    parser.add_argument("--output-dir", default="docs/Tests/regression/output", help="Output PNG & report directory")
     parser.add_argument("--update-golden", action="store_true", help="Render and overwrite golden reference PNGs")
     parser.add_argument("--ssim-threshold", type=float, default=0.985, help="Minimum passing SSIM")
     parser.add_argument("--gt-compare", action="store_true", help="Compare Raster ReSTIR GI against standalone Pure Path Tracing 256 SPP Ground Truth")
     args = parser.parse_args()
 
-    repo_root = Path(__file__).resolve().parent.parent
+    repo_root = Path(__file__).resolve().parent.parent.parent
     exe = find_game_exe(repo_root, args.exe)
     golden_dir = (repo_root / args.golden_dir).resolve()
     output_dir = (repo_root / args.output_dir).resolve()

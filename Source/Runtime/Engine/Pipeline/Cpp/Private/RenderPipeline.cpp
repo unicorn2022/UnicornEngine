@@ -578,6 +578,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             Mix(UnbiasedPathTracerPass.SamplesPerPixel);
             Mix(UnbiasedPathTracerPass.MaxBounces);
             Mix(UnbiasedPathTracerPass.RRStartBounce);
+            Mix(UnbiasedPathTracerPass.EmissiveRISCandidates);
             Mix(UnbiasedPathTracerPass.bEnableEmissiveNEE ? 1ull : 0ull);
             Mix(Ctx.Scene.DirectionalLight.bEnabled ? 1ull : 0ull);
             Mix(static_cast<uint64>(Ctx.Scene.DirectionalLight.Intensity * 1000.0f));

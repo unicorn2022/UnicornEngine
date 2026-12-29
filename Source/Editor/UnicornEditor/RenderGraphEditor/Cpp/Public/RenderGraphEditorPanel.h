@@ -69,6 +69,7 @@ private:
     struct FVec2 { float X = 0.0f; float Y = 0.0f; };
     FVec2 PanOffset{ 24.0f, 18.0f };
     float Zoom = 0.72f;
+    TMap<FString, FVec2> RayTracingNodePos;
     ERenderGraphViewMode ViewMode = ERenderGraphViewMode::StageView;
     FString ContextMenuStageId;
     FString DraggingStageId;

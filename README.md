@@ -14,7 +14,7 @@
 
 - **三线程渲染架构与剖析**：`GameThread` / `RenderThread`（双缓冲 Linear Arena 命令流 + `FenceRing`）/ `RHIThread` 流水线并行 + 帧槽位背压、零阻塞 GPU-Driven Cluster 剔除统计与可视化三线程时间轴剖析面板
 - **Vulkan 1.3+ 现代化 RHI**：Dynamic Rendering、Synchronization2、Timeline Semaphores、Bindless `Set 0`（槽位 GPU 完成回收）、BDA、VMA；`WebGPURHI` 当前为 `[Stub / 能力声明占位，未接入真实 wgpu* API，真实现见 docs/04-开发计划.md M22-3]`
-- **双语言 Shader 系统与契约化**：`HLSL`（`.usf`/`.ush` + DXC 主力）与 `Slang`（`.slang` 一等扩展，如 `ToneMappingACES.slang`）双兼容，全仓 0 裸字节偏移违规（`tools/check_shader_contracts.py`），统一产出 SPIR-V、反射、缓存与 M18 离线预编译 `Shaders/Compiled/*.spv`
+- **双语言 Shader 系统与契约化**：`HLSL`（`.usf`/`.ush` + DXC 主力）与 `Slang`（`.slang` 一等扩展，如 `ToneMappingACES.slang`）双兼容，全仓 0 裸字节偏移违规（`scripts/tools/check_shader_contracts.py`），统一产出 SPIR-V、反射、缓存与 M18 离线预编译 `Shaders/Compiled/*.spv`
 - **两阶段 2×2 渲染管线与 64B PBR 材质**：Visibility（`Forward` / `GPU-Driven Two-Pass Hi-Z` Meshlet 级剔除）+ Deferred Shading（`Standard` / `Clustered 16×9×24`）+ 64B `FGPUMaterialData`（切线空间法线贴图与多散射 BRDF 能量补偿）
 - **实时阴影系统**：4 级 CSM 级联阴影（`4096` 图集 + 级联混合 PCF）+ 按需分配的 `2048×2048` 局部点光源 360° 阴影图集（每盏光源独立开关，最多 8 盏同时投射阴影）
 - **全局光照与超分/降噪框架**：默认 **ReSTIR GI**（硬件 `VK_KHR_ray_query` + 自发光三角形功率加权 NEE+MIS + 多反弹反馈 + Pairwise MIS）、**SSGI**、**DDGI Probe Volume**（硬件光追/体素回退）与 **Hybrid**；独立可切换 `SVGF / ReLAX / Bilateral` 降噪器及 `TAA`（`DLSS-SR / DLRR` 当前为 `[Fallback Stub，未链接真实 NGX SDK，当前自动回退至 TAA/SVGF，真实现见 docs/04-开发计划.md M22-1]`）
@@ -59,14 +59,14 @@ python Content\Scenes\tools\manage_large_scenes.py status
 ## 快速启动
 
 ### 编辑器模式（推荐）
-直接双击根目录 [StartUnicornEditor.bat](StartUnicornEditor.bat) 一键启动中文编辑器（如未编译会自动调用 VS2022/CMake 构建 `UnicornEditorApp`）。
+直接双击 [scripts/StartUnicornEditor.bat](scripts/StartUnicornEditor.bat) 一键启动中文编辑器（如未编译会自动调用 VS2022/CMake 构建 `UnicornEditorApp`）。
 
 ### 游戏模式
-直接双击根目录 [StartUnicornEngine.bat](StartUnicornEngine.bat) 启动独立游戏运行模式。
+直接双击 [scripts/StartUnicornEngine.bat](scripts/StartUnicornEngine.bat) 启动独立游戏运行模式。
 
 ### 常用命令行参数
 ```bat
-StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid --play-sequence
+scripts\StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid --play-sequence
 ```
 
 | 参数 | 说明 |
@@ -121,7 +121,7 @@ StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid -
 - ✅ **场景序列化与仓库解耦**：支持 `.uscene` 场景保存/加载（全部节点、层级、相机、动画序列）、Windows 原生打开/导入/保存对话框、场景私有 `Cache/Assets/`（及预留 `Cache/Shaders/`），并将 Sponza 剥离主库历史、迁入独立 Submodule [UnicornEngineScene](https://github.com/unicorn2022/UnicornEngineScene.git)（`sponza` 分支 + `main` 全量汇总分支）
 - ✅ **Milestone 7**：基于 `FTaskGraph` 的多线程异步场景/模型导入（并行解析、LOD/Meshlet 构建、纹理解码）与可视化进度条、安全取消机制
 - ✅ **Milestone 8**：`FRDGBuilder` 同步闭环（Compute UAV 连续写后读屏障、`FRDGBufferHandle` 一等追踪、WAR 依赖与 Barrier 合批）、`FSceneFrameSnapshot` 三线程竞态根治与零 Vulkan Validation Error
-- ✅ **Milestone 9**：Halton 相机抖动、全场景动态/蒙皮运动向量（Motion Vectors）、独立 `TemporalAA` 阶段及自动化无头视觉回归测试（`run_regression.bat`，SSIM/PSNR 验证）
+- ✅ **Milestone 9**：Halton 相机抖动、全场景动态/蒙皮运动向量（Motion Vectors）、独立 `TemporalAA` 阶段及自动化无头视觉回归测试（`scripts/run_regression.bat`，SSIM/PSNR 验证）
 - ✅ **Milestone 10**：`FRDGBlackboard` + 注册制 `IRenderFeature` 管线重构、实时 RDG DAG 可视化、Linear Arena `FRHICommandList` 零堆分配命令流与 `VulkanRHI` 模块化拆分
 - ✅ **Milestone 11**：基于 Assimp v5.4.3 的资产全面数据驱动化（标准 glTF/FBX 骨骼动画、扩展透射/折射材质、数据驱动贴花与通用植被），剥离演示硬编码
 - ✅ **Milestone 12**：DDGI 硬件 `VK_KHR_ray_query` 真实几何光追与无硬光追体素回退、动态点光源阴影图集与 C++/HLSL 同源结构契约化（`SharedGpuTypes.h`）
@@ -133,5 +133,9 @@ StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid -
 - ✅ **ReSTIR GI 自发光采样与编辑器体验优化**：构建世界空间功率加权 `EmissiveTriangleBuffer`（CDF），实现自发光三角形 NEE+MIS 与屏幕空间多反弹反馈；特效图点击阶段在右侧属性检视器实时调节参数
 - 🚧 **Milestone 18（仅 Windows `.exe` 已闭环；Android/Web/WebGPURHI 真实现见 M22-2/3/4）**：导出代码隔离在 `Source/Export/{Common,Windows,Android,Web}`，`FPaths` 支持独立运行根目录与 `GameManifest.json`、离线预编译 `Shaders/Compiled/*.spv`、编辑器 `文件 → 导出游戏...` 异步弹窗与无头 `--export-platform` CLI。其中 **Windows `.exe` 独立包**已实测脱离源码与 `VULKAN_SDK` 启动并零报错渲染；Android 仅生成 Gradle/NDK 工程模板（未产出 `.apk`），Web 为静态网格 WebGPU 预览页（非引擎 WASM 运行时），`WebGPURHI` 为能力声明占位（`[Stub]`）
 - ✅ **Milestone 19~21（工程诚实度、并发安全、GPU-Driven 与辐射度学整改）**：真实 VMA 物理显存别名、Linear Staging Ring Buffer、异步 BLAS/TLAS 与双槽 `BindlessTLAS`、Per-Instance 蒙皮 RDG、`VK_EXT_mesh_shader`（`Task+Mesh+PS`）主路径与 Compute 三角形紧缩回退、解析重心差分 `Bdx/Bdy`、光追 Alpha-Masked 裁切、ReSTIR GI 无偏 Pairwise MIS 与前置 `HistM` 限幅、DDGI UV 修复与 `groupshared` 更新、`EnvBRDFApprox` 菲涅尔能量守恒；57 个 Shader 文件契约检查 0 违规、`UNICORN_SYNC_VALIDATION=1` 下 `ValidationErrors=0`、回归测试 10/10 PASS
-- ✅ **Milestone 23（独立纯光追 Ground Truth 管线与 UI 顶层管线切换）**：纯光追模式下零光栅化独立执行（`UnbiasedPathTracerPass` / `DirectRayTracingPass` + FP32 `ProgressiveAccumulationPass` + 复用 `ToneMappingACES.slang`）；编辑器支持顶层 **`光栅化管线` | `纯光追管线`** 切换并严格按管线域过滤阶段列表与特效图拓扑；新增 `--gt-compare` 自动化定量对照（CornellBox 256 SPP：`PSNR=16.14 dB`、`SSIM=0.80071`）
+- ✅ **Milestone 23（独立纯光追 Ground Truth 管线与 UI 顶层管线切换）**：纯光追模式下零光栅化独立执行（`UnbiasedPathTracerPass` 单向蒙特卡洛路径追踪 + **无偏 Talbot RIS-32 自发光采样** + Balance Heuristic MIS / `DirectRayTracingPass` + FP32 `ProgressiveAccumulationPass` + 复用 `ToneMappingACES.slang`）；编辑器支持顶层 **`光栅化管线` | `纯光追管线`** 切换、独立紧凑纯光追节点布局、实时视口 HUD 与曝光滑杆扩展至 `0.1..16.0`；新增 `--gt-compare` 自动化定量对照（CornellBox 256 SPP：`PSNR=16.13 dB`、`SSIM=0.79854`）
+- 🚧 **Milestone 22（M22 SDK 第三方 FetchContent 自动拉取）**：
+  - ✅ **M22-3 `WebGPURHI` 原生 `wgpu-native v27.0.4.1`**：CMake 自动下载至 `ThirdParty/wgpu_native-src` 并自动拷贝 `wgpu_native.dll`；已在 RTX 3060 实机通过 GPU Adapter/Device/Queue、Buffer/`wgpuQueueWriteBuffer`、Texture/Sampler 与 `wgpuQueueSubmit` 闭环验证（`EngineTests` 全绿）；
+  - 🚧 **M22-1 `NVIDIA DLSS/NGX v310.5.3`**：CMake 自动下载至 `ThirdParty/nvidia_dlss-src` 并自动拷贝 `nvngx_dlss.dll`/`nvngx_dlssd.dll`，已接入 `NVSDK_NGX_VULKAN_RequiredExtensions` 与 `NVSDK_NGX_VULKAN_Init_with_ProjectID` + 能力探测（特征 `EvaluateFeature` 闭环待继续完善）；
+  - 🚧 **M22-2 / M22-4**：已提供可选 CMake 选项 `UNICORN_FETCH_EMSDK=ON` / `UNICORN_FETCH_ANDROID_NDK=ON` 按需拉取 `emsdk 3.1.74`、`android-ndk-r27c` 与 `gradle 8.11.1` 至 `ThirdParty/`。
 - 🚧 **Milestone 24（Linux 跨平台代码、构建脚本与 CI 已就绪，待 Linux 实机/CI 验收）**：已补齐跨平台 CMake（`UnicornBuildHelpers.cmake` / `$ORIGIN` RPATH）、POSIX 适配层（`LogMacros.cpp` / `Paths.h` / `ThreadTimelineProfiler.cpp` / `VulkanDevice.cpp` `CLOCK_MONOTONIC_RAW` / `ParallelObjImporter.cpp` `mmap` / `ShaderCompiler.cpp` 虚拟 `#include` 展开与 CLI 探测 / `EditorEngine.cpp` Linux 字体与 `zenity` 对话框）、[`scripts/build_linux.sh`](scripts/build_linux.sh) 及 [`.github/workflows/linux-build.yml`](.github/workflows/linux-build.yml)；当前本地环境无 Linux/WSL 发行版，待 CI 或 Linux 实机跑通后方可标记 `✅`

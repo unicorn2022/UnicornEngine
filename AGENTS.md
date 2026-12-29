@@ -19,7 +19,7 @@
 
 - **禁止算完即扔**：严禁为了填满 UI 面板数字编写无实际物理效果的逻辑（例如 RDG 仅计算 `AliasedSavedBytes` 却不调用 `vmaCreateAliasingImage2` 复用物理显存）。
 - **禁止伪造剖析数据**：严禁硬编码假微秒耗时（如 `+ 50us`），或用 CPU `NowUs()` 拼接上一帧历史耗时来伪造当前帧实时 `GPUQueue` 泳道；若设备不支持 `VK_EXT_calibrated_timestamps`，必须在 UI 上诚实标注为“上一已完成帧相对耗时分布”。
-- **禁止绕过静态检查**：严禁通过封装辅助函数（如 `LoadMatrixFromBuffer` / `LoadMat4`）或裸字节偏移/步长魔数（`48u / 64u / 80u / 160u / 208u / 272u / 352u` 等）绕过 `tools/check_shader_contracts.py`；契约扫描必须覆盖全仓 `.usf / .ush / .slang`。
+- **禁止绕过静态检查**：严禁通过封装辅助函数（如 `LoadMatrixFromBuffer` / `LoadMat4`）或裸字节偏移/步长魔数（`48u / 64u / 80u / 160u / 208u / 272u / 352u` 等）绕过 `scripts/tools/check_shader_contracts.py`；契约扫描必须覆盖全仓 `.usf / .ush / .slang`。
 - **禁止靠死板 Clamp 掩盖数学缺陷**：严禁靠拍脑袋低阈值硬截断（如 `12.0 / 16.0`）或串联多层固定权重时域 EMA 来遮盖采样/辐射度学错误。
 
 ## Vulkan RHI 与三线程并发安全规范
@@ -44,7 +44,7 @@
 
 ## 硬性验证闭环门禁
 
-- 涉及 C++ / Shader / RHI / RDG / GI 改动时，提交前必须附带可复现自动化验收证据：编译通过 + CTest 全绿 + `tools/check_shader_contracts.py`（全量 `.usf/.ush/.slang`）0 违规 + 开启 `UNICORN_SYNC_VALIDATION=1` 下 `ValidationErrors == 0` + 对应专项定量指标验证（如显存峰值实测、MV 归零、压力测试），严禁“肉眼看着差不多”即标记完成。
+- 涉及 C++ / Shader / RHI / RDG / GI 改动时，提交前必须附带可复现自动化验收证据：编译通过 + CTest 全绿 + `scripts/tools/check_shader_contracts.py`（全量 `.usf/.ush/.slang`）0 违规 + 开启 `UNICORN_SYNC_VALIDATION=1` 下 `ValidationErrors == 0` + 对应专项定量指标验证（如显存峰值实测、MV 归零、压力测试），严禁“肉眼看着差不多”即标记完成。
 
 ## 超大型场景（网盘 ZIP）管理与自动重打包规范（强制）
 

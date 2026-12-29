@@ -16,7 +16,7 @@ BUILD_TYPE="${BUILD_TYPE:-RelWithDebInfo}"
 echo "[UnicornEngine] Root: ${ROOT_DIR}"
 echo "[UnicornEngine] Build Dir: ${BUILD_DIR} (${BUILD_TYPE})"
 
-python3 "${ROOT_DIR}/tools/check_shader_contracts.py"
+python3 "${ROOT_DIR}/scripts/tools/check_shader_contracts.py"
 
 cmake -S "${ROOT_DIR}" -B "${BUILD_DIR}" -G Ninja \
     -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \

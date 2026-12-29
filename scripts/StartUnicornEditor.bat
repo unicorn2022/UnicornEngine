@@ -3,12 +3,13 @@ setlocal
 chcp 65001 >nul
 title UnicornEngine Editor
 
-cd /d "%~dp0"
+for %%I in ("%~dp0..") do set "REPO_ROOT=%%~fI"
+cd /d "%REPO_ROOT%"
 
-set "EXE_PATH=%~dp0build-vs\bin\RelWithDebInfo\UnicornEditorApp.exe"
+set "EXE_PATH=%REPO_ROOT%\build-vs\bin\RelWithDebInfo\UnicornEditorApp.exe"
 if exist "%EXE_PATH%" goto launch
 
-set "EXE_PATH=%~dp0build\bin\UnicornEditorApp.exe"
+set "EXE_PATH=%REPO_ROOT%\build\bin\UnicornEditorApp.exe"
 if exist "%EXE_PATH%" goto launch
 
 set "CMAKE_EXE="
@@ -33,7 +34,7 @@ if errorlevel 1 goto build_fail
 "%CMAKE_EXE%" --build --preset build-vs2022-editor
 if errorlevel 1 goto build_fail
 
-set "EXE_PATH=%~dp0build-vs\bin\RelWithDebInfo\UnicornEditorApp.exe"
+set "EXE_PATH=%REPO_ROOT%\build-vs\bin\RelWithDebInfo\UnicornEditorApp.exe"
 if not exist "%EXE_PATH%" goto build_fail
 goto launch
 

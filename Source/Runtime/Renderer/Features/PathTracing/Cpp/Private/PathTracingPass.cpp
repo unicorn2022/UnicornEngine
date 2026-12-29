@@ -31,10 +31,10 @@ FUnbiasedPathTracerPass::FUnbiasedPathTracerPass()
 {
     Desc.TypeName = "UnbiasedPathTracerPass";
     Desc.StageId = "RayTracingCore";
-    Desc.DisplayName = LOCTEXT("Pass_UnbiasedPT", "光追核心: 无偏路径追踪 (Ground Truth)");
+    Desc.DisplayName = LOCTEXT("Pass_UnbiasedPT", "光追核心: 单向蒙特卡洛路径追踪 (PT + RIS-NEE + MIS)");
     Desc.Category = LOCTEXT("Cat_PathTracing", "纯光追管线");
     Desc.BriefDescription = LOCTEXT("Pass_UnbiasedPT_Brief",
-        "完全独立于光栅化的硬件 VK_KHR_ray_query 无偏路径追踪：主射线、动态 TLAS、Alpha-Masked 裁切、多弹射 GGX+Lambertian BSDF、显式 NEE+MIS（太阳/点光/自发光三角形 CDF）与 Russian Roulette。");
+        "Unidirectional Monte Carlo Path Tracing（单向蒙特卡洛路径追踪，硬件 VK_KHR_ray_query）：主射线、动态 TLAS、Alpha-Masked 裁切、多弹射 GGX+Lambertian 重要性采样、RIS 多灯蓄水池重采样显式 NEE + Balance Heuristic MIS（太阳/点光/自发光三角形 CDF）与无偏 Russian Roulette。");
     Desc.Outputs = {
         { "PathTracingHDR", LOCTEXT("Pin_PTHDR", "路径追踪 HDR"), LOCTEXT("Pin_PTHDR_D", "单帧线性 HDR 辐射度输出"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };
@@ -151,7 +151,8 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     U.SamplesPerPixel = std::clamp(SamplesPerPixel, 1u, 16u);
     U.MaxBounces = bDirectOnly ? 1u : std::clamp(MaxBounces, 1u, 16u);
     U.RRStartBounce = std::clamp(RRStartBounce, 1u, 8u);
-    U.ModeFlags = (bDirectOnly ? 1u : 0u) | (bEnableEmissiveNEE ? 2u : 0u) | (bEnableSky ? 4u : 0u);
+    const uint32 RisM = std::clamp(EmissiveRISCandidates, 1u, 64u);
+    U.ModeFlags = (bDirectOnly ? 1u : 0u) | (bEnableEmissiveNEE ? 2u : 0u) | (bEnableSky ? 4u : 0u) | (RisM << 16u);
     U.TLASSlot = GPUScene.GetActiveTLASSlot();
     U.LinearRepeatSamplerIdx = LinearRepeatSampler->GetBindlessIndex();
     U.GPUSceneInstanceBufIdx   = GPUScene.InstanceBuffer ? GPUScene.InstanceBuffer->GetBindlessIndex() : UINT32_MAX;
@@ -195,7 +196,7 @@ FDirectRayTracingPass::FDirectRayTracingPass()
 {
     Desc.TypeName = "DirectRayTracingPass";
     Desc.StageId = "RayTracingCore";
-    Desc.DisplayName = LOCTEXT("Pass_DirectRT", "光追核心: 仅直接光照与阴影射线");
+    Desc.DisplayName = LOCTEXT("Pass_DirectRT", "光追核心: 直接光线追踪 (Direct RT + RIS-NEE)");
     Desc.Category = LOCTEXT("Cat_PathTracing", "纯光追管线");
     Desc.BriefDescription = LOCTEXT("Pass_DirectRT_Brief",
         "仅发射主射线与直接光阴影射线（不含间接反弹），用于快速核对纯光追与光栅化管线的几何、法线、材质与阴影对齐。");

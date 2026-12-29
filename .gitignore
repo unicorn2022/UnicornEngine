@@ -6,7 +6,7 @@ out/
 Intermediate/
 ThirdParty/
 cache/
-Tests/regression/output/
+docs/Tests/regression/output/
 .vs/
 CMakeUserPresets.json
 Exports/
@@ -34,7 +34,7 @@ Thumbs.db
 # Python
 __pycache__/
 *.py[cod]
-tools/__pycache__/
+scripts/tools/__pycache__/
 
 # Archives (large benchmark scenes hosted on netdisk)
 *.zip

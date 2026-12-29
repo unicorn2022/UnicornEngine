@@ -12,4 +12,5 @@ add_test(NAME AssetTests COMMAND AssetTests)
 
 add_executable(EngineTests EngineTests.cpp)
 target_link_libraries(EngineTests PRIVATE Unicorn::Engine Unicorn::Export Unicorn::WebGPURHI)
+unicorn_copy_runtime_dlls(EngineTests)
 add_test(NAME EngineTests COMMAND EngineTests)

@@ -21,6 +21,10 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 option(UNICORN_BUILD_TESTS "Build UnicornEngine unit tests" ON)
 option(UNICORN_ENABLE_VALIDATION "Enable Vulkan validation layers" ON)
+option(UNICORN_FETCH_DLSS "Auto-fetch NVIDIA DLSS/NGX SDK into ThirdParty/" ON)
+option(UNICORN_FETCH_WGPU "Auto-fetch gfx-rs wgpu-native SDK into ThirdParty/" ON)
+option(UNICORN_FETCH_EMSDK "Auto-fetch Emscripten SDK into ThirdParty/ (for Web WASM export)" OFF)
+option(UNICORN_FETCH_ANDROID_NDK "Auto-fetch Android NDK & Gradle into ThirdParty/ (for Android APK export)" OFF)
 option(UNICORN_ENABLE_DLSS "Enable NVIDIA DLSS-SR and DLSS-RR (DLRR)" OFF)
 set(UNICORN_NGX_SDK_DIR "" CACHE PATH "Path to NVIDIA NGX SDK (optional)")
 
@@ -29,23 +33,24 @@ if(MSVC)
     add_compile_definitions(NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS)
 endif()
 
-add_compile_definitions(
-    UNICORN_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-    UNICORN_ENABLE_VALIDATION=$<IF:$<BOOL:${UNICORN_ENABLE_VALIDATION}>,1,0>
-    UNICORN_ENABLE_DLSS=$<IF:$<BOOL:${UNICORN_ENABLE_DLSS}>,1,0>
-)
-
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 include(UnicornBuildHelpers)
 
 # Locate Vulkan SDK (bundled with Volk, VMA, GLM, SDL2, DXC, SPIRV-Cross)
 unicorn_setup_vulkan_sdk()
 
-# Third-party dependencies (Assimp, meshoptimizer, stb)
+# Third-party dependencies (Assimp, meshoptimizer, stb, ImGui, NVIDIA DLSS/NGX, wgpu-native)
 if(EXISTS "${CMAKE_SOURCE_DIR}/cmake/ThirdParty.cmake")
     include(ThirdParty)
     unicorn_setup_third_party()
 endif()
+
+add_compile_definitions(
+    UNICORN_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+    UNICORN_ENABLE_VALIDATION=$<IF:$<BOOL:${UNICORN_ENABLE_VALIDATION}>,1,0>
+    UNICORN_ENABLE_DLSS=$<IF:$<BOOL:${UNICORN_ENABLE_DLSS}>,1,0>
+    UNICORN_HAS_WGPU_NATIVE=$<IF:$<BOOL:${UNICORN_HAS_WGPU_NATIVE}>,1,0>
+)
 
 # Strict UnicornEngine compiler flags (applied after third-party to avoid /utf-8 vs /source-charset:utf-8 conflict)
 if(MSVC)
@@ -97,7 +102,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Programs/UnicornGame/CMakeLists.txt")
 endif()
 
 # Tests
-if(UNICORN_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/Tests/CMakeLists.txt")
+if(UNICORN_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/docs/Tests/CMakeLists.txt")
     enable_testing()
-    add_subdirectory(Tests)
+    add_subdirectory(docs/Tests)
 endif()
