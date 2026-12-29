@@ -5,6 +5,7 @@
 struct FSequencerPanelResult
 {
     bool bSequenceModifiedOrScrubbed = false;
+    bool bActiveSequenceChanged = false;
 };
 
 struct FSceneBgmStatus;

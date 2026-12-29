@@ -218,6 +218,7 @@ public:
     bool bIsLargeInterior = false;
     FString LoadedModelPath;
     FString BgmRelativePath;
+    FString DefaultBgmRelativePath;
     FString SceneFilePath;
     FString SceneDirectory;
     TSharedPtr<UStaticMesh> PrimaryMesh;
@@ -234,8 +235,16 @@ public:
     uint64 SkyAtmosphereNodeId = 0;
     uint64 PrimarySunNodeId = 0;
 
-    // Transform Animation Sequence (keyframe timeline driving node Position / Rotation / Scale)
+    // Transform Animation Sequence (active live timeline + multi-sequence library)
     FAnimationSequence AnimationSequence;
+    TArray<FAnimationSequence> AnimationSequences;
+    int32 ActiveSequenceIndex = 0;
+
+    void EnsureAnimationSequenceList();
+    void SyncActiveSequenceToList();
+    bool SetActiveAnimationSequence(int32 Index, bool bResetTime = true);
+    int32 AddAnimationSequence(const FAnimationSequence& Seq, bool bActivate = false);
+    bool RemoveAnimationSequence(int32 Index);
 
 private:
     void BuildDefaultSceneGraph();

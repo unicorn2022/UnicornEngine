@@ -307,9 +307,10 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
     Out << "  \"SceneVersion\": 1,\n";
     Out << "  \"Name\": \"" << EscapeJson(SceneName) << "\",\n";
     Out << "  \"ModelRelativePath\": \"" << EscapeJson(ModelRelStr) << "\",\n";
-    if (!BgmRelativePath.empty())
+    const FString& RootBgm = !DefaultBgmRelativePath.empty() ? DefaultBgmRelativePath : BgmRelativePath;
+    if (!RootBgm.empty())
     {
-        Out << "  \"BgmRelativePath\": \"" << EscapeJson(BgmRelativePath) << "\",\n";
+        Out << "  \"BgmRelativePath\": \"" << EscapeJson(RootBgm) << "\",\n";
     }
     if (!ExportCacheDir.empty())
     {
@@ -436,63 +437,84 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
     }
     Out << "  ],\n";
 
-    // Animation Sequence
-    Out << "  \"AnimationSequence\": {\n";
-    Out << "    \"Name\": \"" << EscapeJson(AnimationSequence.Name) << "\",\n";
-    Out << "    \"Duration\": " << AnimationSequence.Duration << ",\n";
-    Out << "    \"PlaybackRate\": " << AnimationSequence.PlaybackRate << ",\n";
-    Out << "    \"bLoop\": " << (AnimationSequence.bLoop ? "true" : "false") << ",\n";
-    Out << "    \"bPlaying\": " << (AnimationSequence.bPlaying ? "true" : "false") << ",\n";
-    Out << "    \"Tracks\": [\n";
-    for (size_t ti = 0; ti < AnimationSequence.Tracks.size(); ++ti)
+    // Sync active sequence into library and write both legacy AnimationSequence & full AnimationSequences array
+    const_cast<UWorld*>(this)->SyncActiveSequenceToList();
+    auto WriteSequenceJson = [&](const FAnimationSequence& Seq, const char* BaseIndent)
     {
-        const auto& Tr = AnimationSequence.Tracks[ti];
-        Out << "      {\n";
-        Out << "        \"TargetNodeId\": " << Tr.TargetNodeId << ",\n";
-        Out << "        \"CachedNodeName\": \"" << EscapeJson(Tr.CachedNodeName) << "\",\n";
-        Out << "        \"bEnabled\": " << (Tr.bEnabled ? "true" : "false") << ",\n";
-        Out << "        \"Keyframes\": [\n";
-        for (size_t ki = 0; ki < Tr.Keyframes.size(); ++ki)
+        const FString Ind = BaseIndent;
+        Out << Ind << "{\n";
+        Out << Ind << "  \"Name\": \"" << EscapeJson(Seq.Name) << "\",\n";
+        if (!Seq.BgmRelativePath.empty())
         {
-            const auto& KF = Tr.Keyframes[ki];
-            Out << "          {\n";
-            Out << "            \"Time\": " << KF.Time << ",\n";
-            Out << "            \"InterpMode\": \"" << KeyInterpModeToString(KF.InterpMode) << "\",\n";
-            Out << "            \"Position\": "; WriteVec3(Out, KF.Position); Out << ",\n";
-            Out << "            \"Rotation\": "; WriteRot(Out, KF.Rotation); Out << ",\n";
-            Out << "            \"Scale\": ";    WriteVec3(Out, KF.Scale); Out << "\n";
-            Out << "          }" << (ki + 1 < Tr.Keyframes.size() ? "," : "") << "\n";
+            Out << Ind << "  \"BgmRelativePath\": \"" << EscapeJson(Seq.BgmRelativePath) << "\",\n";
         }
-        Out << "        ]\n";
-        Out << "      }" << (ti + 1 < AnimationSequence.Tracks.size() ? "," : "") << "\n";
-    }
-    Out << "    ],\n";
-    Out << "    \"SkeletalTracks\": [\n";
-    for (size_t ti = 0; ti < AnimationSequence.SkeletalTracks.size(); ++ti)
+        Out << Ind << "  \"Duration\": " << Seq.Duration << ",\n";
+        Out << Ind << "  \"PlaybackRate\": " << Seq.PlaybackRate << ",\n";
+        Out << Ind << "  \"bLoop\": " << (Seq.bLoop ? "true" : "false") << ",\n";
+        Out << Ind << "  \"bPlaying\": " << (Seq.bPlaying ? "true" : "false") << ",\n";
+        Out << Ind << "  \"Tracks\": [\n";
+        for (size_t ti = 0; ti < Seq.Tracks.size(); ++ti)
+        {
+            const auto& Tr = Seq.Tracks[ti];
+            Out << Ind << "    {\n";
+            Out << Ind << "      \"TargetNodeId\": " << Tr.TargetNodeId << ",\n";
+            Out << Ind << "      \"CachedNodeName\": \"" << EscapeJson(Tr.CachedNodeName) << "\",\n";
+            Out << Ind << "      \"bEnabled\": " << (Tr.bEnabled ? "true" : "false") << ",\n";
+            Out << Ind << "      \"Keyframes\": [\n";
+            for (size_t ki = 0; ki < Tr.Keyframes.size(); ++ki)
+            {
+                const auto& KF = Tr.Keyframes[ki];
+                Out << Ind << "        {\n";
+                Out << Ind << "          \"Time\": " << KF.Time << ",\n";
+                Out << Ind << "          \"InterpMode\": \"" << KeyInterpModeToString(KF.InterpMode) << "\",\n";
+                Out << Ind << "          \"Position\": "; WriteVec3(Out, KF.Position); Out << ",\n";
+                Out << Ind << "          \"Rotation\": "; WriteRot(Out, KF.Rotation); Out << ",\n";
+                Out << Ind << "          \"Scale\": ";    WriteVec3(Out, KF.Scale); Out << "\n";
+                Out << Ind << "        }" << (ki + 1 < Tr.Keyframes.size() ? "," : "") << "\n";
+            }
+            Out << Ind << "      ]\n";
+            Out << Ind << "    }" << (ti + 1 < Seq.Tracks.size() ? "," : "") << "\n";
+        }
+        Out << Ind << "  ],\n";
+        Out << Ind << "  \"SkeletalTracks\": [\n";
+        for (size_t ti = 0; ti < Seq.SkeletalTracks.size(); ++ti)
+        {
+            const auto& Tr = Seq.SkeletalTracks[ti];
+            Out << Ind << "    {\n";
+            Out << Ind << "      \"TargetNodeId\": " << Tr.TargetNodeId << ",\n";
+            Out << Ind << "      \"CachedNodeName\": \"" << EscapeJson(Tr.CachedNodeName) << "\",\n";
+            Out << Ind << "      \"bEnabled\": " << (Tr.bEnabled ? "true" : "false") << ",\n";
+            Out << Ind << "      \"Sections\": [\n";
+            for (size_t si = 0; si < Tr.Sections.size(); ++si)
+            {
+                const auto& Sec = Tr.Sections[si];
+                Out << Ind << "        {\n";
+                Out << Ind << "          \"StartTime\": " << Sec.StartTime << ",\n";
+                Out << Ind << "          \"EndTime\": " << Sec.EndTime << ",\n";
+                Out << Ind << "          \"ClipIndex\": " << Sec.ClipIndex << ",\n";
+                Out << Ind << "          \"PlayRate\": " << Sec.PlayRate << ",\n";
+                Out << Ind << "          \"bLoop\": " << (Sec.bLoop ? "true" : "false") << ",\n";
+                Out << Ind << "          \"StartOffset\": " << Sec.StartOffset << "\n";
+                Out << Ind << "        }" << (si + 1 < Tr.Sections.size() ? "," : "") << "\n";
+            }
+            Out << Ind << "      ]\n";
+            Out << Ind << "    }" << (ti + 1 < Seq.SkeletalTracks.size() ? "," : "") << "\n";
+        }
+        Out << Ind << "  ]\n";
+        Out << Ind << "}";
+    };
+
+    Out << "  \"ActiveSequenceIndex\": " << ActiveSequenceIndex << ",\n";
+    Out << "  \"AnimationSequence\": ";
+    WriteSequenceJson(AnimationSequence, "  ");
+    Out << ",\n";
+    Out << "  \"AnimationSequences\": [\n";
+    for (size_t si = 0; si < AnimationSequences.size(); ++si)
     {
-        const auto& Tr = AnimationSequence.SkeletalTracks[ti];
-        Out << "      {\n";
-        Out << "        \"TargetNodeId\": " << Tr.TargetNodeId << ",\n";
-        Out << "        \"CachedNodeName\": \"" << EscapeJson(Tr.CachedNodeName) << "\",\n";
-        Out << "        \"bEnabled\": " << (Tr.bEnabled ? "true" : "false") << ",\n";
-        Out << "        \"Sections\": [\n";
-        for (size_t si = 0; si < Tr.Sections.size(); ++si)
-        {
-            const auto& Sec = Tr.Sections[si];
-            Out << "          {\n";
-            Out << "            \"StartTime\": " << Sec.StartTime << ",\n";
-            Out << "            \"EndTime\": " << Sec.EndTime << ",\n";
-            Out << "            \"ClipIndex\": " << Sec.ClipIndex << ",\n";
-            Out << "            \"PlayRate\": " << Sec.PlayRate << ",\n";
-            Out << "            \"bLoop\": " << (Sec.bLoop ? "true" : "false") << ",\n";
-            Out << "            \"StartOffset\": " << Sec.StartOffset << "\n";
-            Out << "          }" << (si + 1 < Tr.Sections.size() ? "," : "") << "\n";
-        }
-        Out << "        ]\n";
-        Out << "      }" << (ti + 1 < AnimationSequence.SkeletalTracks.size() ? "," : "") << "\n";
+        WriteSequenceJson(AnimationSequences[si], "    ");
+        Out << (si + 1 < AnimationSequences.size() ? "," : "") << "\n";
     }
-    Out << "    ]\n";
-    Out << "  }\n";
+    Out << "  ]\n";
     Out << "}\n";
     Out.close();
 
@@ -547,7 +569,123 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
     bool bHasDefCam = false;
     TArray<TSharedPtr<FSceneNode>> LoadedNodes;
     FAnimationSequence LoadedSeq;
+    TArray<FAnimationSequence> LoadedSeqs;
+    int32 LoadedActiveSeqIdx = 0;
     bool bHasSeq = false;
+
+    auto ReadSequenceJson = [&](FAnimationSequence& OutSeq)
+    {
+        double SD = 0;
+        while (R.Peek() != '}' && R.Peek() != '\0')
+        {
+            FString SK;
+            if (!R.ReadString(SK) || !R.Match(':')) break;
+            if (SK == "Name") R.ReadString(OutSeq.Name);
+            else if (SK == "BgmRelativePath") R.ReadString(OutSeq.BgmRelativePath);
+            else if (SK == "Duration" && R.ReadDouble(SD)) OutSeq.Duration = std::max(0.1f, static_cast<float>(SD));
+            else if (SK == "PlaybackRate" && R.ReadDouble(SD)) OutSeq.PlaybackRate = std::clamp(static_cast<float>(SD), 0.1f, 8.0f);
+            else if (SK == "bLoop") R.ReadBool(OutSeq.bLoop);
+            else if (SK == "bPlaying") R.ReadBool(OutSeq.bPlaying);
+            else if (SK == "Tracks" && R.Match('['))
+            {
+                while (R.Peek() != ']' && R.Peek() != '\0')
+                {
+                    if (!R.Match('{')) break;
+                    FTransformTrack Tr;
+                    while (R.Peek() != '}' && R.Peek() != '\0')
+                    {
+                        FString TK;
+                        if (!R.ReadString(TK) || !R.Match(':')) break;
+                        if (TK == "TargetNodeId" && R.ReadDouble(SD)) Tr.TargetNodeId = static_cast<uint64>(std::max(0.0, SD));
+                        else if (TK == "CachedNodeName") R.ReadString(Tr.CachedNodeName);
+                        else if (TK == "bEnabled") R.ReadBool(Tr.bEnabled);
+                        else if (TK == "Keyframes" && R.Match('['))
+                        {
+                            while (R.Peek() != ']' && R.Peek() != '\0')
+                            {
+                                if (!R.Match('{')) break;
+                                FTransformKeyframe KF;
+                                while (R.Peek() != '}' && R.Peek() != '\0')
+                                {
+                                    FString KK;
+                                    if (!R.ReadString(KK) || !R.Match(':')) break;
+                                    if (KK == "Time" && R.ReadDouble(SD)) KF.Time = std::max(0.0f, static_cast<float>(SD));
+                                    else if (KK == "InterpMode") { FString MS; if (R.ReadString(MS)) KF.InterpMode = KeyInterpModeFromString(MS); }
+                                    else if (KK == "Position") R.ReadVec3(KF.Position);
+                                    else if (KK == "Rotation") R.ReadRot(KF.Rotation);
+                                    else if (KK == "Scale") R.ReadVec3(KF.Scale);
+                                    else R.SkipValue();
+                                    R.Match(',');
+                                }
+                                R.Match('}');
+                                Tr.Keyframes.push_back(KF);
+                                R.Match(',');
+                            }
+                            R.Match(']');
+                        }
+                        else R.SkipValue();
+                        R.Match(',');
+                    }
+                    R.Match('}');
+                    Tr.SortKeyframes();
+                    OutSeq.Tracks.push_back(std::move(Tr));
+                    R.Match(',');
+                }
+                R.Match(']');
+            }
+            else if (SK == "SkeletalTracks" && R.Match('['))
+            {
+                while (R.Peek() != ']' && R.Peek() != '\0')
+                {
+                    if (!R.Match('{')) break;
+                    FSkeletalAnimTrack Tr;
+                    while (R.Peek() != '}' && R.Peek() != '\0')
+                    {
+                        FString TK;
+                        if (!R.ReadString(TK) || !R.Match(':')) break;
+                        if (TK == "TargetNodeId" && R.ReadDouble(SD)) Tr.TargetNodeId = static_cast<uint64>(std::max(0.0, SD));
+                        else if (TK == "CachedNodeName") R.ReadString(Tr.CachedNodeName);
+                        else if (TK == "bEnabled") R.ReadBool(Tr.bEnabled);
+                        else if (TK == "Sections" && R.Match('['))
+                        {
+                            while (R.Peek() != ']' && R.Peek() != '\0')
+                            {
+                                if (!R.Match('{')) break;
+                                FSkeletalAnimSection Sec;
+                                while (R.Peek() != '}' && R.Peek() != '\0')
+                                {
+                                    FString SCK;
+                                    if (!R.ReadString(SCK) || !R.Match(':')) break;
+                                    if (SCK == "StartTime" && R.ReadDouble(SD)) Sec.StartTime = std::max(0.0f, static_cast<float>(SD));
+                                    else if (SCK == "EndTime" && R.ReadDouble(SD)) Sec.EndTime = std::max(0.0f, static_cast<float>(SD));
+                                    else if (SCK == "ClipIndex" && R.ReadDouble(SD)) Sec.ClipIndex = static_cast<uint32>(std::max(0.0, SD));
+                                    else if (SCK == "PlayRate" && R.ReadDouble(SD)) Sec.PlayRate = std::clamp(static_cast<float>(SD), 0.0f, 8.0f);
+                                    else if (SCK == "bLoop") R.ReadBool(Sec.bLoop);
+                                    else if (SCK == "StartOffset" && R.ReadDouble(SD)) Sec.StartOffset = std::max(0.0f, static_cast<float>(SD));
+                                    else R.SkipValue();
+                                    R.Match(',');
+                                }
+                                R.Match('}');
+                                Tr.Sections.push_back(Sec);
+                                R.Match(',');
+                            }
+                            R.Match(']');
+                        }
+                        else R.SkipValue();
+                        R.Match(',');
+                    }
+                    R.Match('}');
+                    Tr.SortSections();
+                    OutSeq.SkeletalTracks.push_back(std::move(Tr));
+                    R.Match(',');
+                }
+                R.Match(']');
+            }
+            else R.SkipValue();
+            R.Match(',');
+        }
+        R.Match('}');
+    };
 
     while (R.Peek() != '}' && R.Peek() != '\0')
     {
@@ -755,117 +893,26 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
             }
             R.Match(']');
         }
+        else if (Key == "ActiveSequenceIndex" && R.ReadDouble(D))
+        {
+            LoadedActiveSeqIdx = static_cast<int32>(std::max(0.0, D));
+        }
         else if (Key == "AnimationSequence" && R.Match('{'))
         {
             bHasSeq = true;
-            while (R.Peek() != '}' && R.Peek() != '\0')
+            ReadSequenceJson(LoadedSeq);
+        }
+        else if (Key == "AnimationSequences" && R.Match('['))
+        {
+            while (R.Peek() != ']' && R.Peek() != '\0')
             {
-                FString SK;
-                if (!R.ReadString(SK) || !R.Match(':')) break;
-                if (SK == "Name") R.ReadString(LoadedSeq.Name);
-                else if (SK == "Duration" && R.ReadDouble(D)) LoadedSeq.Duration = std::max(0.1f, static_cast<float>(D));
-                else if (SK == "PlaybackRate" && R.ReadDouble(D)) LoadedSeq.PlaybackRate = std::clamp(static_cast<float>(D), 0.1f, 8.0f);
-                else if (SK == "bLoop") R.ReadBool(LoadedSeq.bLoop);
-                else if (SK == "bPlaying") R.ReadBool(LoadedSeq.bPlaying);
-                else if (SK == "Tracks" && R.Match('['))
-                {
-                    while (R.Peek() != ']' && R.Peek() != '\0')
-                    {
-                        if (!R.Match('{')) break;
-                        FTransformTrack Tr;
-                        while (R.Peek() != '}' && R.Peek() != '\0')
-                        {
-                            FString TK;
-                            if (!R.ReadString(TK) || !R.Match(':')) break;
-                            if (TK == "TargetNodeId" && R.ReadDouble(D)) Tr.TargetNodeId = static_cast<uint64>(std::max(0.0, D));
-                            else if (TK == "CachedNodeName") R.ReadString(Tr.CachedNodeName);
-                            else if (TK == "bEnabled") R.ReadBool(Tr.bEnabled);
-                            else if (TK == "Keyframes" && R.Match('['))
-                            {
-                                while (R.Peek() != ']' && R.Peek() != '\0')
-                                {
-                                    if (!R.Match('{')) break;
-                                    FTransformKeyframe KF;
-                                    while (R.Peek() != '}' && R.Peek() != '\0')
-                                    {
-                                        FString KK;
-                                        if (!R.ReadString(KK) || !R.Match(':')) break;
-                                        if (KK == "Time" && R.ReadDouble(D)) KF.Time = std::max(0.0f, static_cast<float>(D));
-                                        else if (KK == "InterpMode") { FString MS; if (R.ReadString(MS)) KF.InterpMode = KeyInterpModeFromString(MS); }
-                                        else if (KK == "Position") R.ReadVec3(KF.Position);
-                                        else if (KK == "Rotation") R.ReadRot(KF.Rotation);
-                                        else if (KK == "Scale") R.ReadVec3(KF.Scale);
-                                        else R.SkipValue();
-                                        R.Match(',');
-                                    }
-                                    R.Match('}');
-                                    Tr.Keyframes.push_back(KF);
-                                    R.Match(',');
-                                }
-                                R.Match(']');
-                            }
-                            else R.SkipValue();
-                            R.Match(',');
-                        }
-                        R.Match('}');
-                        Tr.SortKeyframes();
-                        LoadedSeq.Tracks.push_back(std::move(Tr));
-                        R.Match(',');
-                    }
-                    R.Match(']');
-                }
-                else if (SK == "SkeletalTracks" && R.Match('['))
-                {
-                    while (R.Peek() != ']' && R.Peek() != '\0')
-                    {
-                        if (!R.Match('{')) break;
-                        FSkeletalAnimTrack Tr;
-                        while (R.Peek() != '}' && R.Peek() != '\0')
-                        {
-                            FString TK;
-                            if (!R.ReadString(TK) || !R.Match(':')) break;
-                            if (TK == "TargetNodeId" && R.ReadDouble(D)) Tr.TargetNodeId = static_cast<uint64>(std::max(0.0, D));
-                            else if (TK == "CachedNodeName") R.ReadString(Tr.CachedNodeName);
-                            else if (TK == "bEnabled") R.ReadBool(Tr.bEnabled);
-                            else if (TK == "Sections" && R.Match('['))
-                            {
-                                while (R.Peek() != ']' && R.Peek() != '\0')
-                                {
-                                    if (!R.Match('{')) break;
-                                    FSkeletalAnimSection Sec;
-                                    while (R.Peek() != '}' && R.Peek() != '\0')
-                                    {
-                                        FString SCK;
-                                        if (!R.ReadString(SCK) || !R.Match(':')) break;
-                                        if (SCK == "StartTime" && R.ReadDouble(D)) Sec.StartTime = std::max(0.0f, static_cast<float>(D));
-                                        else if (SCK == "EndTime" && R.ReadDouble(D)) Sec.EndTime = std::max(0.0f, static_cast<float>(D));
-                                        else if (SCK == "ClipIndex" && R.ReadDouble(D)) Sec.ClipIndex = static_cast<uint32>(std::max(0.0, D));
-                                        else if (SCK == "PlayRate" && R.ReadDouble(D)) Sec.PlayRate = std::clamp(static_cast<float>(D), 0.0f, 8.0f);
-                                        else if (SCK == "bLoop") R.ReadBool(Sec.bLoop);
-                                        else if (SCK == "StartOffset" && R.ReadDouble(D)) Sec.StartOffset = std::max(0.0f, static_cast<float>(D));
-                                        else R.SkipValue();
-                                        R.Match(',');
-                                    }
-                                    R.Match('}');
-                                    Tr.Sections.push_back(Sec);
-                                    R.Match(',');
-                                }
-                                R.Match(']');
-                            }
-                            else R.SkipValue();
-                            R.Match(',');
-                        }
-                        R.Match('}');
-                        Tr.SortSections();
-                        LoadedSeq.SkeletalTracks.push_back(std::move(Tr));
-                        R.Match(',');
-                    }
-                    R.Match(']');
-                }
-                else R.SkipValue();
+                if (!R.Match('{')) break;
+                FAnimationSequence SeqItem;
+                ReadSequenceJson(SeqItem);
+                LoadedSeqs.push_back(std::move(SeqItem));
                 R.Match(',');
             }
-            R.Match('}');
+            R.Match(']');
         }
         else
         {
@@ -906,6 +953,7 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
 
     PointLightIntensityScale = LightScale;
     bEnablePointLights = bEnLights;
+    DefaultBgmRelativePath = LoadedBgmRelPath;
     BgmRelativePath = LoadedBgmRelPath;
     if (bHasDefCam) DefaultCamera = LoadedDefCam;
     if (bHasCam) Camera = LoadedCam;
@@ -993,16 +1041,37 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
         }
     }
 
-    if (bHasSeq)
+    if (!LoadedSeqs.empty())
+    {
+        AnimationSequences = std::move(LoadedSeqs);
+        ActiveSequenceIndex = std::clamp(LoadedActiveSeqIdx, 0, static_cast<int32>(AnimationSequences.size()) - 1);
+        AnimationSequence = AnimationSequences[static_cast<size_t>(ActiveSequenceIndex)];
+        AnimationSequence.CurrentTime = 0.0f;
+        BgmRelativePath = !AnimationSequence.BgmRelativePath.empty()
+            ? AnimationSequence.BgmRelativePath
+            : DefaultBgmRelativePath;
+        AnimationSequence.EvaluateAndApply(*this, 0.0f);
+    }
+    else if (bHasSeq)
     {
         AnimationSequence = std::move(LoadedSeq);
         AnimationSequence.CurrentTime = 0.0f;
+        AnimationSequences = { AnimationSequence };
+        ActiveSequenceIndex = 0;
+        BgmRelativePath = !AnimationSequence.BgmRelativePath.empty()
+            ? AnimationSequence.BgmRelativePath
+            : DefaultBgmRelativePath;
         AnimationSequence.EvaluateAndApply(*this, 0.0f);
+    }
+    else
+    {
+        EnsureAnimationSequenceList();
     }
 
     UpdateSceneGraphAndSyncScene(0.0f);
-    UNICORN_LOG(LogTemp, Display, "已加载场景 [.uscene]: %s (节点=%zu, 轨道=%zu, 骨骼轨道=%zu, 缓存目录=%s)",
-        SceneFilePath.c_str(), Nodes.size(), AnimationSequence.Tracks.size(), AnimationSequence.SkeletalTracks.size(), SceneCacheDir.c_str());
+    UNICORN_LOG(LogTemp, Display, "已加载场景 [.uscene]: %s (节点=%zu, 序列=%zu [当前=%d], 轨道=%zu, 骨骼轨道=%zu, 缓存目录=%s)",
+        SceneFilePath.c_str(), Nodes.size(), AnimationSequences.size(), ActiveSequenceIndex,
+        AnimationSequence.Tracks.size(), AnimationSequence.SkeletalTracks.size(), SceneCacheDir.c_str());
     return true;
 }
 

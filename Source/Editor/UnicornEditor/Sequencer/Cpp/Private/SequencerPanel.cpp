@@ -188,7 +188,7 @@ FSequencerPanelResult SSequencerPanel::Draw(
         return Res;
     }
 
-    FAnimationSequence& Seq = World.AnimationSequence;
+    World.EnsureAnimationSequenceList();
     const FString DefaultSeqPath = FPaths::ContentDir() + "/Engine/Sequences/Default.useq";
 
     auto ShowToast = [&](const FString& Msg)
@@ -196,6 +196,111 @@ FSequencerPanelResult SSequencerPanel::Draw(
         StatusToast = Msg;
         StatusToastTimer = 3.0f;
     };
+
+    // ------------------------------------------------------------------------
+    // 0. Multi-Sequence Switcher Bar (switch active sequence & linked BGM)
+    // ------------------------------------------------------------------------
+    {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextColored(ImVec4(0.68f, 0.86f, 1.0f, 1.0f), "序列");
+        ImGui::SameLine();
+
+        auto FormatSeqLabel = [](const FAnimationSequence& S, int32 Idx) -> FString
+        {
+            char TBuf[24]{};
+            FormatTimeMMSS(S.Duration, TBuf, sizeof(TBuf), false);
+            FString Label = "[" + std::to_string(Idx + 1) + "] " + S.Name + " (" + TBuf + ")";
+            if (!S.BgmRelativePath.empty())
+            {
+                Label += " [BGM]";
+            }
+            return Label;
+        };
+
+        const FString ActiveLabel = FormatSeqLabel(World.AnimationSequence, World.ActiveSequenceIndex);
+        ImGui::SetNextItemWidth(300.0f);
+        if (ImGui::BeginCombo("##ActiveSeqCombo", ActiveLabel.c_str()))
+        {
+            for (int32 si = 0; si < static_cast<int32>(World.AnimationSequences.size()); ++si)
+            {
+                const bool bSelected = (si == World.ActiveSequenceIndex);
+                const FString ItemLabel = FormatSeqLabel(World.AnimationSequences[static_cast<size_t>(si)], si) + "##SeqItem" + std::to_string(si);
+                if (ImGui::Selectable(ItemLabel.c_str(), bSelected))
+                {
+                    if (si != World.ActiveSequenceIndex)
+                    {
+                        World.SetActiveAnimationSequence(si, /*bResetTime=*/true);
+                        SelectedTrackNodeId = 0;
+                        SelectedKeyIndex = -1;
+                        SelectedSkelTrackNodeId = 0;
+                        SelectedSectionIndex = -1;
+                        Res.bActiveSequenceChanged = true;
+                        Res.bSequenceModifiedOrScrubbed = true;
+                        ShowToast("已切换动画序列: " + World.AnimationSequence.Name);
+                    }
+                }
+                if (bSelected)
+                {
+                    ImGui::SetItemDefaultFocus();
+                }
+            }
+            ImGui::EndCombo();
+        }
+
+        ImGui::SameLine();
+        if (ImGui::SmallButton("+ 新建序列##SeqNew"))
+        {
+            FAnimationSequence NewSeq;
+            NewSeq.Name = "新序列 " + std::to_string(World.AnimationSequences.size() + 1);
+            NewSeq.Duration = 10.0f;
+            NewSeq.bLoop = true;
+            NewSeq.bPlaying = false;
+            if (FSceneNode* SelNode = World.FindNode(InOutSelectedNodeId))
+            {
+                if (SelNode->Type == ESceneNodeType::SkeletalMesh)
+                {
+                    FSkeletalAnimTrack* SkTr = NewSeq.FindOrAddSkeletalTrack(SelNode->Id, SelNode->Name);
+                    if (SkTr)
+                    {
+                        PopulateDefaultSkelSections(*SkTr, SelNode, NewSeq.Duration);
+                    }
+                }
+            }
+            World.AddAnimationSequence(NewSeq, /*bActivate=*/true);
+            SelectedTrackNodeId = 0;
+            SelectedKeyIndex = -1;
+            SelectedSkelTrackNodeId = 0;
+            SelectedSectionIndex = -1;
+            Res.bActiveSequenceChanged = true;
+            Res.bSequenceModifiedOrScrubbed = true;
+            ShowToast("已新建动画序列: " + NewSeq.Name);
+        }
+
+        ImGui::SameLine();
+        const bool bCanDelete = (World.AnimationSequences.size() > 1);
+        ImGui::BeginDisabled(!bCanDelete);
+        if (ImGui::SmallButton("删除##SeqDel"))
+        {
+            const FString RemovedName = World.AnimationSequence.Name;
+            if (World.RemoveAnimationSequence(World.ActiveSequenceIndex))
+            {
+                SelectedTrackNodeId = 0;
+                SelectedKeyIndex = -1;
+                SelectedSkelTrackNodeId = 0;
+                SelectedSectionIndex = -1;
+                Res.bActiveSequenceChanged = true;
+                Res.bSequenceModifiedOrScrubbed = true;
+                ShowToast("已删除动画序列: " + RemovedName);
+            }
+        }
+        ImGui::EndDisabled();
+
+        ImGui::SameLine();
+        ImGui::TextDisabled("共 %zu 个", World.AnimationSequences.size());
+        ImGui::Separator();
+    }
+
+    FAnimationSequence& Seq = World.AnimationSequence;
 
     // ------------------------------------------------------------------------
     // 1. Top Transport & Sequence Controls

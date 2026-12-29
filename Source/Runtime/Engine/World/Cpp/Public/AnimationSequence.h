@@ -109,6 +109,7 @@ class FAnimationSequence
 {
 public:
     FString Name = "默认动画序列";
+    FString BgmRelativePath; // Optional per-sequence BGM (empty = inherit scene default)
     float Duration = 10.0f;
     float CurrentTime = 0.0f;
     float PlaybackRate = 1.0f;

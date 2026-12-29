@@ -370,6 +370,10 @@ void UWorld::BuildDefaultSceneGraph()
     AnimationSequence.Duration = 10.0f;
     AnimationSequence.bLoop = true;
     AnimationSequence.bPlaying = true;
+    DefaultBgmRelativePath = BgmRelativePath;
+    AnimationSequences.clear();
+    AnimationSequences.push_back(AnimationSequence);
+    ActiveSequenceIndex = 0;
     if (AutoSkelAssetNode && PrimaryMesh && PrimaryMesh->HasSkeleton())
     {
         const uint32 ClipCount = PrimaryMesh->RenderData.Skeleton.GetClipCount();
@@ -713,6 +717,11 @@ void UWorld::DeleteSubtreeRecursive(uint64 NodeId)
     DetachFromParent(*Node);
     AnimationSequence.RemoveTrack(NodeId);
     AnimationSequence.RemoveSkeletalTrack(NodeId);
+    for (auto& Seq : AnimationSequences)
+    {
+        Seq.RemoveTrack(NodeId);
+        Seq.RemoveSkeletalTrack(NodeId);
+    }
     Nodes.erase(std::remove_if(Nodes.begin(), Nodes.end(),
         [NodeId](const TSharedPtr<FSceneNode>& P) { return !P || P->Id == NodeId; }), Nodes.end());
 }
@@ -1203,6 +1212,7 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->bIsLargeInterior = bIsLargeInterior;
     Copy->LoadedModelPath = LoadedModelPath;
     Copy->BgmRelativePath = BgmRelativePath;
+    Copy->DefaultBgmRelativePath = DefaultBgmRelativePath;
     Copy->SceneFilePath = SceneFilePath;
     Copy->SceneDirectory = SceneDirectory;
     Copy->PrimaryMesh = PrimaryMesh;
@@ -1221,6 +1231,10 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->AnimationSequence = AnimationSequence;
     Copy->AnimationSequence.CurrentTime = 0.0f;
     Copy->AnimationSequence.bPlaying = Copy->AnimationSequence.HasAnyTracks();
+    Copy->AnimationSequences = AnimationSequences;
+    Copy->ActiveSequenceIndex = ActiveSequenceIndex;
+    Copy->EnsureAnimationSequenceList();
+    Copy->AnimationSequences[static_cast<size_t>(Copy->ActiveSequenceIndex)] = Copy->AnimationSequence;
     Copy->Nodes.reserve(Nodes.size());
     for (const auto& N : Nodes)
     {
@@ -1247,6 +1261,99 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     return Copy;
 }
 
+void UWorld::EnsureAnimationSequenceList()
+{
+    if (AnimationSequences.empty())
+    {
+        AnimationSequences.push_back(AnimationSequence);
+        ActiveSequenceIndex = 0;
+        return;
+    }
+    ActiveSequenceIndex = std::clamp(ActiveSequenceIndex, 0, static_cast<int32>(AnimationSequences.size()) - 1);
+}
+
+void UWorld::SyncActiveSequenceToList()
+{
+    EnsureAnimationSequenceList();
+    AnimationSequences[static_cast<size_t>(ActiveSequenceIndex)] = AnimationSequence;
+}
+
+bool UWorld::SetActiveAnimationSequence(int32 Index, bool bResetTime)
+{
+    SyncActiveSequenceToList();
+    if (Index < 0 || Index >= static_cast<int32>(AnimationSequences.size()))
+    {
+        return false;
+    }
+    const bool bWasPlaying = AnimationSequence.bPlaying;
+    ActiveSequenceIndex = Index;
+    AnimationSequence = AnimationSequences[static_cast<size_t>(Index)];
+    if (bResetTime)
+    {
+        AnimationSequence.CurrentTime = 0.0f;
+    }
+    AnimationSequence.bPlaying = bWasPlaying || AnimationSequence.bPlaying;
+    BgmRelativePath = !AnimationSequence.BgmRelativePath.empty()
+        ? AnimationSequence.BgmRelativePath
+        : DefaultBgmRelativePath;
+
+    for (const auto& SkTr : AnimationSequence.SkeletalTracks)
+    {
+        if (FSceneNode* N = FindNode(SkTr.TargetNodeId))
+        {
+            if (N->Type == ESceneNodeType::SkeletalMesh)
+            {
+                N->SkelAnimMode = ESkeletalAnimMode::Sequencer;
+                if (!SkTr.Sections.empty())
+                {
+                    N->SkelClipIndex = SkTr.Sections[0].ClipIndex;
+                }
+            }
+        }
+    }
+
+    AnimationSequence.EvaluateAndApply(*this, AnimationSequence.CurrentTime);
+    UpdateSceneGraphAndSyncScene(AnimationSequence.CurrentTime, /*bAdvancePrevTransforms=*/false);
+    return true;
+}
+
+int32 UWorld::AddAnimationSequence(const FAnimationSequence& Seq, bool bActivate)
+{
+    SyncActiveSequenceToList();
+    const int32 NewIdx = static_cast<int32>(AnimationSequences.size());
+    AnimationSequences.push_back(Seq);
+    if (bActivate)
+    {
+        SetActiveAnimationSequence(NewIdx, /*bResetTime=*/true);
+    }
+    return NewIdx;
+}
+
+bool UWorld::RemoveAnimationSequence(int32 Index)
+{
+    SyncActiveSequenceToList();
+    if (AnimationSequences.size() <= 1 || Index < 0 || Index >= static_cast<int32>(AnimationSequences.size()))
+    {
+        return false;
+    }
+    AnimationSequences.erase(AnimationSequences.begin() + Index);
+    if (ActiveSequenceIndex >= static_cast<int32>(AnimationSequences.size()))
+    {
+        ActiveSequenceIndex = static_cast<int32>(AnimationSequences.size()) - 1;
+    }
+    else if (Index < ActiveSequenceIndex)
+    {
+        --ActiveSequenceIndex;
+    }
+    AnimationSequence = AnimationSequences[static_cast<size_t>(ActiveSequenceIndex)];
+    BgmRelativePath = !AnimationSequence.BgmRelativePath.empty()
+        ? AnimationSequence.BgmRelativePath
+        : DefaultBgmRelativePath;
+    AnimationSequence.EvaluateAndApply(*this, AnimationSequence.CurrentTime);
+    UpdateSceneGraphAndSyncScene(AnimationSequence.CurrentTime, /*bAdvancePrevTransforms=*/false);
+    return true;
+}
+
 void UWorld::ClearGPUResources()
 {
     Scene.Primitives.clear();
@@ -1254,4 +1361,5 @@ void UWorld::ClearGPUResources()
     AuxiliaryMeshes.clear();
     PrimaryMesh.reset();
     BgmRelativePath.clear();
+    DefaultBgmRelativePath.clear();
 }

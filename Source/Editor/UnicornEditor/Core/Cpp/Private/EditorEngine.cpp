@@ -278,6 +278,21 @@ bool UEditorEngine::InitImGui()
         {
             Builder.AddText(EditorWorld->AnimationSequence.Name.c_str());
         }
+        for (const auto& SeqItem : EditorWorld->AnimationSequences)
+        {
+            if (!SeqItem.Name.empty())
+            {
+                Builder.AddText(SeqItem.Name.c_str());
+            }
+            for (const auto& Tr : SeqItem.Tracks)
+            {
+                if (!Tr.CachedNodeName.empty()) Builder.AddText(Tr.CachedNodeName.c_str());
+            }
+            for (const auto& Tr : SeqItem.SkeletalTracks)
+            {
+                if (!Tr.CachedNodeName.empty()) Builder.AddText(Tr.CachedNodeName.c_str());
+            }
+        }
         for (const auto& Tr : EditorWorld->AnimationSequence.Tracks)
         {
             if (!Tr.CachedNodeName.empty())
@@ -293,7 +308,7 @@ bool UEditorEngine::InitImGui()
             }
         }
     }
-    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败");
+    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败切换新建共个极乐净土叮当乘风开心摇元气爵士舞台完整");
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -1263,7 +1278,13 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             }
         }
 
-        if (SeqRes.bSequenceModifiedOrScrubbed)
+        if (SeqRes.bActiveSequenceChanged)
+        {
+            UpdateSceneBGM(ActiveWorld.get());
+            ActiveWorld->AnimationSequence.EvaluateAndApply(*ActiveWorld, ActiveWorld->AnimationSequence.CurrentTime);
+            SyncSceneBGMWithSequence(ActiveWorld.get(), /*bUserScrubbed=*/true);
+        }
+        else if (SeqRes.bSequenceModifiedOrScrubbed)
         {
             ActiveWorld->AnimationSequence.EvaluateAndApply(*ActiveWorld, ActiveWorld->AnimationSequence.CurrentTime);
             SyncSceneBGMWithSequence(ActiveWorld.get(), /*bUserScrubbed=*/true);

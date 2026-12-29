@@ -356,6 +356,52 @@ int main()
             CullOut.SpirvBytes.size(), TaskOut.SpirvBytes.size(), VSOut.SpirvBytes.size(), PSOut.SpirvBytes.size());
     }
 
+    // Multi-sequence library switching, per-sequence BGM, and PIE clone isolation
+    {
+        UWorld SeqWorld;
+        SeqWorld.DefaultBgmRelativePath = "Assets/Default.mp3";
+        FAnimationSequence SeqA;
+        SeqA.Name = "SeqA";
+        SeqA.BgmRelativePath = "Assets/BgmA.mp3";
+        SeqA.Duration = 20.0f;
+        FAnimationSequence SeqB;
+        SeqB.Name = "SeqB";
+        SeqB.BgmRelativePath = "Assets/BgmB.mp3";
+        SeqB.Duration = 35.0f;
+
+        SeqWorld.AnimationSequence = SeqA;
+        SeqWorld.AnimationSequences = { SeqA };
+        SeqWorld.ActiveSequenceIndex = 0;
+        SeqWorld.BgmRelativePath = SeqA.BgmRelativePath;
+        const int32 IdxB = SeqWorld.AddAnimationSequence(SeqB, /*bActivate=*/false);
+        check(IdxB == 1);
+        check(SeqWorld.ActiveSequenceIndex == 0);
+        check(SeqWorld.BgmRelativePath == "Assets/BgmA.mp3");
+        check(std::abs(SeqWorld.AnimationSequence.Duration - 20.0f) < 1e-4f);
+
+        // Edit active seq A, switch to B, verify B's BGM & duration, switch back and verify edit persisted
+        SeqWorld.AnimationSequence.Duration = 22.0f;
+        check(SeqWorld.SetActiveAnimationSequence(1, true));
+        check(SeqWorld.ActiveSequenceIndex == 1);
+        check(SeqWorld.BgmRelativePath == "Assets/BgmB.mp3");
+        check(std::abs(SeqWorld.AnimationSequence.Duration - 35.0f) < 1e-4f);
+
+        // PIE clone preserves both sequences and active index
+        auto PieCopy = SeqWorld.CloneForPIE();
+        check(PieCopy && PieCopy->AnimationSequences.size() == 2);
+        check(PieCopy->ActiveSequenceIndex == 1);
+        check(PieCopy->BgmRelativePath == "Assets/BgmB.mp3");
+
+        check(SeqWorld.SetActiveAnimationSequence(0, true));
+        check(std::abs(SeqWorld.AnimationSequence.Duration - 22.0f) < 1e-4f);
+        check(SeqWorld.BgmRelativePath == "Assets/BgmA.mp3");
+
+        check(SeqWorld.RemoveAnimationSequence(1));
+        check(SeqWorld.AnimationSequences.size() == 1);
+        check(!SeqWorld.RemoveAnimationSequence(0)); // cannot delete last remaining sequence
+        UNICORN_LOG(LogTemp, Display, "[PASS] 多动画序列管理、切换与独立 BGM 联动测试");
+    }
+
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");
     return 0;
 }
