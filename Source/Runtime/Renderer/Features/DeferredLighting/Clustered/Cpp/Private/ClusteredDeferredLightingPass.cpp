@@ -4,7 +4,7 @@
 
 namespace
 {
-    struct FClusterViewUniformGPU
+    struct FClusterViewUniformLocal
     {
         float ViewMatrix[16];        //   0..63
         float InvProjMatrix[16];     //  64..127
@@ -20,7 +20,7 @@ namespace
         uint32 PointLightCount;      // 248..251
         uint32 ShadowDataBufIdx;     // 252..255
     };
-    static_assert(sizeof(FClusterViewUniformGPU) == 256, "FClusterViewUniformGPU must be 256 bytes");
+    static_assert(sizeof(FClusterViewUniformLocal) == 256, "FClusterViewUniformLocal must be 256 bytes");
 
     struct FGPUPointLight
     {
@@ -106,7 +106,7 @@ FPassMemoryFootprint FClusteredDeferredLightingPass::GetMemoryFootprint(const FI
         TotalClusters * 32ull +
         TotalClusters * 8ull +
         MaxTotalLightIndices * 4ull +
-        GMaxFramesInFlight * (sizeof(FClusterViewUniformGPU) + MaxPointLights * sizeof(FGPUPointLight));
+        GMaxFramesInFlight * (sizeof(FClusterViewUniformLocal) + MaxPointLights * sizeof(FGPUPointLight));
     FP.GpuTransientEstBytes = Pixels * 8; // RGBA16F
     return FP;
 }
@@ -144,7 +144,7 @@ bool FClusteredDeferredLightingPass::Initialize(FDynamicRHI& RHI)
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         ClusterViewBuffers[i] = RHI.CreateBuffer(
-            { sizeof(FClusterViewUniformGPU), sizeof(FClusterViewUniformGPU),
+            { sizeof(FClusterViewUniformLocal), sizeof(FClusterViewUniformLocal),
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
               FString("Clustered_View_") + std::to_string(i) });
         PointLightBuffers[i] = RHI.CreateBuffer(
@@ -240,7 +240,7 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     }
 
     // Upload view + directional light uniform
-    FClusterViewUniformGPU ViewGPU{};
+    FClusterViewUniformLocal ViewGPU{};
     const FMatrix InvProj = View.ProjMatrix.Inverted();
     std::memcpy(ViewGPU.ViewMatrix, View.ViewMatrix.Data(), sizeof(ViewGPU.ViewMatrix));
     std::memcpy(ViewGPU.InvProjMatrix, InvProj.Data(), sizeof(ViewGPU.InvProjMatrix));

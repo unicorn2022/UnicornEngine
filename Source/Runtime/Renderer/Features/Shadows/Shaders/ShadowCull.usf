@@ -1,0 +1,140 @@
+// ============================================================================
+// GPU-Driven Shadow Meshlet Cluster Culling
+// Supports two context modes:
+//   - SharedSequential (bParallelMultiView=0): 1 shared context reused sequentially
+//   - PerPassParallel  (bParallelMultiView=1): 1 independent context per shadow view,
+//     dispatched together via 2D Dispatch(groups, viewCount, 1) (space-for-time)
+// Supports both VK_EXT_mesh_shader visible lists and DrawIndexedIndirectCount args.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FShadowCullPC
+{
+    uint ShadowViewsBufIdx;
+    uint ViewIndex;
+    uint InstanceBufferIdx;
+    uint MeshletBufferIdx;
+    uint MeshletInstanceBufferIdx;
+    uint VisibleListOrArgsIdx;
+    uint VisibleCountIdx;
+    uint MeshTaskArgsIdx;
+    uint MeshletInstanceCount;
+    uint bEmitDrawIndexedArgs;
+    uint FirstViewIndex;
+    uint PerViewSlotCapacity;
+    uint bParallelMultiView;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FShadowCullPC> PC;
+
+float ComputeMaxScale(float4x4 M)
+{
+    float Sx = length(float3(M._11, M._21, M._31));
+    float Sy = length(float3(M._12, M._22, M._32));
+    float Sz = length(float3(M._13, M._23, M._33));
+    return max(max(Sx, Sy), max(Sz, 1e-4));
+}
+
+[numthreads(64, 1, 1)]
+void ShadowCullCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint MeshletInstID = DTid.x;
+    if (MeshletInstID >= PC.MeshletInstanceCount)
+    {
+        return;
+    }
+
+    uint ViewIdx = (PC.bParallelMultiView != 0u) ? (PC.FirstViewIndex + DTid.y) : PC.ViewIndex;
+    uint ContextIdx = (PC.bParallelMultiView != 0u) ? ViewIdx : 0u;
+
+    RWByteAddressBuffer ViewsBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ShadowViewsBufIdx)];
+    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    // Bit 31 of MaterialBase encodes bNoCastShadow; negative sphere radius encodes hidden node.
+    if (Inst.WorldBoundsSphere[3] < 0.0 || (Inst.MaterialBase & 0x80000000u) != 0u)
+    {
+        return;
+    }
+
+    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    float3 WorldCenter = mul(WorldMat, float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], 1.0)).xyz;
+    float WorldRadius = ML.BoundsRadius * ComputeMaxScale(WorldMat) * 1.02;
+
+    FShadowCullViewGPU View = ViewsBuf.Load<FShadowCullViewGPU>(ViewIdx * sizeof(FShadowCullViewGPU));
+
+    // Optional point-light influence radius sphere culling
+    if (View.SphereCullCenterRadius.w > 0.0)
+    {
+        float3 Delta = WorldCenter - View.SphereCullCenterRadius.xyz;
+        float MaxDist = View.SphereCullCenterRadius.w + WorldRadius;
+        if (dot(Delta, Delta) > MaxDist * MaxDist)
+        {
+            return;
+        }
+    }
+
+    // 6-plane normalized Reverse-Z frustum sphere culling
+    [unroll]
+    for (uint p = 0u; p < 6u; ++p)
+    {
+        float4 Plane = View.FrustumPlanes[p];
+        float Dist = dot(Plane.xyz, WorldCenter) + Plane.w;
+        if (Dist < -WorldRadius)
+        {
+            return;
+        }
+    }
+
+    RWByteAddressBuffer CntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    RWByteAddressBuffer OutBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListOrArgsIdx)];
+
+    uint CntByteOff = ContextIdx * sizeof(FUIntElemGPU);
+    uint BaseElemOff = ContextIdx * PC.PerViewSlotCapacity;
+
+    uint Slot = 0u;
+    CntBuf.InterlockedAdd(CntByteOff, 1u, Slot);
+
+    if (PC.bEmitDrawIndexedArgs == 0u)
+    {
+        FUIntElemGPU Elem;
+        Elem.Value = MeshletInstID;
+        OutBuf.Store<FUIntElemGPU>((BaseElemOff + Slot) * sizeof(FUIntElemGPU), Elem);
+    }
+    else
+    {
+        FGPUDrawIndexedIndirectCommand Cmd;
+        Cmd.IndexCount    = ML.TriangleCount * 3u;
+        Cmd.InstanceCount = 1u;
+        Cmd.FirstIndex    = ML.FirstDrawIndex;
+        Cmd.VertexOffset  = int(Inst.BaseVertex);
+        Cmd.FirstInstance = MeshletInstID;
+        OutBuf.Store<FGPUDrawIndexedIndirectCommand>((BaseElemOff + Slot) * sizeof(FGPUDrawIndexedIndirectCommand), Cmd);
+    }
+}
+
+[numthreads(1, 1, 1)]
+void ShadowBuildTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint ContextIdx = (PC.bParallelMultiView != 0u) ? (PC.FirstViewIndex + DTid.x) : 0u;
+
+    RWByteAddressBuffer CntBuf   = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    RWByteAddressBuffer TaskArgs = BindlessBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
+
+    uint TotalVisible = CntBuf.Load<FUIntElemGPU>(ContextIdx * sizeof(FUIntElemGPU)).Value;
+    FShadowTaskArgsSlotGPU Cmd;
+    Cmd.GroupCountX = (TotalVisible + 31u) / 32u;
+    Cmd.GroupCountY = 1u;
+    Cmd.GroupCountZ = 1u;
+    Cmd.Pad0        = 0u;
+    TaskArgs.Store<FShadowTaskArgsSlotGPU>(ContextIdx * sizeof(FShadowTaskArgsSlotGPU), Cmd);
+}

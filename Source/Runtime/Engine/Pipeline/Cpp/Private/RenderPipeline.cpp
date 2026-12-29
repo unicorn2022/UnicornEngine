@@ -236,7 +236,11 @@ void FRenderPipeline::RegisterBuiltinPasses()
     RegisterPassInstance("DeferredDecalPass", &DeferredDecalPass,
         { "DeferredDecalPass" });
     RegisterPassInstance("CascadedShadowPass", &CascadedShadowPass,
-        { "CascadedShadowPass" });
+        { "Shadow_ParallelCull",
+          "Shadow_CSM_Clear",
+          "Shadow_CSM_Cascade0", "Shadow_CSM_Cascade1", "Shadow_CSM_Cascade2", "Shadow_CSM_Cascade3",
+          "Shadow_PointLight_0", "Shadow_PointLight_1", "Shadow_PointLight_2", "Shadow_PointLight_3",
+          "Shadow_PointLight_4", "Shadow_PointLight_5", "Shadow_PointLight_6", "Shadow_PointLight_7" });
     RegisterPassInstance("StandardDeferredLightingPass", &StdDeferredPass,
         { "StandardDeferredLightingPass" });
     RegisterPassInstance("ClusteredDeferredLightingPass", &ClusteredDeferredPass,
@@ -346,7 +350,9 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         if (Ctx.ImplTypeName == "CascadedShadowPass")
         {
             auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
-            State.ShadowData = CascadedShadowPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex, &SkeletalSkinningPass.GetShadowDrawItems());
+            State.ShadowData = CascadedShadowPass.AddToRDG(
+                Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex,
+                &SkeletalSkinningPass.GetShadowDrawItems(), &Ctx.GPUScene);
             State.bHasShadow = true;
             Ctx.Blackboard.SetTexture("ShadowAtlas", State.ShadowData.ShadowAtlas);
             Ctx.Blackboard.PublishPin("ShadowAtlas", State.ShadowData.ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));
@@ -808,7 +814,12 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
                 float TotalMs = 0.0f;
                 for (const auto& Name : ItTs->second)
                 {
-                    TotalMs += RHI.GetPassGpuTimeMs(Name);
+                    float PassMs = 0.0f;
+                    if (RHI.TryGetPassGpuTimeMs(Name, PassMs))
+                    {
+                        S.SubPassTimings.push_back({ Name, PassMs });
+                        TotalMs += PassMs;
+                    }
                 }
                 S.GpuTimeMs = TotalMs;
             }

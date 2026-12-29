@@ -29,12 +29,19 @@
 #include "TAAPass.h"
 #include "PathTracingPass.h"
 
+struct FSubPassGpuTiming
+{
+    FString PassName;
+    float GpuTimeMs = 0.0f;
+};
+
 struct FStageRuntimeStats
 {
     FString StageId;
     FString ImplTypeName;
     FText DisplayName;
     float GpuTimeMs = 0.0f;
+    TArray<FSubPassGpuTiming> SubPassTimings;
     FPassMemoryFootprint Footprint;
     bool bIsNull = true;
 };

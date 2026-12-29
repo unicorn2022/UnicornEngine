@@ -44,6 +44,7 @@ public:
     virtual uint64 GetCompletedFramesCount() const = 0;
     virtual uint32 GetRHIThreadIdHash() const = 0;
     virtual float GetPassGpuTimeMs(FStringView /*PassName*/) const { return 0.0f; }
+    virtual bool TryGetPassGpuTimeMs(FStringView /*PassName*/, float& /*OutMs*/) const { return false; }
     virtual float GetLastFrameGpuTotalMs() const { return 0.0f; }
     virtual uint64 GetRuntimeImmediateSubmitCount() const { return 0; }
     virtual bool GetNativeVulkanHandles(void*& /*OutInstance*/, void*& /*OutPhysicalDevice*/, void*& /*OutDevice*/, void*& /*OutGetInstProcAddr*/, void*& /*OutGetDevProcAddr*/) const { return false; }

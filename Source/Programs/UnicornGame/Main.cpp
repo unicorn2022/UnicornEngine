@@ -96,6 +96,7 @@ namespace
             else if (std::strcmp(Argv[i], "--taa") == 0) P.TAAOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--dlss-quality") == 0) P.DLSSQualityOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--rdg-aliasing") == 0) P.RDGAliasingOverride = Argv[++i];
+            else if (std::strcmp(Argv[i], "--shadow-cull-mode") == 0) P.ShadowCullModeOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--pipeline") == 0) P.PipelineModeOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--pt-core") == 0) P.PTCoreOverride = Argv[++i];
             else if (std::strcmp(Argv[i], "--pt-accum") == 0) P.PTAccumOverride = Argv[++i];

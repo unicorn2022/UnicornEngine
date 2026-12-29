@@ -812,6 +812,23 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     {
         FRDGBuilder::SetAliasingEnabled(InitParams.RDGAliasingOverride != "off");
     }
+    if (!InitParams.ShadowCullModeOverride.empty())
+    {
+        if (InitParams.ShadowCullModeOverride == "parallel")
+        {
+            Pipeline.CascadedShadowPass.bUseGPUDriven = true;
+            Pipeline.CascadedShadowPass.CullingContextMode = EShadowCullingContextMode::PerPassParallel;
+        }
+        else if (InitParams.ShadowCullModeOverride == "legacy")
+        {
+            Pipeline.CascadedShadowPass.bUseGPUDriven = false;
+        }
+        else
+        {
+            Pipeline.CascadedShadowPass.bUseGPUDriven = true;
+            Pipeline.CascadedShadowPass.CullingContextMode = EShadowCullingContextMode::SharedSequential;
+        }
+    }
     if (!InitParams.PipelineModeOverride.empty())
     {
         if (InitParams.PipelineModeOverride == "pathtrace" || InitParams.PipelineModeOverride == "raytracing")
@@ -996,6 +1013,42 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         VulkanRHI.GetLastFrameGpuTotalMs(),
         ShutdownMs,
         static_cast<unsigned long long>(ValErrors));
+
+    {
+        const FShadowCullStats SStats = Pipeline.CascadedShadowPass.GetLastCullStats();
+        const char* ModeStr = !Pipeline.CascadedShadowPass.bUseGPUDriven
+            ? "Legacy"
+            : (Pipeline.CascadedShadowPass.CullingContextMode == EShadowCullingContextMode::PerPassParallel ? "PerPassParallel" : "SharedSequential");
+        const char* PathStr = !Pipeline.CascadedShadowPass.bUseGPUDriven
+            ? "CPU-Draw"
+            : (Pipeline.CascadedShadowPass.IsUsingMeshShader() ? "MeshShader" : "DrawIndexedIndirectCount");
+        FString TimingLine;
+        float ShadowTotalMs = 0.0f;
+        const char* ShadowNames[] = {
+            "Shadow_ParallelCull", "Shadow_CSM_Clear",
+            "Shadow_CSM_Cascade0", "Shadow_CSM_Cascade1", "Shadow_CSM_Cascade2", "Shadow_CSM_Cascade3",
+            "Shadow_PointLight_0", "Shadow_PointLight_1", "Shadow_PointLight_2", "Shadow_PointLight_3",
+            "Shadow_PointLight_4", "Shadow_PointLight_5", "Shadow_PointLight_6", "Shadow_PointLight_7"
+        };
+        for (const char* Name : ShadowNames)
+        {
+            float Ms = 0.0f;
+            if (VulkanRHI.TryGetPassGpuTimeMs(Name, Ms))
+            {
+                ShadowTotalMs += Ms;
+                char Buf[64]{};
+                std::snprintf(Buf, sizeof(Buf), " %s=%.3fms", Name, Ms);
+                TimingLine += Buf;
+            }
+        }
+        UNICORN_LOG(LogTemp, Display,
+            "阴影汇总 | Mode=%s Path=%s | Contexts=%u (%.3f MB) | TotalClusters=%u CSM=[%u,%u,%u,%u] | ShadowTotal=%.3fms |%s",
+            ModeStr, PathStr, SStats.ContextCount,
+            static_cast<double>(SStats.CullContextBytes) / (1024.0 * 1024.0),
+            SStats.TotalClusters,
+            SStats.CascadeVisible[0], SStats.CascadeVisible[1], SStats.CascadeVisible[2], SStats.CascadeVisible[3],
+            ShadowTotalMs, TimingLine.c_str());
+    }
 
     OnPreShutdown();
     ResetAllTransientPools();

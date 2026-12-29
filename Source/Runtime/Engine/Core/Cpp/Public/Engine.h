@@ -36,6 +36,7 @@ struct FEngineInitParams
     FString TAAOverride;        // "", "on", "off", "dlss"
     FString DLSSQualityOverride;// "", "dlaa", "quality", "balanced", "performance", "ultraperformance"
     FString RDGAliasingOverride;// "", "on", "off"
+    FString ShadowCullModeOverride; // "", "shared", "parallel", "legacy"
     FString PipelineModeOverride; // "", "raster", "pathtrace"
     FString PTCoreOverride;       // "", "unbiased", "direct"
     FString PTAccumOverride;      // "", "progressive", "off"

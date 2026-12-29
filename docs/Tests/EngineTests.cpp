@@ -318,6 +318,44 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] M23-1 顶层管线模式隔离与 PathTracing .ugraph 往返序列化测试");
     }
 
+    // Test GPU-Driven Shadow culling shaders, struct layouts, and frustum plane extraction
+    {
+        static_assert(sizeof(FShadowCullViewGPU) == 192, "FShadowCullViewGPU must be 192 bytes");
+        static_assert(sizeof(FShadowTaskArgsSlotGPU) == 16, "FShadowTaskArgsSlotGPU must be 16 bytes");
+
+        auto& SCM = FShaderCompilerManager::Get();
+        const auto CullOut = SCM.CompileShader({ "/Features/Shadows/ShadowCull.usf", "ShadowCullCS", EShaderFrequency::Compute });
+        const auto TaskOut = SCM.CompileShader({ "/Features/Shadows/ShadowCull.usf", "ShadowBuildTaskArgsCS", EShaderFrequency::Compute });
+        const auto VSOut   = SCM.CompileShader({ "/Features/Shadows/ShadowDepthGPUDriven.usf", "IndirectVS", EShaderFrequency::Vertex });
+        const auto PSOut   = SCM.CompileShader({ "/Features/Shadows/ShadowDepthGPUDriven.usf", "DepthPS", EShaderFrequency::Pixel });
+        check(CullOut.bSuccess && !CullOut.SpirvBytes.empty());
+        check(TaskOut.bSuccess && !TaskOut.SpirvBytes.empty());
+        check(VSOut.bSuccess   && !VSOut.SpirvBytes.empty());
+        check(PSOut.bSuccess   && !PSOut.SpirvBytes.empty());
+
+        const FMatrix View = FMatrix::LookAtLH(FVector::ZeroVector(), FVector(100.0f, 0.0f, 0.0f), FVector::UpVector());
+        const FMatrix Proj = FMatrix::OrthoReversedZ(-100.0f, 100.0f, -100.0f, 100.0f, 10.0f, 500.0f);
+        UNICORN_FLOAT4 Planes[6]{};
+        FCascadedShadowPass::ExtractNormalizedFrustumPlanes(Proj * View, Planes);
+
+        auto IsSphereInFrustum = [&](const FVector& C, float R) -> bool
+        {
+            for (int i = 0; i < 6; ++i)
+            {
+                const float D = Planes[i].x * C.X + Planes[i].y * C.Y + Planes[i].z * C.Z + Planes[i].w;
+                if (D < -R) return false;
+            }
+            return true;
+        };
+        check(IsSphereInFrustum(FVector(200.0f, 0.0f, 0.0f), 10.0f));    // inside ortho volume
+        check(!IsSphereInFrustum(FVector(-100.0f, 0.0f, 0.0f), 10.0f));  // behind near plane
+        check(!IsSphereInFrustum(FVector(200.0f, 250.0f, 0.0f), 10.0f)); // outside side plane
+        check(!IsSphereInFrustum(FVector(700.0f, 0.0f, 0.0f), 10.0f));   // beyond far plane
+
+        UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven 阴影剔除 Shader 编译与 6 平面视锥剔除测试 (Cull=%zuB, Task=%zuB, VS=%zuB, PS=%zuB)",
+            CullOut.SpirvBytes.size(), TaskOut.SpirvBytes.size(), VSOut.SpirvBytes.size(), PSOut.SpirvBytes.size());
+    }
+
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");
     return 0;
 }

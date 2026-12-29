@@ -191,6 +191,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
 
                 {
                     std::lock_guard Lock(TimestampMutex);
+                    PassGpuTimesMs.clear();
                     for (const auto& Rec : Sync.PendingTimestamps)
                     {
                         if (Rec.EndQuery > Rec.StartQuery && Rec.EndQuery < Count)
@@ -910,6 +911,19 @@ float FVulkanDynamicRHI::GetPassGpuTimeMs(FStringView PassName) const
     std::lock_guard Lock(TimestampMutex);
     const auto It = PassGpuTimesMs.find(FString(PassName));
     return (It != PassGpuTimesMs.end()) ? It->second : 0.0f;
+}
+
+bool FVulkanDynamicRHI::TryGetPassGpuTimeMs(FStringView PassName, float& OutMs) const
+{
+    std::lock_guard Lock(TimestampMutex);
+    const auto It = PassGpuTimesMs.find(FString(PassName));
+    if (It == PassGpuTimesMs.end())
+    {
+        OutMs = 0.0f;
+        return false;
+    }
+    OutMs = It->second;
+    return true;
 }
 
 float FVulkanDynamicRHI::GetLastFrameGpuTotalMs() const

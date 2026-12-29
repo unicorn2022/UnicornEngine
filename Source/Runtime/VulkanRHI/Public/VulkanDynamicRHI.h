@@ -217,6 +217,7 @@ public:
     uint64 GetCompletedFramesCount() const override { return CompletedFrames.load(std::memory_order_relaxed); }
     uint32 GetRHIThreadIdHash() const override { return RHIThreadIdHash.load(std::memory_order_relaxed); }
     float GetPassGpuTimeMs(FStringView PassName) const override;
+    bool TryGetPassGpuTimeMs(FStringView PassName, float& OutMs) const override;
     float GetLastFrameGpuTotalMs() const override;
     uint64 GetRuntimeImmediateSubmitCount() const override { return RuntimeImmediateSubmitCount.load(std::memory_order_relaxed); }
 
@@ -313,7 +314,7 @@ private:
     std::mutex PendingASMutex;
     TArray<FPendingASBuild> PendingASBuilds;
 
-    static constexpr uint32 GMaxTimestampQueriesPerFrame = 256;
+    static constexpr uint32 GMaxTimestampQueriesPerFrame = 512;
     float TimestampPeriodNs = 1.0f;
     float LastFrameGpuTotalMs = 0.0f;
     bool bHasEXTCalibratedTimestamps = false;

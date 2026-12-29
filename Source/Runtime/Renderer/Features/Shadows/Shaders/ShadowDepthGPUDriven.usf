@@ -1,0 +1,177 @@
+// ============================================================================
+// GPU-Driven Shadow Depth Rasterization
+//   - Path A: VK_EXT_mesh_shader (MainAS + MainMS + DepthPS)
+//   - Path B: DrawIndexedIndirectCount (IndirectVS + DepthPS)
+// Supports both shared sequential and per-view parallel culling contexts.
+// Supports zero-fetch opaque depth and alpha-masked cutout discard.
+// ============================================================================
+#define UNICORN_READONLY_BINDLESS_BUFFERS
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FShadowDrawPC
+{
+    uint ShadowViewsBufIdx;
+    uint ViewIndex;
+    uint InstanceBufferIdx;
+    uint MeshletBufferIdx;
+    uint MeshletInstanceBufferIdx;
+    uint MaterialBufferIdx;
+    uint LinearSamplerIdx;
+    uint VertexPoolIdx;
+    uint UniqueVertBufIdx;
+    uint LocalTriBufIdx;
+    uint VisibleListIdx;
+    uint VisibleCountIdx;
+    uint VisibleListBaseElem;
+    uint VisibleCountElemIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FShadowDrawPC> PC;
+
+struct FShadowDepthOut
+{
+    float4 Position : SV_POSITION;
+    [[vk::location(0)]] float2 UV : TEXCOORD0;
+    [[vk::location(1)]] nointerpolation uint MaterialIndex : MATERIALINDEX;
+};
+
+// ----------------------------------------------------------------------------
+// Path A: Task (Amplification) + Mesh Shader
+// ----------------------------------------------------------------------------
+struct FShadowMeshPayload
+{
+    uint MeshletInstIDs[32];
+};
+
+groupshared FShadowMeshPayload GShadowPayload;
+
+[numthreads(32, 1, 1)]
+void MainAS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
+{
+    ByteAddressBuffer VisCntBuf  = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    ByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
+
+    uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(PC.VisibleCountElemIdx * sizeof(FUIntElemGPU)).Value;
+    uint Base = Gid.x * 32u;
+    uint Count = (TotalVisible > Base) ? min(TotalVisible - Base, 32u) : 0u;
+
+    if (GTid.x < Count)
+    {
+        GShadowPayload.MeshletInstIDs[GTid.x] =
+            VisListBuf.Load<FUIntElemGPU>((PC.VisibleListBaseElem + Base + GTid.x) * sizeof(FUIntElemGPU)).Value;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    DispatchMesh(Count, 1u, 1u, GShadowPayload);
+}
+
+[numthreads(64, 1, 1)]
+[outputtopology("triangle")]
+void MainMS(
+    uint3 GTid : SV_GroupThreadID,
+    uint3 Gid  : SV_GroupID,
+    in payload FShadowMeshPayload Payload,
+    out vertices FShadowDepthOut OutVerts[64],
+    out indices uint3 OutTris[124])
+{
+    uint MeshletInstID = Payload.MeshletInstIDs[Gid.x];
+
+    ByteAddressBuffer ViewsBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ShadowViewsBufIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    ByteAddressBuffer UVertBuf  = BindlessBuffers[NonUniformResourceIndex(PC.UniqueVertBufIdx)];
+    ByteAddressBuffer LTriBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LocalTriBufIdx)];
+
+    FShadowCullViewGPU View  = ViewsBuf.Load<FShadowCullViewGPU>(PC.ViewIndex * sizeof(FShadowCullViewGPU));
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+
+    uint VertCount = min(ML.VertexCount, 64u);
+    uint TriCount  = min(ML.TriangleCount, 124u);
+    SetMeshOutputCounts(VertCount, TriCount);
+
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    float4x4 ViewProj = UnpackMat4(View.ViewProj);
+    float4x4 MVP = mul(ViewProj, WorldMat);
+
+    if (GTid.x < VertCount)
+    {
+        uint LocalVertIdx = UVertBuf.Load<FUIntElemGPU>((ML.FirstUniqueVertex + GTid.x) * sizeof(FUIntElemGPU)).Value;
+        FStaticMeshVertexGPU V = VtxBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + LocalVertIdx) * sizeof(FStaticMeshVertexGPU));
+        FShadowDepthOut Out;
+        Out.Position = mul(MVP, float4(V.Position, 1.0));
+        Out.UV = V.UV;
+        Out.MaterialIndex = ML.MaterialIndex;
+        OutVerts[GTid.x] = Out;
+    }
+
+    uint FirstTri = ML.FirstDrawIndex / 3u;
+    for (uint t = GTid.x; t < TriCount; t += 64u)
+    {
+        uint Packed = LTriBuf.Load<FUIntElemGPU>((FirstTri + t) * sizeof(FUIntElemGPU)).Value;
+        uint I0 = Packed & 0xFFu;
+        uint I1 = (Packed >> 8u) & 0xFFu;
+        uint I2 = (Packed >> 16u) & 0xFFu;
+        OutTris[t] = uint3(I0, I1, I2);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Path B: DrawIndexedIndirectCount Vertex Shader Fallback
+// ----------------------------------------------------------------------------
+struct FShadowVSInput
+{
+    [[vk::location(0)]] float3 Position : POSITION;
+    [[vk::location(3)]] float2 UV       : TEXCOORD0;
+};
+
+FShadowDepthOut IndirectVS(FShadowVSInput Input, uint MeshletInstID : SV_InstanceID)
+{
+    ByteAddressBuffer ViewsBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ShadowViewsBufIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+
+    FShadowCullViewGPU View  = ViewsBuf.Load<FShadowCullViewGPU>(PC.ViewIndex * sizeof(FShadowCullViewGPU));
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    float4x4 ViewProj = UnpackMat4(View.ViewProj);
+
+    FShadowDepthOut Out;
+    Out.Position = mul(ViewProj, mul(WorldMat, float4(Input.Position, 1.0)));
+    Out.UV = Input.UV;
+    Out.MaterialIndex = ML.MaterialIndex;
+    return Out;
+}
+
+// ----------------------------------------------------------------------------
+// Shared Depth-Only Pixel Shader (Alpha-Masked Discard)
+// ----------------------------------------------------------------------------
+void DepthPS(FShadowDepthOut Input)
+{
+    ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+    FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(Input.MaterialIndex * sizeof(FGPUMaterialData));
+    uint Flags = Mat.Flags;
+    if ((Flags & 1u) != 0u)
+    {
+        uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+        if (AlbedoIdx != 0xFFFFu)
+        {
+            float Cutoff = float(Flags >> 16u) / 65535.0;
+            SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+            float Alpha = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].Sample(Samp, Input.UV).a;
+            if (Alpha < Cutoff)
+            {
+                discard;
+            }
+        }
+    }
+}

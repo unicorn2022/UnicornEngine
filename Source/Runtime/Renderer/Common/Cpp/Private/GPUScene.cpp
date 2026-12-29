@@ -259,7 +259,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         Inst.BaseVertex = Range.BaseVertex;
         Inst.MeshletOffset = Range.MeshletOffset;
         Inst.MeshletCount = Range.MeshletCount;
-        Inst.MaterialBase = Range.MaterialBase;
+        Inst.MaterialBase = Range.MaterialBase | (Proxy->bCastShadow ? 0u : 0x80000000u);
         Instances.push_back(Inst);
         RTInstanceInfos.emplace_back(Range.BaseVertex, Range.RTFirstTriangle, Range.RTTriangleCount, Range.MaterialBase);
         InstanceModelIndices.push_back(Range.ModelIndex);
@@ -774,7 +774,7 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
         const auto& Proxy = Scene.Primitives[i];
         if (!Proxy) continue;
         bool bInstTLAS = false;
-        const bool bChanged = UpdateInstanceTransformCpu(
+        bool bChanged = UpdateInstanceTransformCpu(
             CachedInstances[i],
             CachedLocalCenters[i],
             CachedLocalRadii[i],
@@ -782,6 +782,12 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
             Proxy->LocalToWorld,
             CachedMovedLastFrame[i],
             &bInstTLAS);
+        const uint32 DesiredNoCastFlag = Proxy->bCastShadow ? 0u : 0x80000000u;
+        if ((CachedInstances[i].MaterialBase & 0x80000000u) != DesiredNoCastFlag)
+        {
+            CachedInstances[i].MaterialBase = (CachedInstances[i].MaterialBase & 0x7FFFFFFFu) | DesiredNoCastFlag;
+            bChanged = true;
+        }
         if (bChanged)
         {
             bDirty = true;

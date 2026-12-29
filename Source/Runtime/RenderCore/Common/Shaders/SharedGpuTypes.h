@@ -750,6 +750,24 @@ struct FVisCullCameraGPU
     float Pad0;               // 140..143
 };
 
+// 192 bytes per-shadow-view GPU culling descriptor (shared across CSM cascades and point-light cube faces)
+struct FShadowCullViewGPU
+{
+    FShaderMat4 ViewProj;                  //   0..63
+    UNICORN_FLOAT4 FrustumPlanes[6];       //  64..159 (normalized Reverse-Z planes: L, R, B, T, Far, Near)
+    UNICORN_FLOAT4 SphereCullCenterRadius; // 160..175 (xyz=light pos, w=light radius; w<=0 disables sphere cull)
+    UNICORN_FLOAT4 ViewOriginAndFlags;     // 176..191 (xyz=view origin, w=flags)
+};
+
+// 16 bytes per-shadow-view aligned MeshTask indirect dispatch slot
+struct FShadowTaskArgsSlotGPU
+{
+    UNICORN_UINT GroupCountX;
+    UNICORN_UINT GroupCountY;
+    UNICORN_UINT GroupCountZ;
+    UNICORN_UINT Pad0;
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");
 static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 bytes");
@@ -786,6 +804,8 @@ static_assert(sizeof(FTranslucentAssetGPU) == 128, "FTranslucentAssetGPU must be
 static_assert(sizeof(FTranslucentProcGPU) == 96, "FTranslucentProcGPU must be 96 bytes");
 static_assert(sizeof(FSkinRestVertexGPU) == 64, "FSkinRestVertexGPU must be 64 bytes");
 static_assert(sizeof(FVisCullCameraGPU) == 144, "FVisCullCameraGPU must be 144 bytes");
+static_assert(sizeof(FShadowCullViewGPU) == 192, "FShadowCullViewGPU must be 192 bytes");
+static_assert(sizeof(FShadowTaskArgsSlotGPU) == 16, "FShadowTaskArgsSlotGPU must be 16 bytes");
 static_assert(sizeof(FClusterGridEntryGPU) == 8, "FClusterGridEntryGPU must be 8 bytes");
 static_assert(sizeof(FUIntElemGPU) == 4, "FUIntElemGPU must be 4 bytes");
 static_assert(sizeof(FTriangleIndicesGPU) == 12, "FTriangleIndicesGPU must be 12 bytes");

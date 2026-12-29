@@ -1443,6 +1443,7 @@ namespace
         }
         else if (StageId == "Shadow")
         {
+            auto& ShadowPass = Pipeline.CascadedShadowPass;
             uint32 ShadowPointLights = 0;
             for (const auto& L : World.Scene.PointLights)
                 if (L.bCastShadow && L.Intensity > 0.0f) ++ShadowPointLights;
@@ -1450,6 +1451,70 @@ namespace
             ImGui::TextDisabled("阴影点光源: %u / %u", std::min(ShadowPointLights, FCascadedShadowPass::MaxPointShadowLights), FCascadedShadowPass::MaxPointShadowLights);
             ImGui::Checkbox("启用所有点光源", &World.bEnablePointLights);
             ImGui::SliderFloat("点光源全局倍率", &World.PointLightIntensityScale, 0.0f, 4.0f);
+
+            ImGui::Separator();
+            ImGui::Checkbox("启用 GPU-Driven 阴影剔除", &ShadowPass.bUseGPUDriven);
+            if (ShadowPass.bUseGPUDriven)
+            {
+                int ModeIdx = static_cast<int>(ShadowPass.CullingContextMode);
+                const char* ModeItems[] = {
+                    "共用单份上下文 (依次剔除 / 省显存)",
+                    "每 Pass 独立上下文 (并行剔除 / 空间换时间)"
+                };
+                if (ImGui::Combo("剔除上下文模式", &ModeIdx, ModeItems, 2))
+                {
+                    ShadowPass.CullingContextMode = static_cast<EShadowCullingContextMode>(ModeIdx);
+                }
+                ImGui::TextDisabled("执行路径: %s",
+                    ShadowPass.IsUsingMeshShader() ? "VK_EXT_mesh_shader (Task+Mesh)" : "DrawIndexedIndirectCount");
+
+                const FShadowCullStats SStats = ShadowPass.GetLastCullStats();
+                if (SStats.bValid)
+                {
+                    ImGui::TextDisabled("活跃上下文: %u 份 (%.2f MB) | 总簇: %u",
+                        SStats.ContextCount,
+                        static_cast<double>(SStats.CullContextBytes) / (1024.0 * 1024.0),
+                        SStats.TotalClusters);
+                    for (uint32 c = 0; c < FCascadedShadowPass::CascadeCount; ++c)
+                    {
+                        const float Pct = (SStats.TotalClusters > 0)
+                            ? (100.0f * (1.0f - static_cast<float>(SStats.CascadeVisible[c]) / static_cast<float>(SStats.TotalClusters)))
+                            : 0.0f;
+                        ImGui::TextDisabled("  CSM %u: %u / %u (剔除 %.1f%%)",
+                            c, SStats.CascadeVisible[c], SStats.TotalClusters, std::max(0.0f, Pct));
+                    }
+                    for (uint32 l = 0; l < SStats.PointLightCount; ++l)
+                    {
+                        ImGui::TextDisabled("  点光源 %u (6面累计): %u 簇", l, SStats.PointLightVisible[l]);
+                    }
+                }
+            }
+
+            if (GDynamicRHI)
+            {
+                ImGui::Separator();
+                ImGui::TextDisabled("分阴影 Pass GPU 耗时:");
+                const char* ShadowPassNames[] = {
+                    "Shadow_ParallelCull", "Shadow_CSM_Clear",
+                    "Shadow_CSM_Cascade0", "Shadow_CSM_Cascade1", "Shadow_CSM_Cascade2", "Shadow_CSM_Cascade3",
+                    "Shadow_PointLight_0", "Shadow_PointLight_1", "Shadow_PointLight_2", "Shadow_PointLight_3",
+                    "Shadow_PointLight_4", "Shadow_PointLight_5", "Shadow_PointLight_6", "Shadow_PointLight_7"
+                };
+                bool bAnyTiming = false;
+                for (const char* PName : ShadowPassNames)
+                {
+                    float Ms = 0.0f;
+                    if (GDynamicRHI->TryGetPassGpuTimeMs(PName, Ms))
+                    {
+                        ImGui::Text("  %s: %.3f ms", PName, Ms);
+                        bAnyTiming = true;
+                    }
+                }
+                if (!bAnyTiming)
+                {
+                    ImGui::TextDisabled("  (等待 GPU 时间戳回读)");
+                }
+            }
         }
         else if (StageId == "DeferredLighting")
         {
@@ -2777,18 +2842,48 @@ void SProfilerPanel::Draw(
 
                 for (const auto& S : Stats)
                 {
+                    const bool bExpandable = !S.SubPassTimings.empty() &&
+                                             (S.SubPassTimings.size() > 1 || S.StageId == "Shadow");
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
-                    ImGui::TextUnformatted(S.StageId.c_str());
+                    bool bOpen = false;
+                    if (bExpandable)
+                    {
+                        ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_SpanFullWidth;
+                        if (S.StageId == "Shadow") Flags |= ImGuiTreeNodeFlags_DefaultOpen;
+                        bOpen = ImGui::TreeNodeEx(S.StageId.c_str(), Flags);
+                    }
+                    else
+                    {
+                        ImGui::TextUnformatted(S.StageId.c_str());
+                    }
                     ImGui::TableSetColumnIndex(1);
                     if (S.bIsNull)
                         ImGui::TextDisabled("%s", S.ImplTypeName.c_str());
                     else
                         ImGui::TextUnformatted(S.ImplTypeName.c_str());
                     ImGui::TableSetColumnIndex(2);
-                    ImGui::Text("%.2f", S.GpuTimeMs);
+                    ImGui::Text("%.3f", S.GpuTimeMs);
                     ImGui::TableSetColumnIndex(3);
                     ImGui::Text("%.2f MB", static_cast<double>(S.Footprint.GpuPersistentBytes) / (1024.0 * 1024.0));
+
+                    if (bOpen)
+                    {
+                        for (const auto& Sub : S.SubPassTimings)
+                        {
+                            const float Pct = (S.GpuTimeMs > 1e-4f) ? (Sub.GpuTimeMs / S.GpuTimeMs * 100.0f) : 0.0f;
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::TextDisabled("  %s", Sub.PassName.c_str());
+                            ImGui::TableSetColumnIndex(1);
+                            ImGui::TextDisabled("子 Pass");
+                            ImGui::TableSetColumnIndex(2);
+                            ImGui::Text("%.3f (%.1f%%)", Sub.GpuTimeMs, Pct);
+                            ImGui::TableSetColumnIndex(3);
+                            ImGui::TextDisabled("-");
+                        }
+                        ImGui::TreePop();
+                    }
                 }
                 ImGui::EndTable();
             }
