@@ -1,0 +1,1054 @@
+#!/usr/bin/env python3
+"""Convert standard MMD `.vmd` dance motions into glTF animation tracks for LuoTianyi.gltf.
+
+Features:
+- Parses `Vocaloid Motion Data 0002` binary bone keyframes + 64-byte cubic Bezier curves
+- Exact MMD (left-handed) -> glTF (right-handed) conversion:
+    pos_gltf = (+px, +py, -pz) * scale
+    q_gltf_world_delta = (-qx, -qy, +qz, +qw)
+- Exact Blender mmd_tools rest-frame conversion (`world_delta_to_local`)
+- Real MMD Leg CCD-IK (strict 1-axis X-hinge knee constraint, +0.5°..+162° backward bend)
+  synced to both skinned `*D` bones and parallel non-weighted mirror bones, plus toe flex
+- Wrist/forearm anti-twist decomposition (`手捩` + `手捩1..3`), keeping `手首` local-Y == 0.0°
+- 2nd-order damped spring physics for hair (`V4.LoopSwing.*`, `TouFa_*`), skirt, 8 `V4.Hem.*`
+  panels (with thigh-lift outward push), curls, ribbons, and bows
+- Dual sample-rate export (30 fps core body/legs/arms/head, 15 fps fingers/secondary)
+  to keep `LuoTianyi.bin` compact (< 50 MB for GitHub compatibility)
+- Built-in full-FK verification & 16-pose contact sheet renderer
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import struct
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+
+MMD_SCALE = 0.08
+VMD_FPS = 30.0
+
+ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+DEFAULT_GLTF = os.path.join(ROOT_DIR, "Content", "Scenes", "LuoTianyiDate", "Assets", "LuoTianyi.gltf")
+DEFAULT_BIN = os.path.join(ROOT_DIR, "Content", "Scenes", "LuoTianyiDate", "Assets", "LuoTianyi.bin")
+
+
+# ---------------------------------------------------------------------------
+# Quaternion & Vector Math (xyzw, right-handed Y-up)
+# ---------------------------------------------------------------------------
+
+def q_id() -> np.ndarray:
+    return np.array([0.0, 0.0, 0.0, 1.0], dtype=np.float64)
+
+
+def q_norm(q: np.ndarray) -> np.ndarray:
+    n = np.linalg.norm(q, axis=-1, keepdims=True)
+    return np.where(n > 1e-12, q / np.maximum(n, 1e-12), np.array([0.0, 0.0, 0.0, 1.0]))
+
+
+def q_conj(q: np.ndarray) -> np.ndarray:
+    out = np.array(q, dtype=np.float64).copy()
+    out[..., :3] *= -1.0
+    return out
+
+
+def q_mul(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    ax, ay, az, aw = a[..., 0], a[..., 1], a[..., 2], a[..., 3]
+    bx, by, bz, bw = b[..., 0], b[..., 1], b[..., 2], b[..., 3]
+    return np.stack([
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ], axis=-1)
+
+
+def q_rot(q: np.ndarray, v: np.ndarray) -> np.ndarray:
+    u = q[..., :3]
+    w = q[..., 3:4]
+    c = np.cross(u, v)
+    return v + 2.0 * np.cross(u, c + w * v)
+
+
+def q_from_axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
+    n = float(np.linalg.norm(axis))
+    if n < 1e-12 or abs(angle) < 1e-12:
+        return q_id()
+    a = axis / n
+    h = 0.5 * angle
+    s = math.sin(h)
+    return np.array([a[0] * s, a[1] * s, a[2] * s, math.cos(h)], dtype=np.float64)
+
+
+def q_from_euler_xyz(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
+    qx = q_from_axis_angle(np.array([1.0, 0.0, 0.0]), math.radians(rx_deg))
+    qy = q_from_axis_angle(np.array([0.0, 1.0, 0.0]), math.radians(ry_deg))
+    qz = q_from_axis_angle(np.array([0.0, 0.0, 1.0]), math.radians(rz_deg))
+    return q_norm(q_mul(q_mul(qy, qx), qz))
+
+
+def q_from_two_vecs(u: np.ndarray, v: np.ndarray, max_angle_rad: Optional[float] = None) -> np.ndarray:
+    un = np.linalg.norm(u)
+    vn = np.linalg.norm(v)
+    if un < 1e-9 or vn < 1e-9:
+        return q_id()
+    u = u / un
+    v = v / vn
+    d = max(-1.0, min(1.0, float(np.dot(u, v))))
+    if max_angle_rad is not None:
+        ang = math.acos(d)
+        if ang > max_angle_rad:
+            axis = np.cross(u, v)
+            an = float(np.linalg.norm(axis))
+            if an < 1e-9:
+                ortho = np.array([1.0, 0.0, 0.0]) if abs(u[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+                axis = np.cross(u, ortho)
+            return q_from_axis_angle(axis, max_angle_rad)
+    if d < -0.999999:
+        ortho = np.array([1.0, 0.0, 0.0]) if abs(u[0]) < 0.9 else np.array([0.0, 0.0, 1.0])
+        axis = np.cross(u, ortho)
+        axis /= max(1e-12, float(np.linalg.norm(axis)))
+        return np.array([axis[0], axis[1], axis[2], 0.0], dtype=np.float64)
+    c = np.cross(u, v)
+    return q_norm(np.array([c[0], c[1], c[2], 1.0 + d], dtype=np.float64))
+
+
+def q_slerp(q0: np.ndarray, q1: np.ndarray, t: float) -> np.ndarray:
+    t = max(0.0, min(1.0, t))
+    d = float(np.dot(q0, q1))
+    if d < 0.0:
+        q1 = -q1
+        d = -d
+    if d > 0.9995:
+        return q_norm(q0 + t * (q1 - q0))
+    theta0 = math.acos(min(1.0, d))
+    s = math.sin(theta0)
+    return q_norm((math.sin((1.0 - t) * theta0) / s) * q0 + (math.sin(t * theta0) / s) * q1)
+
+
+def q_to_rotvec_deg(q: np.ndarray) -> np.ndarray:
+    q = q_norm(q)
+    if q[3] < 0.0:
+        q = -q
+    v = q[:3]
+    n = float(np.linalg.norm(v))
+    if n < 1e-8:
+        return np.zeros(3, dtype=np.float64)
+    ang = 2.0 * math.atan2(n, min(1.0, float(q[3])))
+    return np.degrees((v / n) * ang)
+
+
+def swing_twist_y(q: np.ndarray) -> Tuple[np.ndarray, float]:
+    """Decompose local quaternion into swing * twist_y, returning (swing, twist_angle_rad)."""
+    q = q_norm(q)
+    if q[3] < 0.0:
+        q = -q
+    pn = math.hypot(float(q[1]), float(q[3]))
+    if pn < 1e-8:
+        return q, 0.0
+    twist = np.array([0.0, q[1] / pn, 0.0, q[3] / pn], dtype=np.float64)
+    ang = 2.0 * math.atan2(twist[1], twist[3])
+    swing = q_norm(q_mul(q, q_conj(twist)))
+    return swing, ang
+
+
+def q_continuity(qs: np.ndarray) -> np.ndarray:
+    out = qs.copy()
+    for i in range(1, len(out)):
+        if float(np.dot(out[i], out[i - 1])) < 0.0:
+            out[i] = -out[i]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# VMD Parser & Cubic Bezier Evaluator
+# ---------------------------------------------------------------------------
+
+def bezier_eval(t: float, x1: float, y1: float, x2: float, y2: float) -> float:
+    """Evaluate MMD cubic Bezier curve from (0,0) -> (x1,y1) -> (x2,y2) -> (1,1)."""
+    t = max(0.0, min(1.0, t))
+    # Linear fast path
+    if abs(x1 - y1) < 1e-3 and abs(x2 - y2) < 1e-3:
+        return t
+    lo, hi = 0.0, 1.0
+    s = t
+    for _ in range(12):
+        inv = 1.0 - s
+        bx = 3.0 * inv * inv * s * x1 + 3.0 * inv * s * s * x2 + s * s * s
+        if bx < t:
+            lo = s
+        else:
+            hi = s
+        s = 0.5 * (lo + hi)
+    inv = 1.0 - s
+    return 3.0 * inv * inv * s * y1 + 3.0 * inv * s * s * y2 + s * s * s
+
+
+def parse_vmd(vmd_path: str) -> Tuple[Dict[str, list], int]:
+    """Return (bone_tracks_dict, max_frame).
+    Each entry in bone_tracks_dict[name] is sorted tuple:
+        (frame, pos_gltf_vec3, q_gltf_world_delta_xyzw, interp_params_4x4)
+    """
+    with open(vmd_path, "rb") as f:
+        data = f.read()
+    header = data[:30].split(b"\x00")[0].decode("shift_jis", errors="replace")
+    if "Vocaloid Motion Data" not in header:
+        raise ValueError(f"Unsupported VMD header: {header!r}")
+    model = data[30:50].split(b"\x00")[0].decode("shift_jis", errors="replace")
+    off = 50
+    bone_count = struct.unpack_from("<I", data, off)[0]
+    off += 4
+
+    tracks: Dict[str, list] = {}
+    max_frame = 0
+    for _ in range(bone_count):
+        name = data[off:off + 15].split(b"\x00")[0].decode("shift_jis", errors="replace")
+        frame, px, py, pz, qx, qy, qz, qw = struct.unpack_from("<Ifffffff", data, off + 15)
+        ib = data[off + 47:off + 111]
+        # MMD LH -> glTF RH conversion!
+        pos_gltf = np.array([px * MMD_SCALE, py * MMD_SCALE, -pz * MMD_SCALE], dtype=np.float64)
+        q_gltf = q_norm(np.array([-qx, -qy, qz, qw], dtype=np.float64))
+        # Bezier control points for X, Y, Z, Rot stored at indices (c, c+4, c+8, c+12)
+        interp = (
+            (ib[0] / 127.0, ib[4] / 127.0, ib[8] / 127.0, ib[12] / 127.0),   # X
+            (ib[1] / 127.0, ib[5] / 127.0, ib[9] / 127.0, ib[13] / 127.0),   # Y
+            (ib[2] / 127.0, ib[6] / 127.0, ib[10] / 127.0, ib[14] / 127.0),  # Z
+            (ib[3] / 127.0, ib[7] / 127.0, ib[11] / 127.0, ib[15] / 127.0),  # Rot
+        )
+        tracks.setdefault(name, []).append((frame, pos_gltf, q_gltf, interp))
+        if frame > max_frame:
+            max_frame = frame
+        off += 111
+
+    for nm in tracks:
+        tracks[nm].sort(key=lambda x: x[0])
+
+    print(f"[vmd] Parsed {vmd_path} | model={model!r} | keys={bone_count:,} | bones={len(tracks)} | frames=0..{max_frame} ({max_frame/VMD_FPS:.2f}s)")
+    return tracks, max_frame
+
+
+def sample_vmd_track(
+    keys: Optional[list], n_frames: int,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Evaluate a VMD bone track at integer frames 0..n_frames-1 -> (pos[N,3], rot[N,4])."""
+    pos_out = np.zeros((n_frames, 3), dtype=np.float64)
+    rot_out = np.tile(q_id(), (n_frames, 1))
+    if not keys:
+        return pos_out, rot_out
+
+    # Fill before first key & after last key
+    f_first, p_first, q_first, _ = keys[0]
+    for fi in range(min(n_frames, f_first + 1)):
+        pos_out[fi] = p_first
+        rot_out[fi] = q_first
+    f_last, p_last, q_last, _ = keys[-1]
+    for fi in range(min(n_frames, f_last), n_frames):
+        pos_out[fi] = p_last
+        rot_out[fi] = q_last
+
+    # Interpolate each segment
+    for k in range(len(keys) - 1):
+        f0, p0, q0, _ = keys[k]
+        f1, p1, q1, ib1 = keys[k + 1]
+        if f0 >= n_frames:
+            break
+        if f1 <= f0:
+            if 0 <= f1 < n_frames:
+                pos_out[f1] = p1
+                rot_out[f1] = q1
+            continue
+        span = float(f1 - f0)
+        end_i = min(n_frames - 1, f1)
+        has_pos = float(np.max(np.abs(p1 - p0))) > 1e-7
+        same_q = abs(float(np.dot(q0, q1))) > 0.999999
+        for fi in range(max(0, f0), end_i + 1):
+            t = (fi - f0) / span
+            if has_pos:
+                ux = bezier_eval(t, *ib1[0])
+                uy = bezier_eval(t, *ib1[1])
+                uz = bezier_eval(t, *ib1[2])
+                pos_out[fi, 0] = p0[0] + (p1[0] - p0[0]) * ux
+                pos_out[fi, 1] = p0[1] + (p1[1] - p0[1]) * uy
+                pos_out[fi, 2] = p0[2] + (p1[2] - p0[2]) * uz
+            else:
+                pos_out[fi] = p0
+            if same_q:
+                rot_out[fi] = q0
+            else:
+                ur = bezier_eval(t, *ib1[3])
+                rot_out[fi] = q_slerp(q0, q1, ur)
+    return pos_out, rot_out
+
+
+# ---------------------------------------------------------------------------
+# Rig Helper & Spring Physics
+# ---------------------------------------------------------------------------
+
+class RigInfo:
+    def __init__(self, gltf: dict):
+        self.nodes = gltf["nodes"]
+        self.n2i: Dict[str, int] = {n.get("name", ""): i for i, n in enumerate(self.nodes)}
+        self.parent: Dict[int, int] = {}
+        for idx, n in enumerate(self.nodes):
+            for c in n.get("children", []):
+                self.parent[c] = idx
+        self.rest_t = [np.array(n.get("translation", [0.0, 0.0, 0.0]), dtype=np.float64) for n in self.nodes]
+        self.rest_r = [q_norm(np.array(n.get("rotation", [0.0, 0.0, 0.0, 1.0]), dtype=np.float64)) for n in self.nodes]
+        self.rest_wp: Dict[int, np.ndarray] = {}
+        self.rest_wr: Dict[int, np.ndarray] = {}
+        for i in range(len(self.nodes)):
+            self._cw(i)
+
+    def _cw(self, i: int) -> None:
+        if i in self.rest_wp:
+            return
+        p = self.parent.get(i)
+        if p is None:
+            self.rest_wp[i] = self.rest_t[i].copy()
+            self.rest_wr[i] = self.rest_r[i].copy()
+        else:
+            self._cw(p)
+            self.rest_wp[i] = self.rest_wp[p] + q_rot(self.rest_wr[p], self.rest_t[i])
+            self.rest_wr[i] = q_norm(q_mul(self.rest_wr[p], self.rest_r[i]))
+
+    def idx(self, name: str) -> int:
+        return self.n2i[name]
+
+    def has(self, name: str) -> bool:
+        return name in self.n2i
+
+    def world_delta_to_local(self, bone_idx: int, q_wd: np.ndarray) -> np.ndarray:
+        rw = self.rest_wr[bone_idx]
+        dq_local = q_mul(q_conj(rw), q_mul(q_wd, rw))
+        return q_norm(q_mul(self.rest_r[bone_idx], dq_local))
+
+
+class SpringVec3:
+    def __init__(self, omega: float, zeta: float, max_mag: float):
+        self.omega = omega
+        self.zeta = zeta
+        self.max_mag = max_mag
+        self.x = np.zeros(3, dtype=np.float64)
+        self.v = np.zeros(3, dtype=np.float64)
+
+    def step(self, target: np.ndarray, dt: float) -> np.ndarray:
+        h = dt * 0.5
+        w2 = self.omega * self.omega
+        c = 2.0 * self.zeta * self.omega
+        for _ in range(2):
+            acc = w2 * (target - self.x) - c * self.v
+            self.v += acc * h
+            self.x += self.v * h
+        n = float(np.linalg.norm(self.x))
+        if n > self.max_mag:
+            self.x *= self.max_mag / n
+            self.v *= 0.65
+        return self.x.copy()
+
+
+# ---------------------------------------------------------------------------
+# Authentic MMD Leg CCD-IK (with strict 1-axis backward X-hinge knee!)
+# ---------------------------------------------------------------------------
+
+def solve_mmd_leg_ccd_ik(
+    hip_pos: np.ndarray,
+    parent_world_q: np.ndarray,
+    q_hip_init_wd: np.ndarray,
+    target_ankle: np.ndarray,
+    hip_idx: int,
+    knee_idx: int,
+    ank_idx: int,
+    rig: RigInfo,
+    max_iters: int = 32,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """Solve MMD 2-bone leg IK with strict knee X-axis hinge (+0.5°..+162°).
+    Returns (q_hip_local, q_knee_local, q_shin_world, reach_error_m).
+    """
+    thigh_local_off = rig.rest_t[knee_idx]  # knee offset in thigh local frame
+    shin_local_off = rig.rest_t[ank_idx]    # ankle offset in knee local frame
+    rest_hip_r = rig.rest_r[hip_idx]
+    rest_knee_r = rig.rest_r[knee_idx]
+
+    # Initialize thigh from VMD pre-IK rotation
+    q_hip_local = rig.world_delta_to_local(hip_idx, q_hip_init_wd)
+    # Initialize knee with tiny +1.5° backward bend to avoid straight-leg singularity
+    knee_x_rad = math.radians(1.5)
+    x_axis_local = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+
+    min_kx = math.radians(0.5)
+    max_kx = math.radians(162.0)
+
+    def fk_leg(qh_loc: np.ndarray, kx: float):
+        qh_w = q_norm(q_mul(parent_world_q, qh_loc))
+        qk_loc = q_norm(q_mul(rest_knee_r, q_from_axis_angle(x_axis_local, kx)))
+        qk_w = q_norm(q_mul(qh_w, qk_loc))
+        kp = hip_pos + q_rot(qh_w, thigh_local_off)
+        ap = kp + q_rot(qk_w, shin_local_off)
+        return qh_w, qk_loc, qk_w, kp, ap
+
+    err = 1.0
+    for _ in range(max_iters):
+        # 1. Knee link (strict 1-axis X hinge!)
+        qh_w, qk_loc, qk_w, kp, ap = fk_leg(q_hip_local, knee_x_rad)
+        v_cur = ap - kp
+        v_tgt = target_ankle - kp
+        axis_w = q_rot(qk_w, x_axis_local)
+        vc_p = v_cur - float(np.dot(v_cur, axis_w)) * axis_w
+        vt_p = v_tgt - float(np.dot(v_tgt, axis_w)) * axis_w
+        nc = float(np.linalg.norm(vc_p))
+        nt = float(np.linalg.norm(vt_p))
+        if nc > 1e-6 and nt > 1e-6:
+            vc_u = vc_p / nc
+            vt_u = vt_p / nt
+            d_ang = math.atan2(float(np.dot(axis_w, np.cross(vc_u, vt_u))), max(-1.0, min(1.0, float(np.dot(vc_u, vt_u)))))
+            d_ang = max(-0.6, min(0.6, d_ang))
+            knee_x_rad = max(min_kx, min(max_kx, knee_x_rad + d_ang))
+
+        # 2. Hip/thigh link (free 3D ball joint aiming ankle toward target)
+        qh_w, qk_loc, qk_w, kp, ap = fk_leg(q_hip_local, knee_x_rad)
+        v_cur = ap - hip_pos
+        v_tgt = target_ankle - hip_pos
+        dq_w = q_from_two_vecs(v_cur, v_tgt, max_angle_rad=0.52)
+        qh_w_new = q_norm(q_mul(dq_w, qh_w))
+        q_hip_local = q_norm(q_mul(q_conj(parent_world_q), qh_w_new))
+
+        qh_w, qk_loc, qk_w, kp, ap = fk_leg(q_hip_local, knee_x_rad)
+        err = float(np.linalg.norm(ap - target_ankle))
+        if err < 0.0005:
+            break
+
+    # Final FK
+    qh_w, qk_loc, qk_w, kp, ap = fk_leg(q_hip_local, knee_x_rad)
+    err = float(np.linalg.norm(ap - target_ankle))
+    return q_hip_local, qk_loc, qk_w, err
+
+
+# ---------------------------------------------------------------------------
+# Conversion Pipeline
+# ---------------------------------------------------------------------------
+
+def convert_vmd(
+    vmd_path: str, rig: RigInfo, stage_offset: np.ndarray,
+) -> Tuple[Dict[int, np.ndarray], Dict[int, np.ndarray], int, float, np.ndarray]:
+    tracks, max_frame = parse_vmd(vmd_path)
+    n_frames = max_frame + 1
+    dt = 1.0 / VMD_FPS
+
+    # Sample all needed VMD tracks at 30 fps
+    vmd_names = [
+        "センター", "下半身", "上半身", "上半身2", "首", "頭", "両目",
+        "左肩", "右肩", "左腕", "右腕", "左ひじ", "右ひじ", "左手首", "右手首",
+        "左足ＩＫ", "右足ＩＫ", "左足", "右足", "左足首", "右足首",
+    ]
+    for side in ("左", "右"):
+        for fbase, digits in (("親指", ("１", "２")), ("人指", ("１", "２", "３")),
+                              ("中指", ("１", "２", "３")), ("薬指", ("１", "２", "３")),
+                              ("小指", ("１", "２", "３"))):
+            for d in digits:
+                vmd_names.append(f"{side}{fbase}{d}")
+
+    sampled: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    for nm in vmd_names:
+        sampled[nm] = sample_vmd_track(tracks.get(nm), n_frames)
+
+    rot_30: Dict[int, np.ndarray] = {}
+    trans_30: Dict[int, np.ndarray] = {}
+    rot_15: Dict[int, np.ndarray] = {}
+    trans_15: Dict[int, np.ndarray] = {}
+
+    def alloc_r30(ni: int) -> np.ndarray:
+        if ni not in rot_30:
+            rot_30[ni] = np.tile(rig.rest_r[ni], (n_frames, 1))
+        return rot_30[ni]
+
+    def alloc_t30(ni: int) -> np.ndarray:
+        if ni not in trans_30:
+            trans_30[ni] = np.tile(rig.rest_t[ni], (n_frames, 1))
+        return trans_30[ni]
+
+    # Core indices
+    i_center = rig.idx("センター")
+    i_groove = rig.idx("グルーブ")
+    i_waist_root = rig.idx("腰")
+    i_lower = rig.idx("下半身")
+    i_upper1 = rig.idx("上半身")
+    i_upper2 = rig.idx("上半身2")
+    i_neck = rig.idx("首")
+    i_head = rig.idx("頭")
+    i_eye_l = rig.idx("左目")
+    i_eye_r = rig.idx("右目")
+
+    # Apply Center pos+rot, Torso, Head, Eyes
+    c_pos_vmd, c_rot_vmd = sampled["センター"]
+    c_trans = alloc_t30(i_center)
+    c_rot = alloc_r30(i_center)
+    c_trans[:] = rig.rest_t[i_center] + c_pos_vmd + stage_offset
+    for i in range(n_frames):
+        c_rot[i] = rig.world_delta_to_local(i_center, c_rot_vmd[i])
+
+    for nm in ("下半身", "上半身", "上半身2", "首", "頭"):
+        ni = rig.idx(nm)
+        arr = alloc_r30(ni)
+        _, qs = sampled[nm]
+        for i in range(n_frames):
+            arr[i] = rig.world_delta_to_local(ni, qs[i])
+
+    # Eyes (両目 drives both 左目 and 右目!)
+    _, eye_qs = sampled["両目"]
+    el_arr = alloc_r30(i_eye_l)
+    er_arr = alloc_r30(i_eye_r)
+    for i in range(n_frames):
+        el_arr[i] = rig.world_delta_to_local(i_eye_l, eye_qs[i])
+        er_arr[i] = rig.world_delta_to_local(i_eye_r, eye_qs[i])
+
+    # Arms + Deltoid + Anti-Twist Forearm/Wrist Decomposition
+    for side, tag in (("左", "L"), ("右", "R")):
+        # Shoulder + Deltoid (60% echo)
+        clav_i = rig.idx(f"{side}肩")
+        delt_i = rig.idx(f"V4.Deltoid.{tag}")
+        c_arr = alloc_r30(clav_i)
+        d_arr = alloc_r30(delt_i)
+        _, sh_qs = sampled[f"{side}肩"]
+        for i in range(n_frames):
+            c_arr[i] = rig.world_delta_to_local(clav_i, sh_qs[i])
+            dq_half = q_slerp(q_id(), sh_qs[i], 0.6)
+            d_arr[i] = rig.world_delta_to_local(delt_i, dq_half)
+
+        # Upper arm + Elbow (direct VMD world delta)
+        for part in ("腕", "ひじ"):
+            ni = rig.idx(f"{side}{part}")
+            arr = alloc_r30(ni)
+            _, qs = sampled[f"{side}{part}"]
+            for i in range(n_frames):
+                arr[i] = rig.world_delta_to_local(ni, qs[i])
+
+        # CRITICAL Anti-Twist: decompose 手首 local Y roll onto 手捩 + 手捩1..3!
+        wr_i = rig.idx(f"{side}手首")
+        tw_i = rig.idx(f"{side}手捩")
+        tw123 = [rig.idx(f"{side}手捩{k}") for k in (1, 2, 3)]
+        wr_arr = alloc_r30(wr_i)
+        tw_arr = alloc_r30(tw_i)
+        tw123_arrs = [alloc_r30(k) for k in tw123]
+        _, wr_qs = sampled[f"{side}手首"]
+        for i in range(n_frames):
+            q_wr_raw = rig.world_delta_to_local(wr_i, wr_qs[i])
+            dq_wr = q_mul(q_conj(rig.rest_r[wr_i]), q_wr_raw)
+            swing, twist_rad = swing_twist_y(dq_wr)
+            # Clamp extreme forearm twist slightly to protect mesh silhouette
+            twist_rad = max(-math.radians(85.0), min(math.radians(85.0), twist_rad))
+            wr_arr[i] = q_norm(q_mul(rig.rest_r[wr_i], swing))
+            tw_arr[i] = q_norm(q_mul(rig.rest_r[tw_i], q_from_axis_angle(np.array([0.0, 1.0, 0.0]), twist_rad)))
+            for k, frac in enumerate((0.25, 0.50, 0.75)):
+                tw123_arrs[k][i] = q_norm(q_mul(rig.rest_r[tw123[k]], q_from_axis_angle(np.array([0.0, 1.0, 0.0]), twist_rad * frac)))
+
+    # Fingers (15 fps to keep .bin compact!)
+    n_15 = (n_frames + 1) // 2
+    for side in ("左", "右"):
+        for fbase, digits in (("親指", ("１", "２")), ("人指", ("１", "２", "３")),
+                              ("中指", ("１", "２", "３")), ("薬指", ("１", "２", "３")),
+                              ("小指", ("１", "２", "３"))):
+            for d in digits:
+                nm = f"{side}{fbase}{d}"
+                if not rig.has(nm) or nm not in sampled:
+                    continue
+                ni = rig.idx(nm)
+                _, qs = sampled[nm]
+                arr = np.empty((n_15, 4), dtype=np.float64)
+                for j in range(n_15):
+                    fi = min(n_frames - 1, j * 2)
+                    arr[j] = rig.world_delta_to_local(ni, qs[fi])
+                rot_15[ni] = arr
+
+    # Real MMD Leg CCD-IK (30 fps, synced to BOTH *D skinned and non-weighted bones!)
+    _, lower_qs = sampled["下半身"]
+    ik_errors = []
+    thigh_lift_hist = {"左": np.zeros(n_frames), "右": np.zeros(n_frames)}
+
+    for side in ("左", "右"):
+        hip_d = rig.idx(f"{side}足D")
+        knee_d = rig.idx(f"{side}ひざD")
+        ank_d = rig.idx(f"{side}足首D")
+        toe_i = rig.idx(f"{side}足先EX")
+        hip_m = rig.idx(f"{side}足")
+        knee_m = rig.idx(f"{side}ひざ")
+        ank_m = rig.idx(f"{side}足首")
+
+        hd_arr, kd_arr, ad_arr, toe_arr = alloc_r30(hip_d), alloc_r30(knee_d), alloc_r30(ank_d), alloc_r30(toe_i)
+        hm_arr, km_arr, am_arr = alloc_r30(hip_m), alloc_r30(knee_m), alloc_r30(ank_m)
+
+        ik_pos, ik_rot = sampled[f"{side}足ＩＫ"]
+        _, pre_hip_rot = sampled[f"{side}足"]
+        _, ank_rot = sampled[f"{side}足首"]
+
+        rest_ank_wp = rig.rest_wp[ank_d]
+        rest_off_cg = rig.rest_wp[i_groove] - rig.rest_wp[i_center]
+        rest_off_gw = rig.rest_wp[i_waist_root] - rig.rest_wp[i_groove]
+        rest_off_wl = rig.rest_wp[i_lower] - rig.rest_wp[i_waist_root]
+        rest_off_lh = rig.rest_wp[hip_d] - rig.rest_wp[i_lower]
+        # Account for rest world rotation of parent of hip_d (腰キャンセル左/右)
+        hip_parent_rest_wr = rig.rest_wr[rig.parent[hip_d]]
+
+        for i in range(n_frames):
+            q_cwd = c_rot_vmd[i]
+            p_center = c_trans[i]
+            p_groove = p_center + q_rot(q_cwd, rest_off_cg)
+            p_waist = p_groove + q_rot(q_cwd, rest_off_gw)
+            q_lower_wd = q_mul(q_cwd, lower_qs[i])
+            p_lower = p_waist + q_rot(q_lower_wd, rest_off_wl)
+            hip_pos = p_lower + q_rot(q_lower_wd, rest_off_lh)
+            parent_leg_world_q = q_norm(q_mul(q_lower_wd, hip_parent_rest_wr))
+
+            # Target ankle world position (uniform stage offset keeps zero foot sliding!)
+            tgt_ank = rest_ank_wp + ik_pos[i] + stage_offset
+            tgt_ank[1] = max(rest_ank_wp[1] - 0.005, tgt_ank[1])
+
+            qh_loc, qk_loc, qk_w, err = solve_mmd_leg_ccd_ik(
+                hip_pos, parent_leg_world_q, pre_hip_rot[i], tgt_ank,
+                hip_d, knee_d, ank_d, rig, max_iters=32,
+            )
+            ik_errors.append(err)
+
+            # Ankle world orientation from IK rotation * VMD ankle rotation
+            q_foot_wd = q_mul(ik_rot[i], ank_rot[i])
+            q_ank_world = q_norm(q_mul(q_foot_wd, rig.rest_wr[ank_d]))
+            q_ank_local = q_norm(q_mul(q_conj(qk_w), q_ank_world))
+
+            # Gentle toe counter-flex if ankle pitches onto tiptoes while near floor
+            rv_foot = q_to_rotvec_deg(q_foot_wd)
+            toe_flex_deg = 0.0
+            if tgt_ank[1] < rest_ank_wp[1] + 0.06 and rv_foot[0] > 8.0:
+                toe_flex_deg = -min(35.0, rv_foot[0] * 0.65)
+            q_toe_wd = q_from_axis_angle(np.array([1.0, 0.0, 0.0]), math.radians(toe_flex_deg))
+
+            hd_arr[i] = qh_loc
+            kd_arr[i] = qk_loc
+            ad_arr[i] = q_ank_local
+            toe_arr[i] = rig.world_delta_to_local(toe_i, q_toe_wd)
+            hm_arr[i] = qh_loc
+            km_arr[i] = qk_loc
+            am_arr[i] = q_ank_local
+
+            # Track thigh forward lift for skirt hem push-out
+            qh_w = q_norm(q_mul(parent_leg_world_q, qh_loc))
+            knee_dir = q_rot(qh_w, np.array([0.0, -1.0, 0.0]))
+            thigh_lift_hist[side][i] = max(0.0, float(knee_dir[2]))
+
+    ik_errors = np.array(ik_errors)
+    print(f"[ik] MMD Leg CCD-IK error: median={np.median(ik_errors)*1000:.2f} mm, p95={np.percentile(ik_errors,95)*1000:.2f} mm, max={ik_errors.max()*1000:.2f} mm")
+
+    # 2nd-Order Spring Physics (15 fps) for Hair, Skirt, 8 Hems, Curls, Ribbons, Bows!
+    hem_names = [
+        "V4.Hem.Front", "V4.Hem.Front.L", "V4.Hem.Side.L", "V4.Hem.Back.L",
+        "V4.Hem.Back", "V4.Hem.Back.R", "V4.Hem.Side.R", "V4.Hem.Front.R",
+    ]
+    hem_angles = [0.0, math.pi * 0.25, math.pi * 0.5, math.pi * 0.75,
+                  math.pi, -math.pi * 0.75, -math.pi * 0.5, -math.pi * 0.25]
+    hem_idxs = [rig.idx(nm) for nm in hem_names]
+    for hi in hem_idxs:
+        trans_15[hi] = np.empty((n_15, 3), dtype=np.float64)
+
+    hair_loop_l = rig.idx("V4.LoopSwing.L")
+    hair_loop_r = rig.idx("V4.LoopSwing.R")
+    rot_15[hair_loop_l] = np.empty((n_15, 4), dtype=np.float64)
+    rot_15[hair_loop_r] = np.empty((n_15, 4), dtype=np.float64)
+
+    toufa_chains: List[Tuple[int, Optional[int], float]] = []
+    for c in rig.nodes[i_head].get("children", []):
+        nm = rig.nodes[c].get("name", "")
+        if nm.startswith("TouFa_"):
+            mid_c = rig.nodes[c].get("children", [None])[0] if rig.nodes[c].get("children") else None
+            rot_15[c] = np.empty((n_15, 4), dtype=np.float64)
+            if mid_c is not None:
+                rot_15[mid_c] = np.empty((n_15, 4), dtype=np.float64)
+            toufa_chains.append((c, mid_c, 0.65 if "In_" in nm else 1.0))
+
+    sec_defs = [
+        ("V4.Cage", 8.5, 0.58, 0.22, 0.55),
+        ("V4.Skirt", 7.2, 0.45, 0.36, 1.00),
+        ("V4.Satin.L", 6.5, 0.38, 0.42, 1.00),
+        ("V4.Satin.R", 6.5, 0.38, 0.42, 1.00),
+        ("V4.Stave.L", 6.2, 0.42, 0.35, 0.90),
+        ("V4.Stave.R", 6.2, 0.42, 0.35, 0.90),
+        ("V4.Curl.L", 6.8, 0.35, 0.34, 0.85),
+        ("V4.CurlBend.L", 6.0, 0.32, 0.36, 0.95),
+        ("V4.CurlTip.L", 5.4, 0.28, 0.38, 1.00),
+        ("V4.CurlFan.L", 5.0, 0.28, 0.34, 0.90),
+        ("V4.CurlEnd.L", 4.6, 0.26, 0.40, 1.05),
+        ("V4.Curl.R", 6.8, 0.35, 0.34, 0.85),
+        ("V4.CurlBend.R", 6.0, 0.32, 0.36, 0.95),
+        ("V4.CurlTip.R", 5.4, 0.28, 0.38, 1.00),
+        ("V4.CurlFan.R", 5.0, 0.28, 0.34, 0.90),
+        ("V4.CurlEnd.R", 4.6, 0.26, 0.40, 1.05),
+        ("V4.LyreDrop.L", 7.0, 0.40, 0.30, 0.80),
+        ("V4.LyreDrop.R", 7.0, 0.40, 0.30, 0.80),
+        ("V4.LyreLift", 7.5, 0.45, 0.25, 0.70),
+        ("V4.Stream", 7.2, 0.38, 0.36, 0.90),
+        ("V4.StreamMid", 6.4, 0.34, 0.38, 1.00),
+        ("V4.StreamLow", 5.6, 0.30, 0.40, 1.05),
+        ("V4.StreamTip", 5.0, 0.26, 0.44, 1.15),
+        ("V4.BowLoop0.L", 9.0, 0.42, 0.28, 0.75),
+        ("V4.BowLoop1.L", 8.5, 0.40, 0.30, 0.80),
+        ("V4.BowTail0.L", 8.0, 0.36, 0.34, 0.88),
+        ("V4.BowTail1.L", 7.5, 0.34, 0.36, 0.95),
+        ("V4.BowLoop0.R", 9.0, 0.42, 0.28, 0.75),
+        ("V4.BowLoop1.R", 8.5, 0.40, 0.30, 0.80),
+        ("V4.BowTail0.R", 8.0, 0.36, 0.34, 0.88),
+        ("V4.BowTail1.R", 7.5, 0.34, 0.36, 0.95),
+        ("V4.R32Score", 7.5, 0.46, 0.20, 0.60),
+        ("V4.Sway.Score.R", 7.2, 0.40, 0.24, 0.65),
+    ]
+    sec_springs = []
+    for nm, om, zt, mx, gain in sec_defs:
+        if rig.has(nm):
+            ni = rig.idx(nm)
+            rot_15[ni] = np.empty((n_15, 4), dtype=np.float64)
+            sec_springs.append((nm, ni, SpringVec3(om, zt, mx), gain))
+
+    hair_sp_l = SpringVec3(6.8, 0.36, 0.28)
+    hair_sp_r = SpringVec3(6.8, 0.36, 0.28)
+    hair_sp_b = SpringVec3(5.6, 0.38, 0.22)
+    flare_sp = SpringVec3(7.0, 0.50, 0.12)
+
+    dt15 = 2.0 / VMD_FPS
+    for j in range(n_15):
+        fi = min(n_frames - 1, j * 2)
+        t = fi * dt
+        if fi >= 4:
+            v1 = (c_trans[fi] - c_trans[fi - 2]) / dt15
+            v0 = (c_trans[fi - 2] - c_trans[fi - 4]) / dt15
+            acc = np.clip((v1 - v0) / dt15, -14.0, 14.0)
+            q_yaw_d = q_mul(q_conj(lower_qs[fi - 2]), lower_qs[fi])
+            yaw_vel = math.radians(q_to_rotvec_deg(q_yaw_d)[1]) / dt15
+        else:
+            acc = np.zeros(3)
+            yaw_vel = 0.0
+
+        q_face = q_mul(c_rot_vmd[fi], lower_qs[fi])
+        acc_loc = q_rot(q_conj(q_face), acc)
+        wind = np.array([0.05 * math.sin(t * 1.4), 0.0, 0.04 * math.cos(t * 1.1)])
+        spin_flare = min(1.0, abs(yaw_vel) * 0.26)
+        base_sway = np.array([
+            np.clip(acc_loc[2] * 0.032 - wind[2], -0.28, 0.28),
+            np.clip(-yaw_vel * 0.055, -0.26, 0.26),
+            np.clip(-acc_loc[0] * 0.032 + wind[0], -0.28, 0.28),
+        ])
+
+        tl = float(thigh_lift_hist["左"][fi])
+        tr = float(thigh_lift_hist["右"][fi])
+        for nm, ni, sp, gain in sec_springs:
+            tgt = base_sway * gain
+            if "Skirt" in nm or "Cage" in nm:
+                tgt[0] -= 0.16 * max(tl, tr) + 0.14 * spin_flare
+            sv = sp.step(tgt, dt15)
+            rot_15[ni][j] = rig.world_delta_to_local(ni, q_from_euler_xyz(math.degrees(sv[0]), math.degrees(sv[1]), math.degrees(sv[2])))
+
+        flare = flare_sp.step(np.array([spin_flare * 0.055, 0.0, 0.0]), dt15)[0]
+        for hi, ang in zip(hem_idxs, hem_angles):
+            rp = rig.rest_t[hi]
+            front_w = max(0.0, math.cos(ang))
+            push = flare + front_w * (max(0.0, math.sin(ang)) * tl + max(0.0, -math.sin(ang)) * tr + 0.4 * max(tl, tr)) * 0.05
+            trans_15[hi][j] = rp + np.array([math.sin(ang) * push, 0.01 * push, -math.cos(ang) * push])
+
+        hl = hair_sp_l.step(base_sway * 0.85 + np.array([-0.08 * spin_flare, 0.0, 0.10 * spin_flare]), dt15)
+        hr = hair_sp_r.step(base_sway * 0.85 + np.array([-0.08 * spin_flare, 0.0, -0.10 * spin_flare]), dt15)
+        rot_15[hair_loop_l][j] = rig.world_delta_to_local(hair_loop_l, q_from_euler_xyz(math.degrees(hl[0]), math.degrees(hl[1]), math.degrees(hl[2])))
+        rot_15[hair_loop_r][j] = rig.world_delta_to_local(hair_loop_r, q_from_euler_xyz(math.degrees(hr[0]), math.degrees(hr[1]), math.degrees(hr[2])))
+
+        hb = hair_sp_b.step(base_sway * 0.65 + np.array([0.06 * spin_flare, 0.0, 0.0]), dt15)
+        for r_idx, m_idx, amp in toufa_chains:
+            rx = max(-14.0, min(14.0, math.degrees(hb[0]) * amp))
+            ry = max(-10.0, min(10.0, math.degrees(hb[1]) * amp * 0.6))
+            rz = max(-14.0, min(14.0, math.degrees(hb[2]) * amp))
+            rot_15[r_idx][j] = rig.world_delta_to_local(r_idx, q_from_euler_xyz(rx, ry, rz))
+            if m_idx is not None:
+                rot_15[m_idx][j] = rig.world_delta_to_local(m_idx, q_from_euler_xyz(rx * 0.62, ry * 0.5, rz * 0.62))
+
+    # Normalize & enforce quaternion hemisphere continuity
+    for d in (rot_30, rot_15):
+        for ni in list(d.keys()):
+            d[ni] = q_continuity(q_norm(d[ni])).astype(np.float32)
+    for d in (trans_30, trans_15):
+        for ni in list(d.keys()):
+            d[ni] = d[ni].astype(np.float32)
+
+    times_30 = (np.arange(n_frames, dtype=np.float32) / VMD_FPS)
+    times_15 = np.minimum(times_30[-1], np.arange(n_15, dtype=np.float32) * (2.0 / VMD_FPS))
+    return (rot_30, trans_30, times_30), (rot_15, trans_15, times_15), n_frames, float(times_30[-1]), ik_errors
+
+
+# ---------------------------------------------------------------------------
+# glTF Writer
+# ---------------------------------------------------------------------------
+
+def write_gltf_dual(
+    gltf_path: str, bin_path: str,
+    pack_30: Tuple[Dict[int, np.ndarray], Dict[int, np.ndarray], np.ndarray],
+    pack_15: Tuple[Dict[int, np.ndarray], Dict[int, np.ndarray], np.ndarray],
+    anim_name: str,
+) -> int:
+    with open(gltf_path, "r", encoding="utf-8") as f:
+        gltf = json.load(f)
+    with open(bin_path, "rb") as f:
+        raw_bin = f.read()
+
+    old_anim_accs = set()
+    for anim in gltf.get("animations", []):
+        for s in anim.get("samplers", []):
+            old_anim_accs.add(s["input"])
+            old_anim_accs.add(s["output"])
+    old_anim_bvs = set(gltf["accessors"][a]["bufferView"] for a in old_anim_accs)
+    shared_bvs = set()
+    for ai, acc in enumerate(gltf["accessors"]):
+        if ai not in old_anim_accs and "bufferView" in acc:
+            shared_bvs.add(acc["bufferView"])
+    strip_bvs = old_anim_bvs - shared_bvs
+
+    non_anim_end = 0
+    for bvi, bv in enumerate(gltf["bufferViews"]):
+        if bvi not in strip_bvs:
+            non_anim_end = max(non_anim_end, bv.get("byteOffset", 0) + bv["byteLength"])
+
+    max_non_anim_bv = max(i for i in range(len(gltf["bufferViews"])) if i not in strip_bvs)
+    max_non_anim_acc = max(i for i in range(len(gltf["accessors"])) if i not in old_anim_accs)
+    buffer_views = gltf["bufferViews"][:max_non_anim_bv + 1]
+    accessors = gltf["accessors"][:max_non_anim_acc + 1]
+    base_bin = bytearray(raw_bin[:non_anim_end])
+
+    def append_acc(data: np.ndarray, acc_type: str) -> int:
+        arr = np.ascontiguousarray(data, dtype=np.float32)
+        while len(base_bin) % 4 != 0:
+            base_bin.append(0)
+        off = len(base_bin)
+        blob = arr.tobytes()
+        base_bin.extend(blob)
+        bv_idx = len(buffer_views)
+        buffer_views.append({"buffer": 0, "byteOffset": off, "byteLength": len(blob)})
+        acc_idx = len(accessors)
+        mn = [float(arr.min())] if acc_type == "SCALAR" else [float(x) for x in arr.min(axis=0)]
+        mx = [float(arr.max())] if acc_type == "SCALAR" else [float(x) for x in arr.max(axis=0)]
+        accessors.append({
+            "bufferView": bv_idx, "componentType": 5126,
+            "count": int(arr.shape[0]), "type": acc_type, "min": mn, "max": mx,
+        })
+        return acc_idx
+
+    samplers = []
+    channels = []
+    for (rot_d, tr_d, times) in (pack_30, pack_15):
+        t_acc = append_acc(times, "SCALAR")
+        for ni in sorted(tr_d.keys()):
+            out_idx = append_acc(tr_d[ni], "VEC3")
+            s_idx = len(samplers)
+            samplers.append({"input": t_acc, "interpolation": "LINEAR", "output": out_idx})
+            channels.append({"sampler": s_idx, "target": {"node": int(ni), "path": "translation"}})
+        for ni in sorted(rot_d.keys()):
+            out_idx = append_acc(rot_d[ni], "VEC4")
+            s_idx = len(samplers)
+            samplers.append({"input": t_acc, "interpolation": "LINEAR", "output": out_idx})
+            channels.append({"sampler": s_idx, "target": {"node": int(ni), "path": "rotation"}})
+
+    gltf["bufferViews"] = buffer_views
+    gltf["accessors"] = accessors
+    gltf["buffers"][0]["byteLength"] = len(base_bin)
+    gltf["animations"] = [{"name": anim_name, "samplers": samplers, "channels": channels}]
+
+    tmp_bin = bin_path + ".tmp"
+    with open(tmp_bin, "wb") as f:
+        f.write(base_bin)
+    os.replace(tmp_bin, bin_path)
+
+    tmp_gltf = gltf_path + ".tmp"
+    with open(tmp_gltf, "w", encoding="utf-8") as f:
+        json.dump(gltf, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp_gltf, gltf_path)
+
+    mb = len(base_bin) / (1024.0 * 1024.0)
+    print(f"[write] Saved {len(channels)} channels | bin={len(base_bin):,} bytes ({mb:.2f} MB)")
+    return len(base_bin)
+
+
+# ---------------------------------------------------------------------------
+# Full-FK Verification & 16-Pose Contact Sheet
+# ---------------------------------------------------------------------------
+
+def verify_and_preview(gltf_path: str, bin_path: str, preview_png: Optional[str] = None) -> bool:
+    with open(gltf_path, "r", encoding="utf-8") as f:
+        g = json.load(f)
+    with open(bin_path, "rb") as f:
+        buf = f.read()
+
+    nodes = g["nodes"]
+    n2i = {n.get("name", ""): i for i, n in enumerate(nodes)}
+    parent = {}
+    for idx, n in enumerate(nodes):
+        for c in n.get("children", []):
+            parent[c] = idx
+
+    def read_acc(idx):
+        acc = g["accessors"][idx]
+        bv = g["bufferViews"][acc["bufferView"]]
+        off = bv.get("byteOffset", 0) + acc.get("byteOffset", 0)
+        cnt = acc["count"]
+        comp = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4}[acc["type"]]
+        arr = np.frombuffer(buf, dtype=np.float32, count=cnt * comp, offset=off)
+        return arr.reshape((cnt, comp)) if comp > 1 else arr
+
+    anim = g["animations"][0]
+    rot_map: Dict[int, np.ndarray] = {}
+    tr_map: Dict[int, np.ndarray] = {}
+    nan_count = 0
+    norm_err = 0.0
+    flip_count = 0
+    n_30 = 0
+    for ch in anim["channels"]:
+        ni = ch["target"]["node"]
+        path = ch["target"]["path"]
+        data = read_acc(anim["samplers"][ch["sampler"]]["output"])
+        if not np.all(np.isfinite(data)):
+            nan_count += 1
+        if path == "rotation":
+            norms = np.linalg.norm(data, axis=-1)
+            norm_err = max(norm_err, float(np.max(np.abs(norms - 1.0))))
+            dots = np.sum(data[1:] * data[:-1], axis=-1)
+            flip_count += int(np.sum(dots < -0.01))
+            rot_map[ni] = data
+            n_30 = max(n_30, len(data))
+        elif path == "translation":
+            tr_map[ni] = data
+
+    max_wrist_y = 0.0
+    for nm in ("左手首", "右手首"):
+        ni = n2i[nm]
+        rest = np.array(nodes[ni].get("rotation", [0, 0, 0, 1]), dtype=np.float64)
+        for q in rot_map[ni]:
+            _, ty = swing_twist_y(q_mul(q_conj(rest), q))
+            max_wrist_y = max(max_wrist_y, abs(math.degrees(ty)))
+
+    max_knee_yz = 0.0
+    for nm in ("左ひざD", "右ひざD"):
+        ni = n2i[nm]
+        rest = np.array(nodes[ni].get("rotation", [0, 0, 0, 1]), dtype=np.float64)
+        for q in rot_map[ni]:
+            rv = q_to_rotvec_deg(q_mul(q_conj(rest), q))
+            max_knee_yz = max(max_knee_yz, abs(float(rv[1])), abs(float(rv[2])))
+
+    def fk_world(fi: int, target_names: List[str]) -> Dict[str, np.ndarray]:
+        wp, wr = {}, {}
+        def ev(ni):
+            if ni in wp:
+                return
+            if ni in tr_map:
+                ti = fi if len(tr_map[ni]) == n_30 else min(len(tr_map[ni]) - 1, fi // 2)
+                t = tr_map[ni][ti]
+            else:
+                t = np.array(nodes[ni].get("translation", [0, 0, 0]), dtype=np.float64)
+            if ni in rot_map:
+                ri = fi if len(rot_map[ni]) == n_30 else min(len(rot_map[ni]) - 1, fi // 2)
+                r = rot_map[ni][ri]
+            else:
+                r = np.array(nodes[ni].get("rotation", [0, 0, 0, 1]), dtype=np.float64)
+            p = parent.get(ni)
+            if p is None:
+                wp[ni] = t.astype(np.float64)
+                wr[ni] = q_norm(r.astype(np.float64))
+            else:
+                ev(p)
+                wp[ni] = wp[p] + q_rot(wr[p], t.astype(np.float64))
+                wr[ni] = q_norm(q_mul(wr[p], r.astype(np.float64)))
+        out = {}
+        for nm in target_names:
+            ev(n2i[nm])
+            out[nm] = wp[n2i[nm]]
+        return out
+
+    min_ay, max_ay, min_ty = 1e9, -1e9, 1e9
+    for fi in range(0, n_30, 5):
+        pts = fk_world(fi, ["左足首D", "右足首D", "左足先EX", "右足先EX"])
+        min_ay = min(min_ay, float(min(pts["左足首D"][1], pts["右足首D"][1])))
+        max_ay = max(max_ay, float(max(pts["左足首D"][1], pts["右足首D"][1])))
+        min_ty = min(min_ty, float(min(pts["左足先EX"][1], pts["右足先EX"][1])))
+
+    ct = tr_map[n2i["センター"]]
+    print("\n=== VMD CONVERSION VERIFICATION ===")
+    print(f"Frames: {n_30} ({(n_30-1)/VMD_FPS:.2f}s) | Channels: {len(anim['channels'])} | NaN/Inf: {nan_count} | MaxQuatNormErr: {norm_err:.2e} | SignFlips: {flip_count}")
+    print(f"Wrist local-Y twist max: {max_wrist_y:.4f} deg | Knee |Y,Z| max: {max_knee_yz:.4f} deg")
+    print(f"Center travel: X[{ct[:,0].min():+.3f},{ct[:,0].max():+.3f}] Y[{ct[:,1].min():+.3f},{ct[:,1].max():+.3f}] Z[{ct[:,2].min():+.3f},{ct[:,2].max():+.3f}]")
+    print(f"FK foot bounds: min_ankle_Y={min_ay:.4f}m (flat=0.1807), max_ankle_Y={max_ay:.4f}m, min_toe_Y={min_ty:.4f}m")
+
+    if preview_png:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        dur = (n_30 - 1) / VMD_FPS
+        sample_ts = np.linspace(4.0, dur - 4.0, 16)
+        bones = [
+            "下半身", "上半身", "上半身2", "首", "頭",
+            "左腕", "左ひじ", "左手首", "右腕", "右ひじ", "右手首",
+            "左足D", "左ひざD", "左足首D", "左足先EX",
+            "右足D", "右ひざD", "右足首D", "右足先EX",
+        ]
+        edges = [
+            ("下半身", "上半身"), ("上半身", "上半身2"), ("上半身2", "首"), ("首", "頭"),
+            ("上半身2", "左腕"), ("左腕", "左ひじ"), ("左ひじ", "左手首"),
+            ("上半身2", "右腕"), ("右腕", "右ひじ"), ("右ひじ", "右手首"),
+            ("下半身", "左足D"), ("左足D", "左ひざD"), ("左ひざD", "左足首D"), ("左足首D", "左足先EX"),
+            ("下半身", "右足D"), ("右足D", "右ひざD"), ("右ひざD", "右足首D"), ("右足首D", "右足先EX"),
+        ]
+        fig, axes = plt.subplots(4, 4, figsize=(15, 14), facecolor="#151922")
+        for ax, st in zip(axes.flat, sample_ts):
+            fi = min(n_30 - 1, int(round(st * VMD_FPS)))
+            pts = fk_world(fi, bones)
+            ax.set_facecolor("#1c2230")
+            ax.axhline(0.0, color="#667799", lw=1.0, ls="--", alpha=0.7)
+            ax.axvline(0.0, color="#445066", lw=0.6, ls=":", alpha=0.5)
+            for a, b in edges:
+                pa, pb = pts[a], pts[b]
+                col = "#55d5ff" if "左" in b else ("#ff88aa" if "右" in b else "#ffd888")
+                ax.plot([pa[0], pb[0]], [pa[1], pb[1]], color=col, lw=2.4, solid_capstyle="round")
+            hp = pts["頭"]
+            ax.add_patch(plt.Circle((hp[0], hp[1] + 0.08), 0.085, color="#ffe8d6", fill=False, lw=1.8))
+            ax.set_xlim(-0.85, 0.85)
+            ax.set_ylim(-0.08, 1.80)
+            ax.set_aspect("equal")
+            ax.set_title(f"{st:.1f}s (f={fi})", color="#eef2ff", fontsize=10, pad=4)
+            ax.tick_params(colors="#8892aa", labelsize=7)
+        fig.suptitle(f"Luo Tianyi - {anim['name']} (Real MMD VMD + CCD-IK, Front View)", color="#ffffff", fontsize=14, y=0.995)
+        plt.tight_layout(rect=[0, 0, 1, 0.98])
+        os.makedirs(os.path.dirname(preview_png), exist_ok=True)
+        plt.savefig(preview_png, dpi=130)
+        plt.close(fig)
+        print(f"[preview] Saved contact sheet: {preview_png}")
+
+    ok = (nan_count == 0 and norm_err < 1e-4 and flip_count == 0 and max_wrist_y < 0.05 and max_knee_yz < 1.0)
+    print(f"STATUS: {'PASS' if ok else 'WARN/CHECK'}")
+    return ok
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--vmd", required=True, help="Path to MMD .vmd motion file")
+    ap.add_argument("--gltf", default=DEFAULT_GLTF)
+    ap.add_argument("--bin", default=DEFAULT_BIN)
+    ap.add_argument("--name", default="GokurakuJodo_FullPerformance")
+    ap.add_argument("--offset-x", type=float, default=0.0)
+    ap.add_argument("--offset-y", type=float, default=0.0)
+    ap.add_argument("--offset-z", type=float, default=-0.42)
+    ap.add_argument("--preview", default=None)
+    args = ap.parse_args()
+
+    with open(args.gltf, "r", encoding="utf-8") as f:
+        gltf = json.load(f)
+    rig = RigInfo(gltf)
+    stage_offset = np.array([args.offset_x, args.offset_y, args.offset_z], dtype=np.float64)
+    pack_30, pack_15, n_frames, dur, _ = convert_vmd(args.vmd, rig, stage_offset)
+    write_gltf_dual(args.gltf, args.bin, pack_30, pack_15, args.name)
+    ok = verify_and_preview(args.gltf, args.bin, args.preview)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
