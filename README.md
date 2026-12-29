@@ -13,12 +13,12 @@
 ## 核心特性
 
 - **三线程渲染架构与剖析**：`GameThread` / `RenderThread`（双缓冲 Linear Arena 命令流 + `FenceRing`）/ `RHIThread` 流水线并行 + 帧槽位背压、零阻塞 GPU-Driven Cluster 剔除统计与可视化三线程时间轴剖析面板
-- **Vulkan 1.3+ 现代化 RHI**：Dynamic Rendering、Synchronization2、Timeline Semaphores、Bindless `Set 0`（槽位 GPU 完成回收）、BDA、VMA；`WebGPURHI` 当前为 `[Stub / 能力声明占位，未接入真实 wgpu* API，真实现见 docs/04-开发计划.md M22-3]`
+- **Vulkan 1.3+ 现代化 RHI**：Dynamic Rendering、Synchronization2、Timeline Semaphores、Bindless `Set 0`（槽位 GPU 完成回收）、BDA、VMA；`WebGPURHI` 当前为 `[Stub / 能力声明占位，未接入真实 wgpu* API，真实现见 docs/开发计划/04-开发计划.md M22-3]`
 - **双语言 Shader 系统与契约化**：`HLSL`（`.usf`/`.ush` + DXC 主力）与 `Slang`（`.slang` 一等扩展，如 `ToneMappingACES.slang`）双兼容，全仓 0 裸字节偏移违规（`scripts/tools/check_shader_contracts.py`），统一产出 SPIR-V、反射、缓存与 M18 离线预编译 `Shaders/Compiled/*.spv`
 - **两阶段 2×2 渲染管线与 64B PBR 材质**：Visibility（`Forward` / `GPU-Driven Two-Pass Hi-Z` Meshlet 级剔除）+ Deferred Shading（`Standard` / `Clustered 16×9×24`）+ 64B `FGPUMaterialData`（切线空间法线贴图与多散射 BRDF 能量补偿）
 - **实时阴影系统**：4 级 CSM 级联阴影（`4096` 图集 + 级联混合 PCF）+ 按需分配的 `2048×2048` 局部点光源 360° 阴影图集（每盏光源独立开关，最多 8 盏同时投射阴影）
-- **全局光照与超分/降噪框架**：默认 **ReSTIR GI**（硬件 `VK_KHR_ray_query` + 自发光三角形功率加权 NEE+MIS + 多反弹反馈 + Pairwise MIS）、**SSGI**、**DDGI Probe Volume**（硬件光追/体素回退）与 **Hybrid**；独立可切换 `SVGF / ReLAX / Bilateral` 降噪器及 `TAA`（`DLSS-SR / DLRR` 当前为 `[Fallback Stub，未链接真实 NGX SDK，当前自动回退至 TAA/SVGF，真实现见 docs/04-开发计划.md M22-1]`）
-- **跨平台游戏导出与打包（M18）**：**Windows `.exe` 独立发布包**已验收（脱离源码与 Vulkan SDK 直接运行）；Android 导出当前 `[仅 Gradle/NDK 工程模板，未实现 APK 编译，真实现见 docs/04-开发计划.md M22-2]`；Web 导出当前 `[静态网格 WebGPU 预览页导出，非引擎 WASM 运行时，真实现见 docs/04-开发计划.md M22-4]`。提供编辑器 `文件 → 导出游戏...` 弹窗与无头 CLI
+- **全局光照与超分/降噪框架**：默认 **ReSTIR GI**（硬件 `VK_KHR_ray_query` + 自发光三角形功率加权 NEE+MIS + 多反弹反馈 + Pairwise MIS）、**SSGI**、**DDGI Probe Volume**（硬件光追/体素回退）与 **Hybrid**；独立可切换 `SVGF / ReLAX / Bilateral` 降噪器及 `TAA`（`DLSS-SR / DLRR` 当前为 `[Fallback Stub，未链接真实 NGX SDK，当前自动回退至 TAA/SVGF，真实现见 docs/开发计划/04-开发计划.md M22-1]`）
+- **跨平台游戏导出与打包（M18）**：**Windows `.exe` 独立发布包**已验收（脱离源码与 Vulkan SDK 直接运行）；Android 导出当前 `[仅 Gradle/NDK 工程模板，未实现 APK 编译，真实现见 docs/开发计划/04-开发计划.md M22-2]`；Web 导出当前 `[静态网格 WebGPU 预览页导出，非引擎 WASM 运行时，真实现见 docs/开发计划/04-开发计划.md M22-4]`。提供编辑器 `文件 → 导出游戏...` 弹窗与无头 CLI
 - **大气云与 GPU 粒子（M6-1）**：Rayleigh/Mie 物理大气散射 + 24 步 FBM 体积云光线步进与轻度空气透视雾；Compute Shader 驱动持久化 GPU 粒子（浮尘/火烬）+ 软粒子加法混合公告牌
 - **双模式与全面中文化**：`UnicornEngine Editor`（ImGui Docking + Windows Per-Monitor V2 高分屏原生缩放 + 中英切换）与独立 `UnicornGame` 模式
 - **Falcor 风格可视化特效图**：固定 11 阶段拓扑 + 右键热切换实现/空实现置灰直通 + `Ctrl + 鼠标悬停` 资源/显存详情浮窗 + 输出引脚点击预览
@@ -105,7 +105,7 @@ scripts\StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi 
 ## 文档
 
 - [模块交互式架构设计网页](docs/架构设计/index.html)（共 18 页离线可交互 HTML：覆盖全部核心、13 阶段渲染模块与剖析/导出/质量门禁体系）
-- [开发计划 M1~M6](docs/01-开发计划.md) · [开发计划 M7~M12](docs/02-开发计划.md) · [开发计划 M13~M18](docs/03-开发计划.md) · [开发计划 M19~M24（质量整改、独立纯光追管线与 Linux 支持）](docs/04-开发计划.md)
+- [开发计划 M1~M6](docs/开发计划/01-开发计划.md) · [开发计划 M7~M12](docs/开发计划/02-开发计划.md) · [开发计划 M13~M18](docs/开发计划/03-开发计划.md) · [开发计划 M19~M24（质量整改、独立纯光追管线与 Linux 支持）](docs/开发计划/04-开发计划.md) · [开发计划 M25~M28（深度审计整改与物理光传输对齐）](docs/开发计划/05-开发计划.md)
 
 ## 当前进度
 
