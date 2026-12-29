@@ -7,7 +7,7 @@ class FAssetArchive
 {
 public:
     static constexpr uint32 Magic = 0x54534155; // 'UAST'
-    static constexpr uint32 Version = 8;
+    static constexpr uint32 Version = 9;
 
     static uint64 ComputeSourceModelHash(const FString& SourceModelPath, FSceneImportProgress* Progress = nullptr);
     static uint64 ComputeImportOptionsHash(const FAssetImportOptions& Options);

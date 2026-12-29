@@ -122,6 +122,8 @@ public:
     float GetExposure() const { return ToneMapPass.Exposure; }
     void SetGIIntensity(float InIntensity) { GIIntensity = std::clamp(InIntensity, 0.0f, 3.0f); }
     float GetGIIntensity() const { return GIIntensity; }
+    void SetGIMaxBounces(uint32 InBounces) { GIMaxBounces = std::clamp(InBounces, 1u, 8u); }
+    uint32 GetGIMaxBounces() const { return GIMaxBounces; }
     void ResetHistoryResources();
 
     void BuildFrame(
@@ -183,6 +185,7 @@ public:
     FPinInspectPass PinInspectPass;
 
     float GIIntensity = 1.0f;
+    uint32 GIMaxBounces = 4;
 
 private:
     void RegisterAllStages();

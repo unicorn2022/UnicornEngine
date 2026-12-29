@@ -27,6 +27,74 @@ struct FLightingCompositePC
 [[vk::push_constant]]
 ConstantBuffer<FLightingCompositePC> PC;
 
+float4 SampleHalfResBilateral(
+    Texture2D HalfTex,
+    Texture2D DepthTex,
+    Texture2D GBBTex,
+    SamplerState NearSamp,
+    SamplerState LinSamp,
+    float2 UV,
+    float FullDepth,
+    float3 FullN,
+    uint FullW,
+    uint FullH)
+{
+    uint TexW = 0, TexH = 0;
+    HalfTex.GetDimensions(TexW, TexH);
+    if (TexW == 0u || TexH == 0u || (TexW >= FullW && TexH >= FullH))
+    {
+        return HalfTex.SampleLevel(LinSamp, UV, 0);
+    }
+
+    float2 HalfSize = float2(float(TexW), float(TexH));
+    float2 FPos = UV * HalfSize - 0.5;
+    int2 Base = int2(floor(FPos));
+    float2 F = frac(FPos);
+    int2 MaxCoord = int2(int(TexW) - 1, int(TexH) - 1);
+
+    float FullInvZ = 1.0 / max(FullDepth, 1e-6);
+
+    float4 Sum = float4(0.0, 0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
+    float4 BestVal = float4(0.0, 0.0, 0.0, 0.0);
+    float BestScore = -1.0;
+
+    [unroll]
+    for (int dy = 0; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = 0; dx <= 1; ++dx)
+        {
+            int2 P = clamp(Base + int2(dx, dy), int2(0, 0), MaxCoord);
+            float2 TapUV = (float2(P) + 0.5) / HalfSize;
+            float TapDepth = DepthTex.SampleLevel(NearSamp, TapUV, 0).r;
+            float3 TapN = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, TapUV, 0).xy);
+            float4 TapVal = HalfTex.Load(int3(P, 0));
+
+            float TapInvZ = 1.0 / max(TapDepth, 1e-6);
+            float RelDepth = abs(TapInvZ - FullInvZ) / max(FullInvZ, 1e-4);
+            float NormDot = dot(TapN, FullN);
+            float Score = exp(-RelDepth * 35.0) * pow(max(NormDot, 0.0), 32.0);
+
+            if (Score > BestScore)
+            {
+                BestScore = Score;
+                BestVal = TapVal;
+            }
+
+            if (TapDepth > 1e-6 && RelDepth < 0.04 && NormDot > 0.75)
+            {
+                float BilinW = (dx == 0 ? (1.0 - F.x) : F.x) * (dy == 0 ? (1.0 - F.y) : F.y);
+                float W = BilinW * Score;
+                Sum += TapVal * W;
+                WeightSum += W;
+            }
+        }
+    }
+
+    return (WeightSum > 1e-5) ? (Sum / WeightSum) : BestVal;
+}
+
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -41,7 +109,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
     float4 DirectHDR = BindlessTextures[NonUniformResourceIndex(PC.DirectHDRIdx)].Load(int3(DTid.xy, 0));
-    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(NearSamp, UV, 0).r;
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
+    float Depth = DepthTex.SampleLevel(NearSamp, UV, 0).r;
 
     if (Depth <= 1e-6 || PC.BlendMode == 0u)
     {
@@ -49,8 +118,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
+    Texture2D GBBTex = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)];
     float4 GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferAIdx)].SampleLevel(NearSamp, UV, 0);
-    float4 GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].SampleLevel(NearSamp, UV, 0);
+    float4 GBB = GBBTex.SampleLevel(NearSamp, UV, 0);
     float4 GBC = BindlessTextures[NonUniformResourceIndex(PC.GBufferCIdx)].SampleLevel(NearSamp, UV, 0);
 
     float3 BaseColor = GBA.rgb;
@@ -64,7 +134,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     if (PC.BlendMode == 1u && PC.bHasSSGI != 0u) // SSGI-Only
     {
-        float4 SSGI = BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)].SampleLevel(LinSamp, UV, 0);
+        Texture2D SSGITex = BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)];
+        float4 SSGI = SampleHalfResBilateral(SSGITex, DepthTex, GBBTex, NearSamp, LinSamp, UV, Depth, N, PC.ViewportWidth, PC.ViewportHeight);
         IndirectIrr = lerp(SkyFallback, SSGI.rgb, saturate(SSGI.a * 0.85));
     }
     else if (PC.BlendMode == 2u && PC.bHasDDGI != 0u) // DDGI-Only
@@ -78,13 +149,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             ? BindlessTextures[NonUniformResourceIndex(PC.DDGIIIdx)].SampleLevel(LinSamp, UV, 0).rgb
             : SkyFallback;
         float4 SSGI = (PC.bHasSSGI != 0u)
-            ? BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)].SampleLevel(LinSamp, UV, 0)
+            ? SampleHalfResBilateral(BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)], DepthTex, GBBTex, NearSamp, LinSamp, UV, Depth, N, PC.ViewportWidth, PC.ViewportHeight)
             : float4(0.0, 0.0, 0.0, 0.0);
         IndirectIrr = lerp(BaseDDGI, SSGI.rgb, saturate(SSGI.a * 0.85));
     }
-    else if (PC.BlendMode == 4u && PC.bHasSSGI != 0u) // Screen-Space ReSTIR GI (no blue sky leak)
+    else if (PC.BlendMode == 4u && PC.bHasSSGI != 0u) // Screen-Space / Hardware ReSTIR GI (no blue sky leak)
     {
-        IndirectIrr = BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)].SampleLevel(LinSamp, UV, 0).rgb;
+        Texture2D SSGITex = BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)];
+        IndirectIrr = SampleHalfResBilateral(SSGITex, DepthTex, GBBTex, NearSamp, LinSamp, UV, Depth, N, PC.ViewportWidth, PC.ViewportHeight).rgb;
     }
 
     float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity;

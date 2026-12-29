@@ -238,7 +238,7 @@ struct FDDGIVolumeUniformGPU
     UNICORN_UINT VoxelGridDimY;
     UNICORN_UINT VoxelGridDimZ;
     UNICORN_UINT bHasVoxelGrid;
-    UNICORN_UINT Pad0;
+    UNICORN_UINT MaxBounces;
 };
 
 // ----------------------------------------------------------------------------
@@ -318,7 +318,7 @@ struct FReSTIRViewUniformGPU
     UNICORN_UINT GPUSceneRTInstInfoBufIdx; // 320..323
     UNICORN_UINT EmissiveTriBufIdx;        // 324..327
     UNICORN_UINT EmissiveTriCount;         // 328..331
-    UNICORN_UINT Pad2;                     // 332..335
+    UNICORN_UINT MaxBounces;               // 332..335
 };
 
 // 64 bytes world-space emissive triangle for explicit NEE / ReSTIR light sampling
@@ -405,7 +405,7 @@ struct FDenoiseViewUniformGPU
     UNICORN_UINT HalfW;
     UNICORN_UINT HalfH;
     float NearZ;
-    UNICORN_UINT Pad0;
+    UNICORN_UINT MaxBounces;
 };
 
 // 80 bytes deferred decal view uniform

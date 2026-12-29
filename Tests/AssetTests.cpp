@@ -297,6 +297,59 @@ int main()
         }
     }
 
+    // 9. Test built-in zero-dependency DDS decoder (offline synthetic DXT1 + real ZeroDay DXT1/DXT5/ATI2 if present)
+    {
+        // Offline 4x4 DXT1 block test (solid bright red: C0=0xF800, C1=0x0000, bits=0)
+        const FString TmpDds = FPaths::CacheDir() + "/Assets/TestSyntheticDXT1.dds";
+        std::filesystem::create_directories(std::filesystem::path(TmpDds).parent_path());
+        uint8 DdsBuf[136]{};
+        std::memcpy(DdsBuf, "DDS ", 4);
+        auto WriteU32 = [&](size_t Off, uint32 V) { std::memcpy(DdsBuf + Off, &V, 4); };
+        WriteU32(4, 124);       // dwSize
+        WriteU32(8, 0x1007);    // DDSD_CAPS|HEIGHT|WIDTH|PIXELFORMAT
+        WriteU32(12, 4);        // height
+        WriteU32(16, 4);        // width
+        WriteU32(76, 32);       // pf.dwSize
+        WriteU32(80, 0x4);      // DDPF_FOURCC
+        std::memcpy(DdsBuf + 84, "DXT1", 4);
+        WriteU32(108, 0x1000);  // DDSCAPS_TEXTURE
+        DdsBuf[128] = 0x00; DdsBuf[129] = 0xF8; // C0 = 0xF800 (red)
+        DdsBuf[130] = 0x00; DdsBuf[131] = 0x00; // C1 = 0x0000 (black)
+        {
+            std::ofstream Out(TmpDds, std::ios::binary | std::ios::trunc);
+            Out.write(reinterpret_cast<const char*>(DdsBuf), sizeof(DdsBuf));
+        }
+        auto Dxt1Tex = FTextureImporter::LoadTextureRGBA8(TmpDds, true);
+        check(Dxt1Tex != nullptr && Dxt1Tex->Width == 4 && Dxt1Tex->Height == 4);
+        check(Dxt1Tex->PixelsRGBA8[0] == 255 && Dxt1Tex->PixelsRGBA8[1] == 0 && Dxt1Tex->PixelsRGBA8[2] == 0 && Dxt1Tex->PixelsRGBA8[3] == 255);
+        std::filesystem::remove(TmpDds);
+
+        const FString ZDDir = FPaths::ScenesDir() + "/ZeroDay/Assets/MEASURE_SEVEN/tex";
+        if (std::filesystem::exists(ZDDir))
+        {
+            const FString BaseColPath = ZDDir + "/DOORS_BaseColor.dds";
+            if (std::filesystem::exists(BaseColPath))
+            {
+                auto Tex = FTextureImporter::LoadTextureRGBA8(BaseColPath, true);
+                check(Tex != nullptr && Tex->Width > 0 && Tex->Height > 0);
+                uint64 Sum = 0;
+                for (size_t i = 0; i < Tex->PixelsRGBA8.size(); i += 4)
+                    Sum += Tex->PixelsRGBA8[i] + Tex->PixelsRGBA8[i + 1] + Tex->PixelsRGBA8[i + 2];
+                check(Sum > 0 && Sum < static_cast<uint64>(Tex->Width) * Tex->Height * 3ull * 255ull);
+            }
+            const FString NormPath = ZDDir + "/BASE ROOM_Normal.dds";
+            if (std::filesystem::exists(NormPath))
+            {
+                auto NTex = FTextureImporter::LoadTextureRGBA8(NormPath, false);
+                check(NTex != nullptr && NTex->Width > 0 && NTex->Height > 0);
+                uint64 SumB = 0;
+                for (size_t i = 0; i < NTex->PixelsRGBA8.size(); i += 4) SumB += NTex->PixelsRGBA8[i + 2];
+                check(SumB / (static_cast<uint64>(NTex->Width) * NTex->Height) > 128);
+            }
+        }
+        UNICORN_LOG(LogAssetCore, Display, "[PASS] 内置 DDS 解码器测试 (DXT1/ATI2)");
+    }
+
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");
     return 0;
 }

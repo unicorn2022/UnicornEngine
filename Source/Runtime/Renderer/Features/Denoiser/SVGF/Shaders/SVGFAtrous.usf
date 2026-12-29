@@ -49,8 +49,16 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float4 CenterMom = MomTex.Load(int3(Center, 0));
     float Var = max(CenterMom.y - CenterMom.x * CenterMom.x, 0.0);
-    float PhiLum = max(sqrt(Var) * 4.0, 0.15);
+    float PhiLum = max(sqrt(Var) * 2.5, 0.08);
     float CenterLum = Luminance(CenterRad.rgb);
+
+    // Edge-safe local depth gradient (minimum of left/right and up/down finite differences)
+    float Zl = DNTex.Load(int3(max(Center.x - 1, 0), Center.y, 0)).x;
+    float Zr = DNTex.Load(int3(min(Center.x + 1, int(HalfW) - 1), Center.y, 0)).x;
+    float Zu = DNTex.Load(int3(Center.x, max(Center.y - 1, 0), 0)).x;
+    float Zd = DNTex.Load(int3(Center.x, min(Center.y + 1, int(HalfH) - 1), 0)).x;
+    float DzX = min(abs(Zr - CenterDN.x), abs(CenterDN.x - Zl));
+    float DzY = min(abs(Zd - CenterDN.x), abs(CenterDN.x - Zu));
 
     static const float Kernel[3] = { 1.0, 0.6667, 0.25 };
     int Step = int(PC.StepSize);
@@ -67,8 +75,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float4 SDN  = DNTex.Load(int3(Coord, 0));
             if (SDN.x <= 1e-4) continue;
 
-            float WDepth = exp(-abs(SDN.x - CenterDN.x) / max(CenterDN.x * 0.08, 4.0));
-            float WNorm  = pow(max(dot(SDN.yzw, CenterDN.yzw), 0.0), 32.0);
+            float ExpectedDz = DzX * abs(float(dx * Step)) + DzY * abs(float(dy * Step));
+            float SigmaZ = max(ExpectedDz * 1.5 + 1.0, CenterDN.x * 0.012);
+            float WDepth = exp(-abs(SDN.x - CenterDN.x) / SigmaZ);
+            float NormDot = dot(SDN.yzw, CenterDN.yzw);
+            float WNorm  = (NormDot > 0.85) ? pow(NormDot, 128.0) : 0.0;
             float WLum   = exp(-abs(Luminance(SRad.rgb) - CenterLum) / PhiLum);
             float WKern  = Kernel[abs(dx)] * Kernel[abs(dy)];
             float W = WKern * WDepth * WNorm * WLum;

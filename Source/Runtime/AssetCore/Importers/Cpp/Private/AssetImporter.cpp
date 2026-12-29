@@ -88,6 +88,379 @@ namespace
         FString Detail;
     };
 
+    FString NormalizePathSlashes(FString P)
+    {
+        std::replace(P.begin(), P.end(), '\\', '/');
+        return P;
+    }
+
+    FString ResolveTextureFallbackPath(const std::filesystem::path& BaseDir, const FString& RawIn)
+    {
+        const FString Raw = NormalizePathSlashes(RawIn);
+        std::error_code Ec;
+        const std::filesystem::path Direct = BaseDir / Raw;
+        if (std::filesystem::exists(Direct, Ec))
+        {
+            return Direct.generic_string();
+        }
+        const std::filesystem::path FileName = std::filesystem::path(Raw).filename();
+        if (!FileName.empty())
+        {
+            const std::filesystem::path Candidates[] = {
+                BaseDir / FileName,
+                BaseDir / "tex" / FileName,
+                BaseDir / "textures" / FileName,
+                BaseDir / "Textures" / FileName
+            };
+            for (const auto& Cand : Candidates)
+            {
+                if (std::filesystem::exists(Cand, Ec))
+                {
+                    return Cand.generic_string();
+                }
+            }
+        }
+        return Direct.generic_string();
+    }
+
+    bool EndsWithCaseInsensitive(FStringView Str, FStringView Suffix)
+    {
+        if (Str.size() < Suffix.size()) return false;
+        const size_t Off = Str.size() - Suffix.size();
+        for (size_t i = 0; i < Suffix.size(); ++i)
+        {
+            if (std::tolower(static_cast<unsigned char>(Str[Off + i])) !=
+                std::tolower(static_cast<unsigned char>(Suffix[i])))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    constexpr uint32 MakeFourCC(char A, char B, char C, char D)
+    {
+        return static_cast<uint32>(static_cast<uint8>(A)) |
+               (static_cast<uint32>(static_cast<uint8>(B)) << 8) |
+               (static_cast<uint32>(static_cast<uint8>(C)) << 16) |
+               (static_cast<uint32>(static_cast<uint8>(D)) << 24);
+    }
+
+    inline uint32 ReadU32LE(const uint8* P)
+    {
+        return static_cast<uint32>(P[0]) |
+               (static_cast<uint32>(P[1]) << 8) |
+               (static_cast<uint32>(P[2]) << 16) |
+               (static_cast<uint32>(P[3]) << 24);
+    }
+
+    inline uint16 ReadU16LE(const uint8* P)
+    {
+        return static_cast<uint16>(P[0]) | (static_cast<uint16>(P[1]) << 8);
+    }
+
+    inline void UnpackRGB565(uint16 C, uint8& R, uint8& G, uint8& B)
+    {
+        const uint32 R5 = (C >> 11) & 0x1Fu;
+        const uint32 G6 = (C >> 5) & 0x3Fu;
+        const uint32 B5 = C & 0x1Fu;
+        R = static_cast<uint8>((R5 << 3) | (R5 >> 2));
+        G = static_cast<uint8>((G6 << 2) | (G6 >> 4));
+        B = static_cast<uint8>((B5 << 3) | (B5 >> 2));
+    }
+
+    inline void DecodeBC1ColorBlock(const uint8* Block, uint8 OutRGB[16][4], bool bDXT1Alpha)
+    {
+        const uint16 C0 = ReadU16LE(Block + 0);
+        const uint16 C1 = ReadU16LE(Block + 2);
+        const uint32 Bits = ReadU32LE(Block + 4);
+
+        uint8 Palette[4][4]{};
+        UnpackRGB565(C0, Palette[0][0], Palette[0][1], Palette[0][2]); Palette[0][3] = 255;
+        UnpackRGB565(C1, Palette[1][0], Palette[1][1], Palette[1][2]); Palette[1][3] = 255;
+
+        if (!bDXT1Alpha || C0 > C1)
+        {
+            Palette[2][0] = static_cast<uint8>((2u * Palette[0][0] + Palette[1][0] + 1u) / 3u);
+            Palette[2][1] = static_cast<uint8>((2u * Palette[0][1] + Palette[1][1] + 1u) / 3u);
+            Palette[2][2] = static_cast<uint8>((2u * Palette[0][2] + Palette[1][2] + 1u) / 3u);
+            Palette[2][3] = 255;
+            Palette[3][0] = static_cast<uint8>((Palette[0][0] + 2u * Palette[1][0] + 1u) / 3u);
+            Palette[3][1] = static_cast<uint8>((Palette[0][1] + 2u * Palette[1][1] + 1u) / 3u);
+            Palette[3][2] = static_cast<uint8>((Palette[0][2] + 2u * Palette[1][2] + 1u) / 3u);
+            Palette[3][3] = 255;
+        }
+        else
+        {
+            Palette[2][0] = static_cast<uint8>((Palette[0][0] + Palette[1][0]) >> 1);
+            Palette[2][1] = static_cast<uint8>((Palette[0][1] + Palette[1][1]) >> 1);
+            Palette[2][2] = static_cast<uint8>((Palette[0][2] + Palette[1][2]) >> 1);
+            Palette[2][3] = 255;
+            Palette[3][0] = 0;
+            Palette[3][1] = 0;
+            Palette[3][2] = 0;
+            Palette[3][3] = 0;
+        }
+
+        for (int i = 0; i < 16; ++i)
+        {
+            const uint32 Idx = (Bits >> (i * 2)) & 0x3u;
+            OutRGB[i][0] = Palette[Idx][0];
+            OutRGB[i][1] = Palette[Idx][1];
+            OutRGB[i][2] = Palette[Idx][2];
+            OutRGB[i][3] = Palette[Idx][3];
+        }
+    }
+
+    inline void DecodeBC4AlphaBlock(const uint8* Block, uint8 OutVals[16])
+    {
+        const uint8 A0 = Block[0];
+        const uint8 A1 = Block[1];
+        uint8 Palette[8]{};
+        Palette[0] = A0;
+        Palette[1] = A1;
+        if (A0 > A1)
+        {
+            for (int i = 1; i <= 6; ++i)
+            {
+                Palette[i + 1] = static_cast<uint8>(((7 - i) * A0 + i * A1 + 3) / 7);
+            }
+        }
+        else
+        {
+            for (int i = 1; i <= 4; ++i)
+            {
+                Palette[i + 1] = static_cast<uint8>(((5 - i) * A0 + i * A1 + 2) / 5);
+            }
+            Palette[6] = 0;
+            Palette[7] = 255;
+        }
+
+        uint64 Bits = 0;
+        for (int i = 0; i < 6; ++i)
+        {
+            Bits |= static_cast<uint64>(Block[2 + i]) << (i * 8);
+        }
+        for (int i = 0; i < 16; ++i)
+        {
+            OutVals[i] = Palette[(Bits >> (i * 3)) & 0x7u];
+        }
+    }
+
+    bool DecodeDDSRGBA8(const FString& FilePath, uint32& OutWidth, uint32& OutHeight, TArray<uint8>& OutRGBA)
+    {
+        std::ifstream In(FilePath, std::ios::binary | std::ios::ate);
+        if (!In.is_open()) return false;
+        const std::streamsize FileSize = In.tellg();
+        if (FileSize < 128) return false;
+        In.seekg(0, std::ios::beg);
+
+        uint8 Header[128]{};
+        if (!In.read(reinterpret_cast<char*>(Header), 128)) return false;
+        if (std::memcmp(Header, "DDS ", 4) != 0) return false;
+        if (ReadU32LE(Header + 4) != 124u) return false;
+
+        const uint32 Height = ReadU32LE(Header + 12);
+        const uint32 Width  = ReadU32LE(Header + 16);
+        if (Width == 0 || Height == 0 || Width > 16384 || Height > 16384) return false;
+
+        const uint32 PfFlags  = ReadU32LE(Header + 80);
+        const uint32 FourCC   = ReadU32LE(Header + 84);
+        const uint32 RgbBits  = ReadU32LE(Header + 88);
+        const uint32 RMask    = ReadU32LE(Header + 92);
+        const uint32 BMask    = ReadU32LE(Header + 100);
+
+        enum class EDDSType : uint8 { Unknown = 0, BC1, BC2, BC3, BC4, BC5, RGBA32, BGRA32, RGB24, BGR24 };
+        EDDSType Type = EDDSType::Unknown;
+        std::streamoff DataOffset = 128;
+
+        if ((PfFlags & 0x4u) != 0u) // DDPF_FOURCC
+        {
+            if (FourCC == MakeFourCC('D', 'X', 'T', '1')) Type = EDDSType::BC1;
+            else if (FourCC == MakeFourCC('D', 'X', 'T', '3')) Type = EDDSType::BC2;
+            else if (FourCC == MakeFourCC('D', 'X', 'T', '5')) Type = EDDSType::BC3;
+            else if (FourCC == MakeFourCC('A', 'T', 'I', '1') || FourCC == MakeFourCC('B', 'C', '4', 'U')) Type = EDDSType::BC4;
+            else if (FourCC == MakeFourCC('A', 'T', 'I', '2') || FourCC == MakeFourCC('B', 'C', '5', 'U')) Type = EDDSType::BC5;
+            else if (FourCC == MakeFourCC('D', 'X', '1', '0'))
+            {
+                if (FileSize < 148) return false;
+                uint8 Dx10[20]{};
+                if (!In.read(reinterpret_cast<char*>(Dx10), 20)) return false;
+                DataOffset = 148;
+                const uint32 Dxgi = ReadU32LE(Dx10);
+                if (Dxgi == 71u || Dxgi == 72u) Type = EDDSType::BC1;
+                else if (Dxgi == 74u || Dxgi == 75u) Type = EDDSType::BC2;
+                else if (Dxgi == 77u || Dxgi == 78u) Type = EDDSType::BC3;
+                else if (Dxgi == 80u) Type = EDDSType::BC4;
+                else if (Dxgi == 83u) Type = EDDSType::BC5;
+                else if (Dxgi == 28u || Dxgi == 29u) Type = EDDSType::RGBA32;
+                else if (Dxgi == 87u || Dxgi == 91u) Type = EDDSType::BGRA32;
+            }
+        }
+        else if ((PfFlags & 0x40u) != 0u) // DDPF_RGB
+        {
+            const bool bBGR = (BMask == 0x000000FFu && RMask == 0x00FF0000u);
+            if (RgbBits == 32u) Type = bBGR ? EDDSType::BGRA32 : EDDSType::RGBA32;
+            else if (RgbBits == 24u) Type = bBGR ? EDDSType::BGR24 : EDDSType::RGB24;
+        }
+
+        if (Type == EDDSType::Unknown) return false;
+
+        const uint32 BlocksX = (Width + 3u) / 4u;
+        const uint32 BlocksY = (Height + 3u) / 4u;
+        size_t Mip0Bytes = 0;
+        switch (Type)
+        {
+        case EDDSType::BC1:
+        case EDDSType::BC4:    Mip0Bytes = static_cast<size_t>(BlocksX) * BlocksY * 8u; break;
+        case EDDSType::BC2:
+        case EDDSType::BC3:
+        case EDDSType::BC5:    Mip0Bytes = static_cast<size_t>(BlocksX) * BlocksY * 16u; break;
+        case EDDSType::RGBA32:
+        case EDDSType::BGRA32: Mip0Bytes = static_cast<size_t>(Width) * Height * 4u; break;
+        case EDDSType::RGB24:
+        case EDDSType::BGR24:  Mip0Bytes = static_cast<size_t>(Width) * Height * 3u; break;
+        default: return false;
+        }
+
+        if (DataOffset + static_cast<std::streamoff>(Mip0Bytes) > FileSize) return false;
+        TArray<uint8> Src(Mip0Bytes);
+        if (!In.read(reinterpret_cast<char*>(Src.data()), static_cast<std::streamsize>(Mip0Bytes))) return false;
+
+        OutWidth = Width;
+        OutHeight = Height;
+        OutRGBA.assign(static_cast<size_t>(Width) * Height * 4u, 255u);
+
+        auto WriteBlock = [&](uint32 bx, uint32 by, const uint8 Pixels[16][4])
+        {
+            const uint32 BaseX = bx * 4u;
+            const uint32 BaseY = by * 4u;
+            for (uint32 py = 0; py < 4u; ++py)
+            {
+                const uint32 Y = BaseY + py;
+                if (Y >= Height) continue;
+                for (uint32 px = 0; px < 4u; ++px)
+                {
+                    const uint32 X = BaseX + px;
+                    if (X >= Width) continue;
+                    const size_t DstOff = (static_cast<size_t>(Y) * Width + X) * 4u;
+                    const uint32 SrcI = py * 4u + px;
+                    OutRGBA[DstOff + 0] = Pixels[SrcI][0];
+                    OutRGBA[DstOff + 1] = Pixels[SrcI][1];
+                    OutRGBA[DstOff + 2] = Pixels[SrcI][2];
+                    OutRGBA[DstOff + 3] = Pixels[SrcI][3];
+                }
+            }
+        };
+
+        if (Type == EDDSType::BC1)
+        {
+            for (uint32 by = 0; by < BlocksY; ++by)
+            {
+                for (uint32 bx = 0; bx < BlocksX; ++bx)
+                {
+                    uint8 Pixels[16][4];
+                    DecodeBC1ColorBlock(Src.data() + (static_cast<size_t>(by) * BlocksX + bx) * 8u, Pixels, true);
+                    WriteBlock(bx, by, Pixels);
+                }
+            }
+        }
+        else if (Type == EDDSType::BC2)
+        {
+            for (uint32 by = 0; by < BlocksY; ++by)
+            {
+                for (uint32 bx = 0; bx < BlocksX; ++bx)
+                {
+                    const uint8* Blk = Src.data() + (static_cast<size_t>(by) * BlocksX + bx) * 16u;
+                    uint8 Pixels[16][4];
+                    DecodeBC1ColorBlock(Blk + 8, Pixels, false);
+                    for (int i = 0; i < 16; ++i)
+                    {
+                        const uint8 Byte = Blk[i >> 1];
+                        const uint8 A4 = (i & 1) ? (Byte >> 4) : (Byte & 0xFu);
+                        Pixels[i][3] = static_cast<uint8>(A4 * 17u);
+                    }
+                    WriteBlock(bx, by, Pixels);
+                }
+            }
+        }
+        else if (Type == EDDSType::BC3)
+        {
+            for (uint32 by = 0; by < BlocksY; ++by)
+            {
+                for (uint32 bx = 0; bx < BlocksX; ++bx)
+                {
+                    const uint8* Blk = Src.data() + (static_cast<size_t>(by) * BlocksX + bx) * 16u;
+                    uint8 Alphas[16];
+                    uint8 Pixels[16][4];
+                    DecodeBC4AlphaBlock(Blk, Alphas);
+                    DecodeBC1ColorBlock(Blk + 8, Pixels, false);
+                    for (int i = 0; i < 16; ++i) Pixels[i][3] = Alphas[i];
+                    WriteBlock(bx, by, Pixels);
+                }
+            }
+        }
+        else if (Type == EDDSType::BC4)
+        {
+            for (uint32 by = 0; by < BlocksY; ++by)
+            {
+                for (uint32 bx = 0; bx < BlocksX; ++bx)
+                {
+                    uint8 Vals[16];
+                    DecodeBC4AlphaBlock(Src.data() + (static_cast<size_t>(by) * BlocksX + bx) * 8u, Vals);
+                    uint8 Pixels[16][4];
+                    for (int i = 0; i < 16; ++i)
+                    {
+                        Pixels[i][0] = Pixels[i][1] = Pixels[i][2] = Vals[i];
+                        Pixels[i][3] = 255;
+                    }
+                    WriteBlock(bx, by, Pixels);
+                }
+            }
+        }
+        else if (Type == EDDSType::BC5)
+        {
+            for (uint32 by = 0; by < BlocksY; ++by)
+            {
+                for (uint32 bx = 0; bx < BlocksX; ++bx)
+                {
+                    const uint8* Blk = Src.data() + (static_cast<size_t>(by) * BlocksX + bx) * 16u;
+                    uint8 Xs[16], Ys[16];
+                    DecodeBC4AlphaBlock(Blk, Xs);
+                    DecodeBC4AlphaBlock(Blk + 8, Ys);
+                    uint8 Pixels[16][4];
+                    for (int i = 0; i < 16; ++i)
+                    {
+                        const float Nx = (static_cast<float>(Xs[i]) / 255.0f) * 2.0f - 1.0f;
+                        const float Ny = (static_cast<float>(Ys[i]) / 255.0f) * 2.0f - 1.0f;
+                        const float Nz = std::sqrt(std::max(0.0f, 1.0f - Nx * Nx - Ny * Ny));
+                        Pixels[i][0] = Xs[i];
+                        Pixels[i][1] = Ys[i];
+                        Pixels[i][2] = static_cast<uint8>(std::clamp((Nz * 0.5f + 0.5f) * 255.0f, 0.0f, 255.0f));
+                        Pixels[i][3] = 255;
+                    }
+                    WriteBlock(bx, by, Pixels);
+                }
+            }
+        }
+        else
+        {
+            const size_t Count = static_cast<size_t>(Width) * Height;
+            const bool bBGR = (Type == EDDSType::BGRA32 || Type == EDDSType::BGR24);
+            const bool bHasA = (Type == EDDSType::RGBA32 || Type == EDDSType::BGRA32);
+            const size_t Stride = bHasA ? 4u : 3u;
+            for (size_t i = 0; i < Count; ++i)
+            {
+                const uint8* S = Src.data() + i * Stride;
+                OutRGBA[i * 4 + 0] = bBGR ? S[2] : S[0];
+                OutRGBA[i * 4 + 1] = S[1];
+                OutRGBA[i * 4 + 2] = bBGR ? S[0] : S[2];
+                OutRGBA[i * 4 + 3] = bHasA ? S[3] : 255u;
+            }
+        }
+        return true;
+    }
+
     FString ResolveAssimpTexturePath(
         const aiScene* Scene,
         const aiString& TexPath,
@@ -137,7 +510,7 @@ namespace
             }
         }
 
-        return (BaseDir / Raw).generic_string();
+        return ResolveTextureFallbackPath(BaseDir, Raw);
     }
 
     FString ToLowerExt(FStringView Path)
@@ -602,15 +975,48 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         aiString MRTexPath;
         if ((Mat->GetTexture(AI_MATKEY_GLTF_PBRMETALLICROUGHNESS_METALLICROUGHNESS_TEXTURE, &MRTexPath) == AI_SUCCESS ||
              Mat->GetTexture(aiTextureType_METALNESS, 0, &MRTexPath) == AI_SUCCESS ||
-             Mat->GetTexture(aiTextureType_DIFFUSE_ROUGHNESS, 0, &MRTexPath) == AI_SUCCESS) &&
+             Mat->GetTexture(aiTextureType_DIFFUSE_ROUGHNESS, 0, &MRTexPath) == AI_SUCCESS ||
+             Mat->GetTexture(aiTextureType_SPECULAR, 0, &MRTexPath) == AI_SUCCESS ||
+             Mat->GetTexture(aiTextureType_SHININESS, 0, &MRTexPath) == AI_SUCCESS) &&
             MRTexPath.length > 0)
         {
             MatData.MetallicRoughnessTexturePath = ResolveAssimpTexturePath(Scene, MRTexPath, BaseDir, Mesh->Name);
         }
 
+        aiString NormalTexPath;
+        if ((Mat->GetTexture(aiTextureType_NORMALS, 0, &NormalTexPath) == AI_SUCCESS ||
+             Mat->GetTexture(aiTextureType_HEIGHT, 0, &NormalTexPath) == AI_SUCCESS) &&
+            NormalTexPath.length > 0)
+        {
+            MatData.NormalTexturePath = ResolveAssimpTexturePath(Scene, NormalTexPath, BaseDir, Mesh->Name);
+        }
+
+        // ZeroDay / ORCA convention: sibling *_Specular.dds (R=AO, G=Rough, B=Metal), *_Normal.dds, *_Emissive.dds
+        if (!MatData.AlbedoTexturePath.empty() && EndsWithCaseInsensitive(MatData.AlbedoTexturePath, "_BaseColor.dds"))
+        {
+            std::error_code Ec;
+            const FString Prefix = MatData.AlbedoTexturePath.substr(0, MatData.AlbedoTexturePath.size() - 14);
+            if (MatData.MetallicRoughnessTexturePath.empty())
+            {
+                const FString SpecCand = Prefix + "_Specular.dds";
+                if (std::filesystem::exists(SpecCand, Ec)) MatData.MetallicRoughnessTexturePath = SpecCand;
+            }
+            if (MatData.NormalTexturePath.empty())
+            {
+                const FString NormCand = Prefix + "_Normal.dds";
+                if (std::filesystem::exists(NormCand, Ec)) MatData.NormalTexturePath = NormCand;
+            }
+        }
+
         const bool bIsGltf = (Ext == ".gltf" || Ext == ".glb");
+        const bool bIsOrcaSpecMR = !MatData.MetallicRoughnessTexturePath.empty() &&
+            EndsWithCaseInsensitive(MatData.MetallicRoughnessTexturePath, "_Specular.dds");
         float Metallic = 0.0f;
-        if (Mat->Get(AI_MATKEY_METALLIC_FACTOR, Metallic) == AI_SUCCESS)
+        if (bIsOrcaSpecMR)
+        {
+            MatData.Metallic = 1.0f;
+        }
+        else if (Mat->Get(AI_MATKEY_METALLIC_FACTOR, Metallic) == AI_SUCCESS)
         {
             MatData.Metallic = (bIsGltf && MatData.MetallicRoughnessTexturePath.empty() && Metallic > 0.99f)
                 ? 0.0f : std::clamp(Metallic, 0.0f, 1.0f);
@@ -621,7 +1027,11 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         }
 
         float Roughness = 0.55f;
-        if (Mat->Get(AI_MATKEY_ROUGHNESS_FACTOR, Roughness) == AI_SUCCESS)
+        if (bIsOrcaSpecMR)
+        {
+            MatData.Roughness = 1.0f;
+        }
+        else if (Mat->Get(AI_MATKEY_ROUGHNESS_FACTOR, Roughness) == AI_SUCCESS)
         {
             MatData.Roughness = std::clamp(Roughness, 0.05f, 1.0f);
         }
@@ -655,6 +1065,22 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
                 MatData.EmissiveColor[0] = 1.0f;
                 MatData.EmissiveColor[1] = 1.0f;
                 MatData.EmissiveColor[2] = 1.0f;
+            }
+        }
+        else if (!MatData.AlbedoTexturePath.empty() && EndsWithCaseInsensitive(MatData.AlbedoTexturePath, "_BaseColor.dds"))
+        {
+            std::error_code Ec;
+            const FString EmCand = MatData.AlbedoTexturePath.substr(0, MatData.AlbedoTexturePath.size() - 14) + "_Emissive.dds";
+            if (std::filesystem::exists(EmCand, Ec))
+            {
+                MatData.EmissiveTexturePath = EmCand;
+                const float MaxEm = std::max({ MatData.EmissiveColor[0], MatData.EmissiveColor[1], MatData.EmissiveColor[2] });
+                if (MaxEm <= 1e-5f)
+                {
+                    MatData.EmissiveColor[0] = 1.0f;
+                    MatData.EmissiveColor[1] = 1.0f;
+                    MatData.EmissiveColor[2] = 1.0f;
+                }
             }
         }
 
@@ -1063,26 +1489,45 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
 
 TSharedPtr<UTexture2D> FTextureImporter::LoadTextureRGBA8(const FString& FilePath, bool bSRGB)
 {
-    int W = 0, H = 0, Comp = 0;
-    stbi_uc* Data = stbi_load(FilePath.c_str(), &W, &H, &Comp, STBI_rgb_alpha);
-    if (!Data || W <= 0 || H <= 0)
+    FString ResolvedPath = NormalizePathSlashes(FilePath);
+    std::error_code Ec;
+    if (!std::filesystem::exists(ResolvedPath, Ec))
     {
-        UNICORN_LOG(LogAssetCore, Warning, "stb_image 加载纹理失败: %s", FilePath.c_str());
-        return nullptr;
+        const std::filesystem::path P(ResolvedPath);
+        ResolvedPath = ResolveTextureFallbackPath(P.parent_path(), P.filename().string());
     }
 
     auto Tex = std::make_shared<UTexture2D>();
-    Tex->Width = static_cast<uint32>(W);
-    Tex->Height = static_cast<uint32>(H);
     Tex->bSRGB = bSRGB;
-    const size_t Bytes = static_cast<size_t>(W) * static_cast<size_t>(H) * 4;
-    Tex->PixelsRGBA8.assign(Data, Data + Bytes);
-    stbi_image_free(Data);
+
+    if (ToLowerExt(ResolvedPath) == ".dds")
+    {
+        if (!DecodeDDSRGBA8(ResolvedPath, Tex->Width, Tex->Height, Tex->PixelsRGBA8))
+        {
+            UNICORN_LOG(LogAssetCore, Warning, "DDS 加载解码失败: %s", ResolvedPath.c_str());
+            return nullptr;
+        }
+    }
+    else
+    {
+        int W = 0, H = 0, Comp = 0;
+        stbi_uc* Data = stbi_load(ResolvedPath.c_str(), &W, &H, &Comp, STBI_rgb_alpha);
+        if (!Data || W <= 0 || H <= 0)
+        {
+            UNICORN_LOG(LogAssetCore, Warning, "stb_image 加载纹理失败: %s", ResolvedPath.c_str());
+            return nullptr;
+        }
+        Tex->Width = static_cast<uint32>(W);
+        Tex->Height = static_cast<uint32>(H);
+        const size_t Bytes = static_cast<size_t>(W) * static_cast<size_t>(H) * 4;
+        Tex->PixelsRGBA8.assign(Data, Data + Bytes);
+        stbi_image_free(Data);
+    }
 
     // Detect real cutout/transparency in the alpha channel (both low and high alpha present)
     bool bHasLowAlpha = false;
     bool bHasHighAlpha = false;
-    const size_t PixelCount = static_cast<size_t>(W) * static_cast<size_t>(H);
+    const size_t PixelCount = static_cast<size_t>(Tex->Width) * static_cast<size_t>(Tex->Height);
     for (size_t i = 0; i < PixelCount; ++i)
     {
         const uint8 A = Tex->PixelsRGBA8[i * 4 + 3];

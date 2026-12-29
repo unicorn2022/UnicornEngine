@@ -27,6 +27,7 @@ public:
     float RayRadiusCm = 280.0f;
     float ThicknessCm = 45.0f;
     uint32 RaySteps = 16;
+    uint32 MaxBounces = 4;
 
 private:
     bool EnsureHistoryResources(class FDynamicRHI& RHI, uint32 HalfW, uint32 HalfH);

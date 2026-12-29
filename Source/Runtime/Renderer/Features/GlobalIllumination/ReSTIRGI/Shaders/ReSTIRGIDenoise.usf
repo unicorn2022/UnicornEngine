@@ -131,11 +131,33 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID)
 
         if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
         {
-            float4 PDN = PrevDN.SampleLevel(NearSamp, PrevUV, 0);
-            float DepthDiff = abs(PDN.x - DN.x) / max(DN.x, 10.0);
-            if (PDN.x > 1e-4 && DepthDiff < 0.12 && dot(PDN.yzw, DN.yzw) > 0.85)
+            float2 PrevPos = PrevUV * float2(float(HalfW), float(HalfH)) - 0.5;
+            int2 Base = int2(floor(PrevPos));
+            float2 F = frac(PrevPos);
+            int2 MaxPx = int2(int(HalfW) - 1, int(HalfH) - 1);
+
+            float4 HistSum = float4(0.0, 0.0, 0.0, 0.0);
+            float WSum = 0.0;
+            [unroll]
+            for (int dy = 0; dy <= 1; ++dy)
             {
-                float4 Hist = PrevFinal.SampleLevel(LinSamp, PrevUV, 0);
+                [unroll]
+                for (int dx = 0; dx <= 1; ++dx)
+                {
+                    int2 TapPx = clamp(Base + int2(dx, dy), int2(0, 0), MaxPx);
+                    float4 TapDN = PrevDN.Load(int3(TapPx, 0));
+                    float DepthDiff = abs(TapDN.x - DN.x) / max(DN.x, 10.0);
+                    if (TapDN.x > 1e-4 && DepthDiff < 0.035 && dot(TapDN.yzw, DN.yzw) > 0.90)
+                    {
+                        float W = (dx == 0 ? (1.0 - F.x) : F.x) * (dy == 0 ? (1.0 - F.y) : F.y);
+                        HistSum += PrevFinal.Load(int3(TapPx, 0)) * W;
+                        WSum += W;
+                    }
+                }
+            }
+            if (WSum > 1e-3)
+            {
+                float4 Hist = HistSum / WSum;
                 float Alpha = 0.12;
                 FinalIrr = lerp(Hist.rgb, CurrIrr, Alpha);
                 FinalConf = lerp(Hist.a, ValidConf, Alpha);

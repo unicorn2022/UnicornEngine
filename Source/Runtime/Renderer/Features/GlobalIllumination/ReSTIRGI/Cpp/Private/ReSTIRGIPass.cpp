@@ -365,6 +365,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     ViewData.GPUSceneRTInstInfoBufIdx = (GPUScene && GPUScene->RTInstanceInfoBuffer) ? GPUScene->RTInstanceInfoBuffer->GetBindlessIndex() : UINT32_MAX;
     ViewData.EmissiveTriBufIdx        = (GPUScene && GPUScene->HasEmissiveTriangles()) ? GPUScene->EmissiveTriangleBuffer->GetBindlessIndex() : UINT32_MAX;
     ViewData.EmissiveTriCount         = (GPUScene && GPUScene->HasEmissiveTriangles()) ? GPUScene->GetEmissiveTriangleCount() : 0u;
+    ViewData.MaxBounces               = std::clamp(MaxBounces, 1u, 8u);
 
     FRDGTextureHandle CurrDNH = Builder.RegisterExternalTexture(
         "ReSTIRGI_CurrDN", DepthNormalHistory[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
@@ -481,7 +482,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.CurrDNIdx         = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
         PC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
         PC.NearestSamplerIdx = NearestClampSampler->GetBindlessIndex();
-        PC.SearchRadiusPx    = 16u;
+        PC.SearchRadiusPx    = 12u;
         PC.PassSeed          = 1u;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
@@ -501,7 +502,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.CurrDNIdx         = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
         PC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
         PC.NearestSamplerIdx = NearestClampSampler->GetBindlessIndex();
-        PC.SearchRadiusPx    = 8u;
+        PC.SearchRadiusPx    = 6u;
         PC.PassSeed          = 2u;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);

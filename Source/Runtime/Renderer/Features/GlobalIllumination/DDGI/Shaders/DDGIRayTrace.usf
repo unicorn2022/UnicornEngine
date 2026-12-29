@@ -81,13 +81,14 @@ float3 ShadeSurfaceHit(
     // 3. Multi-bounce feedback sampled at HitPos via 8-Probe Trilinear + Chebyshev
     // Note: IrradianceAtlas already stores cosine-weighted average radiance (E / PI),
     // so do NOT divide by PI again here to avoid double-attenuating bounces.
-    if (Vol.bHasPrevAtlas != 0u)
+    if (Vol.bHasPrevAtlas != 0u && Vol.MaxBounces > 1u)
     {
         Texture2D PrevIrr = BindlessTextures[NonUniformResourceIndex(PC.PrevIrrAtlasIdx)];
         Texture2D PrevVis = BindlessTextures[NonUniformResourceIndex(PC.PrevVisAtlasIdx)];
         SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
         float3 MultiBounce = SampleDDGIIrradianceVolume(Vol, HitPos, HitN, ViewDir, PrevIrr, PrevVis, LinSamp);
-        Radiance += min(Albedo, float3(0.95, 0.95, 0.95)) * MultiBounce;
+        float BounceGain = (Vol.MaxBounces >= 8u) ? 1.0 : (1.0 - pow(0.50, float(Vol.MaxBounces - 1u)));
+        Radiance += min(Albedo, float3(0.95, 0.95, 0.95)) * (MultiBounce * BounceGain);
     }
 
     return Radiance;

@@ -121,6 +121,10 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                         EmIdx = Mesh->MaterialEmissiveTextures[i]->GetBindlessIndex() & 0xFFFFu;
                     }
                     uint32 NormalIdx = 0xFFFFu;
+                    if (i < Mesh->MaterialNormalTextures.size() && Mesh->MaterialNormalTextures[i])
+                    {
+                        NormalIdx = Mesh->MaterialNormalTextures[i]->GetBindlessIndex() & 0xFFFFu;
+                    }
                     GM.EmissiveTexIdx = (EmIdx & 0xFFFFu) | (NormalIdx << 16u);
                     GM.ClearCoat = SrcMats[i].ClearCoatFactor;
                     GM.ClearCoatRoughness = SrcMats[i].ClearCoatRoughness;
@@ -418,6 +422,9 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 const uint32 MatIdx = RTTriangleMaterials[TriIdx];
                 if (MatIdx >= Materials.size()) continue;
                 const auto& Mat = Materials[MatIdx];
+                // Skip texture-driven emissive materials so mostly-black emissive atlases
+                // (e.g. ZeroDay *_Emissive.dds) are not treated as uniform white area lights.
+                if ((Mat.EmissiveTexIdx & 0xFFFFu) != 0xFFFFu) continue;
                 const float EmLum = 0.2126f * Mat.EmissiveColor[0] + 0.7152f * Mat.EmissiveColor[1] + 0.0722f * Mat.EmissiveColor[2];
                 if (EmLum <= 1e-3f) continue;
 

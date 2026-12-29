@@ -74,6 +74,7 @@ struct FMaterialAssetData
     FString AlbedoTexturePath;
     FString OpacityTexturePath;
     FString MetallicRoughnessTexturePath;
+    FString NormalTexturePath;
     FString EmissiveTexturePath;
     FString TransmissionTexturePath;
     FString ThicknessTexturePath;
@@ -117,6 +118,7 @@ public:
     FRHIBufferRef IndexBuffer;
     TArray<FRHITextureRef> MaterialAlbedoTextures;
     TArray<FRHITextureRef> MaterialMetallicRoughnessTextures;
+    TArray<FRHITextureRef> MaterialNormalTextures;
     TArray<FRHITextureRef> MaterialEmissiveTextures;
     TArray<FRHITextureRef> MaterialThicknessTextures;
 
@@ -148,6 +150,7 @@ private:
         TMap<FString, FRHITextureRef> TexCache;
         uint32 LoadedAlbedo = 0;
         uint32 LoadedMR = 0;
+        uint32 LoadedNormal = 0;
         uint32 LoadedEmissive = 0;
     };
 

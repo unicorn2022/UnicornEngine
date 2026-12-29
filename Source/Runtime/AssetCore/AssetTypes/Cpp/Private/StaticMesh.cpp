@@ -106,6 +106,10 @@ void UStaticMesh::DecodeTexturesCPU(FSceneImportProgress* Progress)
         {
             EnqueueIfUnique("L:" + Mat.MetallicRoughnessTexturePath, Mat.MetallicRoughnessTexturePath, "", false, false);
         }
+        if (!Mat.NormalTexturePath.empty())
+        {
+            EnqueueIfUnique("L:" + Mat.NormalTexturePath, Mat.NormalTexturePath, "", false, false);
+        }
         if (!Mat.EmissiveTexturePath.empty())
         {
             EnqueueIfUnique("S:" + Mat.EmissiveTexturePath, Mat.EmissiveTexturePath, "", true, false);
@@ -236,6 +240,8 @@ void UStaticMesh::BeginGPUUpload(FDynamicRHI& RHI, FSceneImportProgress* Progres
     MaterialAlbedoTextures.resize(RenderData.Materials.size());
     MaterialMetallicRoughnessTextures.clear();
     MaterialMetallicRoughnessTextures.resize(RenderData.Materials.size());
+    MaterialNormalTextures.clear();
+    MaterialNormalTextures.resize(RenderData.Materials.size());
     MaterialEmissiveTextures.clear();
     MaterialEmissiveTextures.resize(RenderData.Materials.size());
     MaterialThicknessTextures.clear();
@@ -258,6 +264,10 @@ void UStaticMesh::BeginGPUUpload(FDynamicRHI& RHI, FSceneImportProgress* Progres
         if (!Mat.MetallicRoughnessTexturePath.empty())
         {
             Enqueue("L:" + Mat.MetallicRoughnessTexturePath, Mat.MetallicRoughnessTexturePath, "", false, false);
+        }
+        if (!Mat.NormalTexturePath.empty())
+        {
+            Enqueue("L:" + Mat.NormalTexturePath, Mat.NormalTexturePath, "", false, false);
         }
         if (!Mat.EmissiveTexturePath.empty())
         {
@@ -353,7 +363,7 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
     }
 
     // Bind uploaded textures to materials
-    TMap<FString, bool> CountedAlbedo, CountedMR, CountedEmissive;
+    TMap<FString, bool> CountedAlbedo, CountedMR, CountedNormal, CountedEmissive;
     auto BindByKey = [&](const FString& Key, TMap<FString, bool>& Counted, uint32& Counter) -> FRHITextureRef
     {
         if (Key.empty()) return nullptr;
@@ -374,6 +384,9 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
         MaterialMetallicRoughnessTextures[i] = BindByKey(
             Mat.MetallicRoughnessTexturePath.empty() ? "" : ("L:" + Mat.MetallicRoughnessTexturePath),
             CountedMR, GPUUploadState.LoadedMR);
+        MaterialNormalTextures[i] = BindByKey(
+            Mat.NormalTexturePath.empty() ? "" : ("L:" + Mat.NormalTexturePath),
+            CountedNormal, GPUUploadState.LoadedNormal);
         MaterialEmissiveTextures[i] = BindByKey(
             Mat.EmissiveTexturePath.empty() ? "" : ("S:" + Mat.EmissiveTexturePath),
             CountedEmissive, GPUUploadState.LoadedEmissive);
@@ -386,6 +399,7 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
 
     const uint32 ACount = GPUUploadState.LoadedAlbedo;
     const uint32 MCount = GPUUploadState.LoadedMR;
+    const uint32 NCount = GPUUploadState.LoadedNormal;
     const uint32 ECount = GPUUploadState.LoadedEmissive;
     const uint32 UniqueUploaded = static_cast<uint32>(GPUUploadState.TexCache.size());
 
@@ -399,10 +413,10 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
         Progress->CompleteStage(ESceneImportStage::UploadingToGPU, Summary);
     }
 
-    if (ACount > 0 || MCount > 0 || ECount > 0)
+    if (ACount > 0 || MCount > 0 || NCount > 0 || ECount > 0)
     {
-        UNICORN_LOG(LogAssetCore, Display, "模型 [%s] 已上传 %u 张 Albedo + %u 张 MetallicRoughness + %u 张 Emissive 贴图至 Bindless 堆（共 %zu 个材质）",
-            Name.c_str(), ACount, MCount, ECount, RenderData.Materials.size());
+        UNICORN_LOG(LogAssetCore, Display, "模型 [%s] 已上传 %u 张 Albedo + %u 张 MetallicRoughness + %u 张 Normal + %u 张 Emissive 贴图至 Bindless 堆（共 %zu 个材质）",
+            Name.c_str(), ACount, MCount, NCount, ECount, RenderData.Materials.size());
     }
     return true;
 }

@@ -303,7 +303,7 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     Vol.VoxelGridDimY            = FGPUScene::VoxelGridDimY;
     Vol.VoxelGridDimZ            = FGPUScene::VoxelGridDimZ;
     Vol.bHasVoxelGrid            = bHasVox ? 1u : 0u;
-    Vol.Pad0                     = 0u;
+    Vol.MaxBounces               = std::clamp(MaxBounces, 1u, 8u);
 
     FRDGTextureHandle CurrIrrH = Builder.RegisterExternalTexture(
         "DDGI_IrrAtlas_Curr", IrradianceAtlas[CurrIdx], bAtlasInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);

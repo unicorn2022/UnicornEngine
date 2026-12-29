@@ -44,6 +44,7 @@ public:
 
     float Hysteresis = 0.97f;
     float NormalBiasCm = 14.0f;
+    uint32 MaxBounces = 4;
     bool IsUsingHardwareRayQuery() const { return bHardwareRayQueryAvailable; }
 
 private:

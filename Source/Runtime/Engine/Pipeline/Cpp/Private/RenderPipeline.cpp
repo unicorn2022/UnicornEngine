@@ -247,7 +247,7 @@ void FRenderPipeline::RegisterBuiltinPasses()
         { "ReSTIRGI_InitialSample", "ReSTIRGI_TemporalReuse", "ReSTIRGI_SpatialReuse_0", "ReSTIRGI_SpatialReuse_1",
           "ReSTIRGI_Resolve", "ReSTIRGI_Atrous_0", "ReSTIRGI_Atrous_1", "ReSTIRGI_Atrous_2" });
     RegisterPassInstance("SVGFDenoiserPass", &SVGFDenoiserPass,
-        { "SVGF_Temporal", "SVGF_Atrous_0", "SVGF_Atrous_1", "SVGF_Atrous_2" });
+        { "SVGF_Temporal", "SVGF_Atrous_0", "SVGF_Atrous_1", "SVGF_Atrous_2", "SVGF_Atrous_3" });
     RegisterPassInstance("ReLAXDenoiserPass", &ReLAXDenoiserPass,
         { "ReLAX_Temporal", "ReLAX_Atrous_0", "ReLAX_Atrous_1", "ReLAX_Atrous_2" });
     RegisterPassInstance("BilateralDenoiserPass", &BilateralDenoiserPass,
@@ -390,9 +390,14 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             }
         }
 
+        SSGIPass.MaxBounces = GIMaxBounces;
+        ReSTIRGIPass.MaxBounces = GIMaxBounces;
+        DDGIPass.MaxBounces = GIMaxBounces;
+
         if (State.bUseSSGI)
         {
-            State.SSGIHandle = SSGIPass.AddToRDG(Ctx.Builder, State.GBuffer, State.HiZHandle, State.PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false);
+            FRDGTextureHandle SSGIFeedback = (GIMaxBounces <= 1u) ? State.DirectHDR : State.PrevCompositeHDR;
+            State.SSGIHandle = SSGIPass.AddToRDG(Ctx.Builder, State.GBuffer, State.HiZHandle, SSGIFeedback, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false);
         }
         else if (State.bUseReSTIR)
         {

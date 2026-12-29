@@ -336,6 +336,7 @@ bool FAssetArchive::SaveStaticMesh(
         WriteString(Out, M.AlbedoTexturePath);
         WriteString(Out, M.OpacityTexturePath);
         WriteString(Out, M.MetallicRoughnessTexturePath);
+        WriteString(Out, M.NormalTexturePath);
         WriteString(Out, M.EmissiveTexturePath);
         WriteString(Out, M.TransmissionTexturePath);
         WriteString(Out, M.ThicknessTexturePath);
@@ -487,6 +488,7 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, u
             !ReadString(In, M.AlbedoTexturePath) ||
             !ReadString(In, M.OpacityTexturePath) ||
             !ReadString(In, M.MetallicRoughnessTexturePath) ||
+            !ReadString(In, M.NormalTexturePath) ||
             !ReadString(In, M.EmissiveTexturePath) ||
             !ReadString(In, M.TransmissionTexturePath) ||
             !ReadString(In, M.ThicknessTexturePath) ||

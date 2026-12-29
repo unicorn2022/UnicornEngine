@@ -37,6 +37,7 @@ public:
     float RayRadiusCm = 420.0f;
     float ThicknessCm = 55.0f;
     uint32 RaySteps = 20;
+    uint32 MaxBounces = 4;
     bool IsUsingHardwareRayQuery() const { return bHardwareRayQueryAvailable; }
 
 private:

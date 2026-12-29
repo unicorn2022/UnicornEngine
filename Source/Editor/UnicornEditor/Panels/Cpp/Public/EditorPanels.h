@@ -66,11 +66,23 @@ private:
     float DragStartScreenY = 0.0f;
 };
 
+enum class EInspectorMode : uint8
+{
+    SceneNode = 0,
+    RenderStage = 1
+};
+
 class SOutlinerPanel
 {
 public:
     uint64 SelectedNodeId = 0;
     void Draw(UWorld& World);
+    bool ConsumeNodeClicked()
+    {
+        const bool b = bNodeJustClicked;
+        bNodeJustClicked = false;
+        return b;
+    }
 
 private:
     void DrawNodeTree(UWorld& World, uint64 NodeId, const FString& FilterLower);
@@ -78,23 +90,19 @@ private:
 
     char SearchBuf[128]{};
     uint64 PendingDeleteNodeId = 0;
+    bool bNodeJustClicked = false;
 };
 
 class SDetailsPanel
-{
-public:
-    void Draw(UWorld& World, FRenderPipeline& Pipeline, uint64& InOutSelectedNodeId);
-};
-
-class SStageConfigPanel
 {
 public:
     void Draw(
         UWorld& World,
         FRenderPipeline& Pipeline,
         const FGPUScene& GPUScene,
+        uint64& InOutSelectedNodeId,
         FString& InOutSelectedStageId,
-        uint32 LeftDockId,
+        EInspectorMode& InOutMode,
         bool bRequestFocus);
 };
 

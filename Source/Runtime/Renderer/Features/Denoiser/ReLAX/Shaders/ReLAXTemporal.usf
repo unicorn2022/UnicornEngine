@@ -67,11 +67,33 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         {
             Texture2D PrevDNTex  = BindlessTextures[NonUniformResourceIndex(PC.PrevDepthNormIdx)];
             Texture2D PrevRadTex = BindlessTextures[NonUniformResourceIndex(PC.PrevRadIdx)];
-            float4 PrevDN = PrevDNTex.SampleLevel(NearSamp, PrevUV, 0);
-            float DepthDiff = abs(PrevDN.x - LinearCm) / max(LinearCm, 10.0);
-            if (PrevDN.x > 1e-4 && DepthDiff < 0.12 && dot(PrevDN.yzw, N) > 0.85)
+            float2 PrevPos = PrevUV * float2(float(HalfW), float(HalfH)) - 0.5;
+            int2 Base = int2(floor(PrevPos));
+            float2 F = frac(PrevPos);
+            int2 MaxPx = int2(int(HalfW) - 1, int(HalfH) - 1);
+
+            float4 RadSum = float4(0.0, 0.0, 0.0, 0.0);
+            float WSum = 0.0;
+            [unroll]
+            for (int dy = 0; dy <= 1; ++dy)
             {
-                float4 PrevRad = PrevRadTex.SampleLevel(LinSamp, PrevUV, 0);
+                [unroll]
+                for (int dx = 0; dx <= 1; ++dx)
+                {
+                    int2 TapPx = clamp(Base + int2(dx, dy), int2(0, 0), MaxPx);
+                    float4 TapDN = PrevDNTex.Load(int3(TapPx, 0));
+                    float DepthDiff = abs(TapDN.x - LinearCm) / max(LinearCm, 10.0);
+                    if (TapDN.x > 1e-4 && DepthDiff < 0.035 && dot(TapDN.yzw, N) > 0.90)
+                    {
+                        float W = (dx == 0 ? (1.0 - F.x) : F.x) * (dy == 0 ? (1.0 - F.y) : F.y);
+                        RadSum += PrevRadTex.Load(int3(TapPx, 0)) * W;
+                        WSum += W;
+                    }
+                }
+            }
+            if (WSum > 1e-3)
+            {
+                float4 PrevRad = RadSum / WSum;
                 // Smooth EMA prevents strobing on small high-intensity emissive lights
                 OutColor = lerp(PrevRad, Curr, 0.08);
             }

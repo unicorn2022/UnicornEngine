@@ -69,22 +69,40 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    // Compute 3x3 spatial mean and variance for gentle firefly suppression
-    // and variance bootstrapping on disoccluded pixels (never hard-clamping valid history to 0).
+    // Compute depth/normal-gated 3x3 spatial mean and variance for gentle firefly suppression
+    // and variance bootstrapping on disoccluded pixels (never mixing across geometry edges).
     float4 Mean = float4(0.0, 0.0, 0.0, 0.0);
     float4 M2   = float4(0.0, 0.0, 0.0, 0.0);
+    float ValidTapCount = 0.0;
     for (int dy = -1; dy <= 1; ++dy)
     {
         for (int dx = -1; dx <= 1; ++dx)
         {
             int2 C = clamp(int2(DTid.xy) + int2(dx, dy), int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
-            float4 S = RawTex.Load(int3(C, 0));
-            Mean += S;
-            M2 += S * S;
+            bool bAccept = (dx == 0 && dy == 0);
+            if (!bAccept)
+            {
+                float2 TapUV = (float2(C) + 0.5) / float2(float(HalfW), float(HalfH));
+                float SD = DepthTex.SampleLevel(NearSamp, TapUV, 0).r;
+                if (SD > 1e-6)
+                {
+                    float SLinCm = min(NearZ / max(SD, 1e-6), 60000.0);
+                    float3 SN = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, TapUV, 0).xy);
+                    float RelD = abs(SLinCm - LinearCm) / max(LinearCm, 10.0);
+                    bAccept = (RelD < 0.05 && dot(SN, N) > 0.85);
+                }
+            }
+            if (bAccept)
+            {
+                float4 S = RawTex.Load(int3(C, 0));
+                Mean += S;
+                M2 += S * S;
+                ValidTapCount += 1.0;
+            }
         }
     }
-    Mean /= 9.0;
-    float4 Var3x3 = max(M2 / 9.0 - Mean * Mean, 0.0);
+    Mean /= max(ValidTapCount, 1.0);
+    float4 Var3x3 = max(M2 / max(ValidTapCount, 1.0) - Mean * Mean, 0.0);
     float SpatialLumMean = Luminance(Mean.rgb);
     float SpatialLumVar  = max(Luminance(Var3x3.rgb), 0.0);
 
@@ -110,19 +128,45 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         Texture2D PrevMomTex = BindlessTextures[NonUniformResourceIndex(PC.PrevMomIdx)];
         Texture2D PrevDNTex  = BindlessTextures[NonUniformResourceIndex(PC.PrevDepthNormIdx)];
 
-        float4 PrevDN = PrevDNTex.SampleLevel(NearSamp, PrevUV, 0);
-        float DepthDiff = abs(PrevDN.x - LinearCm) / max(LinearCm, 10.0);
-        float NormDot = dot(PrevDN.yzw, N);
-        if (PrevDN.x <= 1e-4 || DepthDiff > 0.10 || NormDot < 0.85)
+        float2 HalfSize = float2(float(HalfW), float(HalfH));
+        float2 PrevPos = PrevUV * HalfSize - 0.5;
+        int2 Base = int2(floor(PrevPos));
+        float2 F = frac(PrevPos);
+        int2 MaxPx = int2(int(HalfW) - 1, int(HalfH) - 1);
+
+        float4 RadSum = float4(0.0, 0.0, 0.0, 0.0);
+        float4 MomSum = float4(0.0, 0.0, 0.0, 0.0);
+        float WSum = 0.0;
+
+        [unroll]
+        for (int dy = 0; dy <= 1; ++dy)
         {
-            bValidHistory = false;
+            [unroll]
+            for (int dx = 0; dx <= 1; ++dx)
+            {
+                int2 TapPx = clamp(Base + int2(dx, dy), int2(0, 0), MaxPx);
+                float4 TapDN = PrevDNTex.Load(int3(TapPx, 0));
+                float DepthDiff = abs(TapDN.x - LinearCm) / max(LinearCm, 10.0);
+                if (TapDN.x > 1e-4 && DepthDiff < 0.035 && dot(TapDN.yzw, N) > 0.90)
+                {
+                    float W = (dx == 0 ? (1.0 - F.x) : F.x) * (dy == 0 ? (1.0 - F.y) : F.y);
+                    RadSum += PrevRadTex.Load(int3(TapPx, 0)) * W;
+                    MomSum += PrevMomTex.Load(int3(TapPx, 0)) * W;
+                    WSum += W;
+                }
+            }
+        }
+
+        if (WSum > 1e-3)
+        {
+            PrevRad = RadSum / WSum;
+            float4 PM = MomSum / WSum;
+            PrevMom = PM.xy;
+            HistLen = min(PM.z + 1.0, 48.0);
         }
         else
         {
-            PrevRad = PrevRadTex.SampleLevel(LinSamp, PrevUV, 0);
-            float4 PM = PrevMomTex.SampleLevel(LinSamp, PrevUV, 0);
-            PrevMom = PM.xy;
-            HistLen = min(PM.z + 1.0, 48.0);
+            bValidHistory = false;
         }
     }
 

@@ -156,11 +156,11 @@ bool SampleEmissiveTriangle(
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
 bool TraceShadowRay(float3 Origin, float3 Dir, float MaxT)
 {
-    if (MaxT <= 1.0) return true;
+    if (MaxT <= 0.15) return true;
     RayDesc Desc;
     Desc.Origin    = Origin;
     Desc.Direction = Dir;
-    Desc.TMin      = 1.0;
+    Desc.TMin      = 0.15;
     Desc.TMax      = MaxT;
 
     RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
@@ -198,7 +198,7 @@ float3 EvalEmissiveNEEAtHit(
     float CosLight = abs(dot(LNorm, -Dir));
     if (NdotL <= 1e-4 || CosLight <= 1e-4) return float3(0.0, 0.0, 0.0);
 
-    if (!TraceShadowRay(HitPos + HitN * 1.5, Dir, max(Dist - 2.5, 1.01)))
+    if (!TraceShadowRay(HitPos + HitN * 0.25, Dir, max(Dist - 0.4, 0.2)))
     {
         return float3(0.0, 0.0, 0.0);
     }
@@ -210,54 +210,10 @@ float3 EvalEmissiveNEEAtHit(
 }
 #endif
 
-float3 ShadeRTHit(
-    in FReSTIRViewUniformGPU View,
-    float3 HitPos,
-    float3 HitN,
-    float3 Albedo,
-    float3 Emissive,
-    float4x4 PrevViewProj,
-    float NearZ,
-    uint bHasPrevColor,
-    Texture2D PrevColorTex,
-    Texture2D DepthTex,
-    Texture2D GBBTex,
-    SamplerState LinSamp,
-    SamplerState NearSamp,
-    inout uint Rng)
+float3 EvalDirectAndSun(in FReSTIRViewUniformGPU View, float3 HitPos, float3 HitN, float3 Albedo)
 {
-    float EmLum = Luminance(Emissive);
-    // For visible non-emissive surfaces, reuse previous frame's full outgoing radiance
-    // (Direct + Multi-Bounce) to propagate infinite bounces cleanly without double counting.
-    if (bHasPrevColor != 0u && EmLum <= 1e-3)
-    {
-        float4 PrevClip = mul(PrevViewProj, float4(HitPos, 1.0));
-        if (PrevClip.w > 1e-4)
-        {
-            float2 PrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
-            if (all(PrevUV >= 0.002) && all(PrevUV <= 0.998))
-            {
-                float SceneD = DepthTex.SampleLevel(NearSamp, PrevUV, 0).r;
-                if (SceneD > 1e-6)
-                {
-                    float HitLinZ   = NearZ / max(PrevClip.z / PrevClip.w, 1e-6);
-                    float SceneLinZ = NearZ / max(SceneD, 1e-6);
-                    float3 SceneN   = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, PrevUV, 0).xy);
-                    if (abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.08 && abs(dot(HitN, SceneN)) > 0.65)
-                    {
-                        float3 PrevLo = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb * 0.92;
-                        float PLum = Luminance(PrevLo);
-                        if (PLum > 12.0) PrevLo *= (12.0 / PLum);
-                        return PrevLo;
-                    }
-                }
-            }
-        }
-    }
-
-    // Offscreen / first-frame fallback: direct sun + point lights + 1-ray emissive NEE (2-bounce!)
     float3 SunDir = normalize(View.DirLightDir);
-    float3 Radiance = Emissive;
+    float3 Radiance = float3(0.0, 0.0, 0.0);
 
     // 1. Directional sun (Lambertian Albedo / PI, shadowed by CSM)
     float SunVis = SampleCSMShadow(View.ShadowDataBufIdx, HitPos, HitN, 400.0);
@@ -284,11 +240,170 @@ float3 ShadeRTHit(
             }
         }
     }
+    return Radiance;
+}
+
+float3 ShadeRTHit(
+    in FReSTIRViewUniformGPU View,
+    float3 HitPos,
+    float3 HitN,
+    float3 Albedo,
+    float3 Emissive,
+    float4x4 PrevViewProj,
+    float NearZ,
+    uint bHasPrevColor,
+    Texture2D PrevColorTex,
+    Texture2D DepthTex,
+    Texture2D GBBTex,
+    SamplerState LinSamp,
+    SamplerState NearSamp,
+    inout uint Rng)
+{
+    uint MaxBounces = max(View.MaxBounces, 1u);
+    float EmLum = Luminance(Emissive);
+
+    // Bounce 1: strictly direct lighting + self-emission (no indirect feedback or secondary NEE)
+    if (MaxBounces == 1u)
+    {
+        float3 R1 = Emissive + EvalDirectAndSun(View, HitPos, HitN, Albedo);
+        float Lum1 = Luminance(R1);
+        if (Lum1 > 12.0) R1 *= (12.0 / Lum1);
+        return R1;
+    }
+
+    // Bounce >= 3: for visible non-emissive surfaces, reuse previous frame's full outgoing radiance
+    // (Direct + Multi-Bounce) scaled by bounce-count gain.
+    if (MaxBounces >= 3u && bHasPrevColor != 0u && EmLum <= 1e-3)
+    {
+        float4 PrevClip = mul(PrevViewProj, float4(HitPos, 1.0));
+        if (PrevClip.w > 1e-4)
+        {
+            float2 PrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+            if (all(PrevUV >= 0.002) && all(PrevUV <= 0.998))
+            {
+                float SceneD = DepthTex.SampleLevel(NearSamp, PrevUV, 0).r;
+                if (SceneD > 1e-6)
+                {
+                    float HitLinZ   = NearZ / max(PrevClip.z / PrevClip.w, 1e-6);
+                    float SceneLinZ = NearZ / max(SceneD, 1e-6);
+                    float3 SceneN   = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, PrevUV, 0).xy);
+                    if (abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.03 && dot(HitN, SceneN) > 0.65)
+                    {
+                        float FeedbackGain = 1.0 - pow(0.55, float(MaxBounces - 1u));
+                        float3 PrevLo = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb * FeedbackGain;
+                        float PLum = Luminance(PrevLo);
+                        if (PLum > 12.0) PrevLo *= (12.0 / PLum);
+                        return PrevLo;
+                    }
+                }
+            }
+        }
+    }
+
+    // Bounce 2 or offscreen / first-frame fallback: direct sun + point lights + emissive NEE
+    float3 Radiance = Emissive + EvalDirectAndSun(View, HitPos, HitN, Albedo);
 
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
     if (EmLum <= 1e-3)
     {
         Radiance += EvalEmissiveNEEAtHit(View, HitPos, HitN, Albedo, Rng);
+
+        // Offscreen hardware continuation rays for MaxBounces >= 3 (up to 2 extra bounces)
+        if (MaxBounces >= 3u &&
+            View.GPUSceneInstanceBufIdx != 0xFFFFFFFFu &&
+            View.GPUSceneVertexBufIdx != 0xFFFFFFFFu &&
+            View.GPUSceneRTIndexBufIdx != 0xFFFFFFFFu &&
+            View.GPUSceneRTTriMatBufIdx != 0xFFFFFFFFu &&
+            View.GPUSceneMaterialBufIdx != 0xFFFFFFFFu &&
+            View.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu)
+        {
+            uint ExtraBounces = min(MaxBounces - 2u, 2u);
+            float3 CurrPos = HitPos;
+            float3 CurrN   = HitN;
+            float3 Throughput = min(Albedo, float3(0.95, 0.95, 0.95));
+            float3 SunDir = normalize(View.DirLightDir);
+            float MaxContT = max(View.RayRadiusCm * 2.5, 1600.0);
+
+            RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
+            RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
+            RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
+            RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneInstanceBufIdx)];
+            RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
+            RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
+            SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
+
+            [loop]
+            for (uint b = 0u; b < ExtraBounces; ++b)
+            {
+                float3 BDir = CosineSampleHemisphere(float2(Rand01(Rng), Rand01(Rng)), CurrN);
+                RayDesc BDesc;
+                BDesc.Origin    = CurrPos + CurrN * 0.25;
+                BDesc.Direction = BDir;
+                BDesc.TMin      = 0.15;
+                BDesc.TMax      = MaxContT;
+
+                RayQuery<RAY_FLAG_FORCE_OPAQUE> BQ;
+                BQ.TraceRayInline(BindlessTLAS, RAY_FLAG_FORCE_OPAQUE, 0xFFu, BDesc);
+                while (BQ.Proceed()) {}
+
+                if (BQ.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+                {
+                    Radiance += Throughput * EvalSkyDome(BDir, SunDir, View.DirLightColor, View.DirLightIntensity);
+                    break;
+                }
+
+                float BT = BQ.CommittedRayT();
+                float3 BPos = BDesc.Origin + BDir * BT;
+                uint BInstIdx = BQ.CommittedInstanceID();
+                uint BPrimIdx = BQ.CommittedPrimitiveIndex();
+                float2 BBary  = BQ.CommittedTriangleBarycentrics();
+                float BW0     = 1.0 - BBary.x - BBary.y;
+
+                FRTInstanceInfo BInfo = InfoBuf.Load<FRTInstanceInfo>(BInstIdx * 16u);
+                uint BGlobalTri = BInfo.RTFirstTriangle + BPrimIdx;
+                uint BI0 = BInfo.BaseVertex + RTIdxBuf.Load<uint>((BGlobalTri * 3u + 0u) * 4u);
+                uint BI1 = BInfo.BaseVertex + RTIdxBuf.Load<uint>((BGlobalTri * 3u + 1u) * 4u);
+                uint BI2 = BInfo.BaseVertex + RTIdxBuf.Load<uint>((BGlobalTri * 3u + 2u) * 4u);
+
+                FStaticMeshVertexGPU BV0 = VtxBuf.Load<FStaticMeshVertexGPU>(BI0 * 48u);
+                FStaticMeshVertexGPU BV1 = VtxBuf.Load<FStaticMeshVertexGPU>(BI1 * 48u);
+                FStaticMeshVertexGPU BV2 = VtxBuf.Load<FStaticMeshVertexGPU>(BI2 * 48u);
+                float3 BLocalN = normalize(BV0.Normal * BW0 + BV1.Normal * BBary.x + BV2.Normal * BBary.y);
+                float2 BUV     = BV0.UV * BW0 + BV1.UV * BBary.x + BV2.UV * BBary.y;
+
+                float4x4 BWMat = LoadInstanceWorldMat(InstBuf, BInstIdx);
+                float3 BNorm = normalize(mul((float3x3)BWMat, BLocalN));
+                if (dot(BNorm, BDir) > 0.0) BNorm = -BNorm;
+
+                uint BMatIdx = TriMatBuf.Load<uint>(BGlobalTri * 4u);
+                FGPUMaterialData BMat = MatBuf.Load<FGPUMaterialData>(BMatIdx * 64u);
+                float3 BAlbedo = float3(BMat.BaseColor[0], BMat.BaseColor[1], BMat.BaseColor[2]);
+                uint BAlbIdx = BMat.PackTexIndices & 0xFFFFu;
+                if (BAlbIdx != 0xFFFFu)
+                {
+                    BAlbedo *= BindlessTextures[NonUniformResourceIndex(BAlbIdx)].SampleLevel(RepSamp, BUV, 2.0).rgb;
+                }
+                float3 BEm = float3(BMat.EmissiveColor[0], BMat.EmissiveColor[1], BMat.EmissiveColor[2]);
+                uint BEmIdx = BMat.EmissiveTexIdx & 0xFFFFu;
+                if (BEmIdx != 0xFFFFu)
+                {
+                    BEm *= BindlessTextures[NonUniformResourceIndex(BEmIdx)].SampleLevel(RepSamp, BUV, 2.0).rgb;
+                }
+
+                float3 VertexRad = BEm + EvalDirectAndSun(View, BPos, BNorm, BAlbedo);
+                if (Luminance(BEm) <= 1e-3)
+                {
+                    VertexRad += EvalEmissiveNEEAtHit(View, BPos, BNorm, BAlbedo, Rng);
+                }
+                Radiance += Throughput * VertexRad;
+
+                if (Luminance(BEm) > 1e-3) break;
+                Throughput *= min(BAlbedo, float3(0.95, 0.95, 0.95));
+                if (max(Throughput.x, max(Throughput.y, Throughput.z)) < 0.02) break;
+                CurrPos = BPos;
+                CurrN   = BNorm;
+            }
+        }
     }
 #endif
 
@@ -412,7 +527,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float CosLight = abs(dot(LNorm, -Dir));
                 if (NdotL <= 1e-4 || CosLight <= 1e-4) continue;
 
-                if (!TraceShadowRay(WorldPos + N * 1.5, Dir, max(Dist - 2.5, 1.01)))
+                if (!TraceShadowRay(WorldPos + N * 0.25, Dir, max(Dist - 0.4, 0.2)))
                 {
                     continue;
                 }
@@ -448,12 +563,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 frac(BaseU + float(c) * 0.25),
                 frac(BaseV + float(c) * 0.61803399));
             float3 RayDir = CosineSampleHemisphere(U, N);
-            float3 RayOrigin = WorldPos + N * 1.5;
+            float3 RayOrigin = WorldPos + N * 0.25;
 
             RayDesc Desc;
             Desc.Origin    = RayOrigin;
             Desc.Direction = RayDir;
-            Desc.TMin      = 1.0;
+            Desc.TMin      = 0.15;
             Desc.TMax      = MaxRayT;
 
             RayQuery<RAY_FLAG_FORCE_OPAQUE> Q;
@@ -465,6 +580,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float3 HitRad  = EvalSkyDome(RayDir, SunDir, View.DirLightColor, View.DirLightIntensity);
             float HitT     = 10000.0;
             float EmLumHit = 0.0;
+            uint  EmIdxHit = 0xFFFFu;
             float TriArea  = 0.0;
 
             if (Q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -513,6 +629,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 {
                     Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, HitUV, 2.0).rgb;
                 }
+                EmIdxHit = EmIdx;
                 EmLumHit = Luminance(Emissive);
 
                 HitRad = ShadeRTHit(
@@ -524,7 +641,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float NdotL = max(dot(N, RayDir), 1e-4);
             float p2 = NdotL / PI;
             float p1 = 0.0;
-            if (bHasEmissive && EmLumHit > 1e-3 && TriArea > 1e-3 && EmTotalPower > 1e-5)
+            if (bHasEmissive && EmLumHit > 1e-3 && EmIdxHit == 0xFFFFu && TriArea > 1e-3 && EmTotalPower > 1e-5)
             {
                 float CosLight = max(abs(dot(HitNorm, -RayDir)), 1e-4);
                 float AreaPdf = EmLumHit / EmTotalPower;
