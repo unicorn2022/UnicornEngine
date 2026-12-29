@@ -1023,6 +1023,73 @@ def verify_multiclip(gltf_path: str, bin_path: str, preview_png: Optional[str] =
     return all_ok
 
 
+def audit_vmd_against_rig(vmd_path: str, gltf: dict) -> bool:
+    """Pre-flight audit of VMD active bones, core MMD bones, foot IK Y bounds, eyes, and morph targets."""
+    rig_bones = set(n.get("name", "") for n in gltf["nodes"])
+    rig_morphs = set()
+    for m in gltf.get("meshes", []):
+        rig_morphs.update(m.get("extras", {}).get("targetNames", []))
+
+    with open(vmd_path, "rb") as f:
+        data = f.read()
+    header = data[:30].split(b"\x00")[0].decode("shift_jis", errors="replace")
+    if "Vocaloid Motion Data" not in header:
+        print(f"[audit] ERROR: Invalid VMD header {header!r} in {vmd_path}")
+        return False
+    model = data[30:50].split(b"\x00")[0].decode("shift_jis", errors="replace")
+    off = 50
+    bc = struct.unpack_from("<I", data, off)[0]
+    off += 4
+    bone_counts: Dict[str, int] = {}
+    max_f = 0
+    ik_y: Dict[str, List[float]] = {"左足ＩＫ": [], "右足ＩＫ": []}
+    for _ in range(bc):
+        nm = data[off:off + 15].split(b"\x00")[0].decode("shift_jis", errors="replace")
+        fr, _px, py, _pz = struct.unpack_from("<Ifff", data, off + 15)
+        bone_counts[nm] = bone_counts.get(nm, 0) + 1
+        if fr > max_f:
+            max_f = fr
+        if nm in ik_y:
+            ik_y[nm].append(py)
+        off += 111
+    mc = struct.unpack_from("<I", data, off)[0] if off + 4 <= len(data) else 0
+    off += 4
+    morph_counts: Dict[str, int] = {}
+    for _ in range(mc):
+        if off + 23 > len(data):
+            break
+        nm = data[off:off + 15].split(b"\x00")[0].decode("shift_jis", errors="replace")
+        morph_counts[nm] = morph_counts.get(nm, 0) + 1
+        off += 23
+
+    active_bones = {k: v for k, v in bone_counts.items() if v > 1}
+    matched_b = [k for k in active_bones if k in rig_bones]
+    missing_b = [k for k in active_bones if k not in rig_bones]
+    core_req = [
+        "センター", "下半身", "上半身", "上半身2", "首", "頭",
+        "左肩", "右肩", "左腕", "右腕", "左ひじ", "右ひじ",
+        "左手首", "右手首", "左足ＩＫ", "右足ＩＫ",
+    ]
+    core_absent = [k for k in core_req if k not in active_bones]
+    eye_keys = {k: active_bones.get(k, 0) for k in ("両目", "左目", "右目")}
+    active_m = {k: v for k, v in morph_counts.items() if v > 1}
+    matched_m = [k for k in active_m if k in rig_morphs]
+    missing_m = [k for k in active_m if k not in rig_morphs]
+
+    print(f"\n=== AUDIT: {os.path.basename(vmd_path)} ===")
+    print(f"  Model={model!r} | dur={max_f/VMD_FPS:.2f}s | bone_keys={bc:,} | morph_keys={mc:,}")
+    print(f"  Active bones: {len(active_bones)} -> Matched={len(matched_b)}, Missing={len(missing_b)} {missing_b[:10]}")
+    print(f"  Core bones: {len(core_req)-len(core_absent)}/{len(core_req)} (absent={core_absent})")
+    print(f"  Eye gaze keys: {eye_keys}")
+    for ikn, ys in ik_y.items():
+        if ys:
+            a = np.array(ys) * MMD_SCALE
+            print(f"  {ikn} Y(m): min={a.min():+.3f}, med={np.median(a):+.3f}, max={a.max():+.3f}")
+    print(f"  Morph targets: {len(matched_m)}/{len(active_m)} matched in glTF (missing={missing_m[:10]})")
+    print("  [note] UnicornEngine currently drives skeletal bones (incl. eye gaze) only; GPU MorphTarget playback is not yet implemented.")
+    return len(core_absent) <= 1 and all(bool(ik_y[k]) for k in ("左足ＩＫ", "右足ＩＫ"))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--clip", action="append", default=[], help="Clip spec Name=path_to_vmd (repeatable)")
@@ -1031,6 +1098,7 @@ def main() -> int:
     ap.add_argument("--gltf", default=DEFAULT_GLTF)
     ap.add_argument("--bin", default=DEFAULT_BIN)
     ap.add_argument("--no-auto-center", action="store_true")
+    ap.add_argument("--audit-only", action="store_true", help="Only audit bone/foot/morph compatibility without writing glTF")
     ap.add_argument("--preview", default=None)
     args = ap.parse_args()
 
@@ -1047,6 +1115,13 @@ def main() -> int:
 
     with open(args.gltf, "r", encoding="utf-8") as f:
         gltf = json.load(f)
+
+    if args.audit_only:
+        ok = True
+        for _nm, p in specs:
+            ok = audit_vmd_against_rig(p, gltf) and ok
+        return 0 if ok else 1
+
     rig = RigInfo(gltf)
     clips = [convert_vmd_clip(nm, p, rig, auto_center=not args.no_auto_center) for nm, p in specs]
     write_gltf_multiclip(args.gltf, args.bin, clips)
