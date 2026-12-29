@@ -188,9 +188,13 @@ FGBufferOutput MainPS(FVSOutput Input)
     {
         float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb * 2.0 - 1.0;
         NMap.xy *= NormalScale;
-        float3 WorldPos = mul(WorldMat, float4(LocalPos, 1.0)).xyz;
-        float3 dp1 = ddx(WorldPos);
-        float3 dp2 = ddy(WorldPos);
+        float3 LocalPosDx = Pos0 * Bdx.x + Pos1 * Bdx.y + Pos2 * Bdx.z;
+        float3 LocalPosDy = Pos0 * Bdy.x + Pos1 * Bdy.y + Pos2 * Bdy.z;
+        float3 WorldPos   = mul(WorldMat, float4(LocalPos, 1.0)).xyz;
+        float3 WorldPosDx = mul(WorldMat, float4(LocalPosDx, 1.0)).xyz;
+        float3 WorldPosDy = mul(WorldMat, float4(LocalPosDy, 1.0)).xyz;
+        float3 dp1 = WorldPosDx - WorldPos;
+        float3 dp2 = WorldPosDy - WorldPos;
         float3 dp2perp = cross(dp2, WorldN);
         float3 dp1perp = cross(WorldN, dp1);
         float3 T = dp2perp * dUVdx.x + dp1perp * dUVdy.x;

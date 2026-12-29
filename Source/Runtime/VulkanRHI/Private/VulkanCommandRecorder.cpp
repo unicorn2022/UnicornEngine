@@ -846,6 +846,20 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 }
             }
             break;
+        case ERHICommandType::BindTopLevelAS:
+        {
+            const auto& C = *static_cast<const FRHICmdBindTopLevelAS*>(Payload);
+            if (C.ASIndex < Packet.KeepAliveAS.size() && Packet.KeepAliveAS[C.ASIndex])
+            {
+                BindTopLevelAS(Packet.KeepAliveAS[C.ASIndex], C.Slot);
+            }
+            break;
+        }
+        case ERHICommandType::FlushPendingASBuilds:
+        {
+            FlushPendingASBuilds(Cmd);
+            break;
+        }
         case ERHICommandType::ExecuteCustomNative:
         {
             const auto& C = *static_cast<const FRHICmdCustomNative*>(Payload);

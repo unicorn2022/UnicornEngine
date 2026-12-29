@@ -280,6 +280,11 @@ void FRenderPipeline::RegisterBuiltinExecutors()
 
     RegisterStageExecutor("Visibility", [this](FRenderStageBuildContext& Ctx)
     {
+        if (GDynamicRHI)
+        {
+            Ctx.GPUScene.AddDynamicSyncToRDG(Ctx.Builder, *GDynamicRHI, Ctx.Scene, SkeletalSkinningPass.GetRTInputs(), Ctx.FrameIndex);
+        }
+
         auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
         const bool bUseGPUDriven = (Ctx.ImplTypeName != "ForwardVisibilityPass") && Ctx.GPUScene.IsValid();
         State.GBuffer = bUseGPUDriven

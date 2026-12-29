@@ -9,6 +9,7 @@
 #include "GameManifest.h"
 #include "GameExporter.h"
 #include "WebGPUDynamicRHI.h"
+#include "GPUScene.h"
 #include <cmath>
 #include <filesystem>
 
@@ -254,6 +255,38 @@ int main()
         check(std::filesystem::file_size(WebPkg / "scene_web.js") > 100);
         std::filesystem::remove_all(SmokeOut, Ec);
         UNICORN_LOG(LogTemp, Display, "[PASS] M18 GameManifest / 三端导出器注册表 / Web 导出包完整性 / WebGPURHI 能力验证测试");
+    }
+
+    // M21-1: Verify stopped dynamic instance zeros out PrevWorldMatrix (no ghost motion vector)
+    {
+        FGPUSceneInstance Inst{};
+        const FMatrix M0 = FMatrix::Translation(FVector(0.0f, 0.0f, 0.0f));
+        const FMatrix M1 = FMatrix::Translation(FVector(100.0f, 0.0f, 0.0f));
+        std::memcpy(Inst.WorldMatrix, M0.Data(), sizeof(Inst.WorldMatrix));
+        std::memcpy(Inst.PrevWorldMatrix, M0.Data(), sizeof(Inst.PrevWorldMatrix));
+        Inst.WorldBoundsSphere[3] = 50.0f;
+
+        uint8 MovedLast = 0u;
+        bool bTLASDirty = false;
+        // Frame 1: Move M0 -> M1
+        const bool bC1 = FGPUScene::UpdateInstanceTransformCpu(Inst, FVector::ZeroVector(), 50.0f, true, M1, MovedLast, &bTLASDirty);
+        check(bC1 && bTLASDirty && MovedLast == 1u);
+        check(std::memcmp(Inst.WorldMatrix, M1.Data(), sizeof(Inst.WorldMatrix)) == 0);
+        check(std::memcmp(Inst.PrevWorldMatrix, M0.Data(), sizeof(Inst.PrevWorldMatrix)) == 0);
+
+        // Frame 2: Stop at M1 -> PrevWorldMatrix MUST snap to M1 (MV norm == 0)
+        bTLASDirty = false;
+        const bool bC2 = FGPUScene::UpdateInstanceTransformCpu(Inst, FVector::ZeroVector(), 50.0f, true, M1, MovedLast, &bTLASDirty);
+        check(bC2 && !bTLASDirty && MovedLast == 0u);
+        float MaxDiff = 0.0f;
+        for (int k = 0; k < 16; ++k) MaxDiff = std::max(MaxDiff, std::abs(Inst.PrevWorldMatrix[k] - Inst.WorldMatrix[k]));
+        check(MaxDiff == 0.0f);
+
+        // Frame 3: Still at M1 -> no longer dirty
+        bTLASDirty = false;
+        const bool bC3 = FGPUScene::UpdateInstanceTransformCpu(Inst, FVector::ZeroVector(), 50.0f, true, M1, MovedLast, &bTLASDirty);
+        check(!bC3 && !bTLASDirty);
+        UNICORN_LOG(LogTemp, Display, "[PASS] M21-1 动态物体急停后 PrevWorldMatrix 严格归零（零幽灵 Motion Vector）");
     }
 
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");

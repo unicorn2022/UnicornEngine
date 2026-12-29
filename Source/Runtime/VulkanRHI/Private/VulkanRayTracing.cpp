@@ -72,7 +72,7 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildBottomLevelAS(const FRHIBLA
     VkAccelerationStructureGeometryKHR AsGeom{};
     AsGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
     AsGeom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-    AsGeom.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    AsGeom.flags = Geom.bOpaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0u;
     AsGeom.geometry.triangles = Tris;
 
     VkAccelerationStructureBuildGeometryInfoKHR BuildInfo{};
@@ -281,6 +281,21 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd)
         LocalBuilds.swap(PendingASBuilds);
     }
 
+    // Ensure prior compute skinning / staging transfer writes are visible to BLAS builds
+    {
+        VkMemoryBarrier2 PreBarrier{};
+        PreBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+        PreBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        PreBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        PreBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+        PreBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT;
+        VkDependencyInfo PreDep{};
+        PreDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        PreDep.memoryBarrierCount = 1;
+        PreDep.pMemoryBarriers = &PreBarrier;
+        vkCmdPipelineBarrier2(Cmd, &PreDep);
+    }
+
     bool bBuiltBLAS = false;
     for (auto& B : LocalBuilds)
     {
@@ -346,7 +361,7 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd)
     });
 }
 
-void FVulkanDynamicRHI::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS)
+void FVulkanDynamicRHI::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS, uint32 Slot)
 {
     if (!Capabilities.bRayQuery || !TLAS || BindlessDescriptorSet == VK_NULL_HANDLE)
     {
@@ -369,7 +384,7 @@ void FVulkanDynamicRHI::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS)
     Write.pNext = &AsWrite;
     Write.dstSet = BindlessDescriptorSet;
     Write.dstBinding = 4;
-    Write.dstArrayElement = 0;
+    Write.dstArrayElement = Slot % GMaxFramesInFlight;
     Write.descriptorCount = 1;
     Write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     vkUpdateDescriptorSets(Device, 1, &Write, 0, nullptr);

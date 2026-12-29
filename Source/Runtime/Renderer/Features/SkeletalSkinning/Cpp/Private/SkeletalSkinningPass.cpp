@@ -214,6 +214,7 @@ void FSkeletalSkinningPass::Shutdown()
     InstanceStates.clear();
     AssetRestCaches.clear();
     LastShadowDrawItems.clear();
+    LastRTInputs.clear();
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         DrawMatrixBuffers[i].reset();
@@ -273,7 +274,9 @@ FSkeletalSkinningPass::FAssetRestCache* FSkeletalSkinningPass::GetOrCreateRestCa
     }, RestVerts.data());
     Rest.IndexBuffer = RHI.CreateBuffer({
         static_cast<uint64>(LOD0.Indices.size() * sizeof(uint32)), sizeof(uint32),
-        EBufferUsageFlags::IndexBuffer | EBufferUsageFlags::CpuVisible,
+        EBufferUsageFlags::IndexBuffer | EBufferUsageFlags::StorageBuffer |
+        EBufferUsageFlags::ShaderDeviceAddress | EBufferUsageFlags::AccelerationStructureInput |
+        EBufferUsageFlags::CpuVisible,
         Mesh->Name + "_SkelIB"
     }, LOD0.Indices.data());
     if (!Rest.RestVertexBuffer || !Rest.IndexBuffer)
@@ -302,7 +305,8 @@ FSkeletalSkinningPass::FInstanceSkinState* FSkeletalSkinningPass::GetOrCreateIns
     {
         State.SkinnedVertexBuffers[i] = RHI.CreateBuffer({
             static_cast<uint64>(Rest.VertexCount) * sizeof(FSkinnedOutVertex), sizeof(FSkinnedOutVertex),
-            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::VertexBuffer,
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::VertexBuffer |
+            EBufferUsageFlags::ShaderDeviceAddress | EBufferUsageFlags::AccelerationStructureInput,
             Mesh->Name + "_Inst" + Tag + "_OutVB_" + std::to_string(i)
         });
         State.LastSkinnedAccess[i] = ERHIAccess::Unknown;
@@ -331,6 +335,7 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
     uint64 FrameIndex)
 {
     LastShadowDrawItems.clear();
+    LastRTInputs.clear();
     FrameSkinnedVBHandles.clear();
     if (!SkinningPSO || !GDynamicRHI || Scene.SkeletalMeshes.empty())
     {
@@ -384,6 +389,29 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
             "SkinnedVB_Inst_" + std::to_string(i), OutVB, PrevAccess);
         Builder.QueueBufferExtraction(OutVBHandle, ERHIAccess::VertexBuffer);
         FrameSkinnedVBHandles[InstanceKey] = OutVBHandle;
+
+        FSkinnedRTInstanceInput RTIn;
+        RTIn.VertexBuffer = OutVB;
+        RTIn.IndexBuffer = Rest->IndexBuffer;
+        RTIn.VertexBufferHandle = OutVBHandle;
+        RTIn.VertexCount = Rest->VertexCount;
+        RTIn.TriangleCount = Rest->IndexCount / 3u;
+        RTIn.LocalToWorld = Sk.LocalToWorld;
+        if (!Sk.Mesh->MaterialAlbedoTextures.empty() && Sk.Mesh->MaterialAlbedoTextures[0])
+        {
+            RTIn.AlbedoTexIdx = Sk.Mesh->MaterialAlbedoTextures[0]->GetBindlessIndex();
+        }
+        if (!Sk.Mesh->RenderData.Materials.empty())
+        {
+            const auto& M0 = Sk.Mesh->RenderData.Materials[0];
+            RTIn.BaseColor = FVector(M0.BaseColor[0], M0.BaseColor[1], M0.BaseColor[2]);
+            RTIn.Roughness = M0.Roughness;
+            for (const auto& Mat : Sk.Mesh->RenderData.Materials)
+            {
+                if (Mat.bAlphaMasked) { RTIn.bHasAlphaMasked = true; break; }
+            }
+        }
+        LastRTInputs.push_back(std::move(RTIn));
 
         Builder.AddPass("Skeletal_AssetSkinning_" + std::to_string(i),
             {}, {},

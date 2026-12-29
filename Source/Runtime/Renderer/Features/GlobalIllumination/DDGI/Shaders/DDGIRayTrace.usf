@@ -7,6 +7,7 @@
 #include "/Engine/Common/Common.ush"
 #include "/Engine/Common/Shadows.ush"
 #include "/Features/GlobalIllumination/DDGI/DDGICommon.ush"
+#include "/Engine/Common/RayQueryAlphaMask.ush"
 
 struct FDDGIRayTracePC
 {
@@ -145,9 +146,28 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
         Desc.TMin = 1.0;
         Desc.TMax = MaxProbeDist;
 
-        RayQuery<RAY_FLAG_FORCE_OPAQUE> Q;
-        Q.TraceRayInline(BindlessTLAS, RAY_FLAG_FORCE_OPAQUE, 0xFFu, Desc);
-        while (Q.Proceed()) {}
+        RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTInstInfoBufIdx)];
+        RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTIndexBufIdx)];
+        RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneVertexBufIdx)];
+        RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneInstanceBufIdx)];
+        RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTTriMatBufIdx)];
+        RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneMaterialBufIdx)];
+        SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(Vol.LinearRepeatSamplerIdx)];
+
+        RayQuery<RAY_FLAG_NONE> Q;
+        Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(Vol.TLASSlot)], RAY_FLAG_NONE, 0xFFu, Desc);
+        while (Q.Proceed())
+        {
+            if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (EvalRayQueryAlphaMaskCandidate(
+                    Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
+                    InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp))
+                {
+                    Q.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
 
         if (Q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
@@ -156,51 +176,47 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             uint InstIdx = Q.CommittedInstanceID();
             uint PrimIdx = Q.CommittedPrimitiveIndex();
             float2 Bary = Q.CommittedTriangleBarycentrics();
-            float W0 = 1.0 - Bary.x - Bary.y;
-
-            RWByteAddressBuffer InfoBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTInstInfoBufIdx)];
-            FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
-            uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
-
-            RWByteAddressBuffer RTIdxBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTIndexBufIdx)];
-            FTriangleIndicesGPU Tri = RTIdxBuf.Load<FTriangleIndicesGPU>(GlobalTriIdx * sizeof(FTriangleIndicesGPU));
-            uint I0 = Info.BaseVertex + Tri.I0;
-            uint I1 = Info.BaseVertex + Tri.I1;
-            uint I2 = Info.BaseVertex + Tri.I2;
-
-            // FStaticMeshVertex stride = sizeof(FStaticMeshVertexGPU)
-            RWByteAddressBuffer VtxBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneVertexBufIdx)];
-            FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>(I0 * sizeof(FStaticMeshVertexGPU));
-            FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>(I1 * sizeof(FStaticMeshVertexGPU));
-            FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>(I2 * sizeof(FStaticMeshVertexGPU));
-            float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
-            float2 UV = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
-
-            RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneInstanceBufIdx)];
-            float4x4 WMat = LoadInstanceWorldMat(InstBuf, InstIdx);
-            float3 HitN = normalize(mul((float3x3)WMat, LocalN));
-            // Flip back-facing normals to match double-sided scene meshes (e.g. Cornell Box)
-            if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
-
-            RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTTriMatBufIdx)];
-            uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
-            RWByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneMaterialBufIdx)];
-            FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
-
-            float3 Albedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
-            uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
-            SamplerState RepSamp = BindlessSamplers[NonUniformResourceIndex(Vol.LinearRepeatSamplerIdx)];
-            if (AlbedoIdx != 0xFFFFu)
+            float3 HitN = -RayDir;
+            float3 Albedo = float3(0.75, 0.75, 0.75);
+            float3 Emissive = float3(0.0, 0.0, 0.0);
+            if (!LoadSkinnedRTHit(InstIdx, PrimIdx, Bary, RayDir, Vol.SkinnedRTInstBufIdx, Vol.SkinnedRTInstCount, RepSamp, HitN, Albedo))
             {
-                float3 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
-                Albedo *= TexCol;
-            }
+                float W0 = 1.0 - Bary.x - Bary.y;
+                FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
+                uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
 
-            float3 Emissive = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
-            uint EmIdx = Mat.EmissiveTexIdx & 0xFFFFu;
-            if (EmIdx != 0xFFFFu)
-            {
-                Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
+                FTriangleIndicesGPU Tri = RTIdxBuf.Load<FTriangleIndicesGPU>(GlobalTriIdx * sizeof(FTriangleIndicesGPU));
+                uint I0 = Info.BaseVertex + Tri.I0;
+                uint I1 = Info.BaseVertex + Tri.I1;
+                uint I2 = Info.BaseVertex + Tri.I2;
+
+                FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>(I0 * sizeof(FStaticMeshVertexGPU));
+                FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>(I1 * sizeof(FStaticMeshVertexGPU));
+                FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>(I2 * sizeof(FStaticMeshVertexGPU));
+                float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
+                float2 UV = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
+
+                float4x4 WMat = LoadInstanceWorldMat(InstBuf, InstIdx);
+                HitN = normalize(mul((float3x3)WMat, LocalN));
+                if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
+
+                uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
+                FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
+
+                Albedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
+                uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+                if (AlbedoIdx != 0xFFFFu)
+                {
+                    float3 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
+                    Albedo *= TexCol;
+                }
+
+                Emissive = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
+                uint EmIdx = Mat.EmissiveTexIdx & 0xFFFFu;
+                if (EmIdx != 0xFFFFu)
+                {
+                    Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
+                }
             }
 
             Radiance = ShadeSurfaceHit(Vol, HitPos, HitN, -RayDir, Albedo, Emissive);

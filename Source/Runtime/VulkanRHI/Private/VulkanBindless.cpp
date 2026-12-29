@@ -28,7 +28,7 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
 
     Bindings[4].binding = 4;
     Bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    Bindings[4].descriptorCount = 1;
+    Bindings[4].descriptorCount = GMaxFramesInFlight;
     Bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
     const VkDescriptorBindingFlags CommonFlags =
@@ -58,7 +58,7 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
         { VK_DESCRIPTOR_TYPE_SAMPLER,                    GMaxBindlessSamplers },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              GMaxBindlessStorageImages },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             GMaxBindlessStorageBuffers },
-        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1 }
+        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, GMaxFramesInFlight }
     };
 
     VkDescriptorPoolCreateInfo PoolInfo{};

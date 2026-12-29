@@ -194,6 +194,7 @@ struct FRHIBLASGeometryDesc
     TSharedPtr<class FRHIBuffer> IndexBuffer;
     uint64 IndexOffsetBytes = 0;
     uint32 TriangleCount = 0;
+    bool bOpaque = true;
 };
 
 struct FRHITLASInstanceDesc

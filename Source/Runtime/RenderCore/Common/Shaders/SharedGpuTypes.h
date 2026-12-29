@@ -249,6 +249,10 @@ struct FDDGIVolumeUniformGPU
     UNICORN_UINT VoxelGridDimZ;
     UNICORN_UINT bHasVoxelGrid;
     UNICORN_UINT MaxBounces;
+    UNICORN_UINT TLASSlot;
+    UNICORN_UINT SkinnedRTInstBufIdx;
+    UNICORN_UINT SkinnedRTInstCount;
+    UNICORN_UINT RTPad0;
 };
 
 // ----------------------------------------------------------------------------
@@ -329,6 +333,10 @@ struct FReSTIRViewUniformGPU
     UNICORN_UINT EmissiveTriBufIdx;        // 324..327
     UNICORN_UINT EmissiveTriCount;         // 328..331
     UNICORN_UINT MaxBounces;               // 332..335
+    UNICORN_UINT TLASSlot;                 // 336..339
+    UNICORN_UINT SkinnedRTInstBufIdx;      // 340..343
+    UNICORN_UINT SkinnedRTInstCount;       // 344..347
+    UNICORN_UINT RTPad0;                   // 348..351
 };
 
 // 64 bytes world-space emissive triangle for explicit NEE / ReSTIR light sampling
@@ -344,6 +352,31 @@ struct FGPUEmissiveTriangle
     float TotalPower;         // 60..63 (sum of Power over all emissive triangles)
 };
 
+// 64 bytes local-space source emissive triangle for GPU dynamic emissive table updates
+struct FGPUEmissiveSourceTriangle
+{
+    UNICORN_FLOAT3 LocalV0;   //  0..11
+    UNICORN_UINT InstanceID;  // 12..15
+    UNICORN_FLOAT3 LocalV1;   // 16..27
+    UNICORN_UINT Pad0;        // 28..31
+    UNICORN_FLOAT3 LocalV2;   // 32..43
+    UNICORN_UINT Pad1;        // 44..47
+    UNICORN_FLOAT3 Emissive;  // 48..59
+    float Pad2;               // 60..63
+};
+
+// 96 bytes dynamic skinned RT instance descriptor
+struct FSkinnedRTInstanceGPU
+{
+    FShaderMat4 WorldMatrix;      //  0..63
+    UNICORN_UINT VertexBufIdx;    // 64..67
+    UNICORN_UINT IndexBufIdx;     // 68..71
+    UNICORN_UINT AlbedoTexIdx;    // 72..75
+    UNICORN_UINT Pad0;            // 76..79
+    UNICORN_FLOAT3 BaseColor;     // 80..91
+    float Roughness;              // 92..95
+};
+
 #ifdef __cplusplus
 static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");
 static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 bytes");
@@ -352,12 +385,14 @@ static_assert(sizeof(FGPUMaterialData) == 64, "FGPUMaterialData must be 64 bytes
 static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
-static_assert(sizeof(FDDGIVolumeUniformGPU) == 288, "FDDGIVolumeUniformGPU must be 288 bytes");
+static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");
 static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80 bytes");
 static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
 static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");
-static_assert(sizeof(FReSTIRViewUniformGPU) == 336, "FReSTIRViewUniformGPU must be 336 bytes");
+static_assert(sizeof(FReSTIRViewUniformGPU) == 352, "FReSTIRViewUniformGPU must be 352 bytes");
 static_assert(sizeof(FGPUEmissiveTriangle) == 64, "FGPUEmissiveTriangle must be 64 bytes");
+static_assert(sizeof(FGPUEmissiveSourceTriangle) == 64, "FGPUEmissiveSourceTriangle must be 64 bytes");
+static_assert(sizeof(FSkinnedRTInstanceGPU) == 96, "FSkinnedRTInstanceGPU must be 96 bytes");
 #endif
 
 // ----------------------------------------------------------------------------
@@ -658,11 +693,11 @@ static_assert(sizeof(FGPUMaterialData) == 64, "FGPUMaterialData must be 64 bytes
 static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
-static_assert(sizeof(FDDGIVolumeUniformGPU) == 288, "FDDGIVolumeUniformGPU must be 288 bytes");
+static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");
 static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80 bytes");
 static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
 static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");
-static_assert(sizeof(FReSTIRViewUniformGPU) == 336, "FReSTIRViewUniformGPU must be 336 bytes");
+static_assert(sizeof(FReSTIRViewUniformGPU) == 352, "FReSTIRViewUniformGPU must be 352 bytes");
 static_assert(sizeof(FGPUEmissiveTriangle) == 64, "FGPUEmissiveTriangle must be 64 bytes");
 static_assert(sizeof(FStaticMeshVertexGPU) == 48, "FStaticMeshVertexGPU must be 48 bytes");
 static_assert(sizeof(FClusterViewUniformGPU) == 256, "FClusterViewUniformGPU must be 256 bytes");

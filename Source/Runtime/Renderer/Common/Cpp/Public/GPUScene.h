@@ -2,20 +2,41 @@
 
 #include "Scene.h"
 #include "SharedGpuTypes.h"
+#include "RDGBuilder.h"
+
+struct FSkinnedRTInstanceInput;
 
 // Unified GPU scene pool: geometry & meshlet clusters are deduplicated per UStaticMesh asset;
 // scene instances reference shared model clusters without duplicating mesh data.
-// Also owns optional RayQuery BLAS/TLAS and a 32x16x32 surface voxel cache fallback for DDGI.
+// Also owns optional RayQuery BLAS/TLAS (double-buffered for dynamic sync), GPU dynamic
+// emissive triangle CDF table, and a 32x16x32 surface voxel cache fallback for DDGI.
 class FGPUScene
 {
 public:
     static constexpr uint32 VoxelGridDimX = 32;
     static constexpr uint32 VoxelGridDimY = 16;
     static constexpr uint32 VoxelGridDimZ = 32;
+    static constexpr uint32 MaxSkinnedRTInstances = 32;
 
     void UploadFromScene(FDynamicRHI& RHI, const FScene& Scene);
-    void SyncInstanceTransforms(class FRHICommandList& Cmd, const FScene& Scene);
+    bool SyncInstanceTransforms(class FRHICommandList& Cmd, const FScene& Scene, bool* OutTLASDirty = nullptr, bool* OutEmissiveDirty = nullptr);
+    void AddDynamicSyncToRDG(
+        FRDGBuilder& Builder,
+        FDynamicRHI& RHI,
+        const FScene& Scene,
+        TSpan<const FSkinnedRTInstanceInput> SkinnedInputs,
+        uint64 FrameIndex);
     void Shutdown();
+
+    // Pure CPU helper for unit testing M21-1 stop-motion vector zeroing
+    static bool UpdateInstanceTransformCpu(
+        FGPUSceneInstance& Inst,
+        const FVector& LocalCenter,
+        float LocalRadius,
+        bool bVisible,
+        const FMatrix& LocalToWorld,
+        uint8& InOutMovedLastFrame,
+        bool* OutTLASDirty = nullptr);
 
     bool IsValid() const
     {
@@ -30,12 +51,16 @@ public:
     bool HasVoxelGrid() const { return VoxelGridBuffer != nullptr && bHasVoxelGridData; }
     bool HasEmissiveTriangles() const { return EmissiveTriangleBuffer != nullptr && EmissiveTriangleCount > 0; }
     uint32 GetEmissiveTriangleCount() const { return EmissiveTriangleCount; }
+    uint32 GetActiveTLASSlot() const { return ActiveTLASSlot; }
+    uint32 GetActiveSkinnedRTCount() const { return ActiveSkinnedRTCount; }
+    FRHIBufferRef GetActiveSkinnedRTBuffer() const { return SkinnedRTInstBuffers[ActiveTLASSlot]; }
 
     uint32 GetInstanceCount() const { return InstanceCount; }
     uint32 GetUniqueModelCount() const { return UniqueModelCount; }
     uint32 GetUniqueMeshletCount() const { return UniqueMeshletCount; }
     uint32 GetTotalMeshletInstances() const { return MeshletInstanceCount; }
     uint64 GetGpuPersistentBytes() const { return GpuPersistentBytes; }
+    const TArray<FGPUSceneInstance>& GetCachedInstances() const { return CachedInstances; }
 
     FRHIBufferRef InstanceBuffer;
     FRHIBufferRef MeshletBuffer;
@@ -49,8 +74,12 @@ public:
     FRHIBufferRef RTTriangleMaterialBuffer;
     FRHIBufferRef RTInstanceInfoBuffer;
     FRHIBufferRef EmissiveTriangleBuffer;
+    FRHIBufferRef EmissiveSourceBuffer;
+    FRHIBufferRef EmissiveBlockSumsBuffer;
     TArray<FRHIAccelerationStructureRef> ModelBLASList;
     FRHIAccelerationStructureRef TLAS;
+    FRHIAccelerationStructureRef TLASSlots[GMaxFramesInFlight];
+    FRHIBufferRef SkinnedRTInstBuffers[GMaxFramesInFlight];
 
     // Software fallback: 32x16x32 surface voxel albedo cache (float4: rgb=avg albedo+emissive, a=occupancy)
     FRHIBufferRef VoxelGridBuffer;
@@ -59,14 +88,32 @@ public:
     bool bHasVoxelGridData = false;
 
 private:
+    bool EnsureDynamicEmissivePipelines(FDynamicRHI& RHI);
+
     uint32 InstanceCount = 0;
     uint32 UniqueModelCount = 0;
     uint32 UniqueMeshletCount = 0;
     uint32 MeshletInstanceCount = 0;
     uint32 EmissiveTriangleCount = 0;
     uint64 GpuPersistentBytes = 0;
+    uint32 ActiveTLASSlot = 0;
+    uint32 ActiveSkinnedRTCount = 0;
+    uint64 TLASVersion = 0;
+    uint64 SlotTLASVersion[GMaxFramesInFlight]{ 0, 0 };
+
+    FRHIComputePipelineStateRef EmissiveTransformPSO;
+    FRHIComputePipelineStateRef EmissiveBlockScanPSO;
+    FRHIComputePipelineStateRef EmissiveGlobalScanPSO;
+    FRHIComputePipelineStateRef EmissiveNormalizePSO;
+
     TArray<FGPUSceneInstance> CachedInstances;
     TArray<const FPrimitiveSceneProxy*> InstanceProxies;
     TArray<float> CachedLocalRadii;
     TArray<FVector> CachedLocalCenters;
+    TArray<uint8> CachedMovedLastFrame;
+    TArray<uint8> CachedVisibleFlags;
+    TArray<uint32> CachedInstanceModelIndices;
+    TArray<FMatrix> CachedWorldMatrices;
+    TArray<uint8> CachedModelHasAlphaMasked;
+    TArray<uint8> CachedInstanceHasEmissive;
 };

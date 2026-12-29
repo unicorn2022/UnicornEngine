@@ -33,7 +33,7 @@ public:
     // Optional hardware ray tracing acceleration structures (VK_KHR_acceleration_structure + VK_KHR_ray_query)
     virtual FRHIAccelerationStructureRef BuildBottomLevelAS(const FRHIBLASGeometryDesc& /*Geom*/, FStringView /*DebugName*/) { return nullptr; }
     virtual FRHIAccelerationStructureRef BuildTopLevelAS(TSpan<const FRHITLASInstanceDesc> /*Instances*/, FStringView /*DebugName*/) { return nullptr; }
-    virtual void BindTopLevelAS(const FRHIAccelerationStructureRef& /*TLAS*/) {}
+    virtual void BindTopLevelAS(const FRHIAccelerationStructureRef& /*TLAS*/, uint32 /*Slot*/ = 0) {}
 
     // Frame execution (dispatches to RHI Thread when enabled)
     virtual void BeginFrame_RHI(uint64 FrameNumber) = 0;

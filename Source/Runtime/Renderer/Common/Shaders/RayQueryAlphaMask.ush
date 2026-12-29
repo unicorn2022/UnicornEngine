@@ -1,0 +1,113 @@
+// ============================================================================
+// Shared Hardware RayQuery Alpha-Mask Candidate Test & Skinned Hit Loader
+// ============================================================================
+#ifndef UNICORN_RAY_QUERY_ALPHA_MASK_USH
+#define UNICORN_RAY_QUERY_ALPHA_MASK_USH
+
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+static const uint UNICORN_RT_SKINNED_INSTANCE_FLAG = 0x800000u;
+
+bool EvalRayQueryAlphaMaskCandidate(
+    uint InstIdx,
+    uint PrimIdx,
+    float2 Bary,
+    RWByteAddressBuffer InfoBuf,
+    RWByteAddressBuffer RTIdxBuf,
+    RWByteAddressBuffer VtxBuf,
+    RWByteAddressBuffer TriMatBuf,
+    RWByteAddressBuffer MatBuf,
+    SamplerState RepSamp)
+{
+    if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
+    {
+        return true;
+    }
+
+    FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
+    uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
+    uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
+    FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
+    if ((Mat.Flags & 1u) == 0u)
+    {
+        return true;
+    }
+
+    uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+    if (AlbedoIdx == 0xFFFFu)
+    {
+        return true;
+    }
+
+    FTriangleIndicesGPU Tri = RTIdxBuf.Load<FTriangleIndicesGPU>(GlobalTriIdx * sizeof(FTriangleIndicesGPU));
+    FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>((Info.BaseVertex + Tri.I0) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>((Info.BaseVertex + Tri.I1) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>((Info.BaseVertex + Tri.I2) * sizeof(FStaticMeshVertexGPU));
+    float W0 = 1.0 - Bary.x - Bary.y;
+    float2 HitUV = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
+
+    float Cutoff = float(Mat.Flags >> 16u) / 65535.0;
+    float Alpha = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, HitUV, 1.0).a;
+    return (Alpha >= Cutoff);
+}
+
+bool LoadSkinnedRTHit(
+    uint InstIdx,
+    uint PrimIdx,
+    float2 Bary,
+    float3 RayDir,
+    uint SkinnedRTInstBufIdx,
+    uint SkinnedRTInstCount,
+    SamplerState RepSamp,
+    out float3 OutWorldNormal,
+    out float3 OutAlbedo)
+{
+    OutWorldNormal = -RayDir;
+    OutAlbedo = float3(0.75, 0.75, 0.75);
+    if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) == 0u || SkinnedRTInstBufIdx == 0xFFFFFFFFu)
+    {
+        return false;
+    }
+    uint SkinIdx = InstIdx & ~UNICORN_RT_SKINNED_INSTANCE_FLAG;
+    if (SkinIdx >= SkinnedRTInstCount)
+    {
+        return false;
+    }
+
+    RWByteAddressBuffer SkinInfoBuf = BindlessBuffers[NonUniformResourceIndex(SkinnedRTInstBufIdx)];
+    FSkinnedRTInstanceGPU SInfo = SkinInfoBuf.Load<FSkinnedRTInstanceGPU>(SkinIdx * sizeof(FSkinnedRTInstanceGPU));
+    RWByteAddressBuffer SVtxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.VertexBufIdx)];
+    RWByteAddressBuffer SIdxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.IndexBufIdx)];
+
+    FTriangleIndicesGPU Tri = SIdxBuf.Load<FTriangleIndicesGPU>(PrimIdx * sizeof(FTriangleIndicesGPU));
+    FSkinnedOutVertexGPU V0 = SVtxBuf.Load<FSkinnedOutVertexGPU>(Tri.I0 * sizeof(FSkinnedOutVertexGPU));
+    FSkinnedOutVertexGPU V1 = SVtxBuf.Load<FSkinnedOutVertexGPU>(Tri.I1 * sizeof(FSkinnedOutVertexGPU));
+    FSkinnedOutVertexGPU V2 = SVtxBuf.Load<FSkinnedOutVertexGPU>(Tri.I2 * sizeof(FSkinnedOutVertexGPU));
+
+    float W0 = 1.0 - Bary.x - Bary.y;
+    float3 N0 = float3(V0.NormX, V0.NormY, V0.NormZ);
+    float3 N1 = float3(V1.NormX, V1.NormY, V1.NormZ);
+    float3 N2 = float3(V2.NormX, V2.NormY, V2.NormZ);
+    float2 UV0 = float2(V0.U, V0.V);
+    float2 UV1 = float2(V1.U, V1.V);
+    float2 UV2 = float2(V2.U, V2.V);
+    float3 LocalN = normalize(N0 * W0 + N1 * Bary.x + N2 * Bary.y);
+    float2 HitUV  = UV0 * W0 + UV1 * Bary.x + UV2 * Bary.y;
+
+    float4x4 WMat = UnpackMat4(SInfo.WorldMatrix);
+    float3 WorldN = normalize(mul((float3x3)WMat, LocalN));
+    if (dot(WorldN, RayDir) > 0.0) WorldN = -WorldN;
+
+    float3 Albedo = SInfo.BaseColor;
+    if (SInfo.AlbedoTexIdx != 0xFFFFu && SInfo.AlbedoTexIdx != 0xFFFFFFFFu)
+    {
+        Albedo *= BindlessTextures[NonUniformResourceIndex(SInfo.AlbedoTexIdx)].SampleLevel(RepSamp, HitUV, 2.0).rgb;
+    }
+
+    OutWorldNormal = WorldN;
+    OutAlbedo = Albedo;
+    return true;
+}
+
+#endif

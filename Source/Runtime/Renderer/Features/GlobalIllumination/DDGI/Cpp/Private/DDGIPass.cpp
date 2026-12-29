@@ -304,6 +304,13 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     Vol.VoxelGridDimZ            = FGPUScene::VoxelGridDimZ;
     Vol.bHasVoxelGrid            = bHasVox ? 1u : 0u;
     Vol.MaxBounces               = std::clamp(MaxBounces, 1u, 8u);
+    Vol.TLASSlot                 = GPUScene ? GPUScene->GetActiveTLASSlot() : 0u;
+    {
+        FRHIBufferRef SkinRTBuf = GPUScene ? GPUScene->GetActiveSkinnedRTBuffer() : nullptr;
+        Vol.SkinnedRTInstBufIdx  = (SkinRTBuf && GPUScene->GetActiveSkinnedRTCount() > 0u) ? SkinRTBuf->GetBindlessIndex() : UINT32_MAX;
+        Vol.SkinnedRTInstCount   = GPUScene ? GPUScene->GetActiveSkinnedRTCount() : 0u;
+    }
+    Vol.RTPad0                   = 0u;
 
     FRDGTextureHandle CurrIrrH = Builder.RegisterExternalTexture(
         "DDGI_IrrAtlas_Curr", IrradianceAtlas[CurrIdx], bAtlasInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);

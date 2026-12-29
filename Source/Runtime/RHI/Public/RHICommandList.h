@@ -76,6 +76,8 @@ enum class ERHICommandType : uint8
     UpdateBuffer,
     BeginTimestamp,
     EndTimestamp,
+    BindTopLevelAS,
+    FlushPendingASBuilds,
     ExecuteCustomNative
 };
 
@@ -352,6 +354,12 @@ struct FRHICmdCustomNative
     uint32 CallbackIndex = 0;
 };
 
+struct FRHICmdBindTopLevelAS
+{
+    uint32 ASIndex = 0;
+    uint32 Slot = 0;
+};
+
 struct FRHICommandPacket
 {
     static constexpr size_t GRecentCacheSize = 16;
@@ -365,6 +373,7 @@ struct FRHICommandPacket
     TArray<FRHIBufferRef> KeepAliveBuffers;
     TArray<FRHIGraphicsPipelineStateRef> KeepAliveGraphicsPSOs;
     TArray<FRHIComputePipelineStateRef> KeepAliveComputePSOs;
+    TArray<FRHIAccelerationStructureRef> KeepAliveAS;
     TArray<std::function<void(void*)>> CustomCallbacks;
 
     // Small O(1) recent-pointer caches to avoid duplicate shared_ptr pushes in hot loops
@@ -486,6 +495,7 @@ struct FRHICommandPacket
         KeepAliveBuffers.clear();
         KeepAliveGraphicsPSOs.clear();
         KeepAliveComputePSOs.clear();
+        KeepAliveAS.clear();
         CustomCallbacks.clear();
         std::memset(RecentTextures, 0, sizeof(RecentTextures));
         std::memset(RecentBuffers, 0, sizeof(RecentBuffers));
@@ -549,6 +559,8 @@ public:
     }
     void BeginGpuTimestamp(FStringView PassName);
     void EndGpuTimestamp(FStringView PassName);
+    void BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS, uint32 Slot);
+    void FlushPendingASBuilds();
     void ExecuteCustomNative(std::function<void(void*)> Callback);
 
     TUniquePtr<FRHICommandPacket> ExtractPacket();

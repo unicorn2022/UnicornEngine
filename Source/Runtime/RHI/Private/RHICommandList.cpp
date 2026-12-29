@@ -328,6 +328,23 @@ void FRHICommandList::EndGpuTimestamp(FStringView PassName)
     Str[Len] = '\0';
 }
 
+void FRHICommandList::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS, uint32 Slot)
+{
+    if (!TLAS) return;
+    EnsurePacket();
+    const uint32 Idx = static_cast<uint32>(CurrentPacket->KeepAliveAS.size());
+    CurrentPacket->KeepAliveAS.push_back(TLAS);
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdBindTopLevelAS>(ERHICommandType::BindTopLevelAS);
+    Cmd->ASIndex = Idx;
+    Cmd->Slot = Slot;
+}
+
+void FRHICommandList::FlushPendingASBuilds()
+{
+    EnsurePacket();
+    CurrentPacket->AllocateCommand(ERHICommandType::FlushPendingASBuilds, 0);
+}
+
 void FRHICommandList::ExecuteCustomNative(std::function<void(void*)> Callback)
 {
     EnsurePacket();

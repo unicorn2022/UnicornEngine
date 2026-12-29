@@ -13,6 +13,20 @@ struct FSkinnedShadowDrawItem
     FMatrix LocalToWorld = FMatrix::Identity();
 };
 
+struct FSkinnedRTInstanceInput
+{
+    FRHIBufferRef VertexBuffer;
+    FRHIBufferRef IndexBuffer;
+    FRDGBufferHandle VertexBufferHandle;
+    uint32 VertexCount = 0;
+    uint32 TriangleCount = 0;
+    FMatrix LocalToWorld = FMatrix::Identity();
+    uint32 AlbedoTexIdx = 0xFFFFu;
+    FVector BaseColor = FVector(0.8f, 0.8f, 0.8f);
+    float Roughness = 0.5f;
+    bool bHasAlphaMasked = false;
+};
+
 class FSkeletalSkinningPass final : public FRenderPass
 {
 public:
@@ -41,6 +55,7 @@ public:
         uint64 FrameIndex);
 
     const TArray<FSkinnedShadowDrawItem>& GetShadowDrawItems() const { return LastShadowDrawItems; }
+    const TArray<FSkinnedRTInstanceInput>& GetRTInputs() const { return LastRTInputs; }
 
 private:
     struct FAssetRestCache
@@ -75,4 +90,5 @@ private:
     TMap<uint64, FInstanceSkinState> InstanceStates;
     TMap<uint64, FRDGBufferHandle> FrameSkinnedVBHandles;
     TArray<FSkinnedShadowDrawItem> LastShadowDrawItems;
+    TArray<FSkinnedRTInstanceInput> LastRTInputs;
 };

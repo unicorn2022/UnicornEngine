@@ -1,11 +1,25 @@
 #include "GPUScene.h"
 #include "DynamicRHI.h"
 #include "AssetImporter.h"
+#include "ShaderCompiler.h"
+#include "SkeletalSkinningPass.h"
 
 static_assert(sizeof(FStaticMeshVertex) == 48, "FStaticMeshVertex must be 48 bytes for VisibilityResolve");
 
 namespace
 {
+    struct FEmissiveUpdatePC
+    {
+        uint32 SourceBufIdx;
+        uint32 EmissiveBufIdx;
+        uint32 InstanceBufIdx;
+        uint32 BlockSumsBufIdx;
+        uint32 TriCount;
+        uint32 NumBlocks;
+        uint32 Pad0;
+        uint32 Pad1;
+    };
+
     float ComputeMaxScale(const FMatrix& M)
     {
         const float Sx = std::sqrt(M.M[0][0] * M.M[0][0] + M.M[0][1] * M.M[0][1] + M.M[0][2] * M.M[0][2]);
@@ -24,6 +38,7 @@ namespace
         uint32 RTFirstTriangle = 0;
         uint32 RTTriangleCount = 0;
         uint32 ModelIndex = 0;
+        bool bHasAlphaMasked = false;
     };
 }
 
@@ -160,7 +175,11 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 GML.Pad = 0;
                 Meshlets.push_back(GML);
 
-                // Collect opaque triangles for hardware RayQuery BLAS & material lookup
+                // Collect opaque/masked triangles for hardware RayQuery BLAS & material lookup
+                if (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].bAlphaMasked)
+                {
+                    Range.bHasAlphaMasked = true;
+                }
                 for (uint32 t = 0; t < ML.TriangleCount; ++t)
                 {
                     const uint32 BaseIdx = ML.FirstDrawIndex + t * 3u;
@@ -210,6 +229,11 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         InstanceProxies.push_back(Proxy.get());
         CachedLocalCenters.push_back(LocalCenter);
         CachedLocalRadii.push_back(LocalRadius);
+        CachedMovedLastFrame.push_back(0u);
+        CachedVisibleFlags.push_back(1u);
+        CachedInstanceModelIndices.push_back(Range.ModelIndex);
+        CachedWorldMatrices.push_back(Proxy->LocalToWorld);
+        CachedInstanceHasEmissive.push_back(0u);
 
         // Emit one culling work item per (Instance, Meshlet) pair
         MeshletInstances.reserve(MeshletInstances.size() + Range.MeshletCount);
@@ -302,9 +326,11 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         if (RHI.GetCapabilities().bRayQuery && RTIndexBuffer && VertexPoolBuffer)
         {
             ModelBLASList.resize(UniqueModelRanges.size());
+            CachedModelHasAlphaMasked.resize(UniqueModelRanges.size(), 0u);
             for (size_t m = 0; m < UniqueModelRanges.size(); ++m)
             {
                 const auto& R = UniqueModelRanges[m];
+                CachedModelHasAlphaMasked[m] = R.bHasAlphaMasked ? 1u : 0u;
                 if (R.RTTriangleCount == 0 || R.VertexCount == 0) continue;
                 FRHIBLASGeometryDesc Geom;
                 Geom.VertexBuffer = VertexPoolBuffer;
@@ -314,7 +340,18 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 Geom.IndexBuffer = RTIndexBuffer;
                 Geom.IndexOffsetBytes = static_cast<uint64>(R.RTFirstTriangle) * 3ull * sizeof(uint32);
                 Geom.TriangleCount = R.RTTriangleCount;
+                Geom.bOpaque = !R.bHasAlphaMasked;
                 ModelBLASList[m] = RHI.BuildBottomLevelAS(Geom, "GPUScene_BLAS_" + std::to_string(m));
+            }
+
+            for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+            {
+                SkinnedRTInstBuffers[s] = RHI.CreateBuffer({
+                    static_cast<uint64>(MaxSkinnedRTInstances) * sizeof(FSkinnedRTInstanceGPU),
+                    sizeof(FSkinnedRTInstanceGPU),
+                    EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+                    FString("GPUScene_SkinnedRTInstances_") + std::to_string(s)
+                });
             }
 
             TArray<FRHITLASInstanceDesc> TLASInstances;
@@ -337,7 +374,14 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 TLAS = RHI.BuildTopLevelAS(TLASInstances, "GPUScene_TLAS");
                 if (TLAS)
                 {
-                    RHI.BindTopLevelAS(TLAS);
+                    TLASVersion = 1;
+                    ActiveTLASSlot = 0;
+                    for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+                    {
+                        TLASSlots[s] = TLAS;
+                        SlotTLASVersion[s] = TLASVersion;
+                        RHI.BindTopLevelAS(TLAS, s);
+                    }
                 }
             }
         }
@@ -418,6 +462,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         constexpr uint32 MaxEmissiveTriangles = 65536u;
         constexpr float MinEmissiveLuma = 0.08f;
         TArray<FGPUEmissiveTriangle> EmissiveTris;
+        TArray<FGPUEmissiveSourceTriangle> EmissiveSrcTris;
         TMap<FString, TSharedPtr<UTexture2D>> EmTexCache;
         auto SampleEmissiveTexRGB = [&](const UTexture2D& Tex, float U, float V, float OutRGB[3])
         {
@@ -502,16 +547,43 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 E.Emissive = { EffEmissive[0], EffEmissive[1], EffEmissive[2] };
                 E.TotalPower = 0.0f;
                 EmissiveTris.push_back(E);
+
+                FGPUEmissiveSourceTriangle S{};
+                S.LocalV0 = { V0.Position[0], V0.Position[1], V0.Position[2] };
+                S.InstanceID = static_cast<uint32>(i);
+                S.LocalV1 = { V1.Position[0], V1.Position[1], V1.Position[2] };
+                S.LocalV2 = { V2.Position[0], V2.Position[1], V2.Position[2] };
+                S.Emissive = { EffEmissive[0], EffEmissive[1], EffEmissive[2] };
+                EmissiveSrcTris.push_back(S);
             }
         }
         if (EmissiveTris.size() > MaxEmissiveTriangles)
         {
+            TArray<uint32> Order(EmissiveTris.size());
+            for (uint32 idx = 0; idx < static_cast<uint32>(Order.size()); ++idx) Order[idx] = idx;
             std::partial_sort(
-                EmissiveTris.begin(),
-                EmissiveTris.begin() + MaxEmissiveTriangles,
-                EmissiveTris.end(),
-                [](const FGPUEmissiveTriangle& A, const FGPUEmissiveTriangle& B) { return A.Power > B.Power; });
-            EmissiveTris.resize(MaxEmissiveTriangles);
+                Order.begin(),
+                Order.begin() + MaxEmissiveTriangles,
+                Order.end(),
+                [&](uint32 A, uint32 B) { return EmissiveTris[A].Power > EmissiveTris[B].Power; });
+            TArray<FGPUEmissiveTriangle> TopTris;
+            TArray<FGPUEmissiveSourceTriangle> TopSrcs;
+            TopTris.reserve(MaxEmissiveTriangles);
+            TopSrcs.reserve(MaxEmissiveTriangles);
+            for (uint32 k = 0; k < MaxEmissiveTriangles; ++k)
+            {
+                TopTris.push_back(EmissiveTris[Order[k]]);
+                TopSrcs.push_back(EmissiveSrcTris[Order[k]]);
+            }
+            EmissiveTris.swap(TopTris);
+            EmissiveSrcTris.swap(TopSrcs);
+        }
+        for (const auto& S : EmissiveSrcTris)
+        {
+            if (S.InstanceID < CachedInstanceHasEmissive.size())
+            {
+                CachedInstanceHasEmissive[S.InstanceID] = 1u;
+            }
         }
         float TotalEmPower = 0.0f;
         for (auto& E : EmissiveTris)
@@ -520,6 +592,8 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             E.CumulativeCDF = TotalEmPower;
         }
         EmissiveTriangleBuffer.reset();
+        EmissiveSourceBuffer.reset();
+        EmissiveBlockSumsBuffer.reset();
         EmissiveTriangleCount = 0;
         if (!EmissiveTris.empty() && TotalEmPower > 1e-5f)
         {
@@ -534,10 +608,17 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             EmissiveTriangleBuffer = RHI.CreateBuffer(
                 { EmBytes, sizeof(FGPUEmissiveTriangle), EBufferUsageFlags::StorageBuffer, "GPUScene_EmissiveTriangles" },
                 EmissiveTris.data());
+            const uint64 SrcBytes = static_cast<uint64>(EmissiveSrcTris.size() * sizeof(FGPUEmissiveSourceTriangle));
+            EmissiveSourceBuffer = RHI.CreateBuffer(
+                { SrcBytes, sizeof(FGPUEmissiveSourceTriangle), EBufferUsageFlags::StorageBuffer, "GPUScene_EmissiveSource" },
+                EmissiveSrcTris.data());
+            const uint64 BlockBytes = 257ull * sizeof(float);
+            EmissiveBlockSumsBuffer = RHI.CreateBuffer(
+                { BlockBytes, sizeof(float), EBufferUsageFlags::StorageBuffer, "GPUScene_EmissiveBlockSums" });
             if (EmissiveTriangleBuffer)
             {
                 EmissiveTriangleCount = static_cast<uint32>(EmissiveTris.size());
-                GpuPersistentBytes += EmBytes;
+                GpuPersistentBytes += EmBytes + SrcBytes + BlockBytes;
             }
         }
     }
@@ -552,44 +633,115 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         static_cast<double>(GpuPersistentBytes) / 1024.0);
 }
 
-void FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene)
+bool FGPUScene::UpdateInstanceTransformCpu(
+    FGPUSceneInstance& Inst,
+    const FVector& LocalCenter,
+    float LocalRadius,
+    bool bVisible,
+    const FMatrix& LocalToWorld,
+    uint8& InOutMovedLastFrame,
+    bool* OutTLASDirty)
 {
+    if (!bVisible)
+    {
+        bool bChanged = false;
+        if (Inst.WorldBoundsSphere[3] >= 0.0f)
+        {
+            std::memset(Inst.WorldMatrix, 0, sizeof(Inst.WorldMatrix));
+            Inst.WorldBoundsSphere[3] = -1.0f;
+            bChanged = true;
+            if (OutTLASDirty) *OutTLASDirty = true;
+        }
+        InOutMovedLastFrame = 0u;
+        return bChanged;
+    }
+
+    const bool bMatChanged = std::memcmp(Inst.WorldMatrix, LocalToWorld.Data(), sizeof(Inst.WorldMatrix)) != 0;
+    const bool bWasHidden = (Inst.WorldBoundsSphere[3] < 0.0f);
+    if (bMatChanged || bWasHidden)
+    {
+        std::memcpy(Inst.PrevWorldMatrix, bWasHidden ? LocalToWorld.Data() : Inst.WorldMatrix, sizeof(Inst.PrevWorldMatrix));
+        std::memcpy(Inst.WorldMatrix, LocalToWorld.Data(), sizeof(Inst.WorldMatrix));
+        const FVector WC = LocalToWorld.TransformPosition(LocalCenter);
+        const float WR = LocalRadius * ComputeMaxScale(LocalToWorld) * 1.05f;
+        Inst.WorldBoundsSphere[0] = WC.X;
+        Inst.WorldBoundsSphere[1] = WC.Y;
+        Inst.WorldBoundsSphere[2] = WC.Z;
+        Inst.WorldBoundsSphere[3] = WR;
+        InOutMovedLastFrame = bMatChanged ? 1u : 0u;
+        if (OutTLASDirty) *OutTLASDirty = true;
+        return true;
+    }
+
+    // M21-1: Zero out ghost motion vector on the first frame after an object stops moving
+    if (InOutMovedLastFrame != 0u)
+    {
+        std::memcpy(Inst.PrevWorldMatrix, Inst.WorldMatrix, sizeof(Inst.PrevWorldMatrix));
+        InOutMovedLastFrame = 0u;
+        return true;
+    }
+    return false;
+}
+
+bool FGPUScene::EnsureDynamicEmissivePipelines(FDynamicRHI& RHI)
+{
+    if (EmissiveTransformPSO && EmissiveBlockScanPSO && EmissiveGlobalScanPSO && EmissiveNormalizePSO)
+    {
+        return true;
+    }
+    auto& SCM = FShaderCompilerManager::Get();
+    auto LoadCS = [&](const char* Entry, const char* Name) -> FRHIComputePipelineStateRef
+    {
+        auto Out = SCM.CompileShader({ "/Engine/Common/EmissiveTableUpdate.usf", Entry, EShaderFrequency::Compute });
+        if (!Out.bSuccess) return nullptr;
+        auto Sh = RHI.CreateShader(EShaderFrequency::Compute, Out.SpirvBytes, Entry, Name);
+        return Sh ? RHI.CreateComputePipelineState(Sh, Name) : nullptr;
+    };
+    EmissiveTransformPSO  = LoadCS("TransformAndPowerCS", "Emissive_TransformPSO");
+    EmissiveBlockScanPSO  = LoadCS("PrefixSumBlockCS",    "Emissive_BlockScanPSO");
+    EmissiveGlobalScanPSO = LoadCS("ScanBlockSumsCS",     "Emissive_GlobalScanPSO");
+    EmissiveNormalizePSO  = LoadCS("NormalizeCdfCS",      "Emissive_NormalizePSO");
+    return EmissiveTransformPSO && EmissiveBlockScanPSO && EmissiveGlobalScanPSO && EmissiveNormalizePSO;
+}
+
+bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene, bool* OutTLASDirty, bool* OutEmissiveDirty)
+{
+    if (OutTLASDirty) *OutTLASDirty = false;
+    if (OutEmissiveDirty) *OutEmissiveDirty = false;
     if (!InstanceBuffer || CachedInstances.empty() || Scene.Primitives.size() < CachedInstances.size())
     {
-        return;
+        return false;
     }
 
     bool bDirty = false;
+    bool bTLASDirty = false;
+    bool bEmissiveDirty = false;
     for (size_t i = 0; i < CachedInstances.size(); ++i)
     {
         const auto& Proxy = Scene.Primitives[i];
         if (!Proxy) continue;
-        auto& Inst = CachedInstances[i];
-
-        if (!Proxy->bVisible)
+        bool bInstTLAS = false;
+        const bool bChanged = UpdateInstanceTransformCpu(
+            CachedInstances[i],
+            CachedLocalCenters[i],
+            CachedLocalRadii[i],
+            Proxy->bVisible,
+            Proxy->LocalToWorld,
+            CachedMovedLastFrame[i],
+            &bInstTLAS);
+        if (bChanged)
         {
-            if (Inst.WorldBoundsSphere[3] >= 0.0f)
-            {
-                std::memset(Inst.WorldMatrix, 0, sizeof(Inst.WorldMatrix));
-                Inst.WorldBoundsSphere[3] = -1.0f;
-                bDirty = true;
-            }
-            continue;
-        }
-
-        const bool bMatChanged = std::memcmp(Inst.WorldMatrix, Proxy->LocalToWorld.Data(), sizeof(Inst.WorldMatrix)) != 0;
-        const bool bWasHidden = (Inst.WorldBoundsSphere[3] < 0.0f);
-        if (bMatChanged || bWasHidden)
-        {
-            std::memcpy(Inst.PrevWorldMatrix, bWasHidden ? Proxy->LocalToWorld.Data() : Inst.WorldMatrix, sizeof(Inst.PrevWorldMatrix));
-            std::memcpy(Inst.WorldMatrix, Proxy->LocalToWorld.Data(), sizeof(Inst.WorldMatrix));
-            const FVector WC = Proxy->LocalToWorld.TransformPosition(CachedLocalCenters[i]);
-            const float WR = CachedLocalRadii[i] * ComputeMaxScale(Proxy->LocalToWorld) * 1.05f;
-            Inst.WorldBoundsSphere[0] = WC.X;
-            Inst.WorldBoundsSphere[1] = WC.Y;
-            Inst.WorldBoundsSphere[2] = WC.Z;
-            Inst.WorldBoundsSphere[3] = WR;
             bDirty = true;
+            if (bInstTLAS)
+            {
+                bTLASDirty = true;
+                CachedVisibleFlags[i] = Proxy->bVisible ? 1u : 0u;
+                CachedWorldMatrices[i] = Proxy->LocalToWorld;
+                if (i < CachedInstanceHasEmissive.size() && CachedInstanceHasEmissive[i] != 0u)
+                {
+                    bEmissiveDirty = true;
+                }
+            }
         }
     }
 
@@ -597,19 +749,208 @@ void FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
     {
         Cmd.UpdateBuffer(InstanceBuffer, CachedInstances.data(), CachedInstances.size() * sizeof(FGPUSceneInstance));
     }
+    if (OutTLASDirty) *OutTLASDirty = bTLASDirty;
+    if (OutEmissiveDirty) *OutEmissiveDirty = bEmissiveDirty;
+    return bDirty;
+}
+
+void FGPUScene::AddDynamicSyncToRDG(
+    FRDGBuilder& Builder,
+    FDynamicRHI& RHI,
+    const FScene& Scene,
+    TSpan<const FSkinnedRTInstanceInput> SkinnedInputs,
+    uint64 FrameIndex)
+{
+    if (!InstanceBuffer || CachedInstances.empty())
+    {
+        return;
+    }
+
+    TArray<FRDGBufferUsage> BufferReads;
+    BufferReads.reserve(SkinnedInputs.size());
+    TArray<FSkinnedRTInstanceInput> InputsCopy(SkinnedInputs.begin(), SkinnedInputs.end());
+    for (const auto& SIn : InputsCopy)
+    {
+        if (SIn.VertexBufferHandle.IsValid())
+        {
+            BufferReads.push_back({ SIn.VertexBufferHandle, ERHIAccess::SRVCompute });
+        }
+    }
+
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+
+    Builder.AddPass("GPUScene_DynamicSync", {}, {}, BufferReads, {},
+        [this, &RHI, &Scene, InputsCopy = std::move(InputsCopy), Slot](FRDGPassExecuteContext& Ctx)
+    {
+        auto& Cmd = Ctx.RHICmdList;
+        bool bTLASDirty = false;
+        bool bEmissiveDirty = false;
+        SyncInstanceTransforms(Cmd, Scene, &bTLASDirty, &bEmissiveDirty);
+
+        if (bTLASDirty)
+        {
+            ++TLASVersion;
+        }
+
+        // Dynamic GPU emissive triangle CDF rebuild when an emissive instance moved/toggled
+        if (bEmissiveDirty && EmissiveTriangleCount > 0 && EmissiveSourceBuffer && EmissiveTriangleBuffer && EmissiveBlockSumsBuffer &&
+            EnsureDynamicEmissivePipelines(RHI))
+        {
+            const uint32 NumBlocks = (EmissiveTriangleCount + 255u) / 256u;
+            FEmissiveUpdatePC PC{};
+            PC.SourceBufIdx    = EmissiveSourceBuffer->GetBindlessIndex();
+            PC.EmissiveBufIdx  = EmissiveTriangleBuffer->GetBindlessIndex();
+            PC.InstanceBufIdx  = InstanceBuffer->GetBindlessIndex();
+            PC.BlockSumsBufIdx = EmissiveBlockSumsBuffer->GetBindlessIndex();
+            PC.TriCount        = EmissiveTriangleCount;
+            PC.NumBlocks       = NumBlocks;
+
+            Cmd.TransitionBuffer(EmissiveTriangleBuffer, ERHIAccess::SRVCompute, ERHIAccess::UAVCompute);
+            Cmd.SetComputePipeline(EmissiveTransformPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch((EmissiveTriangleCount + 63u) / 64u, 1u, 1u);
+
+            Cmd.TransitionBuffer(EmissiveTriangleBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+            Cmd.SetComputePipeline(EmissiveBlockScanPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch(NumBlocks, 1u, 1u);
+
+            Cmd.TransitionBuffer(EmissiveBlockSumsBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+            Cmd.SetComputePipeline(EmissiveGlobalScanPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch(1u, 1u, 1u);
+
+            Cmd.TransitionBuffer(EmissiveBlockSumsBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
+            Cmd.TransitionBuffer(EmissiveTriangleBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+            Cmd.SetComputePipeline(EmissiveNormalizePSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch(NumBlocks, 1u, 1u);
+            Cmd.TransitionBuffer(EmissiveTriangleBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
+        }
+
+        // Dynamic TLAS & skeletal BLAS rebuild (rotated per frame slot so in-flight GPU work is never overwritten)
+        if (RHI.GetCapabilities().bRayQuery && HasAccelerationStructure())
+        {
+            const bool bNeedSkinned = !InputsCopy.empty() || ActiveSkinnedRTCount > 0;
+            if (SlotTLASVersion[Slot] != TLASVersion || bNeedSkinned)
+            {
+                TArray<FRHITLASInstanceDesc> TLASInstances;
+                TLASInstances.reserve(CachedInstances.size() + InputsCopy.size());
+
+                for (size_t i = 0; i < CachedInstances.size(); ++i)
+                {
+                    const uint32 ModelIdx = CachedInstanceModelIndices[i];
+                    if (ModelIdx < ModelBLASList.size() && ModelBLASList[ModelIdx])
+                    {
+                        FRHITLASInstanceDesc Desc;
+                        Desc.BlasDeviceAddress = ModelBLASList[ModelIdx]->GetDeviceAddress();
+                        Desc.CustomInstanceId = static_cast<uint32>(i);
+                        Desc.Mask = (CachedVisibleFlags[i] != 0u) ? 0xFFu : 0x00u;
+                        Desc.WorldMatrix = CachedWorldMatrices[i];
+                        TLASInstances.push_back(Desc);
+                    }
+                }
+
+                TArray<FSkinnedRTInstanceGPU> SkinnedGPU;
+                const uint32 SkinnedCap = static_cast<uint32>(std::min<size_t>(InputsCopy.size(), MaxSkinnedRTInstances));
+                SkinnedGPU.reserve(SkinnedCap);
+                for (uint32 k = 0; k < SkinnedCap; ++k)
+                {
+                    const auto& SIn = InputsCopy[k];
+                    if (!SIn.VertexBuffer || !SIn.IndexBuffer || SIn.VertexCount == 0 || SIn.TriangleCount == 0)
+                    {
+                        continue;
+                    }
+                    FRHIBLASGeometryDesc Geom;
+                    Geom.VertexBuffer = SIn.VertexBuffer;
+                    Geom.VertexOffsetBytes = 0;
+                    Geom.VertexStride = sizeof(FSkinnedOutVertexGPU);
+                    Geom.VertexCount = SIn.VertexCount;
+                    Geom.IndexBuffer = SIn.IndexBuffer;
+                    Geom.IndexOffsetBytes = 0;
+                    Geom.TriangleCount = SIn.TriangleCount;
+                    Geom.bOpaque = !SIn.bHasAlphaMasked;
+                    FRHIAccelerationStructureRef SkinnedBLAS = RHI.BuildBottomLevelAS(Geom, "GPUScene_SkinnedBLAS_" + std::to_string(k));
+                    if (!SkinnedBLAS) continue;
+
+                    const uint32 SkinSlotIdx = static_cast<uint32>(SkinnedGPU.size());
+                    FRHITLASInstanceDesc Desc;
+                    Desc.BlasDeviceAddress = SkinnedBLAS->GetDeviceAddress();
+                    Desc.CustomInstanceId = 0x800000u | SkinSlotIdx;
+                    Desc.Mask = 0xFFu;
+                    Desc.WorldMatrix = SIn.LocalToWorld;
+                    TLASInstances.push_back(Desc);
+
+                    FSkinnedRTInstanceGPU SG{};
+                    SG.WorldMatrix.StoreFrom(SIn.LocalToWorld);
+                    SG.VertexBufIdx = SIn.VertexBuffer->GetBindlessIndex();
+                    SG.IndexBufIdx = SIn.IndexBuffer->GetBindlessIndex();
+                    SG.AlbedoTexIdx = SIn.AlbedoTexIdx;
+                    SG.BaseColor = { SIn.BaseColor.X, SIn.BaseColor.Y, SIn.BaseColor.Z };
+                    SG.Roughness = SIn.Roughness;
+                    SkinnedGPU.push_back(SG);
+                }
+
+                if (!SkinnedGPU.empty() && SkinnedRTInstBuffers[Slot])
+                {
+                    Cmd.UpdateBuffer(SkinnedRTInstBuffers[Slot], SkinnedGPU.data(), static_cast<uint64>(SkinnedGPU.size() * sizeof(FSkinnedRTInstanceGPU)));
+                }
+                ActiveSkinnedRTCount = static_cast<uint32>(SkinnedGPU.size());
+
+                if (!TLASInstances.empty())
+                {
+                    FRHIAccelerationStructureRef NewTLAS = RHI.BuildTopLevelAS(TLASInstances, "GPUScene_TLAS_Dynamic_" + std::to_string(Slot));
+                    if (NewTLAS)
+                    {
+                        TLASSlots[Slot] = NewTLAS;
+                        TLAS = NewTLAS;
+                        ActiveTLASSlot = Slot;
+                        SlotTLASVersion[Slot] = TLASVersion;
+                        Cmd.BindTopLevelAS(NewTLAS, Slot);
+                        Cmd.FlushPendingASBuilds();
+                    }
+                }
+            }
+            else
+            {
+                ActiveTLASSlot = Slot;
+            }
+        }
+    }, /*bNeverCull=*/true);
 }
 
 void FGPUScene::Shutdown()
 {
+    EmissiveNormalizePSO.reset();
+    EmissiveGlobalScanPSO.reset();
+    EmissiveBlockScanPSO.reset();
+    EmissiveTransformPSO.reset();
+    CachedInstanceHasEmissive.clear();
+    CachedModelHasAlphaMasked.clear();
+    CachedWorldMatrices.clear();
+    CachedInstanceModelIndices.clear();
+    CachedVisibleFlags.clear();
+    CachedMovedLastFrame.clear();
     CachedInstances.clear();
     InstanceProxies.clear();
     CachedLocalCenters.clear();
     CachedLocalRadii.clear();
+    for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+    {
+        TLASSlots[s].reset();
+        SkinnedRTInstBuffers[s].reset();
+        SlotTLASVersion[s] = 0;
+    }
     TLAS.reset();
+    ActiveTLASSlot = 0;
+    ActiveSkinnedRTCount = 0;
+    TLASVersion = 0;
     ModelBLASList.clear();
     RTInstanceInfoBuffer.reset();
     RTTriangleMaterialBuffer.reset();
     RTIndexBuffer.reset();
+    EmissiveBlockSumsBuffer.reset();
+    EmissiveSourceBuffer.reset();
     EmissiveTriangleBuffer.reset();
     EmissiveTriangleCount = 0;
     VoxelGridBuffer.reset();

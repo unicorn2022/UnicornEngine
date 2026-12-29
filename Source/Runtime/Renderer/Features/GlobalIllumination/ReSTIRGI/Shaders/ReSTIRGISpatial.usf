@@ -5,6 +5,7 @@
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
+#include "/Engine/Common/RayQueryAlphaMask.ush"
 
 struct FReSTIRSpatialPC
 {
@@ -158,9 +159,37 @@ bool CheckVisibility(
         Desc.TMin      = max(0.15, RayBias * 0.5);
         Desc.TMax      = max(Dist - max(0.4, RayBias), 0.2);
 
-        RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
-        Q.TraceRayInline(BindlessTLAS, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
-        while (Q.Proceed()) {}
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
+        Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(View.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
+        while (Q.Proceed())
+        {
+            if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (View.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu &&
+                    View.GPUSceneRTIndexBufIdx != 0xFFFFFFFFu &&
+                    View.GPUSceneVertexBufIdx != 0xFFFFFFFFu &&
+                    View.GPUSceneRTTriMatBufIdx != 0xFFFFFFFFu &&
+                    View.GPUSceneMaterialBufIdx != 0xFFFFFFFFu)
+                {
+                    RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
+                    RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
+                    RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
+                    RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
+                    RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
+                    SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
+                    if (EvalRayQueryAlphaMaskCandidate(
+                        Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
+                        InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp))
+                    {
+                        Q.CommitNonOpaqueTriangleHit();
+                    }
+                }
+                else
+                {
+                    Q.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
         return Q.CommittedStatus() == COMMITTED_NOTHING;
     }
 #endif

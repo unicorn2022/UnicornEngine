@@ -1,0 +1,181 @@
+// ============================================================================
+// GPU Dynamic Emissive Triangle Table Update & Power-Weighted Prefix Sum CDF
+// Strictly uses SharedGpuTypes.h contracts (0 raw byte offsets).
+// Supports up to 256 * 256 = 65,536 emissive triangles.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FEmissiveUpdatePC
+{
+    uint SourceBufIdx;
+    uint EmissiveBufIdx;
+    uint InstanceBufIdx;
+    uint BlockSumsBufIdx;
+    uint TriCount;
+    uint NumBlocks;
+    uint Pad0;
+    uint Pad1;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FEmissiveUpdatePC> PC;
+
+float EmissiveLuma(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+[numthreads(64, 1, 1)]
+void TransformAndPowerCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint Idx = DTid.x;
+    if (Idx >= PC.TriCount)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer SrcBuf  = BindlessBuffers[NonUniformResourceIndex(PC.SourceBufIdx)];
+    RWByteAddressBuffer DstBuf  = BindlessBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
+    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufIdx)];
+
+    FGPUEmissiveSourceTriangle Src = SrcBuf.Load<FGPUEmissiveSourceTriangle>(Idx * sizeof(FGPUEmissiveSourceTriangle));
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Src.InstanceID * sizeof(FGPUSceneInstance));
+
+    FGPUEmissiveTriangle Out;
+    Out.CumulativeCDF = 0.0;
+    Out.TotalPower = 0.0;
+    Out.Emissive = Src.Emissive;
+
+    if (Inst.WorldBoundsSphere[3] < 0.0)
+    {
+        Out.V0 = float3(0.0, 0.0, 0.0);
+        Out.V1 = float3(0.0, 0.0, 0.0);
+        Out.V2 = float3(0.0, 0.0, 0.0);
+        Out.Area = 0.0;
+        Out.Power = 0.0;
+        DstBuf.Store<FGPUEmissiveTriangle>(Idx * sizeof(FGPUEmissiveTriangle), Out);
+        return;
+    }
+
+    float4x4 WMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    float3 WV0 = mul(WMat, float4(Src.LocalV0, 1.0)).xyz;
+    float3 WV1 = mul(WMat, float4(Src.LocalV1, 1.0)).xyz;
+    float3 WV2 = mul(WMat, float4(Src.LocalV2, 1.0)).xyz;
+    float Area = 0.5 * length(cross(WV1 - WV0, WV2 - WV0));
+    float Power = (Area > 1e-3) ? (Area * EmissiveLuma(Src.Emissive)) : 0.0;
+
+    Out.V0 = WV0;
+    Out.V1 = WV1;
+    Out.V2 = WV2;
+    Out.Area = Area;
+    Out.Power = Power;
+    DstBuf.Store<FGPUEmissiveTriangle>(Idx * sizeof(FGPUEmissiveTriangle), Out);
+}
+
+groupshared float GScanData[256];
+
+[numthreads(256, 1, 1)]
+void PrefixSumBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint3 DTid : SV_DispatchThreadID)
+{
+    uint Local = GTid.x;
+    uint Global = DTid.x;
+
+    RWByteAddressBuffer DstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
+    RWByteAddressBuffer BlockBuf = BindlessBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
+
+    FGPUEmissiveTriangle Tri;
+    float Val = 0.0;
+    if (Global < PC.TriCount)
+    {
+        Tri = DstBuf.Load<FGPUEmissiveTriangle>(Global * sizeof(FGPUEmissiveTriangle));
+        Val = max(Tri.Power, 0.0);
+    }
+
+    GScanData[Local] = Val;
+    GroupMemoryBarrierWithGroupSync();
+
+    // Hillis-Steele inclusive scan inside the 256-thread block
+    [unroll]
+    for (uint Offset = 1u; Offset < 256u; Offset <<= 1u)
+    {
+        float AddVal = (Local >= Offset) ? GScanData[Local - Offset] : 0.0;
+        GroupMemoryBarrierWithGroupSync();
+        GScanData[Local] += AddVal;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (Global < PC.TriCount)
+    {
+        Tri.CumulativeCDF = GScanData[Local];
+        DstBuf.Store<FGPUEmissiveTriangle>(Global * sizeof(FGPUEmissiveTriangle), Tri);
+    }
+
+    if (Local == 255u && Gid.x < PC.NumBlocks)
+    {
+        BlockBuf.Store<float>(Gid.x * sizeof(float), GScanData[255u]);
+    }
+}
+
+[numthreads(256, 1, 1)]
+void ScanBlockSumsCS(uint3 GTid : SV_GroupThreadID)
+{
+    uint Local = GTid.x;
+    RWByteAddressBuffer BlockBuf = BindlessBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
+
+    float Val = (Local < PC.NumBlocks) ? BlockBuf.Load<float>(Local * sizeof(float)) : 0.0;
+    GScanData[Local] = Val;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint Offset = 1u; Offset < 256u; Offset <<= 1u)
+    {
+        float AddVal = (Local >= Offset) ? GScanData[Local - Offset] : 0.0;
+        GroupMemoryBarrierWithGroupSync();
+        GScanData[Local] += AddVal;
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (Local < PC.NumBlocks)
+    {
+        float Exclusive = GScanData[Local] - Val;
+        BlockBuf.Store<float>(Local * sizeof(float), Exclusive);
+    }
+
+    // Store total power at slot [NumBlocks]
+    if (Local == 0u)
+    {
+        float Total = (PC.NumBlocks > 0u) ? GScanData[PC.NumBlocks - 1u] : 0.0;
+        BlockBuf.Store<float>(PC.NumBlocks * sizeof(float), Total);
+    }
+}
+
+[numthreads(256, 1, 1)]
+void NormalizeCdfCS(uint3 Gid : SV_GroupID, uint3 DTid : SV_DispatchThreadID)
+{
+    uint Global = DTid.x;
+    if (Global >= PC.TriCount)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer DstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
+    RWByteAddressBuffer BlockBuf = BindlessBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
+
+    float BlockOffset = BlockBuf.Load<float>(Gid.x * sizeof(float));
+    float TotalPower  = BlockBuf.Load<float>(PC.NumBlocks * sizeof(float));
+
+    FGPUEmissiveTriangle Tri = DstBuf.Load<FGPUEmissiveTriangle>(Global * sizeof(FGPUEmissiveTriangle));
+    if (TotalPower > 1e-5)
+    {
+        float Prefix = Tri.CumulativeCDF + BlockOffset;
+        Tri.CumulativeCDF = (Global + 1u == PC.TriCount) ? 1.0 : saturate(Prefix / TotalPower);
+        Tri.TotalPower = TotalPower;
+    }
+    else
+    {
+        Tri.CumulativeCDF = float(Global + 1u) / float(max(PC.TriCount, 1u));
+        Tri.TotalPower = 0.0;
+    }
+    DstBuf.Store<FGPUEmissiveTriangle>(Global * sizeof(FGPUEmissiveTriangle), Tri);
+}

@@ -207,7 +207,7 @@ public:
 
     FRHIAccelerationStructureRef BuildBottomLevelAS(const FRHIBLASGeometryDesc& Geom, FStringView DebugName) override;
     FRHIAccelerationStructureRef BuildTopLevelAS(TSpan<const FRHITLASInstanceDesc> Instances, FStringView DebugName) override;
-    void BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS) override;
+    void BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS, uint32 Slot = 0) override;
 
     void BeginFrame_RHI(uint64 FrameNumber) override;
     void SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool bPresent = true) override;

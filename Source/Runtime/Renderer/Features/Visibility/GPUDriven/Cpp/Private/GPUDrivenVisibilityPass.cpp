@@ -458,12 +458,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             });
         }
 
-        // Upload camera matrices & live instance transforms strictly on RHIThread after semaphore wait
+        // Upload camera matrices strictly on RHIThread after semaphore wait
+        // (Instance transforms, TLAS, and dynamic emissive CDF are synced by FGPUScene::AddDynamicSyncToRDG)
         Cmd.UpdateBuffer(ActiveCamBuf, &CamData, sizeof(CamData));
-        if (SceneForSync)
-        {
-            GPUScene.SyncInstanceTransforms(Cmd, *SceneForSync);
-        }
 
         // Clear DrawCount and OccludedCount
         Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::IndirectArgs, ERHIAccess::CopyDst);
