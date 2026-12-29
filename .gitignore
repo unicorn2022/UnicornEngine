@@ -9,6 +9,7 @@ cache/
 Tests/regression/output/
 .vs/
 CMakeUserPresets.json
+Exports/
 
 # Compiler / linker outputs
 *.obj
