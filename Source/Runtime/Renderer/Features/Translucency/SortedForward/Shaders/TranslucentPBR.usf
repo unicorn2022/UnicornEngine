@@ -16,11 +16,6 @@ struct FTranslucentPC
 [[vk::push_constant]]
 ConstantBuffer<FTranslucentPC> PC;
 
-float4x4 LoadMat4(ByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRO(Buf, ByteOffset);
-}
-
 struct FVSInput
 {
     [[vk::location(0)]] float3 Position : POSITION;
@@ -42,11 +37,12 @@ FVSOutput MainVS(FVSInput Input)
     ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
     ByteAddressBuffer ObjBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ObjectBufIdx)];
 
-    float4x4 ViewProj     = LoadMat4(ViewBuf, 0u);
+    FTranslucentViewUniformGPU ViewU = ViewBuf.Load<FTranslucentViewUniformGPU>(0u);
+    float4x4 ViewProj = UnpackMat4(ViewU.ViewProj);
 #ifdef TRANSMISSIVE_ASSET
-    float4x4 LocalToWorld = LoadMat4(ObjBuf, PC.ObjectIndex * 128u);
+    float4x4 LocalToWorld = UnpackMat4(ObjBuf.Load<FTranslucentAssetGPU>(PC.ObjectIndex * sizeof(FTranslucentAssetGPU)).World);
 #else
-    float4x4 LocalToWorld = LoadMat4(ObjBuf, PC.ObjectIndex * 96u);
+    float4x4 LocalToWorld = UnpackMat4(ObjBuf.Load<FTranslucentProcGPU>(PC.ObjectIndex * sizeof(FTranslucentProcGPU)).World);
 #endif
 
     float4 WorldPos = mul(LocalToWorld, float4(Input.Position, 1.0));
@@ -69,7 +65,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     uint PLCount      = min(asuint(SunColCnt.w), 8u);
 
 #ifdef TRANSMISSIVE_ASSET
-    FTranslucentAssetGPU Obj = ObjBuf.Load<FTranslucentAssetGPU>(PC.ObjectIndex * 128u);
+    FTranslucentAssetGPU Obj = ObjBuf.Load<FTranslucentAssetGPU>(PC.ObjectIndex * sizeof(FTranslucentAssetGPU));
     float4 BaseColTrans   = Obj.BaseColTrans;
     float4 AttenColDist   = Obj.AttenColDist;
     float4 Params         = Obj.Params; // x=Rough, y=IOR, z=Thickness, w=Metallic
@@ -100,7 +96,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     float  Emissive = 0.0;
     BaseColor *= VolumeTransmittance;
 #else
-    FTranslucentProcGPU Obj = ObjBuf.Load<FTranslucentProcGPU>(PC.ObjectIndex * 96u);
+    FTranslucentProcGPU Obj = ObjBuf.Load<FTranslucentProcGPU>(PC.ObjectIndex * sizeof(FTranslucentProcGPU));
     float4 BaseColOp = Obj.BaseColOp;
     float4 Params    = Obj.Params; // x=Rough, y=IOR, z=Emissive, w=Shape
 
@@ -137,9 +133,10 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     Direct += SunRad * SpecSun * (0.25 + Fresnel.x);
 
     // Forward point lights (up to 8)
+    FTranslucentViewFullGPU FullView = ViewBuf.Load<FTranslucentViewFullGPU>(0u);
     for (uint i = 0u; i < PLCount; ++i)
     {
-        FDDGIPointLightGPU PL = ViewBuf.Load<FDDGIPointLightGPU>(112u + i * 32u);
+        FDDGIPointLightGPU PL = FullView.PointLights[i];
         float4 PLPosR = float4(PL.Position, PL.Radius);
         float4 PLColI = float4(PL.Color, PL.Intensity);
         float3 ToL = PLPosR.xyz - Input.WorldPos;

@@ -327,6 +327,24 @@ int main()
 
         UNICORN_LOG(LogRDG, Display, "[PASS] M15 RDG Kahn 拓扑排序 / Subresource / Aliasing 规划 / TTL 回收测试 (AliasedSaved=%llu B)",
             static_cast<unsigned long long>(Builder.GetAliasedSavedBytes()));
+
+        // Verify aliasing OFF reports 0 saved bytes
+        FRDGBuilder::SetAliasingEnabled(false);
+        FRDGBuilder BuilderOff(/*Pool=*/nullptr, /*bEnableTimestamps=*/false);
+        FRDGTextureHandle A2 = BuilderOff.CreateTexture("A2", TexDesc);
+        FRDGTextureHandle B2 = BuilderOff.CreateTexture("B2", TexDesc);
+        FRDGTextureHandle D2 = BuilderOff.CreateTexture("D2", TexDesc);
+        FRDGTextureHandle C2 = BuilderOff.CreateTexture("C2", TexDesc);
+        BuilderOff.QueueTextureExtraction(C2, ERHIAccess::Present);
+        BuilderOff.AddPass("P0", {}, { { A2, ERHIAccess::RTV } }, [](FRDGPassExecuteContext&) {});
+        BuilderOff.AddPass("P1", { { A2, ERHIAccess::SRVGraphics } }, { { B2, ERHIAccess::RTV } }, [](FRDGPassExecuteContext&) {});
+        BuilderOff.AddPass("P2", { { B2, ERHIAccess::SRVGraphics } }, { { D2, ERHIAccess::RTV } }, [](FRDGPassExecuteContext&) {});
+        BuilderOff.AddPass("P3", { { D2, ERHIAccess::SRVGraphics } }, { { C2, ERHIAccess::RTV } }, [](FRDGPassExecuteContext&) {});
+        BuilderOff.Compile();
+        check(BuilderOff.GetAliasedSavedBytes() == 0);
+        FRDGBuilder::SetAliasingEnabled(true);
+        UNICORN_LOG(LogRDG, Display, "[PASS] M19 RDG Aliasing 开关对照测试 (ON=%llu B, OFF=0 B)",
+            static_cast<unsigned long long>(Builder.GetAliasedSavedBytes()));
     }
 
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");

@@ -54,14 +54,18 @@ class FRDGTexturePool
 public:
     FRHITextureRef Acquire(const FRHITextureDesc& Desc, ERHIAccess* OutLastAccess = nullptr);
     void Release(const FRHITextureRef& Texture, ERHIAccess CurrentAccess = ERHIAccess::Unknown);
+    FRHIMemoryHeapRef AcquireAliasingHeap(uint32 MemoryTypeBits, uint64 MinSizeBytes, uint64 Alignment);
+    FRHITextureRef AcquireAliasedTexture(const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes, const FRHITextureDesc& Desc);
+    void SetAliasedHeapPeakBytes(uint64 Bytes) { AliasedHeapPeakBytes = std::max(AliasedHeapPeakBytes, Bytes); }
     void BeginFrame(uint64 FrameNumber);
     uint32 SweepExpired(uint64 MaxUnusedFrames = 120);
     void ResetAll();
 
-    uint64 GetTransientPeakBytes() const { return TransientPeakBytes; }
+    uint64 GetTransientPeakBytes() const { return std::max(TransientPeakBytes, AliasedHeapPeakBytes); }
+    uint64 GetAliasedHeapPeakBytes() const { return AliasedHeapPeakBytes; }
     uint32 GetReusedAllocationCount() const { return ReusedCount; }
     uint32 GetTotalCreatedCount() const { return CreatedCount; }
-    uint32 GetEntryCount() const { return static_cast<uint32>(Entries.size()); }
+    uint32 GetEntryCount() const { return static_cast<uint32>(Entries.size() + AliasedEntries.size()); }
 
     static uint64 EstimateTextureBytes(const FRHITextureDesc& Desc);
 
@@ -75,10 +79,27 @@ private:
         bool bInUse = false;
     };
 
+    struct FAliasedHeapEntry
+    {
+        uint32 MemoryTypeBits = 0;
+        FRHIMemoryHeapRef Heap;
+    };
+
+    struct FAliasedTexEntry
+    {
+        const FRHIMemoryHeap* HeapPtr = nullptr;
+        uint64 OffsetBytes = 0;
+        FRHITextureDesc Desc;
+        FRHITextureRef Texture;
+    };
+
     TArray<FPoolEntry> Entries;
+    TArray<FAliasedHeapEntry> AliasingHeaps;
+    TArray<FAliasedTexEntry> AliasedEntries;
     uint64 CurrentFrame = 0;
     uint64 CurrentInUseBytes = 0;
     uint64 TransientPeakBytes = 0;
+    uint64 AliasedHeapPeakBytes = 0;
     uint32 ReusedCount = 0;
     uint32 CreatedCount = 0;
 };
@@ -227,6 +248,9 @@ private:
         TArray<std::pair<FSubresourceKey, ERHIAccess>> SubresourceStates;
         bool bExternal = false;
         bool bExtract = false;
+        bool bAliased = false;
+        bool bPendingAliasingBarrier = false;
+        uint64 AliasOffsetBytes = 0;
         int32 FirstPass = INT32_MAX;
         int32 LastPass = -1;
         int32 LastWriterPass = -1;
@@ -244,6 +268,9 @@ private:
         ERHIAccess ExtractFinalAccess = ERHIAccess::Unknown;
         bool bExternal = false;
         bool bExtract = false;
+        bool bAliased = false;
+        bool bPendingAliasingBarrier = false;
+        uint64 AliasOffsetBytes = 0;
         int32 FirstPass = INT32_MAX;
         int32 LastPass = -1;
         int32 LastWriterPass = -1;

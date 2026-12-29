@@ -58,7 +58,7 @@ float Rand01(inout uint State)
 
 FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
 {
-    FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * 64u);
+    FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU));
     uint4 A = uint4(Raw.A[0], Raw.A[1], Raw.A[2], Raw.A[3]);
     uint4 B = uint4(Raw.B[0], Raw.B[1], Raw.B[2], Raw.B[3]);
     uint4 C = uint4(Raw.C[0], Raw.C[1], Raw.C[2], Raw.C[3]);
@@ -77,11 +77,16 @@ FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
 
 void StoreReservoir(RWByteAddressBuffer Buf, uint Index, FReservoir R)
 {
-    uint Base = Index * 64u;
-    Buf.Store4(Base + 0u,  asuint(float4(R.SamplePos, R.WeightSum)));
-    Buf.Store4(Base + 16u, uint4(asuint(R.SampleNormal), R.M));
-    Buf.Store4(Base + 32u, asuint(float4(R.SampleRadiance, R.W)));
-    Buf.Store4(Base + 48u, uint4(asuint(R.VisiblePos), R.Valid));
+    FReSTIRReservoirGPU Raw;
+    uint4 A = asuint(float4(R.SamplePos, R.WeightSum));
+    uint4 B = uint4(asuint(R.SampleNormal), R.M);
+    uint4 C = asuint(float4(R.SampleRadiance, R.W));
+    uint4 D = uint4(asuint(R.VisiblePos), R.Valid);
+    Raw.A[0] = A.x; Raw.A[1] = A.y; Raw.A[2] = A.z; Raw.A[3] = A.w;
+    Raw.B[0] = B.x; Raw.B[1] = B.y; Raw.B[2] = B.z; Raw.B[3] = B.w;
+    Raw.C[0] = C.x; Raw.C[1] = C.y; Raw.C[2] = C.z; Raw.C[3] = C.w;
+    Raw.D[0] = D.x; Raw.D[1] = D.y; Raw.D[2] = D.z; Raw.D[3] = D.w;
+    Buf.Store<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU), Raw);
 }
 
 float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)

@@ -107,10 +107,82 @@ uint32 FRDGTexturePool::SweepExpired(uint64 MaxUnusedFrames)
 void FRDGTexturePool::ResetAll()
 {
     Entries.clear();
+    AliasedEntries.clear();
+    AliasingHeaps.clear();
     CurrentInUseBytes = 0;
     TransientPeakBytes = 0;
+    AliasedHeapPeakBytes = 0;
     ReusedCount = 0;
     CreatedCount = 0;
+}
+
+FRHIMemoryHeapRef FRDGTexturePool::AcquireAliasingHeap(uint32 MemoryTypeBits, uint64 MinSizeBytes, uint64 Alignment)
+{
+    if (!GDynamicRHI || MinSizeBytes == 0)
+    {
+        return nullptr;
+    }
+
+    for (auto& HE : AliasingHeaps)
+    {
+        if (HE.MemoryTypeBits == MemoryTypeBits)
+        {
+            if (HE.Heap && HE.Heap->GetSizeBytes() >= MinSizeBytes && HE.Heap->GetAlignment() >= Alignment)
+            {
+                return HE.Heap;
+            }
+            // Evict cached aliased images bound to the old smaller heap before replacing it
+            const FRHIMemoryHeap* OldPtr = HE.Heap.get();
+            AliasedEntries.erase(
+                std::remove_if(AliasedEntries.begin(), AliasedEntries.end(),
+                    [OldPtr](const FAliasedTexEntry& TE) { return TE.HeapPtr == OldPtr; }),
+                AliasedEntries.end());
+
+            // Grow with small headroom to avoid frequent reallocation
+            const uint64 AllocBytes = std::max(MinSizeBytes, (HE.Heap ? (HE.Heap->GetSizeBytes() * 3u / 2u) : MinSizeBytes));
+            HE.Heap = GDynamicRHI->CreateAliasingMemoryHeap(AllocBytes, Alignment, MemoryTypeBits, "RDG_AliasHeap");
+            return HE.Heap;
+        }
+    }
+
+    FRHIMemoryHeapRef NewHeap = GDynamicRHI->CreateAliasingMemoryHeap(MinSizeBytes, Alignment, MemoryTypeBits, "RDG_AliasHeap");
+    if (NewHeap)
+    {
+        AliasingHeaps.push_back({ MemoryTypeBits, NewHeap });
+    }
+    return NewHeap;
+}
+
+FRHITextureRef FRDGTexturePool::AcquireAliasedTexture(const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes, const FRHITextureDesc& Desc)
+{
+    if (!Heap || !GDynamicRHI)
+    {
+        return nullptr;
+    }
+
+    const FRHIMemoryHeap* HeapPtr = Heap.get();
+    for (const auto& TE : AliasedEntries)
+    {
+        if (TE.HeapPtr == HeapPtr &&
+            TE.OffsetBytes == OffsetBytes &&
+            TE.Desc.Width == Desc.Width &&
+            TE.Desc.Height == Desc.Height &&
+            TE.Desc.Format == Desc.Format &&
+            TE.Desc.Usage == Desc.Usage &&
+            TE.Desc.MipLevels == Desc.MipLevels)
+        {
+            ++ReusedCount;
+            return TE.Texture;
+        }
+    }
+
+    FRHITextureRef NewTex = GDynamicRHI->CreateAliasedTexture2D(Desc, Heap, OffsetBytes);
+    if (NewTex)
+    {
+        AliasedEntries.push_back({ HeapPtr, OffsetBytes, Desc, NewTex });
+        ++CreatedCount;
+    }
+    return NewTex;
 }
 
 // ============================================================================
@@ -573,48 +645,148 @@ void FRDGBuilder::Compile()
         }
     }
 
-    // Transient memory aliasing planner (greedy First-Fit interval coloring over non-overlapping lifetimes)
+    // Real VMA physical memory aliasing allocator (aligned strip-packing over non-overlapping lifetimes)
     AliasedSavedBytes = 0;
     if (bEnableAliasing)
     {
-        struct FInterval { uint64 Bytes; int32 First; int32 Last; };
-        TArray<FInterval> Transient;
+        auto AlignUp = [](uint64 Val, uint64 Align) -> uint64
+        {
+            if (Align <= 1) return Val;
+            return ((Val + Align - 1) / Align) * Align;
+        };
+
+        struct FTransientItem
+        {
+            uint32 TexIdx = 0;
+            uint64 Size = 0;
+            uint64 Alignment = 65536;
+            uint32 MemoryTypeBits = 0xFFFFFFFFu;
+            int32 First = 0;
+            int32 Last = 0;
+        };
+
+        struct FPlacedItem
+        {
+            uint64 Begin = 0;
+            uint64 End = 0;
+            int32 Last = 0;
+        };
+
+        TArray<FTransientItem> Items;
         uint64 TotalUnaliased = 0;
-        for (const auto& T : Textures)
+
+        for (uint32 TexIdx = 0; TexIdx < static_cast<uint32>(Textures.size()); ++TexIdx)
         {
-            if (T.bLive && !T.bExternal && !T.bExtract && T.LastPass >= T.FirstPass)
+            auto& T = Textures[TexIdx];
+            if (!T.bLive || T.bExternal || T.bExtract || T.LastPass < T.FirstPass)
             {
-                const uint64 Bytes = FRDGTexturePool::EstimateTextureBytes(T.Desc);
-                TotalUnaliased += Bytes;
-                Transient.push_back({ Bytes, T.FirstPass, T.LastPass });
+                continue;
             }
-        }
-        std::sort(Transient.begin(), Transient.end(), [](const FInterval& A, const FInterval& B)
-        {
-            return (A.First != B.First) ? (A.First < B.First) : (A.Bytes > B.Bytes);
-        });
-        struct FSlot { uint64 Capacity; int32 FreeAfter; };
-        TArray<FSlot> Slots;
-        for (const auto& Iv : Transient)
-        {
-            bool bPlaced = false;
-            for (auto& S : Slots)
+            uint64 Size = 0;
+            uint64 Alignment = 65536;
+            uint32 MemTypeBits = 0xFFFFFFFFu;
+            if (!GDynamicRHI || !GDynamicRHI->GetTextureMemoryRequirements(T.Desc, Size, Alignment, MemTypeBits))
             {
-                if (Iv.First > S.FreeAfter)
+                Size = FRDGTexturePool::EstimateTextureBytes(T.Desc);
+                Alignment = 65536;
+                MemTypeBits = 0xFFFFFFFFu;
+            }
+            TotalUnaliased += Size;
+            Items.push_back({ TexIdx, Size, std::max<uint64>(Alignment, 65536ull), MemTypeBits, T.FirstPass, T.LastPass });
+        }
+
+        // Partition by MemoryTypeBits for valid aliasing within each physical heap
+        struct FBucket
+        {
+            uint32 MemTypeBits = 0;
+            uint64 MaxAlignment = 65536;
+            uint64 PeakBytes = 0;
+            TArray<FTransientItem> Items;
+        };
+        TArray<FBucket> Buckets;
+        for (const auto& It : Items)
+        {
+            FBucket* Found = nullptr;
+            for (auto& B : Buckets)
+            {
+                if (B.MemTypeBits == It.MemoryTypeBits) { Found = &B; break; }
+            }
+            if (!Found)
+            {
+                Buckets.push_back({ It.MemoryTypeBits, It.Alignment, 0, {} });
+                Found = &Buckets.back();
+            }
+            Found->MaxAlignment = std::max(Found->MaxAlignment, It.Alignment);
+            Found->Items.push_back(It);
+        }
+
+        uint64 TotalAliased = 0;
+        for (auto& B : Buckets)
+        {
+            std::sort(B.Items.begin(), B.Items.end(), [](const FTransientItem& A, const FTransientItem& C)
+            {
+                return (A.First != C.First) ? (A.First < C.First) : (A.Size > C.Size);
+            });
+
+            TArray<FPlacedItem> Placed;
+            uint64 BucketPeak = 0;
+            TArray<uint64> Offsets(B.Items.size(), 0);
+
+            for (size_t k = 0; k < B.Items.size(); ++k)
+            {
+                const auto& Iv = B.Items[k];
+                uint64 Candidate = 0;
+                for (;;)
                 {
-                    S.Capacity = std::max(S.Capacity, Iv.Bytes);
-                    S.FreeAfter = Iv.Last;
-                    bPlaced = true;
-                    break;
+                    Candidate = AlignUp(Candidate, Iv.Alignment);
+                    uint64 NextCandidate = 0;
+                    bool bOverlap = false;
+                    for (const auto& P : Placed)
+                    {
+                        if (P.Last < Iv.First) continue; // Lifetime already ended
+                        if (Candidate < P.End && Candidate + Iv.Size > P.Begin)
+                        {
+                            bOverlap = true;
+                            NextCandidate = std::max(NextCandidate, P.End);
+                        }
+                    }
+                    if (!bOverlap) break;
+                    Candidate = NextCandidate;
+                }
+                Offsets[k] = Candidate;
+                Placed.push_back({ Candidate, Candidate + Iv.Size, Iv.Last });
+                BucketPeak = std::max(BucketPeak, Candidate + Iv.Size);
+            }
+
+            B.PeakBytes = AlignUp(BucketPeak, B.MaxAlignment);
+            TotalAliased += B.PeakBytes;
+
+            if (GDynamicRHI && ActivePool && B.PeakBytes > 0)
+            {
+                FRHIMemoryHeapRef Heap = ActivePool->AcquireAliasingHeap(B.MemTypeBits, B.PeakBytes, B.MaxAlignment);
+                if (Heap)
+                {
+                    for (size_t k = 0; k < B.Items.size(); ++k)
+                    {
+                        auto& T = Textures[B.Items[k].TexIdx];
+                        FRHITextureRef AliasedTex = ActivePool->AcquireAliasedTexture(Heap, Offsets[k], T.Desc);
+                        if (AliasedTex)
+                        {
+                            T.PhysicalTexture = AliasedTex;
+                            T.bAliased = true;
+                            T.bPendingAliasingBarrier = true;
+                            T.AliasOffsetBytes = Offsets[k];
+                            T.CurrentAccess = ERHIAccess::Unknown;
+                        }
+                    }
                 }
             }
-            if (!bPlaced)
-            {
-                Slots.push_back({ Iv.Bytes, Iv.Last });
-            }
         }
-        uint64 TotalAliased = 0;
-        for (const auto& S : Slots) TotalAliased += S.Capacity;
+
+        if (ActivePool && TotalAliased > 0)
+        {
+            ActivePool->SetAliasedHeapPeakBytes(TotalAliased);
+        }
         if (TotalUnaliased > TotalAliased)
         {
             AliasedSavedBytes = TotalUnaliased - TotalAliased;
@@ -697,9 +869,15 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
                             if (Pair.first == Key) { Found = &Pair.second; break; }
                         }
                         const ERHIAccess Prev = Found ? *Found : Tex.CurrentAccess;
-                        if (NeedsBarrier(Prev, U.Access))
+                        if (NeedsBarrier(Prev, U.Access) || Tex.bPendingAliasingBarrier)
                         {
-                            Batch.TextureBarriers.push_back({ Tex.PhysicalTexture, Prev, U.Access, Key.Mip, 1u, Key.Layer, 1u });
+                            Batch.TextureBarriers.push_back({
+                                Tex.PhysicalTexture,
+                                Tex.bPendingAliasingBarrier ? ERHIAccess::Unknown : Prev,
+                                U.Access, Key.Mip, 1u, Key.Layer, 1u,
+                                Tex.bPendingAliasingBarrier
+                            });
+                            Tex.bPendingAliasingBarrier = false;
                             ++EmittedBarrierCount;
                         }
                         if (Found) *Found = U.Access;
@@ -710,9 +888,16 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             }
 
             if (std::find(SeenTex.begin(), SeenTex.end(), U.Texture.Index) != SeenTex.end()) return;
-            if (NeedsBarrier(Tex.CurrentAccess, U.Access))
+            if (NeedsBarrier(Tex.CurrentAccess, U.Access) || Tex.bPendingAliasingBarrier)
             {
-                Batch.TextureBarriers.push_back({ Tex.PhysicalTexture, Tex.CurrentAccess, U.Access });
+                Batch.TextureBarriers.push_back({
+                    Tex.PhysicalTexture,
+                    Tex.bPendingAliasingBarrier ? ERHIAccess::Unknown : Tex.CurrentAccess,
+                    U.Access,
+                    0u, UINT32_MAX, 0u, UINT32_MAX,
+                    Tex.bPendingAliasingBarrier
+                });
+                Tex.bPendingAliasingBarrier = false;
                 Tex.CurrentAccess = U.Access;
                 SeenTex.push_back(U.Texture.Index);
                 ++EmittedBarrierCount;
@@ -768,7 +953,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
         // Release non-extracted transient resources whose lifetime ended at OrderIdx, remembering LastAccess
         for (auto& Tex : Textures)
         {
-            if (Tex.bLive && !Tex.bExternal && !Tex.bExtract && Tex.PhysicalTexture && Tex.LastPass == static_cast<int32>(OrderIdx))
+            if (Tex.bLive && !Tex.bExternal && !Tex.bExtract && !Tex.bAliased && Tex.PhysicalTexture && Tex.LastPass == static_cast<int32>(OrderIdx))
             {
                 ActivePool->Release(Tex.PhysicalTexture, Tex.CurrentAccess);
             }
@@ -808,7 +993,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
     // Safety release: ensure every acquired non-external, non-extracted transient resource returns to the pool
     for (auto& Tex : Textures)
     {
-        if (Tex.bLive && !Tex.bExternal && !Tex.bExtract && Tex.PhysicalTexture)
+        if (Tex.bLive && !Tex.bExternal && !Tex.bExtract && !Tex.bAliased && Tex.PhysicalTexture)
         {
             ActivePool->Release(Tex.PhysicalTexture, Tex.CurrentAccess);
         }

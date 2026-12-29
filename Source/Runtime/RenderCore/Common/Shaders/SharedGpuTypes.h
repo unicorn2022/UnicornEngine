@@ -62,6 +62,16 @@
     {
         return UnpackMat4(Buf.Load<FShaderMat4>(ByteOffset));
     }
+
+    float4x4 UnpackMat4FromArray(float M[16])
+    {
+        return float4x4(
+            M[0], M[4], M[8],  M[12],
+            M[1], M[5], M[9],  M[13],
+            M[2], M[6], M[10], M[14],
+            M[3], M[7], M[11], M[15]
+        );
+    }
 #endif
 
 // ----------------------------------------------------------------------------
@@ -363,12 +373,12 @@ struct FStaticMeshVertexGPU
     UNICORN_FLOAT2 UV;       // 40..47
 };
 
-// 256 bytes clustered deferred lighting view uniform
+// 256 bytes clustered deferred lighting view uniform (matches ClusteredDeferredLightingPass.cpp)
 struct FClusterViewUniformGPU
 {
-    FShaderMat4 InvViewProj;    //   0..63
-    FShaderMat4 View;           //  64..127
-    FShaderMat4 Proj;           // 128..191
+    FShaderMat4 View;           //   0..63
+    FShaderMat4 InvProj;        //  64..127
+    FShaderMat4 InvViewProj;    // 128..191
     UNICORN_FLOAT3 CameraPos;   // 192..203
     float NearZ;                // 204..207
     UNICORN_FLOAT3 DirLightDir; // 208..219
@@ -379,6 +389,111 @@ struct FClusterViewUniformGPU
     UNICORN_UINT ViewportH;     // 244..247
     UNICORN_UINT LightCount;    // 248..251
     UNICORN_UINT ShadowDataIdx; // 252..255
+};
+
+// 8 bytes clustered light grid entry (Offset, Count)
+struct FClusterGridEntryGPU
+{
+    UNICORN_UINT Offset;
+    UNICORN_UINT Count;
+};
+
+// 4 bytes index element
+struct FUIntElemGPU
+{
+    UNICORN_UINT Value;
+};
+
+// 12 bytes triangle indices (3 * uint32)
+struct FTriangleIndicesGPU
+{
+    UNICORN_UINT I0;
+    UNICORN_UINT I1;
+    UNICORN_UINT I2;
+};
+
+// 16 bytes ray payload (RadianceRGB + HitDist)
+struct FDDGIRayPayloadGPU
+{
+    float RadianceR;
+    float RadianceG;
+    float RadianceB;
+    float HitDist;
+};
+
+// 16 bytes voxel cell (AlbedoRGB + Occupancy)
+struct FDDGIVoxelCellGPU
+{
+    float R;
+    float G;
+    float B;
+    float Occupied;
+};
+
+// 336 bytes VisibilityResolve camera uniform
+struct FVisResolveCameraGPU
+{
+    FShaderMat4 ViewProj;          //   0..63
+    FShaderMat4 PrevViewProj;      //  64..127
+    UNICORN_FLOAT3 CameraPos;      // 128..139
+    float Pad0;                    // 140..143
+    FShaderMat4 ViewProjUnjit;     // 144..207
+    FShaderMat4 PrevViewProjUnjit; // 208..271
+    FShaderMat4 InvViewProjUnjit;  // 272..335
+};
+
+// 128 bytes TAA view uniform
+struct FTAAViewUniformGPU
+{
+    FShaderMat4 InvViewProjUnjit;  //  0..63
+    FShaderMat4 PrevViewProjUnjit; // 64..127
+};
+
+// 128 bytes forward G-buffer draw matrices
+struct FForwardDrawMatricesGPU
+{
+    FShaderMat4 CurrMVPUnjit; //  0..63
+    FShaderMat4 PrevMVPUnjit; // 64..127
+};
+
+// 144 bytes skeletal draw matrices
+struct FSkeletalDrawMatricesGPU
+{
+    FShaderMat4 CurrMVPUnjit;  //   0..63
+    FShaderMat4 PrevMVPUnjit;  //  64..127
+    UNICORN_UINT TexParams[4]; // 128..143
+};
+
+// 144 bytes vegetation draw matrices
+struct FVegetationDrawMatricesGPU
+{
+    FShaderMat4 CurrMVPUnjit; //   0..63
+    FShaderMat4 PrevMVPUnjit; //  64..127
+    float PrevTime;           // 128..131
+    float Pad[3];             // 132..143
+};
+
+// 32 bytes skinned output vertex (Pos, Normal, UV)
+struct FSkinnedOutVertexGPU
+{
+    float PosX;
+    float PosY;
+    float PosZ;
+    float NormX;
+    float NormY;
+    float NormZ;
+    float U;
+    float V;
+};
+
+// 368 bytes translucent view uniform (112B header + 8 * 32B point lights)
+struct FTranslucentViewFullGPU
+{
+    FShaderMat4 ViewProj;            //   0..63
+    UNICORN_FLOAT4 CamPosTime;       //  64..79
+    UNICORN_FLOAT4 SunDirInt;        //  80..95
+    UNICORN_FLOAT4 SunColCnt;        //  96..111
+    FDDGIPointLightGPU PointLights[8]; // 112..367
 };
 
 // 48 bytes clustered point light record
@@ -567,6 +682,18 @@ static_assert(sizeof(FTranslucentAssetGPU) == 128, "FTranslucentAssetGPU must be
 static_assert(sizeof(FTranslucentProcGPU) == 96, "FTranslucentProcGPU must be 96 bytes");
 static_assert(sizeof(FSkinRestVertexGPU) == 64, "FSkinRestVertexGPU must be 64 bytes");
 static_assert(sizeof(FVisCullCameraGPU) == 144, "FVisCullCameraGPU must be 144 bytes");
+static_assert(sizeof(FClusterGridEntryGPU) == 8, "FClusterGridEntryGPU must be 8 bytes");
+static_assert(sizeof(FUIntElemGPU) == 4, "FUIntElemGPU must be 4 bytes");
+static_assert(sizeof(FTriangleIndicesGPU) == 12, "FTriangleIndicesGPU must be 12 bytes");
+static_assert(sizeof(FDDGIRayPayloadGPU) == 16, "FDDGIRayPayloadGPU must be 16 bytes");
+static_assert(sizeof(FDDGIVoxelCellGPU) == 16, "FDDGIVoxelCellGPU must be 16 bytes");
+static_assert(sizeof(FVisResolveCameraGPU) == 336, "FVisResolveCameraGPU must be 336 bytes");
+static_assert(sizeof(FTAAViewUniformGPU) == 128, "FTAAViewUniformGPU must be 128 bytes");
+static_assert(sizeof(FForwardDrawMatricesGPU) == 128, "FForwardDrawMatricesGPU must be 128 bytes");
+static_assert(sizeof(FSkeletalDrawMatricesGPU) == 144, "FSkeletalDrawMatricesGPU must be 144 bytes");
+static_assert(sizeof(FVegetationDrawMatricesGPU) == 144, "FVegetationDrawMatricesGPU must be 144 bytes");
+static_assert(sizeof(FSkinnedOutVertexGPU) == 32, "FSkinnedOutVertexGPU must be 32 bytes");
+static_assert(sizeof(FTranslucentViewFullGPU) == 368, "FTranslucentViewFullGPU must be 368 bytes");
 #endif
 
 #endif // UNICORN_SHARED_GPU_TYPES_H

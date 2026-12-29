@@ -54,7 +54,7 @@ float Luminance(float3 C)
 
 FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
 {
-    FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * 64u);
+    FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU));
     uint4 A = uint4(Raw.A[0], Raw.A[1], Raw.A[2], Raw.A[3]);
     uint4 B = uint4(Raw.B[0], Raw.B[1], Raw.B[2], Raw.B[3]);
     uint4 C = uint4(Raw.C[0], Raw.C[1], Raw.C[2], Raw.C[3]);

@@ -48,11 +48,6 @@ struct FGBufferOutput
     float2 MotionVector : SV_TARGET3;
 };
 
-float4x4 LoadMat4RO(ByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRO(Buf, ByteOffset);
-}
-
 FVSOutput MainVS(FVSInput Input)
 {
     FVSOutput Out;
@@ -60,9 +55,9 @@ FVSOutput MainVS(FVSInput Input)
     uint DrawBufIdx = PC.PackDrawMat >> 16u;
     uint DrawIdx    = PC.PackDrawMat & 0xFFFFu;
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
-    uint BaseOff = DrawIdx * 128u;
-    float4x4 CurrMVPUnjit = LoadMat4RO(MatBuf, BaseOff);
-    float4x4 PrevMVPUnjit = LoadMat4RO(MatBuf, BaseOff + 64u);
+    FForwardDrawMatricesGPU DM = MatBuf.Load<FForwardDrawMatricesGPU>(DrawIdx * sizeof(FForwardDrawMatricesGPU));
+    float4x4 CurrMVPUnjit = UnpackMat4(DM.CurrMVPUnjit);
+    float4x4 PrevMVPUnjit = UnpackMat4(DM.PrevMVPUnjit);
     Out.CurrClipUnjit = mul(CurrMVPUnjit, float4(Input.Position, 1.0));
     Out.PrevClipUnjit = mul(PrevMVPUnjit, float4(Input.Position, 1.0));
     float3 WN = float3(

@@ -19,11 +19,6 @@ struct FDecalPC
 [[vk::push_constant]]
 ConstantBuffer<FDecalPC> PC;
 
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRW(Buf, ByteOffset);
-}
-
 float Hash21(float2 P)
 {
     P = frac(P * float2(123.34, 456.21));
@@ -62,8 +57,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer ViewBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
     RWByteAddressBuffer DecalBuf = BindlessBuffers[NonUniformResourceIndex(PC.DecalBufIdx)];
 
-    float4x4 InvViewProj = LoadMat4(ViewBuf, 0u);
     FDecalViewUniformGPU ViewU = ViewBuf.Load<FDecalViewUniformGPU>(0u);
+    float4x4 InvViewProj = UnpackMat4(ViewU.InvViewProj);
     uint DecalCount = ViewU.DecalCount;
     uint LinearSampIdx = ViewU.LinearSampIdx;
     if (DecalCount == 0u)
@@ -83,9 +78,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     for (uint i = 0u; i < DecalCount; ++i)
     {
-        uint BaseOff = i * 128u;
-        float4x4 InvDecal = LoadMat4(DecalBuf, BaseOff + 0u);
-        FDecalEntryGPU DE = DecalBuf.Load<FDecalEntryGPU>(BaseOff);
+        FDecalEntryGPU DE = DecalBuf.Load<FDecalEntryGPU>(i * sizeof(FDecalEntryGPU));
+        float4x4 InvDecal = UnpackMat4(DE.InvWorld);
         float4 UpStyle    = DE.UpStyle;
         float4 ColOpacity = DE.ColOpacity;
         float4 RoughMetal = DE.RoughMetal;

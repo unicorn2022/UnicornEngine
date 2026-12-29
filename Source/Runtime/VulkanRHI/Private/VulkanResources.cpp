@@ -47,6 +47,22 @@ void FVulkanBuffer::UpdateData(const void* Data, uint64 InSizeBytes, uint64 Offs
     }
 }
 
+FVulkanMemoryHeap::~FVulkanMemoryHeap()
+{
+    if (GDynamicRHI && Allocation != VK_NULL_HANDLE && Allocator != VK_NULL_HANDLE)
+    {
+        auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
+        VmaAllocator VmaAlloc = Allocator;
+        VmaAllocation Alloc = Allocation;
+        VkRHI->EnqueueDeferredDeletion([VmaAlloc, Alloc]() {
+            if (VmaAlloc != VK_NULL_HANDLE && Alloc != VK_NULL_HANDLE)
+            {
+                vmaFreeMemory(VmaAlloc, Alloc);
+            }
+        });
+    }
+}
+
 FVulkanTexture::~FVulkanTexture()
 {
     if (GDynamicRHI && (ImageView != VK_NULL_HANDLE || !MipImageViews.empty() || (bOwnsImage && Image != VK_NULL_HANDLE)))
@@ -58,10 +74,12 @@ FVulkanTexture::~FVulkanTexture()
         VkImage Img = bOwnsImage ? Image : VK_NULL_HANDLE;
         VmaAllocation Alloc = Allocation;
         VmaAllocator VmaAlloc = Allocator;
+        bool bFreeAlloc = bOwnsAllocation;
+        FRHIMemoryHeapRef HeldHeap = std::move(AliasedHeap);
         uint32 TexSlot = BindlessIndex;
         TArray<uint32> UavSlots = std::move(MipBindlessUAVIndices);
         uint32 FallbackUavSlot = UavSlots.empty() ? BindlessUAVIndex : UINT32_MAX;
-        VkRHI->EnqueueDeferredDeletion([VkRHI, Dev, View, MipViews, Img, Alloc, VmaAlloc, TexSlot, UavSlots, FallbackUavSlot]() {
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Dev, View, MipViews, Img, Alloc, VmaAlloc, bFreeAlloc, HeldHeap, TexSlot, UavSlots, FallbackUavSlot]() {
             if (Dev != VK_NULL_HANDLE)
             {
                 for (VkImageView MV : MipViews)
@@ -76,10 +94,18 @@ FVulkanTexture::~FVulkanTexture()
                     vkDestroyImageView(Dev, View, nullptr);
                 }
             }
-            if (Img != VK_NULL_HANDLE && VmaAlloc != VK_NULL_HANDLE)
+            if (Img != VK_NULL_HANDLE)
             {
-                vmaDestroyImage(VmaAlloc, Img, Alloc);
+                if (bFreeAlloc && VmaAlloc != VK_NULL_HANDLE)
+                {
+                    vmaDestroyImage(VmaAlloc, Img, Alloc);
+                }
+                else if (Dev != VK_NULL_HANDLE)
+                {
+                    vkDestroyImage(Dev, Img, nullptr);
+                }
             }
+            (void)HeldHeap;
             if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
             {
                 VkRHI->FreeBindlessTextureSlot(TexSlot);
@@ -408,6 +434,221 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
     }
 
     return Out;
+}
+
+void FVulkanDynamicRHI::FinalizeTextureViewsAndBindless(const TSharedPtr<FVulkanTexture>& Out, const FRHITextureDesc& Desc, bool bDepth, VkFormat VkFmt)
+{
+    VkImageViewCreateInfo ViewInfo{};
+    ViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    ViewInfo.image = Out->Image;
+    ViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    ViewInfo.format = VkFmt;
+    ViewInfo.subresourceRange = {
+        bDepth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
+        0, Out->Desc.MipLevels, 0, 1
+    };
+    check(vkCreateImageView(Device, &ViewInfo, nullptr, &Out->ImageView) == VK_SUCCESS);
+
+    SetObjectDebugName(reinterpret_cast<uint64>(Out->Image), VK_OBJECT_TYPE_IMAGE, Desc.DebugName);
+
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::Sampled))
+    {
+        Out->BindlessIndex = AllocateBindlessTextureSlot();
+        UpdateBindlessTexture(Out->BindlessIndex, Out->ImageView, bDepth);
+    }
+
+    if (EnumHasAnyFlags(Desc.Usage, ETextureUsageFlags::Storage) && !bDepth)
+    {
+        Out->MipImageViews.resize(Out->Desc.MipLevels, VK_NULL_HANDLE);
+        Out->MipBindlessUAVIndices.resize(Out->Desc.MipLevels, UINT32_MAX);
+        for (uint32 Mip = 0; Mip < Out->Desc.MipLevels; ++Mip)
+        {
+            VkImageViewCreateInfo MipViewInfo{};
+            MipViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            MipViewInfo.image = Out->Image;
+            MipViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            MipViewInfo.format = VkFmt;
+            MipViewInfo.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, Mip, 1, 0, 1 };
+            check(vkCreateImageView(Device, &MipViewInfo, nullptr, &Out->MipImageViews[Mip]) == VK_SUCCESS);
+
+            const uint32 UavSlot = AllocateBindlessStorageImageSlot();
+            UpdateBindlessStorageImage(UavSlot, Out->MipImageViews[Mip]);
+            Out->MipBindlessUAVIndices[Mip] = UavSlot;
+        }
+        Out->BindlessUAVIndex = Out->MipBindlessUAVIndices[0];
+    }
+}
+
+static VkImageUsageFlags ToVkImageUsageFlags(ETextureUsageFlags InUsage)
+{
+    VkImageUsageFlags Usage = 0;
+    if (EnumHasAnyFlags(InUsage, ETextureUsageFlags::Sampled))      Usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (EnumHasAnyFlags(InUsage, ETextureUsageFlags::RenderTarget)) Usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (EnumHasAnyFlags(InUsage, ETextureUsageFlags::DepthStencil)) Usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    if (EnumHasAnyFlags(InUsage, ETextureUsageFlags::Storage))      Usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if (EnumHasAnyFlags(InUsage, ETextureUsageFlags::TransferSrc))  Usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (EnumHasAnyFlags(InUsage, ETextureUsageFlags::TransferDst))  Usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return Usage;
+}
+
+bool FVulkanDynamicRHI::GetTextureMemoryRequirements(const FRHITextureDesc& Desc, uint64& OutSize, uint64& OutAlignment, uint32& OutMemoryTypeBits)
+{
+    if (Device == VK_NULL_HANDLE || Desc.Width == 0 || Desc.Height == 0)
+    {
+        return false;
+    }
+
+    const FTexMemReqKey Key{ Desc.Width, Desc.Height, Desc.MipLevels, Desc.Format, Desc.Usage };
+    {
+        std::lock_guard Lock(TexMemReqMutex);
+        for (const auto& [K, V] : TexMemReqCache)
+        {
+            if (K == Key)
+            {
+                OutSize = V.Size;
+                OutAlignment = V.Alignment;
+                OutMemoryTypeBits = V.MemoryTypeBits;
+                return true;
+            }
+        }
+    }
+
+    VkImageCreateInfo ImgInfo{};
+    ImgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ImgInfo.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+    ImgInfo.imageType = VK_IMAGE_TYPE_2D;
+    ImgInfo.format = ToVkFormat(Desc.Format);
+    ImgInfo.extent = { Desc.Width, Desc.Height, 1 };
+    ImgInfo.mipLevels = std::max(1u, Desc.MipLevels);
+    ImgInfo.arrayLayers = 1;
+    ImgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    ImgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ImgInfo.usage = ToVkImageUsageFlags(Desc.Usage);
+    ImgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ImgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    VkImage TempImg = VK_NULL_HANDLE;
+    if (vkCreateImage(Device, &ImgInfo, nullptr, &TempImg) != VK_SUCCESS)
+    {
+        return false;
+    }
+    VkMemoryRequirements Reqs{};
+    vkGetImageMemoryRequirements(Device, TempImg, &Reqs);
+    vkDestroyImage(Device, TempImg, nullptr);
+
+    OutSize = Reqs.size;
+    OutAlignment = Reqs.alignment;
+    OutMemoryTypeBits = Reqs.memoryTypeBits;
+
+    {
+        std::lock_guard Lock(TexMemReqMutex);
+        TexMemReqCache.push_back({ Key, { OutSize, OutAlignment, OutMemoryTypeBits } });
+    }
+    return true;
+}
+
+FRHIMemoryHeapRef FVulkanDynamicRHI::CreateAliasingMemoryHeap(uint64 SizeBytes, uint64 Alignment, uint32 MemoryTypeBits, const FString& DebugName)
+{
+    if (Allocator == VK_NULL_HANDLE || SizeBytes == 0)
+    {
+        return nullptr;
+    }
+
+    VkMemoryRequirements MemReqs{};
+    MemReqs.size = SizeBytes;
+    MemReqs.alignment = std::max<uint64>(Alignment, 65536ull);
+    MemReqs.memoryTypeBits = MemoryTypeBits;
+
+    VmaAllocationCreateInfo VmaInfo{};
+    VmaInfo.usage = VMA_MEMORY_USAGE_UNKNOWN;
+    VmaInfo.flags = VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT | VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT;
+    VmaInfo.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+    auto Heap = std::make_shared<FVulkanMemoryHeap>();
+    Heap->Allocator = Allocator;
+    Heap->SizeBytes = SizeBytes;
+    Heap->Alignment = MemReqs.alignment;
+    Heap->MemoryTypeBits = MemoryTypeBits;
+    Heap->DebugName = DebugName;
+
+    const VkResult Res = vmaAllocateMemory(Allocator, &MemReqs, &VmaInfo, &Heap->Allocation, nullptr);
+    if (Res != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogVulkanRHI, Warning, "CreateAliasingMemoryHeap 失败 (%s, %llu B, VkResult=%d)",
+            DebugName.c_str(), static_cast<unsigned long long>(SizeBytes), static_cast<int>(Res));
+        return nullptr;
+    }
+    return Heap;
+}
+
+FRHITextureRef FVulkanDynamicRHI::CreateAliasedTexture2D(const FRHITextureDesc& Desc, const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes)
+{
+    if (!Heap || Allocator == VK_NULL_HANDLE || Device == VK_NULL_HANDLE)
+    {
+        return nullptr;
+    }
+    auto VkHeap = std::static_pointer_cast<FVulkanMemoryHeap>(Heap);
+    const VkFormat VkFmt = ToVkFormat(Desc.Format);
+    const bool bDepth = VulkanInternal::IsDepthFormat(Desc.Format);
+
+    VkImageCreateInfo ImgInfo{};
+    ImgInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ImgInfo.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+    ImgInfo.imageType = VK_IMAGE_TYPE_2D;
+    ImgInfo.format = VkFmt;
+    ImgInfo.extent = { Desc.Width, Desc.Height, 1 };
+    ImgInfo.mipLevels = std::max(1u, Desc.MipLevels);
+    ImgInfo.arrayLayers = 1;
+    ImgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+    ImgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ImgInfo.usage = ToVkImageUsageFlags(Desc.Usage);
+    ImgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ImgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+    auto Out = std::make_shared<FVulkanTexture>();
+    Out->Allocator = Allocator;
+    Out->Desc = Desc;
+    Out->Desc.MipLevels = ImgInfo.mipLevels;
+    Out->bOwnsImage = true;
+    Out->bOwnsAllocation = false;
+    Out->AliasedHeap = Heap;
+
+    const VkResult Res = vmaCreateAliasingImage2(Allocator, VkHeap->Allocation, OffsetBytes, &ImgInfo, &Out->Image);
+    if (Res != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogVulkanRHI, Warning, "vmaCreateAliasingImage2 失败 (%s, offset=%llu, VkResult=%d)",
+            Desc.DebugName.c_str(), static_cast<unsigned long long>(OffsetBytes), static_cast<int>(Res));
+        return nullptr;
+    }
+
+    FinalizeTextureViewsAndBindless(Out, Desc, bDepth, VkFmt);
+    return Out;
+}
+
+bool FVulkanDynamicRHI::GetGpuMemoryHeapBudget(uint64& OutAllocatedBytes, uint64& OutUsageBytes) const
+{
+    OutAllocatedBytes = 0;
+    OutUsageBytes = 0;
+    if (Allocator == VK_NULL_HANDLE || PhysicalDevice == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    VkPhysicalDeviceMemoryProperties MemProps{};
+    vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, &MemProps);
+
+    VmaBudget Budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(Allocator, Budgets);
+
+    for (uint32 i = 0; i < MemProps.memoryHeapCount; ++i)
+    {
+        if ((MemProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
+        {
+            OutAllocatedBytes += Budgets[i].statistics.allocationBytes;
+            OutUsageBytes += Budgets[i].usage;
+        }
+    }
+    return true;
 }
 
 bool FVulkanDynamicRHI::ReadbackTexture2D(const FRHITextureRef& Texture, TArray<uint8>& OutRGBA8, ERHIAccess CurrentAccess)

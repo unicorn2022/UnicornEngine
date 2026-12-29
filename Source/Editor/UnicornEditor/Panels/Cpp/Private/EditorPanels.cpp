@@ -1415,7 +1415,7 @@ namespace
                 if (DLSS.IsRayReconAvailable())
                     ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "硬件状态: DLRR Active");
                 else
-                    ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "硬件状态: NGX SDK 未启用/不可用，自动回退 SVGF");
+                    ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "硬件状态: [Stub / Fallback] 未链接 NGX SDK，当前回退至 SVGF");
             }
             else
             {
@@ -1512,7 +1512,7 @@ namespace
                 else
                 {
                     ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f),
-                        "硬件状态: NGX SDK 未启用/不可用，已无缝回退至 TAA");
+                        "硬件状态: [Stub / Fallback] 未链接 NGX SDK，当前回退至 TAA");
                 }
             }
         }

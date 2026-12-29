@@ -98,7 +98,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float W = pow(max(dot(RayDir, TexelDir), 0.0), 8.0);
         if (W > 1e-4)
         {
-            float RawDist = asfloat(RayBuf.Load4((ProbeIdx * RayCount + r) * 16u)).w;
+            FDDGIRayPayloadGPU RP = RayBuf.Load<FDDGIRayPayloadGPU>((ProbeIdx * RayCount + r) * sizeof(FDDGIRayPayloadGPU));
+            float RawDist = RP.HitDist;
             float Dist = (RawDist < 0.0) ? 0.0 : RawDist;
             SumDist += Dist * W;
             SumDistSq += (Dist * Dist) * W;

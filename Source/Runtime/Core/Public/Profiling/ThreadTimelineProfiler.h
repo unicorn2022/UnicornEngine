@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 
+#include <atomic>
 #include <chrono>
 #include <mutex>
 
@@ -121,6 +122,9 @@ public:
     static FThreadTimelineProfiler& Get();
 
     uint64 NowUs() const;
+    uint64 QpcToUs(uint64 QpcTicks) const;
+    void SetGpuLaneCalibrated(bool bCalibrated) { bGpuLaneCalibrated.store(bCalibrated, std::memory_order_relaxed); }
+    bool IsGpuLaneCalibrated() const { return bGpuLaneCalibrated.load(std::memory_order_relaxed); }
     void Reset();
     void BeginFrame(uint64 FrameIndex);
     void RecordSpan(const FThreadSpanEvent& Event);
@@ -150,6 +154,9 @@ private:
     FFrameBucket& FindOrCreateBucketLocked(uint64 FrameIndex);
 
     std::chrono::steady_clock::time_point EpochTime;
+    int64 EpochQpc = 0;
+    int64 QpcFreq = 1;
+    std::atomic<bool> bGpuLaneCalibrated{ false };
     mutable std::mutex Mutex;
     FFrameBucket Buckets[MaxFrames]{};
     uint64 LatestFrameIndex = 0;

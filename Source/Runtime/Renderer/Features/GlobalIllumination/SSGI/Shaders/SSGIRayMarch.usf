@@ -23,11 +23,6 @@ struct FSSGIRayMarchPC
 [[vk::push_constant]]
 ConstantBuffer<FSSGIRayMarchPC> PC;
 
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRW(Buf, ByteOffset);
-}
-
 void BuildOrthonormalBasis(float3 N, out float3 T, out float3 B)
 {
     float3 Up = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
@@ -77,9 +72,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    float4x4 ViewProj     = LoadMat4(ViewBuf, 0u);
-    float4x4 InvViewProj  = LoadMat4(ViewBuf, 64u);
-    float4x4 PrevViewProj = LoadMat4(ViewBuf, 128u);
+    float4x4 ViewProj     = UnpackMat4(ViewU.ViewProj);
+    float4x4 InvViewProj  = UnpackMat4(ViewU.InvViewProj);
+    float4x4 PrevViewProj = UnpackMat4(ViewU.PrevViewProj);
     float3 CameraPos      = ViewU.CameraPos;
     float NearZ           = ViewU.NearZ;
     uint FrameIdx         = ViewU.FrameIdx;

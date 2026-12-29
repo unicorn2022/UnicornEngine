@@ -244,6 +244,7 @@ struct FRHIDeviceCapabilities
     bool bBufferDeviceAddress = false;
     bool bMeshShader = false;
     bool bRayQuery = false;
+    bool bCalibratedTimestamps = false;
     uint32 ApiVersionMajor = 1;
     uint32 ApiVersionMinor = 3;
 };

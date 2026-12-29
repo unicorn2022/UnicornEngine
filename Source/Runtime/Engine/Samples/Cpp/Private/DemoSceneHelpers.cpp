@@ -75,58 +75,6 @@ void FDemoSceneHelpers::PopulateDefaultDemoEffects(UWorld& World)
         D2->DecalStyle = EDecalStyle::WetPuddle;
         D2->bRemovable = true;
     }
-
-    // Default translucent objects (crystal sphere + glass panel)
-    const float ObjZ = World.SceneBounds.Min.Z + (World.bIsLargeInterior ? 155.0f : World.SceneRadius * 0.4f);
-    if (FSceneNode* T1 = World.CreateNode("中庭水晶球", ESceneNodeType::TranslucentMesh, World.RootEffectsFolderId))
-    {
-        T1->Transform.Position = FVector(World.SceneCenter.X + (World.bIsLargeInterior ? 80.0f : 0.0f), World.SceneCenter.Y + (World.bIsLargeInterior ? -360.0f : 0.0f), ObjZ);
-        T1->TranslucentColor = FVector(0.32f, 0.84f, 1.0f);
-        T1->TranslucentOpacity = 0.38f;
-        T1->TranslucentRoughness = 0.06f;
-        T1->TranslucentIOR = 1.50f;
-        T1->TranslucentEmissive = 0.30f;
-        T1->TranslucentShape = ETranslucentShape::CrystalSphere;
-        T1->bRemovable = true;
-    }
-    if (FSceneNode* T2 = World.CreateNode("中庭彩色玻璃幕板", ESceneNodeType::TranslucentMesh, World.RootEffectsFolderId))
-    {
-        T2->Transform.Position = FVector(World.SceneCenter.X + (World.bIsLargeInterior ? -95.0f : -120.0f), World.SceneCenter.Y + (World.bIsLargeInterior ? -120.0f : 0.0f), ObjZ + 15.0f);
-        T2->Transform.Rotation = FRotator(0.0f, 18.0f, 0.0f);
-        T2->TranslucentColor = FVector(1.0f, 0.68f, 0.28f);
-        T2->TranslucentOpacity = 0.34f;
-        T2->TranslucentRoughness = 0.10f;
-        T2->TranslucentIOR = 1.48f;
-        T2->TranslucentEmissive = 0.22f;
-        T2->TranslucentShape = ETranslucentShape::GlassPanel;
-        T2->bRemovable = true;
-    }
-
-    // Default skeletal mesh character (facing camera down Sponza atrium)
-    if (FSceneNode* Sk = World.CreateNode("中庭机械守卫 (骨骼动画)", ESceneNodeType::SkeletalMesh, World.RootEffectsFolderId))
-    {
-        Sk->Transform.Position = FVector(World.SceneCenter.X + (World.bIsLargeInterior ? 80.0f : 0.0f), World.SceneCenter.Y + (World.bIsLargeInterior ? -180.0f : -120.0f), World.SceneBounds.Min.Z);
-        Sk->Transform.Rotation = FRotator(0.0f, -90.0f, 0.0f);
-        Sk->SkelColor = FVector(0.76f, 0.78f, 0.86f);
-        Sk->SkelMetallic = 0.72f;
-        Sk->SkelRoughness = 0.28f;
-        Sk->SkelAnimSpeed = 1.15f;
-        Sk->SkelAnimClip = ESkeletalAnimClip::WaveGreeting;
-        Sk->bRemovable = true;
-    }
-
-    // Default wind-animated vegetation clusters
-    if (FSceneNode* V1 = World.CreateNode("中庭蕨类植被_01", ESceneNodeType::Vegetation, World.RootEffectsFolderId))
-    {
-        V1->Transform.Position = FVector(World.SceneCenter.X + (World.bIsLargeInterior ? -155.0f : -140.0f), World.SceneCenter.Y + (World.bIsLargeInterior ? -380.0f : 60.0f), World.SceneBounds.Min.Z);
-        V1->bRemovable = true;
-    }
-    if (FSceneNode* V2 = World.CreateNode("中庭蕨类植被_02", ESceneNodeType::Vegetation, World.RootEffectsFolderId))
-    {
-        V2->Transform.Position = FVector(World.SceneCenter.X + (World.bIsLargeInterior ? 285.0f : 140.0f), World.SceneCenter.Y + (World.bIsLargeInterior ? -280.0f : -60.0f), World.SceneBounds.Min.Z);
-        V2->Transform.Scale = FVector(1.15f, 1.15f, 1.25f);
-        V2->bRemovable = true;
-    }
 }
 
 void FDemoSceneHelpers::BakeDefaultLightTrack(UWorld& World, FSceneNode& Node, uint32 Index, uint32 Total)

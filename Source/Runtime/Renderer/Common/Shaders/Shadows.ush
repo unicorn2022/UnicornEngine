@@ -185,7 +185,7 @@ float SamplePointLightShadow(uint ShadowDataBufIdx, int ShadowSlot, float3 World
     else                               FaceIdx = (D.z >= 0.0) ? 4u : 5u;
 
     uint FlatIdx = uint(ShadowSlot) * 6u + FaceIdx;
-    FPointShadowFaceGPU Face = ShadowBuf.Load<FPointShadowFaceGPU>(352u + FlatIdx * 80u);
+    FPointShadowFaceGPU Face = ShadowBuf.Load<FPointShadowFaceGPU>(sizeof(FCSMShadowHeaderGPU) + FlatIdx * sizeof(FPointShadowFaceGPU));
     float TileSizePx = max(Face.AtlasRect.w, 64.0);
     float AdaptiveBias = max(1.2, (Dist * 2.0 / TileSizePx) * 1.4);
 

@@ -3,6 +3,13 @@
 #include <algorithm>
 #include <cstring>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace
 {
     void CopyEventName(char (&Dst)[48], const char* Src)
@@ -20,6 +27,13 @@ namespace
 FThreadTimelineProfiler::FThreadTimelineProfiler()
     : EpochTime(std::chrono::steady_clock::now())
 {
+#ifdef _WIN32
+    LARGE_INTEGER Freq{}, Now{};
+    QueryPerformanceFrequency(&Freq);
+    QueryPerformanceCounter(&Now);
+    QpcFreq = (Freq.QuadPart > 0) ? Freq.QuadPart : 1;
+    EpochQpc = Now.QuadPart;
+#endif
 }
 
 FThreadTimelineProfiler& FThreadTimelineProfiler::Get()
@@ -28,11 +42,29 @@ FThreadTimelineProfiler& FThreadTimelineProfiler::Get()
     return Instance;
 }
 
+uint64 FThreadTimelineProfiler::QpcToUs(uint64 QpcTicks) const
+{
+#ifdef _WIN32
+    const int64 Delta = static_cast<int64>(QpcTicks) - EpochQpc;
+    if (Delta <= 0) return 0;
+    return static_cast<uint64>((static_cast<long double>(Delta) * 1000000.0L) / static_cast<long double>(QpcFreq));
+#else
+    (void)QpcTicks;
+    return NowUs();
+#endif
+}
+
 uint64 FThreadTimelineProfiler::NowUs() const
 {
+#ifdef _WIN32
+    LARGE_INTEGER Now{};
+    QueryPerformanceCounter(&Now);
+    return QpcToUs(static_cast<uint64>(Now.QuadPart));
+#else
     const auto Now = std::chrono::steady_clock::now();
     return static_cast<uint64>(
         std::chrono::duration_cast<std::chrono::microseconds>(Now - EpochTime).count());
+#endif
 }
 
 void FThreadTimelineProfiler::Reset()
@@ -263,7 +295,10 @@ const char* FThreadTimelineProfiler::GetLaneName(EThreadLane Lane)
     case EThreadLane::GameThread:   return "GameThread";
     case EThreadLane::RenderThread: return "RenderThread";
     case EThreadLane::RHIThread:    return "RHIThread";
-    case EThreadLane::GPUQueue:     return "GPU (Vulkan)";
+    case EThreadLane::GPUQueue:
+        return FThreadTimelineProfiler::Get().IsGpuLaneCalibrated()
+            ? "GPU (Vulkan 硬件校准)"
+            : "GPU (上一完成帧相对耗时分布)";
     default:                        return "Unknown";
     }
 }

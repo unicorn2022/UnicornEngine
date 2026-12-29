@@ -34,23 +34,19 @@ struct FVSOutput
     [[vk::location(2)]] nointerpolation uint MaterialIndex : MATERIALINDEX;
 };
 
-float4x4 LoadMatrixFromBuffer(ByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRO(Buf, ByteOffset);
-}
-
 FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
 {
     ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
     ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
     ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
 
-    uint2 Pair = MLInstBuf.Load2(MeshletInstID * 8u);
-    uint InstanceID = Pair.x;
-    uint GlobalMeshletID = Pair.y;
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    uint InstanceID = Pair.InstanceID;
+    uint GlobalMeshletID = Pair.GlobalMeshletID;
 
-    float4x4 WorldMat = LoadMatrixFromBuffer(InstBuf, InstanceID * 160u);
-    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(GlobalMeshletID * 64u);
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstanceID * sizeof(FGPUSceneInstance));
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(GlobalMeshletID * sizeof(FGPUMeshlet));
     uint MaterialIndex = ML.MaterialIndex;
 
     FVSOutput Out;
@@ -65,7 +61,7 @@ FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
 uint MainPS(FVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
-    FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(Input.MaterialIndex * 64u);
+    FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(Input.MaterialIndex * sizeof(FGPUMaterialData));
     uint Flags = Mat.Flags;
     if ((Flags & 1u) != 0u)
     {

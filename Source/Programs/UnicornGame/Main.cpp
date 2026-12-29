@@ -37,7 +37,7 @@ namespace
         else if (PlatformStr == "web" || PlatformStr == "wasm") Cfg.Platform = EExportPlatform::Web;
         else
         {
-            UNICORN_LOG(LogTemp, Error, "未知导出平台: %s（支持 windows|android|web）", PlatformStr.c_str());
+            UNICORN_LOG(LogTemp, Error, "未知导出平台: %s（支持 windows | android(模板) | web(静态预览)）", PlatformStr.c_str());
             OutExitCode = 2;
             return true;
         }

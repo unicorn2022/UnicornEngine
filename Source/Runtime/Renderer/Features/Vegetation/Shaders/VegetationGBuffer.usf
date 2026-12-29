@@ -41,11 +41,6 @@ struct FGBufferOutput
     float2 MotionVector : SV_TARGET3;
 };
 
-float4x4 LoadMat4RO(ByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRO(Buf, ByteOffset);
-}
-
 float3 ComputeWindDisplaced(float3 BasePos, float WeightUV, float TimeSec, out float OutSwayX, out float OutSwayY)
 {
     float T = TimeSec * PC.WindParams.x + PC.WindParams.z;
@@ -75,10 +70,10 @@ FVSOutput MainVS(FVSInput Input, uint InstanceID : SV_InstanceID)
     float3 Displaced = ComputeWindDisplaced(Input.Position, WindWeight, PC.BaseColorAndTime.w, SwayX, SwayY);
 
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
-    uint BaseOff = ClusterIdx * 144u;
-    float4x4 CurrMVPUnjit = LoadMat4RO(MatBuf, BaseOff);
-    float4x4 PrevMVPUnjit = LoadMat4RO(MatBuf, BaseOff + 64u);
-    float PrevTime = MatBuf.Load<float>(BaseOff + 128u);
+    FVegetationDrawMatricesGPU DM = MatBuf.Load<FVegetationDrawMatricesGPU>(ClusterIdx * sizeof(FVegetationDrawMatricesGPU));
+    float4x4 CurrMVPUnjit = UnpackMat4(DM.CurrMVPUnjit);
+    float4x4 PrevMVPUnjit = UnpackMat4(DM.PrevMVPUnjit);
+    float PrevTime = DM.PrevTime;
 
     float PrevSwayX = 0.0, PrevSwayY = 0.0;
     float3 PrevDisplaced = ComputeWindDisplaced(Input.Position, WindWeight, PrevTime, PrevSwayX, PrevSwayY);

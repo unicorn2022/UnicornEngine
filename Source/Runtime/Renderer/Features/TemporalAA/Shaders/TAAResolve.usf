@@ -27,11 +27,6 @@ struct FTAAResolvePC
 [[vk::push_constant]]
 ConstantBuffer<FTAAResolvePC> ResolvePC;
 
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRW(Buf, ByteOffset);
-}
-
 float Luminance(float3 C)
 {
     return dot(C, float3(0.2126, 0.7152, 0.0722));
@@ -150,8 +145,9 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID)
     else
     {
         RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
-        float4x4 InvVPUnjit  = LoadMat4(ViewBuf, 0u);
-        float4x4 PrevVPUnjit = LoadMat4(ViewBuf, 64u);
+        FTAAViewUniformGPU ViewU = ViewBuf.Load<FTAAViewUniformGPU>(0u);
+        float4x4 InvVPUnjit  = UnpackMat4(ViewU.InvViewProjUnjit);
+        float4x4 PrevVPUnjit = UnpackMat4(ViewU.PrevViewProjUnjit);
         float3 FarWorld = ReconstructWorldPos(UV, 1e-4, InvVPUnjit);
         float4 PrevClip = mul(PrevVPUnjit, float4(FarWorld, 1.0));
         float2 PrevUVSky = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;

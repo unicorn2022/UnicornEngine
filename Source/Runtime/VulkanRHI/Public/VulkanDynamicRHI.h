@@ -27,6 +27,23 @@ public:
     void UpdateData(const void* Data, uint64 SizeBytes, uint64 Offset = 0) override;
 };
 
+class FVulkanMemoryHeap final : public FRHIMemoryHeap
+{
+public:
+    VmaAllocation Allocation = VK_NULL_HANDLE;
+    VmaAllocator Allocator = VK_NULL_HANDLE;
+    uint64 SizeBytes = 0;
+    uint64 Alignment = 65536;
+    uint32 MemoryTypeBits = 0;
+    FString DebugName;
+
+    ~FVulkanMemoryHeap() override;
+    const FString& GetDebugName() const override { return DebugName; }
+    uint64 GetSizeBytes() const override { return SizeBytes; }
+    uint64 GetAlignment() const override { return Alignment; }
+    uint32 GetMemoryTypeBits() const override { return MemoryTypeBits; }
+};
+
 class FVulkanTexture final : public FRHITexture
 {
 public:
@@ -36,7 +53,9 @@ public:
     TArray<uint32> MipBindlessUAVIndices;
     VmaAllocation Allocation = VK_NULL_HANDLE;
     VmaAllocator Allocator = VK_NULL_HANDLE;
+    FRHIMemoryHeapRef AliasedHeap;
     bool bOwnsImage = true;
+    bool bOwnsAllocation = true;
     bool bIsSwapchainImage = false;
     FRHITextureDesc Desc;
     uint32 BindlessIndex = UINT32_MAX;
@@ -176,6 +195,10 @@ public:
 
     FRHIBufferRef CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData = nullptr) override;
     FRHITextureRef CreateTexture2D(const FRHITextureDesc& Desc, const void* InitialData = nullptr, uint64 DataSizeBytes = 0) override;
+    bool GetTextureMemoryRequirements(const FRHITextureDesc& Desc, uint64& OutSize, uint64& OutAlignment, uint32& OutMemoryTypeBits) override;
+    FRHIMemoryHeapRef CreateAliasingMemoryHeap(uint64 SizeBytes, uint64 Alignment, uint32 MemoryTypeBits, const FString& DebugName = "RDG_AliasHeap") override;
+    FRHITextureRef CreateAliasedTexture2D(const FRHITextureDesc& Desc, const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes) override;
+    bool GetGpuMemoryHeapBudget(uint64& OutAllocatedBytes, uint64& OutUsageBytes) const override;
     bool ReadbackTexture2D(const FRHITextureRef& Texture, TArray<uint8>& OutRGBA8, ERHIAccess CurrentAccess = ERHIAccess::SRVGraphics) override;
     FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) override;
     FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) override;
@@ -248,14 +271,42 @@ private:
         VkSemaphore ImageAvailableSemaphore = VK_NULL_HANDLE;
         VkQueryPool TimestampQueryPool = VK_NULL_HANDLE;
         uint32 NextQueryIndex = 0;
+        uint32 FrameBeginQuery = UINT32_MAX;
+        uint32 FrameEndQuery = UINT32_MAX;
+        uint64 FrameNumber = 0;
+        uint64 CalibGpuTick = 0;
+        uint64 CalibCpuUs = 0;
+        bool bHasCalibration = false;
         TArray<FTimestampRecord> PendingTimestamps;
         uint64 SubmittedTimelineValue = 0;
     };
 
-    static constexpr uint32 GMaxTimestampQueriesPerFrame = 128;
+    static constexpr uint32 GMaxTimestampQueriesPerFrame = 256;
     float TimestampPeriodNs = 1.0f;
+    bool bHasEXTCalibratedTimestamps = false;
+    bool bUseKHRCalibratedTimestamps = false;
+    bool SampleCalibratedTimestamps(uint64& OutGpuTicks, uint64& OutCpuUs) const;
     mutable std::mutex TimestampMutex;
     TMap<FString, float> PassGpuTimesMs;
+
+    struct FTexMemReqKey
+    {
+        uint32 Width = 0;
+        uint32 Height = 0;
+        uint32 MipLevels = 1;
+        EPixelFormat Format = EPixelFormat::Unknown;
+        ETextureUsageFlags Usage = ETextureUsageFlags::None;
+        bool operator==(const FTexMemReqKey& O) const = default;
+    };
+    struct FTexMemReqVal
+    {
+        uint64 Size = 0;
+        uint64 Alignment = 0;
+        uint32 MemoryTypeBits = 0;
+    };
+    mutable std::mutex TexMemReqMutex;
+    TArray<std::pair<FTexMemReqKey, FTexMemReqVal>> TexMemReqCache;
+    void FinalizeTextureViewsAndBindless(const TSharedPtr<FVulkanTexture>& Out, const FRHITextureDesc& Desc, bool bDepth, VkFormat VkFmt);
 
     struct FRHIJob
     {

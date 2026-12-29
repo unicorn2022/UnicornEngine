@@ -24,69 +24,6 @@ namespace
     static_assert(sizeof(FVegetationPC) == 112, "FVegetationPC must fit in 128B push constants");
 }
 
-bool FVegetationPass::BuildProceduralFoliage(FDynamicRHI& RHI)
-{
-    TArray<FFoliageVertex> Verts;
-    TArray<uint32> Indices;
-
-    constexpr uint32 BladeCount = 32;
-    constexpr uint32 Segments = 4;
-
-    for (uint32 b = 0; b < BladeCount; ++b)
-    {
-        const float Angle = (static_cast<float>(b) / static_cast<float>(BladeCount)) * 2.0f * UNICORN_PI + (b % 3) * 0.21f;
-        const float RingR = 6.0f + static_cast<float>(b % 4) * 9.0f;
-        const float Height = 68.0f + static_cast<float>(b % 5) * 14.0f;
-        const float ArchOut = 32.0f + static_cast<float>(b % 3) * 18.0f;
-        const float BaseW = 7.5f;
-
-        const float DirX = std::cos(Angle);
-        const float DirY = std::sin(Angle);
-        const float SideX = -DirY;
-        const float SideY = DirX;
-
-        const uint32 BaseV = static_cast<uint32>(Verts.size());
-        for (uint32 s = 0; s <= Segments; ++s)
-        {
-            const float T = static_cast<float>(s) / static_cast<float>(Segments);
-            const float Width = BaseW * (1.0f - T * 0.88f);
-            const float R = RingR + ArchOut * (T * T);
-            const float Z = Height * (T - 0.18f * T * T);
-
-            const float Cx = DirX * R;
-            const float Cy = DirY * R;
-            const FVector UpN = FVector(-DirX * 0.35f, -DirY * 0.35f, 0.94f).GetSafeNormal();
-
-            Verts.push_back({ { Cx - SideX * Width, Cy - SideY * Width, Z }, { UpN.X, UpN.Y, UpN.Z }, { 0.0f, T } });
-            Verts.push_back({ { Cx + SideX * Width, Cy + SideY * Width, Z }, { UpN.X, UpN.Y, UpN.Z }, { 1.0f, T } });
-        }
-
-        for (uint32 s = 0; s < Segments; ++s)
-        {
-            const uint32 I0 = BaseV + s * 2;
-            Indices.push_back(I0 + 0); Indices.push_back(I0 + 1); Indices.push_back(I0 + 2);
-            Indices.push_back(I0 + 1); Indices.push_back(I0 + 3); Indices.push_back(I0 + 2);
-        }
-    }
-
-    IndexCount = static_cast<uint32>(Indices.size());
-
-    VertexBuffer = RHI.CreateBuffer({
-        static_cast<uint64>(Verts.size() * sizeof(FFoliageVertex)), sizeof(FFoliageVertex),
-        EBufferUsageFlags::VertexBuffer | EBufferUsageFlags::CpuVisible,
-        "Vegetation_VB"
-    });
-    IndexBuffer = RHI.CreateBuffer({
-        static_cast<uint64>(Indices.size() * sizeof(uint32)), sizeof(uint32),
-        EBufferUsageFlags::IndexBuffer | EBufferUsageFlags::CpuVisible,
-        "Vegetation_IB"
-    });
-    if (!VertexBuffer || !IndexBuffer) return false;
-    VertexBuffer->UpdateData(Verts.data(), static_cast<uint64>(Verts.size() * sizeof(FFoliageVertex)));
-    IndexBuffer->UpdateData(Indices.data(), static_cast<uint64>(Indices.size() * sizeof(uint32)));
-    return true;
-}
-
 bool FVegetationPass::Initialize(FDynamicRHI& RHI)
 {
     auto& SCM = FShaderCompilerManager::Get();
@@ -106,9 +43,6 @@ bool FVegetationPass::Initialize(FDynamicRHI& RHI)
     };
 
     FRHIGraphicsPipelineDesc PDesc;
-    PDesc.VertexShader = RHI.CreateShader(EShaderFrequency::Vertex, VSOut.SpirvBytes, "MainVS", "Vegetation_VS");
-    PDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel,  PSOut.SpirvBytes, "MainPS", "Vegetation_PS");
-    PDesc.VertexLayout = Layout;
     PDesc.ColorAttachmentFormats = {
         EPixelFormat::R8G8B8A8_UNORM,     // GBufferA
         EPixelFormat::R16G16B16A16_UNORM, // GBufferB
@@ -121,7 +55,6 @@ bool FVegetationPass::Initialize(FDynamicRHI& RHI)
     PDesc.bDepthWriteEnable = true;
     PDesc.DepthCompareOp = ECompareOp::GreaterOrEqual;
     PDesc.DebugName = "VegetationGBufferPSO";
-    GBufferPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
     LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f });
 
@@ -165,7 +98,7 @@ bool FVegetationPass::Initialize(FDynamicRHI& RHI)
         });
     }
 
-    return GBufferPSO && AssetInstancedPSO && LinearRepeatSampler && BuildProceduralFoliage(RHI) && DrawMatrixBuffers[0];
+    return AssetInstancedPSO && LinearRepeatSampler && DrawMatrixBuffers[0];
 }
 
 void FVegetationPass::Shutdown()
@@ -174,12 +107,8 @@ void FVegetationPass::Shutdown()
     {
         DrawMatrixBuffers[i].reset();
     }
-    IndexBuffer.reset();
-    VertexBuffer.reset();
     LinearRepeatSampler.reset();
     AssetInstancedPSO.reset();
-    GBufferPSO.reset();
-    IndexCount = 0;
 }
 
 void FVegetationPass::AddToRDG(
@@ -217,14 +146,13 @@ void FVegetationPass::AddToRDG(
         }
     }
 
-    if (!GBufferPSO || !VertexBuffer || !IndexBuffer || (ProcClusters.empty() && AssetBatches.empty()))
+    if (!AssetInstancedPSO || AssetBatches.empty())
     {
         return;
     }
 
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
-    const uint32 Count = static_cast<uint32>(std::min<size_t>(ProcClusters.size(), MaxClusters));
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveMatBuf = DrawMatrixBuffers[Slot];
 
@@ -237,16 +165,6 @@ void FVegetationPass::AddToRDG(
     };
     TArray<FVegetationDrawMatricesGPU> DrawMats;
     DrawMats.reserve(MaxClusters);
-    for (uint32 i = 0; i < Count; ++i)
-    {
-        const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * ProcClusters[i].LocalToWorld;
-        const FMatrix PrevUnjit = View.PrevViewProjMatrixUnjittered * ProcClusters[i].PrevLocalToWorld;
-        FVegetationDrawMatricesGPU M{};
-        std::memcpy(M.CurrMVPUnjit, CurrUnjit.Data(), 64);
-        std::memcpy(M.PrevMVPUnjit, PrevUnjit.Data(), 64);
-        M.PrevTime = View.PrevTimeSeconds;
-        DrawMats.push_back(M);
-    }
 
     struct FAssetBatchRecord
     {
@@ -293,10 +211,10 @@ void FVegetationPass::AddToRDG(
     };
 
     Builder.AddPass("Vegetation_GBufferDraw", {}, Writes,
-        [this, GBuffer, Clusters = std::move(ProcClusters), Count, AssetBatchList = std::move(AssetBatchList),
+        [this, GBuffer, AssetBatchList = std::move(AssetBatchList),
          ActiveMatBuf, DrawMats = std::move(DrawMats), View, W, H](FRDGPassExecuteContext& Ctx)
     {
-        if (!GBufferPSO || !VertexBuffer || !IndexBuffer) return;
+        if (!AssetInstancedPSO) return;
         auto& Cmd = Ctx.RHICmdList;
 
         if (ActiveMatBuf && !DrawMats.empty())
@@ -318,36 +236,6 @@ void FVegetationPass::AddToRDG(
         Cmd.SetViewport(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H));
         Cmd.SetScissor(0, 0, W, H);
         const uint32 DrawBufIdx = ActiveMatBuf ? ActiveMatBuf->GetBindlessIndex() : 0u;
-
-        if (Count > 0)
-        {
-            Cmd.SetGraphicsPipeline(GBufferPSO);
-            Cmd.BindVertexBuffer(VertexBuffer, 0);
-            Cmd.BindIndexBuffer(IndexBuffer, 0, true);
-
-            for (uint32 i = 0; i < Count; ++i)
-            {
-                const auto& V = Clusters[i];
-                const FMatrix MVP = View.ViewProjMatrix * V.LocalToWorld;
-                FVegetationPC PC{};
-                std::memcpy(PC.MVP, MVP.Data(), sizeof(PC.MVP));
-                PC.BaseColorAndTime[0] = V.BaseColor.X;
-                PC.BaseColorAndTime[1] = V.BaseColor.Y;
-                PC.BaseColorAndTime[2] = V.BaseColor.Z;
-                PC.BaseColorAndTime[3] = View.TimeSeconds;
-                PC.TipColorAndWindS[0] = V.TipColor.X;
-                PC.TipColorAndWindS[1] = V.TipColor.Y;
-                PC.TipColorAndWindS[2] = V.TipColor.Z;
-                PC.TipColorAndWindS[3] = V.WindStrength;
-                PC.WindParams[0] = V.WindSpeed;
-                PC.WindParams[1] = V.Roughness;
-                PC.WindParams[2] = static_cast<float>(i) * 1.73f;
-                const uint32 PackedDraw = (DrawBufIdx << 16u) | (i & 0xFFFFu);
-                std::memcpy(&PC.WindParams[3], &PackedDraw, sizeof(uint32));
-                Cmd.SetPushConstants(&PC, sizeof(PC));
-                Cmd.DrawIndexed(IndexCount, 1u, 0u, 0, 0u);
-            }
-        }
 
         // Data-driven GPU Instancing path for any UStaticMesh flagged as foliage
         if (AssetInstancedPSO && !AssetBatchList.empty())

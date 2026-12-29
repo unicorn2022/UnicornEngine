@@ -41,11 +41,6 @@ struct FGBufferOutput
     float2 MotionVector : SV_TARGET3;
 };
 
-float4x4 LoadMat4RO(ByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRO(Buf, ByteOffset);
-}
-
 FVSOutput MainVS(FVSInput Input)
 {
     FVSOutput Out;
@@ -54,9 +49,9 @@ FVSOutput MainVS(FVSInput Input)
     uint DrawBufIdx = PackedDraw >> 16u;
     uint InstIdx    = PackedDraw & 0xFFFFu;
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
-    uint BaseOff = InstIdx * 144u;
-    float4x4 CurrMVPUnjit = LoadMat4RO(MatBuf, BaseOff);
-    float4x4 PrevMVPUnjit = LoadMat4RO(MatBuf, BaseOff + 64u);
+    FSkeletalDrawMatricesGPU DM = MatBuf.Load<FSkeletalDrawMatricesGPU>(InstIdx * sizeof(FSkeletalDrawMatricesGPU));
+    float4x4 CurrMVPUnjit = UnpackMat4(DM.CurrMVPUnjit);
+    float4x4 PrevMVPUnjit = UnpackMat4(DM.PrevMVPUnjit);
     Out.CurrClipUnjit = mul(CurrMVPUnjit, float4(Input.Position, 1.0));
     Out.PrevClipUnjit = mul(PrevMVPUnjit, float4(Input.Position, 1.0));
 
@@ -70,17 +65,18 @@ FVSOutput MainVS(FVSInput Input)
     return Out;
 }
 
-FGBufferOutput MainPS(FVSOutput Input)
+FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
 {
     FGBufferOutput Out;
     uint PackedDraw = asuint(PC.NormalRow2.w);
     uint DrawBufIdx = PackedDraw >> 16u;
     uint InstIdx    = PackedDraw & 0xFFFFu;
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
-    uint4 TexParams = MatBuf.Load<uint4>(InstIdx * 144u + 128u);
-    uint AlbedoTexIdx = TexParams.x;
-    uint MRTexIdx     = TexParams.y;
-    uint SampIdx      = TexParams.z;
+    FSkeletalDrawMatricesGPU DM = MatBuf.Load<FSkeletalDrawMatricesGPU>(InstIdx * sizeof(FSkeletalDrawMatricesGPU));
+    uint AlbedoTexIdx = DM.TexParams[0];
+    uint MRTexIdx     = DM.TexParams[1];
+    uint SampIdx      = DM.TexParams[2];
+    uint Flags        = DM.TexParams[3];
 
     float3 Albedo = PC.BaseColor.rgb;
     float Metallic = PC.NormalRow0.w;
@@ -88,7 +84,16 @@ FGBufferOutput MainPS(FVSOutput Input)
     SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SampIdx)];
     if (AlbedoTexIdx != 0xFFFFu)
     {
-        Albedo *= BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].Sample(Samp, Input.UV).rgb;
+        float4 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].Sample(Samp, Input.UV);
+        if ((Flags & 1u) != 0u)
+        {
+            float Cutoff = float(Flags >> 16u) / 65535.0;
+            if (TexCol.a < Cutoff)
+            {
+                discard;
+            }
+        }
+        Albedo *= TexCol.rgb;
     }
     if (MRTexIdx != 0xFFFFu)
     {
@@ -97,10 +102,16 @@ FGBufferOutput MainPS(FVSOutput Input)
         Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
     }
 
+    float3 N = normalize(Input.WorldNormal);
+    if (!bIsFrontFace)
+    {
+        N = -N;
+    }
+
     float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
     Out.GBufferA = float4(Albedo, Metallic);
-    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), Roughness, 0.0);
+    Out.GBufferB = float4(EncodeOctNormal(N), Roughness, 0.0);
     Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
     Out.MotionVector = CurrUV - PrevUV;
     return Out;

@@ -438,7 +438,7 @@ namespace
             "<!doctype html>\n"
             "<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n"
             "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n"
-            "<title>" + SafeName + " - UnicornEngine WebGPU</title>\n"
+            "<title>" + SafeName + " - UnicornEngine 静态网格 WebGPU 预览页</title>\n"
             "<style>\n"
             "html,body{margin:0;height:100%;background:#0e1116;color:#e5e7eb;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;overflow:hidden}\n"
             "canvas{width:100vw;height:100vh;display:block;cursor:grab}\n"
@@ -451,8 +451,8 @@ namespace
             "</style>\n</head>\n<body>\n"
             "<canvas id=\"canvas\"></canvas>\n"
             "<div id=\"hud\">\n"
-            "  <div class=\"title\" id=\"hud-title\">" + SafeName + " — UnicornEngine WebGPU</div>\n"
-            "  <div id=\"hud-status\">正在初始化 WebGPU 实时渲染器...</div>\n"
+            "  <div class=\"title\" id=\"hud-title\">" + SafeName + " — 静态网格 WebGPU 预览页</div>\n"
+            "  <div id=\"hud-status\">正在初始化 WebGPU 静态网格预览器...</div>\n"
             "  <div class=\"dim\" id=\"hud-help\">鼠标拖拽旋转 | WASD/QE 漫游 | Shift 加速 | 滚轮调速 | R 重置视角</div>\n"
             "</div>\n"
             "<div id=\"error\"><div class=\"card\"><h3 style=\"margin-top:0;color:#fca5a5\">无法启动 WebGPU</h3><div id=\"error-msg\"></div></div></div>\n"
@@ -471,20 +471,7 @@ namespace
             "    statusEl.textContent = 'WebGPU 初始化失败';\n"
             "  }\n"
             "\n"
-            "  // If served over HTTP and Emscripten WASM build exists, automatically boot full native runtime.\n"
-            "  if (location.protocol === 'http:' || location.protocol === 'https:') {\n"
-            "    try {\n"
-            "      const probe = await fetch('UnicornGame.wasm', { method: 'HEAD' });\n"
-            "      if (probe.ok) {\n"
-            "        statusEl.textContent = '检测到 UnicornGame.wasm，正在加载原生 WebAssembly 运行时...';\n"
-            "        const s = document.createElement('script');\n"
-            "        s.src = 'UnicornGame.js';\n"
-            "        document.body.appendChild(s);\n"
-            "        return;\n"
-            "      }\n"
-            "    } catch (_) {}\n"
-            "  }\n"
-            "\n"
+            "  // Note: Current export produces a standalone static-mesh WebGPU preview page (not full engine WASM runtime).\n"
             "  if (!navigator.gpu) {\n"
             "    showError('当前浏览器不支持 WebGPU。<br>请使用 <b>Chrome 113+</b> 或 <b>Edge 113+</b> 并开启硬件加速；若仍不可用，请在地址栏访问 <code>chrome://flags/#enable-unsafe-webgpu</code> 启用后重启浏览器。');\n"
             "    return;\n"
@@ -718,7 +705,7 @@ namespace
             "    ]);\n"
             "  }\n"
             "\n"
-            "  titleEl.textContent = `${scene.gameName} — ${scene.sceneName} (WebGPU)`;\n"
+            "  titleEl.textContent = `${scene.gameName} — ${scene.sceneName} (静态网格 WebGPU 预览)`;\n"
             "  const uData = new Float32Array(36);\n"
             "  let lastT = performance.now(), frames = 0, fpsAcc = 0, fps = 0;\n"
             "\n"
@@ -783,9 +770,9 @@ namespace
     FString BuildReadmeMd(const FString& SafeName, const FWebSceneMeta& Meta, uint32 TriCount)
     {
         return
-            "# " + SafeName + " — UnicornEngine WebGPU 导出包\n\n"
+            "# " + SafeName + " — UnicornEngine 静态网格 WebGPU 预览包\n\n"
             "> 默认场景：**" + Meta.SceneName + "**（已烘焙三角面数：`" + std::to_string(TriCount) + "`）\n"
-            "> 目标平台：**Web (WebGPU + 可选 Emscripten WASM)**\n\n"
+            "> 导出类型：**静态网格 WebGPU 预览页（非引擎 WASM 运行时）**\n\n"
             "## 快速运行\n\n"
             "### 方式一：直接双击打开（零依赖）\n"
             "直接用 **Chrome 113+** 或 **Edge 113+** 双击打开本目录下的 `index.html` 即可立即通过内置 WebGPU WGSL 渲染器实时预览导出场景（`scene_web.js` 内嵌几何数据，无 `file://` CORS 报错）。\n\n"
@@ -926,7 +913,7 @@ FExportResult FWebGameExporter::Export(const FGameExportConfig& Config, FExportP
 
     Res.bSuccess = true;
     Res.OutputPath = OutRoot.generic_string();
-    Res.Summary = "Web (WebGPU) 导出包已生成: " + OutRoot.generic_string()
+    Res.Summary = "Web 静态网格 WebGPU 预览页已生成 (非 WASM 运行时): " + OutRoot.generic_string()
                 + " (三角面=" + std::to_string(TriCount)
                 + ", 文件=" + std::to_string(Res.CopiedFiles)
                 + ", 预编译Shader=" + std::to_string(Res.CopiedShaders) + ")";

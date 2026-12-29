@@ -21,11 +21,6 @@ struct FClusterCullPC
 [[vk::push_constant]]
 ConstantBuffer<FClusterCullPC> PC;
 
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRW(Buf, ByteOffset);
-}
-
 bool SphereIntersectsAABB(float3 Center, float Radius, float3 AABBMin, float3 AABBMax)
 {
     float3 Closest = clamp(Center, AABBMin, AABBMax);
@@ -50,10 +45,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer CntBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LightCounterBufIdx)];
 
     FClusterViewUniformGPU ViewU = ViewBuf.Load<FClusterViewUniformGPU>(0u);
-    float4x4 ViewMat = UnpackMat4(ViewU.InvViewProj);
+    float4x4 ViewMat = UnpackMat4(ViewU.View);
     uint LightCount  = ViewU.LightCount;
 
-    FClusterAABBGPU AABB = AABBBuf.Load<FClusterAABBGPU>(ClusterIdx * 32u);
+    FClusterAABBGPU AABB = AABBBuf.Load<FClusterAABBGPU>(ClusterIdx * sizeof(FClusterAABBGPU));
     float3 AABBMin = AABB.MinAndPad.xyz;
     float3 AABBMax = AABB.MaxAndPad.xyz;
 
@@ -62,7 +57,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     for (uint i = 0u; i < LightCount && LocalCount < MAX_LIGHTS_PER_CLUSTER; ++i)
     {
-        FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(i * 48u);
+        FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(i * sizeof(FClusterLightGPU));
         float4 PosRad = CL.PosRad;
         float3 ViewPos = mul(ViewMat, float4(PosRad.xyz, 1.0)).xyz;
         if (SphereIntersectsAABB(ViewPos, PosRad.w, AABBMin, AABBMax))
@@ -78,10 +73,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         uint WriteCount = min(LocalCount, (BaseOffset < PC.MaxTotalIndices) ? (PC.MaxTotalIndices - BaseOffset) : 0u);
         for (uint k = 0u; k < WriteCount; ++k)
         {
-            IdxBuf.Store((BaseOffset + k) * 4u, LocalIndices[k]);
+            FUIntElemGPU Elem;
+            Elem.Value = LocalIndices[k];
+            IdxBuf.Store<FUIntElemGPU>((BaseOffset + k) * sizeof(FUIntElemGPU), Elem);
         }
         LocalCount = WriteCount;
     }
 
-    GridBuf.Store2(ClusterIdx * 8u, uint2(BaseOffset, LocalCount));
+    FClusterGridEntryGPU Entry;
+    Entry.Offset = BaseOffset;
+    Entry.Count = LocalCount;
+    GridBuf.Store<FClusterGridEntryGPU>(ClusterIdx * sizeof(FClusterGridEntryGPU), Entry);
 }

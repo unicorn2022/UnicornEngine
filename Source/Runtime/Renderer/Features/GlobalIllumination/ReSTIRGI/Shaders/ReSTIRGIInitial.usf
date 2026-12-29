@@ -81,11 +81,16 @@ void StoreReservoir(
     float3 SampleRad, float W,
     float3 VisiblePos, uint Valid)
 {
-    uint Base = Index * 64u;
-    Buf.Store4(Base + 0u,  asuint(float4(SamplePos, WeightSum)));
-    Buf.Store4(Base + 16u, uint4(asuint(SampleNormal), M));
-    Buf.Store4(Base + 32u, asuint(float4(SampleRad, W)));
-    Buf.Store4(Base + 48u, uint4(asuint(VisiblePos), Valid));
+    FReSTIRReservoirGPU Raw;
+    uint4 A = asuint(float4(SamplePos, WeightSum));
+    uint4 B = uint4(asuint(SampleNormal), M);
+    uint4 C = asuint(float4(SampleRad, W));
+    uint4 D = uint4(asuint(VisiblePos), Valid);
+    Raw.A[0] = A.x; Raw.A[1] = A.y; Raw.A[2] = A.z; Raw.A[3] = A.w;
+    Raw.B[0] = B.x; Raw.B[1] = B.y; Raw.B[2] = B.z; Raw.B[3] = B.w;
+    Raw.C[0] = C.x; Raw.C[1] = C.y; Raw.C[2] = C.z; Raw.C[3] = C.w;
+    Raw.D[0] = D.x; Raw.D[1] = D.y; Raw.D[2] = D.z; Raw.D[3] = D.w;
+    Buf.Store<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU), Raw);
 }
 
 float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity)
@@ -102,13 +107,8 @@ float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensi
 
 float4x4 LoadInstanceWorldMat(RWByteAddressBuffer InstBuf, uint InstIdx)
 {
-    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * 160u);
-    return float4x4(
-        Inst.WorldMatrix[0], Inst.WorldMatrix[4], Inst.WorldMatrix[8],  Inst.WorldMatrix[12],
-        Inst.WorldMatrix[1], Inst.WorldMatrix[5], Inst.WorldMatrix[9],  Inst.WorldMatrix[13],
-        Inst.WorldMatrix[2], Inst.WorldMatrix[6], Inst.WorldMatrix[10], Inst.WorldMatrix[14],
-        Inst.WorldMatrix[3], Inst.WorldMatrix[7], Inst.WorldMatrix[11], Inst.WorldMatrix[15]
-    );
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * sizeof(FGPUSceneInstance));
+    return UnpackMat4FromArray(Inst.WorldMatrix);
 }
 
 bool SampleEmissiveTriangle(
@@ -133,12 +133,12 @@ bool SampleEmissiveTriangle(
     for (uint iter = 0u; iter < 16u && Lo < Hi; ++iter)
     {
         uint Mid = (Lo + Hi) >> 1u;
-        FGPUEmissiveTriangle MidTri = EmBuf.Load<FGPUEmissiveTriangle>(Mid * 64u);
+        FGPUEmissiveTriangle MidTri = EmBuf.Load<FGPUEmissiveTriangle>(Mid * sizeof(FGPUEmissiveTriangle));
         if (U <= MidTri.CumulativeCDF) Hi = Mid;
         else Lo = Mid + 1u;
     }
 
-    FGPUEmissiveTriangle Tri = EmBuf.Load<FGPUEmissiveTriangle>(Lo * 64u);
+    FGPUEmissiveTriangle Tri = EmBuf.Load<FGPUEmissiveTriangle>(Lo * sizeof(FGPUEmissiveTriangle));
     float S = sqrt(saturate(BaryU.x));
     float B0 = 1.0 - S;
     float B1 = BaryU.y * S;
@@ -185,10 +185,10 @@ bool TraceEmissiveShadowRay(
     float HitT = Q.CommittedRayT();
     uint InstIdx = Q.CommittedInstanceID();
     uint PrimIdx = Q.CommittedPrimitiveIndex();
-    FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * 16u);
+    FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
     uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
-    uint MatIdx = TriMatBuf.Load<uint>(GlobalTriIdx * 4u);
-    FGPUMaterialData HitMat = MatBuf.Load<FGPUMaterialData>(MatIdx * 64u);
+    uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
+    FGPUMaterialData HitMat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
     float3 HitEm = float3(HitMat.EmissiveColor[0], HitMat.EmissiveColor[1], HitMat.EmissiveColor[2]);
     uint HitEmIdx = HitMat.EmissiveTexIdx & 0xFFFFu;
     if (Luminance(HitEm) >= 0.08 || (HitEmIdx != 0xFFFFu && HitT > Dist * 0.85))
@@ -283,7 +283,7 @@ float3 EvalDirectAndSun(in FReSTIRViewUniformGPU View, float3 HitPos, float3 Hit
         uint CappedLights = min(View.PointLightCount, 64u);
         for (uint l = 0u; l < CappedLights; ++l)
         {
-            FDDGIPointLightGPU L = LightBuf.Load<FDDGIPointLightGPU>(l * 32u);
+            FDDGIPointLightGPU L = LightBuf.Load<FDDGIPointLightGPU>(l * sizeof(FDDGIPointLightGPU));
             float3 ToL = L.Position - HitPos;
             float D = length(ToL);
             if (D < L.Radius)
@@ -417,15 +417,16 @@ float3 ShadeRTHit(
                 float2 BBary  = BQ.CommittedTriangleBarycentrics();
                 float BW0     = 1.0 - BBary.x - BBary.y;
 
-                FRTInstanceInfo BInfo = InfoBuf.Load<FRTInstanceInfo>(BInstIdx * 16u);
+                FRTInstanceInfo BInfo = InfoBuf.Load<FRTInstanceInfo>(BInstIdx * sizeof(FRTInstanceInfo));
                 uint BGlobalTri = BInfo.RTFirstTriangle + BPrimIdx;
-                uint BI0 = BInfo.BaseVertex + RTIdxBuf.Load<uint>((BGlobalTri * 3u + 0u) * 4u);
-                uint BI1 = BInfo.BaseVertex + RTIdxBuf.Load<uint>((BGlobalTri * 3u + 1u) * 4u);
-                uint BI2 = BInfo.BaseVertex + RTIdxBuf.Load<uint>((BGlobalTri * 3u + 2u) * 4u);
+                FTriangleIndicesGPU BTri = RTIdxBuf.Load<FTriangleIndicesGPU>(BGlobalTri * sizeof(FTriangleIndicesGPU));
+                uint BI0 = BInfo.BaseVertex + BTri.I0;
+                uint BI1 = BInfo.BaseVertex + BTri.I1;
+                uint BI2 = BInfo.BaseVertex + BTri.I2;
 
-                FStaticMeshVertexGPU BV0 = VtxBuf.Load<FStaticMeshVertexGPU>(BI0 * 48u);
-                FStaticMeshVertexGPU BV1 = VtxBuf.Load<FStaticMeshVertexGPU>(BI1 * 48u);
-                FStaticMeshVertexGPU BV2 = VtxBuf.Load<FStaticMeshVertexGPU>(BI2 * 48u);
+                FStaticMeshVertexGPU BV0 = VtxBuf.Load<FStaticMeshVertexGPU>(BI0 * sizeof(FStaticMeshVertexGPU));
+                FStaticMeshVertexGPU BV1 = VtxBuf.Load<FStaticMeshVertexGPU>(BI1 * sizeof(FStaticMeshVertexGPU));
+                FStaticMeshVertexGPU BV2 = VtxBuf.Load<FStaticMeshVertexGPU>(BI2 * sizeof(FStaticMeshVertexGPU));
                 float3 BLocalN = normalize(BV0.Normal * BW0 + BV1.Normal * BBary.x + BV2.Normal * BBary.y);
                 float2 BUV     = BV0.UV * BW0 + BV1.UV * BBary.x + BV2.UV * BBary.y;
 
@@ -433,8 +434,8 @@ float3 ShadeRTHit(
                 float3 BNorm = normalize(mul((float3x3)BWMat, BLocalN));
                 if (dot(BNorm, BDir) > 0.0) BNorm = -BNorm;
 
-                uint BMatIdx = TriMatBuf.Load<uint>(BGlobalTri * 4u);
-                FGPUMaterialData BMat = MatBuf.Load<FGPUMaterialData>(BMatIdx * 64u);
+                uint BMatIdx = TriMatBuf.Load<FUIntElemGPU>(BGlobalTri * sizeof(FUIntElemGPU)).Value;
+                FGPUMaterialData BMat = MatBuf.Load<FGPUMaterialData>(BMatIdx * sizeof(FGPUMaterialData));
                 float3 BAlbedo = float3(BMat.BaseColor[0], BMat.BaseColor[1], BMat.BaseColor[2]);
                 uint BAlbIdx = BMat.PackTexIndices & 0xFFFFu;
                 if (BAlbIdx != 0xFFFFu)
@@ -676,16 +677,17 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float2 Bary  = Q.CommittedTriangleBarycentrics();
                 float W0     = 1.0 - Bary.x - Bary.y;
 
-                FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * 16u);
+                FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
                 uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
 
-                uint I0 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 0u) * 4u);
-                uint I1 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 1u) * 4u);
-                uint I2 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 2u) * 4u);
+                FTriangleIndicesGPU Tri = RTIdxBuf.Load<FTriangleIndicesGPU>(GlobalTriIdx * sizeof(FTriangleIndicesGPU));
+                uint I0 = Info.BaseVertex + Tri.I0;
+                uint I1 = Info.BaseVertex + Tri.I1;
+                uint I2 = Info.BaseVertex + Tri.I2;
 
-                FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>(I0 * 48u);
-                FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>(I1 * 48u);
-                FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>(I2 * 48u);
+                FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>(I0 * sizeof(FStaticMeshVertexGPU));
+                FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>(I1 * sizeof(FStaticMeshVertexGPU));
+                FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>(I2 * sizeof(FStaticMeshVertexGPU));
                 float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
                 float2 HitUV  = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
@@ -698,8 +700,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 HitNorm = normalize(mul((float3x3)WMat, LocalN));
                 if (dot(HitNorm, RayDir) > 0.0) HitNorm = -HitNorm;
 
-                uint MatIdx = TriMatBuf.Load<uint>(GlobalTriIdx * 4u);
-                FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * 64u);
+                uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
+                FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
 
                 float3 Albedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
                 uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;

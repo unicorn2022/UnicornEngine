@@ -173,25 +173,78 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         vkWaitSemaphores(Device, &WaitInfo, UINT64_MAX);
 
         // Harvest completed GPU timestamps for this slot
-        if (Sync.TimestampQueryPool != VK_NULL_HANDLE && !Sync.PendingTimestamps.empty())
+        if (Sync.TimestampQueryPool != VK_NULL_HANDLE)
         {
             uint64 Results[GMaxTimestampQueriesPerFrame]{};
             const uint32 Count = Sync.NextQueryIndex;
             if (Count > 0 && vkGetQueryPoolResults(Device, Sync.TimestampQueryPool, 0, Count,
                 Count * sizeof(uint64), Results, sizeof(uint64), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
             {
-                std::lock_guard Lock(TimestampMutex);
-                for (const auto& Rec : Sync.PendingTimestamps)
+                auto TickToCpuUs = [&](uint64 Tick) -> uint64
                 {
-                    if (Rec.EndQuery > Rec.StartQuery && Rec.EndQuery < Count)
+                    const int64 DeltaTicks = static_cast<int64>(Tick - Sync.CalibGpuTick);
+                    const double DeltaUs = static_cast<double>(DeltaTicks) * static_cast<double>(TimestampPeriodNs) * 0.001;
+                    const int64 AbsUs = static_cast<int64>(Sync.CalibCpuUs) + static_cast<int64>(std::llround(DeltaUs));
+                    return (AbsUs > 0) ? static_cast<uint64>(AbsUs) : 0ull;
+                };
+
+                {
+                    std::lock_guard Lock(TimestampMutex);
+                    for (const auto& Rec : Sync.PendingTimestamps)
                     {
-                        const double DeltaNs = static_cast<double>(Results[Rec.EndQuery] - Results[Rec.StartQuery]) * TimestampPeriodNs;
-                        PassGpuTimesMs[Rec.PassName] = static_cast<float>(DeltaNs * 1e-6);
+                        if (Rec.EndQuery > Rec.StartQuery && Rec.EndQuery < Count)
+                        {
+                            const double DeltaNs = static_cast<double>(Results[Rec.EndQuery] - Results[Rec.StartQuery]) * TimestampPeriodNs;
+                            PassGpuTimesMs[Rec.PassName] = static_cast<float>(DeltaNs * 1e-6);
+                        }
+                    }
+                }
+
+                // Emit true hardware-calibrated GPU timeline spans when VK_KHR/EXT_calibrated_timestamps is active
+                if (Sync.bHasCalibration &&
+                    Sync.FrameBeginQuery < Count && Sync.FrameEndQuery < Count &&
+                    Results[Sync.FrameEndQuery] >= Results[Sync.FrameBeginQuery])
+                {
+                    const uint64 FrameStartUs = TickToCpuUs(Results[Sync.FrameBeginQuery]);
+                    const uint64 FrameEndUs = TickToCpuUs(Results[Sync.FrameEndQuery]);
+
+                    FThreadSpanEvent GpuOuter{};
+                    GpuOuter.FrameIndex = Sync.FrameNumber;
+                    GpuOuter.Lane = EThreadLane::GPUQueue;
+                    GpuOuter.Category = ESpanCategory::DrawCompute;
+                    GpuOuter.Depth = 0;
+                    GpuOuter.StartUs = FrameStartUs;
+                    GpuOuter.EndUs = std::max(FrameEndUs, FrameStartUs);
+                    std::snprintf(GpuOuter.Name, sizeof(GpuOuter.Name), "GPU Frame");
+                    FThreadTimelineProfiler::Get().RecordSpan(GpuOuter);
+
+                    for (const auto& Rec : Sync.PendingTimestamps)
+                    {
+                        if (Rec.EndQuery > Rec.StartQuery && Rec.EndQuery < Count)
+                        {
+                            const uint64 SUs = TickToCpuUs(Results[Rec.StartQuery]);
+                            const uint64 EUs = TickToCpuUs(Results[Rec.EndQuery]);
+                            if (EUs > SUs)
+                            {
+                                FThreadSpanEvent Ev{};
+                                Ev.FrameIndex = Sync.FrameNumber;
+                                Ev.Lane = EThreadLane::GPUQueue;
+                                Ev.Category = ClassifyGpuPassName(Rec.PassName);
+                                Ev.Depth = 1;
+                                Ev.StartUs = SUs;
+                                Ev.EndUs = EUs;
+                                std::snprintf(Ev.Name, sizeof(Ev.Name), "%s", Rec.PassName.c_str());
+                                FThreadTimelineProfiler::Get().RecordSpan(Ev);
+                            }
+                        }
                     }
                 }
             }
             Sync.PendingTimestamps.clear();
             Sync.NextQueryIndex = 0;
+            Sync.FrameBeginQuery = UINT32_MAX;
+            Sync.FrameEndQuery = UINT32_MAX;
+            Sync.bHasCalibration = false;
         }
     }
 
@@ -223,6 +276,9 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
             vkCmdResetQueryPool(Sync.CommandBuffer, Sync.TimestampQueryPool, 0, GMaxTimestampQueriesPerFrame);
             Sync.NextQueryIndex = 0;
             Sync.PendingTimestamps.clear();
+            Sync.FrameBeginQuery = Sync.NextQueryIndex++;
+            Sync.FrameEndQuery = UINT32_MAX;
+            vkCmdWriteTimestamp2(Sync.CommandBuffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Sync.TimestampQueryPool, Sync.FrameBeginQuery);
         }
 
         // Bind global Bindless Descriptor Set (Set 0) once for both Graphics and Compute
@@ -298,6 +354,11 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
             }
         });
         RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync, ImageIndex);
+        if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex < GMaxTimestampQueriesPerFrame)
+        {
+            Sync.FrameEndQuery = Sync.NextQueryIndex++;
+            vkCmdWriteTimestamp2(Sync.CommandBuffer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, Sync.TimestampQueryPool, Sync.FrameEndQuery);
+        }
         vkEndCommandBuffer(Sync.CommandBuffer);
         if (XferStats.CopyCount > 0 && DrawStats.DrawCalls == 0 && DrawStats.Dispatches == 0)
         {
@@ -309,27 +370,12 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
             RecordSpan.SetDrawStats(DrawStats);
         }
         RecordSpan.Finish();
-
-        if (XferStats.CopyCount > 0)
-        {
-            FThreadSpanEvent XferEv{};
-            XferEv.FrameIndex = FrameNum;
-            XferEv.Lane = EThreadLane::RHIThread;
-            XferEv.Category = ESpanCategory::ResourceTransfer;
-            XferEv.PayloadType = ESpanPayloadType::Transfer;
-            XferEv.Depth = 1;
-            const uint64 TNow = FThreadTimelineProfiler::Get().NowUs();
-            XferEv.StartUs = TNow;
-            XferEv.EndUs = TNow + 50; // lightweight summary marker
-            std::snprintf(XferEv.Name, sizeof(XferEv.Name), "资源传输");
-            XferStats.BarrierCount = static_cast<uint16>(std::min<uint32>(BarrierCount, 65535u));
-            XferEv.Payload.Transfer = XferStats;
-            FThreadTimelineProfiler::Get().RecordSpan(XferEv);
-        }
     }
 
     const uint64 SignalVal = NextTimelineValue.fetch_add(1, std::memory_order_acq_rel);
     Sync.SubmittedTimelineValue = SignalVal;
+    Sync.FrameNumber = FrameNum;
+    Sync.bHasCalibration = SampleCalibratedTimestamps(Sync.CalibGpuTick, Sync.CalibCpuUs);
 
     const VkSemaphore RenderFinishedSem = Job.bPresent ? Viewport->GetRenderFinishedSemaphore(ImageIndex) : VK_NULL_HANDLE;
 
@@ -372,60 +418,6 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         }
     }
 
-    // Synthesize GPU lane spans anchored at submit timestamp using latest harvested PassGpuTimesMs
-    {
-        double SumTransferMs = 0.0, SumDrawMs = 0.0, SumGIMs = 0.0, SumPostMs = 0.0;
-        {
-            std::lock_guard Lock(TimestampMutex);
-            for (const auto& [PassName, Ms] : PassGpuTimesMs)
-            {
-                if (Ms <= 0.0f) continue;
-                switch (ClassifyGpuPassName(PassName))
-                {
-                case ESpanCategory::ResourceTransfer: SumTransferMs += Ms; break;
-                case ESpanCategory::LightingGI:       SumGIMs       += Ms; break;
-                case ESpanCategory::PostProcess:      SumPostMs     += Ms; break;
-                default:                              SumDrawMs     += Ms; break;
-                }
-            }
-        }
-        const double TotalGpuMs = SumTransferMs + SumDrawMs + SumGIMs + SumPostMs;
-        if (TotalGpuMs > 0.001)
-        {
-            const uint64 GpuStartUs = FThreadTimelineProfiler::Get().NowUs();
-            uint64 CursorUs = GpuStartUs;
-            auto EmitGpuSub = [&](ESpanCategory Cat, const char* Label, double DurMs)
-            {
-                if (DurMs <= 0.001) return;
-                const uint64 DurUs = static_cast<uint64>(DurMs * 1000.0);
-                FThreadSpanEvent Ev{};
-                Ev.FrameIndex = FrameNum;
-                Ev.Lane = EThreadLane::GPUQueue;
-                Ev.Category = Cat;
-                Ev.Depth = 1;
-                Ev.StartUs = CursorUs;
-                Ev.EndUs = CursorUs + DurUs;
-                std::snprintf(Ev.Name, sizeof(Ev.Name), "%s", Label);
-                FThreadTimelineProfiler::Get().RecordSpan(Ev);
-                CursorUs += DurUs;
-            };
-            EmitGpuSub(ESpanCategory::ResourceTransfer, "资源拷贝", SumTransferMs);
-            EmitGpuSub(ESpanCategory::DrawCompute,      "阴影/几何绘制", SumDrawMs);
-            EmitGpuSub(ESpanCategory::LightingGI,       "光照/GI", SumGIMs);
-            EmitGpuSub(ESpanCategory::PostProcess,      "后处理", SumPostMs);
-
-            FThreadSpanEvent GpuOuter{};
-            GpuOuter.FrameIndex = FrameNum;
-            GpuOuter.Lane = EThreadLane::GPUQueue;
-            GpuOuter.Category = ESpanCategory::DrawCompute;
-            GpuOuter.Depth = 0;
-            GpuOuter.StartUs = GpuStartUs;
-            GpuOuter.EndUs = CursorUs;
-            std::snprintf(GpuOuter.Name, sizeof(GpuOuter.Name), "GPU Frame");
-            FThreadTimelineProfiler::Get().RecordSpan(GpuOuter);
-        }
-    }
-
     RHIFrameSpan.Finish();
 
     // Return warm command packet to pool AFTER submission and timeline increment so
@@ -457,11 +449,11 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
 
             VkImageMemoryBarrier2 Barrier{};
             Barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            Barrier.srcStageMask = Src.Stage;
-            Barrier.srcAccessMask = Src.Access;
+            Barrier.srcStageMask = C.bAliasingBarrier ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : Src.Stage;
+            Barrier.srcAccessMask = C.bAliasingBarrier ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : Src.Access;
             Barrier.dstStageMask = Dst.Stage;
             Barrier.dstAccessMask = Dst.Access;
-            Barrier.oldLayout = (C.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
+            Barrier.oldLayout = (C.bAliasingBarrier || C.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
             Barrier.newLayout = Dst.Layout;
             Barrier.image = Tex->Image;
             Barrier.subresourceRange = {
@@ -504,11 +496,11 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
 
                 VkImageMemoryBarrier2 B{};
                 B.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                B.srcStageMask = Src.Stage;
-                B.srcAccessMask = Src.Access;
+                B.srcStageMask = TB.bAliasingBarrier ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : Src.Stage;
+                B.srcAccessMask = TB.bAliasingBarrier ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : Src.Access;
                 B.dstStageMask = Dst.Stage;
                 B.dstAccessMask = Dst.Access;
-                B.oldLayout = (TB.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
+                B.oldLayout = (TB.bAliasingBarrier || TB.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
                 B.newLayout = Dst.Layout;
                 B.image = Tex->Image;
                 const uint32 LevelCount = (TB.MipLevelCount == UINT32_MAX)

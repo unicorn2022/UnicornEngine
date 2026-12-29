@@ -33,10 +33,10 @@ inline const char* ExportPlatformDisplayName(EExportPlatform P)
 {
     switch (P)
     {
-    case EExportPlatform::Windows: return "Windows (.exe)";
-    case EExportPlatform::Android: return "Android (.apk)";
-    case EExportPlatform::Web:     return "Web (WASM + WebGPU)";
-    default:                       return "Windows (.exe)";
+    case EExportPlatform::Windows: return "Windows (.exe 独立包)";
+    case EExportPlatform::Android: return "Android (Gradle/NDK 工程模板 [未实现 APK])";
+    case EExportPlatform::Web:     return "Web (静态网格 WebGPU 预览页 [非 WASM])";
+    default:                       return "Windows (.exe 独立包)";
     }
 }
 

@@ -24,7 +24,7 @@ float Hash11(uint N)
 
 void RespawnParticle(
     RWByteAddressBuffer Buf,
-    uint ByteOff,
+    uint ParticleIdx,
     uint Idx,
     uint Salt,
     float3 BMin,
@@ -58,10 +58,12 @@ void RespawnParticle(
         : ColorB * lerp(0.75, 1.15, Hash11(S0 + 601u));
     float Alpha = bEmber ? 0.95 : 0.45;
 
-    Buf.Store4(ByteOff + 0u,  asuint(float4(Pos, Size)));
-    Buf.Store4(ByteOff + 16u, asuint(float4(Vel, Age)));
-    Buf.Store4(ByteOff + 32u, asuint(float4(Color, Alpha)));
-    Buf.Store4(ByteOff + 48u, asuint(float4(Life, float(Idx) * 1.37, Hash11(S0 + 701u) * 6.28318, bEmber ? 1.0 : 0.0)));
+    FParticleGPU NewP;
+    NewP.PosAndSize = float4(Pos, Size);
+    NewP.VelAndAge  = float4(Vel, Age);
+    NewP.ColAndA    = float4(Color, Alpha);
+    NewP.LifeSeed   = float4(Life, float(Idx) * 1.37, Hash11(S0 + 701u) * 6.28318, bEmber ? 1.0 : 0.0);
+    Buf.Store<FParticleGPU>(ParticleIdx * sizeof(FParticleGPU), NewP);
 }
 
 [numthreads(64, 1, 1)]
@@ -81,7 +83,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     RWByteAddressBuffer Emitters = BindlessBuffers[NonUniformResourceIndex(PC.EmitterBufIdx)];
     uint EmIdx = (PC.EmitterCount > 0u) ? (Idx % PC.EmitterCount) : 0u;
-    FParticleEmitterGPU Em = Emitters.Load<FParticleEmitterGPU>(EmIdx * 64u);
+    FParticleEmitterGPU Em = Emitters.Load<FParticleEmitterGPU>(EmIdx * sizeof(FParticleEmitterGPU));
     float3 BMin    = Em.BMin.xyz;
     float3 BMax    = Em.BMax.xyz;
     float4 ColASpd = Em.ColASpd;
@@ -89,15 +91,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float SimSpeed = clamp(ColASpd.w, 0.0, 5.0);
 
     RWByteAddressBuffer Particles = BindlessBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
-    uint ByteOff = Idx * 64u;
 
     if (ViewU.Params[2] != 0u)
     {
-        RespawnParticle(Particles, ByteOff, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, true);
+        RespawnParticle(Particles, Idx, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, true);
         return;
     }
 
-    FParticleGPU P = Particles.Load<FParticleGPU>(ByteOff);
+    FParticleGPU P = Particles.Load<FParticleGPU>(Idx * sizeof(FParticleGPU));
     float4 PosAndSize = P.PosAndSize;
     float4 VelAndAge  = P.VelAndAge;
     float4 LifeSeed   = P.LifeSeed;
@@ -109,7 +110,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (Age >= Life || PosAndSize.z > BMax.z + 120.0)
     {
         uint Salt = uint(TimeSec * 60.0) + 17u;
-        RespawnParticle(Particles, ByteOff, Idx, Salt, BMin, BMax, ColASpd.rgb, ColBFad.rgb, false);
+        RespawnParticle(Particles, Idx, Idx, Salt, BMin, BMax, ColASpd.rgb, ColBFad.rgb, false);
         return;
     }
 
@@ -122,6 +123,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     PosAndSize.xyz += (VelAndAge.xyz + Turb) * Dt;
     VelAndAge.w = Age;
 
-    Particles.Store4(ByteOff + 0u,  asuint(PosAndSize));
-    Particles.Store4(ByteOff + 16u, asuint(VelAndAge));
+    P.PosAndSize = PosAndSize;
+    P.VelAndAge  = VelAndAge;
+    Particles.Store<FParticleGPU>(Idx * sizeof(FParticleGPU), P);
 }

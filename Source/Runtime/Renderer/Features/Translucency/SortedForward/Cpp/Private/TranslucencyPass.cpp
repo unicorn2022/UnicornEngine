@@ -132,7 +132,7 @@ FTranslucencyPass::FTranslucencyPass()
     Desc.DisplayName = LOCTEXT("Pass_Translucency", "半透明阶段: 排序前向 PBR 玻璃");
     Desc.Category = LOCTEXT("Cat_Translucency", "半透明");
     Desc.BriefDescription = LOCTEXT("Pass_Translucency_Brief",
-        "对场景树上的 TranslucentMesh 节点执行从远到近排序与只读深度测试的 Alpha 混合前向渲染，支持 IOR 菲涅尔反射、GGX 直接高光与水晶/玻璃/能量块程序化几何体。");
+        "对场景内真实资产的透射/半透明材质截面执行从远到近排序与只读深度测试的 Alpha 混合前向 PBR 渲染（支持 Beer-Lambert 体积吸收与 IOR 菲涅尔反射）。");
     Desc.Inputs = {
         { "SkyAndCloudHDR", LOCTEXT("Pin_SkyCloudHDR", "大气与体积云 HDR"), LOCTEXT("Pin_SkyCloudHDR_D", "待叠加半透明物体的 HDR 画面"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
         { "SceneDepth",     LOCTEXT("Pin_Depth", "场景深度"),               LOCTEXT("Pin_Depth_D", "Reversed-Z 只读深度测试"),         EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT }
@@ -154,38 +154,6 @@ FPassMemoryFootprint FTranslucencyPass::GetMemoryFootprint(const FIntPoint& /*Vi
     return FP;
 }
 
-bool FTranslucencyPass::CreateProceduralShapes(FDynamicRHI& RHI)
-{
-    auto UploadShape = [&](int Idx, const TArray<FTranslucentVertex>& V, const TArray<uint32>& I, const char* Name) -> bool
-    {
-        ShapeMeshes[Idx].VertexBuffer = RHI.CreateBuffer({
-            static_cast<uint64>(V.size() * sizeof(FTranslucentVertex)), sizeof(FTranslucentVertex),
-            EBufferUsageFlags::VertexBuffer | EBufferUsageFlags::CpuVisible,
-            FString(Name) + "_VB"
-        });
-        ShapeMeshes[Idx].IndexBuffer = RHI.CreateBuffer({
-            static_cast<uint64>(I.size() * sizeof(uint32)), sizeof(uint32),
-            EBufferUsageFlags::IndexBuffer | EBufferUsageFlags::CpuVisible,
-            FString(Name) + "_IB"
-        });
-        if (!ShapeMeshes[Idx].VertexBuffer || !ShapeMeshes[Idx].IndexBuffer) return false;
-        ShapeMeshes[Idx].VertexBuffer->UpdateData(V.data(), static_cast<uint64>(V.size() * sizeof(FTranslucentVertex)));
-        ShapeMeshes[Idx].IndexBuffer->UpdateData(I.data(), static_cast<uint64>(I.size() * sizeof(uint32)));
-        ShapeMeshes[Idx].IndexCount = static_cast<uint32>(I.size());
-        return true;
-    };
-
-    TArray<FTranslucentVertex> V0, V1, V2;
-    TArray<uint32> I0, I1, I2;
-    BuildSphere(V0, I0, 50.0f, 28, 18);
-    BuildBox(V1, I1, 60.0f, 4.0f, 80.0f);
-    BuildBox(V2, I2, 48.0f, 48.0f, 48.0f);
-
-    return UploadShape(0, V0, I0, "TranslucentSphere") &&
-           UploadShape(1, V1, I1, "TranslucentPanel") &&
-           UploadShape(2, V2, I2, "TranslucentCube");
-}
-
 bool FTranslucencyPass::Initialize(FDynamicRHI& RHI)
 {
     auto& SCM = FShaderCompilerManager::Get();
@@ -205,9 +173,6 @@ bool FTranslucencyPass::Initialize(FDynamicRHI& RHI)
     };
 
     FRHIGraphicsPipelineDesc PDesc;
-    PDesc.VertexShader = RHI.CreateShader(EShaderFrequency::Vertex, VSOut.SpirvBytes, "MainVS", "TranslucentPBR_VS");
-    PDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel,  PSOut.SpirvBytes, "MainPS", "TranslucentPBR_PS");
-    PDesc.VertexLayout = Layout;
     PDesc.ColorAttachmentFormats = { EPixelFormat::R16G16B16A16_SFLOAT };
     PDesc.DepthAttachmentFormat  = EPixelFormat::D32_SFLOAT;
     PDesc.CullMode = ECullMode::None;
@@ -216,7 +181,6 @@ bool FTranslucencyPass::Initialize(FDynamicRHI& RHI)
     PDesc.DepthCompareOp    = ECompareOp::GreaterOrEqual;
     PDesc.bAlphaBlend       = true;
     PDesc.DebugName = "TranslucentPBRPSO";
-    TranslucentPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
     LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f });
 
@@ -249,11 +213,6 @@ bool FTranslucencyPass::Initialize(FDynamicRHI& RHI)
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("Translucent_View_") + std::to_string(i)
         });
-        ObjectBuffers[i] = RHI.CreateBuffer({
-            MaxTranslucentObjects * sizeof(FTranslucentObjectGPU), sizeof(FTranslucentObjectGPU),
-            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
-            FString("Translucent_Objects_") + std::to_string(i)
-        });
         AssetObjectBuffers[i] = RHI.CreateBuffer({
             MaxTranslucentObjects * sizeof(FTransmissiveAssetGPU), sizeof(FTransmissiveAssetGPU),
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
@@ -261,7 +220,7 @@ bool FTranslucencyPass::Initialize(FDynamicRHI& RHI)
         });
     }
 
-    return TranslucentPSO && StaticMeshTranslucentPSO && LinearRepeatSampler && CreateProceduralShapes(RHI) && ViewBuffers[0] && ObjectBuffers[0] && AssetObjectBuffers[0];
+    return StaticMeshTranslucentPSO && LinearRepeatSampler && ViewBuffers[0] && AssetObjectBuffers[0];
 }
 
 void FTranslucencyPass::Shutdown()
@@ -269,18 +228,10 @@ void FTranslucencyPass::Shutdown()
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         AssetObjectBuffers[i].reset();
-        ObjectBuffers[i].reset();
         ViewBuffers[i].reset();
-    }
-    for (int i = 0; i < 3; ++i)
-    {
-        ShapeMeshes[i].VertexBuffer.reset();
-        ShapeMeshes[i].IndexBuffer.reset();
-        ShapeMeshes[i].IndexCount = 0;
     }
     LinearRepeatSampler.reset();
     StaticMeshTranslucentPSO.reset();
-    TranslucentPSO.reset();
 }
 
 void FTranslucencyPass::AddToRDG(
@@ -368,7 +319,7 @@ void FTranslucencyPass::AddToRDG(
         AssetDraws.resize(MaxTranslucentObjects);
     }
 
-    if (!TranslucentPSO || !TargetHDR.IsValid() || (Scene.TranslucentObjects.empty() && AssetDraws.empty()))
+    if (!StaticMeshTranslucentPSO || !TargetHDR.IsValid() || AssetDraws.empty())
     {
         return;
     }
@@ -376,16 +327,6 @@ void FTranslucencyPass::AddToRDG(
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
-
-    // Back-to-front sorting for correct alpha blending
-    TArray<FTranslucentObjectData> Sorted = Scene.TranslucentObjects;
-    std::stable_sort(Sorted.begin(), Sorted.end(),
-        [&View](const FTranslucentObjectData& A, const FTranslucentObjectData& B)
-        {
-            return (A.WorldPosition - View.CameraPosition).SizeSquared() >
-                   (B.WorldPosition - View.CameraPosition).SizeSquared();
-        });
-    const uint32 ObjCount = static_cast<uint32>(std::min<size_t>(Sorted.size(), MaxTranslucentObjects));
 
     FTranslucentViewGPU V{};
     std::memcpy(V.ViewProjMatrix, View.ViewProjMatrix.Data(), sizeof(V.ViewProjMatrix));
@@ -421,25 +362,7 @@ void FTranslucencyPass::AddToRDG(
         V.PointLights[i].ColorAndInt[3]  = PL.Intensity;
     }
 
-    TArray<FTranslucentObjectGPU> PackedObj(ObjCount);
-    TArray<uint32> Shapes(ObjCount);
-    for (uint32 i = 0; i < ObjCount; ++i)
-    {
-        const auto& Obj = Sorted[i];
-        std::memcpy(PackedObj[i].LocalToWorld, Obj.LocalToWorld.Data(), sizeof(PackedObj[i].LocalToWorld));
-        PackedObj[i].BaseColorAndOpacity[0] = Obj.BaseColor.X;
-        PackedObj[i].BaseColorAndOpacity[1] = Obj.BaseColor.Y;
-        PackedObj[i].BaseColorAndOpacity[2] = Obj.BaseColor.Z;
-        PackedObj[i].BaseColorAndOpacity[3] = Obj.Opacity;
-        PackedObj[i].Params[0] = Obj.Roughness;
-        PackedObj[i].Params[1] = Obj.IOR;
-        PackedObj[i].Params[2] = Obj.EmissiveIntensity;
-        PackedObj[i].Params[3] = static_cast<float>(static_cast<uint32>(Obj.Shape));
-        Shapes[i] = std::min<uint32>(static_cast<uint32>(Obj.Shape), 2u);
-    }
-
     FRHIBufferRef ActiveViewBuf  = ViewBuffers[Slot];
-    FRHIBufferRef ActiveObjBuf   = ObjectBuffers[Slot];
     FRHIBufferRef ActiveAssetBuf = AssetObjectBuffers[Slot];
 
     TArray<FTransmissiveAssetGPU> PackedAssets;
@@ -452,17 +375,13 @@ void FTranslucencyPass::AddToRDG(
     };
 
     Builder.AddPass("TranslucencyPass", {}, Writes,
-        [this, TargetHDR, SceneDepth, ActiveViewBuf, ActiveObjBuf, ActiveAssetBuf, V, PackedObj, Shapes, ObjCount,
+        [this, TargetHDR, SceneDepth, ActiveViewBuf, ActiveAssetBuf, V,
          AssetDraws = std::move(AssetDraws), PackedAssets = std::move(PackedAssets), W, H](FRDGPassExecuteContext& Ctx)
     {
-        if (!ActiveViewBuf || !ActiveObjBuf || !TranslucentPSO) return;
+        if (!ActiveViewBuf || !StaticMeshTranslucentPSO || !ActiveAssetBuf || AssetDraws.empty()) return;
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveViewBuf, &V, sizeof(V));
-        if (ObjCount > 0)
-        {
-            Cmd.UpdateBuffer(ActiveObjBuf, PackedObj.data(), static_cast<uint64>(ObjCount) * sizeof(FTranslucentObjectGPU));
-        }
-        if (ActiveAssetBuf && !PackedAssets.empty())
+        if (!PackedAssets.empty())
         {
             Cmd.UpdateBuffer(ActiveAssetBuf, PackedAssets.data(), static_cast<uint64>(PackedAssets.size()) * sizeof(FTransmissiveAssetGPU));
         }
@@ -478,45 +397,21 @@ void FTranslucencyPass::AddToRDG(
         Cmd.SetViewport(0.0f, 0.0f, static_cast<float>(W), static_cast<float>(H));
         Cmd.SetScissor(0, 0, W, H);
 
-        // 1. Procedural translucent shapes (backward compatible)
-        if (ObjCount > 0)
+        // Data-driven transmissive/volume asset meshes (e.g. DragonAttenuation.gltf)
+        Cmd.SetGraphicsPipeline(StaticMeshTranslucentPSO);
+        for (uint32 i = 0; i < static_cast<uint32>(AssetDraws.size()); ++i)
         {
-            Cmd.SetGraphicsPipeline(TranslucentPSO);
-            for (uint32 i = 0; i < ObjCount; ++i)
-            {
-                const auto& Mesh = ShapeMeshes[Shapes[i]];
-                if (!Mesh.VertexBuffer || !Mesh.IndexBuffer || Mesh.IndexCount == 0u) continue;
-                Cmd.BindVertexBuffer(Mesh.VertexBuffer, 0);
-                Cmd.BindIndexBuffer(Mesh.IndexBuffer, 0, true);
+            const auto& D = AssetDraws[i];
+            Cmd.BindVertexBuffer(D.VB, 0);
+            Cmd.BindIndexBuffer(D.IB, 0, true);
 
-                FTranslucentPC PC{};
-                PC.ObjectIndex  = i;
-                PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
-                PC.ObjectBufIdx = ActiveObjBuf->GetBindlessIndex();
-                PC.Pad          = 0u;
-                Cmd.SetPushConstants(&PC, sizeof(PC));
-                Cmd.DrawIndexed(Mesh.IndexCount, 1u, 0u, 0, 0u);
-            }
-        }
-
-        // 2. Data-driven transmissive/volume asset meshes (e.g. DragonAttenuation.gltf)
-        if (StaticMeshTranslucentPSO && ActiveAssetBuf && !AssetDraws.empty())
-        {
-            Cmd.SetGraphicsPipeline(StaticMeshTranslucentPSO);
-            for (uint32 i = 0; i < static_cast<uint32>(AssetDraws.size()); ++i)
-            {
-                const auto& D = AssetDraws[i];
-                Cmd.BindVertexBuffer(D.VB, 0);
-                Cmd.BindIndexBuffer(D.IB, 0, true);
-
-                FTranslucentPC PC{};
-                PC.ObjectIndex  = i;
-                PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
-                PC.ObjectBufIdx = ActiveAssetBuf->GetBindlessIndex();
-                PC.Pad          = 1u;
-                Cmd.SetPushConstants(&PC, sizeof(PC));
-                Cmd.DrawIndexed(D.IndexCount, 1u, D.FirstIndex, 0, 0u);
-            }
+            FTranslucentPC PC{};
+            PC.ObjectIndex  = i;
+            PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
+            PC.ObjectBufIdx = ActiveAssetBuf->GetBindlessIndex();
+            PC.Pad          = 1u;
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.DrawIndexed(D.IndexCount, 1u, D.FirstIndex, 0, 0u);
         }
         Cmd.EndRendering();
     });

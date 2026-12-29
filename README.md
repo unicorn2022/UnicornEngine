@@ -13,12 +13,12 @@
 ## 核心特性
 
 - **三线程渲染架构与剖析**：`GameThread` / `RenderThread`（双缓冲 Linear Arena 命令流 + `FenceRing`）/ `RHIThread` 流水线并行 + 帧槽位背压、零阻塞 GPU-Driven Cluster 剔除统计与可视化三线程时间轴剖析面板
-- **Vulkan 1.3+ 现代化 RHI 与 WebGPU 后端**：Dynamic Rendering、Synchronization2、Timeline Semaphores、Bindless `Set 0`（槽位 GPU 完成回收）、BDA、VMA；新增 `WebGPURHI`（W2 原生路线）
+- **Vulkan 1.3+ 现代化 RHI**：Dynamic Rendering、Synchronization2、Timeline Semaphores、Bindless `Set 0`（槽位 GPU 完成回收）、BDA、VMA；`WebGPURHI` 当前为 `[Stub / 能力声明占位，未接入真实 wgpu* API，真实现见 docs/04-开发计划.md M22-3]`
 - **双语言 Shader 系统与契约化**：`HLSL`（`.usf`/`.ush` + DXC 主力）与 `Slang`（`.slang` 一等扩展，如 `ToneMappingACES.slang`）双兼容，全仓 0 裸字节偏移违规（`tools/check_shader_contracts.py`），统一产出 SPIR-V、反射、缓存与 M18 离线预编译 `Shaders/Compiled/*.spv`
 - **两阶段 2×2 渲染管线与 64B PBR 材质**：Visibility（`Forward` / `GPU-Driven Two-Pass Hi-Z` Meshlet 级剔除）+ Deferred Shading（`Standard` / `Clustered 16×9×24`）+ 64B `FGPUMaterialData`（切线空间法线贴图与多散射 BRDF 能量补偿）
 - **实时阴影系统**：4 级 CSM 级联阴影（`4096` 图集 + 级联混合 PCF）+ 按需分配的 `2048×2048` 局部点光源 360° 阴影图集（每盏光源独立开关，最多 8 盏同时投射阴影）
-- **全局光照与 AI 超分/降噪**：默认 **ReSTIR GI**（硬件 `VK_KHR_ray_query` + 自发光三角形功率加权 NEE+MIS + 多反弹反馈 + Pairwise MIS）、**SSGI**、**DDGI Probe Volume**（硬件光追/体素回退）与 **Hybrid**；独立可切换 `SVGF / ReLAX / Bilateral / DLRR` 降噪器及 `TAA / DLSS-SR (DLAA/Quality/Balanced/Performance/UltraPerformance)` 双分辨率超分（无 SDK 自动回退）
-- **跨平台游戏导出与打包（M18）**：支持 **Windows `.exe` 独立发布包**（脱离源码与 Vulkan SDK 直接运行）、**Android Gradle/NDK `.apk` 工程模板**（含双区触控）与 **Web (WASM + WebGPU)** 导出，提供编辑器 `文件 → 导出游戏 (M18)...` 弹窗与无头 CLI
+- **全局光照与超分/降噪框架**：默认 **ReSTIR GI**（硬件 `VK_KHR_ray_query` + 自发光三角形功率加权 NEE+MIS + 多反弹反馈 + Pairwise MIS）、**SSGI**、**DDGI Probe Volume**（硬件光追/体素回退）与 **Hybrid**；独立可切换 `SVGF / ReLAX / Bilateral` 降噪器及 `TAA`（`DLSS-SR / DLRR` 当前为 `[Fallback Stub，未链接真实 NGX SDK，当前自动回退至 TAA/SVGF，真实现见 docs/04-开发计划.md M22-1]`）
+- **跨平台游戏导出与打包（M18）**：**Windows `.exe` 独立发布包**已验收（脱离源码与 Vulkan SDK 直接运行）；Android 导出当前 `[仅 Gradle/NDK 工程模板，未实现 APK 编译，真实现见 docs/04-开发计划.md M22-2]`；Web 导出当前 `[静态网格 WebGPU 预览页导出，非引擎 WASM 运行时，真实现见 docs/04-开发计划.md M22-4]`。提供编辑器 `文件 → 导出游戏...` 弹窗与无头 CLI
 - **大气云与 GPU 粒子（M6-1）**：Rayleigh/Mie 物理大气散射 + 24 步 FBM 体积云光线步进与轻度空气透视雾；Compute Shader 驱动持久化 GPU 粒子（浮尘/火烬）+ 软粒子加法混合公告牌
 - **双模式与全面中文化**：`UnicornEngine Editor`（ImGui Docking + Windows Per-Monitor V2 高分屏原生缩放 + 中英切换）与独立 `UnicornGame` 模式
 - **Falcor 风格可视化特效图**：固定 11 阶段拓扑 + 右键热切换实现/空实现置灰直通 + `Ctrl + 鼠标悬停` 资源/显存详情浮窗 + 输出引脚点击预览
@@ -57,7 +57,7 @@ StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid -
 
 | 参数 | 说明 |
 | :--- | :--- |
-| `--scene <path.uscene>` | 打开指定 `.uscene` 场景文件（默认优先加载 `Content/Scenes/CornellBox/CornellBox.uscene`，次级回退 `Sponza.uscene`） |
+| `--scene <path.uscene>` | 打开指定 `.uscene` 场景文件（默认优先加载 `Content/Scenes/LuoTianyiDate/LuoTianyiDate.uscene`，次级回退 `CornellBox.uscene` / `Sponza.uscene`） |
 | `--save-scene <path.uscene>` | 加载完成后导出保存为 `.uscene` 场景文件 |
 | `--model <path>` | 直接导入裸模型（`.gltf/.fbx/.obj/.dae`）并自动生成默认场景树 |
 | `--visibility <forward\|gpudriven>` | 覆盖可见性阶段实现 |
@@ -109,6 +109,6 @@ StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid -
 - ✅ **Milestone 14**：抽取 `DDGICommon.ush` 修复多反弹命中点采样错位并统一 `1/π` 物理能量单位；ReSTIR GI 接入硬件 `VK_KHR_ray_query` 与 Pairwise MIS，显著抑制遮挡误判与空间复用闪烁
 - ✅ **Milestone 15**：落地三线程流水线时间轴剖析 UI 与零阻塞 GPU Cluster 剔除统计；清剿全仓 32 个 `.usf` 裸字节偏移（`check_shader_contracts.py` 0 违规）；补齐 RDG Subresource 屏障、Kahn 拓扑排序、瞬态池 TTL 回收与 VMA 显存别名
 - ✅ **Milestone 16**：`FRenderThread` 双缓冲 Linear Arena 命令流与 `FenceRing`、64B `FGPUMaterialData` 切线空间法线贴图与多散射 BRDF 能量补偿，落地首个真实 Slang 着色器 `ToneMappingACES.slang`
-- ✅ **Milestone 17**：接入 NVIDIA DLSS 套件底座（`DLSS-SR/DLAA` 超分辨率与 `DLRR` 神经降噪重建）、双分辨率解耦、`DLRRGuidePack.usf` 与无 SDK 自动回退 `SVGF/ReLAX + TAA`，默认测试场景接入康奈尔盒与 ReSTIR GI 回归用例
-- ✅ **ReSTIR GI 自发光采样与编辑器体验优化**：构建世界空间功率加权 `EmissiveTriangleBuffer`（CDF），实现自发光三角形 NEE+MIS 与屏幕空间多反弹反馈；特效图点击阶段在左侧独立 `阶段配置` 面板实时调节参数
-- ✅ **Milestone 18**：跨平台游戏导出与打包系统（`Source/Export/{Common,Windows,Android,Web}`、`Source/Runtime/WebGPURHI`、`FPaths` 独立运行根目录与 `GameManifest.json`、离线预编译 `Shaders/Compiled/*.spv`、Android 双区触控、编辑器 `文件 → 导出游戏 (M18)...` 异步弹窗与无头 `--export-platform` CLI；Windows 独立包已实测脱离源码与 `VULKAN_SDK` 启动并零报错渲染）
+- 🚧 **Milestone 17（脚手架/Fallback，真 NGX 接入见 M22-1）**：`DLSS-SR / DLRR` 接口与双分辨率解耦、`DLRRGuidePack.usf` 已搭建；当前未链接真实 NGX SDK，运行期自动回退 `SVGF/ReLAX + TAA`（`[Fallback Stub]`），默认测试场景已接入康奈尔盒与 ReSTIR GI 回归用例
+- ✅ **ReSTIR GI 自发光采样与编辑器体验优化**：构建世界空间功率加权 `EmissiveTriangleBuffer`（CDF），实现自发光三角形 NEE+MIS 与屏幕空间多反弹反馈；特效图点击阶段在右侧属性检视器实时调节参数
+- 🚧 **Milestone 18（仅 Windows `.exe` 已闭环；Android/Web/WebGPURHI 真实现见 M22-2/3/4）**：导出代码隔离在 `Source/Export/{Common,Windows,Android,Web}`，`FPaths` 支持独立运行根目录与 `GameManifest.json`、离线预编译 `Shaders/Compiled/*.spv`、编辑器 `文件 → 导出游戏...` 异步弹窗与无头 `--export-platform` CLI。其中 **Windows `.exe` 独立包**已实测脱离源码与 `VULKAN_SDK` 启动并零报错渲染；Android 仅生成 Gradle/NDK 工程模板（未产出 `.apk`），Web 为静态网格 WebGPU 预览页（非引擎 WASM 运行时），`WebGPURHI` 为能力声明占位（`[Stub]`）

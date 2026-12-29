@@ -16,11 +16,6 @@ struct FParticlePC
 [[vk::push_constant]]
 ConstantBuffer<FParticlePC> PC;
 
-float4x4 LoadMat4(ByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRO(Buf, ByteOffset);
-}
-
 struct FVSOutput
 {
     float4 Position    : SV_POSITION;
@@ -36,14 +31,14 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     ByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
     ByteAddressBuffer Particles = BindlessBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
 
-    float4x4 ViewProj = LoadMat4(UBO, 0u);
     FParticleViewUniformGPU ViewU = UBO.Load<FParticleViewUniformGPU>(0u);
+    float4x4 ViewProj = UnpackMat4(ViewU.ViewProj);
     float4 RightDt    = ViewU.RightDt;
     float4 UpEmit     = ViewU.UpEmit;
     float SizeScale   = ViewU.SizeScale;
     float EmitScale   = UpEmit.w;
 
-    FParticleGPU P = Particles.Load<FParticleGPU>(InstanceID * 64u);
+    FParticleGPU P = Particles.Load<FParticleGPU>(InstanceID * sizeof(FParticleGPU));
     float4 PosAndSize = P.PosAndSize;
     float4 VelAndAge  = P.VelAndAge;
     float4 ColAndA    = P.ColAndA;

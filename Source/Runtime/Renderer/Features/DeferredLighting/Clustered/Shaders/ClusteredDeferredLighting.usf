@@ -26,11 +26,6 @@ struct FClusterShadePC
 [[vk::push_constant]]
 ConstantBuffer<FClusterShadePC> PC;
 
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRW(Buf, ByteOffset);
-}
-
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -61,7 +56,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    float4x4 InvViewProj = LoadMat4(ViewBuf, 128u);
+    float4x4 InvViewProj = UnpackMat4(ViewU.InvViewProj);
     float3 CameraPos     = ViewU.CameraPos;
     float NearZ          = ViewU.NearZ;
     float3 DirLightDir   = ViewU.DirLightDir;
@@ -109,14 +104,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer IdxBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LightIndexListBufIdx)];
     RWByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(PC.PointLightBufIdx)];
 
-    uint2 GridEntry = GridBuf.Load2(ClusterIdx * 8u);
-    uint Offset = GridEntry.x;
-    uint Count  = GridEntry.y;
+    FClusterGridEntryGPU GridEntry = GridBuf.Load<FClusterGridEntryGPU>(ClusterIdx * sizeof(FClusterGridEntryGPU));
+    uint Offset = GridEntry.Offset;
+    uint Count  = GridEntry.Count;
 
     for (uint k = 0u; k < Count; ++k)
     {
-        uint LightIdx = IdxBuf.Load((Offset + k) * 4u);
-        FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(LightIdx * 48u);
+        uint LightIdx = IdxBuf.Load<FUIntElemGPU>((Offset + k) * sizeof(FUIntElemGPU)).Value;
+        FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(LightIdx * sizeof(FClusterLightGPU));
         float4 PosRad = CL.PosRad;
         float4 ColInt = CL.ColInt;
         int ShadowSlot = CL.ShadowSlot;

@@ -256,13 +256,18 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     }
     else
     {
-        const FString DefaultScene = FPaths::ScenesDir() + "/CornellBox/CornellBox.uscene";
+        const FString DefaultLuoTianyi = FPaths::ScenesDir() + "/LuoTianyiDate/LuoTianyiDate.uscene";
+        const FString FallbackCornell = FPaths::ScenesDir() + "/CornellBox/CornellBox.uscene";
         const FString FallbackSponza = FPaths::ScenesDir() + "/Sponza/Sponza.uscene";
         const FString SubmoduleGltf = FPaths::ScenesDir() + "/Sponza/Assets/Sponza.gltf";
         const FString LegacySponza = FPaths::ContentDir() + "/Samples/Sponza/Sponza.gltf";
-        if (std::filesystem::exists(DefaultScene))
+        if (std::filesystem::exists(DefaultLuoTianyi))
         {
-            bWorldLoaded = ActiveWorld->LoadSceneFromFile(DefaultScene, VulkanRHI);
+            bWorldLoaded = ActiveWorld->LoadSceneFromFile(DefaultLuoTianyi, VulkanRHI);
+        }
+        else if (std::filesystem::exists(FallbackCornell))
+        {
+            bWorldLoaded = ActiveWorld->LoadSceneFromFile(FallbackCornell, VulkanRHI);
         }
         else if (std::filesystem::exists(FallbackSponza))
         {
@@ -491,9 +496,11 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     const uint32 RTIdHash = FRenderThread::Get().GetThreadIdHash();
     const uint32 RHIIdHash = VulkanRHI.GetRHIThreadIdHash();
     const uint64 ValErrors = VulkanRHI.GetValidationErrorCount();
+    uint64 VmaAllocBytes = 0, VmaUsageBytes = 0;
+    VulkanRHI.GetGpuMemoryHeapBudget(VmaAllocBytes, VmaUsageBytes);
 
     UNICORN_LOG(LogTemp, Display,
-        "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | 退出=%.2f ms | ValidationErrors=%llu",
+        "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | VMA物理显存=%.2f MB (使用=%.2f MB) | RDG别名=%s | 退出=%.2f ms | ValidationErrors=%llu",
         Pipeline.GetGraphAsset().GetStageImpl("Visibility").c_str(),
         Pipeline.GetGraphAsset().GetStageImpl("DeferredLighting").c_str(),
         Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination").c_str(),
@@ -507,6 +514,9 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         InitParams.LightCount,
         LastExecutedPasses, LastCulledPasses,
         static_cast<double>(GetTransientPoolPeakBytes()) / (1024.0 * 1024.0),
+        static_cast<double>(VmaAllocBytes) / (1024.0 * 1024.0),
+        static_cast<double>(VmaUsageBytes) / (1024.0 * 1024.0),
+        FRDGBuilder::IsAliasingEnabled() ? "ON" : "OFF",
         ShutdownMs,
         static_cast<unsigned long long>(ValErrors));
 

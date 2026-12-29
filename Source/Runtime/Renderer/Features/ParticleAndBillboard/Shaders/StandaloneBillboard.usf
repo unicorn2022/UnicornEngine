@@ -16,11 +16,6 @@ struct FBillboardPC
 [[vk::push_constant]]
 ConstantBuffer<FBillboardPC> PC;
 
-float4x4 LoadMat4(ByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRO(Buf, ByteOffset);
-}
-
 struct FVSOutput
 {
     float4 Position    : SV_POSITION;
@@ -39,12 +34,12 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     ByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
     ByteAddressBuffer BBs = BindlessBuffers[NonUniformResourceIndex(PC.BillboardBufIdx)];
 
-    float4x4 ViewProj = LoadMat4(UBO, 0u);
     FParticleViewUniformGPU ViewU = UBO.Load<FParticleViewUniformGPU>(0u);
+    float4x4 ViewProj = UnpackMat4(ViewU.ViewProj);
     float3 CamRight   = ViewU.RightDt.xyz;
     float3 CamUp      = ViewU.UpEmit.xyz;
 
-    FStandaloneBillboardGPU BB = BBs.Load<FStandaloneBillboardGPU>(InstanceID * 64u);
+    FStandaloneBillboardGPU BB = BBs.Load<FStandaloneBillboardGPU>(InstanceID * sizeof(FStandaloneBillboardGPU));
     float4 PosSizeX   = BB.PosSizeX;
     float4 ColInt     = BB.ColInt;
     float4 StyleSizeY = BB.StyleSizeY;

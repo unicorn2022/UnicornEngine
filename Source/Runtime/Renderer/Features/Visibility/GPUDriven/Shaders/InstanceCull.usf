@@ -27,11 +27,6 @@ struct FCullPushConstants
 [[vk::push_constant]]
 ConstantBuffer<FCullPushConstants> PC;
 
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRW(Buf, ByteOffset);
-}
-
 float ComputeMaxScale(float4x4 M)
 {
     float Sx = length(float3(M._11, M._21, M._31));
@@ -202,17 +197,17 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
     float3 CameraPos      = CamU.CameraPos;
     float4x4 HiZViewProj  = (PC.bUsePrevVPForHiZ != 0u) ? PrevViewProj : CurrViewProj;
 
-    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * 8u);
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
     uint InstanceID = Pair.InstanceID;
     uint GlobalMeshletID = Pair.GlobalMeshletID;
 
-    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstanceID * 160u);
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstanceID * sizeof(FGPUSceneInstance));
     if (Inst.WorldBoundsSphere[3] < 0.0)
     {
         return false; // Hidden scene node
     }
-    float4x4 WorldMat = LoadMat4(InstBuf, InstanceID * 160u);
-    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(GlobalMeshletID * 64u);
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(GlobalMeshletID * sizeof(FGPUMeshlet));
     float4 LocalSphere = float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], ML.BoundsRadius);
 
     float3 WorldCenter = mul(WorldMat, float4(LocalSphere.xyz, 1.0)).xyz;
@@ -244,9 +239,9 @@ void EmitMeshletDrawCommand(uint MeshletInstID)
     RWByteAddressBuffer ArgsBuf   = BindlessBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
     RWByteAddressBuffer CntBuf    = BindlessBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
 
-    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * 8u);
-    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * 160u);
-    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * 64u);
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
     uint BaseVertex     = Inst.BaseVertex;
     uint FirstDrawIndex = ML.FirstDrawIndex;
     uint TriangleCount  = ML.TriangleCount;
@@ -254,12 +249,13 @@ void EmitMeshletDrawCommand(uint MeshletInstID)
     uint DrawIdx = 0;
     CntBuf.InterlockedAdd(0, 1u, DrawIdx);
 
-    uint CmdOffset = DrawIdx * 20u;
-    ArgsBuf.Store(CmdOffset + 0u,  TriangleCount * 3u);
-    ArgsBuf.Store(CmdOffset + 4u,  1u);
-    ArgsBuf.Store(CmdOffset + 8u,  FirstDrawIndex);
-    ArgsBuf.Store(CmdOffset + 12u, BaseVertex);
-    ArgsBuf.Store(CmdOffset + 16u, MeshletInstID);
+    FGPUDrawIndexedIndirectCommand DrawCmd;
+    DrawCmd.IndexCount    = TriangleCount * 3u;
+    DrawCmd.InstanceCount = 1u;
+    DrawCmd.FirstIndex    = FirstDrawIndex;
+    DrawCmd.VertexOffset  = int(BaseVertex);
+    DrawCmd.FirstInstance = MeshletInstID;
+    ArgsBuf.Store<FGPUDrawIndexedIndirectCommand>(DrawIdx * sizeof(FGPUDrawIndexedIndirectCommand), DrawCmd);
 }
 
 [numthreads(64, 1, 1)]
@@ -283,7 +279,9 @@ void Phase1CullCS(uint3 DTid : SV_DispatchThreadID)
         RWByteAddressBuffer OccCnt  = BindlessBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
         uint Slot = 0;
         OccCnt.InterlockedAdd(0, 1u, Slot);
-        OccList.Store(Slot * 4u, MeshletInstID);
+        FUIntElemGPU OccElem;
+        OccElem.Value = MeshletInstID;
+        OccList.Store<FUIntElemGPU>(Slot * sizeof(FUIntElemGPU), OccElem);
     }
 }
 
@@ -298,7 +296,7 @@ void Phase2CullCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     RWByteAddressBuffer OccList = BindlessBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
-    uint MeshletInstID = OccList.Load(DTid.x * 4u);
+    uint MeshletInstID = OccList.Load<FUIntElemGPU>(DTid.x * sizeof(FUIntElemGPU)).Value;
 
     bool bStillOccluded = false;
     if (EvaluateMeshletVisible(MeshletInstID, true, bStillOccluded))

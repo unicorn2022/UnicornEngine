@@ -64,7 +64,7 @@ float3 ShadeSurfaceHit(
         uint CappedLights = min(Vol.PointLightCount, 64u);
         for (uint l = 0u; l < CappedLights; ++l)
         {
-            FDDGIPointLightGPU L = LightBuf.Load<FDDGIPointLightGPU>(l * 32u);
+            FDDGIPointLightGPU L = LightBuf.Load<FDDGIPointLightGPU>(l * sizeof(FDDGIPointLightGPU));
             float3 ToL = L.Position - HitPos;
             float D = length(ToL);
             if (D < L.Radius)
@@ -96,7 +96,8 @@ float3 ShadeSurfaceHit(
 
 float4x4 LoadInstanceWorldMat(RWByteAddressBuffer InstBuf, uint InstIdx)
 {
-    return LoadMat4TypedRW(InstBuf, InstIdx * 160u);
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * sizeof(FGPUSceneInstance));
+    return UnpackMat4FromArray(Inst.WorldMatrix);
 }
 
 [numthreads(128, 1, 1)]
@@ -158,19 +159,20 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             float W0 = 1.0 - Bary.x - Bary.y;
 
             RWByteAddressBuffer InfoBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTInstInfoBufIdx)];
-            FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * 16u);
+            FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
             uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
 
             RWByteAddressBuffer RTIdxBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTIndexBufIdx)];
-            uint I0 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 0u) * 4u);
-            uint I1 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 1u) * 4u);
-            uint I2 = Info.BaseVertex + RTIdxBuf.Load<uint>((GlobalTriIdx * 3u + 2u) * 4u);
+            FTriangleIndicesGPU Tri = RTIdxBuf.Load<FTriangleIndicesGPU>(GlobalTriIdx * sizeof(FTriangleIndicesGPU));
+            uint I0 = Info.BaseVertex + Tri.I0;
+            uint I1 = Info.BaseVertex + Tri.I1;
+            uint I2 = Info.BaseVertex + Tri.I2;
 
-            // FStaticMeshVertex stride = 48 bytes: Pos(0), Normal(12), Tangent(24), UV(40)
+            // FStaticMeshVertex stride = sizeof(FStaticMeshVertexGPU)
             RWByteAddressBuffer VtxBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneVertexBufIdx)];
-            FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>(I0 * 48u);
-            FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>(I1 * 48u);
-            FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>(I2 * 48u);
+            FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>(I0 * sizeof(FStaticMeshVertexGPU));
+            FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>(I1 * sizeof(FStaticMeshVertexGPU));
+            FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>(I2 * sizeof(FStaticMeshVertexGPU));
             float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
             float2 UV = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
@@ -181,9 +183,9 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
 
             RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTTriMatBufIdx)];
-            uint MatIdx = TriMatBuf.Load(GlobalTriIdx * 4u);
+            uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
             RWByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneMaterialBufIdx)];
-            FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * 64u);
+            FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
 
             float3 Albedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
             uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
@@ -232,7 +234,8 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
                     clamp(int(UVW.y * Vol.VoxelGridDimY), 0, int(Vol.VoxelGridDimY) - 1),
                     clamp(int(UVW.z * Vol.VoxelGridDimZ), 0, int(Vol.VoxelGridDimZ) - 1));
                 uint VIdx = uint(C.x) + uint(C.y) * Vol.VoxelGridDimX + uint(C.z) * Vol.VoxelGridDimX * Vol.VoxelGridDimY;
-                float4 V = asfloat(VoxBuf.Load4(VIdx * 16u));
+                FDDGIVoxelCellGPU VC = VoxBuf.Load<FDDGIVoxelCellGPU>(VIdx * sizeof(FDDGIVoxelCellGPU));
+                float4 V = float4(VC.R, VC.G, VC.B, VC.Occupied);
                 if (V.w > 0.5)
                 {
                     bHitVoxel = true;
@@ -255,6 +258,10 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     if (Lum > 12.0) Radiance *= (12.0 / Lum);
 
     RWByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
-    uint OutOffset = (ProbeIdx * Vol.RaysPerProbe + RayIdx) * 16u;
-    RayBuf.Store4(OutOffset, asuint(float4(Radiance, min(HitDist, MaxProbeDist))));
+    FDDGIRayPayloadGPU OutRay;
+    OutRay.RadianceR = Radiance.x;
+    OutRay.RadianceG = Radiance.y;
+    OutRay.RadianceB = Radiance.z;
+    OutRay.HitDist   = min(HitDist, MaxProbeDist);
+    RayBuf.Store<FDDGIRayPayloadGPU>((ProbeIdx * Vol.RaysPerProbe + RayIdx) * sizeof(FDDGIRayPayloadGPU), OutRay);
 }

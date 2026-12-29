@@ -19,11 +19,6 @@ struct FComputeSkinningPC
 [[vk::push_constant]]
 ConstantBuffer<FComputeSkinningPC> PC;
 
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRW(Buf, ByteOffset);
-}
-
 [numthreads(64, 1, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -41,7 +36,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer SkinnedVB = BindlessBuffers[NonUniformResourceIndex(PC.SkinnedVBBufIdx)];
     RWByteAddressBuffer Bones     = BindlessBuffers[NonUniformResourceIndex(PC.BoneBufIdx)];
 
-    FSkinRestVertexGPU RestV = RestVB.Load<FSkinRestVertexGPU>(LocalVertIdx * 64u);
+    FSkinRestVertexGPU RestV = RestVB.Load<FSkinRestVertexGPU>(LocalVertIdx * sizeof(FSkinRestVertexGPU));
     float4 Pos4  = RestV.Pos;
     float4 Norm4 = RestV.Norm;
     float3 Pos   = Pos4.xyz;
@@ -50,7 +45,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint4  BIdx  = uint4(RestV.BIdx[0], RestV.BIdx[1], RestV.BIdx[2], RestV.BIdx[3]);
     float4 BWgt  = RestV.BWgt;
 
-    uint BoneBaseOff = InstanceIdx * max(PC.MaxBonesPerInstance, 1u) * 64u;
+    uint BoneBaseIdx = InstanceIdx * max(PC.MaxBonesPerInstance, 1u);
     float3 SkPos  = float3(0.0, 0.0, 0.0);
     float3 SkNorm = float3(0.0, 0.0, 0.0);
 
@@ -60,15 +55,16 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float W = BWgt[i];
         if (W > 1e-4)
         {
-            float4x4 M = LoadMat4(Bones, BoneBaseOff + BIdx[i] * 64u);
+            float4x4 M = UnpackMat4(Bones.Load<FShaderMat4>((BoneBaseIdx + BIdx[i]) * sizeof(FShaderMat4)));
             SkPos  += mul(M, float4(Pos, 1.0)).xyz * W;
             SkNorm += mul((float3x3)M, Norm) * W;
         }
     }
     SkNorm = normalize(SkNorm);
 
-    // Output stride = 32B: Pos(0..11), Norm(12..23), UV(24..31)
-    uint OutOff = GlobalIdx * 32u;
-    SkinnedVB.Store4(OutOff + 0u,  asuint(float4(SkPos, SkNorm.x)));
-    SkinnedVB.Store4(OutOff + 16u, asuint(float4(SkNorm.yz, UV.x, UV.y)));
+    FSkinnedOutVertexGPU OutV;
+    OutV.PosX  = SkPos.x;  OutV.PosY  = SkPos.y;  OutV.PosZ  = SkPos.z;
+    OutV.NormX = SkNorm.x; OutV.NormY = SkNorm.y; OutV.NormZ = SkNorm.z;
+    OutV.U     = UV.x;     OutV.V     = UV.y;
+    SkinnedVB.Store<FSkinnedOutVertexGPU>(GlobalIdx * sizeof(FSkinnedOutVertexGPU), OutV);
 }

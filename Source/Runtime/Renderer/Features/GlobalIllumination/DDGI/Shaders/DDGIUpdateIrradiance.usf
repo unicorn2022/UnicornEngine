@@ -94,7 +94,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float W = max(dot(RayDir, TexelDir), 0.0);
         if (W > 1e-4)
         {
-            float3 Rad = asfloat(RayBuf.Load4((ProbeIdx * RayCount + r) * 16u)).rgb;
+            FDDGIRayPayloadGPU RP = RayBuf.Load<FDDGIRayPayloadGPU>((ProbeIdx * RayCount + r) * sizeof(FDDGIRayPayloadGPU));
+            float3 Rad = float3(RP.RadianceR, RP.RadianceG, RP.RadianceB);
             Accum += Rad * W;
             WeightSum += W;
         }

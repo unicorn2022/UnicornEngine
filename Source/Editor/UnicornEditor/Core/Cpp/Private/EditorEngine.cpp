@@ -1019,7 +1019,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
                 TriggerSaveScene();
             if (ImGui::MenuItem("场景另存为 (.uscene)..."))
                 TriggerSaveSceneAs();
-            if (ImGui::MenuItem("导出游戏 (M18)..."))
+            if (ImGui::MenuItem("导出游戏..."))
             {
                 bShowExportModal = true;
                 if (ExportOutputDirBuf[0] == '\0')
@@ -1224,7 +1224,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
     {
         const bool bBusy = ExportProgress.bRunning.load();
         int PlatformIdx = static_cast<int>(ExportConfig.Platform);
-        const char* PlatformItems[] = { "Windows (.exe 独立包)", "Android (.apk Gradle/NDK 工程)", "Web (WASM + WebGPU 路线 W2)" };
+        const char* PlatformItems[] = { "Windows (.exe 独立包)", "Android (Gradle/NDK 工程模板 [未实现 APK])", "Web (静态网格 WebGPU 预览页 [非 WASM])" };
         ImGui::BeginDisabled(bBusy);
         if (ImGui::Combo("目标平台", &PlatformIdx, PlatformItems, 3))
         {

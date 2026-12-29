@@ -56,22 +56,14 @@ private:
         bool bHasPrevFrame = false;
     };
 
-    bool BuildProceduralCharacter(class FDynamicRHI& RHI);
     FAssetSkinCache* GetOrCreateAssetCache(class FDynamicRHI& RHI, const UStaticMesh* Mesh);
 
     FRenderPassDesc Desc;
     FRHIComputePipelineStateRef SkinningPSO;
     FRHIGraphicsPipelineStateRef GBufferPSO;
     FRHISamplerRef LinearRepeatSampler;
-    FRHIBufferRef RestVertexBuffer;
-    FRHIBufferRef SkinnedVertexBuffer;
-    FRHIBufferRef IndexBuffer;
     FRHIBufferRef BoneBuffers[GMaxFramesInFlight];
     FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];
-    uint32 VertsPerChar = 0;
-    uint32 IndicesPerChar = 0;
-    bool bSkinnedBufInitialized = false;
-    FMatrix InvBindPose[8];
 
     TMap<const UStaticMesh*, FAssetSkinCache> AssetCaches;
     TArray<FSkinnedShadowDrawItem> LastShadowDrawItems;

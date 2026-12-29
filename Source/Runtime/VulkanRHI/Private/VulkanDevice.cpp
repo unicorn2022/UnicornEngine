@@ -1,5 +1,6 @@
 #include "VulkanInternal.h"
 #include "Misc/Paths.h"
+#include "Profiling/ThreadTimelineProfiler.h"
 
 #include <SDL.h>
 #include <SDL_vulkan.h>
@@ -157,7 +158,7 @@ bool FVulkanDynamicRHI::Initialize(void* NativeSDLWindow, uint32 Width, uint32 H
     }
 
     UNICORN_LOG(LogVulkanRHI, Display,
-        "Vulkan 1.3 RHI 初始化完成 | GPU: %s | DynamicRendering=%d Sync2=%d Timeline=%d Bindless=%d BDA=%d MeshShader=%d RayQuery=%d | RHIThread=%d",
+        "Vulkan 1.3 RHI 初始化完成 | GPU: %s | DynamicRendering=%d Sync2=%d Timeline=%d Bindless=%d BDA=%d MeshShader=%d RayQuery=%d CalibratedTimestamps=%d | RHIThread=%d",
         Capabilities.DeviceName.c_str(),
         Capabilities.bDynamicRendering,
         Capabilities.bSynchronization2,
@@ -166,6 +167,7 @@ bool FVulkanDynamicRHI::Initialize(void* NativeSDLWindow, uint32 Width, uint32 H
         Capabilities.bBufferDeviceAddress,
         Capabilities.bMeshShader,
         Capabilities.bRayQuery,
+        Capabilities.bCalibratedTimestamps,
         bUseRHIThread ? 1 : 0);
 
     return true;
@@ -346,6 +348,12 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
         if (std::strcmp(E.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) bHasASExt = true;
         if (std::strcmp(E.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) bHasRQExt = true;
         if (std::strcmp(E.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) bHasDeferredHostOps = true;
+#ifdef VK_EXT_calibrated_timestamps
+        if (std::strcmp(E.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0) bHasEXTCalibratedTimestamps = true;
+#endif
+#ifdef VK_KHR_calibrated_timestamps
+        if (std::strcmp(E.extensionName, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0) bUseKHRCalibratedTimestamps = true;
+#endif
     }
 
     if (bHasASExt && bHasRQExt && bHasDeferredHostOps)
@@ -442,6 +450,19 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
         DeviceExtensions.push_back(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
         Feat13.pNext = &RqFeats;
     }
+#ifdef VK_KHR_calibrated_timestamps
+    if (bUseKHRCalibratedTimestamps)
+    {
+        DeviceExtensions.push_back(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    }
+    else
+#endif
+#ifdef VK_EXT_calibrated_timestamps
+    if (bHasEXTCalibratedTimestamps)
+    {
+        DeviceExtensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    }
+#endif
 
     VkDeviceCreateInfo DevInfo{};
     DevInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -465,7 +486,95 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     Capabilities.bTimelineSemaphore = true;
     Capabilities.bDescriptorIndexing = true;
     Capabilities.bBufferDeviceAddress = true;
+    Capabilities.bCalibratedTimestamps = false;
+
+#ifdef _WIN32
+    auto VerifyDomains = [](uint32 Count, const VkTimeDomainEXT* Domains) -> bool
+    {
+        bool bHasDev = false, bHasQpc = false;
+        for (uint32 i = 0; i < Count; ++i)
+        {
+            if (Domains[i] == VK_TIME_DOMAIN_DEVICE_EXT) bHasDev = true;
+            if (Domains[i] == VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT) bHasQpc = true;
+        }
+        return bHasDev && bHasQpc;
+    };
+
+#ifdef VK_KHR_calibrated_timestamps
+    if (bUseKHRCalibratedTimestamps && vkGetPhysicalDeviceCalibrateableTimeDomainsKHR && vkGetCalibratedTimestampsKHR)
+    {
+        uint32 DomCount = 0;
+        if (vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(PhysicalDevice, &DomCount, nullptr) == VK_SUCCESS && DomCount > 0)
+        {
+            TArray<VkTimeDomainKHR> Doms(DomCount);
+            if (vkGetPhysicalDeviceCalibrateableTimeDomainsKHR(PhysicalDevice, &DomCount, Doms.data()) == VK_SUCCESS &&
+                VerifyDomains(DomCount, Doms.data()))
+            {
+                Capabilities.bCalibratedTimestamps = true;
+            }
+        }
+    }
+#endif
+#ifdef VK_EXT_calibrated_timestamps
+    if (!Capabilities.bCalibratedTimestamps && bHasEXTCalibratedTimestamps &&
+        vkGetPhysicalDeviceCalibrateableTimeDomainsEXT && vkGetCalibratedTimestampsEXT)
+    {
+        uint32 DomCount = 0;
+        if (vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(PhysicalDevice, &DomCount, nullptr) == VK_SUCCESS && DomCount > 0)
+        {
+            TArray<VkTimeDomainEXT> Doms(DomCount);
+            if (vkGetPhysicalDeviceCalibrateableTimeDomainsEXT(PhysicalDevice, &DomCount, Doms.data()) == VK_SUCCESS &&
+                VerifyDomains(DomCount, Doms.data()))
+            {
+                bUseKHRCalibratedTimestamps = false;
+                Capabilities.bCalibratedTimestamps = true;
+            }
+        }
+    }
+#endif
+#endif
+    FThreadTimelineProfiler::Get().SetGpuLaneCalibrated(Capabilities.bCalibratedTimestamps);
     return true;
+}
+
+bool FVulkanDynamicRHI::SampleCalibratedTimestamps(uint64& OutGpuTicks, uint64& OutCpuUs) const
+{
+    OutGpuTicks = 0;
+    OutCpuUs = 0;
+#ifdef _WIN32
+    if (!Capabilities.bCalibratedTimestamps || Device == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+    VkCalibratedTimestampInfoEXT Infos[2]{};
+    Infos[0].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+    Infos[0].timeDomain = VK_TIME_DOMAIN_DEVICE_EXT;
+    Infos[1].sType = VK_STRUCTURE_TYPE_CALIBRATED_TIMESTAMP_INFO_EXT;
+    Infos[1].timeDomain = VK_TIME_DOMAIN_QUERY_PERFORMANCE_COUNTER_EXT;
+    uint64 Timestamps[2]{};
+    uint64 MaxDeviation = 0;
+    VkResult Res = VK_ERROR_EXTENSION_NOT_PRESENT;
+#ifdef VK_KHR_calibrated_timestamps
+    if (bUseKHRCalibratedTimestamps && vkGetCalibratedTimestampsKHR)
+    {
+        Res = vkGetCalibratedTimestampsKHR(Device, 2, Infos, Timestamps, &MaxDeviation);
+    }
+    else
+#endif
+#ifdef VK_EXT_calibrated_timestamps
+    if (bHasEXTCalibratedTimestamps && vkGetCalibratedTimestampsEXT)
+    {
+        Res = vkGetCalibratedTimestampsEXT(Device, 2, Infos, Timestamps, &MaxDeviation);
+    }
+#endif
+    if (Res == VK_SUCCESS)
+    {
+        OutGpuTicks = Timestamps[0];
+        OutCpuUs = FThreadTimelineProfiler::Get().QpcToUs(Timestamps[1]);
+        return true;
+    }
+#endif
+    return false;
 }
 
 void FVulkanDynamicRHI::LoadPipelineCache()

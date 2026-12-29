@@ -20,11 +20,6 @@ struct FSkyAndCloudPC
 [[vk::push_constant]]
 ConstantBuffer<FSkyAndCloudPC> PC;
 
-float4x4 LoadMat4(RWByteAddressBuffer Buf, uint ByteOffset)
-{
-    return LoadMat4TypedRW(Buf, ByteOffset);
-}
-
 float Hash31(float3 P)
 {
     P = frac(P * 0.1031);
@@ -222,8 +217,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
     RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
 
-    float4x4 InvViewProj = LoadMat4(UBO, 0u);
     FSkyCloudUniformGPU SkyU = UBO.Load<FSkyCloudUniformGPU>(0u);
+    float4x4 InvViewProj = UnpackMat4(SkyU.InvViewProj);
     float4 CamPosTime    = SkyU.CamPosTime;
     float4 SunDirInt     = SkyU.SunDirInt;
     float4 SunColCov     = SkyU.SunColCov;

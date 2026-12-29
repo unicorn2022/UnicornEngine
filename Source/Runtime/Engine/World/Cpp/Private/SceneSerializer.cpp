@@ -1,4 +1,5 @@
 #include "World.h"
+#include "AssetArchive.h"
 #include "AssetImporter.h"
 #include "Misc/Paths.h"
 
@@ -378,6 +379,10 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
         Out << "        \"SkelRoughness\": " << N->SkelRoughness << ",\n";
         Out << "        \"SkelAnimSpeed\": " << N->SkelAnimSpeed << ",\n";
         Out << "        \"SkelAnimClip\": " << static_cast<uint32>(N->SkelAnimClip) << ",\n";
+        if (!N->SkelModelRelativePath.empty())
+        {
+            Out << "        \"SkelModelRelativePath\": \"" << EscapeJson(N->SkelModelRelativePath) << "\",\n";
+        }
         Out << "        \"SkelClipIndex\": " << N->SkelClipIndex << ",\n";
         Out << "        \"SkelAnimMode\": \"" << SkelAnimModeToString(N->SkelAnimMode) << "\",\n";
         if (N->Type == ESceneNodeType::SkeletalMesh && !N->SkelStateMachine.States.empty())
@@ -631,6 +636,7 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
                             else if (PK == "SkelRoughness" && R.ReadDouble(D)) N->SkelRoughness = static_cast<float>(D);
                             else if (PK == "SkelAnimSpeed" && R.ReadDouble(D)) N->SkelAnimSpeed = static_cast<float>(D);
                             else if (PK == "SkelAnimClip" && R.ReadDouble(D)) N->SkelAnimClip = static_cast<ESkeletalAnimClip>(static_cast<uint32>(D));
+                            else if (PK == "SkelModelRelativePath") R.ReadString(N->SkelModelRelativePath);
                             else if (PK == "SkelClipIndex" && R.ReadDouble(D)) N->SkelClipIndex = static_cast<uint32>(D);
                             else if (PK == "SkelAnimMode") { FString MS; if (R.ReadString(MS)) N->SkelAnimMode = SkelAnimModeFromString(MS); }
                             else if (PK == "SkelStateMachine" && R.Match('{'))
@@ -900,6 +906,8 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
 
     if (!LoadedNodes.empty())
     {
+        AuxiliaryMeshes.clear();
+        TMap<FString, TSharedPtr<UStaticMesh>> LoadedAuxCache;
         Nodes = std::move(LoadedNodes);
         NextNodeId = 1;
         RootLightsFolderId = 0;
@@ -919,7 +927,40 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
             if (N->Type == ESceneNodeType::PostProcessAndGI && EnvironmentNodeId == 0) EnvironmentNodeId = N->Id;
             if (N->Type == ESceneNodeType::SkyAtmosphere && SkyAtmosphereNodeId == 0) SkyAtmosphereNodeId = N->Id;
             if (N->Type == ESceneNodeType::DirectionalLight && PrimarySunNodeId == 0) PrimarySunNodeId = N->Id;
-            if (N->Type == ESceneNodeType::SkeletalMesh && PrimaryMesh && PrimaryMesh->HasSkeleton() && !N->SkelMesh)
+            if (N->Type == ESceneNodeType::SkeletalMesh && !N->SkelModelRelativePath.empty())
+            {
+                const std::filesystem::path ResolvedSkelPath = std::filesystem::path(N->SkelModelRelativePath).is_absolute()
+                    ? std::filesystem::path(N->SkelModelRelativePath)
+                    : (SceneDirObj / N->SkelModelRelativePath);
+                const FString Key = ResolvedSkelPath.generic_string();
+                auto CIt = LoadedAuxCache.find(Key);
+                if (CIt != LoadedAuxCache.end())
+                {
+                    N->SkelMesh = CIt->second;
+                }
+                else
+                {
+                    FAssetImportOptions SkelOpts;
+                    SkelOpts.bConvertToUECoords = true;
+                    SkelOpts.UniformScale = 100.0f;
+                    SkelOpts.bGenerateLODs = false;
+                    SkelOpts.bBuildMeshlets = false;
+                    SkelOpts.Progress = Progress;
+                    TSharedPtr<UStaticMesh> SkelMesh = FAssetArchive::LoadOrCookStaticMesh(Key, SkelOpts, SceneCacheDir);
+                    if (SkelMesh && SkelMesh->IsValid())
+                    {
+                        SkelMesh->DecodeTexturesCPU(Progress);
+                        AuxiliaryMeshes.push_back(SkelMesh);
+                        LoadedAuxCache.emplace(Key, SkelMesh);
+                        N->SkelMesh = SkelMesh;
+                    }
+                    else
+                    {
+                        UNICORN_LOG(LogTemp, Warning, "加载分节点骨骼资产失败: %s", Key.c_str());
+                    }
+                }
+            }
+            else if (N->Type == ESceneNodeType::SkeletalMesh && PrimaryMesh && PrimaryMesh->HasSkeleton() && !N->SkelMesh)
             {
                 N->SkelMesh = PrimaryMesh;
             }

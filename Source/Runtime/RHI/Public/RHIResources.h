@@ -86,6 +86,14 @@ public:
     virtual uint64 GetDeviceAddress() const = 0;
 };
 
+class FRHIMemoryHeap : public IRHIResource
+{
+public:
+    virtual uint64 GetSizeBytes() const = 0;
+    virtual uint64 GetAlignment() const = 0;
+    virtual uint32 GetMemoryTypeBits() const = 0;
+};
+
 using FRHIBufferRef = TSharedPtr<FRHIBuffer>;
 using FRHITextureRef = TSharedPtr<FRHITexture>;
 using FRHISamplerRef = TSharedPtr<FRHISampler>;
@@ -93,4 +101,5 @@ using FRHIShaderRef = TSharedPtr<FRHIShader>;
 using FRHIGraphicsPipelineStateRef = TSharedPtr<FRHIGraphicsPipelineState>;
 using FRHIComputePipelineStateRef = TSharedPtr<FRHIComputePipelineState>;
 using FRHIAccelerationStructureRef = TSharedPtr<FRHIAccelerationStructure>;
+using FRHIMemoryHeapRef = TSharedPtr<FRHIMemoryHeap>;
 using FRHIViewportRef = TSharedPtr<FRHIViewport>;

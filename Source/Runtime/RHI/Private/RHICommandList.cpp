@@ -104,6 +104,7 @@ void FRHICommandList::SubmitBarrierBatch(const FRHIBarrierBatch& Batch)
         TexEntries[i].MipLevelCount = Batch.TextureBarriers[i].MipLevelCount;
         TexEntries[i].BaseArrayLayer = Batch.TextureBarriers[i].BaseArrayLayer;
         TexEntries[i].ArrayLayerCount = Batch.TextureBarriers[i].ArrayLayerCount;
+        TexEntries[i].bAliasingBarrier = Batch.TextureBarriers[i].bAliasingBarrier;
     }
 
     auto* BufEntries = reinterpret_cast<FRHICmdBufBarrierEntry*>(TexEntries + TexCount);
