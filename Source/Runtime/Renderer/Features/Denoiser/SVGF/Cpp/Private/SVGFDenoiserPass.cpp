@@ -65,7 +65,7 @@ FSVGFDenoiserPass::FSVGFDenoiserPass()
     Desc.PrivateResources = {
         { "HistoryRadiance[2]",    LOCTEXT("Res_SVGF_Rad", "乒乓历史辐照度"),   EPassResourceKind::Texture2D, "半分辨率 RGBA16F ×2", 0, 8 * 1024 * 1024, true },
         { "HistoryMoments[2]",     LOCTEXT("Res_SVGF_Mom", "乒乓亮度矩与帧长"), EPassResourceKind::Texture2D, "半分辨率 RGBA16F ×2", 0, 8 * 1024 * 1024, true },
-        { "DepthNormalHistory[2]", LOCTEXT("Res_SVGF_DN",  "乒乓历史深度法线"), EPassResourceKind::Texture2D, "半分辨率 RGBA16F ×2", 0, 8 * 1024 * 1024, true }
+        { "DepthNormalHistory[2]", LOCTEXT("Res_SVGF_DN",  "乒乓历史深度法线"), EPassResourceKind::Texture2D, "半分辨率 RGBA32F ×2", 0, 16 * 1024 * 1024, true }
     };
 }
 
@@ -150,6 +150,7 @@ bool FSVGFDenoiserPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, u
         HistoryRadiance[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
         TexDesc.DebugName = "SVGF_MomHist_" + std::to_string(i);
         HistoryMoments[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
+        TexDesc.Format = EPixelFormat::R32G32B32A32_SFLOAT;
         TexDesc.DebugName = "SVGF_DNHist_" + std::to_string(i);
         DepthNormalHistory[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
         bHistoryInitialized[i] = false;

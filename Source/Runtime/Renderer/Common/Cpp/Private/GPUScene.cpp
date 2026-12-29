@@ -1,5 +1,6 @@
 #include "GPUScene.h"
 #include "DynamicRHI.h"
+#include "AssetImporter.h"
 
 static_assert(sizeof(FStaticMeshVertex) == 48, "FStaticMeshVertex must be 48 bytes for VisibilityResolve");
 
@@ -34,6 +35,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
     TArray<uint32> Indices;
     TArray<FGPUMeshlet> Meshlets;
     TArray<FGPUMaterialData> Materials;
+    TArray<FString> MaterialEmissiveTexPaths;
     TArray<FGPUSceneInstance> Instances;
     TArray<FGPUMeshletInstance> MeshletInstances;
     TArray<uint32> RTOpaqueIndices;
@@ -87,6 +89,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             if (SrcMats.empty())
             {
                 Materials.push_back(FGPUMaterialData{});
+                MaterialEmissiveTexPaths.emplace_back();
             }
             else
             {
@@ -130,6 +133,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                     GM.ClearCoatRoughness = SrcMats[i].ClearCoatRoughness;
                     GM.NormalScale = 1.0f;
                     Materials.push_back(GM);
+                    MaterialEmissiveTexPaths.push_back(SrcMats[i].EmissiveTexturePath);
                 }
             }
 
@@ -408,25 +412,39 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         bHasVoxelGridData = (VoxelGridBuffer != nullptr && OccupiedCount > 0);
         GpuPersistentBytes += VoxelBytes;
 
-        // Build world-space power-weighted emissive triangle CDF table for explicit NEE / ReSTIR GI
-        constexpr uint32 MaxEmissiveTriangles = 4096u;
+        // Build world-space power-weighted emissive triangle CDF table for explicit NEE / ReSTIR GI.
+        // Collect ALL significant emissive triangles (skipping faint ambient-tint materials like Ke=0.01 glass)
+        // and only cap to 65,536 sorted by power descending so streetlamps/string lights are never evicted.
+        constexpr uint32 MaxEmissiveTriangles = 65536u;
+        constexpr float MinEmissiveLuma = 0.08f;
         TArray<FGPUEmissiveTriangle> EmissiveTris;
-        float TotalEmPower = 0.0f;
-        for (size_t i = 0; i < RTInstanceInfos.size() && EmissiveTris.size() < MaxEmissiveTriangles; ++i)
+        TMap<FString, TSharedPtr<UTexture2D>> EmTexCache;
+        auto SampleEmissiveTexRGB = [&](const UTexture2D& Tex, float U, float V, float OutRGB[3])
+        {
+            if (Tex.Width == 0 || Tex.Height == 0 || Tex.PixelsRGBA8.size() < static_cast<size_t>(Tex.Width) * Tex.Height * 4u)
+            {
+                OutRGB[0] = OutRGB[1] = OutRGB[2] = 0.0f;
+                return;
+            }
+            float FU = U - std::floor(U);
+            float FV = V - std::floor(V);
+            const uint32 PX = std::min(static_cast<uint32>(FU * static_cast<float>(Tex.Width)), Tex.Width - 1u);
+            const uint32 PY = std::min(static_cast<uint32>(FV * static_cast<float>(Tex.Height)), Tex.Height - 1u);
+            const size_t Off = (static_cast<size_t>(PY) * Tex.Width + PX) * 4u;
+            OutRGB[0] = std::pow(static_cast<float>(Tex.PixelsRGBA8[Off + 0u]) / 255.0f, 2.2f);
+            OutRGB[1] = std::pow(static_cast<float>(Tex.PixelsRGBA8[Off + 1u]) / 255.0f, 2.2f);
+            OutRGB[2] = std::pow(static_cast<float>(Tex.PixelsRGBA8[Off + 2u]) / 255.0f, 2.2f);
+        };
+        for (size_t i = 0; i < RTInstanceInfos.size(); ++i)
         {
             const auto& Info = RTInstanceInfos[i];
             const FMatrix& WMat = InstanceWorldMatrices[i];
-            for (uint32 t = 0; t < Info.TriangleCount && EmissiveTris.size() < MaxEmissiveTriangles; ++t)
+            for (uint32 t = 0; t < Info.TriangleCount; ++t)
             {
                 const uint32 TriIdx = Info.RTFirstTriangle + t;
                 const uint32 MatIdx = RTTriangleMaterials[TriIdx];
                 if (MatIdx >= Materials.size()) continue;
                 const auto& Mat = Materials[MatIdx];
-                // Skip texture-driven emissive materials so mostly-black emissive atlases
-                // (e.g. ZeroDay *_Emissive.dds) are not treated as uniform white area lights.
-                if ((Mat.EmissiveTexIdx & 0xFFFFu) != 0xFFFFu) continue;
-                const float EmLum = 0.2126f * Mat.EmissiveColor[0] + 0.7152f * Mat.EmissiveColor[1] + 0.0722f * Mat.EmissiveColor[2];
-                if (EmLum <= 1e-3f) continue;
 
                 const uint32 I0 = Info.BaseVertex + RTOpaqueIndices[TriIdx * 3u + 0u];
                 const uint32 I1 = Info.BaseVertex + RTOpaqueIndices[TriIdx * 3u + 1u];
@@ -434,26 +452,72 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 const auto& V0 = Vertices[I0];
                 const auto& V1 = Vertices[I1];
                 const auto& V2 = Vertices[I2];
+
+                float EffEmissive[3] = { Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2] };
+                if ((Mat.EmissiveTexIdx & 0xFFFFu) != 0xFFFFu)
+                {
+                    if (MatIdx >= MaterialEmissiveTexPaths.size() || MaterialEmissiveTexPaths[MatIdx].empty())
+                    {
+                        continue;
+                    }
+                    const FString& TexPath = MaterialEmissiveTexPaths[MatIdx];
+                    auto It = EmTexCache.find(TexPath);
+                    if (It == EmTexCache.end())
+                    {
+                        auto Loaded = FTextureImporter::LoadTextureRGBA8(TexPath, true);
+                        It = EmTexCache.emplace(TexPath, Loaded).first;
+                    }
+                    if (!It->second)
+                    {
+                        continue;
+                    }
+                    const float CU = (V0.UV[0] + V1.UV[0] + V2.UV[0]) * (1.0f / 3.0f);
+                    const float CV = (V0.UV[1] + V1.UV[1] + V2.UV[1]) * (1.0f / 3.0f);
+                    float S0[3], S1[3], S2[3], SC[3];
+                    SampleEmissiveTexRGB(*It->second, V0.UV[0], V0.UV[1], S0);
+                    SampleEmissiveTexRGB(*It->second, V1.UV[0], V1.UV[1], S1);
+                    SampleEmissiveTexRGB(*It->second, V2.UV[0], V2.UV[1], S2);
+                    SampleEmissiveTexRGB(*It->second, CU, CV, SC);
+                    EffEmissive[0] *= (S0[0] + S1[0] + S2[0] + SC[0]) * 0.25f;
+                    EffEmissive[1] *= (S0[1] + S1[1] + S2[1] + SC[1]) * 0.25f;
+                    EffEmissive[2] *= (S0[2] + S1[2] + S2[2] + SC[2]) * 0.25f;
+                }
+
+                const float EmLum = 0.2126f * EffEmissive[0] + 0.7152f * EffEmissive[1] + 0.0722f * EffEmissive[2];
+                if (EmLum < MinEmissiveLuma) continue;
+
                 const FVector WV0 = WMat.TransformPosition(FVector(V0.Position[0], V0.Position[1], V0.Position[2]));
                 const FVector WV1 = WMat.TransformPosition(FVector(V1.Position[0], V1.Position[1], V1.Position[2]));
                 const FVector WV2 = WMat.TransformPosition(FVector(V2.Position[0], V2.Position[1], V2.Position[2]));
                 const float Area = 0.5f * FVector::CrossProduct(WV1 - WV0, WV2 - WV0).Size();
                 if (Area <= 1e-3f) continue;
 
-                const float Power = Area * EmLum;
-                TotalEmPower += Power;
-
                 FGPUEmissiveTriangle E{};
                 E.V0 = { WV0.X, WV0.Y, WV0.Z };
                 E.Area = Area;
                 E.V1 = { WV1.X, WV1.Y, WV1.Z };
-                E.CumulativeCDF = TotalEmPower;
+                E.CumulativeCDF = 0.0f;
                 E.V2 = { WV2.X, WV2.Y, WV2.Z };
-                E.Power = Power;
-                E.Emissive = { Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2] };
+                E.Power = Area * EmLum;
+                E.Emissive = { EffEmissive[0], EffEmissive[1], EffEmissive[2] };
                 E.TotalPower = 0.0f;
                 EmissiveTris.push_back(E);
             }
+        }
+        if (EmissiveTris.size() > MaxEmissiveTriangles)
+        {
+            std::partial_sort(
+                EmissiveTris.begin(),
+                EmissiveTris.begin() + MaxEmissiveTriangles,
+                EmissiveTris.end(),
+                [](const FGPUEmissiveTriangle& A, const FGPUEmissiveTriangle& B) { return A.Power > B.Power; });
+            EmissiveTris.resize(MaxEmissiveTriangles);
+        }
+        float TotalEmPower = 0.0f;
+        for (auto& E : EmissiveTris)
+        {
+            TotalEmPower += E.Power;
+            E.CumulativeCDF = TotalEmPower;
         }
         EmissiveTriangleBuffer.reset();
         EmissiveTriangleCount = 0;

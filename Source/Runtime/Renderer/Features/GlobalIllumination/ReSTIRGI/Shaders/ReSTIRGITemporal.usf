@@ -193,6 +193,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
     OutR.M = min(OutR.M, 32u);
-    OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? min(OutR.WeightSum / (float(OutR.M) * FinalPHat), 8.0) : 0.0;
+    OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? min(OutR.WeightSum / (float(OutR.M) * FinalPHat), 128.0) : 0.0;
     StoreReservoir(OutBuf, PixelIdx, OutR);
 }

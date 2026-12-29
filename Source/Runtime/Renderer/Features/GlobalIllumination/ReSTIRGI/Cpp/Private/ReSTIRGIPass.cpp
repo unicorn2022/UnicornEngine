@@ -100,7 +100,7 @@ FReSTIRGIPass::FReSTIRGIPass()
     };
     Desc.PrivateResources = {
         { "ReservoirHistory[2]",   LOCTEXT("Res_ReSTIR_Res", "乒乓历史蓄水池"),   EPassResourceKind::Buffer,    "半分辨率 64B/px ×2",  0, 16 * 1024 * 1024, true },
-        { "DepthNormalHistory[2]", LOCTEXT("Res_ReSTIR_DN",  "乒乓历史深度法线"), EPassResourceKind::Texture2D, "半分辨率 RGBA16F ×2", 0,  8 * 1024 * 1024, true },
+        { "DepthNormalHistory[2]", LOCTEXT("Res_ReSTIR_DN",  "乒乓历史深度法线"), EPassResourceKind::Texture2D, "半分辨率 RGBA32F ×2", 0, 16 * 1024 * 1024, true },
         { "FinalHistory[2]",       LOCTEXT("Res_ReSTIR_FH",  "乒乓输出历史缓冲"), EPassResourceKind::Texture2D, "半分辨率 RGBA16F ×2", 0,  8 * 1024 * 1024, true }
     };
 }
@@ -112,7 +112,7 @@ FPassMemoryFootprint FReSTIRGIPass::GetMemoryFootprint(const FIntPoint& Viewport
     const uint64 HalfPixels = HalfW * HalfH;
     FPassMemoryFootprint FP;
     FP.CpuPersistentBytes = 0;
-    FP.GpuPersistentBytes = HalfPixels * (GReservoirStrideBytes * 4ull + 8ull * 4ull)
+    FP.GpuPersistentBytes = HalfPixels * (GReservoirStrideBytes * 4ull + 16ull * 2ull + 8ull * 2ull)
                           + GMaxFramesInFlight * sizeof(FReSTIRViewUniformGPU);
     FP.GpuTransientEstBytes = HalfPixels * (8ull * 2ull);
     return FP;
@@ -252,9 +252,11 @@ bool FReSTIRGIPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, uint3
         TexDesc.Format = EPixelFormat::R16G16B16A16_SFLOAT;
         TexDesc.Usage = HistTexFlags;
 
+        TexDesc.Format = EPixelFormat::R32G32B32A32_SFLOAT;
         TexDesc.DebugName = "ReSTIRGI_DepthNormHist_" + std::to_string(i);
         DepthNormalHistory[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
 
+        TexDesc.Format = EPixelFormat::R16G16B16A16_SFLOAT;
         TexDesc.DebugName = "ReSTIRGI_FinalHist_" + std::to_string(i);
         FinalHistory[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
 

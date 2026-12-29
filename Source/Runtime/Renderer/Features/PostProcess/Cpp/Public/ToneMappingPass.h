@@ -26,6 +26,6 @@ private:
     FRHISamplerRef LinearSampler;
     FRHIGraphicsPipelineStateRef ToneMapPSO;
     FRHIComputePipelineStateRef BloomExtractPSO;
-    FRHIComputePipelineStateRef BloomBlurHPSO;
-    FRHIComputePipelineStateRef BloomBlurVPSO;
+    FRHIComputePipelineStateRef BloomDownsamplePSO;
+    FRHIComputePipelineStateRef BloomUpsamplePSO;
 };

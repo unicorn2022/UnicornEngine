@@ -1,70 +1,162 @@
 // ============================================================================
-// Quarter-Resolution HDR Bloom (Extract + Separable 9-Tap Gaussian Blur)
+// 5-Level Progressive Karis-Average HDR Bloom Pyramid
+// - Extract: 13-tap Jimenez downsample with Karis average + soft-knee threshold
+// - Downsample: 13-tap Jimenez anti-aliased downsample
+// - Upsample: 9-tap circular 3x3 Tent filter blended with current mip
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 
 struct FBloomPC
 {
     uint SrcTexIdx;
+    uint PrevMipTexIdx;
     uint DstUavIdx;
     uint SamplerIdx;
     uint DstWidth;
     uint DstHeight;
     float Threshold;
-    float Pad0;
-    float Pad1;
+    float FilterRadius;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<FBloomPC> PC;
+
+float BloomLuma(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+float KarisWeight(float3 C)
+{
+    return 1.0 / (1.0 + BloomLuma(C));
+}
+
+float3 SoftThreshold(float3 HDR, float Threshold)
+{
+    float Luma = BloomLuma(HDR);
+    float SoftKnee = max(Threshold * 0.5, 0.05);
+    float Contrib = smoothstep(Threshold - SoftKnee, Threshold + SoftKnee, Luma);
+    return min(HDR * Contrib, float3(16.0, 16.0, 16.0));
+}
+
+float3 SampleDownsample13(Texture2D SrcTex, SamplerState LinSamp, float2 UV, float2 SrcTexel, bool bKaris, float Threshold)
+{
+    float x = SrcTexel.x;
+    float y = SrcTexel.y;
+
+    float3 a = SrcTex.SampleLevel(LinSamp, UV + float2(-2.0 * x,  2.0 * y), 0).rgb;
+    float3 b = SrcTex.SampleLevel(LinSamp, UV + float2( 0.0,      2.0 * y), 0).rgb;
+    float3 c = SrcTex.SampleLevel(LinSamp, UV + float2( 2.0 * x,  2.0 * y), 0).rgb;
+    float3 d = SrcTex.SampleLevel(LinSamp, UV + float2(-2.0 * x,  0.0),     0).rgb;
+    float3 e = SrcTex.SampleLevel(LinSamp, UV,                              0).rgb;
+    float3 f = SrcTex.SampleLevel(LinSamp, UV + float2( 2.0 * x,  0.0),     0).rgb;
+    float3 g = SrcTex.SampleLevel(LinSamp, UV + float2(-2.0 * x, -2.0 * y), 0).rgb;
+    float3 h = SrcTex.SampleLevel(LinSamp, UV + float2( 0.0,     -2.0 * y), 0).rgb;
+    float3 i = SrcTex.SampleLevel(LinSamp, UV + float2( 2.0 * x, -2.0 * y), 0).rgb;
+
+    float3 j = SrcTex.SampleLevel(LinSamp, UV + float2(-x,  y), 0).rgb;
+    float3 k = SrcTex.SampleLevel(LinSamp, UV + float2( x,  y), 0).rgb;
+    float3 l = SrcTex.SampleLevel(LinSamp, UV + float2(-x, -y), 0).rgb;
+    float3 m = SrcTex.SampleLevel(LinSamp, UV + float2( x, -y), 0).rgb;
+
+    if (bKaris)
+    {
+        a = SoftThreshold(max(a, 0.0), Threshold);
+        b = SoftThreshold(max(b, 0.0), Threshold);
+        c = SoftThreshold(max(c, 0.0), Threshold);
+        d = SoftThreshold(max(d, 0.0), Threshold);
+        e = SoftThreshold(max(e, 0.0), Threshold);
+        f = SoftThreshold(max(f, 0.0), Threshold);
+        g = SoftThreshold(max(g, 0.0), Threshold);
+        h = SoftThreshold(max(h, 0.0), Threshold);
+        i = SoftThreshold(max(i, 0.0), Threshold);
+        j = SoftThreshold(max(j, 0.0), Threshold);
+        k = SoftThreshold(max(k, 0.0), Threshold);
+        l = SoftThreshold(max(l, 0.0), Threshold);
+        m = SoftThreshold(max(m, 0.0), Threshold);
+
+        float3 g0 = (a + b + d + e) * 0.25;
+        float3 g1 = (b + c + e + f) * 0.25;
+        float3 g2 = (d + e + g + h) * 0.25;
+        float3 g3 = (e + f + h + i) * 0.25;
+        float3 g4 = (j + k + l + m) * 0.25;
+        float w0 = KarisWeight(g0) * 0.125;
+        float w1 = KarisWeight(g1) * 0.125;
+        float w2 = KarisWeight(g2) * 0.125;
+        float w3 = KarisWeight(g3) * 0.125;
+        float w4 = KarisWeight(g4) * 0.500;
+        return (g0 * w0 + g1 * w1 + g2 * w2 + g3 * w3 + g4 * w4) / max(w0 + w1 + w2 + w3 + w4, 1e-5);
+    }
+
+    float3 Sum = e * 0.125;
+    Sum += (a + c + g + i) * 0.03125;
+    Sum += (b + d + f + h) * 0.0625;
+    Sum += (j + k + l + m) * 0.125;
+    return Sum;
+}
 
 [numthreads(8, 8, 1)]
 void BloomExtractCS(uint3 DTid : SV_DispatchThreadID)
 {
     if (DTid.x >= PC.DstWidth || DTid.y >= PC.DstHeight) return;
 
-    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.DstWidth), float(PC.DstHeight));
-    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
-    float3 HDR = BindlessTextures[NonUniformResourceIndex(PC.SrcTexIdx)].SampleLevel(LinSamp, UV, 0).rgb;
-
-    float Luma = dot(HDR, float3(0.2126, 0.7152, 0.0722));
-    float SoftKnee = max(PC.Threshold * 0.5, 0.05);
-    float Contrib = smoothstep(PC.Threshold - SoftKnee, PC.Threshold + SoftKnee, Luma);
-    float3 Bright = HDR * Contrib;
-
-    BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(min(Bright, float3(12.0, 12.0, 12.0)), 1.0);
-}
-
-static const float GWeights[5] = { 0.227027, 0.1945946, 0.1216216, 0.054054, 0.016216 };
-
-float3 SeparableBlur(uint2 Pix, float2 Dir)
-{
-    float2 InvSize = 1.0 / max(float2(float(PC.DstWidth), float(PC.DstHeight)), float2(1.0, 1.0));
-    float2 UV = (float2(Pix) + 0.5) * InvSize;
-    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
     Texture2D SrcTex = BindlessTextures[NonUniformResourceIndex(PC.SrcTexIdx)];
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    uint SW = 1u, SH = 1u;
+    SrcTex.GetDimensions(SW, SH);
+    float2 SrcTexel = 1.0 / float2(float(SW), float(SH));
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.DstWidth), float(PC.DstHeight));
 
-    float3 Sum = SrcTex.SampleLevel(LinSamp, UV, 0).rgb * GWeights[0];
-    [unroll]
-    for (int i = 1; i < 5; ++i)
-    {
-        float2 Off = Dir * (float(i) * InvSize * 1.5);
-        Sum += SrcTex.SampleLevel(LinSamp, UV + Off, 0).rgb * GWeights[i];
-        Sum += SrcTex.SampleLevel(LinSamp, UV - Off, 0).rgb * GWeights[i];
-    }
-    return Sum;
+    float3 Bright = SampleDownsample13(SrcTex, LinSamp, UV, SrcTexel, true, PC.Threshold);
+    BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(max(Bright, 0.0), 1.0);
 }
 
 [numthreads(8, 8, 1)]
-void BloomBlurHCS(uint3 DTid : SV_DispatchThreadID)
+void BloomDownsampleCS(uint3 DTid : SV_DispatchThreadID)
 {
     if (DTid.x >= PC.DstWidth || DTid.y >= PC.DstHeight) return;
-    BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(SeparableBlur(DTid.xy, float2(1.0, 0.0)), 1.0);
+
+    Texture2D SrcTex = BindlessTextures[NonUniformResourceIndex(PC.SrcTexIdx)];
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    uint SW = 1u, SH = 1u;
+    SrcTex.GetDimensions(SW, SH);
+    float2 SrcTexel = 1.0 / float2(float(SW), float(SH));
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.DstWidth), float(PC.DstHeight));
+
+    float3 Down = SampleDownsample13(SrcTex, LinSamp, UV, SrcTexel, false, 0.0);
+    BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(max(Down, 0.0), 1.0);
 }
 
 [numthreads(8, 8, 1)]
-void BloomBlurVCS(uint3 DTid : SV_DispatchThreadID)
+void BloomUpsampleCS(uint3 DTid : SV_DispatchThreadID)
 {
     if (DTid.x >= PC.DstWidth || DTid.y >= PC.DstHeight) return;
-    BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(SeparableBlur(DTid.xy, float2(0.0, 1.0)), 1.0);
+
+    Texture2D LowTex  = BindlessTextures[NonUniformResourceIndex(PC.SrcTexIdx)];
+    Texture2D CurrTex = BindlessTextures[NonUniformResourceIndex(PC.PrevMipTexIdx)];
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+
+    uint LW = 1u, LH = 1u;
+    LowTex.GetDimensions(LW, LH);
+    float2 Texel = (1.0 / float2(float(LW), float(LH))) * max(PC.FilterRadius, 0.5);
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.DstWidth), float(PC.DstHeight));
+
+    // Circular 3x3 Tent filter (1,2,1; 2,4,2; 1,2,1) / 16
+    float3 a = LowTex.SampleLevel(LinSamp, UV + float2(-Texel.x,  Texel.y), 0).rgb;
+    float3 b = LowTex.SampleLevel(LinSamp, UV + float2( 0.0,      Texel.y), 0).rgb;
+    float3 c = LowTex.SampleLevel(LinSamp, UV + float2( Texel.x,  Texel.y), 0).rgb;
+    float3 d = LowTex.SampleLevel(LinSamp, UV + float2(-Texel.x,  0.0),     0).rgb;
+    float3 e = LowTex.SampleLevel(LinSamp, UV,                              0).rgb;
+    float3 f = LowTex.SampleLevel(LinSamp, UV + float2( Texel.x,  0.0),     0).rgb;
+    float3 g = LowTex.SampleLevel(LinSamp, UV + float2(-Texel.x, -Texel.y), 0).rgb;
+    float3 h = LowTex.SampleLevel(LinSamp, UV + float2( 0.0,     -Texel.y), 0).rgb;
+    float3 i = LowTex.SampleLevel(LinSamp, UV + float2( Texel.x, -Texel.y), 0).rgb;
+
+    float3 Up = (a + c + g + i) * (1.0 / 16.0)
+              + (b + d + f + h) * (2.0 / 16.0)
+              + e * (4.0 / 16.0);
+
+    float3 Curr = CurrTex.SampleLevel(LinSamp, UV, 0).rgb;
+    float3 Blended = lerp(Curr, Up, 0.58);
+    BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(max(Blended, 0.0), 1.0);
 }

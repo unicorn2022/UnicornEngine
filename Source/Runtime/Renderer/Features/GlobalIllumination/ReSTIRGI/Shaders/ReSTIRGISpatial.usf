@@ -136,6 +136,7 @@ bool CheckVisibility(
     in FReSTIRViewUniformGPU View,
     float3 StartPos,
     float3 EndPos,
+    float RayBias,
     Texture2D DepthTex,
     SamplerState NearSamp)
 {
@@ -144,13 +145,13 @@ bool CheckVisibility(
     {
         float3 Delta = EndPos - StartPos;
         float Dist = length(Delta);
-        if (Dist <= 0.6) return true;
+        if (Dist <= max(0.6, RayBias * 1.5)) return true;
 
         RayDesc Desc;
         Desc.Origin    = StartPos;
         Desc.Direction = Delta / Dist;
-        Desc.TMin      = 0.15;
-        Desc.TMax      = max(Dist - 0.4, 0.2);
+        Desc.TMin      = max(0.15, RayBias * 0.5);
+        Desc.TMax      = max(Dist - max(0.4, RayBias), 0.2);
 
         RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
         Q.TraceRayInline(BindlessTLAS, RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
@@ -261,7 +262,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             }
             else if (p_q_xi > 1e-5)
             {
-                if (!CheckVisibility(View, CurrPos + CurrNorm * 0.25, NR.SamplePos, DepthTex, NearSamp))
+                float RayBias = max(0.25, DN.x * 0.0005);
+                if (!CheckVisibility(View, CurrPos + CurrNorm * RayBias, NR.SamplePos, RayBias, DepthTex, NearSamp))
                 {
                     p_q_xi = 0.0;
                 }
@@ -310,7 +312,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     // Pairwise MIS weights already normalize across center + K neighbors: W = w_sum / p_hat
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
     OutR.M = uint(min(TotalM, 48.0));
-    OutR.W = (OutR.Valid != 0u && FinalPHat > 1e-5) ? min(WeightSum / FinalPHat, 8.0) : 0.0;
+    OutR.W = (OutR.Valid != 0u && FinalPHat > 1e-5) ? min(WeightSum / FinalPHat, 128.0) : 0.0;
     OutR.WeightSum = WeightSum;
     OutR.VisiblePos = CurrPos;
     StoreReservoir(DstBuf, PixelIdx, OutR);

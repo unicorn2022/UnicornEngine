@@ -267,7 +267,10 @@ void FRenderPipeline::RegisterBuiltinPasses()
     RegisterPassInstance("DLSSPass", &DLSSPass,
         { "NVIDIA_DLSS_SR_Evaluate" });
     RegisterPassInstance("ToneMappingPass", &ToneMapPass,
-        { "Bloom_Extract", "Bloom_BlurH", "Bloom_BlurV", "ToneMappingPass" });
+        { "Bloom_Extract",
+          "Bloom_Downsample_1", "Bloom_Downsample_2", "Bloom_Downsample_3", "Bloom_Downsample_4",
+          "Bloom_Upsample_3", "Bloom_Upsample_2", "Bloom_Upsample_1", "Bloom_Upsample_0",
+          "ToneMappingPass" });
 }
 
 void FRenderPipeline::RegisterBuiltinExecutors()
