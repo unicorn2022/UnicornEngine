@@ -269,11 +269,11 @@ FSequencerPanelResult SSequencerPanel::Draw(
             FormatTimeMMSS(BgmStatus->DurationSec, ADur, sizeof(ADur), true);
             ImGui::TextColored(
                 BgmStatus->bPlaying ? ImVec4(0.32f, 0.88f, 0.96f, 1.0f) : ImVec4(0.75f, 0.78f, 0.84f, 1.0f),
-                "| ♪ %s %s / %s", BgmStatus->TrackName.c_str(), ACur, ADur);
+                "| [BGM] %s %s / %s", BgmStatus->TrackName.c_str(), ACur, ADur);
         }
         else
         {
-            ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.36f, 1.0f), "| ♪ %s (解码中...)", BgmStatus->TrackName.c_str());
+            ImGui::TextColored(ImVec4(0.95f, 0.82f, 0.36f, 1.0f), "| [BGM] %s (解码中...)", BgmStatus->TrackName.c_str());
         }
     }
 
@@ -981,11 +981,18 @@ FSequencerPanelResult SSequencerPanel::Draw(
         }
     }
 
-    // Playhead vertical red line + triangle handle
+    // Playhead vertical red line + triangle handle (clamped strictly inside visible scroll child!)
     const float PlayheadX = TimeToX(Seq.CurrentTime);
+    const float PlayheadBottomY = std::min(
+        AreaOrigin.y + ContentH,
+        ImGui::GetWindowPos().y + ImGui::GetWindowHeight() - 2.0f);
+    DL->PushClipRect(
+        ImVec2(TimelineX - 8.0f, ImGui::GetWindowPos().y),
+        ImVec2(TimelineX + TimelineW + 8.0f, ImGui::GetWindowPos().y + ImGui::GetWindowHeight()),
+        true);
     DL->AddLine(
         ImVec2(PlayheadX, AreaOrigin.y),
-        ImVec2(PlayheadX, AreaOrigin.y + ContentH),
+        ImVec2(PlayheadX, PlayheadBottomY),
         IM_COL32(245, 76, 76, 240), 2.0f);
     ImVec2 HeadPts[3] = {
         ImVec2(PlayheadX - 6.0f, AreaOrigin.y + 1.0f),
@@ -993,6 +1000,7 @@ FSequencerPanelResult SSequencerPanel::Draw(
         ImVec2(PlayheadX, AreaOrigin.y + 11.0f)
     };
     DL->AddTriangleFilled(HeadPts[0], HeadPts[1], HeadPts[2], IM_COL32(245, 76, 76, 255));
+    DL->PopClipRect();
 
     // Reserve scroll height
     ImGui::SetCursorScreenPos(ImVec2(AreaOrigin.x, AreaOrigin.y + ContentH));
