@@ -35,3 +35,6 @@ Thumbs.db
 __pycache__/
 *.py[cod]
 tools/__pycache__/
+
+# Archives (large benchmark scenes hosted on netdisk)
+*.zip

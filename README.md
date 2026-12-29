@@ -42,6 +42,20 @@ git submodule update --init --recursive
 - **引擎级缓存**（`<Repo>/cache/`）：引擎公共 Shader SPIR-V 缓存（`cache/Shaders/`）与 PSO 缓存，跨场景共享。
 - **场景私有缓存**（`<SceneDir>/Cache/`）：该场景模型的 `.uasset` / LOD / Meshlet 展开缓存（`Cache/Assets/`）以及预留的自定义材质 Shader 缓存（`Cache/Shaders/`），已在场景库 `.gitignore` 中忽略。
 
+### 超大型场景（网盘 ZIP）一键解压与自动重打包
+`Bistro`、`SanMiguel`、`ZeroDay` 三个超大型场景及其 `.zip` 压缩包均已通过 `.gitignore` 忽略、托管于网盘：
+```bat
+# 将网盘下载的 Bistro.zip / SanMiguel.zip / ZeroDay.zip 放入 Content\Scenes\ 后一键解压
+UnpackLargeScenes.bat
+# 若压缩包在其他下载目录，可指定 --zip-dir
+UnpackLargeScenes.bat --zip-dir D:\Downloads
+
+# 修改任意三大场景后，自动检测改动并重新打包（排除 Cache/ 与 *.uasset，原子覆盖）
+PackLargeScenes.bat
+# 仅查看当前三大场景目录与 zip 同步状态（只读）
+python tools\manage_large_scenes.py status
+```
+
 ## 快速启动
 
 ### 编辑器模式（推荐）

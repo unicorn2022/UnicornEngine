@@ -45,3 +45,9 @@
 ## 硬性验证闭环门禁
 
 - 涉及 C++ / Shader / RHI / RDG / GI 改动时，提交前必须附带可复现自动化验收证据：编译通过 + CTest 全绿 + `tools/check_shader_contracts.py`（全量 `.usf/.ush/.slang`）0 违规 + 开启 `UNICORN_SYNC_VALIDATION=1` 下 `ValidationErrors == 0` + 对应专项定量指标验证（如显存峰值实测、MV 归零、压力测试），严禁“肉眼看着差不多”即标记完成。
+
+## 超大型场景（网盘 ZIP）管理与自动重打包规范（强制）
+
+- **托管与忽略策略**：`Bistro`、`SanMiguel`、`ZeroDay` 三个超大型测试场景目录及其压缩包（`Content/Scenes/<SceneName>.zip`）均通过网盘分发，已在主仓与 `Content/Scenes` 子模块的 `.gitignore` 中忽略（含 `*.zip`），**严禁纳入 Git 提交**。
+- **改动后必须自动重新打包**：只要对 `Content/Scenes/{Bistro,SanMiguel,ZeroDay}/` 下的任何场景文件（`.uscene`、灯光/相机/材质参数、模型或贴图资产等非 `Cache/` 内容）进行了修改，完成验证后**必须自动运行** `python tools/manage_large_scenes.py pack --scene <SceneName>`（或 `PackLargeScenes.bat`）检测改动并重新生成最新的 `Content/Scenes/<SceneName>.zip`（脚本默认自动排除 `Cache/` 与 `*.uasset` 并原子写入），并在交付说明中提醒用户将更新后的 `.zip` 同步上传至网盘。
+- **自动解压恢复**：新环境拉取仓库后，将网盘下载的 `.zip` 放入 `Content/Scenes/`（或通过 `--zip-dir <dir>` 指定下载目录），运行 `UnpackLargeScenes.bat`（或 `python tools/manage_large_scenes.py unpack`）自动解压恢复。
