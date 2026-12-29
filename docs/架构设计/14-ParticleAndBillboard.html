@@ -27,6 +27,7 @@
       <h2>1. 持久化 GPU Compute 粒子仿真与 <code>bNeverCull</code></h2>
       <p>如果每帧都在 CPU 上更新上万颗粒子的位置和湍流再 <code>memcpy</code> 到显存，总线带宽与缓存抖动开销巨大。<code>ParticleSim.usf</code> 直接在 GPU 持久化 SSBO 上每线程更新 1 颗粒子：执行速度积分、正弦/旋度湍流扰动（Turbulence）、寿命归零时在发射器范围内原地重生，全程 <b>零 CPU 回读、零 PCIe 传输</b>。</p>
       <p><b>为什么在 RDG 中必须标记 <code>bNeverCull = true</code>？</b>因为 <code>ParticleSim</code> 写入的是跨帧持久化缓冲，从单帧图形输出向回做 BFS 死 Pass 裁剪时，RDG 可能看不到直接的屏幕依赖并把它误判为“无用节点”而跳过仿真。</p>
+      <p><b>同源契约（M15）</b>：全部粒子与公告牌缓冲均已迁至 <code>SharedGpuTypes.h</code>（<code>FParticleGPU</code> 64B、<code>FParticleEmitterGPU</code> 64B、<code>FStandaloneBillboardGPU</code> 48B、<code>FParticleViewUniformGPU</code> 240B），0 裸字节偏移。</p>
 
       <div class="demo-box">
         <canvas id="partCanvas" width="840" height="230"></canvas>

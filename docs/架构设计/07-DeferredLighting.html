@@ -11,8 +11,8 @@
   <main class="main">
     <div class="hero">
       <h1>07 · DeferredLighting 延迟光照阶段（Standard / Clustered）</h1>
-      <p>读取 <code>GBufferA/B/C(HDR Emissive)</code> 与 <code>SceneDepth</code>，执行基于物理的 <b>Cook-Torrance GGX 微表面 BRDF</b>、<b>Split-Sum 近似 IBL</b>、多 <code>ShadingModelID</code> 分发及 CSM / 动态点光阴影，支持 <code>Standard</code> 与 <b><code>Clustered 16×9×24</code></b>（最多 1,024 盏动态点光源）。</p>
-      <div class="badges"><span class="badge blue">Cook-Torrance GGX</span><span class="badge">Clustered 16×9×24</span><span class="badge">Multi-ShadingModel</span><span class="badge warn">≤ 1024 动态点光源</span></div>
+      <p>读取 <code>GBufferA/B/C(HDR Emissive)</code> 与 <code>SceneDepth</code>，执行基于物理的 <b>Cook-Torrance GGX 微表面 BRDF</b>、<b>M16 Kulla-Conty / Turquin 多散射能量补偿</b>、<b>Split-Sum 近似 IBL</b>、多 <code>ShadingModelID</code> 分发及 CSM / 动态点光阴影，支持 <code>Standard</code> 与 <b><code>Clustered 16×9×24</code></b>（最多 1,024 盏动态点光源）。</p>
+      <div class="badges"><span class="badge blue">Cook-Torrance GGX</span><span class="badge">Kulla-Conty 多散射补偿</span><span class="badge">Clustered 16×9×24</span><span class="badge warn">≤ 1024 动态点光源</span></div>
     </div>
 
     <nav class="toc">
@@ -48,8 +48,16 @@
     </section>
 
     <section class="card prose" id="ibl">
-      <h2>2. Split-Sum IBL 与 Karis <code>EnvBRDFApprox</code> 多项式拟合</h2>
+      <h2>2. Split-Sum IBL、<code>EnvBRDFApprox</code> 与 M16 多散射能量补偿</h2>
       <p>对于环境光镜面反射，实时积分整个半球开销过高，Epic Games 提出了 Split-Sum 近似，将积分拆为“环境贴图预滤波”和“BRDF 2D LUT”。UnicornEngine 进一步采用 Brian Karis 的解析多项式拟合函数 <code>EnvBRDFApprox(F0, Roughness, NoV)</code>，<b>连 2D LUT 纹理查询都省掉</b>，只需几条 ALU 指令即可得到精确的 <code>F0·A + B</code> 积分权重；同时通过 <code>HorizonFade</code> 抑制非金属植被在掠射边缘的虚假白边。</p>
+      <div class="math-block">
+        <div class="math-title">M16 Kulla-Conty / Turquin 多散射微表面能量补偿</div>
+        经典单散射 Cook-Torrance GGX 在高粗糙度（Roughness → 1）时忽略了微表面之间的多次反弹，导致能量丢失、金属材质明显发暗。<br>
+        EnvSingle = EnvBRDFApprox(1.0, max(Roughness, 0.05), NdotV)<br>
+        E_ms      = clamp(EnvSingle.x, 0.05, 1.0)<br>
+        EnergyCompensation = 1.0 + F0 · (1.0 / E_ms - 1.0)<br>
+        Specular *= EnergyCompensation
+      </div>
     </section>
 
     <section class="card prose" id="shading">
@@ -107,9 +115,16 @@ float3 EvaluateDirectPBR(float3 N, float3 V, float3 L, float3 BaseColor, float M
     float D = DistributionGGX(max(dot(N, H), 0.0), max(Roughness, 0.05));
     float G = GeometrySmith(NdotV, NdotL, max(Roughness, 0.05));
     float3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
-    float3 Specular = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+    // Kulla-Conty / Turquin multi-scattering microfacet energy compensation (M16)
+    float3 EnvSingle = EnvBRDFApprox(float3(1.0, 1.0, 1.0), max(Roughness, 0.05), NdotV);
+    float Ems = clamp(EnvSingle.x, 0.05, 1.0);
+    float3 EnergyCompensation = 1.0 + F0 * (1.0 / Ems - 1.0);
+
+    float3 Specular = ((D * G * F) / max(4.0 * NdotV * NdotL, 1e-4)) * EnergyCompensation;
     float3 KD = (1.0 - F) * (1.0 - Metallic);
-    return (KD * BaseColor / PI + Specular) * LightRad * NdotL;
+    float3 Diffuse = KD * BaseColor / PI;
+
+    return (Diffuse + Specular) * LightRadiance * NdotL;
 }</pre>
       <div class="callout tip">
         <b>防止环境光双算（Energy Conservation）</b>：当 <code>LightingCompositePass</code> 开启且动态 GI（SSGI/DDGI/Hybrid/ReSTIR）激活时，管线传入 <code>bSuppressDiffuseIBL = true</code>，只保留 <code>EvaluateHemisphereSpecularIBL</code>，把漫反射间接光完全交给 GI 阶段输出。

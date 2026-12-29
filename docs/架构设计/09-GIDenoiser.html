@@ -11,8 +11,8 @@
   <main class="main">
     <div class="hero">
       <h1>09 · GIDenoiser 独立 GI 降噪阶段</h1>
-      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，专职把半分辨率低样本随机 GI 辐照度还原为干净稳定的漫反射间接光。支持右键热切换 <b>SVGF 时空方差引导小波</b>、<b>ReLAX 时域累积</b>、<b>联合双边滤波</b> 或 <b>NullRenderPass 直通</b>。</p>
-      <div class="badges"><span class="badge blue">SVGF (默认)</span><span class="badge">ReLAX (抗闪烁)</span><span class="badge">Bilateral (零拖影)</span><span class="badge warn">CpuVisible Uniform</span></div>
+      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，专职把半分辨率低样本随机 GI 辐照度还原为干净稳定的漫反射间接光。支持右键热切换 <b>SVGF</b>、<b>ReLAX</b>、<b>联合双边滤波</b>、<b>DLRR [Fallback Stub]</b> 或 <b>NullRenderPass 直通</b>。</p>
+      <div class="badges"><span class="badge blue">SVGF (默认)</span><span class="badge">ReLAX (抗闪烁)</span><span class="badge">Bilateral (零拖影)</span><span class="badge danger">DLRR [Fallback Stub]</span></div>
     </div>
 
     <nav class="toc">
@@ -78,6 +78,7 @@
           <tr><td><code>SVGFDenoiserPass</code></td><td>MV 重投影 + 3.5σ 方差裁剪 + 亮度矩</td><td>3 轮方差引导 À-Trous</td><td>通用默认，兼顾响应速度与收敛度</td></tr>
           <tr><td><code>ReLAXDenoiserPass</code></td><td>平滑 EMA（<code>Alpha=0.08</code>）</td><td>3 轮深度/法线 À-Trous</td><td>康奈尔箱等小面积 HDR 顶灯防闪烁</td></tr>
           <tr><td><code>BilateralDenoiserPass</code></td><td>无（零拖影）</td><td>2 轮 5×5 联合双边滤波</td><td>高速运动镜头 / 历史对比基准</td></tr>
+          <tr><td><code>DLRRDenoiserPass</code> <b>[Fallback Stub]</b></td><td>NGX 未链接</td><td><code>DLRRGuidePack.usf</code> 物理引导图打包 + 自动回退</td><td>仅 M17 脚手架：未链接真实 NGX SDK，运行期自动回退 <code>SVGF / ReLAX</code>（真接入见 M22-1）</td></tr>
           <tr><td><code>NullRenderPass</code></td><td>无</td><td>直通</td><td>直接调试查看 <code>SSGI / ReSTIR</code> 原始噪点</td></tr>
         </tbody>
       </table>
@@ -122,7 +123,8 @@ OutTex[DTid.xy] = (WeightSum &gt; 1e-5) ? (Sum / WeightSum) : CenterRad;</pre>
       <pre class="tree">Source/Runtime/Renderer/Features/Denoiser/
 ├── SVGF/       # SVGFDenoiserPass + SVGFTemporal.usf + SVGFAtrous.usf
 ├── ReLAX/      # ReLAXDenoiserPass + ReLAXTemporal.usf + ReLAXAtrous.usf
-└── Bilateral/  # BilateralDenoiserPass + BilateralDenoise.usf</pre>
+├── Bilateral/  # BilateralDenoiserPass + BilateralDenoise.usf
+└── DLRR/       # [Fallback Stub] DLRRDenoiserPass + DLRRGuidePack.usf (未链接 NGX，真实现见 M22-1)</pre>
     </section>
 
     <div class="page-nav"><a href="08-GlobalIllumination.html">← 08 GlobalIllumination</a><a href="10-LightingComposite.html">10 LightingComposite →</a></div>

@@ -67,14 +67,16 @@
       <pre class="code">#define UNICORN_READONLY_BINDLESS_BUFFERS  // 顶点阶段只读 SSBO，杜绝 Vulkan Validation 错误
 ...
 #ifdef TRANSMISSIVE_ASSET
-    uint ObjOff = PC.ObjectIndex * 128u;
-    float4 BaseColTrans = asfloat(ObjBuf.Load4(ObjOff + 64u));
-    float4 AttenColDist = asfloat(ObjBuf.Load4(ObjOff + 80u));
-    float4 Params       = asfloat(ObjBuf.Load4(ObjOff + 96u)); // x=Rough, y=IOR, z=Thickness, w=Metallic
-    uint4  TexIdx       = ObjBuf.Load4(ObjOff + 112u);         // x=Albedo, y=Thickness, z=Sampler
+    FTranslucentAssetGPU Obj = ObjBuf.Load&lt;FTranslucentAssetGPU&gt;(
+        PC.ObjectIndex * sizeof(FTranslucentAssetGPU));
+    float4 BaseColTrans = Obj.BaseColTrans;
+    float4 AttenColDist = Obj.AttenColDist;
+    float4 Params       = Obj.Params; // x=Rough, y=IOR, z=Thickness, w=Metallic
+    uint4  TexIdx       = uint4(Obj.TexIdx[0], Obj.TexIdx[1], Obj.TexIdx[2], Obj.TexIdx[3]);
     if (TexIdx.y != 0xFFFFu)
         Thickness *= BindlessTextures[NonUniformResourceIndex(TexIdx.y)].Sample(Samp, Input.UV).g;
 #endif</pre>
+      <p class="prose">M19-2 已剥离渲染器内残留的硬编码演示几何，全量透射材质与几何均由资产管线数据驱动。</p>
     </section>
 
     <section class="card" id="tree">

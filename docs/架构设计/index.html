@@ -12,13 +12,14 @@
   <main class="main">
     <div class="hero">
       <h1>UnicornEngine 模块交互式架构文档</h1>
-      <p>覆盖全部核心运行时模块与注册制 <b>13 阶段渲染特效图</b>（M1~M12 + 骨骼动画序列/状态机 + 独立窗口 PIE）。每章均先讲清 <b>底层技术原理与数学推导</b>，再结合 <b>真实 C++/HLSL 代码实现、内存布局与交互式 Canvas 演示</b> 深入剖析。</p>
+      <p>覆盖全部核心运行时模块、注册制 <b>13 阶段渲染特效图</b>以及剖析/导出/质量门禁体系（基于 <b>M1 ~ M19 已闭环基线</b>与 <code>d471186</code>）。每章均先讲清 <b>底层技术原理与数学推导</b>，再结合 <b>真实 C++/HLSL/Slang 代码实现、内存布局与交互式 Canvas 演示</b> 深入剖析；所有未实机验收模块均严格按 <code>AGENTS.md</code> 工程诚实度红线显式标注。</p>
       <div class="badges">
         <span class="badge blue">C++20</span>
         <span class="badge blue">Vulkan 1.3+ · RayQuery</span>
-        <span class="badge">三线程 GT/RT/RHI</span>
+        <span class="badge">真 VMA 显存别名</span>
+        <span class="badge">三线程双缓冲 Arena</span>
         <span class="badge">HLSL/DXC + Slang</span>
-        <span class="badge warn">13 阶段注册制特效图</span>
+        <span class="badge warn">51 Shaders · 0 违规</span>
         <span class="badge purple">左手 Z-Up · 1u = 1cm</span>
       </div>
     </div>
@@ -51,46 +52,58 @@
     </section>
 
     <section class="card">
-      <h2>核心运行时模块</h2>
+      <h2>核心运行时与工具链模块</h2>
       <div class="grid-2">
-        <a class="mini-card" href="01-Core.html"><h4>01 · Core 核心基础</h4><p>UE 左手 Z-Up 数学库、Reversed-Z 与 Halton(2,3) 抖动、<code>FNamePool</code>、<code>FTaskGraph</code> 线程池、中英本地化与路径分层。</p></a>
-        <a class="mini-card" href="02-RHI-VulkanRHI.html"><h4>02 · RHI &amp; VulkanRHI 1.3</h4><p>Dynamic Rendering、Sync2、Timeline Semaphore、Linear Arena 零堆分配命令流、Set 0 5-Binding Bindless（含 <code>BindlessTLAS</code>）与模块化拆分。</p></a>
-        <a class="mini-card" href="03-RenderCore.html"><h4>03 · RenderCore 三线程与 RDG</h4><p>GT/RT/RHI 背压模型、<code>FRDGBuilder</code> RAW/WAW/WAR 与 UAV 同步、Barrier 合批、<code>FRDGBlackboard</code>、<code>SharedGpuTypes.h</code> 与跨平台 DXC/Slang 编译。</p></a>
-        <a class="mini-card" href="04-AssetCore.html"><h4>04 · AssetCore 资产与 Meshlet</h4><p>10 阶段异步多线程导入、<code>FParallelObjImporter</code>、Assimp v5.4.3 扩展材质与骨骼解析、meshoptimizer LOD/Meshlet、<code>.uasset v8</code> 与 BLAS/TLAS。</p></a>
+        <a class="mini-card" href="01-Core.html"><h4>01 · Core 核心基础</h4><p>UE 左手 Z-Up 数学库、Reversed-Z 与 Halton(2,3) 抖动、<code>FTaskGraph</code>、<code>FThreadTimelineProfiler</code> 四泳道剖析器与打包路径探测。</p></a>
+        <a class="mini-card" href="02-RHI-VulkanRHI.html"><h4>02 · RHI &amp; VulkanRHI 1.3</h4><p>Dynamic Rendering、Sync2、Timeline Semaphore、Linear Arena、真 VMA 显存别名、硬件校准时间戳与 <code>WebGPURHI</code> [Stub] 现状。</p></a>
+        <a class="mini-card" href="03-RenderCore.html"><h4>03 · RenderCore 三线程与 RDG</h4><p>双缓冲 256KB Arena + FenceRing、Kahn 拓扑排序、Subresource 屏障、TTL 回收、<code>SharedGpuTypes.h</code>（40+ 契约）与 DXC/Slang 离线预编译。</p></a>
+        <a class="mini-card" href="04-AssetCore.html"><h4>04 · AssetCore 资产与 Meshlet</h4><p>10 阶段异步导入、<code>FParallelObjImporter</code>、原生 DDS（BC1~BC5）解码、<code>.uasset v9</code>、64B 材质、<code>EmissiveTriangleBuffer</code> 与分节点骨骼加载。</p></a>
+        <a class="mini-card" href="17-Export-Profiler-QA.html"><h4>17 · 三线程剖析 · 跨平台导出 · 质量门禁</h4><p><code>VK_KHR/EXT_calibrated_timestamps</code>、Windows <code>.exe</code> 独立发布包、Android/Web 诚实状态矩阵、<code>check_shader_contracts.py</code> 与视觉回归套件。</p></a>
       </div>
     </section>
 
     <section class="card">
-      <h2>架构演进里程碑总览（M7 ~ M12 + 动画 / PIE）</h2>
+      <h2>架构演进里程碑总览（M1 ~ M19 已闭环基线）</h2>
       <table>
-        <thead><tr><th>阶段</th><th>核心能力</th><th>对应章节</th><th>关键工程门禁</th></tr></thead>
+        <thead><tr><th>阶段</th><th>状态</th><th>核心能力</th><th>对应章节</th><th>关键工程门禁</th></tr></thead>
         <tbody>
-          <tr><td><b>M7</b></td><td>独立协调线程 + <code>FTaskGraph</code> 10 阶段并行异步导入 + <code>SSceneImportModal</code> 进度与取消 + 分帧 GPU 上传</td><td><a href="04-AssetCore.html">04</a> · <a href="16-PostProcess-Engine-Editor.html">16</a></td><td>导入大场景窗口全程响应，取消后原场景无损</td></tr>
-          <tr><td><b>M8</b></td><td>RDG UAV-to-UAV 同步、<code>FRDGBufferHandle</code> 与 WAR 追踪、Barrier 合批、三线程快照隔离、粒子只读 SSBO</td><td><a href="02-RHI-VulkanRHI.html">02</a> · <a href="03-RenderCore.html">03</a> · <a href="14-ParticleAndBillboard.html">14</a></td><td><code>UNICORN_SYNC_VALIDATION=1</code> 零报错</td></tr>
-          <tr><td><b>M9</b></td><td>Halton(2,3) 相机抖动、全场景无抖动 MotionVector、独立第 12 阶段 <code>TemporalAA</code> + RCAS、SSIM/PSNR 视觉回归脚本</td><td><a href="05-Visibility.html">05</a> · <a href="16-PostProcess-Engine-Editor.html#taa">16</a></td><td><code>run_regression.bat</code> 5/5 PASS</td></tr>
-          <tr><td><b>M10</b></td><td><code>FRDGBlackboard</code> + 注册制 <code>FRenderPipeline</code>、实时编译 RDG DAG 视图、Linear Arena 命令流、VulkanRHI 8 文件拆分与 <code>VkPipelineCache</code></td><td><a href="02-RHI-VulkanRHI.html">02</a> · <a href="03-RenderCore.html">03</a> · <a href="16-PostProcess-Engine-Editor.html">16</a></td><td>10,000 Draw 稳态零逐条堆分配</td></tr>
-          <tr><td><b>M11</b></td><td>Assimp v5.4.3 骨骼/动画、<code>KHR_materials_transmission/volume/clearcoat</code>、多 ShadingModel、Bindless 贴花、GPU Instancing 植被</td><td><a href="04-AssetCore.html">04</a> · <a href="11-DeferredDecal.html">11</a> · <a href="13-Translucency.html">13</a> · <a href="15-SkeletalSkinning-Vegetation.html">15</a></td><td>拖入 <code>Fox</code> / <code>DragonAttenuation</code> 即用</td></tr>
-          <tr><td><b>M12</b></td><td><code>SharedGpuTypes.h</code> 同源契约、跨平台/线程安全 <code>ShaderCompiler</code>、<code>VK_KHR_ray_query</code> 真实光追 DDGI + <code>32×16×32</code> 体素回退、动态点光阴影图集与 8-tap Vogel Disk</td><td><a href="03-RenderCore.html">03</a> · <a href="06-Shadows.html">06</a> · <a href="08-GlobalIllumination.html">08</a></td><td>Sponza <code>TLAS=YES</code>，<code>ValErr=0</code>，<code>SSIM=1.0</code></td></tr>
-          <tr><td><b>动画 / PIE</b></td><td><code>FSkeletonLocalPose</code> + Slerp Cross-Fade、Sequencer 骨骼动画轨道、可视化 <code>SAnimStateMachinePanel</code>、独立子进程 <code>UnicornGame --pie</code></td><td><a href="15-SkeletalSkinning-Vegetation.html">15</a> · <a href="16-PostProcess-Engine-Editor.html">16</a></td><td><code>Fox.uscene</code> 序列/状态机/PIE 秒开</td></tr>
+          <tr><td><b>M1 ~ M6</b></td><td>✅</td><td>Core / Vulkan 1.3 / RDG / 2×2 管线 / CSM / SSGI+DDGI+Hybrid / 贴花 / 大气云 / 半透明 / 粒子 / 骨骼 / 植被</td><td><a href="01-Core.html">01</a>~<a href="16-PostProcess-Engine-Editor.html">16</a></td><td>13/13 阶段注册制管线跑通</td></tr>
+          <tr><td><b>M7 ~ M12</b></td><td>✅</td><td>10 阶段异步导入、RDG UAV/WAR 同步、Halton TAA+RCAS、Blackboard/LiveDAG、Assimp 扩展材质、<code>RayQuery</code> DDGI + <code>SharedGpuTypes.h</code></td><td><a href="02-RHI-VulkanRHI.html">02</a>~<a href="08-GlobalIllumination.html">08</a></td><td><code>UNICORN_SYNC_VALIDATION=1</code> 零报错</td></tr>
+          <tr><td><b>M13 ~ M14</b></td><td>✅</td><td><code>SkyAndCloud</code> 地平线空气透视雾断层修复、<code>DDGICommon.ush</code> 统一 <code>1/π</code>、ReSTIR GI <code>VK_KHR_ray_query</code> 与 Pairwise MIS、图像健康度门禁</td><td><a href="08-GlobalIllumination.html">08</a> · <a href="12-SkyAndCloud.html">12</a> · <a href="17-Export-Profiler-QA.html">17</a></td><td>NaN/Inf 哨兵与 <code>seam_1px/2px</code> 全绿</td></tr>
+          <tr><td><b>M15</b></td><td>✅</td><td>三线程时间轴剖析 UI、零阻塞 GPU Cluster 剔除统计、Kahn 拓扑排序、Subresource 屏障、TTL 池回收、全仓裸偏移清剿</td><td><a href="01-Core.html">01</a> · <a href="03-RenderCore.html">03</a> · <a href="05-Visibility.html">05</a> · <a href="17-Export-Profiler-QA.html">17</a></td><td><code>check_shader_contracts.py</code> 0 违规</td></tr>
+          <tr><td><b>M16</b></td><td>✅</td><td><code>FRenderThread</code> 双缓冲 256KB Linear Arena + <code>FenceRing</code>、64B <code>FGPUMaterialData</code> 法线贴图、多散射 BRDF 补偿、<code>ToneMappingACES.slang</code></td><td><a href="03-RenderCore.html">03</a> · <a href="05-Visibility.html">05</a> · <a href="07-DeferredLighting.html">07</a> · <a href="16-PostProcess-Engine-Editor.html">16</a></td><td>Slang 一等着色器 + 法线映射实测通过</td></tr>
+          <tr><td><b>M17</b></td><td>🚧 Fallback Stub</td><td><code>DLSS-SR / DLRR</code> 双分辨率解耦与 <code>DLRRGuidePack.usf</code> 脚手架；<b>未链接真实 NGX SDK，运行期自动回退 TAA/SVGF</b>（见 M22-1）</td><td><a href="09-GIDenoiser.html">09</a> · <a href="16-PostProcess-Engine-Editor.html#taa">16</a></td><td><code>[Fallback Stub]</code> 显式降级无崩溃</td></tr>
+          <tr><td><b>M18</b></td><td>🚧 仅 Windows 闭环</td><td><code>Source/Export/</code>、<code>GameManifest.json</code>、离线 <code>Shaders/Compiled/*.spv</code>；<b>仅 Windows <code>.exe</code> 已验收</b>，Android/Web/WebGPURHI 待 M22</td><td><a href="02-RHI-VulkanRHI.html">02</a> · <a href="17-Export-Profiler-QA.html">17</a></td><td>脱离源码与 Vulkan SDK 独立运行</td></tr>
+          <tr><td><b>M19</b></td><td>✅</td><td>工程诚实度纠偏、51 个 <code>.usf/.ush/.slang</code> 全量契约清零、真 <code>vmaCreateAliasingImage2</code> 显存别名、去伪并接入硬件校准时间戳</td><td><a href="02-RHI-VulkanRHI.html">02</a> · <a href="03-RenderCore.html">03</a> · <a href="17-Export-Profiler-QA.html">17</a></td><td><code>allocationBytes</code> <b>775.86 → 750.06 MB</b>；CTest 4/4、回归 10/10</td></tr>
+          <tr><td><b>ReSTIR / Bloom / 默认场景</b></td><td>✅</td><td><code>EmissiveTriangleBuffer</code> 功率加权 NEE+MIS、5 级 Karis Bloom、DDS (BC1~BC5)、分节点骨骼加载与默认 <code>LuoTianyiDate.uscene</code></td><td><a href="04-AssetCore.html">04</a> · <a href="08-GlobalIllumination.html">08</a> · <a href="15-SkeletalSkinning-Vegetation.html">15</a> · <a href="16-PostProcess-Engine-Editor.html">16</a></td><td>康奈尔盒与 Bistro 多光源收口</td></tr>
         </tbody>
       </table>
+      <div class="callout warn">
+        <b>后续整改路线（M20 ~ M22，尚未纳入本基线已落地声明）：</b>
+        <b>M20</b>（Staging Ring 替代录制期 <code>memcpy</code>、消灭运行期 <code>ImmediateSubmit</code>、Graph 不可变快照、Per-Instance 蒙皮 RDG 与 <code>FrameBegin/End</code> GPU 跨度）→
+        <b>M21</b>（急停 MV 归零、动态 TLAS/自发光表、解析式 VisBuffer 偏导、Alpha-Masked 光追、ReSTIR 对称 MIS / DDGI UV / Fresnel 守恒）→
+        <b>M22</b>（四项路线 A 真实现：NGX DLSS/DLRR、Android NDK <code>.apk</code>、原生 <code>wgpu*</code> WebGPURHI、Emscripten WASM Web 导出）。
+      </div>
     </section>
 
     <section class="card">
       <h2>渲染目录规范：先特效、后 Cpp / Shaders</h2>
       <pre class="tree">Source/
 ├── Runtime/
-│   ├── Core/                  # 基础类型、数学(Z-Up/Reversed-Z)、FNamePool、FTaskGraph、本地化、Paths
-│   ├── RHI/                   # 后端无关 RHI 接口、Linear Arena 命令流、FRHIAccelerationStructure
-│   ├── VulkanRHI/             # 拆分 8 个模块：Device/Swapchain/Bindless/Resources/Pipelines/CommandRecorder/RayTracing
-│   ├── RenderCore/            # RenderGraph(Blackboard/LiveDAG) / RenderingThread / ShaderSystem / SharedGpuTypes.h
-│   ├── AssetCore/             # AssetTypes(.uasset v8) / Importers(Assimp+ParallelObj) / MeshProcessing
+│   ├── Core/                  # 基础类型、数学(Z-Up/Reversed-Z)、FTaskGraph、ThreadTimelineProfiler、Paths
+│   ├── RHI/                   # 后端无关 RHI 接口、Linear Arena 命令流、FRHIMemoryHeap、FRHIAccelerationStructure
+│   ├── VulkanRHI/             # 模块化拆分：Loader/Device/Swapchain/Bindless/Resources/Pipelines/CommandRecorder/RayTracing
+│   ├── WebGPURHI/             # [Stub / 能力声明占位，未接入真实 wgpu* API，真实现见 M22-3]
+│   ├── RenderCore/            # RenderGraph(Kahn/Subresource/Alias/Blackboard) / RenderingThread(双缓冲Arena) / ShaderSystem / SharedGpuTypes.h
+│   ├── AssetCore/             # AssetTypes(.uasset v9) / Importers(Assimp+ParallelObj+DDS) / MeshProcessing
 │   ├── Renderer/
-│   │   ├── Common/            # FGPUScene(BLAS/TLAS/Voxel) / Scene.h / BRDF.ush / Shadows.ush / Common.ush
+│   │   ├── Common/            # FGPUScene(BLAS/TLAS/Voxel/EmissiveCDF) / Scene.h / BRDF.ush / Shadows.ush / Common.ush
 │   │   └── Features/          # 每个特性独立目录：Cpp/{Public,Private} + Shaders/
 │   └── Engine/                # Core / World(AnimationSequence+AnimStateMachine) / Pipeline / Samples
-├── Editor/UnicornEditor/      # ImGui Docking、Gizmo、Sequencer、AnimStateMachinePanel、Live RDG DAG、ImportModal
-└── Programs/                  # UnicornGame (支持 --pie / --dump-frame) 与 UnicornEditorApp 启动入口</pre>
+├── Export/                    # 跨平台导出：Common / Windows(✅已验收) / Android([模板]) / Web([静态预览页])
+├── Editor/UnicornEditor/      # ImGui Docking、Gizmo、Sequencer、AnimStateMachinePanel、Live RDG DAG、剖析面板与导出弹窗
+└── Programs/                  # UnicornGame (支持 --pie / --dump-frame / --export-platform) 与 UnicornEditorApp
+Tests/ &amp; tools/                # CoreTests / RDGTests / AssetTests / EngineTests / check_shader_contracts.py / verify_regression.py</pre>
     </section>
   </main>
 </div>
@@ -107,14 +120,14 @@
     { id: "decal",name: "延迟贴花", sub: "OBB Decal", x: 214, y: 162, ww: 84, hh: 46, col: "#9e4286", opt: true, href: "11-DeferredDecal.html" },
     { id: "shd",  name: "阴影",     sub: "CSM+DynPt", x: 214, y: 52,  ww: 84, hh: 46, col: "#8a682a", opt: true, href: "06-Shadows.html" },
     { id: "lit",  name: "延迟光照", sub: "Std/Cluster", x: 314, y: 82, ww: 88, hh: 46, col: "#a85c30", opt: false, href: "07-DeferredLighting.html" },
-    { id: "gi",   name: "全局光照", sub: "RT DDGI/SSGI", x: 314, y: 196, ww: 92, hh: 46, col: "#2c9280", opt: true, href: "08-GlobalIllumination.html" },
-    { id: "den",  name: "GI 降噪",  sub: "SVGF/ReLAX", x: 422, y: 196, ww: 88, hh: 46, col: "#4098a8", opt: true, href: "09-GIDenoiser.html" },
+    { id: "gi",   name: "全局光照", sub: "ReSTIR/DDGI/SSGI", x: 314, y: 196, ww: 92, hh: 46, col: "#2c9280", opt: true, href: "08-GlobalIllumination.html" },
+    { id: "den",  name: "GI 降噪",  sub: "SVGF/ReLAX/DLRR*", x: 422, y: 196, ww: 88, hh: 46, col: "#4098a8", opt: true, href: "09-GIDenoiser.html" },
     { id: "comp", name: "光照合成", sub: "Composite", x: 526, y: 126, ww: 84, hh: 46, col: "#488658", opt: true, href: "10-LightingComposite.html" },
     { id: "sky",  name: "大气体积云", sub: "Rayleigh/FBM", x: 626, y: 46, ww: 90, hh: 46, col: "#3a80c6", opt: true, href: "12-SkyAndCloud.html" },
     { id: "tran", name: "半透明",   sub: "Beer-Lambert", x: 626, y: 126, ww: 90, hh: 46, col: "#34a8b2", opt: true, href: "13-Translucency.html" },
     { id: "part", name: "粒子公告牌", sub: "GPU Particle", x: 626, y: 206, ww: 90, hh: 46, col: "#c07634", opt: true, href: "14-ParticleAndBillboard.html" },
-    { id: "taa",  name: "TemporalAA", sub: "TAA + RCAS", x: 736, y: 126, ww: 92, hh: 46, col: "#3b82f6", opt: true, href: "16-PostProcess-Engine-Editor.html#taa" },
-    { id: "pp",   name: "后处理链", sub: "Bloom + ACES", x: 848, y: 126, ww: 96, hh: 46, col: "#764a9e", opt: true, href: "16-PostProcess-Engine-Editor.html" }
+    { id: "taa",  name: "TemporalAA", sub: "TAA/DLSS*+RCAS", x: 736, y: 126, ww: 92, hh: 46, col: "#3b82f6", opt: true, href: "16-PostProcess-Engine-Editor.html#taa" },
+    { id: "pp",   name: "后处理链", sub: "5-Lv Bloom+Slang", x: 848, y: 126, ww: 96, hh: 46, col: "#764a9e", opt: true, href: "16-PostProcess-Engine-Editor.html" }
   ];
   const map = Object.fromEntries(nodes.map(n => [n.id, n]));
   const edges = [

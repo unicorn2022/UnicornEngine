@@ -66,7 +66,7 @@
 
     <section class="card prose" id="dual">
       <h2>3. 双模式驱动：Sequencer 骨骼轨道 + 状态机（<code>Fox.uscene</code>）</h2>
-      <p>无论上层是时间轴过场动画还是游戏逻辑驱动，底层 <code>FSkeletalSkinningPass</code> <b>完全不感知差异</b>——它们都只输出一组 <code>(ClipA, TimeA, ClipB, TimeB, BlendAlpha)</code> 喂给同一个 <code>EvaluateBlendedPose</code>：</p>
+      <p><b>双模式驱动与分节点资产加载</b>：无论上层是时间轴过场动画还是游戏逻辑驱动，底层 <code>FSkeletalSkinningPass</code> 都只消费 <code>(ClipA, TimeA, ClipB, TimeB, BlendAlpha)</code>。最新基线已支持 <code>.uscene</code> <b>分节点骨骼资产加载</b>（默认启动场景 <b><code>LuoTianyiDate.uscene</code></b>），且 <b>M19-2</b> 已彻底清除渲染器中残留的纯白方块挥手人等硬编码占位几何：</p>
       <ul>
         <li><b>Sequencer 骨骼轨道（<code>FSkeletalAnimTrack</code>）</b>：支持在同一轨道放置多个片段条 <code>FSkeletalAnimSection</code>（拖拽移动/缩放），当两个片段时间区间发生重叠时，自动按 <b>SmoothStep</b>（<code>t²(3 - 2t)</code>）计算交叉淡入淡出权重。</li>
         <li><b>动画状态机（<code>FAnimStateMachine</code>）</b>：由状态节点（<code>Survey / Walk / Run</code>）、参数（如 <code>Speed</code>）与带过渡时长的条件连线组成。在 <code>Fox.uscene</code>（24 根骨骼）中：<code>Speed &gt; 40 → Walk (0.35s)</code>，<code>Speed &gt; 200 → Run (0.30s)</code>。</li>
@@ -100,26 +100,29 @@ enum class ESkeletalAnimMode : uint8 { SingleClip = 0, Sequencer = 1, StateMachi
     <section class="card prose" id="code">
       <h2>5. 源码逐行剖析：<code>ComputeSkinning.usf</code> 紧凑打包</h2>
       <div class="code-caption">Source/Runtime/Renderer/Features/SkeletalSkinning/Shaders/ComputeSkinning.usf</div>
-      <pre class="code">// 输入 RestVB stride = 64B（利用 Pos4.w 和 Norm4.w 零浪费打包 UV！）
-uint RestOff = LocalVertIdx * 64u;
-float4 Pos4  = asfloat(RestVB.Load4(RestOff + 0u));
-float4 Norm4 = asfloat(RestVB.Load4(RestOff + 16u));
+      <pre class="code">// 输入 RestVB 使用 SharedGpuTypes.h FSkinRestVertexGPU (64B，利用 Pos.w/Norm.w 紧凑打包 UV)
+FSkinRestVertexGPU RestV = RestVB.Load&lt;FSkinRestVertexGPU&gt;(LocalVertIdx * sizeof(FSkinRestVertexGPU));
+float4 Pos4  = RestV.Pos;
+float4 Norm4 = RestV.Norm;
 float2 UV    = float2(Pos4.w, Norm4.w);
-uint4  BIdx  = RestVB.Load4(RestOff + 32u);
-float4 BWgt  = asfloat(RestVB.Load4(RestOff + 48u));
+uint4  BIdx  = uint4(RestV.BIdx[0], RestV.BIdx[1], RestV.BIdx[2], RestV.BIdx[3]);
+float4 BWgt  = RestV.BWgt;
 
 float3 SkPos = 0.0, SkNorm = 0.0;
 [unroll] for (int i = 0; i &lt; 4; ++i) {
     float W = BWgt[i];
     if (W &gt; 1e-4) {
-        float4x4 M = LoadMat4(Bones, BoneBaseOff + BIdx[i] * 64u);
+        float4x4 M = UnpackMat4(Bones.Load&lt;FShaderMat4&gt;((BoneBaseIdx + BIdx[i]) * sizeof(FShaderMat4)));
         SkPos  += mul(M, float4(Pos4.xyz, 1.0)).xyz * W;
         SkNorm += mul((float3x3)M, Norm4.xyz) * W;
     }
 }
-// 输出 SkinnedVB stride = 32B，直接供 SkeletalGBuffer 与 CSMDepth 双重复用！
-SkinnedVB.Store4(OutOff + 0u,  asuint(float4(SkPos, SkNorm.x)));
-SkinnedVB.Store4(OutOff + 16u, asuint(float4(SkNorm.yz, UV.x, UV.y)));</pre>
+// 输出 FSkinnedOutVertexGPU (32B)，直接供 SkeletalGBuffer 与 CSMDepth 双重复用！
+FSkinnedOutVertexGPU OutV;
+OutV.PosX = SkPos.x; OutV.PosY = SkPos.y; OutV.PosZ = SkPos.z;
+OutV.NormX = SkNorm.x; OutV.NormY = SkNorm.y; OutV.NormZ = SkNorm.z;
+OutV.U = UV.x; OutV.V = UV.y;
+SkinnedVB.Store&lt;FSkinnedOutVertexGPU&gt;(GlobalIdx * sizeof(FSkinnedOutVertexGPU), OutV);</pre>
     </section>
 
     <section class="card" id="tree">

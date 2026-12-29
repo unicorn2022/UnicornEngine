@@ -11,8 +11,8 @@
   <main class="main">
     <div class="hero">
       <h1>01 · Core 核心基础模块</h1>
-      <p>整个引擎的数学地基与并发骨架：统一采用与 Unreal Engine 对齐的 <b>左手 Z-Up（1u = 1cm）</b> 坐标系、<b>无限远 Reversed-Z</b> 浮点深度、<b>Halton(2,3)</b> 拟随机亚像素抖动、<code>FNamePool</code> 驻留池、<code>FTaskGraph</code> 工作线程池、路径分层与双语本地化系统。</p>
-      <div class="badges"><span class="badge blue">Source/Runtime/Core/</span><span class="badge">左手 Z-Up</span><span class="badge">1u = 1cm</span><span class="badge purple">Reversed-Z</span><span class="badge warn">FTaskGraph</span></div>
+      <p>整个引擎的数学地基与并发骨架：统一采用与 Unreal Engine 对齐的 <b>左手 Z-Up（1u = 1cm）</b> 坐标系、<b>无限远 Reversed-Z</b> 浮点深度、<b>Halton(2,3)</b> 拟随机亚像素抖动、<code>FTaskGraph</code> 工作线程池、<b><code>FThreadTimelineProfiler</code> 四泳道剖析器</b>、路径分层（支持独立打包根目录自探测）与双语本地化系统。</p>
+      <div class="badges"><span class="badge blue">Source/Runtime/Core/</span><span class="badge">左手 Z-Up</span><span class="badge">Reversed-Z</span><span class="badge warn">FTaskGraph</span><span class="badge purple">ThreadTimelineProfiler</span></div>
     </div>
 
     <nav class="toc">
@@ -21,7 +21,7 @@
       <a href="#reversed-z">2. Reversed-Z 浮点深度精度</a>
       <a href="#halton">3. Halton(2,3) 亚像素抖动</a>
       <a href="#taskgraph">4. FTaskGraph 与死锁规避</a>
-      <a href="#infra">5. FName / 路径分层 / 本地化</a>
+      <a href="#infra">5. 剖析器 / 路径分层 / 本地化</a>
       <a href="#tree">6. 目录结构</a>
     </nav>
 
@@ -191,12 +191,18 @@ private:
     </section>
 
     <section class="card prose" id="infra">
-      <h2>5. FNamePool、路径分层与双语本地化基础设施</h2>
+      <h2>5. FThreadTimelineProfiler、打包路径分层与双语本地化</h2>
+      <p>M15 新增轻量级、线程安全的四泳道时间轴剖析器 <code>FThreadTimelineProfiler</code>，并在 M19-4 补齐 QPC 硬件时钟转换与校准状态标志：</p>
+      <ul>
+        <li><b>四泳道与 12 类子阶段着色</b>：固定维护 <code>GameThread</code>、<code>RenderThread</code>、<code>RHIThread</code>、<code>GPUQueue</code> 四条泳道与 12 种 <code>ESpanCategory</code>（逻辑、场景同步、EditorUI、剔除、RDG 编译、命令录制/回放、资源传输、Draw/Compute、光照/GI、后处理、提交呈现、同步等待）。</li>
+        <li><b>256 帧环形缓冲</b>：每帧最多记录 <code>MaxSpansPerFrame = 64</code> 个 <code>FThreadSpanEvent</code>，支持挂载 <code>Transfer / Draw / RDG</code> 载荷统计（如拷贝字节数、剔除 Pass 数、DrawCall 与三角形数），零动态容器扩容。</li>
+        <li><b>时钟校准诚实标记</b>：提供 <code>QpcToUs(QpcTicks)</code> 与 <code>SetGpuLaneCalibrated(bool)</code>，汇总计算 <code>FPipelineSummaryMetrics</code>（各泳道均值、串行总和、实际帧跨度、并行时间隐藏率与瓶颈泳道）。</li>
+      </ul>
       <table>
         <thead><tr><th>子系统</th><th>核心符号</th><th>原理与设计收益</th></tr></thead>
         <tbody>
-          <tr><td>名称驻留池 <code>NameTypes.h</code></td><td><code>FName</code>、<code>FNamePool</code></td><td>全局哈希驻留池将字符串映射为唯一整数索引。RDG Pass 名称、<code>Blackboard</code> 引脚名与材质槽比对从 <code>O(N)</code> 字节比较退化为 <code>O(1)</code> 整数相等判断。</td></tr>
-          <tr><td>路径分层 <code>Paths.h</code></td><td><code>ShaderCacheDir()</code><br><code>PipelineCacheDir()</code><br><code>SceneAssetCacheDir()</code></td><td>公共缓存（<code>cache/Shaders/*.ushader</code>、<code>cache/Pipelines/VulkanPipelineCache.bin</code>）与场景私有缓存（<code>Content/Scenes/&lt;Scene&gt;/Cache/Assets/*.uasset</code>）彻底解耦，确保 <code>UnicornEngineScene</code> 仓库永远不会误提交大体积二进制缓存。</td></tr>
+          <tr><td>时间轴剖析 <code>ThreadTimelineProfiler.h</code></td><td><code>FThreadTimelineProfiler</code><br><code>UNICORN_TIMELINE_SCOPE</code></td><td>四泳道 256 帧环形缓冲，支持 <code>QpcToUs</code> 硬件时钟转换与 <code>bGpuLaneCalibrated</code> 诚实状态标记。</td></tr>
+          <tr><td>路径分层与打包探测 <code>Paths.h</code></td><td><code>IsPackagedBuild()</code><br><code>PrecompiledShadersDir()</code><br><code>SceneAssetCacheDir()</code></td><td>启动时自动检测可执行文件旁是否存在 <code>GameManifest.json</code> 以切换为独立发布根目录；公共缓存（<code>cache/Shaders</code>、<code>cache/Pipelines</code>）、离线预编译着色器（<code>Shaders/Compiled</code>）与场景私有缓存（<code>Content/Scenes/&lt;Scene&gt;/Cache/{Assets,Shaders}</code>）严格解耦。</td></tr>
           <tr><td>日志与断言 <code>LogMacros.h</code></td><td><code>UNICORN_LOG</code>、<code>checkf</code></td><td>携带毫秒时间戳、线程名（<code>GameThread/RenderThread/RHIThread</code>）与日志分类，并发排障与断言现场一目了然。</td></tr>
           <tr><td>双语本地化 <code>LocalizationManager.h</code></td><td><code>LOCTEXT(Key, Default)</code></td><td>启动时加载 <code>Content/Engine/Localization/zh-CN.json</code> 与 <code>en-US.json</code>（120+ 词条），编辑器顶栏可实时热切换中英文而无需重启。</td></tr>
         </tbody>
@@ -212,12 +218,13 @@ private:
 │   ├── Logging/LogMacros.h                # UNICORN_LOG / DEFINE_LOG_CATEGORY / checkf
 │   ├── Localization/LocalizationManager.h # LOCTEXT / FText / zh-CN &amp; en-US 热切换加载
 │   ├── Math/UnicornMath.h                 # FVector / FQuat / FMatrix / LookAtLH / PerspectiveReversedZ
-│   ├── Misc/Paths.h                       # 引擎目录、ShaderCache、PipelineCache、SceneAssetCache
-│   └── UObject/NameTypes.h                # FName / FNamePool 字符串驻留
+│   ├── Misc/Paths.h                       # 独立打包根目录探测、ShaderCache、PrecompiledShaders、SceneAssetCache
+│   └── Profiling/ThreadTimelineProfiler.h # 四泳道 256 帧环形缓冲、12 类子阶段与 QPC 时钟转换
 └── Private/
-    ├── TaskGraph.cpp
-    ├── LocalizationManager.cpp
-    └── LogMacros.cpp</pre>
+    ├── HAL/TaskGraph.cpp
+    ├── Localization/LocalizationManager.cpp
+    ├── Logging/LogMacros.cpp
+    └── Profiling/ThreadTimelineProfiler.cpp</pre>
     </section>
 
     <div class="page-nav"><a href="index.html">← 00 架构总览</a><a href="02-RHI-VulkanRHI.html">02 RHI &amp; VulkanRHI →</a></div>

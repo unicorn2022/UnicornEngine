@@ -30,7 +30,7 @@
         <li><b>GI 与 GIDenoiser 阶段</b>：仅在纯<b>辐照度域（Irradiance，不含表面 Albedo）</b>运行，因为间接光本来就是低频平滑信号。</li>
         <li><b>LightingComposite 阶段</b>：在降噪结束后才把高频锐利的材质漫反射系数 <code>KD = (1 - Metallic) · BaseColor · AO</code> 乘回去，既抹平了蒙特卡洛噪点，又 100% 保留了纹理锐度！</li>
       </ul>
-      <p><b>防双算配合</b>：当动态 GI 开启时，<code>RenderPipeline.cpp</code> 自动向延迟光照传递 <code>bSuppressDiffuseIBL = true</code>，确保默认天空球漫反射环境光不会与 GI 叠加造成暗部亮度翻倍。</p>
+      <p><b>防双算与默认模式配合</b>：<code>Default.ugraph</code> 默认全局光照为 <code>ReSTIRGIPass</code>（对应 <code>BlendMode = 4</code>，封闭室内零蓝天泄漏）；当任意动态 GI 开启时，<code>RenderPipeline.cpp</code> 自动向延迟光照传递 <code>bSuppressDiffuseIBL = true</code>，确保默认天空球漫反射环境光不会与 GI 叠加造成暗部亮度翻倍。<code>GIIntensity</code> 与 <code>GIMaxBounces</code> 可在编辑器选中阶段后于右侧属性检视器实时调节。</p>
     </section>
 
     <section class="card prose" id="modes">

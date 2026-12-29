@@ -112,8 +112,9 @@ float SinTheta = sqrt(saturate(1.0 - NdotL * NdotL));
 float NormalOffset = TexelWorld * (0.75 + 2.25 * SinTheta);
 float3 BiasedPos = WorldPos + WorldNormal * NormalOffset;
 
-// 点光源动态 Tile 采样：Clamp 到当前 Tile 的 [MinUV, MaxUV] 防止串色到相邻光源面
-FPointShadowFaceGPU Face = ShadowBuf.Load&lt;FPointShadowFaceGPU&gt;(352u + FlatIdx * 80u);
+// 点光源动态 Tile 采样：零裸偏移，严格使用 sizeof() 与 SharedGpuTypes.h 类型化加载
+FPointShadowFaceGPU Face = ShadowBuf.Load&lt;FPointShadowFaceGPU&gt;(
+    sizeof(FCSMShadowHeaderGPU) + FlatIdx * sizeof(FPointShadowFaceGPU));
 float Phi = InterleavedGradientNoiseWorld(WorldPos) * 6.2831853;</pre>
       <ul class="walkthrough">
         <li><b>防跨面串色（Atlas Bleeding）</b>：每个级联与点光面都内缩 <code>EdgePad = 1.5 / AtlasRes</code>，双线性采样被严格 <code>clamp</code> 在 <code>[QuadMinUV, QuadMaxUV]</code> 内。</li>

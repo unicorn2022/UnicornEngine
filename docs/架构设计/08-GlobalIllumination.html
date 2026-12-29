@@ -11,8 +11,8 @@
   <main class="main">
     <div class="hero">
       <h1>08 · GlobalIllumination 全局光照阶段</h1>
-      <p>实时求解漫反射间接弹射（Diffuse Bounce）是现代渲染管线的皇冠难题。引擎内置 4 条可热切换路线：<code>SSGIPass</code>、<b>M12 硬件 <code>VK_KHR_ray_query</code> + <code>32×16×32</code> 体素回退 <code>DDGIPass</code></b>、<code>HybridGIPass</code>（默认近远场混合）与 <b><code>ReSTIRGIPass</code>（64B Reservoir 时空重采样）</b>。</p>
-      <div class="badges"><span class="badge blue">RayQuery DDGI (M12)</span><span class="badge">32×16×32 Voxel</span><span class="badge">SSGI / Hybrid</span><span class="badge warn">ReSTIR GI</span></div>
+      <p>实时求解漫反射间接弹射（Diffuse Bounce）是现代渲染管线的皇冠难题。<code>Default.ugraph</code> <b>默认启用 <code>ReSTIRGIPass</code></b>（硬件 <code>VK_KHR_ray_query</code> + <b>自发光三角形功率加权 NEE+MIS</b> + Pairwise MIS + 多反弹反馈），并可热切换 <b><code>DDGIPass</code>（<code>DDGICommon.ush</code> 统一 <code>1/π</code> 能量单位）</b>、<code>SSGIPass</code> 与 <code>HybridGIPass</code>。</p>
+      <div class="badges"><span class="badge blue">ReSTIR GI (默认)</span><span class="badge">Emissive NEE + MIS</span><span class="badge">RayQuery DDGI (M14)</span><span class="badge warn">32×16×32 Voxel 回退</span></div>
     </div>
 
     <nav class="toc">
@@ -44,9 +44,9 @@
         <thead><tr><th>路线</th><th>可见性范围</th><th>核心优势</th><th>主要局限</th></tr></thead>
         <tbody>
           <tr><td><code>SSGI</code></td><td>仅屏幕内</td><td>近景接触反弹极锐利，不需光追硬件</td><td>屏幕外/背面墙体信息丢失，原始噪点高</td></tr>
-          <tr><td><code>DDGI</code> (M12)</td><td><b>全场景 3D</b></td><td>无噪点、时间极稳、真三角形纹理反弹 + 多弹射</td><td>探针网格离散化，极细小接触阴影不如 SSGI</td></tr>
-          <tr><td><code>ReSTIR GI</code></td><td>屏幕历史</td><td>小面积极亮光源（如天花板灯管）采样效率提升十倍+</td><td>依赖上一帧 <code>CompositeHDR</code> 与 Jacobian 正确性</td></tr>
-          <tr><td><code>Hybrid</code>（默认）</td><td>近屏 + 全场景</td><td>近场取 SSGI 高频细节，远场/屏幕外由 DDGI 兜底</td><td>显存与计算量为两者之和</td></tr>
+          <tr><td><code>DDGI</code> (M12/M14)</td><td><b>全场景 3D</b></td><td>无噪点、时间极稳、<code>DDGICommon.ush</code> 统一 <code>1/π</code> 多弹射采样</td><td>探针网格离散化，极细小接触阴影不如 SSGI</td></tr>
+          <tr><td><code>ReSTIR GI</code>（默认）</td><td><b>硬件光追</b> / 屏幕</td><td>自发光三角形 CDF 功率加权 NEE+MIS、Pairwise MIS、多反弹（<code>GIMaxBounces 1..8</code>）</td><td>依赖历史反馈与半分辨率双边上采样边缘控制</td></tr>
+          <tr><td><code>Hybrid</code></td><td>近屏 + 全场景</td><td>近场取 SSGI 高频细节，远场/屏幕外由 DDGI 兜底</td><td>显存与计算量为两者之和</td></tr>
         </tbody>
       </table>
     </section>
@@ -74,6 +74,7 @@
       <h3>八面体图集（Octahedral Mapping）与 1px 镜像边框</h3>
       <p>每个探针把球面辐照度压缩进 <code>8×8</code> 纹素图块（四周各加 1px 边界组成 <code>10×10</code> Tile，全图集 <code>640×320</code>）；同时把命中距离均值与平方均值压缩进 <code>16×16</code>（带 1px 边界为 <code>18×18</code> Tile，全图集 <code>1152×576</code>）。因为硬件双线性采样在 Tile 边缘会读到边界像素，<code>DDGIUpdateIrradiance/Visibility</code> 在更新完内部后<b>按八面体展开拓扑做反对称镜像拷贝填充 1px 边框</b>，否则球面赤道接缝处会出现明显黑线。</p>
 
+      <p><b>M14 <code>DDGICommon.ush</code> 统一采样封装</b>：抽取共享的 <code>SampleDDGIIrradianceVolume(...)</code> 供 <code>DDGIEvaluate.usf</code>（屏幕收集）与 <code>DDGIRayTrace.usf</code>（多反弹命中点二次收集）共同调用，修复多反弹采样错位并统一 <code>1/π</code> 物理能量单位。</p>
       <h3>切比雪夫方差不等式（Chebyshev Inequality）防穿墙漏光</h3>
       <p>当一个室内暗处像素做三线性插值读取周围 8 个探针时，其中某个探针可能位于<b>墙壁的另一侧（阳光明媚的室外）</b>！如果直接插值，室外阳光就会“穿墙漏进来”。DDGI 利用切比雪夫单侧不等式给出软可见性权重：</p>
       <div class="math-block">
@@ -89,31 +90,42 @@
     </section>
 
     <section class="card prose" id="restir">
-      <h2>4. ReSTIR GI：RIS、流式蓄水池采样与几何 Jacobian</h2>
-      <p>当场景里只有一盏极小但极亮的自发光灯管时，余弦采样打 100 条射线也很难命中它，一旦命中又会产生巨大噪点（Firefly）。<b>ReSTIR GI</b> 利用 <b>RIS（Resampled Importance Sampling）</b>和<b>流式蓄水池（Streaming Reservoir）</b>把所有邻居和历史帧的优质样本集中复用：</p>
+      <h2>4. ReSTIR GI（默认路线）：RayQuery + 自发光三角形 NEE+MIS + Pairwise MIS</h2>
+      <p>当场景里存在小面积极亮灯管（如康奈尔盒顶灯）或大尺度多自发光灯源（如 Bistro 街灯）时，纯余弦采样极难命中光源且方差巨大。<code>ReSTIRGIPass</code> 通过 5 个协同子 Pass 解决这一问题：</p>
 
       <ol class="algo-steps">
-        <li><b>流式蓄水池更新（<code>UpdateReservoir</code>）</b>：维护当前选中样本 <code>x</code>、累计权重 <code>w_sum</code> 和候选总数 <code>M</code>。每来一个新样本 <code>x_i</code>（权重 <code>w_i = p_hat(x_i) / p(x_i)</code>，其中目标函数 <code>p_hat</code> 取样本辐射度亮度），执行 <code>w_sum += w_i; M += 1</code>，并以概率 <code>w_i / w_sum</code> 替换选中样本。最终只需 O(1) 显存！</li>
-        <li><b>无偏贡献权重（Unbiased Weight）</b>：重采样结束时计算 <code>W = w_sum / (M · p_hat(x))</code>，期望值数学上严格等于真实积分。</li>
-        <li><b>时空复用与几何雅可比（Geometric Jacobian）</b>：相邻像素 <code>q</code> 复用中心像素 <code>r</code> 的命中样本 <code>x_s</code> 时，观察角度和距离平方都变了，必须乘以立体角修正因子：
-          <br><code>J = (cos θ'_q / ‖x_q - x_s‖²) / (cos θ'_r / ‖x_r - x_s‖²)</code>（限制 <code>M</code> 上限：时域 20、空域 48，防历史样本过度主导导致过拟合拖影）。</li>
+        <li><b>双路径初始采样（<code>ReSTIRGIInitial.usf</code>）</b>：在支持硬件光追的设备上通过 <code>USE_RAY_QUERY=1</code> 追踪 <code>BindlessTLAS</code> 获取真实三角网格与材质，否则回退屏幕空间步进。</li>
+        <li><b>自发光三角形功率加权 NEE + MIS</b>：基于 <code>FGPUScene</code> 构建的 64B <code>FGPUEmissiveTriangle</code> 数组与单调归一化 <code>CumulativeCDF</code>，在 <code>SampleEmissiveTriangle</code> 中执行 16 步二分查找，直接对高功率自发光面采样并打阴影射线验证可见性，再与 BRDF 采样做 MIS 权重平衡。</li>
+        <li><b>流式蓄水池（64B <code>FReSTIRReservoirGPU</code>）与时空复用</b>：<code>ReSTIRGITemporal</code> 合并上一帧历史样本；<code>ReSTIRGISpatial</code>（2 轮）执行 <b>Pairwise MIS</b> 与几何 Jacobian 修正，并支持多反弹屏幕空间反馈（<code>GIMaxBounces ∈ [1, 8]</code>，默认 4）。</li>
+        <li><b>半分辨率边缘防锯齿/防渗色</b>：<code>ReSTIRGIDenoise / Atrous</code> 配合深度/法线引导双边上采样，消除半分辨率 GI 在细轮廓边缘的锯齿与渗色。</li>
       </ol>
     </section>
 
     <section class="card prose" id="code">
-      <h2>5. 源码剖析：<code>DDGIRayTrace.usf</code> 与 ReSTIR 64B 蓄水池</h2>
-      <div class="code-caption">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIRayTrace.usf</div>
-      <pre class="code">FDDGIVolumeUniformGPU Vol = VolBuf.Load&lt;FDDGIVolumeUniformGPU&gt;(0u);
+      <h2>5. 源码剖析：零裸偏移类型化加载与自发光 CDF 二分采样</h2>
+      <div class="code-caption">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIRayTrace.usf &amp; ReSTIRGIInitial.usf</div>
+      <pre class="code">// 1. DDGI 硬件光追（严格使用 sizeof() 与 SharedGpuTypes.h 类型化加载）
+FDDGIVolumeUniformGPU Vol = VolBuf.Load&lt;FDDGIVolumeUniformGPU&gt;(0u);
 #ifdef UNICORN_ENABLE_RAY_QUERY
 RayQuery&lt;RAY_FLAG_FORCE_OPAQUE&gt; Q;
 Q.TraceRayInline(BindlessTLAS, RAY_FLAG_FORCE_OPAQUE, 0xFFu, Desc);
 while (Q.Proceed()) {}
 if (Q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-    FRTInstanceInfo Info = InfoBuf.Load&lt;FRTInstanceInfo&gt;(InstIdx * 16u);
-    FGPUMaterialData Mat = MatBuf.Load&lt;FGPUMaterialData&gt;(MatIdx * 48u);
-    // 重心插值法线/UV → 采样 BindlessTextures Albedo/Emissive → ShadeSurfaceHit(CSM + PointLights + MultiBounce)
+    FRTInstanceInfo Info = InfoBuf.Load&lt;FRTInstanceInfo&gt;(InstIdx * sizeof(FRTInstanceInfo));
+    FGPUMaterialData Mat = MatBuf.Load&lt;FGPUMaterialData&gt;(MatIdx * sizeof(FGPUMaterialData));
+    // 重心插值法线/UV → 采样 BindlessTextures → ShadeSurfaceHit(CSM + PointLights + DDGICommon 多弹射)
 }
-#endif</pre>
+#endif
+
+// 2. ReSTIR GI 自发光三角形功率加权二分采样（16 步查找，最高支持 65,536 个自发光三角形）
+for (uint iter = 0u; iter &lt; 16u &amp;&amp; Lo &lt; Hi; ++iter) {
+    uint Mid = (Lo + Hi) &gt;&gt; 1u;
+    FGPUEmissiveTriangle MidTri = EmBuf.Load&lt;FGPUEmissiveTriangle&gt;(Mid * sizeof(FGPUEmissiveTriangle));
+    if (U &lt;= MidTri.CumulativeCDF) Hi = Mid;
+    else Lo = Mid + 1u;
+}
+FGPUEmissiveTriangle Tri = EmBuf.Load&lt;FGPUEmissiveTriangle&gt;(Lo * sizeof(FGPUEmissiveTriangle));
+OutAreaPdf = Tri.Power / max(Tri.TotalPower * Tri.Area, 1e-20);</pre>
       <p><b>ReSTIR GI 蓄水池布局（严格 64 字节/像素）</b>：</p>
       <table>
         <thead><tr><th>字节偏移</th><th>字段</th><th>用途</th></tr></thead>
@@ -133,7 +145,7 @@ if (Q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
       <h2>6. 代码结构</h2>
       <pre class="tree">Source/Runtime/Renderer/Features/GlobalIllumination/
 ├── SSGI/       # SSGIPass + SSGIRayMarch.usf (半分辨率余弦半球步进)
-├── DDGI/       # DDGIPass + DDGIRayTrace (双变体 RayQuery=1/0) / UpdateIrradiance / UpdateVisibility / Evaluate
+├── DDGI/       # DDGIPass + DDGICommon.ush / DDGIRayTrace (双变体 RayQuery=1/0) / Update / Evaluate
 ├── Hybrid/     # HybridGIPass (近场 SSGI + 远场 DDGI 组合调度)
 └── ReSTIRGI/   # ReSTIRGIPass + Initial / Temporal / Spatial(×2) / Resolve / Atrous</pre>
     </section>

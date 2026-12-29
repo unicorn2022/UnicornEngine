@@ -11,8 +11,8 @@
   <main class="main">
     <div class="hero">
       <h1>04 · AssetCore 资产导入、异步管线与 Meshlet 烘焙</h1>
-      <p>封装 <b>10 阶段异步多线程场景导入</b>、超大 OBJ 零拷贝分块并行解析（<code>FParallelObjImporter</code>）、Assimp v5.4.3 扩展材质与骨骼动画解析、<code>meshoptimizer</code> 顶点优化/LOD/Meshlet 烘焙、二进制 <code>.uasset v8</code> 缓存，以及 <code>FGPUScene</code> 去重上传与 BLAS/TLAS / 表面体素缓存构建。</p>
-      <div class="badges"><span class="badge blue">Assimp v5.4.3</span><span class="badge">ParallelObjImporter</span><span class="badge">meshoptimizer</span><span class="badge warn">.uasset v8</span></div>
+      <p>封装 <b>10 阶段异步多线程场景导入</b>、超大 OBJ 零拷贝分块并行解析（<code>FParallelObjImporter</code>）、Assimp v5.4.3 扩展材质与骨骼动画解析、<b>原生 DDS（BC1~BC5 / DX10）纹理解码</b>、<code>meshoptimizer</code> 烘焙、二进制 <b><code>.uasset v9</code></b> 缓存，以及 <code>FGPUScene</code> 去重上传（64B 材质、<code>EmissiveTriangleBuffer</code> CDF、BLAS/TLAS 与表面体素缓存）。</p>
+      <div class="badges"><span class="badge blue">Assimp v5.4.3</span><span class="badge">原生 DDS (BC1~BC5)</span><span class="badge">meshoptimizer</span><span class="badge warn">.uasset v9</span></div>
     </div>
 
     <nav class="toc">
@@ -20,7 +20,7 @@
       <a href="#async">1. 10 阶段异步导入与时间片提交</a>
       <a href="#obj">2. FParallelObjImporter 分块并行解析</a>
       <a href="#meshlet">3. meshoptimizer 顶点优化与 Meshlet</a>
-      <a href="#uasset">4. Assimp 扩展与 .uasset v8 缓存</a>
+      <a href="#uasset">4. DDS / Assimp 扩展与 .uasset v9</a>
       <a href="#gpuscene">5. FGPUScene 去重与 RT/体素构建</a>
       <a href="#tree">6. 目录结构</a>
     </nav>
@@ -36,7 +36,7 @@
         <span class="flow-arrow">→</span>
         <div class="flow-box"><b>5~6 几何烘焙</b><small>切线 / Meshlet / LOD1</small></div>
         <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>7~8 落盘与解码</b><small>.uasset v8 / stb_image</small></div>
+        <div class="flow-box"><b>7~8 落盘与解码</b><small>.uasset v9 / DDS+stb</small></div>
         <span class="flow-arrow">→</span>
         <div class="flow-box"><b>9~10 GPU 分帧提交</b><small>BudgetMs = 12ms</small></div>
       </div>
@@ -107,15 +107,16 @@ class FMappedFileView
     </section>
 
     <section class="card prose" id="uasset">
-      <h2>4. Assimp v5.4.3 扩展材质提取与 <code>.uasset v8</code> 二进制缓存</h2>
-      <p>除超大 OBJ 外，glTF/GLB/FBX 等格式统一走 Assimp v5.4.3 解析，并做了完整的 PBR 扩展提取：</p>
+      <h2>4. 原生 DDS 解码、Assimp 扩展提取与 <code>.uasset v9</code> 缓存</h2>
+      <p>除超大 OBJ 外，glTF/GLB/FBX 等格式统一走 Assimp v5.4.3 解析，并做了完整的 PBR 扩展与纹理格式支持：</p>
       <ul>
+        <li><b>原生 DDS 纹理解码（<code>DecodeDDSRGBA8</code>）</b>：内置无外部依赖软件解码器，支持 <code>BC1/DXT1</code>、<code>BC2/DXT3</code>、<code>BC3/DXT5</code>、<code>BC4/ATI1</code>、<code>BC5/ATI2</code>、<code>DX10</code> 扩展头（DXGI 28/29/71~78/80/83/87/91）及未压缩 <code>RGBA32/BGRA32/RGB24/BGR24</code>，完整支持 ZeroDay 等 DDS 资产包。</li>
         <li><b>glTF 2.0 扩展</b>：<code>KHR_materials_transmission</code>（透射率）、<code>KHR_materials_ior</code>（折射率）、<code>KHR_materials_volume</code>（<code>AttenuationColor / AttenuationDistance / ThicknessFactor</code> + 厚度贴图，驱动 <code>DragonAttenuation.gltf</code> 真实玻璃/玉石吸收）、<code>KHR_materials_clearcoat</code>（清漆双高光）与 <code>KHR_materials_unlit</code>。</li>
         <li><b>OBJ <code>map_d</code> Alpha 合并</b>：把独立的透明度灰度图合并入 Albedo A 通道，确保植被叶片 Alpha-Test 正确镂空。</li>
-        <li><b>骨骼与动画提取</b>：解析 <code>aiBone</code> 层次与逆绑定矩阵、<code>aiAnimation</code> 关键帧并统一共轭转换至 UE 左手 Z-Up 空间。</li>
+        <li><b>分节点骨骼资产加载</b>：支持在 <code>.uscene</code> 中为每个 <code>SkeletalMesh</code> 节点独立绑定骨骼模型与状态机/动画序列；默认启动场景优先级为 <b><code>LuoTianyiDate.uscene</code> → <code>CornellBox.uscene</code> → <code>Sponza.uscene</code></b>。</li>
       </ul>
 
-      <p>所有处理结果以二进制 <b><code>.uasset v8</code></b> 写入场景私有缓存 <code>&lt;SceneDir&gt;/Cache/Assets/&lt;Model&gt;_&lt;hash&gt;.uasset</code>。头部存储 <code>SourceHash</code>（1MB 流式缓冲计算的 FNV1a 哈希，覆盖主模型 + <code>.mtl/.bin</code> 侧车）与 <code>OptionsHash</code>（导入选项），只要源文件或参数有 1 字节变化就自动失效重建；未变时二次打开场景直接内存映射/读盘反序列化，跳过全部几何烘焙。</p>
+      <p>所有处理结果以二进制 <b><code>.uasset v9</code></b>（<code>FAssetArchive::Version = 9</code>）写入场景私有缓存 <code>&lt;SceneDir&gt;/Cache/Assets/&lt;Model&gt;_&lt;hash&gt;.uasset</code>。头部存储 <code>SourceHash</code>（4MB 并行分块 FNV1a 哈希，覆盖主模型 + <code>.mtl/.bin</code> 侧车）与 <code>OptionsHash</code>（导入选项），以及 4MB 分块写入进度反馈；源文件未变时二次打开直接反序列化，跳过全部几何烘焙。</p>
 
       <div class="code-caption">Source/Runtime/AssetCore/AssetRegistry/Cpp/Private/AssetArchive.cpp</div>
       <pre class="code">// 缓存路径分层：场景私有隔离（UnicornEngineScene 的 .gitignore 已排除 **/Cache/ 与 *.uasset）
@@ -124,12 +125,13 @@ class FMappedFileView
     </section>
 
     <section class="card prose" id="gpuscene">
-      <h2>5. <code>FGPUScene</code> 分模型去重与 M12 光追 / 体素资产构建</h2>
+      <h2>5. <code>FGPUScene</code> 去重、64B 材质与自发光三角形 CDF</h2>
       <p>在 <code>FGPUScene</code> 上传阶段，引擎严格执行<b>唯一模型池（Deduplicated Mesh Pool）</b>与<b>场景实例表（Instance Table）</b>分离：</p>
       <ul>
-        <li>同一 <code>UStaticMesh</code> 的顶点缓冲、展开索引缓冲、Meshlet 描述符（64B/簇）、材质表（48B/材质）和 <b>BLAS 加速结构</b>在显存中<b>永远只存 1 份</b>。</li>
+        <li>同一 <code>UStaticMesh</code> 的顶点缓冲（48B）、展开索引缓冲、Meshlet 描述符（64B/簇）、<b>64B <code>FGPUMaterialData</code> 材质表</b>（M16 新增 <code>ClearCoat</code>、<code>ClearCoatRoughness</code>、<code>NormalScale</code>、<code>NormalTexIdx</code> 与 <code>SubsurfaceColorRGB</code>）和 <b>BLAS 加速结构</b>在显存中<b>永远只存 1 份</b>。</li>
         <li>场景中每放置一个实例，只增加 1 条 <b>160B <code>FGPUSceneInstance</code></b>（含当前/上一帧世界矩阵、世界包围球、<code>BaseVertex / MeshletOffset / MaterialBase</code>）与 1 条 <b>TLAS 实例描述符</b>。</li>
-        <li><b>M12 光追回退体素缓存</b>：在 CPU 侧同步对场景三角形执行一次轻量表面体素化，生成 <b><code>32×16×32</code> 表面反照率体素网格（<code>VoxelGridBuffer</code>）</b>，当显卡不支持 <code>VK_KHR_ray_query</code> 时，DDGI 自动无缝回退到体素射线步进。</li>
+        <li><b>世界空间功率加权 <code>EmissiveTriangleBuffer</code>（ReSTIR GI NEE）</b>：按 <code>Power = Area × Luminance(Emissive)</code> 构建 64B <code>FGPUEmissiveTriangle</code> 数组与单调归一化 <code>CumulativeCDF</code>，供 ReSTIR GI 执行 O(log N) 显式自发光三角形重要性采样。</li>
+        <li><b>M12 光追回退体素缓存</b>：在 CPU 侧同步生成 <b><code>32×16×32</code> 表面反照率体素网格（<code>VoxelGridBuffer</code>）</b>，当显卡不支持 <code>VK_KHR_ray_query</code> 时，DDGI 自动无缝回退到体素射线步进。</li>
       </ul>
     </section>
 
@@ -137,13 +139,14 @@ class FMappedFileView
       <h2>6. 代码结构</h2>
       <pre class="tree">Source/Runtime/AssetCore/
 ├── AssetTypes/Cpp/
-│   ├── Public/StaticMesh.h           # UStaticMesh / FMeshLOD / FMaterialAssetData (ShadingModel/BlendMode)
+│   ├── Public/StaticMesh.h           # UStaticMesh / FMeshLOD / FMaterialAssetData (ShadingModel/BlendMode/NormalMap)
 │   └── Public/SkeletonAsset.h        # FSkeletonData / FSkeletonLocalPose / EvaluateBlendedPose
 ├── Importers/Cpp/
 │   ├── Public/AssetImporter.h        # FAssimpImporter / FSceneImportProgress (10 阶段)
+│   ├── Private/AssetImporter.cpp     # Assimp v5.4.3 + 原生 DDS (BC1~BC5/DX10) 解码
 │   └── Private/ParallelObjImporter.cpp # 超大 OBJ 内存映射 + 换行符分块并行解析
 ├── MeshProcessing/Cpp/               # FMeshProcessor (meshoptimizer ACMR / LOD / Meshlet / 法线锥)
-└── AssetRegistry/Cpp/                # FAssetArchive (.uasset v8 二进制读写与 FNV1a 哈希校验)</pre>
+└── AssetRegistry/Cpp/                # FAssetArchive (.uasset v9 二进制读写与 4MB 并行 FNV1a 哈希校验)</pre>
     </section>
 
     <div class="page-nav"><a href="03-RenderCore.html">← 03 RenderCore</a><a href="05-Visibility.html">05 Visibility →</a></div>

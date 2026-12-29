@@ -62,6 +62,9 @@
     <section class="card prose" id="fog">
       <h2>3. 指数高度雾与空气透视（Aerial Perspective）</h2>
       <p>对于有限深度像素（<code>SceneDepth &gt; 0</code>），<code>SkyAndCloud.usf</code> 根据世界距离 <code>d</code> 与海拔高度 <code>h</code> 计算消光率 <code>T = exp(-d · AerialFogDensity · exp(-h / H_scale))</code>，将远处建筑和山体平滑融入地平线大气散射雾色中，瞬间拉出大场景空间纵深感。</p>
+      <div class="callout tip">
+        <b>M13 地平线断层修复与自动化门禁</b>：修复了空气透视雾与天空盒交界处的地平线亮度阶跃，并在 <code>tools/verify_regression.py</code> 中引入行间梯度突变检测（<code>seam_1px ≤ 2.0</code>、<code>seam_2px ≤ 3.0</code>）防止回归。
+      </div>
     </section>
 
     <section class="card" id="tree">

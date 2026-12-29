@@ -11,8 +11,8 @@
   <main class="main">
     <div class="hero">
       <h1>02 · RHI 与 VulkanRHI 1.3 后端</h1>
-      <p>抽象后端无关的 <code>FDynamicRHI</code> 与 <b>Linear Arena 零堆分配命令流</b>（<code>FRHICommandList</code>）。Vulkan 1.3 后端拆分为 8 个职责单一的模块文件，全面采用 <b>Dynamic Rendering</b>、<b>Synchronization2</b>、<b>Timeline Semaphores</b>、<b>Bindless Set 0（含 BindlessTLAS）</b>、<code>VkPipelineCache</code> 磁盘持久化与 <b>硬件光追 BLAS/TLAS</b>。</p>
-      <div class="badges"><span class="badge blue">Vulkan 1.3</span><span class="badge">Linear Arena</span><span class="badge">Bindless Set 0 (5 Bindings)</span><span class="badge purple">RayQuery BLAS/TLAS</span></div>
+      <p>抽象后端无关的 <code>FDynamicRHI</code> 与 <b>Linear Arena 零堆分配命令流</b>（<code>FRHICommandList</code>）。Vulkan 1.3 后端采用 <b>Dynamic Rendering</b>、<b>Synchronization2</b>、<b>Timeline Semaphores</b>、<b>Bindless Set 0（含 BindlessTLAS）</b>、<b>真 VMA 物理显存别名</b>、<b>硬件校准时间戳</b>与 <b>BLAS/TLAS</b>；<code>WebGPURHI</code> 当前为 <b>[Stub / 能力声明占位]</b>。</p>
+      <div class="badges"><span class="badge blue">Vulkan 1.3</span><span class="badge">真 VMA 显存别名</span><span class="badge">校准 GPU 时间戳</span><span class="badge purple">RayQuery BLAS/TLAS</span><span class="badge danger">WebGPURHI [Stub]</span></div>
     </div>
 
     <nav class="toc">
@@ -22,7 +22,8 @@
       <a href="#bindless">3. Bindless Set 0 延迟回收</a>
       <a href="#arena">4. Linear Arena 命令流</a>
       <a href="#raytracing">5. 硬件光追 BLAS/TLAS</a>
-      <a href="#tree">6. 目录结构</a>
+      <a href="#aliasing-ts">6. VMA 显存别名、校准时间戳与 WebGPURHI 现状</a>
+      <a href="#tree">7. 目录结构</a>
     </nav>
 
     <section class="card prose" id="dyn-render">
@@ -175,23 +176,44 @@ vkCmdBuildAccelerationStructuresKHR(Cmd, 1, &amp;BuildInfo, &amp;RangePtr);</pre
       </div>
     </section>
 
+    <section class="card prose" id="aliasing-ts">
+      <h2>6. M19 真 VMA 显存别名、硬件校准时间戳与 WebGPURHI 现状</h2>
+      <h3>6.1 真 VMA 物理显存别名原语（M19-3）</h3>
+      <p>为避免 RDG 瞬态纹理“只算区间节省字节、物理显存依然各自独立申请”的伪优化，<code>FDynamicRHI</code> 暴露了真实物理页块与别名图像创建接口：</p>
+      <ul>
+        <li><code>CreateAliasingMemoryHeap(SizeBytes, Alignment, MemoryTypeBits, DebugName)</code>：基于开启 <code>VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT</code> 的共享 <code>VmaAllocation</code> 申请物理显存堆（<code>FRHIMemoryHeap</code>）。</li>
+        <li><code>CreateAliasedTexture2D(Desc, Heap, OffsetBytes)</code>：内部调用 <b><code>vmaCreateAliasingImage2</code></b> 将生命周期不重叠的多张瞬态纹理绑定到同一物理显存偏移区间，配合 RDG 自动插入 <code>oldLayout = VK_IMAGE_LAYOUT_UNDEFINED</code> 的 Aliasing Barrier。</li>
+      </ul>
+
+      <h3>6.2 硬件校准时间戳（M19-4 去伪重构）</h3>
+      <p>M19-4 彻底移除了 <code>VulkanCommandRecorder.cpp</code> 中硬编码的 <code>+ 50us</code> 假“资源传输”Span，以及在 <code>vkQueueSubmit2</code> 后用 CPU <code>NowUs()</code> 拼接历史耗时伪造实时 <code>GPUQueue</code> 泳道的逻辑。当前后端探测并接入 <b><code>VK_KHR_calibrated_timestamps</code> / <code>VK_EXT_calibrated_timestamps</code></b>，将硬件 GPU Tick 精确换算到 CPU 单调 QPC 微秒域；若设备不支持该扩展，UI 必须诚实标注为“上一已完成帧相对耗时分布”。</p>
+
+      <h3>6.3 <code>WebGPURHI</code> 后端现状说明（诚实标注）</h3>
+      <div class="callout warn">
+        <b>[Stub / 能力声明占位，未接入真实 <code>wgpu*</code> API]</b><br />
+        <code>Source/Runtime/WebGPURHI/</code>（<code>FWebGPUDynamicRHI</code>）目前仅实现静态 BindGroup 16 槽位能力声明与桌面端编译占位，用于跨平台导出接口与单元测试验证；尚未接入真实的 <code>WGPUInstance / WGPUDevice / WGPUQueue / wgpuQueueSubmit</code> 闭环与 WGSL 转译。完整原生 WebGPU RHI 实现规划于 <b>M22-3</b>。
+      </div>
+    </section>
+
     <section class="card" id="tree">
-      <h2>6. 代码结构（M10 模块拆分后）</h2>
+      <h2>7. 代码结构（M10 模块拆分 + M18/M19 扩展后）</h2>
       <pre class="tree">Source/Runtime/
 ├── RHI/Public/
 │   ├── RHIDefinitions.h          # EPixelFormat / ERHIAccess / EBufferUsageFlags(含 AS Input/Storage)
-│   ├── RHIResources.h            # FRHIBuffer / FRHITexture / FRHIAccelerationStructure
+│   ├── RHIResources.h            # FRHIBuffer / FRHITexture / FRHIMemoryHeap / FRHIAccelerationStructure
 │   ├── RHICommandList.h          # FLinearCommandAllocator + FRHICommandPacketPool + FRHIBarrierBatch
-│   └── DynamicRHI.h              # 后端无关接口（BuildBLAS / BuildTLAS / BindTopLevelAS）
-└── VulkanRHI/Private/
-    ├── VulkanInternal.h          # 内部 ERHIAccess → Sync2 屏障状态翻译
-    ├── VulkanDevice.cpp          # Instance / SyncValidation / RayQuery 探测 / VkPipelineCache 持久化
-    ├── VulkanSwapchain.cpp       # Surface / Swapchain / Per-Image RenderFinishedSemaphores / Proxy
-    ├── VulkanBindless.cpp        # Set 0 (5 Binding) 描述符堆与延迟回收槽位池
-    ├── VulkanResources.cpp       # VMA Buffer/Texture/Mip UAV/Readback/自动 BDA 查询
-    ├── VulkanPipelines.cpp       # DynamicRendering Graphics/Compute PSO + PipelineCache
-    ├── VulkanCommandRecorder.cpp # Linear Arena 命令回放、Sync2 屏障合批、Timestamp 查询
-    └── VulkanRayTracing.cpp      # BLAS/TLAS 构建与 Binding 4 更新</pre>
+│   └── DynamicRHI.h              # 后端无关接口（CreateAliasingMemoryHeap / CreateAliasedTexture2D / BuildBLAS / BuildTLAS）
+├── VulkanRHI/Private/
+│   ├── VulkanInternal.h          # 内部 ERHIAccess → Sync2 屏障状态翻译
+│   ├── VulkanLoader.cpp          # volk 动态 Vulkan 函数加载
+│   ├── VulkanDevice.cpp          # Instance / SyncValidation / RayQuery / CalibratedTimestamps 探测 / VkPipelineCache
+│   ├── VulkanSwapchain.cpp       # Surface / Swapchain / Per-Image RenderFinishedSemaphores / Proxy
+│   ├── VulkanBindless.cpp        # Set 0 (5 Binding) 描述符堆与延迟回收槽位池
+│   ├── VulkanResources.cpp       # VMA Buffer/Texture/vmaCreateAliasingImage2/Readback/自动 BDA 查询
+│   ├── VulkanPipelines.cpp       # DynamicRendering Graphics/Compute PSO + PipelineCache
+│   ├── VulkanCommandRecorder.cpp # Linear Arena 命令回放、Sync2 屏障合批、校准 Timestamp 查询
+│   └── VulkanRayTracing.cpp      # BLAS/TLAS 构建与 Binding 4 更新
+└── WebGPURHI/                    # [Stub / 能力声明占位，未接入真实 wgpu* API，真实现见 M22-3]</pre>
     </section>
 
     <div class="page-nav"><a href="01-Core.html">← 01 Core</a><a href="03-RenderCore.html">03 RenderCore →</a></div>

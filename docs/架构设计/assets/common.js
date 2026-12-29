@@ -21,7 +21,10 @@
       { href: "13-Translucency.html", num: "13", title: "Translucency 半透明" },
       { href: "14-ParticleAndBillboard.html", num: "14", title: "ParticleAndBillboard 粒子" },
       { href: "15-SkeletalSkinning-Vegetation.html", num: "15", title: "骨骼蒙皮与风场植被" },
-      { href: "16-PostProcess-Engine-Editor.html", num: "16", title: "TAA / 后处理 / Engine / 编辑器" }
+      { href: "16-PostProcess-Engine-Editor.html", num: "16", title: "TAA/DLSS* · 后处理 · Engine · 编辑器" }
+    ]},
+    { group: "剖析、导出与工程门禁", items: [
+      { href: "17-Export-Profiler-QA.html", num: "17", title: "三线程剖析 · 跨平台导出 · 门禁" }
     ]}
   ];
 

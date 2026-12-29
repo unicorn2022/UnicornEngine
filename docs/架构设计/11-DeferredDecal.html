@@ -71,9 +71,10 @@ float4 GBB = GBufferBUav[DTid.xy];
 float3 N = DecodeOctNormal(GBB.xy);
 
 for (uint i = 0u; i &lt; DecalCount; ++i) {
-    uint BaseOff = i * 128u; // 64B InvDecal + 16B UpStyle + 16B ColOpacity + 16B RoughMetal + 16B TexBlend
-    float4x4 InvDecal = LoadMat4(DecalBuf, BaseOff + 0u);
-    uint4 TexBlend = DecalBuf.Load4(BaseOff + 112u); // Albedo/Normal/ORM Bindless 槽位 + BlendMode
+    FDecalEntryGPU DE = DecalBuf.Load&lt;FDecalEntryGPU&gt;(i * sizeof(FDecalEntryGPU));
+    float4x4 InvDecal = UnpackMat4(DE.InvWorld);
+    uint4 TexBlend = uint4(DE.TexBlend[0], DE.TexBlend[1], DE.TexBlend[2], DE.TexBlend[3]);
+    // Albedo/Normal/ORM Bindless 槽位 + BlendMode
     ...
 }</pre>
       <p>因为贴花阶段排在 <code>Visibility</code> 之后、<code>DeferredLighting</code> 之前，所有修改后的反照率、粗糙度和法线都会<b>免费参与完整的 CSM 阴影、Clustered 光照与全局光照计算</b>。</p>

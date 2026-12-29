@@ -177,6 +177,7 @@ html, body {
 .badge.blue { color: var(--accent); }
 .badge.warn { color: var(--warn); }
 .badge.purple { color: var(--purple); }
+.badge.danger { color: var(--danger); }
 
 section.card {
   background: var(--bg-card);

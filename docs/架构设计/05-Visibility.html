@@ -11,8 +11,8 @@
   <main class="main">
     <div class="hero">
       <h1>05 · Visibility 可见性阶段（Forward / GPU-Driven）</h1>
-      <p>引擎提供两种可热切换的实现：传统 <code>ForwardVisibilityPass</code>（直接写 G-Buffer）与 <b><code>GPUDrivenVisibilityPass</code>（Two-Phase Hi-Z Meshlet 遮挡剔除 + 紧凑 <code>R32_UINT</code> VisibilityBuffer + 齐次裁剪空间解析重心 Resolve）</b>，并统一输出无抖动 <code>MotionVector</code>。</p>
-      <div class="badges"><span class="badge blue">Two-Phase Hi-Z</span><span class="badge">VisibilityBuffer</span><span class="badge warn">Unjittered MotionVector</span></div>
+      <p>引擎提供两种可热切换的实现：传统 <code>ForwardVisibilityPass</code>（直接写 G-Buffer）与 <b><code>GPUDrivenVisibilityPass</code>（Two-Phase Hi-Z Meshlet 遮挡剔除 + 紧凑 <code>R32_UINT</code> VisibilityBuffer + 零阻塞异步 Cluster 剔除统计）</b>，统一支持 <b>64B <code>FGPUMaterialData</code> 切线空间法线映射</b>与无抖动 <code>MotionVector</code>。</p>
+      <div class="badges"><span class="badge blue">Two-Phase Hi-Z</span><span class="badge">VisibilityBuffer</span><span class="badge">64B 材质 + 法线贴图</span><span class="badge warn">零阻塞剔除统计</span></div>
     </div>
 
     <nav class="toc">
@@ -145,7 +145,10 @@ float2 CurrUV = (CurrClipUnjit.xy / CurrClipUnjit.w) * 0.5 + 0.5;
 float2 PrevUV = (PrevClipUnjit.xy / PrevClipUnjit.w) * 0.5 + 0.5;
 OutMotionVector = CurrUV - PrevUV;</pre>
       <div class="callout tip">
-        <b>Alpha Masked 植被剔除</b>：<code>VisibilityRaster.usf</code> 与 <code>CSMDepth.usf</code> 均读取 <code>FGPUMaterialData.Flags</code>（<code>bit0=bAlphaMasked, high16=AlphaCutoff*65535</code>），对树叶贴图执行 <code>discard</code>，保证阴影轮廓与可见性边缘严丝合缝。
+        <b>M15 零阻塞 GPU Cluster 剔除统计回读</b>：<code>FGPUDrivenVisibilityPass</code> 按 <code>GMaxFramesInFlight</code> 维护 16B 的 <code>CullReadbackBuffers[2]</code>，每帧记录 <code>Phase1Visible / Phase2Visible</code>，在后续帧对应 Fence 完成后异步回读至 <code>FGPUCullStats</code>（总簇数、Phase1/Phase2 存活数、剔除率），零 <code>vkWaitForFences</code> 阻塞地喂给编辑器几何统计 UI。
+      </div>
+      <div class="callout tip">
+        <b>Alpha Masked 植被剔除与 M16 法线映射</b>：<code>VisibilityRaster.usf</code> 与 <code>CSMDepth.usf</code> 均读取 <code>FGPUMaterialData.Flags</code>（<code>bit0=bAlphaMasked, high16=AlphaCutoff*65535</code>）执行 <code>discard</code>；<code>GBufferBasePass.usf</code> 与 <code>VisibilityResolve.usf</code> 解包 64B <code>FGPUMaterialData</code> 中的 <code>NormalTexIdx</code>（<code>EmissiveTexIdx &gt;&gt; 16</code>）与 <code>NormalScale</code> 进行切线空间法线扰动后八面体编码写入 <code>GBufferB</code>。
       </div>
     </section>
 
@@ -154,14 +157,14 @@ OutMotionVector = CurrUV - PrevUV;</pre>
       <pre class="tree">Source/Runtime/Renderer/Features/Visibility/
 ├── Forward/
 │   ├── Cpp/{Public,Private}/ForwardVisibilityPass.*
-│   └── Shaders/GBufferBasePass.usf         # 支持 Alpha Mask、ShadingModel 与无抖动 MotionVector
+│   └── Shaders/GBufferBasePass.usf         # 支持 Alpha Mask、64B 法线贴图、ShadingModel 与无抖动 MotionVector
 └── GPUDriven/
-    ├── Cpp/{Public,Private}/GPUDrivenVisibilityPass.*
+    ├── Cpp/{Public,Private}/GPUDrivenVisibilityPass.* # 含零阻塞 CullReadbackBuffers 异步统计
     └── Shaders/
         ├── InstanceCull.usf                # Phase1CullCS / Phase2CullCS（视锥 + 法线锥 + Hi-Z）
         ├── HiZBuild.usf                    # HiZMip0CS + HiZDownsampleCS（Reversed-Z 最小深度）
         ├── VisibilityRaster.usf            # 仅写 R32_UINT (MeshletInstID + PrimID)
-        └── VisibilityResolve.usf           # 48B 材质读取、齐次解析重心插值与 G-Buffer 重建</pre>
+        └── VisibilityResolve.usf           # 64B FGPUMaterialData 读取、法线贴图、齐次重心插值与 G-Buffer 重建</pre>
     </section>
 
     <div class="page-nav"><a href="04-AssetCore.html">← 04 AssetCore</a><a href="06-Shadows.html">06 Shadows →</a></div>

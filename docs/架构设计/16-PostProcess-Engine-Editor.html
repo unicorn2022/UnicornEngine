@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>16 TemporalAA / 后处理 / Engine / 编辑器 / PIE · UnicornEngine</title>
+  <title>16 TemporalAA / DLSS* / 后处理 / Engine / 编辑器 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,9 +10,9 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>16 · TemporalAA、后处理链、Engine、编辑器与独立 PIE</h1>
-      <p>独立第 12 阶段 <b><code>TAAPass</code>（3×3 Closest-Depth 膨胀 + 5-tap Catmull-Rom + Karis-YCoCg 方差裁剪 + RCAS）</b>；第 13 阶段 <b><code>ToneMappingPass</code>（Bloom + ACES）</b>；注册表驱动 <code>FRenderPipeline</code>、中文 ImGui Docking 编辑器（Live RDG DAG、10 阶段导入弹窗、骨骼序列与状态机面板）、<b>独立进程 PIE</b> 与自动化视觉回归测试。</p>
-      <div class="badges"><span class="badge blue">第 12 阶段 TAA+RCAS</span><span class="badge">HDR Bloom + ACES</span><span class="badge warn">独立窗口 PIE</span><span class="badge purple">SSIM 视觉回归</span></div>
+      <h1>16 · TemporalAA、5 级 Karis Bloom、Slang ACES、Engine 与编辑器</h1>
+      <p>独立第 12 阶段 <b><code>TAAPass</code></b> 与 <b><code>DLSSPass [Fallback Stub]</code></b>；第 13 阶段 <b><code>ToneMappingPass</code>（5 级渐进式 Karis Bloom 金字塔 + 一等 Slang 着色器 <code>ToneMappingACES.slang</code>）</b>；注册表驱动 <code>FRenderPipeline</code>、中文 ImGui Docking 编辑器（属性检视器阶段调参、三线程剖析面板、导出弹窗）与独立进程 PIE。</p>
+      <div class="badges"><span class="badge blue">TAA + RCAS</span><span class="badge">5-Lv Karis Bloom</span><span class="badge purple">Slang ACES</span><span class="badge danger">DLSS [Fallback Stub]</span><span class="badge warn">独立窗口 PIE</span></div>
     </div>
 
     <nav class="toc">
@@ -35,6 +35,9 @@
         <li><b>YCoCg 色彩空间方差裁剪与射线-AABB 裁切（<code>ClipAABB</code>）</b>：RGB 三通道高度相关，在 RGB 空间构造的 AABB 包围盒过于宽松，依然会漏过拖影鬼影。先转入<b>亮度-色度正交空间 YCoCg</b>，用邻域均值 <code>μ</code> 与标准差 <code>σ</code> 构筑紧致盒 <code>[μ - γσ, μ + γσ]</code>；再沿着<b>历史色 → 盒中心</b>的射线与 AABB 求交（而不是生硬的逐分量 <code>clamp</code>），彻底消灭物体移动拖尾且不扭曲色相！</li>
         <li><b>未锐化历史回写 + 独立 RCAS 锐化 Pass</b>：<b>锐化结果绝不能写回 TAA 历史缓冲！</b>否则每帧对历史反复锐化会引发振铃爆炸（白边噪点）。因此 <code>ResolveCS</code> 写出未锐化历史供下一帧复用，再由独立的 <code>TAASharpen.usf</code>（RCAS 对比度自适应锐化）生成最终呈现图像。</li>
       </ol>
+      <div class="callout warn">
+        <b>M17 <code>DLSSPass</code> 与双分辨率解耦 [Fallback Stub]</b>：<code>FNvidiaDLSSContext</code> 已定义五档质量比例（<code>DLAA 1.00× / Quality 0.67× / Balanced 0.58× / Performance 0.50× / UltraPerformance 0.33×</code>）与渲染/显示分辨率解耦框架；<b>当前未链接真实 NVIDIA NGX SDK</b>，运行期 <code>IsSuperResAvailable() == false</code> 时自动回退至 <code>TAAPass</code>（真实现规划于 <b>M22-1</b>）。
+      </div>
     </section>
 
     <section class="card prose" id="taa-code">
@@ -65,8 +68,9 @@ float2 Offset12 = W2 / max(W12, 1e-5);</pre>
     </section>
 
     <section class="card prose" id="postprocess">
-      <h2>3. 第 13 阶段后处理：HDR Bloom 与 ACES Filmic 色调映射</h2>
-      <p><code>ToneMappingPass</code> 首先在 1/4 分辨率上提取超亮像素并执行可分离 9-tap 高斯模糊 Bloom；然后通过 <b>ACES Filmic 有理拟合曲线</b> 把 HDR 线性亮度映射到显示器 <code>[0, 1]</code> 范围——相比 Reinhard 曲线，ACES 在极高亮处会自然向白色去饱和，避免高光死黄/死红并赋予电影级对比度：</p>
+      <h2>3. 第 13 阶段后处理：5 级 Karis Bloom 金字塔与 Slang ACES</h2>
+      <p><code>Bloom.usf</code> 已升级为电影级 <b>5 级渐进式 Karis-Average HDR Bloom 金字塔</b>：<code>BloomExtractCS</code> 执行 13-tap Jimenez 降采样 + Karis 权重 <code>1/(1+Luma)</code> + Soft-Knee 软阈值（防止极亮单像素闪烁）；随后经 4 级 <code>BloomDownsampleCS</code> 与 4 级 <code>BloomUpsampleCS</code>（9-tap 3×3 圆形 Tent 核 <code>(1,2,1;2,4,2;1,2,1)/16</code>）逐级混合回顶层。</p>
+      <p>色调映射由 <b>M16 首个真实一等 Slang 着色器 <code>ToneMappingACES.slang</code></b> 承担，使用 Narkowicz 2015 ACES Filmic 有理拟合曲线，并在输出前检测 <code>isnan/isinf</code>（以品红色 + <code>alpha = 0</code> 哨兵供 <code>verify_regression.py</code> 自动拦截）：</p>
       <div class="demo-box">
         <canvas id="acesCanvas" width="840" height="230"></canvas>
         <div class="controls">
@@ -86,7 +90,8 @@ float2 Offset12 = W2 / max(W12, 1e-5);</pre>
           <tr><td><code>Engine/World/</code></td><td><code>UWorld</code>、13 类 <code>FSceneNode</code>、<code>FAnimationSequence</code>（Transform + SkeletalTracks）、<code>FAnimStateMachine</code> 与 <code>.uscene</code>（支持 <code>AssetCacheDir</code> 字段）。</td></tr>
           <tr><td><code>UnicornEditor/Panels/</code></td><td>场景大纲、属性检视器、3D Gizmo（<span class="kbd">W</span>/<span class="kbd">E</span>/<span class="kbd">R</span>）、滚轮无上限相机速度、10 阶段 <code>SSceneImportModal</code>（多条子进度条 + 取消 + 分帧上传）。</td></tr>
           <tr><td><code>UnicornEditor/Sequencer/</code></td><td><code>SSequencerPanel</code>（关键帧 + 骨骼片段条/Cross-Fade 重叠高亮/拖拽缩放）+ <code>SAnimStateMachinePanel</code>（可视化节点图与 <code>Speed</code> 参数快捷测试）。</td></tr>
-          <tr><td><code>RenderGraphEditor/</code></td><td>阶段拓扑视图 + <b>实时编译 RDG DAG 视图</b>切换、右键热切实现/置空、<code>Ctrl+悬停</code> 资源详情与引脚预览圆点。</td></tr>
+          <tr><td><code>RenderGraphEditor/</code></td><td>阶段拓扑视图 + <b>实时编译 RDG DAG 视图</b>切换、右键热切实现/置空、<b>选中阶段后在右侧属性检视器实时调节参数</b>（如 <code>GIIntensity</code> / <code>GIMaxBounces</code>）、<code>Ctrl+悬停</code> 资源详情与引脚预览圆点。</td></tr>
+          <tr><td><b>剖析与导出面板</b></td><td>集成三线程流水线时间轴剖析面板（详情见 <a href="17-Export-Profiler-QA.html">17 三线程剖析 · 导出 · 门禁</a>）与 <code>文件 → 导出游戏...</code> 异步打包弹窗（仅 Windows <code>.exe</code> 已验收）。</td></tr>
           <tr><td><b>独立进程 PIE</b></td><td><b>为何不共用编辑器进程再开第二条 Vulkan Swapchain 线程？</b>多窗口多 Swapchain 会成倍增加三线程同步与 WSI 销毁竞态风险。编辑器选择把当前世界序列化为 <code>cache/PIE/PIE_Session.uscene</code>（携带 <code>AssetCacheDir</code> 指针，<b>秒级命中同一份 <code>.uasset</code> 缓存</b>），通过 <code>CreateProcessW</code> 启动独立 <code>UnicornGame.exe --pie</code>。支持 <span class="kbd">F1</span>/<span class="kbd">F2</span>/<span class="kbd">F3</span> 切待机/行走/奔跑、<span class="kbd">F4</span> 切驱动模式、<span class="kbd">Space</span> 播放/暂停、<span class="kbd">ESC</span> 退出；关闭窗口自动 <code>EnumWindows + WM_CLOSE</code> 优雅回收。</td></tr>
           <tr><td><b>自动化视觉回归门禁</b></td><td><code>run_regression.bat</code> 调用 <code>tools/verify_regression.py</code>，启用 <code>UNICORN_SYNC_VALIDATION=1</code> 导出 5 个固定机位截图并断言 <b>SSIM ≥ 0.985</b> 与 <b>ValidationErrors = 0</b>。</td></tr>
         </tbody>
@@ -98,14 +103,16 @@ float2 Offset12 = W2 / max(W12, 1e-5);</pre>
       <pre class="tree">Source/
 ├── Runtime/Renderer/Features/
 │   ├── TemporalAA/          # TAAPass + TAAResolve.usf + TAASharpen.usf (RCAS)
-│   └── PostProcess/         # ToneMappingPass + Bloom.usf + ToneMappingACES.usf
-├── Runtime/Engine/          # Core(PIE CLI) / World(AnimSeq+StateMachine) / Pipeline(Blackboard) / Samples
+│   ├── Upscaling/DLSS/      # [Fallback Stub] FNvidiaDLSSContext + DLSSPass (未链接 NGX，见 M22-1)
+│   └── PostProcess/         # ToneMappingPass + Bloom.usf (5 级 Karis) + ToneMappingACES.slang
+├── Export/                  # Common / Windows(✅) / Android([模板]) / Web([静态预览页])
+├── Runtime/Engine/          # Core(PIE/Export CLI) / World(AnimSeq+StateMachine) / Pipeline(Blackboard) / Samples
 ├── Editor/UnicornEditor/    # Core(EditorEngine+PIE子进程) / Panels / Sequencer(+StateMachinePanel) / RenderGraphEditor
-├── Programs/                # UnicornGame (--pie / --dump-frame / --smoke-frames) 与 UnicornEditorApp
-└── Tests/ &amp; tools/          # CoreTests / RDGTests / AssetTests / EngineTests / verify_regression.py</pre>
+├── Programs/                # UnicornGame (--pie / --dump-frame / --smoke-frames / --export-platform) 与 UnicornEditorApp
+└── Tests/ &amp; tools/          # CoreTests / RDGTests / AssetTests / EngineTests / check_shader_contracts.py / verify_regression.py</pre>
     </section>
 
-    <div class="page-nav"><a href="15-SkeletalSkinning-Vegetation.html">← 15 骨骼蒙皮与植被</a><a href="index.html">返回 00 架构总览 →</a></div>
+    <div class="page-nav"><a href="15-SkeletalSkinning-Vegetation.html">← 15 骨骼蒙皮与植被</a><a href="17-Export-Profiler-QA.html">17 三线程剖析 · 跨平台导出 · 门禁 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
