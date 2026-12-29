@@ -29,3 +29,8 @@ CMakeUserPresets.json
 .DS_Store
 Thumbs.db
 *.swp
+
+# Python
+__pycache__/
+*.py[cod]
+tools/__pycache__/

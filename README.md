@@ -92,3 +92,16 @@ StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi hybrid -
 - ✅ **Milestone 6-2**：`FDeferredDecalPass`（OBB 屏幕空间投影延迟贴花，支持纹章圆环/焦痕/科技网格/潮湿水渍覆盖 `GBufferA/B`）与 `FTranslucencyPass`（从远到近排序前向 Alpha 混合半透明 PBR，支持 IOR 菲涅尔反射与水晶球/玻璃幕板/能量块），均已接入独立场景图节点、3D Gizmo 与关键帧动画
 - ✅ **Milestone 6-3**：`FSkeletalSkinningPass`（GPU Compute 4-Bone 线性混合蒙皮，支持待机呼吸/行走摆臂/挥手致意动画）、`FVegetationPass`（双面风场摆动蕨类植被簇与根尖渐变着色）及 `FToneMappingPass` 升级（1/4 分辨率可分离 9-tap HDR Bloom + ACES），至此 **`Default.ugraph` 全部 11/11 固定渲染阶段默认激活**
 - ✅ **场景序列化与仓库解耦**：支持 `.uscene` 场景保存/加载（全部节点、层级、相机、动画序列）、Windows 原生打开/导入/保存对话框、场景私有 `Cache/Assets/`（及预留 `Cache/Shaders/`），并将 Sponza 剥离主库历史、迁入独立 Submodule [UnicornEngineScene](https://github.com/unicorn2022/UnicornEngineScene.git)（`sponza` 分支 + `main` 全量汇总分支）
+- ✅ **Milestone 7**：基于 `FTaskGraph` 的多线程异步场景/模型导入（并行解析、LOD/Meshlet 构建、纹理解码）与可视化进度条、安全取消机制
+- ✅ **Milestone 8**：`FRDGBuilder` 同步闭环（Compute UAV 连续写后读屏障、`FRDGBufferHandle` 一等追踪、WAR 依赖与 Barrier 合批）、`FSceneFrameSnapshot` 三线程竞态根治与零 Vulkan Validation Error
+- ✅ **Milestone 9**：Halton 相机抖动、全场景动态/蒙皮运动向量（Motion Vectors）、独立 `TemporalAA` 阶段及自动化无头视觉回归测试（`run_regression.bat`，SSIM/PSNR 验证）
+- ✅ **Milestone 10**：`FRDGBlackboard` + 注册制 `IRenderFeature` 管线重构、实时 RDG DAG 可视化、Linear Arena `FRHICommandList` 零堆分配命令流与 `VulkanRHI` 模块化拆分
+- ✅ **Milestone 11**：基于 Assimp v5.4.3 的资产全面数据驱动化（标准 glTF/FBX 骨骼动画、扩展透射/折射材质、数据驱动贴花与通用植被），剥离演示硬编码
+- ✅ **Milestone 12**：DDGI 硬件 `VK_KHR_ray_query` 真实几何光追与无硬光追体素回退、动态点光源阴影图集与 C++/HLSL 同源结构契约化（`SharedGpuTypes.h`）
+- ✅ **Milestone 13**：修复 `SkyAndCloud` 地平线空气透视雾断层、清理 Sponza 占位件并重拍基准金图，升级 `verify_regression.py` 图像健康度门禁（NaN/Inf、亮度分布、行间梯度突变检测）
+- ✅ **Milestone 14**：抽取 `DDGICommon.ush` 修复多反弹命中点采样错位并统一 `1/π` 物理能量单位；ReSTIR GI 接入硬件 `VK_KHR_ray_query` 与 Pairwise MIS，显著抑制遮挡误判与空间复用闪烁
+- ✅ **Milestone 15**：落地三线程流水线时间轴剖析 UI 与零阻塞 GPU Cluster 剔除统计；清剿全仓 32 个 `.usf` 裸字节偏移（`check_shader_contracts.py` 0 违规）；补齐 RDG Subresource 屏障、Kahn 拓扑排序、瞬态池 TTL 回收与 VMA 显存别名
+- ✅ **Milestone 16**：`FRenderThread` 双缓冲 Linear Arena 命令流与 `FenceRing`、64B `FGPUMaterialData` 切线空间法线贴图与多散射 BRDF 能量补偿，落地首个真实 Slang 着色器 `ToneMappingACES.slang`
+- ✅ **Milestone 17**：接入 NVIDIA DLSS 套件底座（`DLSS-SR/DLAA` 超分辨率与 `DLRR` 神经降噪重建）、双分辨率解耦、`DLRRGuidePack.usf` 与无 SDK 自动回退 `SVGF/ReLAX + TAA`，默认测试场景接入康奈尔盒与 ReSTIR GI 回归用例
+- ✅ **ReSTIR GI 自发光采样与编辑器体验优化**：构建世界空间功率加权 `EmissiveTriangleBuffer`（CDF），实现自发光三角形 NEE+MIS 与屏幕空间多反弹反馈；特效图点击阶段在左侧独立 `阶段配置` 面板实时调节参数
+- ⏳ **Milestone 18（规划中 / 暂缓）**：跨平台游戏导出与打包系统（Windows `.exe` / Android `.apk` / Web WASM + `WebGPURHI`）
