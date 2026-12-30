@@ -1,7 +1,6 @@
 // ============================================================================
 // Skeletal Mesh G-Buffer Draw Shader
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 

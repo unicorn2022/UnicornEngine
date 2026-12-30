@@ -44,7 +44,7 @@ float3 SphericalFibonacci(uint Idx, uint Total)
 void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint GI : SV_GroupIndex)
 {
     uint ProbeIdx = Gid.x;
-    RWByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
+    ByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
     FDDGIVolumeUniformGPU Vol = VolBuf.Load<FDDGIVolumeUniformGPU>(0u);
     if (ProbeIdx >= Vol.ProbeCountX * Vol.ProbeCountY * Vol.ProbeCountZ)
     {
@@ -58,7 +58,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint GI : SV_
     float Hysteresis = Vol.Hysteresis;
     uint bHasPrev = Vol.bHasPrevAtlas;
 
-    RWByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
+    ByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
     if (GI < RayCount)
     {
         float3 LocalDir = SphericalFibonacci(GI, RayCount);

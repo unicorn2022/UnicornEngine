@@ -267,9 +267,7 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     const auto BuildCompactArgsOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "BuildCompactDispatchArgsCS", EShaderFrequency::Compute });
     const auto CompactTrisOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "CompactTrianglesCS", EShaderFrequency::Compute });
     FShaderCompileRequest CompactVSReq{ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "CompactVisRasterVS", EShaderFrequency::Vertex };
-    CompactVSReq.Defines.push_back({ "UNICORN_READONLY_BINDLESS_BUFFERS", "1" });
     FShaderCompileRequest CompactPSReq{ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "CompactVisRasterPS", EShaderFrequency::Pixel };
-    CompactPSReq.Defines.push_back({ "UNICORN_READONLY_BINDLESS_BUFFERS", "1" });
     const auto CompactVSOut     = SCM.CompileShader(CompactVSReq);
     const auto CompactPSOut     = SCM.CompileShader(CompactPSReq);
     if (BuildTaskArgsOut.bSuccess && BuildCompactArgsOut.bSuccess && CompactTrisOut.bSuccess && CompactVSOut.bSuccess && CompactPSOut.bSuccess)
@@ -589,7 +587,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     PrevNearZ = CurrNearZ;
 
     FRDGTextureHandle VisBuffer = Builder.CreateTexture("VisibilityBuffer",
-        { W, H, 1, 1, EPixelFormat::R32_UINT, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Storage });
+        { W, H, 1, 1, EPixelFormat::R32_UINT, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled });
 
     const uint32 WriteIdx = bHasPrevHiZ ? (1u - HiZReadIdx) : 0u;
     const uint32 ReadIdx  = HiZReadIdx;
@@ -1238,7 +1236,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // Pass 5: Visibility Resolve -> Standardized G-Buffer A/B/C + MotionVector
     // ------------------------------------------------------------------------
     Builder.AddPass("GPUDriven_VisibilityResolve",
-        { { VisBuffer, ERHIAccess::UAVGraphics } },
+        { { VisBuffer, ERHIAccess::SRVGraphics } },
         { { Out.GBufferA, ERHIAccess::RTV }, { Out.GBufferB, ERHIAccess::RTV },
           { Out.GBufferC, ERHIAccess::RTV }, { Out.MotionVector, ERHIAccess::RTV } },
         [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, View, W, H](FRDGPassExecuteContext& Ctx)
@@ -1261,7 +1259,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
 
         FResolvePC RPC{};
         RPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
-        RPC.VisBufferUavIdx          = Ctx.GetTexture(VisBuffer)->GetBindlessUAVIndex();
+        RPC.VisBufferUavIdx          = Ctx.GetTexture(VisBuffer)->GetBindlessIndex();
         RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
         RPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
         RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();

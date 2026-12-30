@@ -38,7 +38,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint TileY = (Idx / PC.GridSizeX) % PC.GridSizeY;
     uint SliceZ = Idx / (PC.GridSizeX * PC.GridSizeY);
 
-    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
     FClusterViewUniformGPU ViewU = ViewBuf.Load<FClusterViewUniformGPU>(0u);
     float4x4 InvProj = UnpackMat4(ViewU.InvProj);
     float NearZ = ViewU.NearZ;
@@ -61,7 +61,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 MaxP = max(max(R00 * ZNear, R10 * ZNear), max(R01 * ZNear, R11 * ZNear));
     MaxP = max(MaxP, max(max(R00 * ZFar, R10 * ZFar), max(R01 * ZFar, R11 * ZFar)));
 
-    RWByteAddressBuffer AABBBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterAABBBufIdx)];
+    RWByteAddressBuffer AABBBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.ClusterAABBBufIdx)];
     FClusterAABBGPU OutAABB;
     OutAABB.MinAndPad = float4(MinP, 0.0);
     OutAABB.MaxAndPad = float4(MaxP, 0.0);

@@ -11,11 +11,6 @@
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 
-#ifdef UNICORN_READONLY_BINDLESS_BUFFERS
-#define UNICORN_COMPACT_BUF ByteAddressBuffer
-#else
-#define UNICORN_COMPACT_BUF RWByteAddressBuffer
-#endif
 
 struct FCompactPC
 {
@@ -41,12 +36,11 @@ struct FCompactPC
 [[vk::push_constant]]
 ConstantBuffer<FCompactPC> PC;
 
-#ifndef UNICORN_READONLY_BINDLESS_BUFFERS
 [numthreads(1, 1, 1)]
 void BuildMeshTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
 {
-    RWByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
-    RWByteAddressBuffer TaskArgs  = BindlessBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
+    ByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    RWByteAddressBuffer TaskArgs  = BindlessRWBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
     uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
     FGPUDrawMeshTasksIndirectCommand Cmd;
     Cmd.GroupCountX = (TotalVisible + 31u) / 32u;
@@ -58,8 +52,8 @@ void BuildMeshTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
 [numthreads(1, 1, 1)]
 void BuildCompactDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
 {
-    RWByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
-    RWByteAddressBuffer DispArgs  = BindlessBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
+    ByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    RWByteAddressBuffer DispArgs  = BindlessRWBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
     uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
     // Fold into 2D grid (ceil(N/64), 64, 1) to stay strictly below Vulkan's 65535 X limit
     FGPUDrawMeshTasksIndirectCommand Cmd;
@@ -72,7 +66,7 @@ void BuildCompactDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
 [numthreads(64, 1, 1)]
 void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
-    RWByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    ByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
     uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
     uint VisIdx = Gid.x * 64u + Gid.y;
     if (VisIdx >= TotalVisible)
@@ -80,17 +74,17 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
         return;
     }
 
-    RWByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
+    ByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
     uint MeshletInstID = VisListBuf.Load<FUIntElemGPU>(VisIdx * sizeof(FUIntElemGPU)).Value;
 
-    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
-    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
-    RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
-    RWByteAddressBuffer IdxBuf    = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
-    RWByteAddressBuffer OutIdxBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedIndexBufIdx)];
-    RWByteAddressBuffer OutMeta   = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
-    RWByteAddressBuffer OutArgs   = BindlessBuffers[NonUniformResourceIndex(PC.CompactedDrawArgsIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    ByteAddressBuffer IdxBuf    = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
+    RWByteAddressBuffer OutIdxBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.CompactedIndexBufIdx)];
+    RWByteAddressBuffer OutMeta   = BindlessRWBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    RWByteAddressBuffer OutArgs   = BindlessRWBuffers[NonUniformResourceIndex(PC.CompactedDrawArgsIdx)];
 
     FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
     FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
@@ -162,7 +156,6 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
         OutMeta.Store<FCompactedTriMetaGPU>(TriSlot * sizeof(FCompactedTriMetaGPU), Meta);
     }
 }
-#endif // !UNICORN_READONLY_BINDLESS_BUFFERS
 
 struct FCompactVSOutput
 {
@@ -173,11 +166,11 @@ struct FCompactVSOutput
 
 FCompactVSOutput CompactVisRasterVS(uint VertexID : SV_VertexID)
 {
-    UNICORN_COMPACT_BUF MetaBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
-    UNICORN_COMPACT_BUF MLInstBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
-    UNICORN_COMPACT_BUF InstBuf    = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    UNICORN_COMPACT_BUF CompIdxBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedIndexBufIdx)];
-    UNICORN_COMPACT_BUF VtxBuf     = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    ByteAddressBuffer MetaBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    ByteAddressBuffer MLInstBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer InstBuf    = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer CompIdxBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedIndexBufIdx)];
+    ByteAddressBuffer VtxBuf     = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
 
     uint TriSlot = VertexID / 3u;
     uint GlobalVertIdx = CompIdxBuf.Load<FUIntElemGPU>(VertexID * sizeof(FUIntElemGPU)).Value;
@@ -211,7 +204,7 @@ uint CompactVisRasterPS(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID) : 
 {
     if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
     {
-        UNICORN_COMPACT_BUF OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
+        ByteAddressBuffer OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
         FInstanceMaterialOverrideGPU Ov = OvBuf.Load<FInstanceMaterialOverrideGPU>(Input.InstanceID * sizeof(FInstanceMaterialOverrideGPU));
         float EffectiveOpacity = saturate(Ov.EffectParams[1] * (1.0 - Ov.EffectParams[0]));
         if (EffectiveOpacity < 0.995 && EffectiveOpacity <= Bayer4x4(uint2(Input.Position.xy)))
@@ -220,8 +213,8 @@ uint CompactVisRasterPS(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID) : 
         }
     }
 
-    UNICORN_COMPACT_BUF MetaBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
-    UNICORN_COMPACT_BUF MatBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+    ByteAddressBuffer MetaBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    ByteAddressBuffer MatBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
 
     FCompactedTriMetaGPU Meta = MetaBuf.Load<FCompactedTriMetaGPU>(PrimID * sizeof(FCompactedTriMetaGPU));
     FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(Meta.MaterialIndex * sizeof(FGPUMaterialData));

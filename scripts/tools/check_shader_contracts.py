@@ -32,6 +32,9 @@ TYPED_LOAD_STORE_RE = re.compile(r"\.(?:Load|Store)<[^>]+>\s*\(([^,)]*)")
 # Matrix loader wrapper calls with raw offsets
 WRAPPER_CALL_RE = re.compile(r"\bLoad(?:MatrixFromBuffer|Mat4\w*)\s*\(([^)]*)\)")
 WRAPPER_DEF_RE = re.compile(r"\bfloat4x4\s+Load(?:MatrixFromBuffer|Mat4\w*)\s*\(")
+# M37-3 (VIS-02): Ban legacy macro and writable view over readonly binding 3
+LEGACY_RO_MACRO_RE = re.compile(r"\bUNICORN_READONLY_BINDLESS_BUFFERS\b")
+RW_ON_RO_BINDLESS_RE = re.compile(r"\bRWByteAddressBuffer\s+\w+\s*=\s*BindlessBuffers\[")
 
 
 def strip_comments(line: str) -> str:
@@ -64,8 +67,13 @@ def main() -> int:
                     continue
 
                 reason = None
+                # Rule 0 (M37-3): ban legacy macro & RW view bound to readonly Binding 3
+                if LEGACY_RO_MACRO_RE.search(code):
+                    reason = "banned-legacy-ro-macro"
+                elif RW_ON_RO_BINDLESS_RE.search(code):
+                    reason = "rw-view-on-readonly-bindless-buffers"
                 # Rule 1: custom wrapper definitions outside SharedGpuTypes.h
-                if WRAPPER_DEF_RE.search(code):
+                elif WRAPPER_DEF_RE.search(code):
                     reason = "custom-mat4-loader-def"
                 # Rule 2: untyped ByteAddressBuffer Load/Store (ignore Texture.Load(int3(...)))
                 elif UNTYPED_LOAD_STORE_RE.search(code) and not TEX_LOAD_ARG_RE.search(code):

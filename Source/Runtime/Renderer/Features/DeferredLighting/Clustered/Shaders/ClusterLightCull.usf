@@ -37,12 +37,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    RWByteAddressBuffer ViewBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
-    RWByteAddressBuffer AABBBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ClusterAABBBufIdx)];
-    RWByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(PC.PointLightBufIdx)];
-    RWByteAddressBuffer GridBuf  = BindlessBuffers[NonUniformResourceIndex(PC.LightGridBufIdx)];
-    RWByteAddressBuffer IdxBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LightIndexListBufIdx)];
-    RWByteAddressBuffer CntBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LightCounterBufIdx)];
+    ByteAddressBuffer ViewBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
+    ByteAddressBuffer AABBBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ClusterAABBBufIdx)];
+    ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(PC.PointLightBufIdx)];
+    RWByteAddressBuffer GridBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.LightGridBufIdx)];
+    RWByteAddressBuffer IdxBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.LightIndexListBufIdx)];
+    RWByteAddressBuffer CntBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.LightCounterBufIdx)];
 
     FClusterViewUniformGPU ViewU = ViewBuf.Load<FClusterViewUniformGPU>(0u);
     float4x4 ViewMat = UnpackMat4(ViewU.View);

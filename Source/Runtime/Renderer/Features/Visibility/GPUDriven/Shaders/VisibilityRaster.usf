@@ -3,7 +3,6 @@
 // Opaque materials: zero texture fetches. Alpha-MASK: discards alpha < cutoff.
 // Outputs packed R32_UINT: ((MeshletInstID + 1) << 7) | (LocalPrimID & 0x7F)
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 

@@ -4,7 +4,6 @@
 //   RenderMode 1.5..2.5  : Velocity-stretched spark streak
 //   RenderMode >= 2.5    : Twinkling 4-point starlight glyph
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 

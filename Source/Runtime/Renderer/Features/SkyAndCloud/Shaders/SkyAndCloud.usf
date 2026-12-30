@@ -284,7 +284,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
-    RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    ByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
 
     FSkyCloudUniformGPU SkyU = UBO.Load<FSkyCloudUniformGPU>(0u);
     float4x4 InvViewProj = UnpackMat4(SkyU.InvViewProj);

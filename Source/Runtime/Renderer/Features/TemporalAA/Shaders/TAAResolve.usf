@@ -144,7 +144,7 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID)
     }
     else
     {
-        RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
+        ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
         FTAAViewUniformGPU ViewU = ViewBuf.Load<FTAAViewUniformGPU>(0u);
         float4x4 InvVPUnjit  = UnpackMat4(ViewU.InvViewProjUnjit);
         float4x4 PrevVPUnjit = UnpackMat4(ViewU.PrevViewProjUnjit);

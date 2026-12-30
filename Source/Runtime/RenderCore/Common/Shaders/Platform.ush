@@ -12,11 +12,8 @@
 #ifndef UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
 [[vk::binding(2, 0)]] RWTexture2D<float4>  BindlessStorageImages[];
 #endif
-#ifdef UNICORN_READONLY_BINDLESS_BUFFERS
 [[vk::binding(3, 0)]] ByteAddressBuffer    BindlessBuffers[];
-#else
-[[vk::binding(3, 0)]] RWByteAddressBuffer  BindlessBuffers[];
-#endif
+[[vk::binding(4, 0)]] RWByteAddressBuffer  BindlessRWBuffers[];
 #ifdef UNICORN_ENABLE_RAY_QUERY
 [[vk::binding(0, 1)]] RaytracingAccelerationStructure BindlessTLAS[2];
 #endif

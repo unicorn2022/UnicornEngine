@@ -1,7 +1,6 @@
 // ============================================================================
 // Cascaded Shadow Map Depth-Only Pass (with Alpha-Cutout Discard Support)
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 
 struct FCSMDepthPC

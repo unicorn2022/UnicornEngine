@@ -29,7 +29,7 @@ ConstantBuffer<FClusterShadePC> PC;
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
-    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
     FClusterViewUniformGPU ViewU = ViewBuf.Load<FClusterViewUniformGPU>(0u);
     uint ViewportW = ViewU.ViewportW;
     uint ViewportH = ViewU.ViewportH;
@@ -103,9 +103,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint SliceZ = (uint)clamp(floor(LogZ * float(PC.GridSizeZ)), 0.0, float(PC.GridSizeZ - 1u));
     uint ClusterIdx = TileX + TileY * PC.GridSizeX + SliceZ * (PC.GridSizeX * PC.GridSizeY);
 
-    RWByteAddressBuffer GridBuf  = BindlessBuffers[NonUniformResourceIndex(PC.LightGridBufIdx)];
-    RWByteAddressBuffer IdxBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LightIndexListBufIdx)];
-    RWByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(PC.PointLightBufIdx)];
+    ByteAddressBuffer GridBuf  = BindlessBuffers[NonUniformResourceIndex(PC.LightGridBufIdx)];
+    ByteAddressBuffer IdxBuf   = BindlessBuffers[NonUniformResourceIndex(PC.LightIndexListBufIdx)];
+    ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(PC.PointLightBufIdx)];
 
     FClusterGridEntryGPU GridEntry = GridBuf.Load<FClusterGridEntryGPU>(ClusterIdx * sizeof(FClusterGridEntryGPU));
     uint Offset = GridEntry.Offset;

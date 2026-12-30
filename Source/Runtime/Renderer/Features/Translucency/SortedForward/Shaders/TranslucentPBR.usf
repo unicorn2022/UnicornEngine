@@ -1,7 +1,6 @@
 // ============================================================================
 // Sorted Forward PBR Translucency Shader (IOR Fresnel + GGX + Sky Reflection)
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/BRDF.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 

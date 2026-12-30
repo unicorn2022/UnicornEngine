@@ -3,7 +3,6 @@
 // Uses compact MeshletUniqueVertices + packed MeshletLocalTriangles buffers
 // emitted by FGPUScene. Outputs packed R32_UINT matching VisibilityResolve.usf.
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 

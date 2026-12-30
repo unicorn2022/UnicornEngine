@@ -13,11 +13,11 @@ bool EvalRayQueryAlphaMaskCandidateWithSkinned(
     uint InstIdx,
     uint PrimIdx,
     float2 Bary,
-    RWByteAddressBuffer InfoBuf,
-    RWByteAddressBuffer RTIdxBuf,
-    RWByteAddressBuffer VtxBuf,
-    RWByteAddressBuffer TriMatBuf,
-    RWByteAddressBuffer MatBuf,
+    ByteAddressBuffer InfoBuf,
+    ByteAddressBuffer RTIdxBuf,
+    ByteAddressBuffer VtxBuf,
+    ByteAddressBuffer TriMatBuf,
+    ByteAddressBuffer MatBuf,
     uint SkinnedRTInstBufIdx,
     uint SkinnedRTInstCount,
     SamplerState RepSamp)
@@ -33,14 +33,14 @@ bool EvalRayQueryAlphaMaskCandidateWithSkinned(
         {
             return true;
         }
-        RWByteAddressBuffer SkinInfoBuf = BindlessBuffers[NonUniformResourceIndex(SkinnedRTInstBufIdx)];
+        ByteAddressBuffer SkinInfoBuf = BindlessBuffers[NonUniformResourceIndex(SkinnedRTInstBufIdx)];
         FSkinnedRTInstanceGPU SInfo = SkinInfoBuf.Load<FSkinnedRTInstanceGPU>(SkinIdx * sizeof(FSkinnedRTInstanceGPU));
         if (SInfo.TriMatBufIdx == 0xFFFFFFFFu || SInfo.MatBufIdx == 0xFFFFFFFFu)
         {
             return true;
         }
-        RWByteAddressBuffer STriMatBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.TriMatBufIdx)];
-        RWByteAddressBuffer SMatBuf    = BindlessBuffers[NonUniformResourceIndex(SInfo.MatBufIdx)];
+        ByteAddressBuffer STriMatBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.TriMatBufIdx)];
+        ByteAddressBuffer SMatBuf    = BindlessBuffers[NonUniformResourceIndex(SInfo.MatBufIdx)];
         uint MatIdx = STriMatBuf.Load<FUIntElemGPU>(PrimIdx * sizeof(FUIntElemGPU)).Value;
         FGPUMaterialData Mat = SMatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
         if ((Mat.Flags & 1u) == 0u)
@@ -52,8 +52,8 @@ bool EvalRayQueryAlphaMaskCandidateWithSkinned(
         {
             return true;
         }
-        RWByteAddressBuffer SVtxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.VertexBufIdx)];
-        RWByteAddressBuffer SIdxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.IndexBufIdx)];
+        ByteAddressBuffer SVtxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.VertexBufIdx)];
+        ByteAddressBuffer SIdxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.IndexBufIdx)];
         FTriangleIndicesGPU Tri = SIdxBuf.Load<FTriangleIndicesGPU>(PrimIdx * sizeof(FTriangleIndicesGPU));
         FSkinnedOutVertexGPU V0 = SVtxBuf.Load<FSkinnedOutVertexGPU>(Tri.I0 * sizeof(FSkinnedOutVertexGPU));
         FSkinnedOutVertexGPU V1 = SVtxBuf.Load<FSkinnedOutVertexGPU>(Tri.I1 * sizeof(FSkinnedOutVertexGPU));
@@ -96,11 +96,11 @@ bool EvalRayQueryAlphaMaskCandidate(
     uint InstIdx,
     uint PrimIdx,
     float2 Bary,
-    RWByteAddressBuffer InfoBuf,
-    RWByteAddressBuffer RTIdxBuf,
-    RWByteAddressBuffer VtxBuf,
-    RWByteAddressBuffer TriMatBuf,
-    RWByteAddressBuffer MatBuf,
+    ByteAddressBuffer InfoBuf,
+    ByteAddressBuffer RTIdxBuf,
+    ByteAddressBuffer VtxBuf,
+    ByteAddressBuffer TriMatBuf,
+    ByteAddressBuffer MatBuf,
     SamplerState RepSamp)
 {
     return EvalRayQueryAlphaMaskCandidateWithSkinned(
@@ -140,10 +140,10 @@ bool LoadSkinnedRTHitFull(
         return false;
     }
 
-    RWByteAddressBuffer SkinInfoBuf = BindlessBuffers[NonUniformResourceIndex(SkinnedRTInstBufIdx)];
+    ByteAddressBuffer SkinInfoBuf = BindlessBuffers[NonUniformResourceIndex(SkinnedRTInstBufIdx)];
     FSkinnedRTInstanceGPU SInfo = SkinInfoBuf.Load<FSkinnedRTInstanceGPU>(SkinIdx * sizeof(FSkinnedRTInstanceGPU));
-    RWByteAddressBuffer SVtxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.VertexBufIdx)];
-    RWByteAddressBuffer SIdxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.IndexBufIdx)];
+    ByteAddressBuffer SVtxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.VertexBufIdx)];
+    ByteAddressBuffer SIdxBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.IndexBufIdx)];
 
     FTriangleIndicesGPU Tri = SIdxBuf.Load<FTriangleIndicesGPU>(PrimIdx * sizeof(FTriangleIndicesGPU));
     FSkinnedOutVertexGPU V0 = SVtxBuf.Load<FSkinnedOutVertexGPU>(Tri.I0 * sizeof(FSkinnedOutVertexGPU));
@@ -176,8 +176,8 @@ bool LoadSkinnedRTHitFull(
 
     if (SInfo.TriMatBufIdx != 0xFFFFFFFFu && SInfo.MatBufIdx != 0xFFFFFFFFu)
     {
-        RWByteAddressBuffer STriMatBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.TriMatBufIdx)];
-        RWByteAddressBuffer SMatBuf    = BindlessBuffers[NonUniformResourceIndex(SInfo.MatBufIdx)];
+        ByteAddressBuffer STriMatBuf = BindlessBuffers[NonUniformResourceIndex(SInfo.TriMatBufIdx)];
+        ByteAddressBuffer SMatBuf    = BindlessBuffers[NonUniformResourceIndex(SInfo.MatBufIdx)];
         uint MatIdx = STriMatBuf.Load<FUIntElemGPU>(PrimIdx * sizeof(FUIntElemGPU)).Value;
         FGPUMaterialData Mat = SMatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
 

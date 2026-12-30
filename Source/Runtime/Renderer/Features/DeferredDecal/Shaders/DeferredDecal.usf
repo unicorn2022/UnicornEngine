@@ -54,8 +54,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    RWByteAddressBuffer ViewBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
-    RWByteAddressBuffer DecalBuf = BindlessBuffers[NonUniformResourceIndex(PC.DecalBufIdx)];
+    ByteAddressBuffer ViewBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    ByteAddressBuffer DecalBuf = BindlessBuffers[NonUniformResourceIndex(PC.DecalBufIdx)];
 
     FDecalViewUniformGPU ViewU = ViewBuf.Load<FDecalViewUniformGPU>(0u);
     float4x4 InvViewProj = UnpackMat4(ViewU.InvViewProj);

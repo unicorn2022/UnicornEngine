@@ -1,7 +1,6 @@
 // ============================================================================
 // Wind-Animated Foliage / Vegetation G-Buffer Shader
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 

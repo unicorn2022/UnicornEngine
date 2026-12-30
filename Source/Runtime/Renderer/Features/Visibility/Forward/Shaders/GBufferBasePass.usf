@@ -2,7 +2,6 @@
 // Forward Visibility Stage -> Standardized G-Buffer Base Pass
 // Supports Bindless Albedo, MetallicRoughness (glTF G=Rough, B=Metal), & Alpha Mask
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 

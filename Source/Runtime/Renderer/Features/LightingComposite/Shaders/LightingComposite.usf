@@ -172,7 +172,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 FresnelWeight = float3(1.0, 1.0, 1.0);
     if (PC.UniformBufIdx != 0xFFFFFFFFu)
     {
-        RWByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+        ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
         FLightingCompositeUniformGPU U = UBuf.Load<FLightingCompositeUniformGPU>(0u);
         float4x4 InvVP = UnpackMat4(U.InvViewProj);
         float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVP);

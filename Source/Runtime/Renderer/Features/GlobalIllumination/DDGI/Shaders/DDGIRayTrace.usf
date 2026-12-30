@@ -54,7 +54,7 @@ float3 ShadeSurfaceHit(
     // 2. Dynamic point lights lighting the hit surface (attenuation matched to ClusteredDeferredLighting)
     if (Vol.PointLightBufIdx != 0xFFFFFFFFu && Vol.PointLightCount > 0u)
     {
-        RWByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(Vol.PointLightBufIdx)];
+        ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(Vol.PointLightBufIdx)];
         uint CappedLights = min(Vol.PointLightCount, 64u);
         for (uint l = 0u; l < CappedLights; ++l)
         {
@@ -88,7 +88,7 @@ float3 ShadeSurfaceHit(
     return Radiance;
 }
 
-float4x4 LoadInstanceWorldMat(RWByteAddressBuffer InstBuf, uint InstIdx)
+float4x4 LoadInstanceWorldMat(ByteAddressBuffer InstBuf, uint InstIdx)
 {
     FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * sizeof(FGPUSceneInstance));
     return UnpackMat4FromArray(Inst.WorldMatrix);
@@ -100,7 +100,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     uint ProbeIdx = Gid.x;
     uint RayIdx = GTid.x;
 
-    RWByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
+    ByteAddressBuffer VolBuf = BindlessBuffers[NonUniformResourceIndex(PC.VolumeBufIdx)];
     FDDGIVolumeUniformGPU Vol = VolBuf.Load<FDDGIVolumeUniformGPU>(0u);
 
     uint TotalProbes = Vol.ProbeCountX * Vol.ProbeCountY * Vol.ProbeCountZ;
@@ -139,12 +139,12 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
         Desc.TMin = 1.0;
         Desc.TMax = MaxProbeDist;
 
-        RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTInstInfoBufIdx)];
-        RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTIndexBufIdx)];
-        RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneVertexBufIdx)];
-        RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneInstanceBufIdx)];
-        RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTTriMatBufIdx)];
-        RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneMaterialBufIdx)];
+        ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTInstInfoBufIdx)];
+        ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTIndexBufIdx)];
+        ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneVertexBufIdx)];
+        ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneInstanceBufIdx)];
+        ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTTriMatBufIdx)];
+        ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneMaterialBufIdx)];
         SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(Vol.LinearRepeatSamplerIdx)];
 
         RayQuery<RAY_FLAG_NONE> Q;
@@ -233,7 +233,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
         bool bHitVoxel = false;
         if (Vol.bHasVoxelGrid != 0u && Vol.VoxelGridBufIdx != 0xFFFFFFFFu)
         {
-            RWByteAddressBuffer VoxBuf = BindlessBuffers[NonUniformResourceIndex(Vol.VoxelGridBufIdx)];
+            ByteAddressBuffer VoxBuf = BindlessBuffers[NonUniformResourceIndex(Vol.VoxelGridBufIdx)];
             float3 VolExt = max(Vol.VolumeMax - Vol.VolumeMin, float3(1.0, 1.0, 1.0));
             float StepSize = max(min(min(VolExt.x / Vol.VoxelGridDimX, VolExt.y / Vol.VoxelGridDimY), VolExt.z / Vol.VoxelGridDimZ) * 0.85, 8.0);
             uint MaxSteps = uint(min(ceil(MaxProbeDist / StepSize), 40.0));
@@ -272,7 +272,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     if (!all(isfinite(Radiance))) Radiance = float3(0.0, 0.0, 0.0);
     else if (Lum > 64.0) Radiance *= (64.0 / Lum);
 
-    RWByteAddressBuffer RayBuf = BindlessBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
+    RWByteAddressBuffer RayBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.RayRadianceBufIdx)];
     FDDGIRayPayloadGPU OutRay;
     OutRay.RadianceR = Radiance.x;
     OutRay.RadianceG = Radiance.y;

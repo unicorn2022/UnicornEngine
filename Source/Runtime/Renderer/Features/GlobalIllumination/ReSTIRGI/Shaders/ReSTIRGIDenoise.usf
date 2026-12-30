@@ -52,7 +52,7 @@ float Luminance(float3 C)
     return dot(C, float3(0.2126, 0.7152, 0.0722));
 }
 
-FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
+FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index)
 {
     FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU));
     uint4 A = uint4(Raw.A[0], Raw.A[1], Raw.A[2], Raw.A[3]);
@@ -76,7 +76,7 @@ groupshared float  SResolveValid[10][10];
 
 void LoadResolveTileSample(
     int2 Coord, uint HalfW, uint HalfH,
-    Texture2D CurrDN, RWByteAddressBuffer ResBuf,
+    Texture2D CurrDN, ByteAddressBuffer ResBuf,
     out float3 OutIrr, out float OutValid)
 {
     OutIrr = float3(0.0, 0.0, 0.0);
@@ -113,14 +113,14 @@ void LoadResolveTileSample(
 [numthreads(8, 8, 1)]
 void ResolveCS(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
-    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
     FReSTIRViewUniformGPU ViewU = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
     uint HalfW = ViewU.HalfW;
     uint HalfH = ViewU.HalfH;
     bool bInBounds = (DTid.x < HalfW && DTid.y < HalfH);
 
     Texture2D CurrDN = BindlessTextures[NonUniformResourceIndex(ResolvePC.CurrDNIdx)];
-    RWByteAddressBuffer ResBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ResBufIdx)];
+    ByteAddressBuffer ResBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ResBufIdx)];
     RWTexture2D<float4> OutFinal = BindlessStorageImages[NonUniformResourceIndex(ResolvePC.OutCurrFinalUavIdx)];
 
     // M26-2: Cooperative 10x10 load with 1px halo eliminates 8x8 workgroup block seams

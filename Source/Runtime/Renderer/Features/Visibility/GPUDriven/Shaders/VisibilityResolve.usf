@@ -3,11 +3,10 @@
 // Uses homogeneous clip-space barycentrics (immune to near-plane clipping w<=0)
 // and analytic UV gradients for SampleGrad Bindless PBR textures.
 // ============================================================================
-#define UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 
-[[vk::binding(2, 0)]] RWTexture2D<uint> BindlessVisImages[];
+[[vk::binding(0, 0)]] Texture2D<uint> BindlessUintTextures[];
 
 struct FResolvePC
 {
@@ -58,7 +57,7 @@ float3 ComputeClipBary(float2 NDC, float3 E0, float3 E1, float3 E2)
     return (abs(Sum) > 1e-12) ? (W / Sum) : float3(1.0, 0.0, 0.0);
 }
 
-void LoadVertex(RWByteAddressBuffer VBuf, uint VertexIndex, out float3 Pos, out float3 Norm, out float2 UV)
+void LoadVertex(ByteAddressBuffer VBuf, uint VertexIndex, out float3 Pos, out float3 Norm, out float2 UV)
 {
     FStaticMeshVertexGPU V = VBuf.Load<FStaticMeshVertexGPU>(VertexIndex * sizeof(FStaticMeshVertexGPU));
     Pos  = V.Position;
@@ -74,9 +73,9 @@ FGBufferOutput MainPS(FVSOutput Input)
     Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
     Out.MotionVector = float2(0.0, 0.0);
 
-    RWByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
     int2 PixelCoord = int2(Input.Position.xy);
-    uint Packed = BindlessVisImages[NonUniformResourceIndex(PC.VisBufferUavIdx)][PixelCoord];
+    uint Packed = BindlessUintTextures[NonUniformResourceIndex(PC.VisBufferUavIdx)].Load(int3(PixelCoord, 0));
     FVisResolveCameraGPU CamU = CamBuf.Load<FVisResolveCameraGPU>(0u);
     if (Packed == 0u)
     {
@@ -94,12 +93,12 @@ FGBufferOutput MainPS(FVSOutput Input)
     uint MeshletInstID = (Packed >> 7u) - 1u;
     uint LocalPrimID   = Packed & 0x7Fu;
 
-    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
-    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
-    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    RWByteAddressBuffer VBuf      = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
-    RWByteAddressBuffer IBuf      = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
-    RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer VBuf      = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    ByteAddressBuffer IBuf      = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
+    ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
 
     FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
     uint InstanceID      = Pair.InstanceID;
@@ -224,7 +223,7 @@ FGBufferOutput MainPS(FVSOutput Input)
     // M30-3: Per-instance dynamic material override (HitFlash / Fresnel Rim / Faded holo tint)
     if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
     {
-        RWByteAddressBuffer OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
+        ByteAddressBuffer OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
         FInstanceMaterialOverrideGPU Ov = OvBuf.Load<FInstanceMaterialOverrideGPU>(InstanceID * sizeof(FInstanceMaterialOverrideGPU));
         float HitS = saturate(Ov.HitFlashColorAndStrength[3]);
         if (HitS > 0.001)

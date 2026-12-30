@@ -5,7 +5,6 @@
 // Supports both shared sequential and per-view parallel culling contexts.
 // Supports zero-fetch opaque depth and alpha-masked cutout discard.
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 

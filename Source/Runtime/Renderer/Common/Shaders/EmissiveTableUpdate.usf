@@ -35,9 +35,9 @@ void TransformAndPowerCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    RWByteAddressBuffer SrcBuf  = BindlessBuffers[NonUniformResourceIndex(PC.SourceBufIdx)];
-    RWByteAddressBuffer DstBuf  = BindlessBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
-    RWByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufIdx)];
+    ByteAddressBuffer SrcBuf  = BindlessBuffers[NonUniformResourceIndex(PC.SourceBufIdx)];
+    RWByteAddressBuffer DstBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
+    ByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufIdx)];
 
     FGPUEmissiveSourceTriangle Src = SrcBuf.Load<FGPUEmissiveSourceTriangle>(Idx * sizeof(FGPUEmissiveSourceTriangle));
     FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Src.InstanceID * sizeof(FGPUSceneInstance));
@@ -81,8 +81,8 @@ void PrefixSumBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uin
     uint Local = GTid.x;
     uint Global = DTid.x;
 
-    RWByteAddressBuffer DstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
-    RWByteAddressBuffer BlockBuf = BindlessBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
+    RWByteAddressBuffer DstBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
+    RWByteAddressBuffer BlockBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
 
     FGPUEmissiveTriangle Tri;
     float Val = 0.0;
@@ -121,7 +121,7 @@ void PrefixSumBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uin
 void ScanBlockSumsCS(uint3 GTid : SV_GroupThreadID)
 {
     uint Local = GTid.x;
-    RWByteAddressBuffer BlockBuf = BindlessBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
+    RWByteAddressBuffer BlockBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
 
     float Val = (Local < PC.NumBlocks) ? BlockBuf.Load<float>(Local * sizeof(float)) : 0.0;
     GScanData[Local] = Val;
@@ -159,8 +159,8 @@ void NormalizeCdfCS(uint3 Gid : SV_GroupID, uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    RWByteAddressBuffer DstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
-    RWByteAddressBuffer BlockBuf = BindlessBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
+    RWByteAddressBuffer DstBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
+    RWByteAddressBuffer BlockBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
 
     float BlockOffset = BlockBuf.Load<float>(Gid.x * sizeof(float));
     float TotalPower  = BlockBuf.Load<float>(PC.NumBlocks * sizeof(float));

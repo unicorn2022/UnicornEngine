@@ -217,10 +217,10 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
 {
     bOutOccludedByHiZ = false;
 
-    RWByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
-    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
-    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
 
     FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
     float4x4 CurrViewProj = UnpackMat4(CamU.CurrViewProj);
@@ -273,8 +273,8 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
 
 void EmitMeshletDrawCommand(uint MeshletInstID)
 {
-    RWByteAddressBuffer ArgsBuf = BindlessBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
-    RWByteAddressBuffer CntBuf  = BindlessBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
+    RWByteAddressBuffer ArgsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
+    RWByteAddressBuffer CntBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
 
     uint DrawIdx = 0;
     CntBuf.InterlockedAdd(0, 1u, DrawIdx);
@@ -302,7 +302,7 @@ void Phase1CullCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    RWByteAddressBuffer FlagsBuf = BindlessBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
+    RWByteAddressBuffer FlagsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
     bool bUseHiZ = (PC.PackHiZMipUse >> 16u) != 0u;
     bool bOccludedByHiZ = false;
     FUIntElemGPU Elem;
@@ -330,7 +330,7 @@ void Phase2CullCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    RWByteAddressBuffer FlagsBuf = BindlessBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
+    RWByteAddressBuffer FlagsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
     uint PrevFlag = FlagsBuf.Load<FUIntElemGPU>(MeshletInstID * sizeof(FUIntElemGPU)).Value;
     FUIntElemGPU Elem;
     if (PrevFlag != 2u)
@@ -356,7 +356,7 @@ void CullBlockScanCS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThre
     uint Val = 0u;
     if (Idx < PC.MeshletInstanceCount)
     {
-        RWByteAddressBuffer FlagsBuf = BindlessBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
+        RWByteAddressBuffer FlagsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
         uint Flag = FlagsBuf.Load<FUIntElemGPU>(Idx * sizeof(FUIntElemGPU)).Value;
         Val = (Flag == 1u) ? 1u : 0u;
     }
@@ -379,7 +379,7 @@ void CullBlockScanCS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThre
 
     if (Idx < PC.MeshletInstanceCount)
     {
-        RWByteAddressBuffer PrefixBuf = BindlessBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
+        RWByteAddressBuffer PrefixBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
         FUIntElemGPU P;
         P.Value = Excl;
         PrefixBuf.Store<FUIntElemGPU>(Idx * sizeof(FUIntElemGPU), P);
@@ -387,7 +387,7 @@ void CullBlockScanCS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThre
 
     if (Tid == 255u)
     {
-        RWByteAddressBuffer BlockSumsBuf = BindlessBuffers[NonUniformResourceIndex(PC.CullBlockSumsIdx)];
+        RWByteAddressBuffer BlockSumsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.CullBlockSumsIdx)];
         FUIntElemGPU S;
         S.Value = Incl;
         BlockSumsBuf.Store<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU), S);
@@ -399,7 +399,7 @@ void CullGlobalScanCS(uint3 GTid : SV_GroupThreadID)
 {
     uint Tid = GTid.x;
     uint NumBlocks = (PC.MeshletInstanceCount + 255u) / 256u;
-    RWByteAddressBuffer BlockSumsBuf = BindlessBuffers[NonUniformResourceIndex(PC.CullBlockSumsIdx)];
+    RWByteAddressBuffer BlockSumsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.CullBlockSumsIdx)];
 
     uint RunningBase = 0u;
     for (uint Base = 0u; Base < NumBlocks; Base += 256u)
@@ -437,7 +437,7 @@ void CullGlobalScanCS(uint3 GTid : SV_GroupThreadID)
 
     if (Tid == 0u)
     {
-        RWByteAddressBuffer CntBuf = BindlessBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
+        RWByteAddressBuffer CntBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
         FUIntElemGPU TotalElem;
         TotalElem.Value = RunningBase;
         CntBuf.Store<FUIntElemGPU>(0u, TotalElem);
@@ -453,13 +453,13 @@ void CullScatterCS(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID)
         return;
     }
 
-    RWByteAddressBuffer FlagsBuf = BindlessBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
+    RWByteAddressBuffer FlagsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
     uint Flag = FlagsBuf.Load<FUIntElemGPU>(Idx * sizeof(FUIntElemGPU)).Value;
     if (Flag == 1u)
     {
-        RWByteAddressBuffer PrefixBuf    = BindlessBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
-        RWByteAddressBuffer BlockSumsBuf = BindlessBuffers[NonUniformResourceIndex(PC.CullBlockSumsIdx)];
-        RWByteAddressBuffer ArgsBuf      = BindlessBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
+        RWByteAddressBuffer PrefixBuf    = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
+        RWByteAddressBuffer BlockSumsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.CullBlockSumsIdx)];
+        RWByteAddressBuffer ArgsBuf      = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
 
         uint LocalOff  = PrefixBuf.Load<FUIntElemGPU>(Idx * sizeof(FUIntElemGPU)).Value;
         uint GlobalOff = BlockSumsBuf.Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;

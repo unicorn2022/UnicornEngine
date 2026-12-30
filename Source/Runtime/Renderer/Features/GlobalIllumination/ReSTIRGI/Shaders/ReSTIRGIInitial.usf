@@ -99,14 +99,14 @@ float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensi
     return EvalPhysicalSky(RayDir, SunDir, SunCol, SunIntensity, false);
 }
 
-float4x4 LoadInstanceWorldMat(RWByteAddressBuffer InstBuf, uint InstIdx)
+float4x4 LoadInstanceWorldMat(ByteAddressBuffer InstBuf, uint InstIdx)
 {
     FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * sizeof(FGPUSceneInstance));
     return UnpackMat4FromArray(Inst.WorldMatrix);
 }
 
 bool SampleEmissiveTriangle(
-    RWByteAddressBuffer EmBuf,
+    ByteAddressBuffer EmBuf,
     uint Count,
     float U,
     float2 BaryU,
@@ -150,11 +150,11 @@ bool SampleEmissiveTriangle(
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
 bool TraceEmissiveShadowRay(
     in FReSTIRViewUniformGPU View,
-    RWByteAddressBuffer InfoBuf,
-    RWByteAddressBuffer RTIdxBuf,
-    RWByteAddressBuffer VtxBuf,
-    RWByteAddressBuffer TriMatBuf,
-    RWByteAddressBuffer MatBuf,
+    ByteAddressBuffer InfoBuf,
+    ByteAddressBuffer RTIdxBuf,
+    ByteAddressBuffer VtxBuf,
+    ByteAddressBuffer TriMatBuf,
+    ByteAddressBuffer MatBuf,
     SamplerState RepSamp,
     float3 Origin,
     float3 Dir,
@@ -225,7 +225,7 @@ float3 EvalEmissiveNEEAtHit(
         return float3(0.0, 0.0, 0.0);
     }
 
-    RWByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
+    ByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
     const uint NEECands = 4u;
     float3 BestPos = 0, BestEm = 0;
     float BestNdotL = 0.0, BestTarget = 0.0;
@@ -263,11 +263,11 @@ float3 EvalEmissiveNEEAtHit(
     float3 Dir = ToL / Dist;
     float HitBias = max(0.25, length(HitPos - View.CameraPos) * 0.0005);
 
-    RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
-    RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
-    RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
-    RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
-    RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
+    ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
+    ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
+    ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
+    ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
+    ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
     SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
     float3 VisPos = BestPos;
     if (!TraceEmissiveShadowRay(View, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, HitPos + HitN * HitBias, Dir, Dist, HitBias, VisPos))
@@ -304,11 +304,11 @@ float3 EvalDirectAndSun(in FReSTIRViewUniformGPU View, float3 HitPos, float3 Hit
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
         if (bUseRTShadow)
         {
-            RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
-            RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
-            RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
-            RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
-            RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
+            ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
+            ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
+            ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
+            ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
+            ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
             SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
             RayDesc SDesc;
             SDesc.Origin    = HitPos + HitN * HitBias;
@@ -344,7 +344,7 @@ float3 EvalDirectAndSun(in FReSTIRViewUniformGPU View, float3 HitPos, float3 Hit
     // 2. Dynamic point lights (matched to ClusteredDeferredLighting attenuation + RT shadow ray)
     if (View.PointLightBufIdx != 0xFFFFFFFFu && View.PointLightCount > 0u)
     {
-        RWByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(View.PointLightBufIdx)];
+        ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(View.PointLightBufIdx)];
         uint CappedLights = min(View.PointLightCount, 64u);
         for (uint l = 0u; l < CappedLights; ++l)
         {
@@ -360,11 +360,11 @@ float3 EvalDirectAndSun(in FReSTIRViewUniformGPU View, float3 HitPos, float3 Hit
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
                 if (bUseRTShadow)
                 {
-                    RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
-                    RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
-                    RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
-                    RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
-                    RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
+                    ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
+                    ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
+                    ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
+                    ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
+                    ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
                     SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
                     RayDesc PDesc;
                     PDesc.Origin    = HitPos + HitN * HitBias;
@@ -480,12 +480,12 @@ float3 ShadeRTHit(
             float3 SunDir = normalize(View.DirLightDir);
             float MaxContT = 1e7;
 
-            RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
-            RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
-            RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
-            RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneInstanceBufIdx)];
-            RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
-            RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
+            ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
+            ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
+            ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
+            ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneInstanceBufIdx)];
+            ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
+            ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
             SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
 
             [loop]
@@ -591,7 +591,7 @@ float3 ShadeRTHit(
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
-    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
     FReSTIRViewUniformGPU View = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
     uint HalfW = View.HalfW;
     uint HalfH = View.HalfH;
@@ -601,7 +601,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     uint PixelIdx = DTid.y * HalfW + DTid.x;
-    RWByteAddressBuffer OutRes = BindlessBuffers[NonUniformResourceIndex(PC.OutReservoirBufIdx)];
+    RWByteAddressBuffer OutRes = BindlessRWBuffers[NonUniformResourceIndex(PC.OutReservoirBufIdx)];
     RWTexture2D<float4> OutDN  = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthNormUavIdx)];
 
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
@@ -674,18 +674,18 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         const float RayBias = max(0.25, LinearCm * 0.0005);
         float3 SunDir = normalize(View.DirLightDir);
         Texture2D PrevColorTex        = BindlessTextures[NonUniformResourceIndex(PC.PrevColorIdx)];
-        RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
-        RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
-        RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
-        RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneInstanceBufIdx)];
-        RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
-        RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
+        ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
+        ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
+        ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
+        ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneInstanceBufIdx)];
+        ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
+        ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
         SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
 
         float EmTotalPower = 0.0;
         if (bHasEmissive)
         {
-            RWByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
+            ByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
             EmTotalPower = EmBuf.Load<FGPUEmissiveTriangle>(0u).TotalPower;
 
             // Strategy 1: 2 streams x 8-candidate local ALU RIS NEE (only 2 shadow rays total)
@@ -865,11 +865,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float p1 = 0.0;
             if (bHasEmissive && View.EmissiveTriLookupBufIdx != 0xFFFFFFFFu && HitGlobalTriIdx != 0xFFFFFFFFu)
             {
-                RWByteAddressBuffer EmLookupBuf = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriLookupBufIdx)];
+                ByteAddressBuffer EmLookupBuf = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriLookupBufIdx)];
                 uint EmTriIdx = EmLookupBuf.Load<FUIntElemGPU>(HitGlobalTriIdx * sizeof(FUIntElemGPU)).Value;
                 if (EmTriIdx != 0xFFFFFFFFu && EmTriIdx < View.EmissiveTriCount)
                 {
-                    RWByteAddressBuffer EmBufHit = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
+                    ByteAddressBuffer EmBufHit = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
                     FGPUEmissiveTriangle ETri = EmBufHit.Load<FGPUEmissiveTriangle>(EmTriIdx * sizeof(FGPUEmissiveTriangle));
                     float AreaPdf = ETri.Power / max(ETri.TotalPower * ETri.Area, 1e-20);
                     float CosLight = max(abs(dot(HitNorm, -RayDir)), 0.05);

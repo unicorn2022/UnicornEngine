@@ -27,7 +27,7 @@ float Luminance(float3 C)
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
-    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
     FDenoiseViewUniformGPU DU = ViewBuf.Load<FDenoiseViewUniformGPU>(0u);
     uint HalfW = DU.HalfW;
     uint HalfH = DU.HalfH;

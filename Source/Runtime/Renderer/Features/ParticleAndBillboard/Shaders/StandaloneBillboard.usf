@@ -1,7 +1,6 @@
 // ============================================================================
 // Standalone Scene Graph Billboard Renderer (SoftGlow / RingBeacon / StarFlare)
 // ============================================================================
-#define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 

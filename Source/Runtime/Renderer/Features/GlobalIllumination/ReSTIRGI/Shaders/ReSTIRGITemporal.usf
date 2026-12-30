@@ -57,7 +57,7 @@ float Rand01(inout uint State)
     return float(State & 0x00FFFFFFu) / float(0x01000000u);
 }
 
-FReservoir LoadReservoir(RWByteAddressBuffer Buf, uint Index)
+FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index)
 {
     FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU));
     uint4 A = uint4(Raw.A[0], Raw.A[1], Raw.A[2], Raw.A[3]);
@@ -188,11 +188,11 @@ bool CheckTemporalVisibility(
                     View.GPUSceneRTTriMatBufIdx != 0xFFFFFFFFu &&
                     View.GPUSceneMaterialBufIdx != 0xFFFFFFFFu)
                 {
-                    RWByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
-                    RWByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
-                    RWByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
-                    RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
-                    RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
+                    ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
+                    ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
+                    ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneVertexBufIdx)];
+                    ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
+                    ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
                     SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
                     if (EvalRayQueryAlphaMaskCandidateWithSkinned(
                         Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
@@ -217,7 +217,7 @@ bool CheckTemporalVisibility(
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
-    RWByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
     FReSTIRViewUniformGPU ViewU = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
     uint HalfW = ViewU.HalfW;
     uint HalfH = ViewU.HalfH;
@@ -229,9 +229,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint FrameIdx = ViewU.FrameIdx;
     uint PixelIdx = DTid.y * HalfW + DTid.x;
 
-    RWByteAddressBuffer CurrBuf = BindlessBuffers[NonUniformResourceIndex(PC.CurrResBufIdx)];
-    RWByteAddressBuffer PrevBuf = BindlessBuffers[NonUniformResourceIndex(PC.PrevResBufIdx)];
-    RWByteAddressBuffer OutBuf  = BindlessBuffers[NonUniformResourceIndex(PC.OutResBufIdx)];
+    ByteAddressBuffer CurrBuf = BindlessBuffers[NonUniformResourceIndex(PC.CurrResBufIdx)];
+    ByteAddressBuffer PrevBuf = BindlessBuffers[NonUniformResourceIndex(PC.PrevResBufIdx)];
+    RWByteAddressBuffer OutBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.OutResBufIdx)];
 
     Texture2D CurrDN = BindlessTextures[NonUniformResourceIndex(PC.CurrDNIdx)];
     float4 DN = CurrDN.Load(int3(DTid.xy, 0));

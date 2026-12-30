@@ -52,10 +52,10 @@ void ShadowCullCS(uint3 DTid : SV_DispatchThreadID)
     uint ViewIdx = (PC.bParallelMultiView != 0u) ? (PC.FirstViewIndex + DTid.y) : PC.ViewIndex;
     uint ContextIdx = (PC.bParallelMultiView != 0u) ? ViewIdx : 0u;
 
-    RWByteAddressBuffer ViewsBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ShadowViewsBufIdx)];
-    RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
-    RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    RWByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer ViewsBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ShadowViewsBufIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
 
     FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
     FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
@@ -95,8 +95,8 @@ void ShadowCullCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    RWByteAddressBuffer CntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
-    RWByteAddressBuffer OutBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListOrArgsIdx)];
+    RWByteAddressBuffer CntBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    RWByteAddressBuffer OutBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.VisibleListOrArgsIdx)];
 
     uint CntByteOff = ContextIdx * sizeof(FUIntElemGPU);
     uint BaseElemOff = ContextIdx * PC.PerViewSlotCapacity;
@@ -127,8 +127,8 @@ void ShadowBuildTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
 {
     uint ContextIdx = (PC.bParallelMultiView != 0u) ? (PC.FirstViewIndex + DTid.x) : 0u;
 
-    RWByteAddressBuffer CntBuf   = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
-    RWByteAddressBuffer TaskArgs = BindlessBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
+    RWByteAddressBuffer CntBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    RWByteAddressBuffer TaskArgs = BindlessRWBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
 
     uint TotalVisible = CntBuf.Load<FUIntElemGPU>(ContextIdx * sizeof(FUIntElemGPU)).Value;
     FShadowTaskArgsSlotGPU Cmd;

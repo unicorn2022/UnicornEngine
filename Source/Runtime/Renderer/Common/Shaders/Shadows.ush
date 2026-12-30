@@ -102,7 +102,7 @@ float SampleCSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal
         return 1.0;
     }
 
-    RWByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
+    ByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
     FCSMShadowHeaderGPU H = ShadowBuf.Load<FCSMShadowHeaderGPU>(0u);
     if (H.bDirectionalCastShadow == 0u)
     {
@@ -168,7 +168,7 @@ float SamplePointLightShadow(uint ShadowDataBufIdx, int ShadowSlot, float3 World
         return 1.0;
     }
 
-    RWByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
+    ByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
     FCSMShadowHeaderGPU H = ShadowBuf.Load<FCSMShadowHeaderGPU>(0u);
     float LocalRes = max(H.LocalAtlasResolution, 1.0);
     if (H.LocalShadowAtlasTexIdx == 0xFFFFFFFFu || uint(ShadowSlot) >= H.LocalShadowCount)

@@ -150,7 +150,7 @@ void RespawnParticle(
 [numthreads(64, 1, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
-    RWByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    ByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
     FParticleViewUniformGPU ViewU = UBO.Load<FParticleViewUniformGPU>(0u);
     uint ActiveCount = ViewU.Params[0];
     uint Idx = DTid.x;
@@ -162,7 +162,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float TimeSec  = ViewU.TimeSec;
     float DeltaSec = ViewU.RightDt.w;
 
-    RWByteAddressBuffer Emitters = BindlessBuffers[NonUniformResourceIndex(PC.EmitterBufIdx)];
+    ByteAddressBuffer Emitters = BindlessBuffers[NonUniformResourceIndex(PC.EmitterBufIdx)];
     FParticleEmitterGPU Em;
     bool bFound = false;
     for (uint e = 0u; e < PC.EmitterCount; ++e)
@@ -189,7 +189,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float  SimSpeed  = clamp(ColASpd.w, 0.0, 5.0);
     uint   Style     = Em.RangeAndStyle[2];
 
-    RWByteAddressBuffer Particles = BindlessBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
+    RWByteAddressBuffer Particles = BindlessRWBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
 
     if (ViewU.Params[2] != 0u)
     {

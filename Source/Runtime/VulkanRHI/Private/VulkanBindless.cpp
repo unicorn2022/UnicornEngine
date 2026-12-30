@@ -4,7 +4,7 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
 {
     const bool bEnableAS = Capabilities.bRayQuery;
 
-    VkDescriptorSetLayoutBinding Bindings[4]{};
+    VkDescriptorSetLayoutBinding Bindings[5]{};
     Bindings[0].binding = 0;
     Bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     Bindings[0].descriptorCount = GMaxBindlessTextures;
@@ -20,25 +20,32 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
     Bindings[2].descriptorCount = GMaxBindlessStorageImages;
     Bindings[2].stageFlags = VK_SHADER_STAGE_ALL;
 
+    // Binding 3: Read-only ByteAddressBuffer[] (SPIR-V NonWritable -> scalar/constant cache)
     Bindings[3].binding = 3;
     Bindings[3].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     Bindings[3].descriptorCount = GMaxBindlessStorageBuffers;
     Bindings[3].stageFlags = VK_SHADER_STAGE_ALL;
 
+    // Binding 4: Read-write RWByteAddressBuffer[] (Compute UAV writes)
+    Bindings[4].binding = 4;
+    Bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    Bindings[4].descriptorCount = GMaxBindlessStorageBuffers;
+    Bindings[4].stageFlags = VK_SHADER_STAGE_ALL;
+
     const VkDescriptorBindingFlags CommonFlags =
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-    VkDescriptorBindingFlags Flags[4] = { CommonFlags, CommonFlags, CommonFlags, CommonFlags };
+    VkDescriptorBindingFlags Flags[5] = { CommonFlags, CommonFlags, CommonFlags, CommonFlags, CommonFlags };
 
     VkDescriptorSetLayoutBindingFlagsCreateInfo FlagsInfo{};
     FlagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-    FlagsInfo.bindingCount = 4u;
+    FlagsInfo.bindingCount = 5u;
     FlagsInfo.pBindingFlags = Flags;
 
     VkDescriptorSetLayoutCreateInfo LayoutInfo{};
     LayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     LayoutInfo.pNext = &FlagsInfo;
     LayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    LayoutInfo.bindingCount = 4u;
+    LayoutInfo.bindingCount = 5u;
     LayoutInfo.pBindings = Bindings;
     if (vkCreateDescriptorSetLayout(Device, &LayoutInfo, nullptr, &BindlessSetLayout) != VK_SUCCESS)
     {
@@ -49,7 +56,7 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  GMaxBindlessTextures },
         { VK_DESCRIPTOR_TYPE_SAMPLER,        GMaxBindlessSamplers },
         { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  GMaxBindlessStorageImages },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GMaxBindlessStorageBuffers }
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GMaxBindlessStorageBuffers * 2u }
     };
 
     VkDescriptorPoolCreateInfo PoolInfo{};
@@ -294,13 +301,21 @@ void FVulkanDynamicRHI::UpdateBindlessStorageBuffer(uint32 Slot, VkBuffer Buffer
     BufInfo.offset = 0;
     BufInfo.range = Range;
 
-    VkWriteDescriptorSet Write{};
-    Write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-    Write.dstSet = BindlessDescriptorSet;
-    Write.dstBinding = 3;
-    Write.dstArrayElement = Slot;
-    Write.descriptorCount = 1;
-    Write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    Write.pBufferInfo = &BufInfo;
-    vkUpdateDescriptorSets(Device, 1, &Write, 0, nullptr);
+    VkWriteDescriptorSet Writes[2]{};
+    Writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    Writes[0].dstSet = BindlessDescriptorSet;
+    Writes[0].dstBinding = 3;
+    Writes[0].dstArrayElement = Slot;
+    Writes[0].descriptorCount = 1;
+    Writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    Writes[0].pBufferInfo = &BufInfo;
+
+    Writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    Writes[1].dstSet = BindlessDescriptorSet;
+    Writes[1].dstBinding = 4;
+    Writes[1].dstArrayElement = Slot;
+    Writes[1].descriptorCount = 1;
+    Writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    Writes[1].pBufferInfo = &BufInfo;
+    vkUpdateDescriptorSets(Device, 2, Writes, 0, nullptr);
 }
