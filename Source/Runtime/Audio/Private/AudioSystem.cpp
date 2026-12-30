@@ -218,7 +218,7 @@ void FAudioSystem::StopBGM(float FadeOutSec)
 #endif
 }
 
-bool FAudioSystem::PlaySFX(const FString& FilePath, float Volume, bool bSpatial3D, const FVector& WorldPos, float MaxDistanceCm)
+bool FAudioSystem::PlaySFX(const FString& FilePath, float Volume, bool bSpatial3D, const FVector& WorldPos, float MaxDistanceCm, float MinGain)
 {
     if (!bInitialized || FilePath.empty()) return false;
 #if defined(UNICORN_HAS_MINIAUDIO) && UNICORN_HAS_MINIAUDIO
@@ -240,23 +240,25 @@ bool FAudioSystem::PlaySFX(const FString& FilePath, float Volume, bool bSpatial3
     }
     V.bLoaded = true;
     V.bSpatial = bSpatial3D;
-    ma_sound_set_spatialization_enabled(&V.Sound, bSpatial3D ? MA_TRUE : MA_FALSE);
+    // Disable miniaudio's built-in inverse-distance curve so we never double-attenuate
+    // against ComputeSpatialAttenuation (which previously silenced arena SFX at 23-35 m).
+    ma_sound_set_spatialization_enabled(&V.Sound, MA_FALSE);
     if (bSpatial3D)
     {
-        ma_sound_set_position(&V.Sound, WorldPos.X * 0.01f, WorldPos.Y * 0.01f, WorldPos.Z * 0.01f);
-        ma_sound_set_min_distance(&V.Sound, 1.5f);
-        ma_sound_set_max_distance(&V.Sound, std::max(2.0f, MaxDistanceCm * 0.01f));
         const auto Att = ComputeSpatialAttenuation(ListenerPos, ListenerForward, ListenerUp, WorldPos, 150.0f, MaxDistanceCm);
-        ma_sound_set_volume(&V.Sound, std::clamp(Volume, 0.0f, 2.0f) * Att.Gain);
+        const float Gain = std::max(std::clamp(MinGain, 0.0f, 1.0f), Att.Gain);
+        ma_sound_set_pan(&V.Sound, std::clamp(Att.Pan * 0.55f, -0.8f, 0.8f));
+        ma_sound_set_volume(&V.Sound, std::clamp(Volume, 0.0f, 2.0f) * Gain);
     }
     else
     {
+        ma_sound_set_pan(&V.Sound, 0.0f);
         ma_sound_set_volume(&V.Sound, std::clamp(Volume, 0.0f, 2.0f));
     }
     ma_sound_start(&V.Sound);
     return true;
 #else
-    (void)Volume; (void)bSpatial3D; (void)WorldPos; (void)MaxDistanceCm;
+    (void)Volume; (void)bSpatial3D; (void)WorldPos; (void)MaxDistanceCm; (void)MinGain;
     return false;
 #endif
 }

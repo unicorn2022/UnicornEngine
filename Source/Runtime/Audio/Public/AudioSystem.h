@@ -31,8 +31,8 @@ public:
     void SetBGMVolume(float Volume);
     void StopBGM(float FadeOutSec = 0.4f);
 
-    // Pooled SFX playback (optional 3D world position)
-    bool PlaySFX(const FString& FilePath, float Volume = 1.0f, bool bSpatial3D = false, const FVector& WorldPos = FVector(0.0f, 0.0f, 0.0f), float MaxDistanceCm = 2500.0f);
+    // Pooled SFX playback (optional 3D world position; MinGain keeps tactical-camera SFX audible)
+    bool PlaySFX(const FString& FilePath, float Volume = 1.0f, bool bSpatial3D = false, const FVector& WorldPos = FVector(0.0f, 0.0f, 0.0f), float MaxDistanceCm = 2500.0f, float MinGain = 0.0f);
 
     void Tick(float DeltaSec);
 
