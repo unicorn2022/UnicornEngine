@@ -400,6 +400,45 @@ int main()
             LOD.Vertices[0].Tangent[3], LOD.Vertices[3].Tangent[3]);
     }
 
+    // 12. Regression test: glTF import with bConvertToUECoords=true must preserve outward winding
+    {
+        const FString StagePath = FPaths::ScenesDir() + "/LuoTianyiDate/Assets/LuoTianyiConcertStage.gltf";
+        if (std::filesystem::exists(StagePath))
+        {
+            FAssimpImporter StageImporter;
+            FAssetImportOptions StageOpts;
+            StageOpts.bConvertToUECoords = true;
+            auto Stage = StageImporter.ImportStaticMesh(StagePath, StageOpts);
+            check(Stage != nullptr && !Stage->RenderData.LODs.empty());
+            const auto& LOD0 = Stage->RenderData.LODs[0];
+            size_t PosCount = 0;
+            size_t TotalCount = LOD0.Indices.size() / 3;
+            for (size_t t = 0; t < TotalCount; ++t)
+            {
+                const auto& V0 = LOD0.Vertices[LOD0.Indices[t * 3 + 0]];
+                const auto& V1 = LOD0.Vertices[LOD0.Indices[t * 3 + 1]];
+                const auto& V2 = LOD0.Vertices[LOD0.Indices[t * 3 + 2]];
+                const FVector P0(V0.Position[0], V0.Position[1], V0.Position[2]);
+                const FVector P1(V1.Position[0], V1.Position[1], V1.Position[2]);
+                const FVector P2(V2.Position[0], V2.Position[1], V2.Position[2]);
+                const FVector GN = FVector::CrossProduct(P1 - P0, P2 - P0);
+                const FVector VN(
+                    V0.Normal[0] + V1.Normal[0] + V2.Normal[0],
+                    V0.Normal[1] + V1.Normal[1] + V2.Normal[1],
+                    V0.Normal[2] + V1.Normal[2] + V2.Normal[2]);
+                if (FVector::DotProduct(GN, VN) >= 0.0f)
+                {
+                    ++PosCount;
+                }
+            }
+            const float Ratio = TotalCount > 0 ? (static_cast<float>(PosCount) / static_cast<float>(TotalCount)) : 0.0f;
+            checkf(Ratio > 0.90f, "Stage winding flipped! Positive ratio=%.3f (%zu/%zu)", Ratio, PosCount, TotalCount);
+            UNICORN_LOG(LogAssetCore, Display,
+                "[PASS] 坐标转换绕序反转回归测试 (LuoTianyiConcertStage 正向绕序=%.2f%%, %zu/%zu)",
+                Ratio * 100.0f, PosCount, TotalCount);
+        }
+    }
+
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");
     return 0;
 }

@@ -752,14 +752,26 @@ namespace
             }
 
             Bucket.Indices.reserve(Bucket.Indices.size() + static_cast<size_t>(Mesh->mNumFaces) * 3u);
+            // ConvertPositionToUE (x,y,z)->(-z,x,y) has Jacobian determinant -1 (reflection);
+            // flip triangle winding so geometric normal cross(P1-P0, P2-P0) stays aligned with vertex normals.
+            const bool bFlipWinding = Options.bConvertToUECoords ^ (!bMeshSkinned && Global.Determinant() < 0.0f);
             for (unsigned int f = 0; f < Mesh->mNumFaces; ++f)
             {
                 const aiFace& Face = Mesh->mFaces[f];
                 if (Face.mNumIndices == 3)
                 {
-                    Bucket.Indices.push_back(BaseVertex + Face.mIndices[0]);
-                    Bucket.Indices.push_back(BaseVertex + Face.mIndices[1]);
-                    Bucket.Indices.push_back(BaseVertex + Face.mIndices[2]);
+                    if (bFlipWinding)
+                    {
+                        Bucket.Indices.push_back(BaseVertex + Face.mIndices[0]);
+                        Bucket.Indices.push_back(BaseVertex + Face.mIndices[2]);
+                        Bucket.Indices.push_back(BaseVertex + Face.mIndices[1]);
+                    }
+                    else
+                    {
+                        Bucket.Indices.push_back(BaseVertex + Face.mIndices[0]);
+                        Bucket.Indices.push_back(BaseVertex + Face.mIndices[1]);
+                        Bucket.Indices.push_back(BaseVertex + Face.mIndices[2]);
+                    }
                 }
             }
         }

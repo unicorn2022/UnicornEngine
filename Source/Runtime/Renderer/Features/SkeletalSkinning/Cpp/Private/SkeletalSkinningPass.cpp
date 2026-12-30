@@ -181,7 +181,7 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
     };
     PDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
     PDesc.CullMode = ECullMode::None;
-    PDesc.bFrontCounterClockwise = true;
+    PDesc.bFrontCounterClockwise = false;
     PDesc.bDepthTestEnable = true;
     PDesc.bDepthWriteEnable = true;
     PDesc.DepthCompareOp = ECompareOp::Greater;

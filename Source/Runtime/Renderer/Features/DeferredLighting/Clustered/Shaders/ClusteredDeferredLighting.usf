@@ -96,7 +96,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 LDir = normalize(DirLightDir);
     float Shadow = SampleCSMShadow(ShadowDataIdx, WorldPos, N, ViewDepthCm);
     float3 Color = EvaluateShadingModelDirect(ShadingID, N, V, LDir, BaseColor, Metallic, Roughness, DirLightColor * DirLightInt, ClearCoat, ClearCoatRoughness) * Shadow;
-    Color += EvaluateShadingModelIBL(ShadingID, N, V, BaseColor, Metallic, Roughness, AO, PC.bSuppressDiffuseIBL != 0u) * SkyIBLScale;
+    if (PC.bSuppressDiffuseIBL == 0u)
+    {
+        Color += EvaluateShadingModelIBL(ShadingID, N, V, BaseColor, Metallic, Roughness, AO, false) * SkyIBLScale;
+    }
+    else if (ShadingID == 3u) // Unlit
+    {
+        Color += BaseColor;
+    }
     Color += Emissive;
 
     // 2. Lookup 3D cluster & accumulate local dynamic lights in a single pass

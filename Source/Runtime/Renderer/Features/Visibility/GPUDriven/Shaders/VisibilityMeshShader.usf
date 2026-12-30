@@ -65,6 +65,8 @@ struct FMeshPrimOutput
     uint PrimID : SV_PrimitiveID;
 };
 
+groupshared float4 gsClipPos[64];
+
 [numthreads(64, 1, 1)]
 [outputtopology("triangle")]
 void MainMS(
@@ -106,6 +108,13 @@ void MainMS(
         Out.MaterialIndex = ML.MaterialIndex;
         Out.InstanceID = Pair.InstanceID;
         OutVerts[GTid.x] = Out;
+        gsClipPos[GTid.x] = Out.Position;
+    }
+
+    bool bDoubleSided = (ML.VertexCount & (1u << 17u)) != 0u;
+    if (bDoubleSided)
+    {
+        GroupMemoryBarrierWithGroupSync();
     }
 
     uint FirstTri = ML.FirstDrawIndex / 3u;
@@ -115,6 +124,21 @@ void MainMS(
         uint I0 = Packed & 0xFFu;
         uint I1 = (Packed >> 8u) & 0xFFu;
         uint I2 = (Packed >> 16u) & 0xFFu;
+        if (bDoubleSided)
+        {
+            float4 C0 = gsClipPos[I0];
+            float4 C1 = gsClipPos[I1];
+            float4 C2 = gsClipPos[I2];
+            float Det = (C1.x * C2.y - C2.x * C1.y) * C0.w
+                      + (C2.x * C0.y - C0.x * C2.y) * C1.w
+                      + (C0.x * C1.y - C1.x * C0.y) * C2.w;
+            if (Det < 0.0)
+            {
+                uint Tmp = I1;
+                I1 = I2;
+                I2 = Tmp;
+            }
+        }
         OutTris[t] = uint3(I0, I1, I2);
         FMeshPrimOutput POut;
         POut.PrimID = t;

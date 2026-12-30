@@ -340,7 +340,7 @@ bool FAssetArchive::SaveStaticMesh(
         WriteString(Out, M.EmissiveTexturePath);
         WriteString(Out, M.TransmissionTexturePath);
         WriteString(Out, M.ThicknessTexturePath);
-        const uint8 AlphaMaskByte = M.bAlphaMasked ? 1u : 0u;
+        const uint8 AlphaMaskByte = (M.bAlphaMasked ? 1u : 0u) | (M.bDoubleSided ? 2u : 0u);
         WritePOD(Out, AlphaMaskByte);
         WritePOD(Out, M.AlphaCutoff);
         const uint8 ShadingByte = static_cast<uint8>(M.ShadingModel);
@@ -516,7 +516,8 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, u
         {
             return nullptr;
         }
-        M.bAlphaMasked = (AlphaMaskByte != 0u);
+        M.bAlphaMasked = (AlphaMaskByte & 1u) != 0u;
+        M.bDoubleSided = (AlphaMaskByte & 2u) != 0u;
         M.ShadingModel = static_cast<EShadingModelID>(ShadingByte);
         M.BlendMode = static_cast<EMaterialBlendMode>(BlendByte);
     }

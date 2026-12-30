@@ -136,6 +136,16 @@ bool FLightingCompositePass::Initialize(FDynamicRHI& RHI)
         BRDFLUTPSO = RHI.CreateComputePipelineState(
             RHI.CreateShader(EShaderFrequency::Compute, LutOut.SpirvBytes, "IntegrateBRDFLUTCS", "BRDFLUT_CS"), "BRDFLUT_PSO");
 
+        FRHITextureDesc SkySrcDesc{};
+        SkySrcDesc.Width = SkyIBLSize;
+        SkySrcDesc.Height = SkyIBLSize;
+        SkySrcDesc.Depth = 1;
+        SkySrcDesc.MipLevels = 1;
+        SkySrcDesc.Format = EPixelFormat::R16G16B16A16_SFLOAT;
+        SkySrcDesc.Usage = ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage;
+        SkySrcDesc.DebugName = "SkyIBL_EnvMip0";
+        SkyEnvMip0Tex = RHI.CreateTexture2D(SkySrcDesc);
+
         FRHITextureDesc SkyDesc{};
         SkyDesc.Width = SkyIBLSize;
         SkyDesc.Height = SkyIBLSize;
@@ -180,6 +190,7 @@ void FLightingCompositePass::Shutdown()
     }
     BRDFLUTTex.reset();
     PrefilteredSkyTex.reset();
+    SkyEnvMip0Tex.reset();
     BRDFLUTPSO.reset();
     SkyGGXPSO.reset();
     SkyMip0PSO.reset();
@@ -260,18 +271,20 @@ void FLightingCompositePass::AddToRDG(
 
         SkyH = Builder.RegisterExternalTexture("SkyIBL_OctPrefiltered", PrefilteredSkyTex,
             bSkyIBLInitialized ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
-        if (bNeedSkyUpdate)
+        if (bNeedSkyUpdate && SkyEnvMip0Tex)
         {
             CachedSunDir = SunDir;
             CachedSunIntensity = SunInt;
-            Builder.AddPass("IBL_PrefilterSky", {}, { { SkyH, ERHIAccess::UAVCompute } },
-                [this, SkyH, SunDir, SunCol, SunInt](FRDGPassExecuteContext& Ctx)
+            FRDGTextureHandle SkySrcH = Builder.RegisterExternalTexture("SkyIBL_EnvMip0", SkyEnvMip0Tex,
+                bSkyIBLInitialized ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+            Builder.AddPass("IBL_GenerateSkyMip0", {}, { { SkySrcH, ERHIAccess::UAVCompute } },
+                [this, SkySrcH, SunDir, SunCol, SunInt](FRDGPassExecuteContext& Ctx)
             {
                 auto& Cmd = Ctx.RHICmdList;
-                auto Tex = Ctx.GetTexture(SkyH);
+                auto SrcTex = Ctx.GetTexture(SkySrcH);
                 Cmd.SetComputePipeline(SkyMip0PSO);
                 FSkyIBLPrefilterPC PC{};
-                PC.DstMipUavIdx = Tex->GetMipBindlessUAVIndex(0);
+                PC.DstMipUavIdx = SrcTex->GetMipBindlessUAVIndex(0);
                 PC.DstSize = SkyIBLSize;
                 PC.SunDirX = SunDir.X; PC.SunDirY = SunDir.Y; PC.SunDirZ = SunDir.Z;
                 PC.SunIntensity = SunInt;
@@ -279,14 +292,23 @@ void FLightingCompositePass::AddToRDG(
                 PC.LinearSamplerIdx = LinearClampSampler->GetBindlessIndex();
                 Cmd.SetPushConstants(&PC, sizeof(PC));
                 Cmd.Dispatch((SkyIBLSize + 7u) / 8u, (SkyIBLSize + 7u) / 8u, 1u);
-
+            });
+            Builder.AddPass("IBL_PrefilterSkyGGX",
+                { { SkySrcH, ERHIAccess::SRVCompute } },
+                { { SkyH, ERHIAccess::UAVCompute } },
+                [this, SkySrcH, SkyH](FRDGPassExecuteContext& Ctx)
+            {
+                auto& Cmd = Ctx.RHICmdList;
+                auto SrcTex = Ctx.GetTexture(SkySrcH);
+                auto DstTex = Ctx.GetTexture(SkyH);
                 Cmd.SetComputePipeline(SkyGGXPSO);
-                uint32 MipSize = SkyIBLSize / 2u;
-                for (uint32 m = 1u; m < SkyIBLMipCount; ++m)
+                FSkyIBLPrefilterPC PC{};
+                PC.SrcMipIdx = SrcTex->GetBindlessIndex();
+                PC.LinearSamplerIdx = LinearClampSampler->GetBindlessIndex();
+                uint32 MipSize = SkyIBLSize;
+                for (uint32 m = 0u; m < SkyIBLMipCount; ++m)
                 {
-                    Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
-                    PC.SrcMipIdx = Tex->GetBindlessIndex();
-                    PC.DstMipUavIdx = Tex->GetMipBindlessUAVIndex(m);
+                    PC.DstMipUavIdx = DstTex->GetMipBindlessUAVIndex(m);
                     PC.DstSize = MipSize;
                     PC.Roughness = static_cast<float>(m) / static_cast<float>(SkyIBLMipCount - 1u);
                     Cmd.SetPushConstants(&PC, sizeof(PC));
@@ -294,6 +316,7 @@ void FLightingCompositePass::AddToRDG(
                     MipSize = std::max(1u, MipSize / 2u);
                 }
             });
+            Builder.QueueTextureExtraction(SkySrcH, ERHIAccess::SRVCompute);
             bSkyIBLInitialized = true;
         }
         Builder.QueueTextureExtraction(SkyH, ERHIAccess::SRVCompute);

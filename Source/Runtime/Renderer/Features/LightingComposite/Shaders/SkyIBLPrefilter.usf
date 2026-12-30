@@ -63,7 +63,9 @@ void PrefilterSkyMip0CS(uint3 DTid : SV_DispatchThreadID)
     float3 Dir = DecodeOctNormal(UV);
     float3 SunDir = normalize(float3(PC.SunDirX, PC.SunDirY, PC.SunDirZ));
     float3 SunCol = float3(PC.SunColR, PC.SunColG, PC.SunColB);
-    float3 Sky = EvalPhysicalSky(Dir, SunDir, SunCol, PC.SunIntensity, true);
+    // Exclude analytical sun disk from IBL (direct sun is already evaluated) and keep sky intensity bounded
+    float SkyInt = min(PC.SunIntensity, 2.0);
+    float3 Sky = EvalPhysicalSky(Dir, SunDir, SunCol, SkyInt, false) * 0.45;
 
     RWTexture2D<float4> Dst = BindlessStorageImages[NonUniformResourceIndex(PC.DstMipUavIdx)];
     Dst[DTid.xy] = float4(Sky, 1.0);
@@ -83,6 +85,13 @@ void PrefilterSkyGGXCS(uint3 DTid : SV_DispatchThreadID)
 
     Texture2D SrcTex = BindlessTextures[NonUniformResourceIndex(PC.SrcMipIdx)];
     SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    if (PC.Roughness <= 0.001)
+    {
+        RWTexture2D<float4> Dst = BindlessStorageImages[NonUniformResourceIndex(PC.DstMipUavIdx)];
+        Dst[DTid.xy] = float4(SrcTex.SampleLevel(LinSamp, UV, 0).rgb, 1.0);
+        return;
+    }
 
     const uint SampleCount = 32u;
     float3 Prefiltered = float3(0.0, 0.0, 0.0);

@@ -626,6 +626,7 @@ namespace
                     Mat.OpacityTexturePath = TexPath;
                 }
                 Mat.bAlphaMasked = true;
+                Mat.bDoubleSided = true;
                 Mat.AlphaCutoff = 0.5f;
             }
         }
@@ -1339,9 +1340,18 @@ TSharedPtr<UStaticMesh> FParallelObjImporter::ImportStaticMesh(const FString& Fi
 
             if (bValidTri)
             {
+                // ConvertPosToUE (x,y,z)->(-z,x,y) is a reflection (det = -1); swap (1, 2) to keep outward winding
                 Out.Indices.push_back(TriIdxOut[0]);
-                Out.Indices.push_back(TriIdxOut[1]);
-                Out.Indices.push_back(TriIdxOut[2]);
+                if (Options.bConvertToUECoords)
+                {
+                    Out.Indices.push_back(TriIdxOut[2]);
+                    Out.Indices.push_back(TriIdxOut[1]);
+                }
+                else
+                {
+                    Out.Indices.push_back(TriIdxOut[1]);
+                    Out.Indices.push_back(TriIdxOut[2]);
+                }
             }
         }
 

@@ -50,6 +50,7 @@ private:
     FRHIComputePipelineStateRef SkyMip0PSO;
     FRHIComputePipelineStateRef SkyGGXPSO;
     FRHIComputePipelineStateRef BRDFLUTPSO;
+    FRHITextureRef SkyEnvMip0Tex;
     FRHITextureRef PrefilteredSkyTex;
     FRHITextureRef BRDFLUTTex;
     bool bBRDFLUTInitialized = false;

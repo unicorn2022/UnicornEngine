@@ -144,6 +144,20 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             continue;
         }
 
+        // Keep double-sided meshlets front-facing for hardware ECullMode::Back
+        if ((ML.VertexCount & (1u << 17u)) != 0u)
+        {
+            float Det = (C1.x * C2.y - C2.x * C1.y) * C0.w
+                      + (C2.x * C0.y - C0.x * C2.y) * C1.w
+                      + (C0.x * C1.y - C1.x * C0.y) * C2.w;
+            if (Det < 0.0)
+            {
+                uint Tmp = GI1;
+                GI1 = GI2;
+                GI2 = Tmp;
+            }
+        }
+
         FTriangleIndicesGPU OutTri;
         OutTri.I0 = GI0;
         OutTri.I1 = GI1;
