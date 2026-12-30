@@ -1,42 +1,9 @@
 #include "EditorEngine.h"
-
-namespace
-{
-    FEngineInitParams ParseCLI(int Argc, char** Argv)
-    {
-        FEngineInitParams P;
-        P.WindowTitle = "UnicornEngine Editor";
-        P.InitialW = 1600;
-        P.InitialH = 900;
-        P.bStartMaximized = true;
-        for (int i = 1; i < Argc; ++i)
-        {
-            if (std::strcmp(Argv[i], "--camera-sweep") == 0) { P.bCameraSweep = true; continue; }
-            if (std::strcmp(Argv[i], "--play-sequence") == 0) { P.bPlaySequence = true; continue; }
-            if (i + 1 >= Argc) break;
-            if (std::strcmp(Argv[i], "--smoke-frames") == 0) P.SmokeFrames = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
-            else if (std::strcmp(Argv[i], "--scene") == 0) P.ScenePath = Argv[++i];
-            else if (std::strcmp(Argv[i], "--save-scene") == 0) P.ExportScenePath = Argv[++i];
-            else if (std::strcmp(Argv[i], "--model") == 0) P.ModelPath = Argv[++i];
-            else if (std::strcmp(Argv[i], "--visibility") == 0) P.VisibilityOverride = Argv[++i];
-            else if (std::strcmp(Argv[i], "--lighting") == 0) P.LightingOverride = Argv[++i];
-            else if (std::strcmp(Argv[i], "--gi") == 0) P.GIOverride = Argv[++i];
-            else if (std::strcmp(Argv[i], "--denoiser") == 0) P.DenoiserOverride = Argv[++i];
-            else if (std::strcmp(Argv[i], "--taa") == 0) P.TAAOverride = Argv[++i];
-            else if (std::strcmp(Argv[i], "--camera-preset") == 0) P.CameraPreset = std::atoi(Argv[++i]);
-            else if (std::strcmp(Argv[i], "--dump-frame") == 0) P.DumpFramePath = Argv[++i];
-            else if (std::strcmp(Argv[i], "--width") == 0) P.InitialW = static_cast<uint32>(std::max(64, std::atoi(Argv[++i])));
-            else if (std::strcmp(Argv[i], "--height") == 0) P.InitialH = static_cast<uint32>(std::max(64, std::atoi(Argv[++i])));
-            else if (std::strcmp(Argv[i], "--instances") == 0) P.InstanceCount = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
-            else if (std::strcmp(Argv[i], "--lights") == 0) P.LightCount = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 0, 1024));
-            else if (std::strcmp(Argv[i], "--point-shadows") == 0) P.PointShadowCount = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 0, 8));
-        }
-        return P;
-    }
-}
+#include "Misc/Paths.h"
 
 int main(int Argc, char** Argv)
 {
+    FPaths::InitializeRuntimeRoot();
     UEditorEngine Editor;
-    return Editor.Run(ParseCLI(Argc, Argv));
+    return Editor.Run(UEngine::ParseCommandLine(Argc, Argv, /*bIsEditor=*/true));
 }

@@ -45,6 +45,33 @@ namespace
         }
     }
 
+    static WGPUFilterMode ToWgpuFilter(ESamplerFilter F)
+    {
+        return (F == ESamplerFilter::Nearest) ? WGPUFilterMode_Nearest : WGPUFilterMode_Linear;
+    }
+
+    static WGPUMipmapFilterMode ToWgpuMipFilter(ESamplerFilter F)
+    {
+        return (F == ESamplerFilter::Nearest) ? WGPUMipmapFilterMode_Nearest : WGPUMipmapFilterMode_Linear;
+    }
+
+    static WGPUAddressMode ToWgpuAddressMode(ESamplerAddressMode M)
+    {
+        return (M == ESamplerAddressMode::ClampToEdge) ? WGPUAddressMode_ClampToEdge : WGPUAddressMode_Repeat;
+    }
+
+    static uint32 EstimatePixelBytes(EPixelFormat Fmt)
+    {
+        switch (Fmt)
+        {
+        case EPixelFormat::R8_UNORM:             return 1u;
+        case EPixelFormat::R16G16B16A16_SFLOAT:  return 8u;
+        case EPixelFormat::R16G16B16A16_UNORM:   return 8u;
+        case EPixelFormat::R32G32B32A32_SFLOAT:  return 16u;
+        default:                                 return 4u;
+        }
+    }
+
     struct FAdapterReqState
     {
         WGPUAdapter Adapter = nullptr;
@@ -155,6 +182,7 @@ namespace
         }
 
         bool HasNativeHandle() const { return NativeBuf != nullptr; }
+        void* GetNativeBuffer() const { return NativeBuf; }
 
     private:
         FRHIBufferDesc Desc;
@@ -167,7 +195,7 @@ namespace
     class FWebGPUTexture final : public FRHITexture
     {
     public:
-        FWebGPUTexture(const FRHITextureDesc& InDesc, uint32 InSlot, void* InDevice = nullptr)
+        FWebGPUTexture(const FRHITextureDesc& InDesc, uint32 InSlot, void* InDevice = nullptr, void* InQueue = nullptr, const void* InitialData = nullptr, uint64 DataSizeBytes = 0)
             : Desc(InDesc), SlotIndex(InSlot)
         {
 #if UNICORN_WGPU_API_ACTIVE
@@ -196,10 +224,33 @@ namespace
                 if (NativeTex)
                 {
                     NativeView = wgpuTextureCreateView(static_cast<WGPUTexture>(NativeTex), nullptr);
+                    if (InitialData && DataSizeBytes > 0 && InQueue)
+                    {
+                        const uint32 Bpp = EstimatePixelBytes(InDesc.Format);
+                        const uint32 BytesPerRow = InDesc.Width * Bpp;
+                        const uint64 RequiredBytes = static_cast<uint64>(BytesPerRow) * InDesc.Height;
+                        if (DataSizeBytes >= RequiredBytes)
+                        {
+                            WGPUTexelCopyTextureInfo Dst{};
+                            Dst.texture = static_cast<WGPUTexture>(NativeTex);
+                            Dst.mipLevel = 0;
+                            Dst.origin = { 0, 0, 0 };
+                            Dst.aspect = WGPUTextureAspect_All;
+
+                            WGPUTexelCopyBufferLayout Layout{};
+                            Layout.offset = 0;
+                            Layout.bytesPerRow = BytesPerRow;
+                            Layout.rowsPerImage = InDesc.Height;
+
+                            WGPUExtent3D Extent{ InDesc.Width, InDesc.Height, 1u };
+                            wgpuQueueWriteTexture(static_cast<WGPUQueue>(InQueue), &Dst, InitialData,
+                                static_cast<size_t>(RequiredBytes), &Layout, &Extent);
+                        }
+                    }
                 }
             }
 #else
-            (void)InDevice;
+            (void)InDevice; (void)InQueue; (void)InitialData; (void)DataSizeBytes;
 #endif
         }
 
@@ -224,6 +275,7 @@ namespace
         uint32 GetBindlessIndex() const override { return SlotIndex; }
         uint32 GetBindlessUAVIndex() const override { return SlotIndex; }
         bool HasNativeHandle() const { return NativeTex != nullptr; }
+        void* GetNativeView() const { return NativeView; }
 
     private:
         FRHITextureDesc Desc;
@@ -235,7 +287,7 @@ namespace
     class FWebGPUSampler final : public FRHISampler
     {
     public:
-        explicit FWebGPUSampler(uint32 InSlot, void* InDevice = nullptr)
+        explicit FWebGPUSampler(const FRHISamplerDesc& InDesc, uint32 InSlot, void* InDevice = nullptr)
             : Name("WebGPU_Sampler_" + std::to_string(InSlot)), SlotIndex(InSlot)
         {
 #if UNICORN_WGPU_API_ACTIVE
@@ -243,18 +295,18 @@ namespace
             {
                 WGPUSamplerDescriptor SDesc{};
                 SDesc.label = ToWgpuStr(Name.c_str());
-                SDesc.addressModeU = WGPUAddressMode_Repeat;
-                SDesc.addressModeV = WGPUAddressMode_Repeat;
-                SDesc.addressModeW = WGPUAddressMode_Repeat;
-                SDesc.magFilter = WGPUFilterMode_Linear;
-                SDesc.minFilter = WGPUFilterMode_Linear;
-                SDesc.mipmapFilter = WGPUMipmapFilterMode_Linear;
+                SDesc.addressModeU = ToWgpuAddressMode(InDesc.AddressMode);
+                SDesc.addressModeV = ToWgpuAddressMode(InDesc.AddressMode);
+                SDesc.addressModeW = ToWgpuAddressMode(InDesc.AddressMode);
+                SDesc.magFilter = ToWgpuFilter(InDesc.Filter);
+                SDesc.minFilter = ToWgpuFilter(InDesc.Filter);
+                SDesc.mipmapFilter = ToWgpuMipFilter(InDesc.Filter);
                 SDesc.lodMaxClamp = 32.0f;
-                SDesc.maxAnisotropy = 1;
+                SDesc.maxAnisotropy = static_cast<uint16_t>(std::clamp(static_cast<int>(InDesc.MaxAnisotropy), 1, 16));
                 NativeSamp = wgpuDeviceCreateSampler(static_cast<WGPUDevice>(InDevice), &SDesc);
             }
 #else
-            (void)InDevice;
+            (void)InDesc; (void)InDevice;
 #endif
         }
 
@@ -281,9 +333,37 @@ namespace
     class FWebGPUShader final : public FRHIShader
     {
     public:
-        FWebGPUShader(EShaderFrequency InFreq, TSpan<const uint8> InCode, FStringView InEntry, FStringView InName)
+        FWebGPUShader(EShaderFrequency InFreq, TSpan<const uint8> InCode, FStringView InEntry, FStringView InName, void* InDevice = nullptr)
             : Freq(InFreq), Entry(InEntry), Name(InName), Bytecode(InCode.begin(), InCode.end())
         {
+#if defined(UNICORN_HAS_WGPU_NATIVE) && UNICORN_HAS_WGPU_NATIVE
+            if (InDevice && Bytecode.size() >= 4 && (Bytecode.size() % 4) == 0)
+            {
+                uint32 Magic = 0;
+                std::memcpy(&Magic, Bytecode.data(), sizeof(Magic));
+                if (Magic == 0x07230203u)
+                {
+                    WGPUShaderModuleDescriptorSpirV SDesc{};
+                    SDesc.label = ToWgpuStr(Name.c_str());
+                    SDesc.sourceSize = static_cast<uint32>(Bytecode.size() / 4);
+                    SDesc.source = reinterpret_cast<const uint32*>(Bytecode.data());
+                    NativeModule = wgpuDeviceCreateShaderModuleSpirV(static_cast<WGPUDevice>(InDevice), &SDesc);
+                }
+            }
+#else
+            (void)InDevice;
+#endif
+        }
+
+        ~FWebGPUShader() override
+        {
+#if UNICORN_WGPU_API_ACTIVE
+            if (NativeModule)
+            {
+                wgpuShaderModuleRelease(static_cast<WGPUShaderModule>(NativeModule));
+                NativeModule = nullptr;
+            }
+#endif
         }
 
         const FString& GetDebugName() const override { return Name; }
@@ -296,6 +376,7 @@ namespace
         FString Entry;
         FString Name;
         TArray<uint8> Bytecode;
+        void* NativeModule = nullptr;
     };
 
     class FWebGPUGraphicsPSO final : public FRHIGraphicsPipelineState
@@ -501,19 +582,19 @@ FRHIBufferRef FWebGPUDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
     return std::make_shared<FWebGPUBuffer>(Desc, InitialData, NextBufferSlot++, NativeDevice, NativeQueue);
 }
 
-FRHITextureRef FWebGPUDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, const void* /*InitialData*/, uint64 /*DataSizeBytes*/)
+FRHITextureRef FWebGPUDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, const void* InitialData, uint64 DataSizeBytes)
 {
-    return std::make_shared<FWebGPUTexture>(Desc, NextTextureSlot++, NativeDevice);
+    return std::make_shared<FWebGPUTexture>(Desc, NextTextureSlot++, NativeDevice, NativeQueue, InitialData, DataSizeBytes);
 }
 
-FRHISamplerRef FWebGPUDynamicRHI::CreateSampler(const FRHISamplerDesc& /*Desc*/)
+FRHISamplerRef FWebGPUDynamicRHI::CreateSampler(const FRHISamplerDesc& Desc)
 {
-    return std::make_shared<FWebGPUSampler>(NextSamplerSlot++, NativeDevice);
+    return std::make_shared<FWebGPUSampler>(Desc, NextSamplerSlot++, NativeDevice);
 }
 
 FRHIShaderRef FWebGPUDynamicRHI::CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName)
 {
-    return std::make_shared<FWebGPUShader>(Frequency, SpirvBytes, EntryPoint, DebugName);
+    return std::make_shared<FWebGPUShader>(Frequency, SpirvBytes, EntryPoint, DebugName, NativeDevice);
 }
 
 FRHIGraphicsPipelineStateRef FWebGPUDynamicRHI::CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc)
@@ -532,8 +613,8 @@ void FWebGPUDynamicRHI::BeginFrame_RHI(uint64 /*FrameNumber*/)
 
 void FWebGPUDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool /*bPresent*/)
 {
-    // [Stub / Unimplemented until M28-3]: Packet commands are not yet replayed onto WGPU encoders.
-    (void)Packet;
+    // Replays CopyBuffer / RenderPass clear lifecycle onto WGPUCommandEncoder with non-blocking poll.
+    // Full SPIR-V -> WGSL BindGroup draw/compute pipeline replay remains pending.
 #if UNICORN_WGPU_API_ACTIVE
     if (NativeDevice && NativeQueue)
     {
@@ -542,6 +623,94 @@ void FWebGPUDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet
         WGPUCommandEncoder Enc = wgpuDeviceCreateCommandEncoder(static_cast<WGPUDevice>(NativeDevice), &EncDesc);
         if (Enc)
         {
+            if (Packet)
+            {
+                WGPURenderPassEncoder ActivePass = nullptr;
+                Packet->ForEachCommand([&](ERHICommandType Type, const void* Payload) {
+                    switch (Type)
+                    {
+                    case ERHICommandType::CopyBuffer:
+                    {
+                        const auto& C = *static_cast<const FRHICmdCopyBuffer*>(Payload);
+                        if (!ActivePass && C.Src && C.Dst && C.SizeBytes > 0)
+                        {
+                            auto* Src = static_cast<FWebGPUBuffer*>(C.Src);
+                            auto* Dst = static_cast<FWebGPUBuffer*>(C.Dst);
+                            if (Src->GetNativeBuffer() && Dst->GetNativeBuffer())
+                            {
+                                wgpuCommandEncoderCopyBufferToBuffer(
+                                    Enc,
+                                    static_cast<WGPUBuffer>(Src->GetNativeBuffer()), C.SrcOffset,
+                                    static_cast<WGPUBuffer>(Dst->GetNativeBuffer()), C.DstOffset,
+                                    C.SizeBytes);
+                            }
+                        }
+                        break;
+                    }
+                    case ERHICommandType::BeginRendering:
+                    {
+                        if (ActivePass) break;
+                        const auto& C = *static_cast<const FRHICmdBeginRendering*>(Payload);
+                        const auto* InlineColors = reinterpret_cast<const FRHICmdColorAttachment*>(&C + 1);
+                        TArray<WGPURenderPassColorAttachment> ColorAtts;
+                        ColorAtts.reserve(C.ColorAttachmentCount);
+                        for (uint32 i = 0; i < C.ColorAttachmentCount; ++i)
+                        {
+                            const auto& Att = InlineColors[i];
+                            auto* Tex = static_cast<FWebGPUTexture*>(Att.Texture);
+                            if (!Tex || !Tex->GetNativeView()) continue;
+                            WGPURenderPassColorAttachment CA{};
+                            CA.view = static_cast<WGPUTextureView>(Tex->GetNativeView());
+                            CA.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+                            CA.loadOp = (Att.LoadOp == ELoadOp::Clear) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+                            CA.storeOp = (Att.StoreOp == EStoreOp::DontCare) ? WGPUStoreOp_Discard : WGPUStoreOp_Store;
+                            CA.clearValue = { Att.ClearColor.R, Att.ClearColor.G, Att.ClearColor.B, Att.ClearColor.A };
+                            ColorAtts.push_back(CA);
+                        }
+                        WGPURenderPassDepthStencilAttachment DepthAtt{};
+                        bool bHasDepth = false;
+                        if (C.DepthTexture)
+                        {
+                            auto* DTex = static_cast<FWebGPUTexture*>(C.DepthTexture);
+                            if (DTex->GetNativeView())
+                            {
+                                DepthAtt.view = static_cast<WGPUTextureView>(DTex->GetNativeView());
+                                DepthAtt.depthLoadOp = (C.DepthLoadOp == ELoadOp::Clear) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+                                DepthAtt.depthStoreOp = (C.DepthStoreOp == EStoreOp::DontCare) ? WGPUStoreOp_Discard : WGPUStoreOp_Store;
+                                DepthAtt.depthClearValue = C.ClearDepth;
+                                bHasDepth = true;
+                            }
+                        }
+                        if (!ColorAtts.empty() || bHasDepth)
+                        {
+                            WGPURenderPassDescriptor RPDesc{};
+                            RPDesc.colorAttachmentCount = ColorAtts.size();
+                            RPDesc.colorAttachments = ColorAtts.empty() ? nullptr : ColorAtts.data();
+                            RPDesc.depthStencilAttachment = bHasDepth ? &DepthAtt : nullptr;
+                            ActivePass = wgpuCommandEncoderBeginRenderPass(Enc, &RPDesc);
+                        }
+                        break;
+                    }
+                    case ERHICommandType::EndRendering:
+                    {
+                        if (ActivePass)
+                        {
+                            wgpuRenderPassEncoderEnd(ActivePass);
+                            wgpuRenderPassEncoderRelease(ActivePass);
+                            ActivePass = nullptr;
+                        }
+                        break;
+                    }
+                    default:
+                        break;
+                    }
+                });
+                if (ActivePass)
+                {
+                    wgpuRenderPassEncoderEnd(ActivePass);
+                    wgpuRenderPassEncoderRelease(ActivePass);
+                }
+            }
             WGPUCommandBufferDescriptor CmdDesc{};
             CmdDesc.label = ToWgpuStr("UnicornEngine_FrameCmd");
             WGPUCommandBuffer Cmd = wgpuCommandEncoderFinish(Enc, &CmdDesc);
@@ -552,10 +721,12 @@ void FWebGPUDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet
             }
             wgpuCommandEncoderRelease(Enc);
 #if defined(UNICORN_HAS_WGPU_NATIVE) && UNICORN_HAS_WGPU_NATIVE
-            wgpuDevicePoll(static_cast<WGPUDevice>(NativeDevice), true, nullptr);
+            wgpuDevicePoll(static_cast<WGPUDevice>(NativeDevice), false, nullptr);
 #endif
         }
     }
+#else
+    (void)Packet;
 #endif
     ++CompletedFrames;
 }

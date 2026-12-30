@@ -56,6 +56,7 @@ struct FEngineInitParams
     bool bPlaySequence = false;
     bool bPIEMode = false;
     bool bStressHotSwitch = false;
+    bool bNoMeshShader = false;
     uint32 PointShadowCount = 0;
 };
 
@@ -66,6 +67,7 @@ public:
     UEngine();
     virtual ~UEngine();
 
+    static FEngineInitParams ParseCommandLine(int Argc, char** Argv, bool bIsEditor = false);
     int32 Run(const FEngineInitParams& Params);
 
 protected:

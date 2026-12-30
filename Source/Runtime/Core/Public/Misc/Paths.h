@@ -13,8 +13,9 @@
 #include <unistd.h>
 #endif
 
-// Centralized UE-style path helpers. Supports both dev workspace (UNICORN_SOURCE_DIR)
-// and standalone packaged game builds (GameManifest.json beside the executable).
+// Centralized UE-style path helpers. Supports both dev workspace (auto-discovered
+// by walking up from executable dir for Content/ + Source/) and standalone packaged
+// game builds (GameManifest.json beside the executable).
 struct FPaths
 {
     static FString GetExecutableDir()
@@ -62,7 +63,25 @@ struct FPaths
                 PackagedBuildFlagRef() = true;
                 return ExeDir;
             }
-            return FString(UNICORN_SOURCE_DIR);
+            // Walk up from executable dir (e.g. build-vs/bin/RelWithDebInfo -> repo root)
+            std::filesystem::path Probe(ExeDir);
+            for (int Depth = 0; Depth < 6 && !Probe.empty(); ++Depth)
+            {
+                if (std::filesystem::exists(Probe / "Content", Ec) &&
+                    std::filesystem::exists(Probe / "Source", Ec))
+                {
+                    return Probe.generic_string();
+                }
+                const auto Parent = Probe.parent_path();
+                if (Parent == Probe) break;
+                Probe = Parent;
+            }
+            const auto Cwd = std::filesystem::current_path(Ec);
+            if (!Cwd.empty() && std::filesystem::exists(Cwd / "Content", Ec))
+            {
+                return Cwd.generic_string();
+            }
+            return FString(".");
         }();
         return Root;
     }

@@ -1,6 +1,7 @@
 #include "ForwardVisibilityPass.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
+#include "SharedGpuTypes.h"
 
 namespace
 {
@@ -20,13 +21,6 @@ namespace
         uint32 Pad;               //   4B
     };
     static_assert(sizeof(FGBufferPushConstants) == 128, "FGBufferPushConstants must be 128 bytes!");
-
-    struct FForwardDrawMatricesGPU
-    {
-        float CurrMVPUnjit[16];
-        float PrevMVPUnjit[16];
-    };
-    static_assert(sizeof(FForwardDrawMatricesGPU) == 128, "FForwardDrawMatricesGPU must be 128 bytes");
 
     uint16 FloatToHalf(float Value)
     {
@@ -113,6 +107,7 @@ bool FForwardVisibilityPass::Initialize(FDynamicRHI& RHI)
     PDesc.VertexLayout.Elements = {
         { 0, offsetof(FStaticMeshVertex, Position), EVertexElementType::Float3 },
         { 1, offsetof(FStaticMeshVertex, Normal),   EVertexElementType::Float3 },
+        { 2, offsetof(FStaticMeshVertex, Tangent),  EVertexElementType::Float4 },
         { 3, offsetof(FStaticMeshVertex, UV),       EVertexElementType::Float2 }
     };
     PDesc.ColorAttachmentFormats = {
@@ -174,20 +169,49 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveMatBuf = DrawMatrixBuffers[Slot];
     TArray<FForwardDrawMatricesGPU> DrawMats;
-    DrawMats.reserve(Scene.Primitives.size());
+    DrawMats.reserve(Scene.Primitives.size() * 2);
+    auto FloatToU32 = [](float V) -> uint32 { uint32 B = 0; std::memcpy(&B, &V, sizeof(B)); return B; };
     for (const auto& Proxy : Scene.Primitives)
     {
         if (!Proxy || !Proxy->bVisible || !Proxy->Mesh || !Proxy->Mesh->VertexBuffer || !Proxy->Mesh->IndexBuffer)
         {
             continue;
         }
-        if (DrawMats.size() >= MaxDrawMatrices) break;
-        FForwardDrawMatricesGPU DM{};
+        const auto& LOD0 = Proxy->Mesh->RenderData.LODs[0];
+        const auto& Mats = Proxy->Mesh->RenderData.Materials;
         const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * Proxy->LocalToWorld;
         const FMatrix PrevUnjit = View.PrevViewProjMatrixUnjittered * Proxy->PrevLocalToWorld;
-        std::memcpy(DM.CurrMVPUnjit, CurrUnjit.Data(), sizeof(DM.CurrMVPUnjit));
-        std::memcpy(DM.PrevMVPUnjit, PrevUnjit.Data(), sizeof(DM.PrevMVPUnjit));
-        DrawMats.push_back(DM);
+        for (const auto& Sec : LOD0.Sections)
+        {
+            if (Sec.MaterialIndex < Mats.size() && Mats[Sec.MaterialIndex].IsTranslucent())
+            {
+                continue;
+            }
+            if (DrawMats.size() >= MaxDrawMatrices) break;
+            FForwardDrawMatricesGPU DM{};
+            DM.CurrMVPUnjit.StoreFrom(CurrUnjit);
+            DM.PrevMVPUnjit.StoreFrom(PrevUnjit);
+            uint32 NormalTexIdx = 0xFFFFu;
+            float NormalScale = 1.0f;
+            float ShadingModelId = 0.0f;
+            float ClearCoat = 0.0f;
+            if (Sec.MaterialIndex < Mats.size())
+            {
+                const auto& M = Mats[Sec.MaterialIndex];
+                ShadingModelId = static_cast<float>(static_cast<uint32>(M.ShadingModel)) / 255.0f;
+                ClearCoat = M.ClearCoatFactor;
+                if (Sec.MaterialIndex < Proxy->Mesh->MaterialNormalTextures.size() &&
+                    Proxy->Mesh->MaterialNormalTextures[Sec.MaterialIndex])
+                {
+                    NormalTexIdx = Proxy->Mesh->MaterialNormalTextures[Sec.MaterialIndex]->GetBindlessIndex() & 0xFFFFu;
+                }
+            }
+            DM.ExtraParams[0] = NormalTexIdx;
+            DM.ExtraParams[1] = FloatToU32(NormalScale);
+            DM.ExtraParams[2] = FloatToU32(ShadingModelId);
+            DM.ExtraParams[3] = FloatToU32(ClearCoat);
+            DrawMats.push_back(DM);
+        }
     }
 
     Builder.AddPass("ForwardVisibilityPass", {}, Writes, [this, Out, &Scene, View, ActiveMatBuf, DrawMats = std::move(DrawMats)](FRDGPassExecuteContext& Ctx)
@@ -223,8 +247,6 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
             {
                 continue;
             }
-            const uint32 SafeDrawIdx = (DrawIdx < DrawMats.size()) ? DrawIdx : 0u;
-            ++DrawIdx;
             const auto& LOD0 = Proxy->Mesh->RenderData.LODs[0];
             const FMatrix MVP = View.ViewProjMatrix * Proxy->LocalToWorld;
 
@@ -238,6 +260,8 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                 {
                     continue;
                 }
+                const uint32 SafeDrawIdx = (DrawIdx < DrawMats.size()) ? DrawIdx : 0u;
+                ++DrawIdx;
                 FGBufferPushConstants PC{};
                 std::memcpy(PC.MVP, MVP.Data(), sizeof(PC.MVP));
                 PC.NormalRow0[0] = Proxy->LocalToWorld.M[0][0]; PC.NormalRow0[1] = Proxy->LocalToWorld.M[1][0]; PC.NormalRow0[2] = Proxy->LocalToWorld.M[2][0];

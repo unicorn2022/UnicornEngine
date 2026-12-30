@@ -103,22 +103,6 @@ DEFAULT_CASES = [
         frames=8,
     ),
     RegressionCase(
-        "sponza_dlss_sr_smoke",
-        0,
-        "Content/Scenes/Sponza/Sponza.uscene",
-        ["--gi", "hybrid", "--taa", "dlss", "--dlss-quality", "quality"],
-        compare_golden=False,
-        frames=8,
-    ),
-    RegressionCase(
-        "sponza_restir_dlrr_smoke",
-        0,
-        "Content/Scenes/Sponza/Sponza.uscene",
-        ["--gi", "restir", "--denoiser", "dlrr", "--dlss-quality", "quality"],
-        compare_golden=False,
-        frames=8,
-    ),
-    RegressionCase(
         "cornell_restir_smoke",
         0,
         "Content/Scenes/CornellBox/CornellBox.uscene",
@@ -240,8 +224,8 @@ def parse_validation_errors(output: str) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="UnicornEngine visual regression runner")
     parser.add_argument("--exe", default=None, help="Path to UnicornGame executable")
-    parser.add_argument("--golden-dir", default="docs/Tests/regression/golden", help="Golden PNG directory")
-    parser.add_argument("--output-dir", default="docs/Tests/regression/output", help="Output PNG & report directory")
+    parser.add_argument("--golden-dir", default="Tests/regression/golden", help="Golden PNG directory")
+    parser.add_argument("--output-dir", default="Tests/regression/output", help="Output PNG & report directory")
     parser.add_argument("--update-golden", action="store_true", help="Render and overwrite golden reference PNGs")
     parser.add_argument("--ssim-threshold", type=float, default=0.985, help="Minimum passing SSIM")
     parser.add_argument("--gt-compare", action="store_true", help="Compare Raster ReSTIR GI against standalone Pure Path Tracing 256 SPP Ground Truth")

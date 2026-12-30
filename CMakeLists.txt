@@ -46,7 +46,6 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/cmake/ThirdParty.cmake")
 endif()
 
 add_compile_definitions(
-    UNICORN_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
     UNICORN_ENABLE_VALIDATION=$<IF:$<BOOL:${UNICORN_ENABLE_VALIDATION}>,1,0>
     UNICORN_ENABLE_DLSS=$<IF:$<BOOL:${UNICORN_ENABLE_DLSS}>,1,0>
     UNICORN_HAS_WGPU_NATIVE=$<IF:$<BOOL:${UNICORN_HAS_WGPU_NATIVE}>,1,0>
@@ -105,7 +104,7 @@ if(TARGET UnicornEditorApp AND TARGET UnicornGame)
 endif()
 
 # Tests
-if(UNICORN_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/docs/Tests/CMakeLists.txt")
+if(UNICORN_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/Tests/CMakeLists.txt")
     enable_testing()
-    add_subdirectory(docs/Tests)
+    add_subdirectory(Tests)
 endif()

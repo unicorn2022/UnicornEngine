@@ -5,9 +5,11 @@
 #include "RenderPass.h"
 #include "ShaderCompiler.h"
 #include "RenderingThread.h"
+#include "Misc/Paths.h"
 
 int main()
 {
+    FPaths::InitializeRuntimeRoot();
     SetCurrentThreadName("RDGTestThread");
     UNICORN_LOG(LogRDG, Display, "开始运行 RDGTests 单元测试...");
 
@@ -69,7 +71,7 @@ int main()
         check(Footprint.CpuPersistentBytes == 0 && Footprint.GpuPersistentBytes == 0 && Footprint.GpuTransientEstBytes == 0);
 
         FRenderGraphAsset Asset;
-        const FString GraphPath = FString(UNICORN_SOURCE_DIR) + "/Content/Engine/RenderGraphs/Default.ugraph";
+        const FString GraphPath = FPaths::ContentDir() + "/Engine/RenderGraphs/Default.ugraph";
         check(Asset.LoadFromFile(GraphPath));
         check(Asset.GetStageImpl("Visibility") == "GPUDrivenVisibilityPass");
         check(Asset.GetStageImpl("Shadow") == "CascadedShadowPass");

@@ -24,10 +24,10 @@ FDLRRDenoiserPass::FDLRRDenoiserPass()
 {
     Desc.TypeName = "DLRRDenoiserPass";
     Desc.StageId = "GIDenoiser";
-    Desc.DisplayName = LOCTEXT("Pass_DLRR", "NVIDIA DLRR 神经光线重建降噪");
+    Desc.DisplayName = LOCTEXT("Pass_DLRR", "NVIDIA DLRR [Stub / 未实现 - 回退 SVGF]");
     Desc.Category = LOCTEXT("Cat_GI", "全局光照");
     Desc.BriefDescription = LOCTEXT("Pass_DLRR_Brief",
-        "将 G-Buffer 解包为 DiffuseAlbedo / SpecularAlbedo / NormalRoughness 引导缓冲并交由 NVIDIA DLSS-RR (DLRR) 联合降噪与超分重建；无 SDK 或非 RTX 设备自动回退至 SVGF + TAA。");
+        "[Stub / 未实现] 已实现 G-Buffer 引导缓冲打包，但尚未接入 NVSDK_NGX_VULKAN_CreateFeature / EvaluateFeature；运行时自动回退至 SVGFDenoiserPass。");
     Desc.Inputs = {
         { "NoisyGI", LOCTEXT("Pin_NoisyGI", "原始噪点 GI"), LOCTEXT("Pin_NoisyGI_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };

@@ -20,6 +20,8 @@
 #else
 #include <cstdio>
 #include <unistd.h>
+#include <sys/wait.h>
+#include <fcntl.h>
 #endif
 
 namespace
@@ -99,22 +101,59 @@ namespace
         return bOk;
     }
 #else
-    bool RunZenityFileDialog(const FString& Cmd, FString& OutPath)
+    bool RunZenityFileDialog(const TArray<FString>& Args, FString& OutPath)
     {
-        FILE* Pipe = ::popen(Cmd.c_str(), "r");
-        if (!Pipe) return false;
+        int PipeFds[2]{ -1, -1 };
+        if (::pipe(PipeFds) != 0) return false;
+
+        const pid_t Pid = ::fork();
+        if (Pid < 0)
+        {
+            ::close(PipeFds[0]);
+            ::close(PipeFds[1]);
+            return false;
+        }
+        if (Pid == 0)
+        {
+            ::close(PipeFds[0]);
+            ::dup2(PipeFds[1], STDOUT_FILENO);
+            ::close(PipeFds[1]);
+            const int DevNull = ::open("/dev/null", O_WRONLY);
+            if (DevNull >= 0)
+            {
+                ::dup2(DevNull, STDERR_FILENO);
+                ::close(DevNull);
+            }
+            TArray<char*> Argv;
+            Argv.reserve(Args.size() + 2);
+            Argv.push_back(const_cast<char*>("zenity"));
+            for (const auto& A : Args)
+            {
+                Argv.push_back(const_cast<char*>(A.c_str()));
+            }
+            Argv.push_back(nullptr);
+            ::execvp("zenity", Argv.data());
+            ::_exit(127);
+        }
+
+        ::close(PipeFds[1]);
         char Buf[4096]{};
         FString Result;
-        while (std::fgets(Buf, sizeof(Buf), Pipe))
+        ssize_t N = 0;
+        while ((N = ::read(PipeFds[0], Buf, sizeof(Buf))) > 0)
         {
-            Result += Buf;
+            Result.append(Buf, static_cast<size_t>(N));
         }
-        const int Rc = ::pclose(Pipe);
+        ::close(PipeFds[0]);
+
+        int Status = 0;
+        if (::waitpid(Pid, &Status, 0) < 0) return false;
+        const bool bExitedOk = WIFEXITED(Status) && (WEXITSTATUS(Status) == 0);
         while (!Result.empty() && (Result.back() == '\n' || Result.back() == '\r'))
         {
             Result.pop_back();
         }
-        if (Rc == 0 && !Result.empty())
+        if (bExitedOk && !Result.empty())
         {
             OutPath = std::filesystem::path(Result).generic_string();
             return true;
@@ -1151,7 +1190,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
 #else
         FString Chosen;
         const FString InitDir = (ActiveWorld && !ActiveWorld->SceneDirectory.empty()) ? ActiveWorld->SceneDirectory : FPaths::ScenesDir();
-        if (RunZenityFileDialog("zenity --file-selection --title=\"Open Scene\" --filename=\"" + InitDir + "/\" --file-filter=\"*.uscene\" 2>/dev/null", Chosen))
+        if (RunZenityFileDialog({ "--file-selection", "--title=Open Scene", "--filename=" + InitDir + "/", "--file-filter=*.uscene" }, Chosen))
         {
             OpenSceneFile(Chosen);
         }
@@ -1171,7 +1210,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         }
 #else
         FString Chosen;
-        if (RunZenityFileDialog("zenity --file-selection --title=\"Import Model\" --filename=\"" + FPaths::ScenesDir() + "/\" --file-filter=\"*.gltf *.glb *.fbx *.obj *.dae\" 2>/dev/null", Chosen))
+        if (RunZenityFileDialog({ "--file-selection", "--title=Import Model", "--filename=" + FPaths::ScenesDir() + "/", "--file-filter=*.gltf *.glb *.fbx *.obj *.dae" }, Chosen))
         {
             ImportModelAsNewScene(Chosen);
         }
@@ -1199,7 +1238,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         const FString DefName = (ActiveWorld && !ActiveWorld->SceneFilePath.empty())
             ? std::filesystem::path(ActiveWorld->SceneFilePath).filename().string()
             : "NewScene.uscene";
-        if (RunZenityFileDialog("zenity --file-selection --save --confirm-overwrite --title=\"Save Scene\" --filename=\"" + InitDir + "/" + DefName + "\" 2>/dev/null", Chosen))
+        if (RunZenityFileDialog({ "--file-selection", "--save", "--confirm-overwrite", "--title=Save Scene", "--filename=" + InitDir + "/" + DefName }, Chosen))
         {
             SaveCurrentScene(Chosen);
         }

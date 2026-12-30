@@ -4,10 +4,10 @@ FDLSSPass::FDLSSPass()
 {
     Desc.TypeName = "DLSSPass";
     Desc.StageId = "TemporalAA";
-    Desc.DisplayName = LOCTEXT("Pass_DLSS", "NVIDIA DLSS-SR 超分辨率 / DLAA");
+    Desc.DisplayName = LOCTEXT("Pass_DLSS", "NVIDIA DLSS-SR [Stub / 未实现 - 回退 TAA]");
     Desc.Category = LOCTEXT("Cat_PostProcess", "后处理");
     Desc.BriefDescription = LOCTEXT("Pass_DLSS_Brief",
-        "基于 NVIDIA NGX SDK 的 AI 时域超分辨率重建 (DLAA/Quality/Balanced/Performance/UltraPerformance)，无 SDK 或非 RTX 设备自动回退至 TAAPass。");
+        "[Stub / 未实现] 已探测 NGX 运行时可用性，但尚未接入 NVSDK_NGX_VULKAN_CreateFeature / EvaluateFeature 与双分辨率管线；运行时自动回退至 TAAPass。");
     Desc.Inputs = {
         { "ColorHDR", LOCTEXT("Pin_HDR", "高动态光照颜色 (HDR)"), LOCTEXT("Pin_HDR_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };

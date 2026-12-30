@@ -1,4 +1,5 @@
 #include "Localization/LocalizationManager.h"
+#include "Misc/Paths.h"
 #include "Logging/LogMacros.h"
 
 namespace
@@ -193,7 +194,7 @@ FString FLocalizationManager::CollectAllLocalizedText() const
 
 bool FLocalizationManager::LoadDefaultEngineLanguages()
 {
-    const FString Base = FString(UNICORN_SOURCE_DIR) + "/Content/Engine/Localization/";
+    const FString Base = FPaths::ContentDir() + "/Engine/Localization/";
     const bool bZh = LoadLanguageFile("zh-CN", Base + "zh-CN.json");
     const bool bEn = LoadLanguageFile("en-US", Base + "en-US.json");
     if (bZh)

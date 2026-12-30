@@ -28,6 +28,7 @@ struct FVSInput
 {
     [[vk::location(0)]] float3 Position : POSITION;
     [[vk::location(1)]] float3 Normal   : NORMAL;
+    [[vk::location(2)]] float4 Tangent  : TANGENT;
     [[vk::location(3)]] float2 UV       : TEXCOORD0;
 };
 
@@ -38,6 +39,8 @@ struct FVSOutput
     [[vk::location(1)]] float2 UV            : TEXCOORD0;
     [[vk::location(2)]] float4 CurrClipUnjit : TEXCOORD1;
     [[vk::location(3)]] float4 PrevClipUnjit : TEXCOORD2;
+    [[vk::location(4)]] float4 WorldTangent  : TEXCOORD3;
+    [[vk::location(5)]] nointerpolation uint4 ExtraParams : TEXCOORD4;
 };
 
 struct FGBufferOutput
@@ -65,7 +68,14 @@ FVSOutput MainVS(FVSInput Input)
         dot(PC.NormalRow1, Input.Normal),
         dot(PC.NormalRow2, Input.Normal)
     );
-    Out.WorldNormal = normalize(WN);
+    float3 WT = float3(
+        dot(PC.NormalRow0, Input.Tangent.xyz),
+        dot(PC.NormalRow1, Input.Tangent.xyz),
+        dot(PC.NormalRow2, Input.Tangent.xyz)
+    );
+    Out.WorldNormal  = normalize(WN);
+    Out.WorldTangent = float4(normalize(WT + float3(1e-6, 0.0, 0.0)), (Input.Tangent.w < 0.0) ? -1.0 : 1.0);
+    Out.ExtraParams  = uint4(DM.ExtraParams[0], DM.ExtraParams[1], DM.ExtraParams[2], DM.ExtraParams[3]);
     Out.UV = Input.UV;
     return Out;
 }
@@ -117,11 +127,25 @@ FGBufferOutput MainPS(FVSOutput Input)
         Emissive *= BindlessTextures[NonUniformResourceIndex(EmissiveTexIdx)].Sample(Samp, Input.UV).rgb;
     }
 
+    uint  NormalTexIdx   = Input.ExtraParams.x;
+    float NormalScale    = asfloat(Input.ExtraParams.y);
+    float ShadingModelId = asfloat(Input.ExtraParams.z);
+    float3 WorldN = normalize(Input.WorldNormal);
+    if (NormalTexIdx != 0xFFFFu)
+    {
+        float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].Sample(Samp, Input.UV).rgb * 2.0 - 1.0;
+        NMap.xy *= NormalScale;
+        float3 T = Input.WorldTangent.xyz;
+        T = normalize(T - WorldN * dot(WorldN, T) + float3(1e-6, 0.0, 0.0));
+        float3 B = cross(WorldN, T) * Input.WorldTangent.w;
+        WorldN = normalize(T * NMap.x + B * NMap.y + WorldN * NMap.z);
+    }
+
     float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
 
     Out.GBufferA = float4(Albedo, Metallic);
-    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), Roughness, 0.0);
+    Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, ShadingModelId);
     Out.GBufferC = float4(Emissive, 1.0);
     Out.MotionVector = CurrUV - PrevUV;
     return Out;

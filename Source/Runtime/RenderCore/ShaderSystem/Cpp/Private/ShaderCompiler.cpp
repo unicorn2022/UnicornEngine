@@ -3,9 +3,14 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <process.h>
 #include <wrl/client.h>
 #include <dxcapi.h>
 using Microsoft::WRL::ComPtr;
+#else
+#include <spawn.h>
+#include <sys/wait.h>
+extern char** environ;
 #endif
 #include <spirv_cross/spirv_reflect.hpp>
 #include <thread>
@@ -92,7 +97,116 @@ namespace
     // Persistent Shader Disk Cache (cache/Shaders/*.ushader)
     // ------------------------------------------------------------------------
     constexpr uint32 GShaderCacheMagic = 0x55534843u; // 'USHC'
-    constexpr uint32 GShaderCacheVersion = 1u;
+    constexpr uint32 GShaderCacheVersion = 2u;
+
+    int SpawnProcessSync(const FString& ExePath, const TArray<FString>& Args)
+    {
+#ifdef _WIN32
+        const std::wstring WExe = Utf8ToWide(ExePath);
+        TArray<std::wstring> WArgs;
+        WArgs.reserve(Args.size() + 1);
+        WArgs.push_back(L"\"" + WExe + L"\"");
+        for (const auto& A : Args)
+        {
+            const std::wstring WA = Utf8ToWide(A);
+            if (WA.find(L' ') != std::wstring::npos || WA.find(L'\t') != std::wstring::npos)
+            {
+                WArgs.push_back(L"\"" + WA + L"\"");
+            }
+            else
+            {
+                WArgs.push_back(WA);
+            }
+        }
+        TArray<const wchar_t*> Argv;
+        Argv.reserve(WArgs.size() + 1);
+        for (const auto& WA : WArgs) Argv.push_back(WA.c_str());
+        Argv.push_back(nullptr);
+        return static_cast<int>(_wspawnvp(_P_WAIT, WExe.c_str(), Argv.data()));
+#else
+        TArray<char*> Argv;
+        Argv.reserve(Args.size() + 2);
+        Argv.push_back(const_cast<char*>(ExePath.c_str()));
+        for (const auto& A : Args) Argv.push_back(const_cast<char*>(A.c_str()));
+        Argv.push_back(nullptr);
+        pid_t Pid = -1;
+        if (posix_spawnp(&Pid, ExePath.c_str(), nullptr, nullptr, Argv.data(), environ) != 0)
+        {
+            return -1;
+        }
+        int Status = 0;
+        if (waitpid(Pid, &Status, 0) < 0) return -1;
+        return WIFEXITED(Status) ? WEXITSTATUS(Status) : -1;
+#endif
+    }
+
+    FString ToCacheRelativePath(const FString& PhysicalPath)
+    {
+        std::error_code Ec;
+        const std::filesystem::path Root = ToFsPath(FPaths::ProjectDir());
+        const std::filesystem::path Abs = ToFsPath(PhysicalPath);
+        const std::filesystem::path Rel = std::filesystem::relative(Abs, Root, Ec);
+        if (!Ec && !Rel.empty() && Rel.generic_string().rfind("..", 0) != 0)
+        {
+            return Rel.generic_string();
+        }
+        return Abs.generic_string();
+    }
+
+    FString FromCacheRelativePath(const FString& StoredPath)
+    {
+        const std::filesystem::path P = ToFsPath(StoredPath);
+        if (P.is_absolute()) return P.generic_string();
+        return (ToFsPath(FPaths::ProjectDir()) / P).generic_string();
+    }
+
+    void ParseDepFileInto(const std::filesystem::path& DepPath, TArray<FString>& OutDeps)
+    {
+        std::ifstream In(DepPath);
+        if (!In.is_open()) return;
+        std::ostringstream Ss;
+        Ss << In.rdbuf();
+        const FString Text = Ss.str();
+        const size_t Colon = Text.find(':');
+        if (Colon == FString::npos) return;
+        FString Token;
+        bool bEscaped = false;
+        auto Flush = [&]() {
+            if (!Token.empty())
+            {
+                std::error_code Ec;
+                if (std::filesystem::exists(ToFsPath(Token), Ec))
+                {
+                    OutDeps.push_back(ToFsPath(Token).generic_string());
+                }
+                Token.clear();
+            }
+        };
+        for (size_t i = Colon + 1; i < Text.size(); ++i)
+        {
+            const char C = Text[i];
+            if (bEscaped)
+            {
+                if (C != '\n' && C != '\r') Token.push_back(C);
+                bEscaped = false;
+                continue;
+            }
+            if (C == '\\')
+            {
+                bEscaped = true;
+                continue;
+            }
+            if (std::isspace(static_cast<unsigned char>(C)))
+            {
+                Flush();
+            }
+            else
+            {
+                Token.push_back(C);
+            }
+        }
+        Flush();
+    }
 
     uint64 HashFNV1a64(const void* Data, size_t Size, uint64 Seed = 14695981039346656037ull)
     {
@@ -129,9 +243,16 @@ namespace
         Key = HashString64(Request.EntryPoint, Key);
         const uint8 FreqByte = static_cast<uint8>(Request.Frequency);
         const uint8 DbgByte = Request.bGenerateDebugInfo ? 1u : 0u;
+        const FString Ext = GetLowerExtension(Request.VirtualPath);
+        const bool bIsSlang = (Ext == ".slang");
         Key = HashFNV1a64(&FreqByte, 1, Key);
         Key = HashFNV1a64(&DbgByte, 1, Key);
         Key = HashFNV1a64(&GShaderCacheVersion, sizeof(GShaderCacheVersion), Key);
+        // Hash compiler backend, target profile, optimization level, and SPIR-V target version
+        Key = HashString64(bIsSlang ? "SLANG" : "DXC", Key);
+        Key = HashString64(ToDxcTargetProfileUtf8(Request.Frequency), Key);
+        Key = HashString64(bIsSlang ? "spirv_1_6" : "vulkan1.3", Key);
+        Key = HashString64(Request.bGenerateDebugInfo ? "O0_DBG" : "O3", Key);
 
         TArray<FShaderDefine> SortedDefines = Request.Defines;
         std::sort(SortedDefines.begin(), SortedDefines.end(), [](const FShaderDefine& A, const FShaderDefine& B) {
@@ -214,12 +335,13 @@ namespace
         Deps.reserve(DepCount);
         for (uint32 i = 0; i < DepCount; ++i)
         {
-            FString DepPath;
+            FString StoredDepPath;
             uint64 StoredHash = 0;
-            if (!ReadCacheString(In, DepPath) || !ReadCachePOD(In, StoredHash))
+            if (!ReadCacheString(In, StoredDepPath) || !ReadCachePOD(In, StoredHash))
             {
                 return false;
             }
+            FString DepPath = FromCacheRelativePath(StoredDepPath);
             uint64 LiveHash = 0;
             if (!HashFileContents64(DepPath, LiveHash) || LiveHash != StoredHash)
             {
@@ -307,7 +429,7 @@ namespace
         WriteCachePOD(Out, DepCount);
         for (const auto& [P, H] : DepHashes)
         {
-            WriteCacheString(Out, P);
+            WriteCacheString(Out, ToCacheRelativePath(P));
             WriteCachePOD(Out, H);
         }
         WriteCachePOD(Out, SpirvSize);
@@ -665,20 +787,28 @@ namespace
             }
 
             const FString DxcExe = FindPosixShaderTool("dxc");
-            FString Cmd = "\"" + DxcExe + "\" \"" + TempSrc.string() + "\" -E " + Request.EntryPoint
-                        + " -T " + ToDxcTargetProfileUtf8(Request.Frequency)
-                        + " -spirv -fspv-target-env=vulkan1.3 -fvk-use-scalar-layout -O3";
+            TArray<FString> Args = {
+                TempSrc.string(),
+                "-E", Request.EntryPoint,
+                "-T", ToDxcTargetProfileUtf8(Request.Frequency),
+                "-spirv",
+                "-fspv-target-env=vulkan1.3",
+                "-fvk-use-scalar-layout",
+                Request.bGenerateDebugInfo ? "-Od" : "-O3"
+            };
             for (const auto& Dir : Manager->GetAllPhysicalShaderDirs())
             {
-                Cmd += " -I \"" + Dir + "\"";
+                Args.push_back("-I");
+                Args.push_back(Dir);
             }
             for (const auto& Def : Request.Defines)
             {
-                Cmd += " -D" + Def.Name + "=" + Def.Value;
+                Args.push_back("-D" + Def.Name + "=" + Def.Value);
             }
-            Cmd += " -Fo \"" + TempSpv.string() + "\"";
+            Args.push_back("-Fo");
+            Args.push_back(TempSpv.string());
 
-            const int Ret = std::system(Cmd.c_str());
+            const int Ret = SpawnProcessSync(DxcExe, Args);
             std::error_code Ec;
             std::filesystem::remove(TempSrc, Ec);
             if (Ret != 0 || !std::filesystem::exists(TempSpv))
@@ -756,26 +886,35 @@ namespace
                 static_cast<unsigned long long>(TidHash),
                 static_cast<unsigned long long>(Seq));
             const std::filesystem::path TempSpv = std::filesystem::temp_directory_path() / NameBuf;
+            const std::filesystem::path TempDep = std::filesystem::temp_directory_path() / (FString(NameBuf) + ".d");
 
-            FString Cmd = "\"" + SlangExe + "\" \"" + PhysicalPath + "\" -target spirv -profile spirv_1_6 "
-                        + "-entry " + Request.EntryPoint + " -fvk-use-scalar-layout -fvk-use-entrypoint-name";
+            TArray<FString> Args = {
+                PhysicalPath,
+                "-target", "spirv",
+                "-profile", "spirv_1_6",
+                "-entry", Request.EntryPoint,
+                "-fvk-use-scalar-layout",
+                "-fvk-use-entrypoint-name",
+                "-depfile", TempDep.string()
+            };
             for (const auto& Dir : Manager->GetAllPhysicalShaderDirs())
             {
-                Cmd += " -I \"" + Dir + "\"";
+                Args.push_back("-I");
+                Args.push_back(Dir);
             }
             for (const auto& Def : Request.Defines)
             {
-                Cmd += " -D" + Def.Name + "=" + Def.Value;
+                Args.push_back("-D" + Def.Name + "=" + Def.Value);
             }
-            Cmd += " -o \"" + TempSpv.string() + "\"";
+            Args.push_back("-o");
+            Args.push_back(TempSpv.string());
 
-#ifdef _WIN32
-            // Wrap entire command in quotes so cmd.exe /c does not strip quotes around SlangExe with spaces
-            const FString SysCmd = "\"" + Cmd + "\"";
-            const int Ret = std::system(SysCmd.c_str());
-#else
-            const int Ret = std::system(Cmd.c_str());
-#endif
+            const int Ret = SpawnProcessSync(SlangExe, Args);
+            ParseDepFileInto(TempDep, Out.IncludedPhysicalPaths);
+            {
+                std::error_code DepEc;
+                std::filesystem::remove(TempDep, DepEc);
+            }
             if (Ret != 0 || !std::filesystem::exists(TempSpv))
             {
                 std::error_code Ec;
@@ -819,7 +958,7 @@ FShaderCompilerManager::FShaderCompilerManager()
 
 void FShaderCompilerManager::InitializeDefaultMappings()
 {
-    const std::filesystem::path Root(UNICORN_SOURCE_DIR);
+    const std::filesystem::path Root(FPaths::ProjectDir());
     auto MountSubModuleShaders = [this](const FString& VirtualBase, const std::filesystem::path& ScanRoot) {
         if (!std::filesystem::exists(ScanRoot)) return;
         for (const auto& Entry : std::filesystem::recursive_directory_iterator(ScanRoot))
