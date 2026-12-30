@@ -161,6 +161,7 @@ void FUIOverlayPass::LoadChineseFonts(float DpiScale)
     Builder.AddText("行动阶段出拳回合层第目标锁定思考中胜利战败返回主菜单普攻跳跃攒气下坠破裁决全员结果揭晓平局获得行动权落败侧写已透视新手教程完成");
     Builder.AddText("遐蝶黄金裔死亡侍女哀悼之镰冥息灼域死龙吐息昔涟翁法罗斯记忆之诗岁影晶箭岁时凝滞千冶刃星核猎手无尽剑刃倏忽恩赐地狱变银狼以太骇客系统宕机以太覆写全息骇入阿哈欢愉星神假面戏师欢愉剧场愚者之镜的玩笑知更鸟晴歌天环歌姬同谐协奏展翼天环协奏缚音真珠石心十人深海明珠珠光护盾深海永冻牢寰宇群星绯英仙舟剑客绯樱孤刃绯樱一闪绯刃镇岳冥龙王终焉死龙星穹群像");
     Builder.AddText("决斗终结胜者历经回合再来一局更换角色击落至层");
+    Builder.AddText("星核与云骁仙舟联盟风堇昏光庭院天空半神虹光缚影晴空无尘结界镜流罗浮剑首寒月转魄月影剑心寒月孤锋霜月隐锋飞霄天击将军大捷巡猎洞察风域斧刃追击丹恒饮月持明龙尊苍龙傲睨瞬华龙枪裁决显形持续");
     ImVector<ImWchar> BuiltRanges;
     Builder.BuildRanges(&BuiltRanges);
     FontGlyphRanges.assign(BuiltRanges.Data, BuiltRanges.Data + BuiltRanges.Size);
