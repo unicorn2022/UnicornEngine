@@ -1103,6 +1103,15 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
             MatData.bAlphaMasked = true;
             if (MatData.AlphaCutoff <= 0.0f) MatData.AlphaCutoff = 0.5f;
         }
+        int TwoSided = 0;
+        if (Mat->Get(AI_MATKEY_TWOSIDED, TwoSided) == AI_SUCCESS && TwoSided != 0)
+        {
+            MatData.bDoubleSided = true;
+        }
+        if (MatData.bAlphaMasked)
+        {
+            MatData.bDoubleSided = true;
+        }
 
         // Extended glTF 2.0 / PBR materials (KHR_materials_transmission, volume, ior, clearcoat, unlit)
         float TransFactor = 0.0f;

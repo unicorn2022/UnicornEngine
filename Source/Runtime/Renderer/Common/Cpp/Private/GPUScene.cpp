@@ -117,7 +117,10 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                     GM.BaseColor[1] = SrcMats[i].BaseColor[1];
                     GM.BaseColor[2] = SrcMats[i].BaseColor[2];
                     const uint32 CutoffU16 = static_cast<uint32>(std::clamp(SrcMats[i].AlphaCutoff, 0.0f, 1.0f) * 65535.0f);
-                    GM.Flags = (SrcMats[i].bAlphaMasked ? 1u : 0u) | (CutoffU16 << 16u);
+                    const uint32 Flags =
+                        (SrcMats[i].bAlphaMasked ? 1u : 0u) |
+                        ((SrcMats[i].bDoubleSided || SrcMats[i].bAlphaMasked) ? 2u : 0u);
+                    GM.Flags = Flags | (CutoffU16 << 16u);
                     GM.Metallic = SrcMats[i].Metallic;
                     GM.Roughness = SrcMats[i].Roughness;
                     GM.ShadingModelId = static_cast<float>(static_cast<uint32>(SrcMats[i].ShadingModel)) / 255.0f;
@@ -170,7 +173,9 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 std::memcpy(GML.BoundsCenter, ML.BoundsCenter, sizeof(GML.BoundsCenter));
                 GML.BoundsRadius = ML.BoundsRadius;
                 std::memcpy(GML.ConeApex, ML.ConeApex, sizeof(GML.ConeApex));
-                GML.ConeCutoff = ML.ConeCutoff;
+                const bool bMatDoubleSided = (!SrcMats.empty() && LocalMatIdx < SrcMats.size()) &&
+                                             (SrcMats[LocalMatIdx].bDoubleSided || SrcMats[LocalMatIdx].bAlphaMasked);
+                GML.ConeCutoff = bMatDoubleSided ? 1.0f : ML.ConeCutoff;
                 std::memcpy(GML.ConeAxis, ML.ConeAxis, sizeof(GML.ConeAxis));
                 GML.FirstDrawIndex = BaseDrawIndex + ML.FirstDrawIndex;
                 GML.VertexCount = ML.VertexCount;

@@ -21,6 +21,7 @@ private:
 
     FRenderPassDesc Desc;
     FRHIGraphicsPipelineStateRef BasePassPSO;
+    FRHIGraphicsPipelineStateRef DoubleSidedPSO;
     FRHISamplerRef LinearRepeatSampler;
     FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];
 };

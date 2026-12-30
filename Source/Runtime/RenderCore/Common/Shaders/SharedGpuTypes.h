@@ -133,7 +133,7 @@ struct FGPUMeshletInstance
 struct FGPUMaterialData
 {
     float BaseColor[3];
-    UNICORN_UINT Flags; // bit0=bAlphaMasked, high16=Cutoff*65535
+    UNICORN_UINT Flags; // bit0=bAlphaMasked, bit1=bDoubleSided, high16=Cutoff*65535
     float Metallic;
     float Roughness;
     float ShadingModelId;

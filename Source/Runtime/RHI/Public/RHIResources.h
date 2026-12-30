@@ -51,7 +51,8 @@ struct FRHIGraphicsPipelineDesc
     TArray<EPixelFormat> ColorAttachmentFormats;
     EPixelFormat DepthAttachmentFormat = EPixelFormat::Unknown;
     ECullMode CullMode = ECullMode::Back;
-    bool bFrontCounterClockwise = true;
+    // Left-handed Z-Up + Vulkan Y-flipped PerspectiveReversedZ projects outward-facing triangles clockwise
+    bool bFrontCounterClockwise = false;
     bool bDepthTestEnable = true;
     bool bDepthWriteEnable = true;
     bool bAdditiveBlend = false;

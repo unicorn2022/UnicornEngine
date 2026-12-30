@@ -350,6 +350,33 @@ int main()
         UNICORN_LOG(LogAssetCore, Display, "[PASS] 内置 DDS 解码器测试 (DXT1/ATI2)");
     }
 
+    // 10. Test M38-1 (VIS-01): Triangle winding vs vertex normal sign & Vulkan Y-flipped CW front face
+    {
+        const FVector Eye(-10.0f, 0.0f, 0.0f);
+        const FVector Target(0.0f, 0.0f, 0.0f);
+        const FMatrix View = FMatrix::LookAtLH(Eye, Target, FVector::UpVector());
+        const FMatrix Proj = FMatrix::PerspectiveReversedZ(glm::radians(60.0f), 16.0f / 9.0f, 1.0f);
+        const FMatrix VP = Proj * View;
+
+        // Triangle facing -X toward camera: (P1-P0) x (P2-P0) points along -X
+        const FVector P0(0.0f, -1.0f, -1.0f);
+        const FVector P1(0.0f, -1.0f,  1.0f);
+        const FVector P2(0.0f,  1.0f, -1.0f);
+        const FVector GeomN = FVector::CrossProduct(P1 - P0, P2 - P0).GetSafeNormal();
+        const FVector VertN(-1.0f, 0.0f, 0.0f);
+        check(FVector::DotProduct(GeomN, VertN) > 0.999f);
+
+        auto ToNDC = [&](const FVector& P) -> FVector2D {
+            const glm::vec4 C = VP.M * glm::vec4(P.X, P.Y, P.Z, 1.0f);
+            return FVector2D(C.x / C.w, C.y / C.w);
+        };
+        const FVector2D N0 = ToNDC(P0), N1 = ToNDC(P1), N2 = ToNDC(P2);
+        // Vulkan framebuffer signed area: > 0 means VK_FRONT_FACE_CLOCKWISE (bFrontCounterClockwise = false)
+        const float SignedArea2 = (N1.X - N0.X) * (N2.Y - N0.Y) - (N2.X - N0.X) * (N1.Y - N0.Y);
+        check(SignedArea2 > 0.0f);
+        UNICORN_LOG(LogAssetCore, Display, "[PASS] M38-1 三角面绕序与法线符号一致性测试 (SignedArea2=%.5f CW)", SignedArea2);
+    }
+
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");
     return 0;
 }

@@ -117,13 +117,17 @@ bool FForwardVisibilityPass::Initialize(FDynamicRHI& RHI)
         EPixelFormat::R16G16_SFLOAT        // MotionVector
     };
     PDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
-    PDesc.CullMode = ECullMode::None;
+    PDesc.CullMode = ECullMode::Back;
+    PDesc.bFrontCounterClockwise = false;
     PDesc.bDepthTestEnable = true;
     PDesc.bDepthWriteEnable = true;
     PDesc.DepthCompareOp = ECompareOp::Greater;
     PDesc.DebugName = "ForwardGBufferBasePassPSO";
 
     BasePassPSO = RHI.CreateGraphicsPipelineState(PDesc);
+    PDesc.CullMode = ECullMode::None;
+    PDesc.DebugName = "ForwardGBufferBasePassDoubleSidedPSO";
+    DoubleSidedPSO = RHI.CreateGraphicsPipelineState(PDesc);
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         DrawMatrixBuffers[i] = RHI.CreateBuffer({
@@ -132,7 +136,7 @@ bool FForwardVisibilityPass::Initialize(FDynamicRHI& RHI)
             FString("Forward_DrawMatrices_") + std::to_string(i)
         });
     }
-    return BasePassPSO != nullptr && LinearRepeatSampler != nullptr && DrawMatrixBuffers[0] != nullptr;
+    return BasePassPSO != nullptr && DoubleSidedPSO != nullptr && LinearRepeatSampler != nullptr && DrawMatrixBuffers[0] != nullptr;
 }
 
 void FForwardVisibilityPass::Shutdown()
@@ -141,6 +145,7 @@ void FForwardVisibilityPass::Shutdown()
     {
         DrawMatrixBuffers[i].reset();
     }
+    DoubleSidedPSO.reset();
     BasePassPSO.reset();
     LinearRepeatSampler.reset();
 }
@@ -274,6 +279,7 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                 float Metallic = 0.0f, Roughness = 0.55f;
                 float EmR = 0.0f, EmG = 0.0f, EmB = 0.0f;
                 bool bAlphaMasked = false;
+                bool bDoubleSided = false;
                 float Cutoff = 0.5f;
                 if (Sec.MaterialIndex < Mats.size())
                 {
@@ -283,6 +289,7 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                     Roughness = M.Roughness;
                     EmR = M.EmissiveColor[0]; EmG = M.EmissiveColor[1]; EmB = M.EmissiveColor[2];
                     bAlphaMasked = M.bAlphaMasked;
+                    bDoubleSided = M.bDoubleSided || M.bAlphaMasked;
                     Cutoff = M.AlphaCutoff;
                     if (Sec.MaterialIndex < Proxy->Mesh->MaterialAlbedoTextures.size() &&
                         Proxy->Mesh->MaterialAlbedoTextures[Sec.MaterialIndex])
@@ -312,6 +319,7 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                 PC.PackSamplerFlags = SampIdx | (bAlphaMasked ? (1u << 16u) : 0u) | (Cutoff15 << 17u);
                 PC.Pad = (DrawBufIdx << 16u) | (SafeDrawIdx & 0xFFFFu);
 
+                Cmd.SetGraphicsPipeline((bDoubleSided && DoubleSidedPSO) ? DoubleSidedPSO : BasePassPSO);
                 Cmd.SetPushConstants(&PC, sizeof(PC));
                 Cmd.DrawIndexed(Sec.IndexCount, 1, Sec.FirstIndex);
             }

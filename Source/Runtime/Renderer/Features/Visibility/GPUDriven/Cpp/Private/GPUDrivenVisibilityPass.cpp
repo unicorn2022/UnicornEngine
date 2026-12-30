@@ -281,7 +281,8 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
         CDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel,  CompactPSOut.SpirvBytes, "CompactVisRasterPS", "GPUDriven_CompactVis_PS");
         CDesc.ColorAttachmentFormats = { EPixelFormat::R32_UINT };
         CDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
-        CDesc.CullMode = ECullMode::None;
+        CDesc.CullMode = ECullMode::Back;
+        CDesc.bFrontCounterClockwise = false;
         CDesc.bDepthTestEnable = true;
         CDesc.bDepthWriteEnable = true;
         CDesc.DepthCompareOp = ECompareOp::Greater;
@@ -304,7 +305,8 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
             MDesc.PixelShader = RHI.CreateShader(EShaderFrequency::Pixel, MeshPSOut.SpirvBytes, "MainPS", "GPUDriven_VisMesh_PS");
             MDesc.ColorAttachmentFormats = { EPixelFormat::R32_UINT };
             MDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
-            MDesc.CullMode = ECullMode::None;
+            MDesc.CullMode = ECullMode::Back;
+            MDesc.bFrontCounterClockwise = false;
             MDesc.bDepthTestEnable = true;
             MDesc.bDepthWriteEnable = true;
             MDesc.DepthCompareOp = ECompareOp::Greater;
@@ -740,7 +742,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         FCullPushConstants CullPC{};
         CullPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
         CullPC.bUsePrevVPForHiZ         = 1u; // Phase 1 tests against previous frame's Hi-Z using PrevViewProj
-        CullPC.bEnableConeCull          = 0u; // Disabled to match CullMode::None double-sided geometry
+        CullPC.bEnableConeCull          = 1u; // M38-1 (VIS-01): Normal-cone backface culling enabled (double-sided meshlets set ConeCutoff=1.0)
         CullPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
         CullPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
         CullPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
@@ -999,7 +1001,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         FCullPushConstants CullPC{};
         CullPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
         CullPC.bUsePrevVPForHiZ         = 0u; // Phase 2 tests against current frame's Hi-Z using CurrViewProj
-        CullPC.bEnableConeCull          = 0u;
+        CullPC.bEnableConeCull          = 1u;
         CullPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
         CullPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
         CullPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();

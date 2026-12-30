@@ -79,6 +79,7 @@ struct FMaterialAssetData
     FString TransmissionTexturePath;
     FString ThicknessTexturePath;
     bool bAlphaMasked = false;
+    bool bDoubleSided = false;
     float AlphaCutoff = 0.5f;
 
     // Extended glTF PBR shading model & volume/transmission properties (M11)
