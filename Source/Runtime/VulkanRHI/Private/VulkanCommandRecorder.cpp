@@ -976,7 +976,7 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 const auto* C = static_cast<const FRHICmdTimestamp*>(Payload);
                 const char* Name = reinterpret_cast<const char*>(C + 1);
                 const uint32 Q = Sync.NextQueryIndex++;
-                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, Sync.TimestampQueryPool, Q);
+                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Sync.TimestampQueryPool, Q);
                 Sync.PendingTimestamps.push_back({ FString(Name, C->NameLen), Q, Q });
             }
             break;
@@ -987,7 +987,7 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 const char* Name = reinterpret_cast<const char*>(C + 1);
                 const FString PassName(Name, C->NameLen);
                 const uint32 Q = Sync.NextQueryIndex++;
-                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, Sync.TimestampQueryPool, Q);
+                vkCmdWriteTimestamp2(Cmd, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, Sync.TimestampQueryPool, Q);
                 for (auto It = Sync.PendingTimestamps.rbegin(); It != Sync.PendingTimestamps.rend(); ++It)
                 {
                     if (It->PassName == PassName && It->EndQuery == It->StartQuery)

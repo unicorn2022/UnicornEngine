@@ -197,6 +197,13 @@ public:
             Func(Imm);
             return;
         }
+        // M37-2 (RHI-05): Lock-free enqueue on GameThread into private StagingArena;
+        // swapped & notified once per batch in SubmitPendingCommands()/Flush().
+        if (bHasOwnerThread.load(std::memory_order_acquire) && std::this_thread::get_id() == OwnerThreadId)
+        {
+            GameThreadStagingArena->Emplace(Name, std::forward<TFunc>(Func));
+            return;
+        }
         {
             std::lock_guard Lock(Mutex);
             WriteArena->Emplace(Name, std::forward<TFunc>(Func));
@@ -204,6 +211,7 @@ public:
         Cv.notify_one();
     }
 
+    void SubmitPendingCommands();
     void Flush();
 
     uint32 GetThreadIdHash() const { return ThreadIdHash.load(std::memory_order_relaxed); }
@@ -216,6 +224,8 @@ private:
 
     std::atomic<bool> bRunning{ false };
     std::atomic<bool> bStopping{ false };
+    std::atomic<bool> bHasOwnerThread{ false };
+    std::thread::id OwnerThreadId{};
     std::atomic<uint32> ThreadIdHash{ 0 };
     std::thread Thread;
     std::mutex Mutex;
@@ -223,6 +233,9 @@ private:
     FRenderCommandArena Arenas[2];
     FRenderCommandArena* WriteArena = &Arenas[0];
     FRenderCommandArena* ReadArena  = &Arenas[1];
+    std::unique_ptr<FRenderCommandArena> GameThreadStagingArena;
+    TArray<std::unique_ptr<FRenderCommandArena>> PendingStagedArenas;
+    TArray<std::unique_ptr<FRenderCommandArena>> FreeStagedArenas;
 };
 
 // Frame end sync keeps Game Thread leading Render Thread by at most MaxFramesInFlight (default 2)

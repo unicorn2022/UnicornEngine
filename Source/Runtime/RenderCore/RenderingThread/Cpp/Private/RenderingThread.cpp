@@ -8,6 +8,7 @@ void FRenderCommandFence::BeginFence()
     FRenderThread::Get().EnqueueCommand("FenceSignal", [this](FRHICommandListImmediate&) {
         Signal();
     });
+    FRenderThread::Get().SubmitPendingCommands();
 }
 
 void FRenderCommandFence::Wait() const
@@ -37,6 +38,7 @@ void FRenderCommandFence::Signal()
 FRenderThread::FRenderThread()
     : WriteArena(&Arenas[0]), ReadArena(&Arenas[1])
 {
+    GameThreadStagingArena = std::make_unique<FRenderCommandArena>();
 }
 
 FRenderThread& FRenderThread::Get()
@@ -56,8 +58,40 @@ void FRenderThread::Start()
     {
         return;
     }
+    OwnerThreadId = std::this_thread::get_id();
+    bHasOwnerThread.store(true, std::memory_order_release);
     bStopping.store(false, std::memory_order_release);
     Thread = std::thread([this]() { ThreadMain(); });
+}
+
+void FRenderThread::SubmitPendingCommands()
+{
+    if (!bRunning.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    if (!bHasOwnerThread.load(std::memory_order_acquire) || std::this_thread::get_id() != OwnerThreadId)
+    {
+        return;
+    }
+    if (!GameThreadStagingArena || GameThreadStagingArena->IsEmpty())
+    {
+        return;
+    }
+    {
+        std::lock_guard Lock(Mutex);
+        PendingStagedArenas.push_back(std::move(GameThreadStagingArena));
+        if (!FreeStagedArenas.empty())
+        {
+            GameThreadStagingArena = std::move(FreeStagedArenas.back());
+            FreeStagedArenas.pop_back();
+        }
+        else
+        {
+            GameThreadStagingArena = std::make_unique<FRenderCommandArena>();
+        }
+    }
+    Cv.notify_one();
 }
 
 void FRenderThread::Stop()
@@ -101,20 +135,48 @@ void FRenderThread::ThreadMain()
 
     while (true)
     {
+        TArray<std::unique_ptr<FRenderCommandArena>> LocalStaged;
+        bool bHasWrite = false;
         {
             std::unique_lock Lock(Mutex);
             Cv.wait(Lock, [this]() {
-                return bStopping.load(std::memory_order_acquire) || !WriteArena->IsEmpty();
+                return bStopping.load(std::memory_order_acquire) || !WriteArena->IsEmpty() || !PendingStagedArenas.empty();
             });
-            if (bStopping.load(std::memory_order_acquire) && WriteArena->IsEmpty())
+            if (bStopping.load(std::memory_order_acquire) && WriteArena->IsEmpty() && PendingStagedArenas.empty())
             {
                 break;
             }
-            // Swap write/read Linear Arenas under minimal pointer-swap lock
-            std::swap(WriteArena, ReadArena);
+            if (!PendingStagedArenas.empty())
+            {
+                LocalStaged.swap(PendingStagedArenas);
+            }
+            if (!WriteArena->IsEmpty())
+            {
+                // Swap write/read Linear Arenas under minimal pointer-swap lock
+                std::swap(WriteArena, ReadArena);
+                bHasWrite = true;
+            }
         }
 
-        ReadArena->ExecuteAndReset(RHICmdList);
+        for (auto& Staged : LocalStaged)
+        {
+            if (Staged && !Staged->IsEmpty())
+            {
+                Staged->ExecuteAndReset(RHICmdList);
+            }
+        }
+        if (!LocalStaged.empty())
+        {
+            std::lock_guard Lock(Mutex);
+            for (auto& Staged : LocalStaged)
+            {
+                FreeStagedArenas.push_back(std::move(Staged));
+            }
+        }
+        if (bHasWrite)
+        {
+            ReadArena->ExecuteAndReset(RHICmdList);
+        }
     }
 
     UNICORN_LOG(LogRenderCore, Display, "RenderThread 已安全退出");

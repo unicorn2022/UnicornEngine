@@ -445,6 +445,27 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
 
 bool FVulkanDynamicRHI::CreateLogicalDevice()
 {
+    bool bDedicatedComputeFound = false;
+    uint32 ProbedComputeFamily = GraphicsQueueFamily;
+    {
+        uint32 QFCount = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(PhysicalDevice, &QFCount, nullptr);
+        TArray<VkQueueFamilyProperties> QFProps(QFCount);
+        vkGetPhysicalDeviceQueueFamilyProperties(PhysicalDevice, &QFCount, QFProps.data());
+        for (uint32 i = 0; i < QFCount; ++i)
+        {
+            if ((QFProps[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && !(QFProps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+            {
+                ProbedComputeFamily = i;
+                bDedicatedComputeFound = true;
+                break;
+            }
+        }
+    }
+    UNICORN_LOG(LogVulkanRHI, Display, "Async Compute Queue 探测: %s (Family=%u, 当前单队列提交模式 [M37-2b 预留])",
+        bDedicatedComputeFound ? "检测到独立 Compute Queue Family" : "无独立 Compute Queue Family",
+        ProbedComputeFamily);
+
     float Priority = 1.0f;
     VkDeviceQueueCreateInfo QueueInfo{};
     QueueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
