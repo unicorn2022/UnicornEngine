@@ -266,8 +266,9 @@ FGBufferOutput MainPS(FVSOutput Input)
         }
     }
 
+    float PackedCoat = PackGBufferShadingModelAndCoat((uint)round(max(ShadingModelId, 0.0)), Mat.ClearCoat, Mat.ClearCoatRoughness);
     Out.GBufferA = float4(Albedo, Metallic);
-    Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, ShadingModelId);
+    Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, PackedCoat);
     Out.GBufferC = float4(Emissive, 1.0);
     Out.MotionVector = CurrUV - PrevUV;
     return Out;

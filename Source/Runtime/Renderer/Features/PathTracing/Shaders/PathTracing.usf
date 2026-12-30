@@ -389,6 +389,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float3 Radiance = float3(0.0, 0.0, 0.0);
         float3 Throughput = float3(1.0, 1.0, 1.0);
         float PrevBsdfPdf = 1.0;
+        // M39-3 (PBR-04): Scalar Ray Cone tracking for isotropic texture mip filtering
+        float ConeWidth = 0.0;
+        float3 WorldDown = ReconstructWorldPos(UV + float2(0.0, InvSize.y), 0.5, InvVP);
+        float ConeSpreadAngle = max(length(WorldDown - WorldMid) / max(length(WorldMid - RayOrigin), 1e-4), 1e-5);
 
         [loop]
         for (uint bounce = 0u; bounce < MaxBounces; ++bounce)
@@ -464,9 +468,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float3 WV1 = mul(WMat, float4(V1.Position, 1.0)).xyz;
                 float3 WV2 = mul(WMat, float4(V2.Position, 1.0)).xyz;
                 TriArea = 0.5 * length(cross(WV1 - WV0, WV2 - WV0));
+                float TriUVArea = 0.5 * abs((V1.UV.x - V0.UV.x) * (V2.UV.y - V0.UV.y) - (V2.UV.x - V0.UV.x) * (V1.UV.y - V0.UV.y));
+                ConeWidth += ConeSpreadAngle * Q.CommittedRayT();
 
                 HitN = TransformLocalNormalToWorld(LocalN, WMat);
                 if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
+                float HitNdotV = max(abs(dot(HitN, RayDir)), 0.1);
+                float ConeLambda = 0.5 * log2(max(TriUVArea, 1e-10) / max(TriArea, 1e-6)) + log2(max(ConeWidth / HitNdotV, 1e-4));
 
                 uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
                 FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
@@ -478,11 +486,17 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 uint MRIdx  = Mat.PackTexIndices >> 16u;
                 if (AlbIdx != 0xFFFFu)
                 {
-                    BaseColor *= BindlessTextures[NonUniformResourceIndex(AlbIdx)].SampleLevel(RepSamp, HitUV, 0.0).rgb;
+                    uint TW = 1u, TH = 1u;
+                    BindlessTextures[NonUniformResourceIndex(AlbIdx)].GetDimensions(TW, TH);
+                    float AlbMip = clamp(ConeLambda + 0.5 * log2(float(max(TW * TH, 1u))), 0.0, 10.0);
+                    BaseColor *= BindlessTextures[NonUniformResourceIndex(AlbIdx)].SampleLevel(RepSamp, HitUV, AlbMip).rgb;
                 }
                 if (MRIdx != 0xFFFFu)
                 {
-                    float4 MR = BindlessTextures[NonUniformResourceIndex(MRIdx)].SampleLevel(RepSamp, HitUV, 0.0);
+                    uint TW = 1u, TH = 1u;
+                    BindlessTextures[NonUniformResourceIndex(MRIdx)].GetDimensions(TW, TH);
+                    float MRMip = clamp(ConeLambda + 0.5 * log2(float(max(TW * TH, 1u))), 0.0, 10.0);
+                    float4 MR = BindlessTextures[NonUniformResourceIndex(MRIdx)].SampleLevel(RepSamp, HitUV, MRMip);
                     Roughness = clamp(Roughness * MR.g, 0.05, 1.0);
                     Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
                 }
@@ -490,12 +504,18 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 uint EmIdx = Mat.EmissiveTexIdx & 0xFFFFu;
                 if (EmIdx != 0xFFFFu)
                 {
-                    Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, HitUV, 0.0).rgb;
+                    uint TW = 1u, TH = 1u;
+                    BindlessTextures[NonUniformResourceIndex(EmIdx)].GetDimensions(TW, TH);
+                    float EmMip = clamp(ConeLambda + 0.5 * log2(float(max(TW * TH, 1u))), 0.0, 10.0);
+                    Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, HitUV, EmMip).rgb;
                 }
                 uint NormIdx = Mat.EmissiveTexIdx >> 16u;
                 if (NormIdx != 0xFFFFu)
                 {
-                    float3 NMap = BindlessTextures[NonUniformResourceIndex(NormIdx)].SampleLevel(RepSamp, HitUV, 0.0).rgb * 2.0 - 1.0;
+                    uint TW = 1u, TH = 1u;
+                    BindlessTextures[NonUniformResourceIndex(NormIdx)].GetDimensions(TW, TH);
+                    float NMip = clamp(ConeLambda + 0.5 * log2(float(max(TW * TH, 1u))), 0.0, 10.0);
+                    float3 NMap = BindlessTextures[NonUniformResourceIndex(NormIdx)].SampleLevel(RepSamp, HitUV, NMip).rgb * 2.0 - 1.0;
                     NMap.xy *= Mat.NormalScale;
                     float3 E1 = WV1 - WV0;
                     float3 E2 = WV2 - WV0;
@@ -510,6 +530,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                         HitN = normalize(T * NMap.x + B * NMap.y + HitN * NMap.z);
                     }
                 }
+                ConeSpreadAngle += Roughness * 0.25;
             }
 
             if (s == 0u && bounce == 0u)

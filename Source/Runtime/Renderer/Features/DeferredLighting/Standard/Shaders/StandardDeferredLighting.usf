@@ -71,7 +71,10 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     float Metallic   = GBA.a;
     float3 N         = DecodeOctNormal(GBB.xy);
     float Roughness  = max(GBB.z, 0.05);
-    uint ShadingID   = (uint)round(saturate(GBB.a) * 255.0);
+    uint ShadingID = 0u;
+    float ClearCoat = 0.0;
+    float ClearCoatRoughness = 0.08;
+    UnpackGBufferShadingModelAndCoat(GBB.a, ShadingID, ClearCoat, ClearCoatRoughness);
     if (ShadingID >= 4u) ShadingID = 0u;
     float3 Emissive  = GBC.rgb;
     float AO         = GBC.a;
@@ -90,7 +93,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         float3 L = normalize(PC.LightPosOrDir);
         float ViewDepthCm = PC.NearZ / max(Depth, 1e-6);
         float Shadow = SampleCSMShadow(PC.ShadowDataBufIdx, WorldPos, N, ViewDepthCm);
-        float3 Direct = EvaluateShadingModelDirect(ShadingID, N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity) * Shadow;
+        float3 Direct = EvaluateShadingModelDirect(ShadingID, N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity, ClearCoat, ClearCoatRoughness) * Shadow;
         float3 Ambient = EvaluateShadingModelIBL(ShadingID, N, V, BaseColor, Metallic, Roughness, AO, bNoDiffIBL != 0u) * SkyIBLScale;
         return float4(Direct + Ambient + Emissive, 1.0);
     }
@@ -107,7 +110,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         float NormD = Dist / max(PC.Radius, 1.0);
         float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
         Atten = (Atten * Atten) / max((Dist * 0.01) * (Dist * 0.01) + 0.25, 0.1);
-        float3 Direct = EvaluateShadingModelDirect(ShadingID, N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity * Atten);
+        float3 Direct = EvaluateShadingModelDirect(ShadingID, N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity * Atten, ClearCoat, ClearCoatRoughness);
         float PShadow = SamplePointLightShadow(PC.ShadowDataBufIdx, ShadowSlot, WorldPos, PC.LightPosOrDir, N);
         return float4(Direct * PShadow, 0.0);
     }

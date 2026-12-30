@@ -75,7 +75,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float Metallic   = GBA.a;
     float3 N         = DecodeOctNormal(GBB.xy);
     float Roughness  = max(GBB.z, 0.05);
-    uint ShadingID   = (uint)round(saturate(GBB.a) * 255.0);
+    uint ShadingID = 0u;
+    float ClearCoat = 0.0;
+    float ClearCoatRoughness = 0.08;
+    UnpackGBufferShadingModelAndCoat(GBB.a, ShadingID, ClearCoat, ClearCoatRoughness);
     if (ShadingID >= 4u) ShadingID = 0u;
     float3 Emissive  = GBC.rgb;
     float AO         = GBC.a;
@@ -92,7 +95,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     // 1. Directional light (CSM 4-cascade soft shadow) + analytical hemisphere diffuse/specular IBL
     float3 LDir = normalize(DirLightDir);
     float Shadow = SampleCSMShadow(ShadowDataIdx, WorldPos, N, ViewDepthCm);
-    float3 Color = EvaluateShadingModelDirect(ShadingID, N, V, LDir, BaseColor, Metallic, Roughness, DirLightColor * DirLightInt) * Shadow;
+    float3 Color = EvaluateShadingModelDirect(ShadingID, N, V, LDir, BaseColor, Metallic, Roughness, DirLightColor * DirLightInt, ClearCoat, ClearCoatRoughness) * Shadow;
     Color += EvaluateShadingModelIBL(ShadingID, N, V, BaseColor, Metallic, Roughness, AO, PC.bSuppressDiffuseIBL != 0u) * SkyIBLScale;
     Color += Emissive;
 
@@ -130,7 +133,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
         Atten = (Atten * Atten) / max((Dist * 0.01) * (Dist * 0.01) + 0.25, 0.1);
         float PShadow = SamplePointLightShadow(ShadowDataIdx, ShadowSlot, WorldPos, PosRad.xyz, N);
-        Color += EvaluateShadingModelDirect(ShadingID, N, V, L, BaseColor, Metallic, Roughness, ColInt.rgb * ColInt.w * Atten) * PShadow;
+        Color += EvaluateShadingModelDirect(ShadingID, N, V, L, BaseColor, Metallic, Roughness, ColInt.rgb * ColInt.w * Atten, ClearCoat, ClearCoatRoughness) * PShadow;
     }
 
     OutHDR[DTid.xy] = float4(Color, 1.0);
