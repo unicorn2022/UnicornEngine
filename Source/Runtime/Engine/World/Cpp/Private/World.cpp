@@ -1054,6 +1054,7 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec, bool bAdvancePrevTransf
         else if (N->Type == ESceneNodeType::SkeletalMesh && bActive)
         {
             FSkeletalMeshData Sk;
+            Sk.InstanceId = N->Id;
             Sk.LocalToWorld = N->WorldMatrix;
             Sk.PrevLocalToWorld = N->PrevWorldMatrix;
             Sk.BaseColor = N->SkelColor;
