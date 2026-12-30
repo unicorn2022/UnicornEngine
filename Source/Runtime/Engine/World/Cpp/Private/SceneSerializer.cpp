@@ -383,6 +383,7 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
         Out << "        \"ParticleSizeScale\": " << N->ParticleSizeScale << ",\n";
         Out << "        \"ParticleSimSpeed\": " << N->ParticleSimSpeed << ",\n";
         Out << "        \"ParticleSoftFadeCm\": " << N->ParticleSoftFadeCm << ",\n";
+        Out << "        \"ParticleStyle\": " << static_cast<uint32>(N->ParticleStyle) << ",\n";
         Out << "        \"BillboardColor\": "; WriteVec3(Out, N->BillboardColor); Out << ",\n";
         Out << "        \"BillboardIntensity\": " << N->BillboardIntensity << ",\n";
         Out << "        \"BillboardSize\": "; WriteVec2(Out, N->BillboardSize); Out << ",\n";
@@ -779,6 +780,7 @@ bool UWorld::PrepareSceneFromFileCPU(const FString& FilePath, FSceneImportProgre
                             else if (PK == "ParticleSizeScale" && R.ReadDouble(D)) N->ParticleSizeScale = static_cast<float>(D);
                             else if (PK == "ParticleSimSpeed" && R.ReadDouble(D)) N->ParticleSimSpeed = static_cast<float>(D);
                             else if (PK == "ParticleSoftFadeCm" && R.ReadDouble(D)) N->ParticleSoftFadeCm = static_cast<float>(D);
+                            else if (PK == "ParticleStyle" && R.ReadDouble(D)) N->ParticleStyle = static_cast<EParticleEmitterStyle>(std::clamp(static_cast<int>(D), 0, 4));
                             else if (PK == "BillboardColor") R.ReadVec3(N->BillboardColor);
                             else if (PK == "BillboardIntensity" && R.ReadDouble(D)) N->BillboardIntensity = static_cast<float>(D);
                             else if (PK == "BillboardSize") R.ReadVec2(N->BillboardSize);

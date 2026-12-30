@@ -654,6 +654,7 @@ FSceneNode* UWorld::DuplicateNode(uint64 NodeId)
     Copy->ParticleSizeScale = Src->ParticleSizeScale;
     Copy->ParticleSimSpeed = Src->ParticleSimSpeed;
     Copy->ParticleSoftFadeCm = Src->ParticleSoftFadeCm;
+    Copy->ParticleStyle = Src->ParticleStyle;
     Copy->BillboardColor = Src->BillboardColor;
     Copy->BillboardIntensity = Src->BillboardIntensity;
     Copy->BillboardSize = Src->BillboardSize;
@@ -1001,6 +1002,7 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec, bool bAdvancePrevTransf
             Em.ParticleSizeScale = N->ParticleSizeScale;
             Em.SimulationSpeed = N->ParticleSimSpeed;
             Em.SoftFadeCm = N->ParticleSoftFadeCm;
+            Em.Style = N->ParticleStyle;
             Scene.ParticleEmitters.push_back(Em);
         }
         else if (N->Type == ESceneNodeType::Billboard && bActive)

@@ -784,6 +784,12 @@ void SDetailsPanel::Draw(
             {
                 Node->ParticleSpawnExtent = FVector(Ext[0], Ext[1], Ext[2]);
             }
+            int StyleIdx = static_cast<int>(Node->ParticleStyle);
+            const char* PartStyleItems[] = { "深渊浮烬 (AmbientEmbers)", "旋涡上升 (VortexSwirl)", "喷泉迸射 (RadialFountain)", "轨道星环 (OrbitalHalo)", "飘落星尘 (FallingStardust)" };
+            if (ImGui::Combo("发射模式", &StyleIdx, PartStyleItems, 5))
+            {
+                Node->ParticleStyle = static_cast<EParticleEmitterStyle>(StyleIdx);
+            }
             int PartCount = static_cast<int>(Node->ParticleCount);
             if (ImGui::SliderInt("活跃粒子数", &PartCount, 0, static_cast<int>(FParticleAndBillboardPass::MaxParticles)))
             {

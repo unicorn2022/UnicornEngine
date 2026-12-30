@@ -6,9 +6,9 @@
 class FParticleAndBillboardPass final : public FRenderPass
 {
 public:
-    static constexpr uint32 MaxParticles  = 2048;
-    static constexpr uint32 MaxEmitters   = 16;
-    static constexpr uint32 MaxBillboards = 256;
+    static constexpr uint32 MaxParticles  = 16384;
+    static constexpr uint32 MaxEmitters   = 32;
+    static constexpr uint32 MaxBillboards = 512;
 
     FParticleAndBillboardPass();
 

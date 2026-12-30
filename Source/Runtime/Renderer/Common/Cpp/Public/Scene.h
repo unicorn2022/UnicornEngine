@@ -77,6 +77,15 @@ struct FSkyAtmosphereData
     float AerialFogDensity = 0.000045f;
 };
 
+enum class EParticleEmitterStyle : uint32
+{
+    AmbientEmbers   = 0,
+    VortexSwirl     = 1,
+    RadialFountain  = 2,
+    OrbitalHalo     = 3,
+    FallingStardust = 4
+};
+
 struct FParticleEmitterData
 {
     FVector WorldPosition = FVector::ZeroVector();
@@ -88,6 +97,7 @@ struct FParticleEmitterData
     float ParticleSizeScale = 1.0f;
     float SimulationSpeed = 1.0f;
     float SoftFadeCm = 35.0f;
+    EParticleEmitterStyle Style = EParticleEmitterStyle::AmbientEmbers;
     bool bBurst = false;
     float BurstTimeSec = 0.0f;
     float BurstDurationSec = 0.35f;

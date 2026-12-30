@@ -682,21 +682,23 @@ struct FParticleGPU
     UNICORN_FLOAT4 LifeSeed;   // 48..63
 };
 
-// 64 bytes GPU particle emitter
+// 80 bytes GPU particle emitter
 struct FParticleEmitterGPU
 {
-    UNICORN_FLOAT4 BMin;    //  0..15
-    UNICORN_FLOAT4 BMax;    // 16..31
-    UNICORN_FLOAT4 ColASpd; // 32..47
-    UNICORN_FLOAT4 ColBFad; // 48..63
+    UNICORN_FLOAT4 BMin;          //  0..15: xyz = min, w = emission scale
+    UNICORN_FLOAT4 BMax;          // 16..31: xyz = max, w = size scale
+    UNICORN_FLOAT4 ColASpd;       // 32..47: rgb = ColorA, w = sim speed
+    UNICORN_FLOAT4 ColBFad;       // 48..63: rgb = ColorB, w = soft fade cm
+    UNICORN_UINT RangeAndStyle[4];// 64..79: x = StartParticle, y = EndParticle, z = Style, w = Pad
 };
 
-// 48 bytes standalone billboard record
+// 64 bytes standalone billboard record
 struct FStandaloneBillboardGPU
 {
     UNICORN_FLOAT4 PosSizeX;   //  0..15
     UNICORN_FLOAT4 ColInt;     // 16..31
     UNICORN_FLOAT4 StyleSizeY; // 32..47
+    UNICORN_FLOAT4 Pad;        // 48..63
 };
 
 // 240 bytes particle/billboard view uniform
@@ -837,8 +839,8 @@ static_assert(sizeof(FDecalEntryGPU) == 128, "FDecalEntryGPU must be 128 bytes")
 static_assert(sizeof(FSkyCloudUniformGPU) == 128, "FSkyCloudUniformGPU must be 128 bytes");
 static_assert(sizeof(FReSTIRReservoirGPU) == 64, "FReSTIRReservoirGPU must be 64 bytes");
 static_assert(sizeof(FParticleGPU) == 64, "FParticleGPU must be 64 bytes");
-static_assert(sizeof(FParticleEmitterGPU) == 64, "FParticleEmitterGPU must be 64 bytes");
-static_assert(sizeof(FStandaloneBillboardGPU) == 48, "FStandaloneBillboardGPU must be 48 bytes");
+static_assert(sizeof(FParticleEmitterGPU) == 80, "FParticleEmitterGPU must be 80 bytes");
+static_assert(sizeof(FStandaloneBillboardGPU) == 64, "FStandaloneBillboardGPU must be 64 bytes");
 static_assert(sizeof(FParticleViewUniformGPU) == 240, "FParticleViewUniformGPU must be 240 bytes");
 static_assert(sizeof(FTranslucentViewUniformGPU) == 112, "FTranslucentViewUniformGPU must be 112 bytes");
 static_assert(sizeof(FTranslucentAssetGPU) == 128, "FTranslucentAssetGPU must be 128 bytes");

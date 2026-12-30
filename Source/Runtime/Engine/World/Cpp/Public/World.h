@@ -90,6 +90,7 @@ struct FSceneNode
     float ParticleSizeScale = 1.0f;
     float ParticleSimSpeed = 1.0f;
     float ParticleSoftFadeCm = 35.0f;
+    EParticleEmitterStyle ParticleStyle = EParticleEmitterStyle::AmbientEmbers;
 
     // Billboard payload
     FVector BillboardColor = FVector(0.35f, 0.85f, 1.0f);

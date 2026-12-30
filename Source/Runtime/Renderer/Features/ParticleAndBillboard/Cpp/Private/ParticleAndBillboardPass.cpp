@@ -20,8 +20,9 @@ namespace
         float BoundsMaxAndSize[4];  // 16..31: xyz = max, w = size scale
         float ColorAAndSpeed[4];    // 32..47: rgb = ColorA, w = sim speed
         float ColorBAndFade[4];     // 48..63: rgb = ColorB, w = soft fade cm
+        uint32 RangeAndStyle[4];    // 64..79: x = StartParticle, y = EndParticle, z = Style, w = Pad
     };
-    static_assert(sizeof(FGPUEmitter) == 64, "FGPUEmitter must be 64 bytes");
+    static_assert(sizeof(FGPUEmitter) == 80, "FGPUEmitter must be 80 bytes");
 
     struct FGPUBillboard
     {
@@ -71,9 +72,9 @@ FParticleAndBillboardPass::FParticleAndBillboardPass()
         { "ParticleHDR", LOCTEXT("Pin_ParticleHDR", "含粒子与公告牌 HDR"), LOCTEXT("Pin_ParticleHDR_D", "叠加粒子与公告牌后的 HDR 画面"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };
     Desc.PrivateResources = {
-        { "GPUParticleBuffer", LOCTEXT("Res_ParticleBuf", "GPU 粒子状态缓冲"), EPassResourceKind::Buffer, "2048 × 64B", 0, MaxParticles * sizeof(FGPUParticle), true },
-        { "EmitterBuffer[2]",  LOCTEXT("Res_EmitterBuf",  "双缓冲发射器列表"), EPassResourceKind::Buffer, "16 × 64B ×2", 0, MaxEmitters * sizeof(FGPUEmitter) * GMaxFramesInFlight, true },
-        { "BillboardBuffer[2]",LOCTEXT("Res_BillboardBuf","双缓冲公告牌列表"), EPassResourceKind::Buffer, "256 × 64B ×2", 0, MaxBillboards * sizeof(FGPUBillboard) * GMaxFramesInFlight, true }
+        { "GPUParticleBuffer", LOCTEXT("Res_ParticleBuf", "GPU 粒子状态缓冲"), EPassResourceKind::Buffer, "16384 × 64B", 0, MaxParticles * sizeof(FGPUParticle), true },
+        { "EmitterBuffer[2]",  LOCTEXT("Res_EmitterBuf",  "双缓冲发射器列表"), EPassResourceKind::Buffer, "32 × 80B ×2", 0, MaxEmitters * sizeof(FGPUEmitter) * GMaxFramesInFlight, true },
+        { "BillboardBuffer[2]",LOCTEXT("Res_BillboardBuf","双缓冲公告牌列表"), EPassResourceKind::Buffer, "512 × 64B ×2", 0, MaxBillboards * sizeof(FGPUBillboard) * GMaxFramesInFlight, true }
     };
 }
 
@@ -219,21 +220,28 @@ void FParticleAndBillboardPass::AddToRDG(
     }
 
     uint32 TotalParticles = 0u;
-    float AvgEmit = 1.8f;
-    float AvgSize = 1.0f;
-    float AvgSpeed = 1.0f;
     float AvgFade = 35.0f;
     TArray<FGPUEmitter> PackedEmitters(std::max(1u, EmitterCount));
     if (EmitterCount > 0u)
     {
-        float SumEmit = 0.0f, SumSize = 0.0f, SumSpeed = 0.0f, SumFade = 0.0f;
+        uint32 RawTotal = 0u;
+        for (uint32 i = 0; i < EmitterCount; ++i) RawTotal += Scene.ParticleEmitters[i].ActiveParticleCount;
+        const float BudgetScale = (RawTotal > MaxParticles && RawTotal > 0u)
+            ? (static_cast<float>(MaxParticles) / static_cast<float>(RawTotal))
+            : 1.0f;
+
+        float SumFade = 0.0f;
+        uint32 Cursor = 0u;
         for (uint32 i = 0; i < EmitterCount; ++i)
         {
             const auto& E = Scene.ParticleEmitters[i];
-            TotalParticles += E.ActiveParticleCount;
-            SumEmit += E.EmissionScale;
-            SumSize += E.ParticleSizeScale;
-            SumSpeed += E.SimulationSpeed;
+            uint32 AllocCount = (i + 1u == EmitterCount && RawTotal > MaxParticles)
+                ? (MaxParticles - Cursor)
+                : static_cast<uint32>(std::round(static_cast<float>(E.ActiveParticleCount) * BudgetScale));
+            if (Cursor + AllocCount > MaxParticles) AllocCount = MaxParticles - Cursor;
+            const uint32 StartIdx = Cursor;
+            const uint32 EndIdx   = Cursor + AllocCount;
+            Cursor = EndIdx;
             SumFade += E.SoftFadeCm;
 
             const FVector BMin = E.WorldPosition - E.SpawnExtent;
@@ -252,21 +260,22 @@ void FParticleAndBillboardPass::AddToRDG(
             PackedEmitters[i].BoundsMaxAndSize[0] = BMax.X;
             PackedEmitters[i].BoundsMaxAndSize[1] = BMax.Y;
             PackedEmitters[i].BoundsMaxAndSize[2] = BMax.Z;
-            PackedEmitters[i].BoundsMaxAndSize[3] = E.ParticleSizeScale;
+            PackedEmitters[i].BoundsMaxAndSize[3] = std::max(0.1f, E.ParticleSizeScale);
             PackedEmitters[i].ColorAAndSpeed[0] = E.ColorA.X;
             PackedEmitters[i].ColorAAndSpeed[1] = E.ColorA.Y;
             PackedEmitters[i].ColorAAndSpeed[2] = E.ColorA.Z;
-            PackedEmitters[i].ColorAAndSpeed[3] = E.SimulationSpeed;
+            PackedEmitters[i].ColorAAndSpeed[3] = std::clamp(E.SimulationSpeed, 0.0f, 5.0f);
             PackedEmitters[i].ColorBAndFade[0] = E.ColorB.X;
             PackedEmitters[i].ColorBAndFade[1] = E.ColorB.Y;
             PackedEmitters[i].ColorBAndFade[2] = E.ColorB.Z;
-            PackedEmitters[i].ColorBAndFade[3] = E.SoftFadeCm;
+            PackedEmitters[i].ColorBAndFade[3] = std::max(1.0f, E.SoftFadeCm);
+            PackedEmitters[i].RangeAndStyle[0] = StartIdx;
+            PackedEmitters[i].RangeAndStyle[1] = EndIdx;
+            PackedEmitters[i].RangeAndStyle[2] = static_cast<uint32>(E.Style);
+            PackedEmitters[i].RangeAndStyle[3] = 0u;
         }
-        const float Inv = 1.0f / static_cast<float>(EmitterCount);
-        AvgEmit = SumEmit * Inv;
-        AvgSize = SumSize * Inv;
-        AvgSpeed = SumSpeed * Inv;
-        AvgFade = SumFade * Inv;
+        TotalParticles = Cursor;
+        AvgFade = SumFade / static_cast<float>(EmitterCount);
     }
     const uint32 ActiveCount = std::min(TotalParticles, MaxParticles);
 
@@ -291,11 +300,11 @@ void FParticleAndBillboardPass::AddToRDG(
     U.CameraUp[0] = View.ViewMatrix.M[0][1];
     U.CameraUp[1] = View.ViewMatrix.M[1][1];
     U.CameraUp[2] = View.ViewMatrix.M[2][1];
-    U.CameraUp[3] = std::max(0.0f, AvgEmit);
+    U.CameraUp[3] = 1.0f; // Per-emitter EmitScale is baked into particle color in ParticleSim.usf
     U.BoundsMin[0] = PackedEmitters[0].BoundsMinAndEmit[0];
     U.BoundsMin[1] = PackedEmitters[0].BoundsMinAndEmit[1];
     U.BoundsMin[2] = PackedEmitters[0].BoundsMinAndEmit[2];
-    U.BoundsMin[3] = std::max(0.1f, AvgSize);
+    U.BoundsMin[3] = 1.0f; // Per-emitter SizeScale is baked into particle size in ParticleSim.usf
     U.BoundsMax[0] = PackedEmitters[0].BoundsMaxAndSize[0];
     U.BoundsMax[1] = PackedEmitters[0].BoundsMaxAndSize[1];
     U.BoundsMax[2] = PackedEmitters[0].BoundsMaxAndSize[2];
@@ -305,7 +314,7 @@ void FParticleAndBillboardPass::AddToRDG(
     U.Params[2] = bResetInit ? 1u : 0u;
     U.Params[3] = W;
     U.Params2[0] = static_cast<float>(H);
-    U.Params2[1] = std::clamp(AvgSpeed, 0.0f, 5.0f);
+    U.Params2[1] = 1.0f;
     U.Params2[2] = View.NearZ;
     U.Params2[3] = 0.0f;
 

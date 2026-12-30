@@ -1,5 +1,8 @@
 // ============================================================================
-// Camera-Facing Soft Additive Particle Billboard Renderer
+// Camera-Facing Soft Additive GPU Particle Renderer
+//   RenderMode < 1.5     : Soft blackbody glowing ember / dust orb
+//   RenderMode 1.5..2.5  : Velocity-stretched spark streak
+//   RenderMode >= 2.5    : Twinkling 4-point starlight glyph
 // ============================================================================
 #define UNICORN_READONLY_BINDLESS_BUFFERS
 #include "/Engine/Common/Common.ush"
@@ -23,6 +26,8 @@ struct FVSOutput
     float3 Color       : TEXCOORD1;
     float  Alpha       : TEXCOORD2;
     float  LinearDepth : TEXCOORD3;
+    float  RenderMode  : TEXCOORD4;
+    float  Twinkle     : TEXCOORD5;
 };
 
 FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
@@ -37,6 +42,7 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     float4 UpEmit     = ViewU.UpEmit;
     float SizeScale   = ViewU.SizeScale;
     float EmitScale   = UpEmit.w;
+    float TimeSec     = ViewU.TimeSec;
 
     FParticleGPU P = Particles.Load<FParticleGPU>(InstanceID * sizeof(FParticleGPU));
     float4 PosAndSize = P.PosAndSize;
@@ -44,17 +50,39 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     float4 ColAndA    = P.ColAndA;
     float4 LifeSeed   = P.LifeSeed;
 
-    float LifeRatio = saturate(VelAndAge.w / max(LifeSeed.x, 0.5));
-    float LifeFade  = smoothstep(0.0, 0.14, LifeRatio) * smoothstep(1.0, 0.72, LifeRatio);
+    float LifeRatio  = saturate(VelAndAge.w / max(LifeSeed.x, 0.4));
+    float LifeFade   = smoothstep(0.0, 0.12, LifeRatio) * smoothstep(1.0, 0.70, LifeRatio);
+    float RenderMode = LifeSeed.w;
 
     static const float2 QuadOffsets[6] = {
         float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
         float2(-1.0, -1.0), float2( 1.0,  1.0), float2(-1.0,  1.0)
     };
     float2 Corner = QuadOffsets[VertexID % 6u];
-    float Radius = PosAndSize.w * SizeScale * (0.65 + 0.55 * sin(LifeRatio * PI));
+    float BaseRadius = PosAndSize.w * SizeScale * (0.65 + 0.50 * sin(LifeRatio * PI));
 
-    float3 WorldPos = PosAndSize.xyz + (RightDt.xyz * Corner.x + UpEmit.xyz * Corner.y) * Radius;
+    float3 BasisRight = RightDt.xyz;
+    float3 BasisUp    = UpEmit.xyz;
+    float HalfW = BaseRadius;
+    float HalfH = BaseRadius;
+
+    if (RenderMode > 1.5 && RenderMode < 2.5)
+    {
+        // Velocity-stretched spark streak aligned along projected screen-space velocity
+        float2 Vel2 = float2(dot(VelAndAge.xyz, RightDt.xyz), dot(VelAndAge.xyz, UpEmit.xyz));
+        float Spd2 = length(Vel2);
+        if (Spd2 > 8.0)
+        {
+            float2 Dir2 = Vel2 / Spd2;
+            BasisRight = normalize(RightDt.xyz * Dir2.x + UpEmit.xyz * Dir2.y);
+            BasisUp    = normalize(-RightDt.xyz * Dir2.y + UpEmit.xyz * Dir2.x);
+            float Stretch = clamp(1.0 + Spd2 * 0.016, 1.4, 5.5);
+            HalfW = BaseRadius * Stretch;
+            HalfH = BaseRadius * 0.42;
+        }
+    }
+
+    float3 WorldPos = PosAndSize.xyz + BasisRight * (Corner.x * HalfW) + BasisUp * (Corner.y * HalfH);
     float4 ClipPos  = mul(ViewProj, float4(WorldPos, 1.0));
 
     Out.Position    = ClipPos;
@@ -62,6 +90,8 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     Out.Color       = ColAndA.rgb * EmitScale;
     Out.Alpha       = ColAndA.w * LifeFade;
     Out.LinearDepth = max(ClipPos.w, 1e-3);
+    Out.RenderMode  = RenderMode;
+    Out.Twinkle     = 0.72 + 0.28 * sin(TimeSec * 4.8 + LifeSeed.z * 3.1 + LifeSeed.y * 0.37);
     return Out;
 }
 
@@ -91,9 +121,35 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     }
 
     float SoftFade = saturate((SceneLinearDepth - Input.LinearDepth) / max(SoftFadeCm, 1.0));
-    float Glow = exp(-DistSq * 4.5) * (1.0 - DistSq);
-    float Core = exp(-DistSq * 14.0) * 0.65;
-    float3 HotTint = lerp(Input.Color, Input.Color * 1.35 + float3(0.35, 0.25, 0.10), Core);
-    float3 FinalRGB = HotTint * (Input.Alpha * (Glow + Core * 0.45) * SoftFade);
+    float3 FinalRGB = float3(0.0, 0.0, 0.0);
+
+    if (Input.RenderMode >= 2.5)
+    {
+        // Twinkling 4-point starlight glyph
+        float Core  = exp(-DistSq * 16.0);
+        float Halo  = exp(-DistSq * 4.0) * (1.0 - DistSq) * 0.48;
+        float RayH  = exp(-abs(Input.UV.y) * 16.0) * (1.0 - abs(Input.UV.x)) * 0.85;
+        float RayV  = exp(-abs(Input.UV.x) * 16.0) * (1.0 - abs(Input.UV.y)) * 0.85;
+        float Shape = (Core + Halo + RayH + RayV) * Input.Twinkle;
+        float3 HotTint = lerp(Input.Color, Input.Color * 1.25 + float3(0.32, 0.30, 0.28), Core);
+        FinalRGB = HotTint * (Input.Alpha * Shape * SoftFade);
+    }
+    else if (Input.RenderMode > 1.5)
+    {
+        // Crisp velocity-stretched spark streak
+        float Streak = exp(-Input.UV.y * Input.UV.y * 8.5) * exp(-Input.UV.x * Input.UV.x * 2.2) * (1.0 - DistSq);
+        float Core   = exp(-DistSq * 12.0) * 0.85;
+        float3 HotTint = lerp(Input.Color, Input.Color * 1.45 + float3(0.42, 0.30, 0.14), saturate(Core));
+        FinalRGB = HotTint * (Input.Alpha * (Streak * 1.15 + Core * 0.55) * SoftFade);
+    }
+    else
+    {
+        // Soft blackbody glowing ember / dust orb
+        float Glow = exp(-DistSq * 4.5) * (1.0 - DistSq);
+        float Core = exp(-DistSq * 14.0) * 0.65;
+        float3 HotTint = lerp(Input.Color, Input.Color * 1.35 + float3(0.35, 0.25, 0.10), Core);
+        FinalRGB = HotTint * (Input.Alpha * (Glow + Core * 0.45) * SoftFade);
+    }
+
     return float4(FinalRGB, 1.0);
 }

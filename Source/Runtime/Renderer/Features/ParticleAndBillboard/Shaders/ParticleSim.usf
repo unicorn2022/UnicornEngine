@@ -1,5 +1,10 @@
 // ============================================================================
-// Multi-Emitter GPU Particle Compute Simulation
+// Multi-Emitter GPU Particle Compute Simulation (5 Distinct Physics Styles)
+//   0: AmbientEmbers   - 3D turbulent rising embers & drifting dark ash
+//   1: VortexSwirl     - Spiraling vortex funnel pulling inward & rising fast
+//   2: RadialFountain  - Parabolic spark fountain bursting outward with gravity
+//   3: OrbitalHalo     - Rotating horizontal rune/starlight ring with bobbing
+//   4: FallingStardust - Gently swaying falling starlight / ember curtain
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
@@ -32,7 +37,8 @@ void RespawnParticle(
     float3 ColorA,
     float3 ColorB,
     float EmitScale,
-    float SimSpeed,
+    float SizeScale,
+    uint Style,
     bool bRandomAge)
 {
     uint S0 = Idx * 747796405u + Salt * 2891336453u + 1u;
@@ -44,54 +50,99 @@ void RespawnParticle(
     float RCol  = Hash11(S0 + 197u);
     float RSpd  = Hash11(S0 + 251u);
 
-    bool bBattleVfx = (EmitScale >= 2.8) || (SimSpeed >= 1.8);
     float3 Center = (BMin + BMax) * 0.5;
-    float3 HalfExt = (BMax - BMin) * 0.5;
+    float3 HalfExt = max((BMax - BMin) * 0.5, float3(10.0, 10.0, 10.0));
 
-    float3 Pos;
-    float Life;
-    float Size;
-    float3 Vel;
-    float3 Color;
-    float Alpha;
+    float3 Pos = Center;
+    float Life = 3.0;
+    float Size = 4.0;
+    float3 Vel = float3(0.0, 0.0, 20.0);
+    float3 Color = ColorA;
+    float Alpha = 0.85;
+    float RenderMode = 0.0; // <1.5: soft ember orb, 1.5..2.5: velocity spark, >=2.5: twinkling starlight
 
-    if (bBattleVfx)
+    if (Style == 1u) // VortexSwirl (velocity-stretched swirling sparks)
     {
         float Ang = RX * 6.2831853;
-        float Rad = sqrt(RY) * 0.92;
-        Pos = Center + float3(cos(Ang) * HalfExt.x * Rad, sin(Ang) * HalfExt.y * Rad, -HalfExt.z * 0.75 + RZ * HalfExt.z * 0.55);
-        Life = lerp(1.1, 2.8, RLife);
-        Size = lerp(10.0, 26.0, RSize);
-        // Tangential vortex swirl + strong upward fire/energy draft
+        float Rad = sqrt(RY) * 0.95;
+        Pos = Center + float3(cos(Ang) * HalfExt.x * Rad, sin(Ang) * HalfExt.y * Rad, -HalfExt.z + RZ * HalfExt.z * 0.65);
+        Life = lerp(1.0, 2.6, RLife);
+        Size = lerp(5.0, 12.0, RSize);
         float3 Tang = float3(-sin(Ang), cos(Ang), 0.0);
-        Vel = Tang * lerp(65.0, 145.0, RSpd) + float3(0.0, 0.0, lerp(95.0, 220.0, Hash11(S0 + 401u)));
-        float Hot = pow(RCol, 0.7);
-        Color = lerp(ColorB, lerp(ColorA, float3(1.0, 0.96, 0.82), Hot * 0.55), RCol);
-        Alpha = lerp(0.75, 1.0, RCol);
+        Vel = Tang * lerp(95.0, 230.0, RSpd) + float3(0.0, 0.0, lerp(110.0, 280.0, Hash11(S0 + 401u)));
+        float Hot = pow(RCol, 0.75);
+        Color = lerp(ColorB, lerp(ColorA, float3(1.0, 0.96, 0.84), Hot * 0.52), RCol);
+        Alpha = lerp(0.72, 1.0, RCol);
+        RenderMode = 2.0;
     }
-    else
+    else if (Style == 2u) // RadialFountain (parabolic burst sparks with gravity)
+    {
+        float Ang = RX * 6.2831853;
+        float RingR = sqrt(RY) * 0.35;
+        Pos = Center + float3(cos(Ang) * HalfExt.x * RingR, sin(Ang) * HalfExt.y * RingR, (RZ - 0.5) * 28.0);
+        Life = lerp(0.75, 2.1, RLife);
+        Size = lerp(4.0, 10.0, RSize);
+        float HorizSpd = lerp(90.0, 320.0, RSpd) * (0.45 + 0.55 * saturate(HalfExt.x / 180.0));
+        float UpSpd = lerp(140.0, 420.0, Hash11(S0 + 401u));
+        Vel = float3(cos(Ang) * HorizSpd, sin(Ang) * HorizSpd, UpSpd);
+        Color = lerp(ColorB, lerp(ColorA, float3(1.0, 0.95, 0.80), RCol * 0.45), RCol);
+        Alpha = lerp(0.78, 1.0, RCol);
+        RenderMode = 2.0;
+    }
+    else if (Style == 3u) // OrbitalHalo (rotating starlight rune ring)
+    {
+        float Ang = RX * 6.2831853;
+        float Rad = lerp(0.86, 1.08, RY);
+        Pos = Center + float3(cos(Ang) * HalfExt.x * Rad, sin(Ang) * HalfExt.y * Rad, (RZ - 0.5) * HalfExt.z * 2.0);
+        Life = lerp(2.8, 6.2, RLife);
+        Size = lerp(4.5, 11.5, RSize);
+        float OrbitSpd = lerp(55.0, 125.0, RSpd);
+        Vel = float3(-sin(Ang) * OrbitSpd, cos(Ang) * OrbitSpd, (Hash11(S0 + 401u) - 0.5) * 22.0);
+        Color = lerp(ColorB, ColorA, RCol);
+        Alpha = lerp(0.65, 1.0, RCol);
+        RenderMode = 3.0;
+    }
+    else if (Style == 4u) // FallingStardust (gently swaying starlight curtain)
     {
         Pos = lerp(BMin, BMax, float3(RX, RY, RZ));
-        Life = lerp(4.5, 11.0, RLife);
-        bool bEmber = (RCol > 0.65);
-        Size = bEmber ? lerp(2.2, 4.5, RSize) : lerp(1.6, 3.8, RSize);
+        if (!bRandomAge)
+        {
+            Pos.z = BMax.z - Hash11(S0 + 503u) * 80.0;
+        }
+        Life = lerp(4.5, 9.5, RLife);
+        Size = lerp(3.6, 9.2, RSize);
         Vel = float3(
-            lerp(-14.0, 14.0, Hash11(S0 + 401u)),
-            lerp(-14.0, 14.0, Hash11(S0 + 461u)),
-            bEmber ? lerp(24.0, 52.0, RSpd) : lerp(6.0, 18.0, RSpd));
+            lerp(-28.0, 28.0, Hash11(S0 + 401u)),
+            lerp(-28.0, 28.0, Hash11(S0 + 461u)),
+            -lerp(36.0, 92.0, RSpd));
+        Color = lerp(ColorB, ColorA, RCol);
+        Alpha = lerp(0.55, 0.98, RCol);
+        RenderMode = 3.0;
+    }
+    else // AmbientEmbers (3D turbulent rising embers & drifting dust)
+    {
+        Pos = lerp(BMin, BMax, float3(RX, RY, RZ));
+        Life = lerp(4.2, 10.5, RLife);
+        bool bEmber = (RCol > 0.55);
+        Size = bEmber ? lerp(3.0, 7.2, RSize) : lerp(2.2, 5.2, RSize);
+        Vel = float3(
+            lerp(-22.0, 22.0, Hash11(S0 + 401u)),
+            lerp(-22.0, 22.0, Hash11(S0 + 461u)),
+            bEmber ? lerp(28.0, 68.0, RSpd) : lerp(8.0, 24.0, RSpd));
         Color = bEmber
-            ? ColorA * lerp(0.75, 1.25, Hash11(S0 + 521u))
-            : ColorB * lerp(0.75, 1.15, Hash11(S0 + 601u));
-        Alpha = bEmber ? 0.95 : 0.45;
+            ? ColorA * lerp(0.80, 1.35, Hash11(S0 + 521u))
+            : ColorB * lerp(0.70, 1.15, Hash11(S0 + 601u));
+        Alpha = bEmber ? 0.96 : 0.48;
+        RenderMode = bEmber ? 1.0 : 0.0;
     }
 
     float Age = bRandomAge ? (Life * Hash11(S0 + 313u)) : 0.0;
 
     FParticleGPU NewP;
-    NewP.PosAndSize = float4(Pos, Size);
+    NewP.PosAndSize = float4(Pos, Size * max(SizeScale, 0.1));
     NewP.VelAndAge  = float4(Vel, Age);
-    NewP.ColAndA    = float4(Color, Alpha);
-    NewP.LifeSeed   = float4(Life, float(Idx) * 1.37, Hash11(S0 + 701u) * 6.28318, bBattleVfx ? 2.0 : ((RCol > 0.65) ? 1.0 : 0.0));
+    NewP.ColAndA    = float4(Color * max(EmitScale, 0.0), Alpha);
+    NewP.LifeSeed   = float4(Life, float(Idx) * 1.37, Hash11(S0 + 701u) * 6.28318, RenderMode);
     Buf.Store<FParticleGPU>(ParticleIdx * sizeof(FParticleGPU), NewP);
 }
 
@@ -111,20 +162,37 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float DeltaSec = ViewU.RightDt.w;
 
     RWByteAddressBuffer Emitters = BindlessBuffers[NonUniformResourceIndex(PC.EmitterBufIdx)];
-    uint EmIdx = (PC.EmitterCount > 0u) ? (Idx % PC.EmitterCount) : 0u;
-    FParticleEmitterGPU Em = Emitters.Load<FParticleEmitterGPU>(EmIdx * sizeof(FParticleEmitterGPU));
-    float3 BMin    = Em.BMin.xyz;
-    float3 BMax    = Em.BMax.xyz;
-    float  EmScale = Em.BMin.w;
-    float4 ColASpd = Em.ColASpd;
-    float4 ColBFad = Em.ColBFad;
-    float SimSpeed = clamp(ColASpd.w, 0.0, 5.0);
+    FParticleEmitterGPU Em;
+    bool bFound = false;
+    for (uint e = 0u; e < PC.EmitterCount; ++e)
+    {
+        FParticleEmitterGPU Cand = Emitters.Load<FParticleEmitterGPU>(e * sizeof(FParticleEmitterGPU));
+        if (Idx >= Cand.RangeAndStyle[0] && Idx < Cand.RangeAndStyle[1])
+        {
+            Em = Cand;
+            bFound = true;
+            break;
+        }
+    }
+    if (!bFound)
+    {
+        return;
+    }
+
+    float3 BMin      = Em.BMin.xyz;
+    float3 BMax      = Em.BMax.xyz;
+    float  EmScale   = Em.BMin.w;
+    float  SizeScale = Em.BMax.w;
+    float4 ColASpd   = Em.ColASpd;
+    float4 ColBFad   = Em.ColBFad;
+    float  SimSpeed  = clamp(ColASpd.w, 0.0, 5.0);
+    uint   Style     = Em.RangeAndStyle[2];
 
     RWByteAddressBuffer Particles = BindlessBuffers[NonUniformResourceIndex(PC.ParticleBufIdx)];
 
     if (ViewU.Params[2] != 0u)
     {
-        RespawnParticle(Particles, Idx, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SimSpeed, true);
+        RespawnParticle(Particles, Idx, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SizeScale, Style, true);
         return;
     }
 
@@ -133,39 +201,68 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float4 VelAndAge  = P.VelAndAge;
     float4 LifeSeed   = P.LifeSeed;
 
+    // Respawn immediately if emitter moved far away or range reassigned
+    float3 OutMin = max(BMin - PosAndSize.xyz, float3(0.0, 0.0, 0.0));
+    float3 OutMax = max(PosAndSize.xyz - BMax, float3(0.0, 0.0, 0.0));
+    float OutDist = length(OutMin + OutMax);
+
     float Dt = DeltaSec * SimSpeed;
     float Age = VelAndAge.w + Dt;
-    float Life = max(LifeSeed.x, 0.5);
+    float Life = max(LifeSeed.x, 0.4);
 
-    if (Age >= Life || PosAndSize.z > BMax.z + 180.0)
+    if (Age >= Life || OutDist > 620.0)
     {
-        uint Salt = uint(TimeSec * 60.0) + 17u;
-        RespawnParticle(Particles, Idx, Idx, Salt, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SimSpeed, false);
+        uint Salt = uint(TimeSec * 120.0) + Idx * 3u + 17u;
+        RespawnParticle(Particles, Idx, Idx, Salt, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SizeScale, Style, false);
         return;
     }
 
-    float Phase = LifeSeed.z + TimeSec * 1.1;
-    if (LifeSeed.w > 1.5)
+    float Phase = LifeSeed.z + TimeSec * 1.4;
+    float3 Center = (BMin + BMax) * 0.5;
+    float3 HalfExt = max((BMax - BMin) * 0.5, float3(10.0, 10.0, 10.0));
+
+    if (Style == 1u) // VortexSwirl
     {
-        // Vortex swirl force pulling battle flames/sparks gently inward as they rise
-        float3 Center = (BMin + BMax) * 0.5;
         float2 RelXY = PosAndSize.xy - Center.xy;
-        float DistXY = max(length(RelXY), 12.0);
+        float DistXY = max(length(RelXY), 14.0);
         float2 DirOut = RelXY / DistXY;
         float2 Tang = float2(-DirOut.y, DirOut.x);
-        float3 Swirl = float3(Tang * 45.0 - DirOut * 18.0, 22.0 + sin(Phase * 2.5) * 18.0);
-        PosAndSize.xyz += (VelAndAge.xyz * 0.72 + Swirl) * Dt;
+        float Pull = (DistXY - HalfExt.x * 0.45) * 0.65;
+        float3 Swirl = float3(Tang * 115.0 - DirOut * Pull, 28.0 + sin(Phase * 2.5) * 20.0);
+        VelAndAge.xyz = lerp(VelAndAge.xyz, float3(Tang * 185.0 - DirOut * Pull * 0.5, max(VelAndAge.z, 145.0)), saturate(Dt * 2.2));
+        PosAndSize.xyz += (VelAndAge.xyz * 0.65 + Swirl * 0.45) * Dt;
     }
-    else
+    else if (Style == 2u) // RadialFountain
+    {
+        VelAndAge.z -= 210.0 * Dt; // gravity arc
+        VelAndAge.xy *= max(0.0, 1.0 - 0.32 * Dt);
+        PosAndSize.xyz += VelAndAge.xyz * Dt;
+    }
+    else if (Style == 3u) // OrbitalHalo
+    {
+        float Ang = atan2(PosAndSize.y - Center.y, PosAndSize.x - Center.x);
+        float AngularSpd = clamp(85.0 / max(HalfExt.x, 80.0), 0.18, 1.25);
+        float NewAng = Ang + AngularSpd * Dt;
+        float CurR = clamp(length(PosAndSize.xy - Center.xy), HalfExt.x * 0.80, HalfExt.x * 1.15);
+        float3 TargetPos = Center + float3(cos(NewAng) * CurR, sin(NewAng) * CurR, (PosAndSize.z - Center.z) + sin(Phase * 2.0) * 18.0 * Dt);
+        VelAndAge.xyz = (TargetPos - PosAndSize.xyz) / max(Dt, 1e-4);
+        PosAndSize.xyz = TargetPos;
+    }
+    else if (Style == 4u) // FallingStardust
+    {
+        float3 Sway = float3(sin(Phase * 1.3 + PosAndSize.z * 0.008) * 32.0, cos(Phase * 1.1 + PosAndSize.x * 0.008) * 32.0, 0.0);
+        PosAndSize.xyz += (VelAndAge.xyz + Sway) * Dt;
+    }
+    else // AmbientEmbers
     {
         float3 Turb = float3(
-            sin(Phase + PosAndSize.y * 0.015),
-            cos(Phase * 0.87 + PosAndSize.x * 0.015),
-            sin(Phase * 0.65) * 0.35) * 16.0;
+            sin(Phase + PosAndSize.y * 0.014),
+            cos(Phase * 0.87 + PosAndSize.x * 0.014),
+            sin(Phase * 0.65) * 0.45) * 22.0;
         PosAndSize.xyz += (VelAndAge.xyz + Turb) * Dt;
     }
-    VelAndAge.w = Age;
 
+    VelAndAge.w = Age;
     P.PosAndSize = PosAndSize;
     P.VelAndAge  = VelAndAge;
     Particles.Store<FParticleGPU>(Idx * sizeof(FParticleGPU), P);
