@@ -74,6 +74,7 @@ enum class ERHICommandType : uint8
     DrawIndexedIndirectCount,
     DrawMeshTasksIndirect,
     Dispatch,
+    DispatchIndirect,
     FillBuffer,
     CopyBuffer,
     UpdateBuffer,
@@ -329,6 +330,12 @@ struct FRHICmdDispatch
     uint32 GroupCountZ = 1;
 };
 
+struct FRHICmdDispatchIndirect
+{
+    FRHIBuffer* ArgBuffer = nullptr;
+    uint64 ArgOffset = 0;
+};
+
 struct FRHICmdFillBuffer
 {
     FRHIBuffer* Buffer = nullptr;
@@ -569,6 +576,7 @@ public:
     void DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, const FRHIBufferRef& CountBuffer, uint64 CountOffset, uint32 MaxDrawCount, uint32 Stride);
     void DrawMeshTasksIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride);
     void Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 GroupCountZ);
+    void DispatchIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset = 0);
     void FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value);
     void CopyBuffer(const FRHIBufferRef& Src, uint64 SrcOffset, const FRHIBufferRef& Dst, uint64 DstOffset, uint64 SizeBytes);
     void UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data, uint64 SizeBytes, uint64 Offset = 0);

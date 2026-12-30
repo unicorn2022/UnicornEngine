@@ -112,8 +112,18 @@ namespace
         float ViewProjUnjittered[16];    // 144..207
         float PrevViewProjUnjittered[16];// 208..271
         float InvViewProjUnjittered[16]; // 272..335
+        float CurrView[16];              // 336..399
+        float PrevView[16];              // 400..463
+        float CurrProjP00;               // 464..467
+        float CurrProjP11;               // 468..471
+        float CurrNearZ;                 // 472..475
+        float Pad1;                      // 476..479
+        float PrevProjP00;               // 480..483
+        float PrevProjP11;               // 484..487
+        float PrevNearZ;                 // 488..491
+        float Pad2;                      // 492..495
     };
-    static_assert(sizeof(FCameraMatricesGPU) == 336, "FCameraMatricesGPU must be 336 bytes");
+    static_assert(sizeof(FCameraMatricesGPU) == 496, "FCameraMatricesGPU must be 496 bytes");
 }
 
 bool FGPUDrivenVisibilityPass::GForceDisableMeshShader = false;
@@ -254,6 +264,7 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
 
     // M21-4: Compile MeshTaskArgs + Compute Triangle Compaction fallback
     const auto BuildTaskArgsOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "BuildMeshTaskArgsCS", EShaderFrequency::Compute });
+    const auto BuildCompactArgsOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "BuildCompactDispatchArgsCS", EShaderFrequency::Compute });
     const auto CompactTrisOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "CompactTrianglesCS", EShaderFrequency::Compute });
     FShaderCompileRequest CompactVSReq{ "/Features/Visibility/GPUDriven/TriangleCompact.usf", "CompactVisRasterVS", EShaderFrequency::Vertex };
     CompactVSReq.Defines.push_back({ "UNICORN_READONLY_BINDLESS_BUFFERS", "1" });
@@ -261,9 +272,10 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     CompactPSReq.Defines.push_back({ "UNICORN_READONLY_BINDLESS_BUFFERS", "1" });
     const auto CompactVSOut     = SCM.CompileShader(CompactVSReq);
     const auto CompactPSOut     = SCM.CompileShader(CompactPSReq);
-    if (BuildTaskArgsOut.bSuccess && CompactTrisOut.bSuccess && CompactVSOut.bSuccess && CompactPSOut.bSuccess)
+    if (BuildTaskArgsOut.bSuccess && BuildCompactArgsOut.bSuccess && CompactTrisOut.bSuccess && CompactVSOut.bSuccess && CompactPSOut.bSuccess)
     {
         BuildMeshTaskArgsPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, BuildTaskArgsOut.SpirvBytes, "BuildMeshTaskArgsCS", "GPUDriven_BuildMeshTaskArgsCS"), "GPUDriven_BuildMeshTaskArgsPSO");
+        BuildCompactDispatchArgsPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, BuildCompactArgsOut.SpirvBytes, "BuildCompactDispatchArgsCS", "GPUDriven_BuildCompactDispatchArgsCS"), "GPUDriven_BuildCompactDispatchArgsPSO");
         CompactTrianglesPSO  = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, CompactTrisOut.SpirvBytes,   "CompactTrianglesCS",  "GPUDriven_CompactTrisCS"),       "GPUDriven_CompactTrisPSO");
 
         FRHIGraphicsPipelineDesc CDesc;
@@ -353,6 +365,7 @@ void FGPUDrivenVisibilityPass::Shutdown()
     DrawArgsBuffer.reset();
     DrawCountBuffer.reset();
     MeshTaskArgsBuffer.reset();
+    CompactDispatchArgsBuffer.reset();
     CompactedIndexBuffer.reset();
     CompactedMetaBuffer.reset();
     CompactedDrawArgsBuffer.reset();
@@ -378,6 +391,7 @@ void FGPUDrivenVisibilityPass::Shutdown()
     VisMeshPSO.reset();
     VisRasterPSO.reset();
     CompactTrianglesPSO.reset();
+    BuildCompactDispatchArgsPSO.reset();
     BuildMeshTaskArgsPSO.reset();
     HiZDownsamplePSO.reset();
     HiZMip0PSO.reset();
@@ -450,6 +464,13 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
             { sizeof(FGPUDrawMeshTasksIndirectCommand), sizeof(FGPUDrawMeshTasksIndirectCommand),
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
               "GPUDriven_MeshTaskArgs" });
+    }
+    if (!CompactDispatchArgsBuffer)
+    {
+        CompactDispatchArgsBuffer = RHI.CreateBuffer(
+            { sizeof(FGPUDrawMeshTasksIndirectCommand), sizeof(FGPUDrawMeshTasksIndirectCommand),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
+              "GPUDriven_CompactDispatchArgs" });
     }
     if (!CompactedDrawArgsBuffer)
     {
@@ -543,6 +564,29 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     std::memcpy(CamData.ViewProjUnjittered, View.ViewProjMatrixUnjittered.Data(), sizeof(CamData.ViewProjUnjittered));
     std::memcpy(CamData.PrevViewProjUnjittered, View.PrevViewProjMatrixUnjittered.Data(), sizeof(CamData.PrevViewProjUnjittered));
     std::memcpy(CamData.InvViewProjUnjittered, View.InvViewProjMatrixUnjittered.Data(), sizeof(CamData.InvViewProjUnjittered));
+    const float CurrP00 = View.ProjMatrix.M[0][0];
+    const float CurrP11 = View.ProjMatrix.M[1][1];
+    const float CurrNearZ = View.NearZ;
+    if (!bHasPrevViewParams || View.bResetTemporalHistory)
+    {
+        PrevViewMatrix = View.ViewMatrix;
+        PrevProjP00 = CurrP00;
+        PrevProjP11 = CurrP11;
+        PrevNearZ = CurrNearZ;
+        bHasPrevViewParams = true;
+    }
+    std::memcpy(CamData.CurrView, View.ViewMatrix.Data(), sizeof(CamData.CurrView));
+    std::memcpy(CamData.PrevView, PrevViewMatrix.Data(), sizeof(CamData.PrevView));
+    CamData.CurrProjP00 = CurrP00;
+    CamData.CurrProjP11 = CurrP11;
+    CamData.CurrNearZ   = CurrNearZ;
+    CamData.PrevProjP00 = PrevProjP00;
+    CamData.PrevProjP11 = PrevProjP11;
+    CamData.PrevNearZ   = PrevNearZ;
+    PrevViewMatrix = View.ViewMatrix;
+    PrevProjP00 = CurrP00;
+    PrevProjP11 = CurrP11;
+    PrevNearZ = CurrNearZ;
 
     FRDGTextureHandle VisBuffer = Builder.CreateTexture("VisibilityBuffer",
         { W, H, 1, 1, EPixelFormat::R32_UINT, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Storage });
@@ -621,6 +665,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     Builder.QueueBufferExtraction(CullBlockSumsH, ERHIAccess::UAVCompute);
 
     FRDGBufferHandle MeshTaskArgsH;
+    FRDGBufferHandle CompactDispatchArgsH;
     FRDGBufferHandle CompactIdxH;
     FRDGBufferHandle CompactMetaH;
     FRDGBufferHandle CompactArgsH;
@@ -631,9 +676,11 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     }
     else
     {
+        CompactDispatchArgsH = Builder.RegisterExternalBuffer("GPUDriven_CompactDispatchArgs", CompactDispatchArgsBuffer, ERHIAccess::IndirectArgs);
         CompactIdxH  = Builder.RegisterExternalBuffer("GPUDriven_CompactedIndices", CompactedIndexBuffer, ERHIAccess::SRVGraphics);
         CompactMetaH = Builder.RegisterExternalBuffer("GPUDriven_CompactedTriMeta", CompactedMetaBuffer, ERHIAccess::SRVGraphics);
         CompactArgsH = Builder.RegisterExternalBuffer("GPUDriven_CompactedDrawArgs", CompactedDrawArgsBuffer, ERHIAccess::IndirectArgs);
+        Builder.QueueBufferExtraction(CompactDispatchArgsH, ERHIAccess::IndirectArgs);
         Builder.QueueBufferExtraction(CompactIdxH, ERHIAccess::SRVGraphics);
         Builder.QueueBufferExtraction(CompactMetaH, ERHIAccess::SRVGraphics);
         Builder.QueueBufferExtraction(CompactArgsH, ERHIAccess::IndirectArgs);
@@ -809,20 +856,29 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     }
     else
     {
-        // Pass 1b: Reset compacted draw args
+        // Pass 1b: Reset compacted draw args & build 2D DispatchIndirect args (safe for > 65535 clusters)
         Builder.AddPass("GPUDriven_Phase1_ResetCompactArgs", {}, {},
-            {},
-            { { CompactArgsH, ERHIAccess::CopyDst } },
+            { { DrawCountH, ERHIAccess::SRVCompute } },
+            { { CompactArgsH, ERHIAccess::CopyDst }, { CompactDispatchArgsH, ERHIAccess::UAVCompute } },
             [this](FRDGPassExecuteContext& Ctx)
         {
+            auto& Cmd = Ctx.RHICmdList;
             const uint32 InitArgs[4]{ 0u, 1u, 0u, 0u };
-            Ctx.RHICmdList.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+            Cmd.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+
+            FCompactPC CPC{};
+            CPC.VisibleCountIdx = DrawCountBuffer->GetBindlessIndex();
+            CPC.MeshTaskArgsIdx = CompactDispatchArgsBuffer->GetBindlessIndex();
+            Cmd.SetComputePipeline(BuildCompactDispatchArgsPSO);
+            Cmd.SetPushConstants(&CPC, sizeof(CPC));
+            Cmd.Dispatch(1u, 1u, 1u);
         });
 
-        // Pass 1c: Compute triangle compaction
+        // Pass 1c: Compute triangle compaction (DispatchIndirect)
         TArray<FRDGBufferUsage> CompactReads = CullBufReads;
         CompactReads.push_back({ DrawArgsH, ERHIAccess::SRVCompute });
         CompactReads.push_back({ DrawCountH, ERHIAccess::SRVCompute });
+        CompactReads.push_back({ CompactDispatchArgsH, ERHIAccess::IndirectArgs });
 
         Builder.AddPass("GPUDriven_Phase1_Compact", {}, {},
             CompactReads,
@@ -831,7 +887,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                 { CompactMetaH, ERHIAccess::UAVCompute },
                 { CompactArgsH, ERHIAccess::UAVCompute }
             },
-            [this, &GPUScene, View, InstCount](FRDGPassExecuteContext& Ctx)
+            [this, &GPUScene, View](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             FCompactPC CPC{};
@@ -856,7 +912,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             CPC.MaxCompactedTris         = CompactedTriCapacity;
             Cmd.SetComputePipeline(CompactTrianglesPSO);
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
-            Cmd.Dispatch(InstCount, 1u, 1u);
+            Cmd.DispatchIndirect(CompactDispatchArgsBuffer, 0);
         });
 
         // Pass 1d: Indirect raster of compacted triangles
@@ -1055,17 +1111,26 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     else
     {
         Builder.AddPass("GPUDriven_Phase2_ResetCompactArgs", {}, {},
-            {},
-            { { CompactArgsH, ERHIAccess::CopyDst } },
+            { { DrawCountH, ERHIAccess::SRVCompute } },
+            { { CompactArgsH, ERHIAccess::CopyDst }, { CompactDispatchArgsH, ERHIAccess::UAVCompute } },
             [this](FRDGPassExecuteContext& Ctx)
         {
+            auto& Cmd = Ctx.RHICmdList;
             const uint32 InitArgs[4]{ 0u, 1u, 0u, 0u };
-            Ctx.RHICmdList.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+            Cmd.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+
+            FCompactPC CPC{};
+            CPC.VisibleCountIdx = DrawCountBuffer->GetBindlessIndex();
+            CPC.MeshTaskArgsIdx = CompactDispatchArgsBuffer->GetBindlessIndex();
+            Cmd.SetComputePipeline(BuildCompactDispatchArgsPSO);
+            Cmd.SetPushConstants(&CPC, sizeof(CPC));
+            Cmd.Dispatch(1u, 1u, 1u);
         });
 
         TArray<FRDGBufferUsage> CompactReads = CullBufReads;
         CompactReads.push_back({ DrawArgsH, ERHIAccess::SRVCompute });
         CompactReads.push_back({ DrawCountH, ERHIAccess::SRVCompute });
+        CompactReads.push_back({ CompactDispatchArgsH, ERHIAccess::IndirectArgs });
 
         Builder.AddPass("GPUDriven_Phase2_Compact", {}, {},
             CompactReads,
@@ -1074,7 +1139,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                 { CompactMetaH, ERHIAccess::UAVCompute },
                 { CompactArgsH, ERHIAccess::UAVCompute }
             },
-            [this, &GPUScene, View, InstCount](FRDGPassExecuteContext& Ctx)
+            [this, &GPUScene, View](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             FCompactPC CPC{};
@@ -1099,7 +1164,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             CPC.MaxCompactedTris         = CompactedTriCapacity;
             Cmd.SetComputePipeline(CompactTrianglesPSO);
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
-            Cmd.Dispatch(InstCount, 1u, 1u);
+            Cmd.DispatchIndirect(CompactDispatchArgsBuffer, 0);
         });
 
         TArray<FRDGBufferUsage> CompactRasterReads = RasterBufReads;

@@ -55,18 +55,33 @@ void BuildMeshTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
     TaskArgs.Store<FGPUDrawMeshTasksIndirectCommand>(0u, Cmd);
 }
 
+[numthreads(1, 1, 1)]
+void BuildCompactDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    RWByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
+    RWByteAddressBuffer DispArgs  = BindlessBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
+    uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
+    // Fold into 2D grid (ceil(N/64), 64, 1) to stay strictly below Vulkan's 65535 X limit
+    FGPUDrawMeshTasksIndirectCommand Cmd;
+    Cmd.GroupCountX = (TotalVisible > 0u) ? ((TotalVisible + 63u) / 64u) : 0u;
+    Cmd.GroupCountY = (TotalVisible > 0u) ? 64u : 1u;
+    Cmd.GroupCountZ = 1u;
+    DispArgs.Store<FGPUDrawMeshTasksIndirectCommand>(0u, Cmd);
+}
+
 [numthreads(64, 1, 1)]
 void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
     RWByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
     uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
-    if (Gid.x >= TotalVisible)
+    uint VisIdx = Gid.x * 64u + Gid.y;
+    if (VisIdx >= TotalVisible)
     {
         return;
     }
 
     RWByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
-    uint MeshletInstID = VisListBuf.Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
+    uint MeshletInstID = VisListBuf.Load<FUIntElemGPU>(VisIdx * sizeof(FUIntElemGPU)).Value;
 
     RWByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
     RWByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];

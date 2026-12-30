@@ -755,12 +755,26 @@ struct FSkinRestVertexGPU
 };
 
 // 144 bytes GPU-Driven culling camera uniform
+// 496 bytes GPU-driven visibility culling camera uniform (matches FCameraMatricesGPU in GPUDrivenVisibilityPass.cpp)
 struct FVisCullCameraGPU
 {
-    FShaderMat4 CurrViewProj; //   0..63
-    FShaderMat4 PrevViewProj; //  64..127
-    UNICORN_FLOAT3 CameraPos; // 128..139
-    float Pad0;               // 140..143
+    FShaderMat4 CurrViewProj;          //   0..63
+    FShaderMat4 PrevViewProj;          //  64..127
+    UNICORN_FLOAT3 CameraPos;          // 128..139
+    float Pad0;                        // 140..143
+    FShaderMat4 ViewProjUnjit;         // 144..207
+    FShaderMat4 PrevViewProjUnjit;     // 208..271
+    FShaderMat4 InvViewProjUnjit;      // 272..335
+    FShaderMat4 CurrView;              // 336..399
+    FShaderMat4 PrevView;              // 400..463
+    float CurrProjP00;                 // 464..467
+    float CurrProjP11;                 // 468..471
+    float CurrNearZ;                   // 472..475
+    float Pad1;                        // 476..479
+    float PrevProjP00;                 // 480..483
+    float PrevProjP11;                 // 484..487
+    float PrevNearZ;                   // 488..491
+    float Pad2;                        // 492..495
 };
 
 // 192 bytes per-shadow-view GPU culling descriptor (shared across CSM cascades and point-light cube faces)
@@ -846,7 +860,7 @@ static_assert(sizeof(FTranslucentViewUniformGPU) == 112, "FTranslucentViewUnifor
 static_assert(sizeof(FTranslucentAssetGPU) == 128, "FTranslucentAssetGPU must be 128 bytes");
 static_assert(sizeof(FTranslucentProcGPU) == 96, "FTranslucentProcGPU must be 96 bytes");
 static_assert(sizeof(FSkinRestVertexGPU) == 64, "FSkinRestVertexGPU must be 64 bytes");
-static_assert(sizeof(FVisCullCameraGPU) == 144, "FVisCullCameraGPU must be 144 bytes");
+static_assert(sizeof(FVisCullCameraGPU) == 496, "FVisCullCameraGPU must be 496 bytes");
 static_assert(sizeof(FShadowCullViewGPU) == 192, "FShadowCullViewGPU must be 192 bytes");
 static_assert(sizeof(FShadowTaskArgsSlotGPU) == 16, "FShadowTaskArgsSlotGPU must be 16 bytes");
 static_assert(sizeof(FClusterGridEntryGPU) == 8, "FClusterGridEntryGPU must be 8 bytes");

@@ -59,6 +59,7 @@ private:
     FRHIGraphicsPipelineStateRef CompactVisRasterPSO;
     FRHIGraphicsPipelineStateRef VisResolvePSO;
     FRHIComputePipelineStateRef BuildMeshTaskArgsPSO;
+    FRHIComputePipelineStateRef BuildCompactDispatchArgsPSO;
     FRHIComputePipelineStateRef CompactTrianglesPSO;
     bool bUseMeshShaderPath = false;
     FRHISamplerRef NearestClampSampler;
@@ -72,12 +73,18 @@ private:
     uint32 HiZReadIdx = 0;
     bool bHasPrevHiZ = false;
     bool bHiZInitialized[2]{ false, false };
+    FMatrix PrevViewMatrix = FMatrix::Identity();
+    float PrevProjP00 = 1.0f;
+    float PrevProjP11 = -1.0f;
+    float PrevNearZ = 10.0f;
+    bool bHasPrevViewParams = false;
     FIntPoint CachedViewportSize{ 0, 0 };
 
     // Persistent GPU-Driven culling & indirect buffers (grown on demand)
     FRHIBufferRef DrawArgsBuffer;
     FRHIBufferRef DrawCountBuffer;
     FRHIBufferRef MeshTaskArgsBuffer;
+    FRHIBufferRef CompactDispatchArgsBuffer;
     FRHIBufferRef CompactedIndexBuffer;
     FRHIBufferRef CompactedMetaBuffer;
     FRHIBufferRef CompactedDrawArgsBuffer;

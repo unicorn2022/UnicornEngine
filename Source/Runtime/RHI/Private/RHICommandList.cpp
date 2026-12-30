@@ -291,6 +291,14 @@ void FRHICommandList::Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 Gr
     Cmd->GroupCountZ = GroupCountZ;
 }
 
+void FRHICommandList::DispatchIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset)
+{
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdDispatchIndirect>(ERHICommandType::DispatchIndirect);
+    Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
+    Cmd->ArgOffset = ArgOffset;
+}
+
 void FRHICommandList::FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value)
 {
     EnsurePacket();

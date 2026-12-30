@@ -388,6 +388,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
                 ++DrawStats.DrawCalls;
                 break;
             case ERHICommandType::Dispatch:
+            case ERHICommandType::DispatchIndirect:
                 ++DrawStats.Dispatches;
                 break;
             case ERHICommandType::FillBuffer:
@@ -854,6 +855,19 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
         {
             const auto& C = *static_cast<const FRHICmdDispatch*>(Payload);
             vkCmdDispatch(Cmd, C.GroupCountX, C.GroupCountY, C.GroupCountZ);
+            break;
+        }
+        case ERHICommandType::DispatchIndirect:
+        {
+            const auto& C = *static_cast<const FRHICmdDispatchIndirect*>(Payload);
+            if (C.ArgBuffer)
+            {
+                auto* Buf = static_cast<FVulkanBuffer*>(C.ArgBuffer);
+                if (Buf->Buffer != VK_NULL_HANDLE)
+                {
+                    vkCmdDispatchIndirect(Cmd, Buf->Buffer, C.ArgOffset);
+                }
+            }
             break;
         }
         case ERHICommandType::FillBuffer:

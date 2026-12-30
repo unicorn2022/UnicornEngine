@@ -35,11 +35,81 @@ float ComputeMaxScale(float4x4 M)
     return max(max(Sx, Sy), max(Sz, 1e-4));
 }
 
+// Mara & McGuire (2013) exact view-space sphere tangent projection for LH +Z forward
+bool ProjectSphereAxis(float u, float z, float r, float projScale, out float outMin, out float outMax)
+{
+    float d2 = u * u + z * z;
+    float denom = d2 - r * r;
+    if (denom <= 1e-6)
+    {
+        outMin = -1.0;
+        outMax = 1.0;
+        return false;
+    }
+    float t = sqrt(denom);
+    float dLow  = t * z + r * u;
+    float dHigh = t * z - r * u;
+    if (dLow <= 1e-5 || dHigh <= 1e-5)
+    {
+        outMin = -1.0;
+        outMax = 1.0;
+        return false;
+    }
+    float v0 = projScale * (t * u - r * z) / dLow;
+    float v1 = projScale * (t * u + r * z) / dHigh;
+    outMin = min(v0, v1);
+    outMax = max(v0, v1);
+    return true;
+}
+
+bool ProjectSphereViewSpace(
+    float3 WorldCenter,
+    float WorldRadius,
+    float4x4 ViewMat,
+    float ProjP00,
+    float ProjP11,
+    float NearZ,
+    out float2 OutMinNDC,
+    out float2 OutMaxNDC,
+    out float OutMaxClipZ)
+{
+    float3 VC = mul(ViewMat, float4(WorldCenter, 1.0)).xyz;
+    float NearestZ = VC.z - WorldRadius;
+    if (NearestZ <= NearZ || VC.z <= WorldRadius + 1e-4)
+    {
+        OutMinNDC = float2(-1.0, -1.0);
+        OutMaxNDC = float2(1.0, 1.0);
+        OutMaxClipZ = 1.0;
+        return false; // Straddles near plane -> conservatively visible
+    }
+
+    float MinX, MaxX, MinY, MaxY;
+    if (!ProjectSphereAxis(VC.x, VC.z, WorldRadius, ProjP00, MinX, MaxX) ||
+        !ProjectSphereAxis(VC.y, VC.z, WorldRadius, ProjP11, MinY, MaxY))
+    {
+        OutMinNDC = float2(-1.0, -1.0);
+        OutMaxNDC = float2(1.0, 1.0);
+        OutMaxClipZ = 1.0;
+        return false;
+    }
+
+    OutMinNDC = float2(MinX, MinY);
+    OutMaxNDC = float2(MaxX, MaxY);
+    // Infinite Reversed-Z (LH +Z forward): Z_ndc = NearZ / Z_view
+    OutMaxClipZ = NearZ / NearestZ;
+    return true;
+}
+
 bool TestSphereVisible(
-    float3 Center,
-    float Radius,
+    float3 WorldCenter,
+    float WorldRadius,
+    float3 PrevWorldCenter,
+    float PrevWorldRadius,
     float4x4 CurrViewProj,
-    float4x4 HiZViewProj,
+    float4x4 CurrView,
+    float4x4 PrevView,
+    float CurrP00, float CurrP11, float CurrNearZ,
+    float PrevP00, float PrevP11, float PrevNearZ,
     bool bCheckHiZ,
     out bool bOutOccludedByHiZ)
 {
@@ -64,39 +134,17 @@ bool TestSphereVisible(
         float Len = length(Planes[p].xyz);
         if (Len > 1e-6)
         {
-            float Dist = (dot(Planes[p].xyz, Center) + Planes[p].w) / Len;
-            if (Dist < -Radius)
+            float Dist = (dot(Planes[p].xyz, WorldCenter) + Planes[p].w) / Len;
+            if (Dist < -WorldRadius)
             {
                 return false;
             }
         }
     }
 
-    float2 MinNDC = float2(1e10, 1e10);
-    float2 MaxNDC = float2(-1e10, -1e10);
-    float MaxClipZ = 0.0; // Reversed-Z: closer to camera = larger Z in [0, 1]
-    bool bAnyBehindNear = false;
-
-    [unroll]
-    for (uint i = 0; i < 8; ++i)
-    {
-        float3 Corner = Center + float3(
-            (i & 1) != 0 ? Radius : -Radius,
-            (i & 2) != 0 ? Radius : -Radius,
-            (i & 4) != 0 ? Radius : -Radius);
-        float4 Clip = mul(CurrViewProj, float4(Corner, 1.0));
-        if (Clip.w <= 1e-4)
-        {
-            bAnyBehindNear = true;
-            continue;
-        }
-        float3 NDC = Clip.xyz / Clip.w;
-        MinNDC = min(MinNDC, NDC.xy);
-        MaxNDC = max(MaxNDC, NDC.xy);
-        MaxClipZ = max(MaxClipZ, NDC.z);
-    }
-
-    if (bAnyBehindNear)
+    float2 MinNDC, MaxNDC;
+    float MaxClipZ;
+    if (!ProjectSphereViewSpace(WorldCenter, WorldRadius, CurrView, CurrP00, CurrP11, CurrNearZ, MinNDC, MaxNDC, MaxClipZ))
     {
         return true;
     }
@@ -114,31 +162,14 @@ bool TestSphereVisible(
 
         if (PC.bUsePrevVPForHiZ != 0u)
         {
-            HMinNDC = float2(1e10, 1e10);
-            HMaxNDC = float2(-1e10, -1e10);
-            HMaxClipZ = 0.0;
-            bool bPrevBehindNear = false;
-            [unroll]
-            for (uint j = 0; j < 8; ++j)
+            // Phase 1 tests against previous frame's Hi-Z using PrevWorldMatrix + PrevView (exact motion alignment)
+            if (!ProjectSphereViewSpace(PrevWorldCenter, PrevWorldRadius, PrevView, PrevP00, PrevP11, PrevNearZ, HMinNDC, HMaxNDC, HMaxClipZ))
             {
-                float3 Corner = Center + float3(
-                    (j & 1) != 0 ? Radius : -Radius,
-                    (j & 2) != 0 ? Radius : -Radius,
-                    (j & 4) != 0 ? Radius : -Radius);
-                float4 Clip = mul(HiZViewProj, float4(Corner, 1.0));
-                if (Clip.w <= 1e-4)
-                {
-                    bPrevBehindNear = true;
-                    continue;
-                }
-                float3 NDC = Clip.xyz / Clip.w;
-                HMinNDC = min(HMinNDC, NDC.xy);
-                HMaxNDC = max(HMaxNDC, NDC.xy);
-                HMaxClipZ = max(HMaxClipZ, NDC.z);
+                return true;
             }
 
-            // Conservative pass-through if cluster crossed near plane or entered screen since last frame
-            if (bPrevBehindNear || HMinNDC.x < -1.0 || HMaxNDC.x > 1.0 || HMinNDC.y < -1.0 || HMaxNDC.y > 1.0)
+            // Conservative pass-through if cluster entered screen since last frame
+            if (HMinNDC.x < -1.0 || HMaxNDC.x > 1.0 || HMinNDC.y < -1.0 || HMaxNDC.y > 1.0)
             {
                 return true;
             }
@@ -193,9 +224,9 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
 
     FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
     float4x4 CurrViewProj = UnpackMat4(CamU.CurrViewProj);
-    float4x4 PrevViewProj = UnpackMat4(CamU.PrevViewProj);
+    float4x4 CurrView     = UnpackMat4(CamU.CurrView);
+    float4x4 PrevView     = UnpackMat4(CamU.PrevView);
     float3 CameraPos      = CamU.CameraPos;
-    float4x4 HiZViewProj  = (PC.bUsePrevVPForHiZ != 0u) ? PrevViewProj : CurrViewProj;
 
     FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
     uint InstanceID = Pair.InstanceID;
@@ -206,12 +237,15 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
     {
         return false; // Hidden scene node
     }
-    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    float4x4 WorldMat     = UnpackMat4FromArray(Inst.WorldMatrix);
+    float4x4 PrevWorldMat = UnpackMat4FromArray(Inst.PrevWorldMatrix);
     FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(GlobalMeshletID * sizeof(FGPUMeshlet));
     float4 LocalSphere = float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], ML.BoundsRadius);
 
-    float3 WorldCenter = mul(WorldMat, float4(LocalSphere.xyz, 1.0)).xyz;
-    float WorldRadius = LocalSphere.w * ComputeMaxScale(WorldMat) * 1.02;
+    float3 WorldCenter     = mul(WorldMat, float4(LocalSphere.xyz, 1.0)).xyz;
+    float  WorldRadius     = LocalSphere.w * ComputeMaxScale(WorldMat) * 1.02;
+    float3 PrevWorldCenter = mul(PrevWorldMat, float4(LocalSphere.xyz, 1.0)).xyz;
+    float  PrevWorldRadius = LocalSphere.w * ComputeMaxScale(PrevWorldMat) * 1.02;
 
     // Optional normal-cone backface culling (disabled when CullMode::None)
     if (PC.bEnableConeCull != 0u)
@@ -228,7 +262,13 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
         }
     }
 
-    return TestSphereVisible(WorldCenter, WorldRadius, CurrViewProj, HiZViewProj, bCheckHiZ, bOutOccludedByHiZ);
+    return TestSphereVisible(
+        WorldCenter, WorldRadius,
+        PrevWorldCenter, PrevWorldRadius,
+        CurrViewProj, CurrView, PrevView,
+        CamU.CurrProjP00, CamU.CurrProjP11, CamU.CurrNearZ,
+        CamU.PrevProjP00, CamU.PrevProjP11, CamU.PrevNearZ,
+        bCheckHiZ, bOutOccludedByHiZ);
 }
 
 void EmitMeshletDrawCommand(uint MeshletInstID)
