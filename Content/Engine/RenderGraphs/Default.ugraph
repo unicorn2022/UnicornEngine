@@ -1,6 +1,7 @@
 {
-  "GraphVersion": 1,
+  "GraphVersion": 2,
   "Name": "Default",
+  "PipelineMode": "Rasterization",
   "Stages": {
     "SkeletalSkinning":     { "Impl": "SkeletalSkinningPass",          "Pos": [40, 230] },
     "Visibility":           { "Impl": "GPUDrivenVisibilityPass",       "Pos": [290, 200] },
@@ -15,5 +16,24 @@
     "ParticleAndBillboard": { "Impl": "ParticleAndBillboardPass",      "Pos": [1620, 440] },
     "TemporalAA":           { "Impl": "TAAPass",                       "Pos": [1880, 200] },
     "PostProcess":          { "Impl": "ToneMappingPass",               "Pos": [2140, 200] }
-  }
+  },
+  "Edges": [
+    { "FromStage": "SkeletalSkinning",     "FromPin": "SkinnedBuffers", "ToStage": "Visibility",           "ToPin": "SkinnedBuffers" },
+    { "FromStage": "Visibility",           "FromPin": "GBufferA",       "ToStage": "DeferredDecal",        "ToPin": "GBufferA" },
+    { "FromStage": "Visibility",           "FromPin": "GBufferB",       "ToStage": "DeferredDecal",        "ToPin": "GBufferB" },
+    { "FromStage": "Visibility",           "FromPin": "HiZPyramid",     "ToStage": "GlobalIllumination",   "ToPin": "HiZPyramid" },
+    { "FromStage": "DeferredDecal",        "FromPin": "GBufferA",       "ToStage": "DeferredLighting",     "ToPin": "GBufferA" },
+    { "FromStage": "Shadow",               "FromPin": "ShadowAtlas",    "ToStage": "DeferredLighting",     "ToPin": "ShadowAtlas" },
+    { "FromStage": "Shadow",               "FromPin": "ShadowAtlas",    "ToStage": "GlobalIllumination",   "ToPin": "ShadowAtlas" },
+    { "FromStage": "DeferredLighting",     "FromPin": "SceneColorHDR",  "ToStage": "GlobalIllumination",   "ToPin": "DirectHDR" },
+    { "FromStage": "GlobalIllumination",   "FromPin": "RawGI",          "ToStage": "GIDenoiser",           "ToPin": "RawGI" },
+    { "FromStage": "DeferredLighting",     "FromPin": "SceneColorHDR",  "ToStage": "LightingComposite",    "ToPin": "DirectHDR" },
+    { "FromStage": "GIDenoiser",           "FromPin": "SSGIIrradiance", "ToStage": "LightingComposite",    "ToPin": "SSGIIrradiance" },
+    { "FromStage": "GlobalIllumination",   "FromPin": "DDGIIrradiance", "ToStage": "LightingComposite",    "ToPin": "DDGIIrradiance" },
+    { "FromStage": "LightingComposite",    "FromPin": "CompositeHDR",   "ToStage": "SkyAndCloud",          "ToPin": "SceneHDR" },
+    { "FromStage": "SkyAndCloud",          "FromPin": "SkyAndCloudHDR", "ToStage": "Translucency",         "ToPin": "SceneHDR" },
+    { "FromStage": "Translucency",         "FromPin": "TranslucentHDR", "ToStage": "ParticleAndBillboard", "ToPin": "SceneHDR" },
+    { "FromStage": "ParticleAndBillboard", "FromPin": "ParticleHDR",    "ToStage": "TemporalAA",           "ToPin": "SceneHDR" },
+    { "FromStage": "TemporalAA",           "FromPin": "TemporalAAHDR",  "ToStage": "PostProcess",          "ToPin": "FinalHDR" }
+  ]
 }

@@ -66,6 +66,7 @@ struct FRenderStageBuildContext
     const FSceneView& View;
     FRenderViewportState& ViewportState;
     const TMap<FString, FString>& StageImpls;
+    const TArray<FRenderGraphEdge>& GraphEdges;
     FString StageId;
     FString ImplTypeName;
     uint64 FrameIndex = 0;
@@ -75,22 +76,49 @@ struct FRenderStageBuildContext
         auto It = StageImpls.find(InStageId);
         return (It != StageImpls.end() && !It->second.empty()) ? It->second : Fallback;
     }
+
+    FString ResolveInputKey(const FString& InputPin, const FString& FallbackKey = "") const
+    {
+        for (const auto& Edge : GraphEdges)
+        {
+            if (Edge.ToStage == StageId && Edge.ToPin == InputPin)
+            {
+                return FRenderGraphAsset::MakePinKey(Edge.FromStage, Edge.FromPin);
+            }
+        }
+        return FallbackKey;
+    }
+
+    FRDGTextureHandle GetInputTexture(const FString& InputPin, const FString& FallbackKey = "") const
+    {
+        const FString ConnectedKey = ResolveInputKey(InputPin, "");
+        if (!ConnectedKey.empty())
+        {
+            const FRDGTextureHandle H = Blackboard.GetTexture(ConnectedKey);
+            if (H.IsValid())
+            {
+                return H;
+            }
+        }
+        if (!FallbackKey.empty())
+        {
+            return Blackboard.GetTexture(FallbackKey);
+        }
+        return {};
+    }
+
+    void SetOutputTexture(const FString& OutputPin, FRDGTextureHandle Handle) const
+    {
+        if (Handle.IsValid())
+        {
+            Blackboard.SetTexture(FRenderGraphAsset::MakePinKey(StageId, OutputPin), Handle);
+            Blackboard.SetTexture(OutputPin, Handle);
+        }
+    }
 };
 
-struct FFramePipelineState
+struct FGIFrameModeState
 {
-    FGBufferTargets GBuffer;
-    FRDGTextureHandle HiZHandle;
-    FCascadedShadowData ShadowData;
-    bool bHasShadow = false;
-    FRDGTextureHandle DirectHDR;
-    FRDGTextureHandle PrevCompositeHDR;
-    FRDGTextureHandle CurrCompositeHDR;
-    FRDGTextureHandle SSGIHandle;
-    FRDGTextureHandle DDGIHandle;
-    FRDGTextureHandle DDGIAtlasHandle;
-    FRDGTextureHandle FinalHDR;
-    FRDGTextureHandle PathTracingHDR;
     EGIBlendMode GIMode = EGIBlendMode::Off;
     bool bUseSSGI = false;
     bool bUseDDGI = false;

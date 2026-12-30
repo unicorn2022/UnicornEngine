@@ -1,5 +1,5 @@
 {
-  "GraphVersion": 1,
+  "GraphVersion": 2,
   "Name": "PathTracing",
   "PipelineMode": "RayTracing",
   "Stages": {
@@ -7,5 +7,10 @@
     "RayTracingCore":         { "Impl": "UnbiasedPathTracerPass",      "Pos": [340, 200] },
     "RayTracingAccumulation": { "Impl": "ProgressiveAccumulationPass", "Pos": [660, 200] },
     "PostProcess":            { "Impl": "ToneMappingPass",             "Pos": [980, 200] }
-  }
+  },
+  "Edges": [
+    { "FromStage": "SkeletalSkinning",       "FromPin": "SkinnedBuffers", "ToStage": "RayTracingCore",         "ToPin": "SkinnedBuffers" },
+    { "FromStage": "RayTracingCore",         "FromPin": "PathTracingHDR", "ToStage": "RayTracingAccumulation", "ToPin": "PathTracingHDR" },
+    { "FromStage": "RayTracingAccumulation", "FromPin": "AccumulatedHDR", "ToStage": "PostProcess",            "ToPin": "FinalHDR" }
+  ]
 }

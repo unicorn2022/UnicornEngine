@@ -498,6 +498,62 @@ int main()
             static_cast<unsigned long long>(Builder.GetAliasedSavedBytes()));
     }
 
+    // 13. Test M40-1 (PIPE-02): Directed-edge topological sort, cycle detection, and v1->v2 .ugraph auto-migration
+    {
+        FRenderGraphAsset Graph;
+        Graph.Name = "TopoTest";
+        Graph.SetEdges({
+            { "StageA", "OutA", "StageB", "InB" },
+            { "StageB", "OutB", "StageC", "InC" }
+        });
+        // Reverse input order must be sorted strictly by directed edges
+        bool bCycle = false;
+        const TArray<FString> Ordered = Graph.ComputeTopologicalStageOrder({ "StageC", "StageB", "StageA" }, &bCycle);
+        check(!bCycle);
+        check(Ordered.size() == 3);
+        check(Ordered[0] == "StageA" && Ordered[1] == "StageB" && Ordered[2] == "StageC");
+
+        // Cycle detection must report honestly without infinite loop
+        Graph.SetEdges({
+            { "StageA", "Out", "StageB", "In" },
+            { "StageB", "Out", "StageA", "In" }
+        });
+        bool bHasCycle = false;
+        const TArray<FString> CycleOrder = Graph.ComputeTopologicalStageOrder({ "StageA", "StageB" }, &bHasCycle);
+        check(bHasCycle);
+        check(CycleOrder.size() == 2);
+
+        // Legacy v1 .ugraph auto-migration -> v2 + default edges + Save/Load round-trip
+        const FString LegacyPath = "temp_m40_legacy_v1.ugraph";
+        const FString SavedPath = "temp_m40_saved_v2.ugraph";
+        {
+            std::ofstream Out(LegacyPath, std::ios::binary);
+            Out << "{\n"
+                << "  \"GraphVersion\": 1,\n"
+                << "  \"Name\": \"LegacyTest\",\n"
+                << "  \"Stages\": {\n"
+                << "    \"Visibility\": { \"Impl\": \"GPUDrivenVisibilityPass\", \"Pos\": [0, 0] },\n"
+                << "    \"DeferredLighting\": { \"Impl\": \"ClusteredDeferredLightingPass\", \"Pos\": [100, 0] }\n"
+                << "  }\n"
+                << "}\n";
+        }
+        FRenderGraphAsset Migrated;
+        check(Migrated.LoadFromFile(LegacyPath));
+        check(Migrated.GraphVersion == 2);
+        check(Migrated.HasEdges());
+        const size_t MigratedEdgeCount = Migrated.SnapshotEdges().size();
+        check(Migrated.SaveToFile(SavedPath));
+
+        FRenderGraphAsset Reloaded;
+        check(Reloaded.LoadFromFile(SavedPath));
+        check(Reloaded.GraphVersion == 2);
+        check(Reloaded.SnapshotEdges().size() == MigratedEdgeCount);
+
+        std::remove(LegacyPath.c_str());
+        std::remove(SavedPath.c_str());
+        UNICORN_LOG(LogRDG, Display, "[PASS] M40-1 有向边拓扑排序、环路检测与 v1->v2 .ugraph 自动迁移测试 (Edges=%zu)", MigratedEdgeCount);
+    }
+
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");
     return 0;
 }

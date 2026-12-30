@@ -306,47 +306,49 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             Ctx.GPUScene.AddDynamicSyncToRDG(Ctx.Builder, *GDynamicRHI, Ctx.Scene, SkeletalSkinningPass.GetRTInputs(), Ctx.FrameIndex);
         }
 
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        FRDGTextureHandle HiZHandle;
         const bool bUseGPUDriven = (Ctx.ImplTypeName != "ForwardVisibilityPass") && Ctx.GPUScene.IsValid();
-        State.GBuffer = bUseGPUDriven
-            ? GPUDrivenVisPass.AddToRDG(Ctx.Builder, Ctx.GPUScene, Ctx.View, &State.HiZHandle, Ctx.FrameIndex, &Ctx.Scene)
+        FGBufferTargets GBuffer = bUseGPUDriven
+            ? GPUDrivenVisPass.AddToRDG(Ctx.Builder, Ctx.GPUScene, Ctx.View, &HiZHandle, Ctx.FrameIndex, &Ctx.Scene)
             : ForwardVisPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
 
         if (Ctx.GetStageImpl("SkeletalSkinning", "SkeletalSkinningPass") == "SkeletalSkinningPass")
         {
-            SkeletalSkinningPass.AddGBufferDrawToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            SkeletalSkinningPass.AddGBufferDrawToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
         }
-        VegetationPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+        VegetationPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
 
-        Ctx.Blackboard.SetTexture("GBufferA", State.GBuffer.GBufferA);
-        Ctx.Blackboard.SetTexture("GBufferB", State.GBuffer.GBufferB);
-        Ctx.Blackboard.SetTexture("SceneDepth", State.GBuffer.SceneDepth);
-        Ctx.Blackboard.SetTexture("MotionVector", State.GBuffer.MotionVector);
-        Ctx.Blackboard.SetTexture("HiZPyramid", State.HiZHandle);
+        Ctx.Blackboard.Set<FGBufferTargets>(GBuffer);
+        Ctx.SetOutputTexture("GBufferA", GBuffer.GBufferA);
+        Ctx.SetOutputTexture("GBufferB", GBuffer.GBufferB);
+        Ctx.SetOutputTexture("SceneDepth", GBuffer.SceneDepth);
+        Ctx.SetOutputTexture("MotionVector", GBuffer.MotionVector);
+        Ctx.SetOutputTexture("HiZPyramid", HiZHandle);
 
-        Ctx.Blackboard.PublishPin("GBufferA", State.GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
-        Ctx.Blackboard.PublishPin("Albedo", State.GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
-        Ctx.Blackboard.PublishPin("Metallic", State.GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
-        Ctx.Blackboard.PublishPin("GBufferB", State.GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
-        Ctx.Blackboard.PublishPin("Roughness", State.GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
-        Ctx.Blackboard.PublishPin("SceneDepth", State.GBuffer.SceneDepth, static_cast<uint32>(EPinInspectMode::SceneDepth));
-        Ctx.Blackboard.PublishPin("MotionVector", State.GBuffer.MotionVector, static_cast<uint32>(EPinInspectMode::MotionVector));
-        if (State.HiZHandle.IsValid())
+        Ctx.Blackboard.PublishPin("GBufferA", GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
+        Ctx.Blackboard.PublishPin("Albedo", GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
+        Ctx.Blackboard.PublishPin("Metallic", GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
+        Ctx.Blackboard.PublishPin("GBufferB", GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
+        Ctx.Blackboard.PublishPin("Roughness", GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
+        Ctx.Blackboard.PublishPin("SceneDepth", GBuffer.SceneDepth, static_cast<uint32>(EPinInspectMode::SceneDepth));
+        Ctx.Blackboard.PublishPin("MotionVector", GBuffer.MotionVector, static_cast<uint32>(EPinInspectMode::MotionVector));
+        if (HiZHandle.IsValid())
         {
-            Ctx.Blackboard.PublishPin("HiZPyramid", State.HiZHandle, static_cast<uint32>(EPinInspectMode::HiZPyramid));
+            Ctx.Blackboard.PublishPin("HiZPyramid", HiZHandle, static_cast<uint32>(EPinInspectMode::HiZPyramid));
         }
     });
 
     RegisterStageExecutor("DeferredDecal", [this](FRenderStageBuildContext& Ctx)
     {
-        if (Ctx.ImplTypeName == "DeferredDecalPass")
+        if (FGBufferTargets* GBuffer = Ctx.Blackboard.Find<FGBufferTargets>())
         {
-            auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
             // In RayTracing mode there is no GBuffer; decals are evaluated directly inside PathTracing.usf
-            if (State.GBuffer.GBufferA.IsValid())
+            if (Ctx.ImplTypeName == "DeferredDecalPass" && GBuffer->GBufferA.IsValid())
             {
-                DeferredDecalPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+                DeferredDecalPass.AddToRDG(Ctx.Builder, *GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
             }
+            Ctx.SetOutputTexture("GBufferA", GBuffer->GBufferA);
+            Ctx.SetOutputTexture("GBufferB", GBuffer->GBufferB);
         }
     });
 
@@ -354,134 +356,147 @@ void FRenderPipeline::RegisterBuiltinExecutors()
     {
         if (Ctx.ImplTypeName == "CascadedShadowPass")
         {
-            auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
-            State.ShadowData = CascadedShadowPass.AddToRDG(
+            FCascadedShadowData ShadowData = CascadedShadowPass.AddToRDG(
                 Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex,
                 &SkeletalSkinningPass.GetShadowDrawItems(), &Ctx.GPUScene);
-            State.bHasShadow = true;
-            Ctx.Blackboard.SetTexture("ShadowAtlas", State.ShadowData.ShadowAtlas);
-            Ctx.Blackboard.PublishPin("ShadowAtlas", State.ShadowData.ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));
+            const FRDGTextureHandle ShadowAtlas = ShadowData.ShadowAtlas;
+            Ctx.Blackboard.Set<FCascadedShadowData>(std::move(ShadowData));
+            Ctx.SetOutputTexture("ShadowAtlas", ShadowAtlas);
+            Ctx.Blackboard.PublishPin("ShadowAtlas", ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));
         }
     });
 
     RegisterStageExecutor("DeferredLighting", [this](FRenderStageBuildContext& Ctx)
     {
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        auto& GIModeState = Ctx.Blackboard.GetOrCreate<FGIFrameModeState>();
         const FString CompImpl = Ctx.GetStageImpl("LightingComposite", "LightingCompositePass");
         const FString GIImpl = Ctx.GetStageImpl("GlobalIllumination", "ReSTIRGIPass");
-        State.bUseComposite = (CompImpl == "LightingCompositePass");
-        if (GIImpl == "SSGIPass")          State.GIMode = EGIBlendMode::SSGI;
-        else if (GIImpl == "DDGIPass")     State.GIMode = EGIBlendMode::DDGI;
-        else if (GIImpl == "HybridGIPass") State.GIMode = EGIBlendMode::Hybrid;
-        else if (GIImpl == "ReSTIRGIPass") State.GIMode = EGIBlendMode::ReSTIRGI;
-        else                               State.GIMode = EGIBlendMode::Off;
+        GIModeState.bUseComposite = (CompImpl == "LightingCompositePass");
+        if (GIImpl == "SSGIPass")          GIModeState.GIMode = EGIBlendMode::SSGI;
+        else if (GIImpl == "DDGIPass")     GIModeState.GIMode = EGIBlendMode::DDGI;
+        else if (GIImpl == "HybridGIPass") GIModeState.GIMode = EGIBlendMode::Hybrid;
+        else if (GIImpl == "ReSTIRGIPass") GIModeState.GIMode = EGIBlendMode::ReSTIRGI;
+        else                               GIModeState.GIMode = EGIBlendMode::Off;
 
-        State.bUseSSGI = (State.GIMode == EGIBlendMode::SSGI || State.GIMode == EGIBlendMode::Hybrid);
-        State.bUseDDGI = (State.GIMode == EGIBlendMode::DDGI || State.GIMode == EGIBlendMode::Hybrid);
-        State.bUseReSTIR = (State.GIMode == EGIBlendMode::ReSTIRGI);
-        const bool bSuppressDiffuseIBL = State.bUseComposite && (State.GIMode != EGIBlendMode::Off);
+        GIModeState.bUseSSGI = (GIModeState.GIMode == EGIBlendMode::SSGI || GIModeState.GIMode == EGIBlendMode::Hybrid);
+        GIModeState.bUseDDGI = (GIModeState.GIMode == EGIBlendMode::DDGI || GIModeState.GIMode == EGIBlendMode::Hybrid);
+        GIModeState.bUseReSTIR = (GIModeState.GIMode == EGIBlendMode::ReSTIRGI);
+        const bool bSuppressDiffuseIBL = GIModeState.bUseComposite && (GIModeState.GIMode != EGIBlendMode::Off);
         const bool bUseClustered = (Ctx.ImplTypeName != "StandardDeferredLightingPass");
-        const FCascadedShadowData* ShadowPtr = State.bHasShadow ? &State.ShadowData : nullptr;
+        const FCascadedShadowData* ShadowPtr = Ctx.Blackboard.Find<FCascadedShadowData>();
+        FGBufferTargets GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
 
-        State.DirectHDR = bUseClustered
-            ? ClusteredDeferredPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL, Ctx.FrameIndex)
-            : StdDeferredPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL);
-        State.FinalHDR = State.DirectHDR;
+        FRDGTextureHandle DirectHDR = bUseClustered
+            ? ClusteredDeferredPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL, Ctx.FrameIndex)
+            : StdDeferredPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL);
 
-        Ctx.Blackboard.SetTexture("SceneColorHDR", State.DirectHDR);
-        Ctx.Blackboard.PublishPin("SceneColorHDR", State.DirectHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        Ctx.SetOutputTexture("SceneColorHDR", DirectHDR);
+        Ctx.Blackboard.SetTexture("FinalHDR", DirectHDR);
+        Ctx.Blackboard.PublishPin("SceneColorHDR", DirectHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
 
     RegisterStageExecutor("GlobalIllumination", [this](FRenderStageBuildContext& Ctx)
     {
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        const auto& GIModeState = Ctx.Blackboard.GetOrCreate<FGIFrameModeState>();
         const uint32 W = static_cast<uint32>(std::max(1, Ctx.View.ViewportSize.X));
         const uint32 H = static_cast<uint32>(std::max(1, Ctx.View.ViewportSize.Y));
-        const FCascadedShadowData* ShadowPtr = State.bHasShadow ? &State.ShadowData : nullptr;
+        const FCascadedShadowData* ShadowPtr = Ctx.Blackboard.Find<FCascadedShadowData>();
+        const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        const FRDGTextureHandle HiZHandle = Ctx.GetInputTexture("HiZPyramid", "HiZPyramid");
+        const FRDGTextureHandle DirectHDR = Ctx.GetInputTexture("DirectHDR", "SceneColorHDR");
 
-        if (State.bUseComposite)
+        FRDGTextureHandle PrevCompositeHDR;
+        FRDGTextureHandle CurrCompositeHDR;
+        if (GIModeState.bUseComposite)
         {
             Ctx.ViewportState.EnsureCompositeHistory(W, H);
             const uint32 PrevIdx = Ctx.ViewportState.CompositeHistoryIdx;
             const uint32 CurrIdx = 1u - Ctx.ViewportState.CompositeHistoryIdx;
-            if ((State.bUseSSGI || State.bUseReSTIR) && Ctx.ViewportState.bCompositeHistoryValid[PrevIdx] && PrevIdx != CurrIdx && Ctx.ViewportState.CompositeHistory[PrevIdx])
+            if ((GIModeState.bUseSSGI || GIModeState.bUseReSTIR) && Ctx.ViewportState.bCompositeHistoryValid[PrevIdx] && PrevIdx != CurrIdx && Ctx.ViewportState.CompositeHistory[PrevIdx])
             {
-                State.PrevCompositeHDR = Ctx.Builder.RegisterExternalTexture(
+                PrevCompositeHDR = Ctx.Builder.RegisterExternalTexture(
                     "CompositeHDR_Prev", Ctx.ViewportState.CompositeHistory[PrevIdx], ERHIAccess::SRVCompute);
             }
             if (Ctx.ViewportState.CompositeHistory[CurrIdx])
             {
-                State.CurrCompositeHDR = Ctx.Builder.RegisterExternalTexture(
+                CurrCompositeHDR = Ctx.Builder.RegisterExternalTexture(
                     "CompositeHDR_Curr", Ctx.ViewportState.CompositeHistory[CurrIdx],
                     Ctx.ViewportState.bCompositeHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
-                Ctx.Builder.QueueTextureExtraction(State.CurrCompositeHDR, ERHIAccess::SRVCompute);
+                Ctx.Builder.QueueTextureExtraction(CurrCompositeHDR, ERHIAccess::SRVCompute);
                 Ctx.ViewportState.bCompositeHistoryValid[CurrIdx] = true;
                 Ctx.ViewportState.CompositeHistoryIdx = CurrIdx;
             }
         }
+        Ctx.Blackboard.SetTexture("PrevCompositeHDR", PrevCompositeHDR);
+        Ctx.Blackboard.SetTexture("CurrCompositeHDR", CurrCompositeHDR);
 
         SSGIPass.MaxBounces = GIMaxBounces;
         ReSTIRGIPass.MaxBounces = GIMaxBounces;
         DDGIPass.MaxBounces = GIMaxBounces;
 
-        if (State.bUseSSGI)
+        FRDGTextureHandle RawGIHandle;
+        if (GIModeState.bUseSSGI)
         {
-            FRDGTextureHandle SSGIFeedback = (GIMaxBounces <= 1u) ? State.DirectHDR : State.PrevCompositeHDR;
-            State.SSGIHandle = SSGIPass.AddToRDG(Ctx.Builder, State.GBuffer, State.HiZHandle, SSGIFeedback, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false);
+            FRDGTextureHandle SSGIFeedback = (GIMaxBounces <= 1u) ? DirectHDR : PrevCompositeHDR;
+            RawGIHandle = SSGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, SSGIFeedback, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false);
         }
-        else if (State.bUseReSTIR)
+        else if (GIModeState.bUseReSTIR)
         {
-            State.SSGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, State.GBuffer, State.HiZHandle, State.PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene);
+            RawGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene);
         }
+        Ctx.SetOutputTexture("RawGI", RawGIHandle);
 
-        if (State.bUseDDGI)
+        if (GIModeState.bUseDDGI)
         {
-            State.DDGIHandle = DDGIPass.AddToRDG(Ctx.Builder, State.GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, Ctx.Scene.SceneBounds, &State.DDGIAtlasHandle, Ctx.FrameIndex, &Ctx.GPUScene);
-            Ctx.Blackboard.SetTexture("DDGIIrradiance", State.DDGIHandle);
-            Ctx.Blackboard.PublishPin("DDGIIrradiance", State.DDGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
-            if (State.DDGIAtlasHandle.IsValid())
+            FRDGTextureHandle DDGIAtlasHandle;
+            FRDGTextureHandle DDGIHandle = DDGIPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, Ctx.Scene.SceneBounds, &DDGIAtlasHandle, Ctx.FrameIndex, &Ctx.GPUScene);
+            Ctx.SetOutputTexture("DDGIIrradiance", DDGIHandle);
+            Ctx.Blackboard.PublishPin("DDGIIrradiance", DDGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
+            if (DDGIAtlasHandle.IsValid())
             {
-                Ctx.Blackboard.SetTexture("DDGIAtlas", State.DDGIAtlasHandle);
-                Ctx.Blackboard.PublishPin("DDGIAtlas", State.DDGIAtlasHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
+                Ctx.SetOutputTexture("DDGIAtlas", DDGIAtlasHandle);
+                Ctx.Blackboard.PublishPin("DDGIAtlas", DDGIAtlasHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
             }
         }
     });
 
     RegisterStageExecutor("GIDenoiser", [this](FRenderStageBuildContext& Ctx)
     {
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
-        if (State.SSGIHandle.IsValid())
+        const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        FRDGTextureHandle SSGIHandle = Ctx.GetInputTexture("RawGI", "RawGI");
+        if (SSGIHandle.IsValid())
         {
             if (Ctx.ImplTypeName == "SVGFDenoiserPass")
             {
-                State.SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, State.GBuffer, State.SSGIHandle, Ctx.View, Ctx.FrameIndex);
+                SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
             }
             else if (Ctx.ImplTypeName == "ReLAXDenoiserPass")
             {
-                State.SSGIHandle = ReLAXDenoiserPass.AddToRDG(Ctx.Builder, State.GBuffer, State.SSGIHandle, Ctx.View, Ctx.FrameIndex);
+                SSGIHandle = ReLAXDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
             }
             else if (Ctx.ImplTypeName == "BilateralDenoiserPass")
             {
-                State.SSGIHandle = BilateralDenoiserPass.AddToRDG(Ctx.Builder, State.GBuffer, State.SSGIHandle, Ctx.View, Ctx.FrameIndex);
+                SSGIHandle = BilateralDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
             }
             else if (Ctx.ImplTypeName == "DLRRDenoiserPass")
             {
-                FRDGTextureHandle DLRROut = DLRRPass.AddToRDG(Ctx.Builder, State.SSGIHandle, State.GBuffer, Ctx.View);
+                FRDGTextureHandle DLRROut = DLRRPass.AddToRDG(Ctx.Builder, SSGIHandle, GBuffer, Ctx.View);
                 if (DLRROut.IsValid())
                 {
-                    State.SSGIHandle = DLRROut;
+                    SSGIHandle = DLRROut;
                 }
                 else
                 {
                     // Automatic fallback when NGX SDK or RTX hardware is unavailable
-                    State.SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, State.GBuffer, State.SSGIHandle, Ctx.View, Ctx.FrameIndex);
+                    SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
                 }
             }
-            Ctx.Blackboard.SetTexture("SSGIIrradiance", State.SSGIHandle);
-            Ctx.Blackboard.PublishPin("SSGIIrradiance", State.SSGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
+            Ctx.SetOutputTexture("SSGIIrradiance", SSGIHandle);
+            Ctx.Blackboard.PublishPin("SSGIIrradiance", SSGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
         }
 
-        const FRDGTextureHandle CombinedGI = State.SSGIHandle.IsValid() ? State.SSGIHandle : State.DDGIHandle;
+        const FRDGTextureHandle DDGIHandle = Ctx.Blackboard.GetTexture("DDGIIrradiance");
+        const FRDGTextureHandle CombinedGI = SSGIHandle.IsValid() ? SSGIHandle : DDGIHandle;
         if (CombinedGI.IsValid())
         {
             Ctx.Blackboard.PublishPin("GIIrradiance", CombinedGI, static_cast<uint32>(EPinInspectMode::HDRACES));
@@ -490,76 +505,94 @@ void FRenderPipeline::RegisterBuiltinExecutors()
 
     RegisterStageExecutor("LightingComposite", [this](FRenderStageBuildContext& Ctx)
     {
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
-        if (State.bUseComposite && State.CurrCompositeHDR.IsValid())
+        const auto& GIModeState = Ctx.Blackboard.GetOrCreate<FGIFrameModeState>();
+        const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        const FRDGTextureHandle DirectHDR = Ctx.GetInputTexture("DirectHDR", "SceneColorHDR");
+        const FRDGTextureHandle SSGIHandle = Ctx.GetInputTexture("SSGIIrradiance", "SSGIIrradiance");
+        const FRDGTextureHandle DDGIHandle = Ctx.GetInputTexture("DDGIIrradiance", "DDGIIrradiance");
+        const FRDGTextureHandle PrevCompositeHDR = Ctx.Blackboard.GetTexture("PrevCompositeHDR");
+        const FRDGTextureHandle CurrCompositeHDR = Ctx.Blackboard.GetTexture("CurrCompositeHDR");
+        FRDGTextureHandle FinalHDR = DirectHDR;
+
+        if (GIModeState.bUseComposite && CurrCompositeHDR.IsValid())
         {
             const float SkyIBLScale = (Ctx.Scene.DirectionalLight.Intensity > 1e-4f)
                 ? std::min(Ctx.Scene.DirectionalLight.Intensity / 2.0f, 1.0f)
                 : 0.0f;
-            LightingCompositePass.AddToRDG(Ctx.Builder, State.GBuffer, State.DirectHDR, State.SSGIHandle, State.DDGIHandle, State.CurrCompositeHDR, Ctx.View, State.GIMode, GIIntensity, SkyIBLScale, State.PrevCompositeHDR, &Ctx.Scene);
-            State.FinalHDR = State.CurrCompositeHDR;
+            LightingCompositePass.AddToRDG(Ctx.Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, CurrCompositeHDR, Ctx.View, GIModeState.GIMode, GIIntensity, SkyIBLScale, PrevCompositeHDR, &Ctx.Scene);
+            FinalHDR = CurrCompositeHDR;
         }
-        Ctx.Blackboard.SetTexture("CompositeHDR", State.FinalHDR);
-        Ctx.Blackboard.PublishPin("CompositeHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        Ctx.SetOutputTexture("CompositeHDR", FinalHDR);
+        Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
+        Ctx.Blackboard.PublishPin("CompositeHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
 
     RegisterStageExecutor("SkyAndCloud", [this](FRenderStageBuildContext& Ctx)
     {
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        FRDGTextureHandle FinalHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
         if (Ctx.ImplTypeName == "SkyAndCloudPass")
         {
-            FRDGTextureHandle SkyCloudHDR = SkyAndCloudPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
-            State.FinalHDR = SkyCloudHDR;
-            Ctx.Blackboard.SetTexture("SkyAndCloudHDR", SkyCloudHDR);
+            FRDGTextureHandle SkyCloudHDR = SkyAndCloudPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            FinalHDR = SkyCloudHDR;
+            Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
             Ctx.Blackboard.PublishPin("SkyAndCloudHDR", SkyCloudHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
         }
+        Ctx.SetOutputTexture("SkyAndCloudHDR", FinalHDR);
     });
 
     RegisterStageExecutor("Translucency", [this](FRenderStageBuildContext& Ctx)
     {
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        const FRDGTextureHandle FinalHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
         if (Ctx.ImplTypeName == "TranslucencyPass")
         {
-            TranslucencyPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            TranslucencyPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
         }
-        Ctx.Blackboard.PublishPin("TranslucentHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        Ctx.SetOutputTexture("TranslucentHDR", FinalHDR);
+        Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
+        Ctx.Blackboard.PublishPin("TranslucentHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
 
     RegisterStageExecutor("ParticleAndBillboard", [this](FRenderStageBuildContext& Ctx)
     {
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        const FRDGTextureHandle FinalHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
         if (Ctx.ImplTypeName == "ParticleAndBillboardPass")
         {
-            ParticleAndBillboardPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            ParticleAndBillboardPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
         }
-        Ctx.Blackboard.PublishPin("ParticleHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        Ctx.SetOutputTexture("ParticleHDR", FinalHDR);
+        Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
+        Ctx.Blackboard.PublishPin("ParticleHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
 
     RegisterStageExecutor("TemporalAA", [this](FRenderStageBuildContext& Ctx)
     {
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        FRDGTextureHandle FinalHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
         if (Ctx.ImplTypeName == "DLSSPass")
         {
-            FRDGTextureHandle DLSSHDR = DLSSPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer, Ctx.View);
+            FRDGTextureHandle DLSSHDR = DLSSPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View);
             if (!DLSSHDR.IsValid())
             {
                 // Automatic fallback to TAAPass when NGX SDK or RTX hardware is unavailable
-                DLSSHDR = TAAPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer, Ctx.View, Ctx.FrameIndex);
+                DLSSHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex);
             }
-            State.FinalHDR = DLSSHDR;
-            Ctx.Blackboard.SetTexture("TemporalAAHDR", DLSSHDR);
+            FinalHDR = DLSSHDR;
         }
         else if (Ctx.ImplTypeName == "TAAPass")
         {
             // Bypass TAAPass automatically if hardware DLRR is actively handling reconstruction
             if (!DLRRPass.IsHardwareActive() || GraphAsset.GetStageImpl("GIDenoiser") != "DLRRDenoiserPass")
             {
-                FRDGTextureHandle TAAHDR = TAAPass.AddToRDG(Ctx.Builder, State.FinalHDR, State.GBuffer, Ctx.View, Ctx.FrameIndex);
-                State.FinalHDR = TAAHDR;
-                Ctx.Blackboard.SetTexture("TemporalAAHDR", TAAHDR);
+                FRDGTextureHandle TAAHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex);
+                FinalHDR = TAAHDR;
             }
         }
-        Ctx.Blackboard.PublishPin("TemporalAAHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        Ctx.SetOutputTexture("TemporalAAHDR", FinalHDR);
+        Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
+        Ctx.Blackboard.PublishPin("TemporalAAHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
 
     RegisterStageExecutor("RayTracingCore", [this](FRenderStageBuildContext& Ctx)
@@ -568,26 +601,27 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         {
             Ctx.GPUScene.AddDynamicSyncToRDG(Ctx.Builder, *GDynamicRHI, Ctx.Scene, SkeletalSkinningPass.GetRTInputs(), Ctx.FrameIndex);
         }
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
+        auto& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
         const bool bDirectOnly = (Ctx.ImplTypeName == "DirectRayTracingPass");
         const bool bEnableDecals = (Ctx.GetStageImpl("DeferredDecal", "DeferredDecalPass") == "DeferredDecalPass");
-        State.PathTracingHDR = UnbiasedPathTracerPass.AddToRDG(
+        FRDGTextureHandle PathTracingHDR = UnbiasedPathTracerPass.AddToRDG(
             Ctx.Builder, Ctx.Scene, Ctx.GPUScene, Ctx.View, Ctx.FrameIndex,
-            bDirectOnly, &State.GBuffer.SceneDepth, bEnableDecals);
-        State.FinalHDR = State.PathTracingHDR;
-        Ctx.Blackboard.SetTexture("PathTracingHDR", State.PathTracingHDR);
-        Ctx.Blackboard.PublishPin("PathTracingHDR", State.PathTracingHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
-        if (State.GBuffer.SceneDepth.IsValid())
+            bDirectOnly, &GBuffer.SceneDepth, bEnableDecals);
+        Ctx.SetOutputTexture("PathTracingHDR", PathTracingHDR);
+        Ctx.Blackboard.SetTexture("FinalHDR", PathTracingHDR);
+        Ctx.Blackboard.PublishPin("PathTracingHDR", PathTracingHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        if (GBuffer.SceneDepth.IsValid())
         {
-            Ctx.Blackboard.SetTexture("SceneDepth", State.GBuffer.SceneDepth);
-            Ctx.Blackboard.PublishPin("SceneDepth", State.GBuffer.SceneDepth, static_cast<uint32>(EPinInspectMode::SceneDepth));
+            Ctx.SetOutputTexture("SceneDepth", GBuffer.SceneDepth);
+            Ctx.Blackboard.PublishPin("SceneDepth", GBuffer.SceneDepth, static_cast<uint32>(EPinInspectMode::SceneDepth));
         }
     });
 
     RegisterStageExecutor("RayTracingAccumulation", [this](FRenderStageBuildContext& Ctx)
     {
-        auto& State = Ctx.Blackboard.GetOrCreate<FFramePipelineState>();
-        if (Ctx.ImplTypeName == "ProgressiveAccumulationPass" && State.PathTracingHDR.IsValid())
+        const FRDGTextureHandle PathTracingHDR = Ctx.GetInputTexture("PathTracingHDR", "PathTracingHDR");
+        FRDGTextureHandle FinalHDR = PathTracingHDR;
+        if (Ctx.ImplTypeName == "ProgressiveAccumulationPass" && PathTracingHDR.IsValid())
         {
             // Lightweight state hash covering lights, instance count, and PT parameters
             uint64 Hash = 1469598103934665603ull;
@@ -605,16 +639,17 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             Mix(static_cast<uint64>(Ctx.Scene.Primitives.size()));
             Mix(Ctx.GetStageImpl("DeferredDecal", "DeferredDecalPass") == "DeferredDecalPass" ? 1ull : 0ull);
             Mix(static_cast<uint64>(Ctx.Scene.Decals.size()));
-            State.FinalHDR = ProgressiveAccumPass.AddToRDG(Ctx.Builder, State.PathTracingHDR, Ctx.View, Hash);
+            FinalHDR = ProgressiveAccumPass.AddToRDG(Ctx.Builder, PathTracingHDR, Ctx.View, Hash);
         }
-        Ctx.Blackboard.SetTexture("AccumulatedHDR", State.FinalHDR);
-        Ctx.Blackboard.PublishPin("AccumulatedHDR", State.FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        Ctx.SetOutputTexture("AccumulatedHDR", FinalHDR);
+        Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
+        Ctx.Blackboard.PublishPin("AccumulatedHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
 }
 
 void FRenderPipeline::ResetDefaultGraph()
 {
-    GraphAsset.GraphVersion = 1;
+    GraphAsset.GraphVersion = 2;
     GraphAsset.Name = "Default";
     GraphAsset.SetPipelineMode(ERenderPipelineMode::Rasterization);
     GraphAsset.ResetStages({
@@ -634,6 +669,7 @@ void FRenderPipeline::ResetDefaultGraph()
         { "RayTracingAccumulation", { "ProgressiveAccumulationPass",  660.0f, 200.0f } },
         { "PostProcess",            { "ToneMappingPass",              2140.0f, 200.0f } }
     });
+    GraphAsset.SetEdges(FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMode::Rasterization));
 }
 
 bool FRenderPipeline::LoadGraphAsset(const FString& FilePath)
@@ -698,31 +734,42 @@ void FRenderPipeline::BuildFrameForViewport(
         return;
     }
 
-    // Use the immutable per-frame stage snapshot passed from GameThread (never race on GraphAsset)
+    // Use immutable per-frame snapshots passed from GameThread (never race on GraphAsset)
     const ERenderPipelineMode ActiveMode = bUseAssetMode ? GraphAsset.GetPipelineMode() : InPipelineMode;
     const TMap<FString, FString> LocalSnapshot = InStageImplsSnapshot ? TMap<FString, FString>{} : GraphAsset.SnapshotStageImpls();
     const TMap<FString, FString>& StageImpls = InStageImplsSnapshot ? *InStageImplsSnapshot : LocalSnapshot;
+    const TArray<FRenderGraphEdge> EdgesSnapshot = GraphAsset.SnapshotEdges();
     FRenderViewportState& VPState = ViewportStates[ViewportId];
     FRDGBlackboard Blackboard;
-    auto& State = Blackboard.GetOrCreate<FFramePipelineState>();
 
-    // Execute every registered stage slot in the ACTIVE pipeline domain strictly in order
+    // Gather active stage slots in the ACTIVE pipeline domain and sort topologically via directed edges
     const auto& Slots = FRenderStageRegistry::Get().GetAllStageSlots();
+    TMap<FString, const FRenderStageSlot*> SlotLookup;
+    TArray<FString> ActiveStageIds;
+    ActiveStageIds.reserve(Slots.size());
     for (const auto& Slot : Slots)
     {
         if (Slot.StageId == "PostProcess" || !IsStageActiveInMode(Slot.Domain, ActiveMode))
         {
             continue;
         }
-        auto ItExec = StageExecutors.find(Slot.StageId);
-        if (ItExec == StageExecutors.end() || !ItExec->second)
+        SlotLookup[Slot.StageId] = &Slot;
+        ActiveStageIds.push_back(Slot.StageId);
+    }
+
+    const TArray<FString> OrderedStageIds = GraphAsset.ComputeTopologicalStageOrder(ActiveStageIds);
+    for (const FString& StageId : OrderedStageIds)
+    {
+        auto ItSlot = SlotLookup.find(StageId);
+        auto ItExec = StageExecutors.find(StageId);
+        if (ItSlot == SlotLookup.end() || ItExec == StageExecutors.end() || !ItExec->second)
         {
             continue;
         }
-        auto ItImpl = StageImpls.find(Slot.StageId);
+        auto ItImpl = StageImpls.find(StageId);
         const FString ImplName = (ItImpl != StageImpls.end() && !ItImpl->second.empty())
             ? ItImpl->second
-            : Slot.DefaultPassTypeName;
+            : ItSlot->second->DefaultPassTypeName;
 
         FRenderStageBuildContext Ctx{
             Builder,
@@ -732,7 +779,8 @@ void FRenderPipeline::BuildFrameForViewport(
             View,
             VPState,
             StageImpls,
-            Slot.StageId,
+            EdgesSnapshot,
+            StageId,
             ImplName,
             FrameIndex
         };
@@ -764,16 +812,34 @@ void FRenderPipeline::BuildFrameForViewport(
         }
     }
 
+    // Resolve PostProcess input via directed edges with FinalHDR blackboard fallback
+    FRDGTextureHandle FinalHDR;
+    for (const auto& Edge : EdgesSnapshot)
+    {
+        if (Edge.ToStage == "PostProcess" && Edge.ToPin == "FinalHDR")
+        {
+            FinalHDR = Blackboard.GetTexture(FRenderGraphAsset::MakePinKey(Edge.FromStage, Edge.FromPin));
+            if (FinalHDR.IsValid())
+            {
+                break;
+            }
+        }
+    }
+    if (!FinalHDR.IsValid())
+    {
+        FinalHDR = Blackboard.GetTexture("FinalHDR");
+    }
+
     // Final PostProcess stage
     auto ItPP = StageImpls.find("PostProcess");
     const FString PPImpl = (ItPP != StageImpls.end() && !ItPP->second.empty()) ? ItPP->second : "ToneMappingPass";
     if (PPImpl == "ToneMappingPass")
     {
-        ToneMapPass.AddToRDG(Builder, State.FinalHDR, OutputTarget, View);
+        ToneMapPass.AddToRDG(Builder, FinalHDR, OutputTarget, View);
     }
     else
     {
-        PinInspectPass.AddToRDG(Builder, State.FinalHDR, OutputTarget, View, EPinInspectMode::RawPassthrough, ToneMapPass.Exposure);
+        PinInspectPass.AddToRDG(Builder, FinalHDR, OutputTarget, View, EPinInspectMode::RawPassthrough, ToneMapPass.Exposure);
     }
 }
 

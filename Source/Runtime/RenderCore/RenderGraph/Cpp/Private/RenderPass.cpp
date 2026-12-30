@@ -150,6 +150,165 @@ TMap<FString, FString> FRenderGraphAsset::SnapshotStageImpls() const
     return Out;
 }
 
+void FRenderGraphAsset::SetEdges(TArray<FRenderGraphEdge> NewEdges)
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    Edges = std::move(NewEdges);
+}
+
+TArray<FRenderGraphEdge> FRenderGraphAsset::SnapshotEdges() const
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    return Edges;
+}
+
+bool FRenderGraphAsset::HasEdges() const
+{
+    std::lock_guard<std::mutex> Lock(StagesMutex);
+    return !Edges.empty();
+}
+
+TArray<FRenderGraphEdge> FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMode Mode)
+{
+    if (Mode == ERenderPipelineMode::RayTracing)
+    {
+        return {
+            { "SkeletalSkinning",       "SkinnedBuffers", "RayTracingCore",         "SkinnedBuffers" },
+            { "RayTracingCore",         "PathTracingHDR", "RayTracingAccumulation", "PathTracingHDR" },
+            { "RayTracingAccumulation", "AccumulatedHDR", "PostProcess",            "FinalHDR" }
+        };
+    }
+
+    return {
+        { "SkeletalSkinning",     "SkinnedBuffers",  "Visibility",           "SkinnedBuffers" },
+        { "Visibility",           "GBufferA",        "DeferredDecal",        "GBufferA" },
+        { "Visibility",           "GBufferB",        "DeferredDecal",        "GBufferB" },
+        { "Visibility",           "HiZPyramid",      "GlobalIllumination",   "HiZPyramid" },
+        { "DeferredDecal",        "GBufferA",        "DeferredLighting",     "GBufferA" },
+        { "Shadow",               "ShadowAtlas",     "DeferredLighting",     "ShadowAtlas" },
+        { "Shadow",               "ShadowAtlas",     "GlobalIllumination",   "ShadowAtlas" },
+        { "DeferredLighting",     "SceneColorHDR",   "GlobalIllumination",   "DirectHDR" },
+        { "GlobalIllumination",   "RawGI",           "GIDenoiser",           "RawGI" },
+        { "DeferredLighting",     "SceneColorHDR",   "LightingComposite",    "DirectHDR" },
+        { "GIDenoiser",           "SSGIIrradiance",  "LightingComposite",    "SSGIIrradiance" },
+        { "GlobalIllumination",   "DDGIIrradiance",  "LightingComposite",    "DDGIIrradiance" },
+        { "LightingComposite",    "CompositeHDR",    "SkyAndCloud",          "SceneHDR" },
+        { "SkyAndCloud",          "SkyAndCloudHDR",  "Translucency",         "SceneHDR" },
+        { "Translucency",         "TranslucentHDR",  "ParticleAndBillboard", "SceneHDR" },
+        { "ParticleAndBillboard", "ParticleHDR",     "TemporalAA",           "SceneHDR" },
+        { "TemporalAA",           "TemporalAAHDR",   "PostProcess",          "FinalHDR" }
+    };
+}
+
+TArray<FString> FRenderGraphAsset::ComputeTopologicalStageOrder(
+    const TArray<FString>& CandidateStages,
+    bool* bOutHadCycle) const
+{
+    if (bOutHadCycle)
+    {
+        *bOutHadCycle = false;
+    }
+
+    TArray<FRenderGraphEdge> EdgeSnapshot;
+    {
+        std::lock_guard<std::mutex> Lock(StagesMutex);
+        EdgeSnapshot = Edges;
+    }
+
+    const size_t N = CandidateStages.size();
+    if (N <= 1 || EdgeSnapshot.empty())
+    {
+        return CandidateStages;
+    }
+
+    TMap<FString, size_t> IndexOf;
+    IndexOf.reserve(N);
+    for (size_t i = 0; i < N; ++i)
+    {
+        IndexOf[CandidateStages[i]] = i;
+    }
+
+    TArray<TArray<size_t>> Adj(N);
+    TArray<uint32> InDegree(N, 0u);
+    for (const auto& Edge : EdgeSnapshot)
+    {
+        auto ItFrom = IndexOf.find(Edge.FromStage);
+        auto ItTo = IndexOf.find(Edge.ToStage);
+        if (ItFrom == IndexOf.end() || ItTo == IndexOf.end() || ItFrom->second == ItTo->second)
+        {
+            continue;
+        }
+        auto& Neighbors = Adj[ItFrom->second];
+        if (std::find(Neighbors.begin(), Neighbors.end(), ItTo->second) == Neighbors.end())
+        {
+            Neighbors.push_back(ItTo->second);
+            ++InDegree[ItTo->second];
+        }
+    }
+
+    // Deterministic Kahn topological sort preserving registration order on ties
+    TArray<uint8> Visited(N, 0u);
+    TArray<FString> Ordered;
+    Ordered.reserve(N);
+
+    while (Ordered.size() < N)
+    {
+        size_t Next = N;
+        for (size_t i = 0; i < N; ++i)
+        {
+            if (!Visited[i] && InDegree[i] == 0u)
+            {
+                Next = i;
+                break;
+            }
+        }
+        if (Next == N)
+        {
+            // Cycle detected: report honestly and append remaining nodes in original order
+            if (bOutHadCycle)
+            {
+                *bOutHadCycle = true;
+            }
+            UNICORN_LOG(LogRDG, Warning, "RenderGraph '%s' 检测到有向边环路，回退至剩余节点注册顺序", Name.c_str());
+            for (size_t i = 0; i < N; ++i)
+            {
+                if (!Visited[i])
+                {
+                    Ordered.push_back(CandidateStages[i]);
+                }
+            }
+            break;
+        }
+
+        Visited[Next] = 1u;
+        Ordered.push_back(CandidateStages[Next]);
+        for (size_t ToIdx : Adj[Next])
+        {
+            if (InDegree[ToIdx] > 0u)
+            {
+                --InDegree[ToIdx];
+            }
+        }
+    }
+
+    return Ordered;
+}
+
+static bool ExtractJsonStringField(const FString& Obj, const char* Key, FString& OutValue)
+{
+    const FString Pattern = FString("\"") + Key + "\"";
+    const size_t KeyPos = Obj.find(Pattern);
+    if (KeyPos == FString::npos) return false;
+    const size_t Colon = Obj.find(':', KeyPos + Pattern.size());
+    if (Colon == FString::npos) return false;
+    const size_t Q1 = Obj.find('"', Colon + 1);
+    if (Q1 == FString::npos) return false;
+    const size_t Q2 = Obj.find('"', Q1 + 1);
+    if (Q2 == FString::npos) return false;
+    OutValue = Obj.substr(Q1 + 1, Q2 - Q1 - 1);
+    return true;
+}
+
 bool FRenderGraphAsset::LoadFromFile(const FString& FilePath)
 {
     std::ifstream File(FilePath, std::ios::binary);
@@ -166,7 +325,20 @@ bool FRenderGraphAsset::LoadFromFile(const FString& FilePath)
     // Lightweight parser matching our canonical Default.ugraph / PathTracing.ugraph schema
     std::lock_guard<std::mutex> Lock(StagesMutex);
     Stages.clear();
+    Edges.clear();
+    GraphVersion = 1;
     PipelineMode = ERenderPipelineMode::Rasterization;
+
+    const size_t VersionKey = Text.find("\"GraphVersion\"");
+    if (VersionKey != FString::npos)
+    {
+        const size_t Colon = Text.find(':', VersionKey);
+        if (Colon != FString::npos)
+        {
+            GraphVersion = static_cast<uint32>(std::strtoul(Text.c_str() + Colon + 1, nullptr, 10));
+        }
+    }
+
     const size_t ModeKey = Text.find("\"PipelineMode\"");
     if (ModeKey != FString::npos)
     {
@@ -210,17 +382,7 @@ bool FRenderGraphAsset::LoadFromFile(const FString& FilePath)
         const FString ObjStr = Text.substr(ObjStart, ObjEnd - ObjStart + 1);
         FStageConfigEntry Entry;
 
-        const size_t ImplKey = ObjStr.find("\"Impl\"");
-        if (ImplKey != FString::npos)
-        {
-            const size_t Colon = ObjStr.find(':', ImplKey);
-            const size_t IQ1 = ObjStr.find('"', Colon + 1);
-            const size_t IQ2 = ObjStr.find('"', IQ1 + 1);
-            if (IQ1 != FString::npos && IQ2 != FString::npos)
-            {
-                Entry.ImplTypeName = ObjStr.substr(IQ1 + 1, IQ2 - IQ1 - 1);
-            }
-        }
+        ExtractJsonStringField(ObjStr, "Impl", Entry.ImplTypeName);
 
         const size_t PosKey = ObjStr.find("\"Pos\"");
         if (PosKey != FString::npos)
@@ -246,7 +408,51 @@ bool FRenderGraphAsset::LoadFromFile(const FString& FilePath)
         }
     }
 
-    UNICORN_LOG(LogRDG, Display, "已加载特效图配置: %s (%zu 个阶段槽位)", FilePath.c_str(), Stages.size());
+    // Parse explicit directed edges array (GraphVersion >= 2)
+    const size_t EdgesPos = Text.find("\"Edges\"");
+    if (EdgesPos != FString::npos)
+    {
+        const size_t ArrStart = Text.find('[', EdgesPos);
+        const size_t ArrEnd = (ArrStart != FString::npos) ? Text.find(']', ArrStart) : FString::npos;
+        if (ArrStart != FString::npos && ArrEnd != FString::npos)
+        {
+            size_t EPos = ArrStart + 1;
+            while (EPos < ArrEnd)
+            {
+                const size_t ObjStart = Text.find('{', EPos);
+                if (ObjStart == FString::npos || ObjStart >= ArrEnd) break;
+                const size_t ObjEnd = Text.find('}', ObjStart);
+                if (ObjEnd == FString::npos || ObjEnd >= ArrEnd) break;
+                const FString EdgeObj = Text.substr(ObjStart, ObjEnd - ObjStart + 1);
+                FRenderGraphEdge Edge;
+                const bool bHasAll =
+                    ExtractJsonStringField(EdgeObj, "FromStage", Edge.FromStage) &&
+                    ExtractJsonStringField(EdgeObj, "FromPin", Edge.FromPin) &&
+                    ExtractJsonStringField(EdgeObj, "ToStage", Edge.ToStage) &&
+                    ExtractJsonStringField(EdgeObj, "ToPin", Edge.ToPin);
+                if (bHasAll && !Edge.FromStage.empty() && !Edge.ToStage.empty())
+                {
+                    Edges.push_back(std::move(Edge));
+                }
+                EPos = ObjEnd + 1;
+            }
+        }
+    }
+
+    // Auto-migrate legacy v1 .ugraph files without explicit Edges
+    if (Edges.empty())
+    {
+        const uint32 OrigVersion = GraphVersion;
+        Edges = BuildDefaultEdges(PipelineMode);
+        GraphVersion = 2;
+        UNICORN_LOG(LogRDG, Display,
+            "特效图 %s 为旧版格式 (v%u)，已自动迁移至有向边拓扑 v2 (%zu 条边)",
+            FilePath.c_str(), OrigVersion, Edges.size());
+    }
+
+    UNICORN_LOG(LogRDG, Display,
+        "已加载特效图配置: %s (v%u, %zu 个阶段槽位, %zu 条有向边)",
+        FilePath.c_str(), GraphVersion, Stages.size(), Edges.size());
     return !Stages.empty();
 }
 
@@ -259,8 +465,9 @@ bool FRenderGraphAsset::SaveToFile(const FString& FilePath) const
     }
 
     std::lock_guard<std::mutex> Lock(StagesMutex);
+    const uint32 OutVersion = std::max(GraphVersion, 2u);
     File << "{\n";
-    File << "  \"GraphVersion\": " << GraphVersion << ",\n";
+    File << "  \"GraphVersion\": " << OutVersion << ",\n";
     File << "  \"Name\": \"" << Name << "\",\n";
     File << "  \"PipelineMode\": \"" << (PipelineMode == ERenderPipelineMode::RayTracing ? "RayTracing" : "Rasterization") << "\",\n";
     File << "  \"Stages\": {\n";
@@ -272,7 +479,19 @@ bool FRenderGraphAsset::SaveToFile(const FString& FilePath) const
         if (++Idx < Stages.size()) File << ",";
         File << "\n";
     }
-    File << "  }\n";
+    File << "  },\n";
+    File << "  \"Edges\": [\n";
+    for (size_t i = 0; i < Edges.size(); ++i)
+    {
+        const auto& E = Edges[i];
+        File << "    { \"FromStage\": \"" << E.FromStage
+             << "\", \"FromPin\": \"" << E.FromPin
+             << "\", \"ToStage\": \"" << E.ToStage
+             << "\", \"ToPin\": \"" << E.ToPin << "\" }";
+        if (i + 1 < Edges.size()) File << ",";
+        File << "\n";
+    }
+    File << "  ]\n";
     File << "}\n";
     return true;
 }

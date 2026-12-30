@@ -140,12 +140,27 @@ struct FStageConfigEntry
     float PosY = 0.0f;
 };
 
-// Fixed-topology .ugraph asset storing only each stage's selected implementation and canvas pos.
+struct FRenderGraphEdge
+{
+    FString FromStage;
+    FString FromPin;
+    FString ToStage;
+    FString ToPin;
+
+    bool operator==(const FRenderGraphEdge& Other) const
+    {
+        return FromStage == Other.FromStage && FromPin == Other.FromPin &&
+               ToStage == Other.ToStage && ToPin == Other.ToPin;
+    }
+};
+
+// Directed-edge .ugraph asset storing each stage's selected implementation, canvas pos,
+// and explicit (FromStage.FromPin -> ToStage.ToPin) topology edges.
 // Thread-safe across GT/UI mutations and RT frame snapshots.
 class FRenderGraphAsset
 {
 public:
-    uint32 GraphVersion = 1;
+    uint32 GraphVersion = 2;
     FString Name = "Default";
 
     bool LoadFromFile(const FString& FilePath);
@@ -163,8 +178,22 @@ public:
     TMap<FString, FStageConfigEntry> SnapshotStages() const;
     TMap<FString, FString> SnapshotStageImpls() const;
 
+    // Directed-edge pin topology (GraphVersion >= 2)
+    void SetEdges(TArray<FRenderGraphEdge> NewEdges);
+    TArray<FRenderGraphEdge> SnapshotEdges() const;
+    bool HasEdges() const;
+    static TArray<FRenderGraphEdge> BuildDefaultEdges(ERenderPipelineMode Mode);
+    TArray<FString> ComputeTopologicalStageOrder(
+        const TArray<FString>& CandidateStages,
+        bool* bOutHadCycle = nullptr) const;
+    static FString MakePinKey(const FString& StageId, const FString& PinName)
+    {
+        return StageId + "." + PinName;
+    }
+
 private:
     mutable std::mutex StagesMutex;
     ERenderPipelineMode PipelineMode = ERenderPipelineMode::Rasterization;
     TMap<FString, FStageConfigEntry> Stages;
+    TArray<FRenderGraphEdge> Edges;
 };
