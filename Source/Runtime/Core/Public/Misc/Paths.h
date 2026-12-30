@@ -67,7 +67,7 @@ struct FPaths
             std::filesystem::path Probe(ExeDir);
             for (int Depth = 0; Depth < 6 && !Probe.empty(); ++Depth)
             {
-                if (std::filesystem::exists(Probe / "Content", Ec) &&
+                if (std::filesystem::exists(Probe / "Content" / "Engine", Ec) &&
                     std::filesystem::exists(Probe / "Source", Ec))
                 {
                     return Probe.generic_string();
@@ -77,7 +77,13 @@ struct FPaths
                 Probe = Parent;
             }
             const auto Cwd = std::filesystem::current_path(Ec);
-            if (!Cwd.empty() && std::filesystem::exists(Cwd / "Content", Ec))
+            if (!Cwd.empty() &&
+                std::filesystem::exists(Cwd / "Content" / "Engine", Ec) &&
+                std::filesystem::exists(Cwd / "Source", Ec))
+            {
+                return Cwd.generic_string();
+            }
+            if (!Cwd.empty() && std::filesystem::exists(Cwd / "Content" / "Engine", Ec))
             {
                 return Cwd.generic_string();
             }
@@ -122,6 +128,11 @@ struct FPaths
     static FString ScenesDir()
     {
         return ContentDir() + "/Scenes";
+    }
+
+    static FString GamesDir()
+    {
+        return ContentDir() + "/Games";
     }
 
     // Offline precompiled SPIR-V directory for standalone packaged builds

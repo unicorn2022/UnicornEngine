@@ -3,24 +3,42 @@
 #include "GameHudTypes.h"
 #include "RDGBuilder.h"
 
+#include <functional>
+
 struct SDL_Window;
 union SDL_Event;
 class FDynamicRHI;
 
-// Standalone UGameEngine ImGui HUD overlay pass (M29-3 / GAP-03).
-// Dark-gold / cyan-blue tactical theme; owns an isolated ImGui context only when active.
+struct FUITextureHandle
+{
+    void* ImGuiTexId = nullptr; // VkDescriptorSet cast to ImTextureID
+    uint32 Width = 0;
+    uint32 Height = 0;
+    bool IsValid() const { return ImGuiTexId != nullptr && Width > 0 && Height > 0; }
+};
+
+// Standalone UGameEngine ImGui HUD overlay pass (M29-3 / M32).
+// Dark-gold / cyan-blue tactical theme with Simplified Chinese font loading,
+// native DPI scaling, real Vulkan queue binding, and custom texture/callback support.
 class FUIOverlayPass final : public IGameHudRenderer
 {
 public:
+    using FCustomDrawFn = std::function<void(const FMatrix& ViewProj, const FIntPoint& ViewportSize)>;
+
     FUIOverlayPass() = default;
     ~FUIOverlayPass() override;
 
-    bool Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelFormat OutputFormat);
+    bool Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelFormat OutputFormat, float DpiScale = 1.0f);
     void Shutdown();
     bool ProcessEvent(const SDL_Event& Ev);
 
+    // Load a PNG/JPG/BMP image through FTextureImporter and register it as an ImGui texture.
+    // Call during initialization (GameThread); automatically released in Shutdown().
+    FUITextureHandle LoadTextureFromFile(const FString& FilePath, bool bSRGB = true);
+
     void BeginFrame();
     void Render(FGameHudState& State, const FMatrix& ViewProj, const FIntPoint& ViewportSize) override;
+    void RenderCustom(const FCustomDrawFn& DrawFn, const FMatrix& ViewProj, const FIntPoint& ViewportSize);
     void EndFrameAndEnqueue(FRDGBuilder& Builder, FRDGTextureHandle TargetHandle, const FIntPoint& ViewportSize);
 
     // Pure CPU 3D -> 2D projection helper (returns false if behind camera).
@@ -31,11 +49,30 @@ public:
         FVector2D& OutScreenPos);
 
     bool IsInitialized() const { return bInitialized; }
+    float GetDpiScale() const { return CachedDpiScale; }
+    void* GetTitleFont() const { return TitleFont; }
+    void* GetBodyFont() const { return BodyFont; }
+    void* GetSmallFont() const { return SmallFont; }
 
 private:
-    void ApplyDarkGoldCyanTheme();
+    void ApplyDarkGoldCyanTheme(float DpiScale, bool bTargetIsSRGB);
+    void LoadChineseFonts(float DpiScale);
+
+    struct FLoadedUITexture
+    {
+        FRHITextureRef Texture;
+        void* Sampler = nullptr; // VkSampler
+        void* DescSet = nullptr; // VkDescriptorSet
+    };
 
     bool bInitialized = false;
+    float CachedDpiScale = 1.0f;
+    FDynamicRHI* OwnerRHI = nullptr;
     void* DescriptorPool = nullptr; // VkDescriptorPool
     void* Device = nullptr;         // VkDevice
+    void* BodyFont = nullptr;       // ImFont*
+    void* TitleFont = nullptr;      // ImFont*
+    void* SmallFont = nullptr;      // ImFont*
+    TArray<uint16> FontGlyphRanges;
+    TArray<FLoadedUITexture> LoadedTextures;
 };

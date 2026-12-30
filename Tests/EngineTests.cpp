@@ -15,6 +15,9 @@
 #include "PhysicsScene.h"
 #include "UIOverlayPass.h"
 #include "AudioSystem.h"
+#include "NetworkTransport.h"
+#include "ProceduralMeshBuilder.h"
+#include "Math/DeterministicRng.h"
 #include <cmath>
 #include <filesystem>
 
@@ -574,6 +577,30 @@ int main()
         Sk.EvaluateMorphWeights(0.5f, Weights, false);
         check(Weights.size() == 1 && std::abs(Weights[0] - 0.5f) < 1e-4f);
         UNICORN_LOG(LogTemp, Display, "[PASS] M30-4 MorphTarget 权重曲线求值测试");
+    }
+
+    // M32: Generic networking frame checksum, procedural mesh builder, and deterministic RNG
+    {
+        FDeterministicRng R1(12345ull), R2(12345ull);
+        for (int i = 0; i < 64; ++i) check(R1.NextU64() == R2.NextU64());
+        check(R1.GetStateHash() == R2.GetStateHash());
+
+        FMaterialAssetData Mat;
+        auto Ring = FProceduralMeshBuilder::CreateRing(200.0f, 400.0f, 40.0f, 16, Mat, "TestRing");
+        auto Fighter = FProceduralMeshBuilder::CreateStylizedFighter({ 0.2f, 0.5f, 0.8f }, { 0.9f, 0.7f, 0.2f }, false, "TestFighter");
+        check(Ring && Ring->IsValid() && !Ring->RenderData.LODs[0].Meshlets.empty());
+        check(Fighter && Fighter->IsValid() && Fighter->RenderData.LODs[0].Sections.size() == 2);
+
+        TArray<uint8> Pkt;
+        const char Payload[] = "UNET";
+        EncodeNetPacket(ENetMsgType::Ping, 99u, Payload, 4u, Pkt);
+        FNetMessageHeader Hdr{};
+        const uint8* OutPay = nullptr;
+        check(DecodeNetPacket(Pkt.data(), Pkt.size(), Hdr, OutPay));
+        check(Hdr.MsgType == static_cast<uint16>(ENetMsgType::Ping) && Hdr.Seq == 99u);
+        Pkt.back() ^= 0x55u;
+        check(!DecodeNetPacket(Pkt.data(), Pkt.size(), Hdr, OutPay));
+        UNICORN_LOG(LogTemp, Display, "[PASS] M32 通用 RNG / ProceduralMeshBuilder / Networking 帧校验测试");
     }
 
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");

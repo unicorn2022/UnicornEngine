@@ -41,7 +41,6 @@ public:
     uint32 NextRange(uint32 MaxExclusive)
     {
         if (MaxExclusive <= 1u) return 0u;
-        // Lemire fast unbiased range reduction using 64-bit math
         const uint64 Threshold = (static_cast<uint64>(-static_cast<int64>(MaxExclusive))) % MaxExclusive;
         while (true)
         {

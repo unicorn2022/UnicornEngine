@@ -56,7 +56,3 @@ private:
     bool bInitialized = false;
     bool bIsServer = false;
 };
-
-// Stateless helper serialization for viewer-filtered snapshots
-void SerializeViewerSnapshot(const FViewerMatchSnapshot& Snap, TArray<uint8>& OutPayload);
-bool DeserializeViewerSnapshot(const uint8* Data, size_t Size, FViewerMatchSnapshot& OutSnap);

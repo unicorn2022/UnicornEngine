@@ -1,4 +1,5 @@
 #include "UIOverlayPass.h"
+#include "AssetImporter.h"
 #include "DynamicRHI.h"
 #include "Logging/LogMacros.h"
 
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 
 namespace
 {
@@ -58,6 +60,28 @@ namespace
         default:                           return VK_FORMAT_R8G8B8A8_UNORM;
         }
     }
+
+    bool IsSRGBFormat(EPixelFormat Fmt)
+    {
+        return Fmt == EPixelFormat::B8G8R8A8_SRGB || Fmt == EPixelFormat::R8G8B8A8_SRGB;
+    }
+
+    ImVec4 SRGBToLinearColor(ImVec4 C)
+    {
+        auto ToLin = [](float V) -> float
+        {
+            return (V <= 0.04045f) ? (V / 12.92f) : std::pow((V + 0.055f) / 1.055f, 2.4f);
+        };
+        return ImVec4(ToLin(C.x), ToLin(C.y), ToLin(C.z), C.w);
+    }
+
+    void CheckUiVkResult(VkResult Err)
+    {
+        if (Err != VK_SUCCESS)
+        {
+            UNICORN_LOG(LogTemp, Error, "UIOverlayPass Vulkan 错误: VkResult=%d", static_cast<int>(Err));
+        }
+    }
 }
 
 FUIOverlayPass::~FUIOverlayPass()
@@ -65,29 +89,120 @@ FUIOverlayPass::~FUIOverlayPass()
     Shutdown();
 }
 
-void FUIOverlayPass::ApplyDarkGoldCyanTheme()
+void FUIOverlayPass::ApplyDarkGoldCyanTheme(float DpiScale, bool bTargetIsSRGB)
 {
     ImGuiStyle& S = ImGui::GetStyle();
-    S.WindowRounding = 6.0f;
-    S.FrameRounding = 4.0f;
+    S = ImGuiStyle();
+    S.WindowRounding = 8.0f;
+    S.ChildRounding = 6.0f;
+    S.FrameRounding = 5.0f;
+    S.PopupRounding = 6.0f;
     S.GrabRounding = 4.0f;
-    S.WindowBorderSize = 1.0f;
+    S.WindowBorderSize = 1.2f;
+    S.FrameBorderSize = 1.0f;
+    S.WindowPadding = ImVec2(12.0f, 10.0f);
+    S.ItemSpacing = ImVec2(8.0f, 6.0f);
+    if (DpiScale > 0.0f)
+    {
+        S.ScaleAllSizes(DpiScale);
+    }
 
     auto* C = S.Colors;
-    C[ImGuiCol_WindowBg]         = ImVec4(0.05f, 0.06f, 0.09f, 0.86f);
-    C[ImGuiCol_Border]           = ImVec4(0.76f, 0.60f, 0.25f, 0.55f); // dark gold
-    C[ImGuiCol_Text]             = ImVec4(0.93f, 0.95f, 0.98f, 1.00f);
-    C[ImGuiCol_TitleBg]          = ImVec4(0.08f, 0.10f, 0.15f, 0.95f);
-    C[ImGuiCol_TitleBgActive]    = ImVec4(0.12f, 0.16f, 0.22f, 0.98f);
-    C[ImGuiCol_Button]           = ImVec4(0.10f, 0.24f, 0.34f, 0.90f); // cyan-blue
-    C[ImGuiCol_ButtonHovered]    = ImVec4(0.16f, 0.42f, 0.56f, 0.95f);
-    C[ImGuiCol_ButtonActive]     = ImVec4(0.76f, 0.58f, 0.22f, 0.95f); // gold highlight
-    C[ImGuiCol_FrameBg]          = ImVec4(0.08f, 0.11f, 0.16f, 0.85f);
-    C[ImGuiCol_Header]           = ImVec4(0.14f, 0.34f, 0.46f, 0.85f);
-    C[ImGuiCol_HeaderHovered]    = ImVec4(0.20f, 0.46f, 0.60f, 0.95f);
+    C[ImGuiCol_WindowBg]      = ImVec4(0.05f, 0.07f, 0.11f, 0.88f);
+    C[ImGuiCol_ChildBg]       = ImVec4(0.07f, 0.10f, 0.15f, 0.72f);
+    C[ImGuiCol_PopupBg]       = ImVec4(0.06f, 0.08f, 0.13f, 0.96f);
+    C[ImGuiCol_Border]        = ImVec4(0.80f, 0.62f, 0.26f, 0.60f);
+    C[ImGuiCol_Text]          = ImVec4(0.94f, 0.96f, 0.99f, 1.00f);
+    C[ImGuiCol_TextDisabled]  = ImVec4(0.58f, 0.66f, 0.76f, 1.00f);
+    C[ImGuiCol_TitleBg]       = ImVec4(0.07f, 0.10f, 0.16f, 0.95f);
+    C[ImGuiCol_TitleBgActive] = ImVec4(0.11f, 0.17f, 0.25f, 0.98f);
+    C[ImGuiCol_Button]        = ImVec4(0.11f, 0.26f, 0.38f, 0.92f);
+    C[ImGuiCol_ButtonHovered] = ImVec4(0.18f, 0.45f, 0.60f, 0.96f);
+    C[ImGuiCol_ButtonActive]  = ImVec4(0.78f, 0.59f, 0.22f, 0.98f);
+    C[ImGuiCol_FrameBg]       = ImVec4(0.09f, 0.13f, 0.19f, 0.90f);
+    C[ImGuiCol_FrameBgHovered]= ImVec4(0.14f, 0.20f, 0.28f, 0.95f);
+    C[ImGuiCol_Header]        = ImVec4(0.14f, 0.36f, 0.48f, 0.88f);
+    C[ImGuiCol_HeaderHovered] = ImVec4(0.22f, 0.48f, 0.62f, 0.95f);
+    C[ImGuiCol_Separator]     = ImVec4(0.76f, 0.58f, 0.24f, 0.38f);
+
+    if (bTargetIsSRGB)
+    {
+        for (int i = 0; i < ImGuiCol_COUNT; ++i)
+        {
+            C[i] = SRGBToLinearColor(C[i]);
+        }
+    }
 }
 
-bool FUIOverlayPass::Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelFormat OutputFormat)
+void FUIOverlayPass::LoadChineseFonts(float DpiScale)
+{
+    ImGuiIO& IO = ImGui::GetIO();
+    static_assert(sizeof(ImWchar) == sizeof(uint16), "Expected 16-bit ImWchar");
+    ImFontGlyphRangesBuilder Builder;
+    Builder.AddRanges(IO.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+    Builder.AddText(
+        "°，×±·—“”•…←↑→↓◆◇●○★☆▲▼■□、。！？：；（）；【】《》"
+        "路明非楚子航凯撒诺昂热帕西零酒德麻衣康斯坦丁夏弥奥丁上杉绘梨衣越源稚生黑王"
+        "卡塞尔学院路明泽势力龙王日本分部"
+        "弗利加子弹折刀时零贤者之石无尘之地复刻狙击隐身火焰屏障冰封国度飞风王之瞳"
+        "镜中世界昆古尼尔审判黑日童子切王权镰鼬领域侧写龙化血脉觉醒"
+        "普攻跳跃攒气释放技能下坠破等石头剪刀布强控昏迷"
+        "新手教程经典对决四人混战组队赛联机大厅规则速查本机建房加入房间准备开始"
+        "跳过完成点击按任意键返回主菜单重新再来获胜失败平局倒计时回合阶段"
+        "弈昕焉钮悬停切层观察剖面引导垂直立体战术欢迎来到领域右键拖动旋转视角"
+        "教学木桩对手倾向暗选赢下回合抢占高地头顶光球亮起轰击伤害震屏开启穿透解除");
+    ImVector<ImWchar> BuiltRanges;
+    Builder.BuildRanges(&BuiltRanges);
+    FontGlyphRanges.assign(BuiltRanges.Data, BuiltRanges.Data + BuiltRanges.Size);
+
+    const float Scale = std::clamp(DpiScale, 0.75f, 3.0f);
+    const float BodyPx = std::round(17.0f * Scale);
+    const float TitlePx = std::round(30.0f * Scale);
+    const float SmallPx = std::round(14.0f * Scale);
+
+    const char* FontCandidates[] = {
+#ifdef _WIN32
+        "C:/Windows/Fonts/NotoSansSC-VF.ttf",
+        "C:/Windows/Fonts/Noto Sans SC (TrueType).otf",
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf"
+#else
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+#endif
+    };
+
+    const char* SelectedFont = nullptr;
+    for (const char* Path : FontCandidates)
+    {
+        if (std::filesystem::exists(Path))
+        {
+            SelectedFont = Path;
+            break;
+        }
+    }
+
+    if (SelectedFont)
+    {
+        const ImWchar* Ranges = reinterpret_cast<const ImWchar*>(FontGlyphRanges.data());
+        BodyFont = IO.Fonts->AddFontFromFileTTF(SelectedFont, BodyPx, nullptr, Ranges);
+        TitleFont = IO.Fonts->AddFontFromFileTTF(SelectedFont, TitlePx, nullptr, Ranges);
+        SmallFont = IO.Fonts->AddFontFromFileTTF(SelectedFont, SmallPx, nullptr, Ranges);
+        UNICORN_LOG(LogTemp, Display, "UIOverlayPass 已加载中文字体: %s (Body=%.0fpx, Title=%.0fpx, DPI=%.2fx)",
+            SelectedFont, BodyPx, TitlePx, Scale);
+    }
+    if (!BodyFont)
+    {
+        BodyFont = IO.Fonts->AddFontDefault();
+        TitleFont = BodyFont;
+        SmallFont = BodyFont;
+        UNICORN_LOG(LogTemp, Warning, "UIOverlayPass 未找到中文字体，回退默认字体");
+    }
+}
+
+bool FUIOverlayPass::Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelFormat OutputFormat, float DpiScale)
 {
     if (bInitialized || !Window) return bInitialized;
     void *InstPtr = nullptr, *PdPtr = nullptr, *DevPtr = nullptr, *Gipa = nullptr, *Gdpa = nullptr;
@@ -95,19 +210,29 @@ bool FUIOverlayPass::Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelForm
     {
         return false;
     }
+    void* QueuePtr = nullptr;
+    uint32 QueueFamily = 0;
+    if (!RHI.GetNativeVulkanQueue(QueuePtr, QueueFamily))
+    {
+        UNICORN_LOG(LogTemp, Error, "UIOverlayPass 获取原生 Vulkan GraphicsQueue 失败");
+        return false;
+    }
 
+    OwnerRHI = &RHI;
+    CachedDpiScale = std::clamp(DpiScale, 0.75f, 3.0f);
     VkInstance Inst = static_cast<VkInstance>(InstPtr);
     VkPhysicalDevice Pd = static_cast<VkPhysicalDevice>(PdPtr);
     VkDevice Dev = static_cast<VkDevice>(DevPtr);
+    VkQueue Queue = static_cast<VkQueue>(QueuePtr);
     Device = Dev;
 
     VkDescriptorPoolSize PoolSizes[] = {
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16 }
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 }
     };
     VkDescriptorPoolCreateInfo PInfo{};
     PInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     PInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    PInfo.maxSets = 16;
+    PInfo.maxSets = 64;
     PInfo.poolSizeCount = 1;
     PInfo.pPoolSizes = PoolSizes;
     VkDescriptorPool Pool = VK_NULL_HANDLE;
@@ -119,7 +244,11 @@ bool FUIOverlayPass::Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelForm
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
-    ApplyDarkGoldCyanTheme();
+    ImGuiIO& IO = ImGui::GetIO();
+    IO.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    IO.IniFilename = nullptr;
+    ApplyDarkGoldCyanTheme(CachedDpiScale, IsSRGBFormat(OutputFormat));
+    LoadChineseFonts(CachedDpiScale);
 
     ImGui_ImplVulkan_LoadFunctions([](const char* FnName, void* User) -> PFN_vkVoidFunction {
         return vkGetInstanceProcAddr(static_cast<VkInstance>(User), FnName);
@@ -135,15 +264,18 @@ bool FUIOverlayPass::Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelForm
     Init.Instance = Inst;
     Init.PhysicalDevice = Pd;
     Init.Device = Dev;
-    Init.QueueFamily = 0;
+    Init.QueueFamily = QueueFamily;
+    Init.Queue = Queue;
     Init.DescriptorPool = Pool;
     Init.MinImageCount = 2;
-    Init.ImageCount = 2;
+    Init.ImageCount = 3;
+    Init.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
     Init.UseDynamicRendering = true;
     Init.PipelineRenderingCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR;
     Init.PipelineRenderingCreateInfo.colorAttachmentCount = 1;
     VkFormat ColorFmt = ToVkHudFormat(OutputFormat);
     Init.PipelineRenderingCreateInfo.pColorAttachmentFormats = &ColorFmt;
+    Init.CheckVkResultFn = CheckUiVkResult;
     if (!ImGui_ImplVulkan_Init(&Init))
     {
         Shutdown();
@@ -154,21 +286,109 @@ bool FUIOverlayPass::Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelForm
     return true;
 }
 
+FUITextureHandle FUIOverlayPass::LoadTextureFromFile(const FString& FilePath, bool bSRGB)
+{
+    FUITextureHandle Out;
+    if (!bInitialized || !OwnerRHI || !Device) return Out;
+
+    TSharedPtr<UTexture2D> Img = FTextureImporter::LoadTextureRGBA8(FilePath, bSRGB);
+    if (!Img || Img->Width == 0 || Img->Height == 0 || Img->PixelsRGBA8.empty())
+    {
+        UNICORN_LOG(LogTemp, Warning, "UIOverlayPass 加载纹理失败: %s", FilePath.c_str());
+        return Out;
+    }
+
+    FRHITextureDesc Desc;
+    Desc.Width = Img->Width;
+    Desc.Height = Img->Height;
+    Desc.Depth = 1;
+    Desc.MipLevels = 1;
+    Desc.Format = bSRGB ? EPixelFormat::R8G8B8A8_SRGB : EPixelFormat::R8G8B8A8_UNORM;
+    Desc.Usage = ETextureUsageFlags::Sampled | ETextureUsageFlags::TransferDst;
+    Desc.DebugName = "UI_Tex_" + std::filesystem::path(FilePath).filename().string();
+
+    FRHITextureRef Tex = OwnerRHI->CreateTexture2D(
+        Desc, Img->PixelsRGBA8.data(), static_cast<uint64>(Img->PixelsRGBA8.size()));
+    if (!Tex) return Out;
+
+    void* ViewPtr = nullptr;
+    if (!OwnerRHI->GetNativeVulkanTextureView(Tex, ViewPtr) || !ViewPtr) return Out;
+
+    VkDevice Dev = static_cast<VkDevice>(Device);
+    VkSamplerCreateInfo SampInfo{};
+    SampInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    SampInfo.magFilter = VK_FILTER_LINEAR;
+    SampInfo.minFilter = VK_FILTER_LINEAR;
+    SampInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+    SampInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    SampInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    SampInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSampler Samp = VK_NULL_HANDLE;
+    if (vkCreateSampler(Dev, &SampInfo, nullptr, &Samp) != VK_SUCCESS)
+    {
+        return Out;
+    }
+
+    VkDescriptorSet Ds = ImGui_ImplVulkan_AddTexture(
+        Samp, static_cast<VkImageView>(ViewPtr), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    if (Ds == VK_NULL_HANDLE)
+    {
+        vkDestroySampler(Dev, Samp, nullptr);
+        return Out;
+    }
+
+    FLoadedUITexture Entry;
+    Entry.Texture = Tex;
+    Entry.Sampler = Samp;
+    Entry.DescSet = Ds;
+    LoadedTextures.push_back(std::move(Entry));
+
+    Out.ImGuiTexId = Ds;
+    Out.Width = Img->Width;
+    Out.Height = Img->Height;
+    return Out;
+}
+
 void FUIOverlayPass::Shutdown()
 {
+    if (OwnerRHI)
+    {
+        OwnerRHI->WaitIdle();
+    }
+    VkDevice Dev = static_cast<VkDevice>(Device);
     if (bInitialized)
     {
+        for (auto& E : LoadedTextures)
+        {
+            if (E.DescSet)
+            {
+                ImGui_ImplVulkan_RemoveTexture(static_cast<VkDescriptorSet>(E.DescSet));
+                E.DescSet = nullptr;
+            }
+            if (E.Sampler && Dev)
+            {
+                vkDestroySampler(Dev, static_cast<VkSampler>(E.Sampler), nullptr);
+                E.Sampler = nullptr;
+            }
+            E.Texture.reset();
+        }
+        LoadedTextures.clear();
+
         ImGui_ImplVulkan_Shutdown();
         ImGui_ImplSDL2_Shutdown();
         ImGui::DestroyContext();
         bInitialized = false;
     }
-    if (DescriptorPool && Device)
+    if (DescriptorPool && Dev)
     {
-        vkDestroyDescriptorPool(static_cast<VkDevice>(Device), static_cast<VkDescriptorPool>(DescriptorPool), nullptr);
+        vkDestroyDescriptorPool(Dev, static_cast<VkDescriptorPool>(DescriptorPool), nullptr);
     }
     DescriptorPool = nullptr;
     Device = nullptr;
+    OwnerRHI = nullptr;
+    BodyFont = nullptr;
+    TitleFont = nullptr;
+    SmallFont = nullptr;
 }
 
 bool FUIOverlayPass::ProcessEvent(const SDL_Event& Ev)
@@ -203,6 +423,12 @@ bool FUIOverlayPass::ProjectWorldToScreen(
     OutScreenPos.X = (NdcX * 0.5f + 0.5f) * static_cast<float>(ViewportSize.X);
     OutScreenPos.Y = (0.5f - NdcY * 0.5f) * static_cast<float>(ViewportSize.Y);
     return true;
+}
+
+void FUIOverlayPass::RenderCustom(const FCustomDrawFn& DrawFn, const FMatrix& ViewProj, const FIntPoint& ViewportSize)
+{
+    if (!bInitialized || !DrawFn) return;
+    DrawFn(ViewProj, ViewportSize);
 }
 
 void FUIOverlayPass::Render(FGameHudState& State, const FMatrix& ViewProj, const FIntPoint& ViewportSize)
@@ -242,7 +468,6 @@ void FUIOverlayPass::Render(FGameHudState& State, const FMatrix& ViewProj, const
         return;
     }
 
-    // 1. 3D -> 2D world-projected character HP/SP/status bars
     ImDrawList* Draw = ImGui::GetBackgroundDrawList();
     for (const auto& Ch : State.Characters)
     {
@@ -266,7 +491,6 @@ void FUIOverlayPass::Render(FGameHudState& State, const FMatrix& ViewProj, const
         Draw->AddText(ImVec2(TL.x, TL.y - 16.0f), IM_COL32(235, 240, 248, 255), Ch.DisplayName.c_str());
     }
 
-    // 2. Right-side 4-tier vertical profile minimap
     ImGui::SetNextWindowPos(ImVec2(W - 148.0f, 16.0f), ImGuiCond_Always);
     ImGui::SetNextWindowSize(ImVec2(132.0f, 228.0f), ImGuiCond_Always);
     ImGui::Begin("##TierMinimap", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize);
@@ -295,7 +519,6 @@ void FUIOverlayPass::Render(FGameHudState& State, const FMatrix& ViewProj, const
     }
     ImGui::End();
 
-    // 3. Blind RPS countdown overlay
     if (State.BlindRpsCountdownSec >= 0.0f)
     {
         ImGui::SetNextWindowPos(ImVec2(W * 0.5f, 48.0f), ImGuiCond_Always, ImVec2(0.5f, 0.0f));
@@ -306,7 +529,6 @@ void FUIOverlayPass::Render(FGameHudState& State, const FMatrix& ViewProj, const
         ImGui::End();
     }
 
-    // 4. Bottom action bar with disabled-reason hover tooltip
     if (!State.SkillSlots.empty())
     {
         const float BarWidth = std::max(280.0f, static_cast<float>(State.SkillSlots.size()) * 144.0f + 24.0f);
@@ -333,7 +555,6 @@ void FUIOverlayPass::Render(FGameHudState& State, const FMatrix& ViewProj, const
         ImGui::End();
     }
 
-    // 5. Compact battle log (bottom-left)
     if (!State.BattleLog.empty())
     {
         ImGui::SetNextWindowPos(ImVec2(16.0f, H - 16.0f), ImGuiCond_Always, ImVec2(0.0f, 1.0f));

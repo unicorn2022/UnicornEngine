@@ -280,6 +280,20 @@ public:
         OutGetDevProcAddr = reinterpret_cast<void*>(vkGetDeviceProcAddr);
         return (Instance != VK_NULL_HANDLE && PhysicalDevice != VK_NULL_HANDLE && Device != VK_NULL_HANDLE);
     }
+    bool GetNativeVulkanQueue(void*& OutGraphicsQueue, uint32& OutGraphicsQueueFamily) const override
+    {
+        OutGraphicsQueue = GraphicsQueue;
+        OutGraphicsQueueFamily = GraphicsQueueFamily;
+        return GraphicsQueue != VK_NULL_HANDLE;
+    }
+    bool GetNativeVulkanTextureView(const FRHITextureRef& Texture, void*& OutImageView) const override
+    {
+        OutImageView = nullptr;
+        auto* VkTex = static_cast<FVulkanTexture*>(Texture.get());
+        if (!VkTex || VkTex->ImageView == VK_NULL_HANDLE) return false;
+        OutImageView = VkTex->ImageView;
+        return true;
+    }
 
     static VkFormat ToVkFormat(EPixelFormat Format);
     static EPixelFormat FromVkFormat(VkFormat Format);

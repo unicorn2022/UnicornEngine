@@ -1,7 +1,7 @@
 unicorn_add_module(Networking "${CMAKE_CURRENT_SOURCE_DIR}")
 
 target_link_libraries(Networking
-    PUBLIC Unicorn::Core Unicorn::Gameplay
+    PUBLIC Unicorn::Core
 )
 if(TARGET Unicorn::ENet)
     target_link_libraries(Networking PUBLIC Unicorn::ENet)

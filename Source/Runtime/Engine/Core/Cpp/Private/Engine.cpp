@@ -601,6 +601,7 @@ FEngineInitParams UEngine::ParseCommandLine(int Argc, char** Argv, bool bIsEdito
         if (std::strcmp(Argv[i], "--play-sequence") == 0) { P.bPlaySequence = true; continue; }
         if (std::strcmp(Argv[i], "--stress-hot-switch") == 0) { P.bStressHotSwitch = true; continue; }
         if (std::strcmp(Argv[i], "--no-mesh-shader") == 0) { P.bNoMeshShader = true; continue; }
+        if (std::strcmp(Argv[i], "--skip-splash") == 0) { P.bSkipSplash = true; continue; }
         if (std::strcmp(Argv[i], "--pie") == 0)
         {
             P.bPIEMode = true;
@@ -633,6 +634,9 @@ FEngineInitParams UEngine::ParseCommandLine(int Argc, char** Argv, bool bIsEdito
         else if (std::strcmp(Argv[i], "--instances") == 0) P.InstanceCount = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
         else if (std::strcmp(Argv[i], "--lights") == 0) P.LightCount = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 0, 1024));
         else if (std::strcmp(Argv[i], "--point-shadows") == 0) P.PointShadowCount = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 0, 8));
+        else if (std::strcmp(Argv[i], "--connect") == 0) P.ConnectHost = Argv[++i];
+        else if (std::strcmp(Argv[i], "--host-port") == 0) P.HostPort = static_cast<uint16>(std::clamp(std::atoi(Argv[++i]), 1, 65535));
+        else if (std::strcmp(Argv[i], "--start-screen") == 0) P.GameScreenOverride = Argv[++i];
     }
     return P;
 }
@@ -780,7 +784,11 @@ int32 UEngine::Run(const FEngineInitParams& Params)
 
     ActiveWorld = std::make_shared<UWorld>();
     bool bWorldLoaded = false;
-    if (!InitParams.ScenePath.empty())
+    if (!ShouldLoadDefaultScene() && InitParams.ScenePath.empty() && InitParams.ModelPath.empty())
+    {
+        bWorldLoaded = true;
+    }
+    else if (!InitParams.ScenePath.empty())
     {
         bWorldLoaded = ActiveWorld->LoadSceneFromFile(InitParams.ScenePath, VulkanRHI);
     }
@@ -1190,9 +1198,43 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     return (ValErrors == 0) ? 0 : 5;
 }
 
+void UGameEngine::SetGameMode(TUniquePtr<IGameMode> InGameMode)
+{
+    GameMode = std::move(InGameMode);
+}
+
+bool UGameEngine::ShouldLoadDefaultScene() const
+{
+    return GameMode ? GameMode->ShouldLoadDefaultScene() : true;
+}
+
+FGameModeContext UGameEngine::BuildGameModeContext()
+{
+    FGameModeContext Ctx;
+    Ctx.Engine = this;
+    Ctx.World = ActiveWorld.get();
+    Ctx.RHI = &VulkanRHI;
+    Ctx.GPUScene = &GPUScene;
+    Ctx.Pipeline = &Pipeline;
+    Ctx.Window = Window;
+    Ctx.InitParams = &InitParams;
+    Ctx.OutputFormat = GetPipelineOutputFormat();
+    Ctx.DpiScale = GetWindowDpiScale();
+    return Ctx;
+}
+
 bool UGameEngine::HandleEvent(const SDL_Event& Ev)
 {
+    if (GameMode)
+    {
+        FGameModeContext Ctx = BuildGameModeContext();
+        if (GameMode->OnEvent(Ctx, Ev))
+        {
+            return true;
+        }
+    }
     if (UEngine::HandleEvent(Ev)) return true;
+    if (GameMode) return false;
 
     if (Ev.type == SDL_KEYDOWN)
     {
@@ -1396,13 +1438,27 @@ bool UGameEngine::OnPostInitialize()
         D.DebugName = "Game_DumpFrameTarget";
         DumpTarget = VulkanRHI.CreateTexture2D(D);
         bDumpTargetInitialized = false;
-        return DumpTarget != nullptr;
+        if (!DumpTarget) return false;
+    }
+    if (GameMode)
+    {
+        FGameModeContext Ctx = BuildGameModeContext();
+        if (!GameMode->OnInitialize(Ctx))
+        {
+            return false;
+        }
     }
     return true;
 }
 
 void UGameEngine::OnPreShutdown()
 {
+    if (GameMode)
+    {
+        FGameModeContext Ctx = BuildGameModeContext();
+        GameMode->OnShutdown(Ctx);
+        GameMode.reset();
+    }
     DumpTarget.reset();
     bDumpTargetInitialized = false;
 }
@@ -1410,14 +1466,27 @@ void UGameEngine::OnPreShutdown()
 void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex)
 {
     if (!ActiveWorld) return;
-    if (InitParams.bCameraSweep)
+    if (GameMode)
     {
-        ActiveWorld->Camera.Position.X = ActiveWorld->DefaultCamera.Position.X + std::sin(TimeSec * 1.6f) * 140.0f;
-        ActiveWorld->Camera.Position.Y = ActiveWorld->DefaultCamera.Position.Y + std::sin(TimeSec * 0.9f) * 260.0f;
-        ActiveWorld->Camera.YawDeg = ActiveWorld->DefaultCamera.YawDeg + std::sin(TimeSec * 1.3f) * 28.0f;
-        ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
+        FGameModeContext Ctx = BuildGameModeContext();
+        GameMode->OnTick(Ctx, DeltaSec, TimeSec, FrameIndex);
+        if (GameMode->WantsQuit())
+        {
+            bRunning = false;
+            return;
+        }
     }
-    UpdateCameraInput(*ActiveWorld, DeltaSec, true);
+    else
+    {
+        if (InitParams.bCameraSweep)
+        {
+            ActiveWorld->Camera.Position.X = ActiveWorld->DefaultCamera.Position.X + std::sin(TimeSec * 1.6f) * 140.0f;
+            ActiveWorld->Camera.Position.Y = ActiveWorld->DefaultCamera.Position.Y + std::sin(TimeSec * 0.9f) * 260.0f;
+            ActiveWorld->Camera.YawDeg = ActiveWorld->DefaultCamera.YawDeg + std::sin(TimeSec * 1.3f) * 28.0f;
+            ActiveWorld->Camera.PitchDeg = ActiveWorld->DefaultCamera.PitchDeg + std::sin(TimeSec * 1.1f) * 10.0f;
+        }
+        UpdateCameraInput(*ActiveWorld, DeltaSec, true);
+    }
     ActiveWorld->SyncCameraToNode();
     ActiveWorld->Tick(DeltaSec, TimeSec);
 
@@ -1447,15 +1516,22 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
     FrameScene.SceneBounds = ActiveWorld->SceneBounds;
 
+    if (GameMode)
+    {
+        FGameModeContext Ctx = BuildGameModeContext();
+        GameMode->OnPrepareUI(Ctx, View.ViewProjMatrixUnjittered, VPSize);
+    }
+
     const FRHITextureRef FrameDumpTarget = DumpTarget;
     const ERHIAccess PrevDumpAccess = bDumpTargetInitialized ? ERHIAccess::SRVGraphics : ERHIAccess::Unknown;
     if (bUseOffscreenDump)
     {
         bDumpTargetInitialized = true;
     }
+    IGameMode* RawGameMode = GameMode.get();
 
     ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
-        [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), FramePipelineMode, View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess](FRHICommandListImmediate& RHICmdList)
+        [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), FramePipelineMode, View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess, RawGameMode, VPSize](FRHICommandListImmediate& RHICmdList)
     {
         const uint32 PoolSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
         auto& TexPool = TransientPools[PoolSlot];
@@ -1475,6 +1551,10 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         }
 
         Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, "", FrameIndex, &FrameStageImpls, FramePipelineMode, /*bUseAssetMode=*/false);
+        if (RawGameMode)
+        {
+            RawGameMode->OnEnqueueUIPass(Builder, TargetHandle, VPSize);
+        }
 
         Builder.Compile();
         Pipeline.SetLatestCompiledGraph(Builder.CaptureCompiledGraph(FrameIndex));

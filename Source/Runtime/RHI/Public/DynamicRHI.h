@@ -53,6 +53,8 @@ public:
     virtual uint64 GetSteadyStateBufferCreateCount() const { return 0; }
     virtual uint64 GetSteadyStateASCreateCount() const { return 0; }
     virtual bool GetNativeVulkanHandles(void*& /*OutInstance*/, void*& /*OutPhysicalDevice*/, void*& /*OutDevice*/, void*& /*OutGetInstProcAddr*/, void*& /*OutGetDevProcAddr*/) const { return false; }
+    virtual bool GetNativeVulkanQueue(void*& /*OutGraphicsQueue*/, uint32& /*OutGraphicsQueueFamily*/) const { return false; }
+    virtual bool GetNativeVulkanTextureView(const FRHITextureRef& /*Texture*/, void*& /*OutImageView*/) const { return false; }
 };
 
 extern FDynamicRHI* GDynamicRHI;

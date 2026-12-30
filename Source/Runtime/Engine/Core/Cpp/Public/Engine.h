@@ -7,6 +7,7 @@
 #include "GPUScene.h"
 #include "World.h"
 #include "RenderPipeline.h"
+#include "GameMode.h"
 
 #include <memory>
 #include <vector>
@@ -57,6 +58,10 @@ struct FEngineInitParams
     bool bPIEMode = false;
     bool bStressHotSwitch = false;
     bool bNoMeshShader = false;
+    bool bSkipSplash = false;
+    FString ConnectHost;
+    uint16 HostPort = 0;
+    FString GameScreenOverride;
     uint32 PointShadowCount = 0;
 };
 
@@ -75,6 +80,7 @@ protected:
     virtual void OnPreShutdown() {}
     virtual bool HandleEvent(const union SDL_Event& Ev);
     virtual bool ShouldSuspendMainLoop() { return false; }
+    virtual bool ShouldLoadDefaultScene() const { return true; }
     virtual void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) = 0;
     virtual EPixelFormat GetPipelineOutputFormat() const;
     virtual FRHITextureRef GetDumpFrameTarget() const { return nullptr; }
@@ -118,7 +124,11 @@ protected:
 
 class UGameEngine : public UEngine
 {
+public:
+    void SetGameMode(TUniquePtr<IGameMode> InGameMode);
+
 protected:
+    bool ShouldLoadDefaultScene() const override;
     bool OnPostInitialize() override;
     void OnPreShutdown() override;
     bool HandleEvent(const union SDL_Event& Ev) override;
@@ -127,6 +137,9 @@ protected:
     FRHITextureRef GetDumpFrameTarget() const override { return DumpTarget; }
 
 private:
+    FGameModeContext BuildGameModeContext();
+
+    TUniquePtr<IGameMode> GameMode;
     FRHITextureRef DumpTarget;
     bool bDumpTargetInitialized = false;
 };
