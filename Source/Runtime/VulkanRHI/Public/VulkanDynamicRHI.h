@@ -97,17 +97,24 @@ public:
     EShaderFrequency Frequency = EShaderFrequency::Vertex;
     FString EntryPoint = "main";
     FString DebugName;
+    uint32 ReflectedPushConstantBytes = 0;
+    uint32 ReflectedDescriptorSetMask = 1u;
 
     ~FVulkanShader() override;
     const FString& GetDebugName() const override { return DebugName; }
     EShaderFrequency GetFrequency() const override { return Frequency; }
     const FString& GetEntryPoint() const override { return EntryPoint; }
+    uint32 GetReflectedPushConstantSize() const override { return ReflectedPushConstantBytes; }
+    uint32 GetReflectedDescriptorSetMask() const override { return ReflectedDescriptorSetMask; }
 };
 
 class FVulkanGraphicsPipelineState final : public FRHIGraphicsPipelineState
 {
 public:
     VkPipeline Pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout PipelineLayout = VK_NULL_HANDLE;
+    VkShaderStageFlags PushConstantStageFlags = 0;
+    uint32 PushConstantSizeBytes = 0;
     VkDevice Device = VK_NULL_HANDLE;
     FRHIGraphicsPipelineDesc Desc;
 
@@ -120,6 +127,9 @@ class FVulkanComputePipelineState final : public FRHIComputePipelineState
 {
 public:
     VkPipeline Pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout PipelineLayout = VK_NULL_HANDLE;
+    VkShaderStageFlags PushConstantStageFlags = 0;
+    uint32 PushConstantSizeBytes = 0;
     VkDevice Device = VK_NULL_HANDLE;
     FRHIShaderRef ComputeShader;
     FString DebugName;
@@ -217,7 +227,10 @@ public:
     FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) override;
     FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) override;
     FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) override;
-    FRHIComputePipelineStateRef CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName) override;
+    FRHIComputePipelineStateRef CreateComputePipelineState(
+        const FRHIShaderRef& ComputeShader,
+        FStringView DebugName,
+        TSpan<const FRHISpecializationConstant> SpecializationConstants = {}) override;
 
     FRHIAccelerationStructureRef BuildBottomLevelAS(const FRHIBLASGeometryDesc& Geom, FStringView DebugName) override;
     bool UpdateBottomLevelAS(const FRHIAccelerationStructureRef& ExistingBLAS, const FRHIBLASGeometryDesc& Geom) override;
@@ -262,6 +275,28 @@ public:
     VkPipelineCache PipelineCache = VK_NULL_HANDLE;
     uint32 MinASScratchAlignment = 256;
     bool bASUpdateAfterBind = false;
+
+    struct FPipelineLayoutKey
+    {
+        uint32 DescriptorSetMask = 1u;
+        uint32 PushConstantStageFlags = 0u;
+        uint32 PushConstantSizeBytes = 0u;
+        bool operator==(const FPipelineLayoutKey&) const = default;
+    };
+    struct FPipelineLayoutKeyHash
+    {
+        size_t operator()(const FPipelineLayoutKey& K) const noexcept
+        {
+            size_t H = static_cast<size_t>(K.DescriptorSetMask);
+            H ^= static_cast<size_t>(K.PushConstantStageFlags) * 0x9e3779b97f4a7c15ull + (H << 6) + (H >> 2);
+            H ^= static_cast<size_t>(K.PushConstantSizeBytes) * 0x9e3779b97f4a7c15ull + (H << 6) + (H >> 2);
+            return H;
+        }
+    };
+    mutable std::mutex PipelineLayoutCacheMutex;
+    std::unordered_map<FPipelineLayoutKey, VkPipelineLayout, FPipelineLayoutKeyHash> PipelineLayoutCache;
+    VkPipelineLayout GetOrCreateCompactPipelineLayout(uint32 DescriptorSetMask, VkShaderStageFlags PushStageFlags, uint32 PushConstantBytes);
+    uint32 GetCachedPipelineLayoutCount() const;
 
     uint32 AllocateBindlessTextureSlot();
     uint32 AllocateBindlessSamplerSlot();

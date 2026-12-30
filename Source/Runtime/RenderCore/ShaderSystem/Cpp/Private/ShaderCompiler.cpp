@@ -10,7 +10,12 @@ using Microsoft::WRL::ComPtr;
 #else
 #include <spawn.h>
 #include <sys/wait.h>
+#include <dlfcn.h>
 extern char** environ;
+#endif
+#if defined(UNICORN_HAS_SLANG_HEADER)
+#include <slang.h>
+#include <slang-com-ptr.h>
 #endif
 #include <spirv_cross/spirv_reflect.hpp>
 #include <thread>
@@ -370,6 +375,7 @@ namespace
             return false;
         }
         Refl.Bindings.resize(BindingCount);
+        Refl.DescriptorSetMask = 0u;
         for (uint32 i = 0; i < BindingCount; ++i)
         {
             auto& B = Refl.Bindings[i];
@@ -377,6 +383,10 @@ namespace
                 !ReadCacheString(In, B.Name) || !ReadCacheString(In, B.TypeName))
             {
                 return false;
+            }
+            if (B.Set < 32u)
+            {
+                Refl.DescriptorSetMask |= (1u << B.Set);
             }
         }
 
@@ -849,6 +859,13 @@ namespace
             FShaderCompileOutput Out;
             Out.Language = EShaderSourceLanguage::Slang;
 
+#if defined(UNICORN_HAS_SLANG_HEADER)
+            if (TryCompileInProcess(Request, PhysicalPath, Out))
+            {
+                return Out;
+            }
+#endif
+
 #ifdef _WIN32
             const char* SlangName = "slangc.exe";
             FString SlangExe;
@@ -938,6 +955,193 @@ namespace
 
     private:
         FShaderCompilerManager* Manager = nullptr;
+
+#if defined(UNICORN_HAS_SLANG_HEADER)
+        using PFN_slang_createGlobalSession = SlangResult(*)(SlangInt, slang::IGlobalSession**);
+
+        static PFN_slang_createGlobalSession LoadSlangEntryPoint()
+        {
+            static std::once_flag Once;
+            static PFN_slang_createGlobalSession Fn = nullptr;
+            std::call_once(Once, []() {
+#ifdef _WIN32
+                TArray<FString> Candidates;
+                if (const char* EnvVulkan = std::getenv("VULKAN_SDK"))
+                {
+                    Candidates.push_back(FString(EnvVulkan) + "/Bin/slang.dll");
+                }
+                if (const char* EnvSlang = std::getenv("SLANG_SDK"))
+                {
+                    Candidates.push_back(FString(EnvSlang) + "/bin/slang.dll");
+                }
+#ifdef UNICORN_VULKAN_SDK_DIR
+                Candidates.push_back(FString(UNICORN_VULKAN_SDK_DIR) + "/Bin/slang.dll");
+#endif
+                Candidates.push_back("slang.dll");
+
+                for (const auto& Cand : Candidates)
+                {
+                    const std::wstring WPath = Utf8ToWide(Cand);
+                    HMODULE Mod = LoadLibraryExW(WPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+                    if (!Mod) Mod = LoadLibraryW(WPath.c_str());
+                    if (Mod)
+                    {
+                        Fn = reinterpret_cast<PFN_slang_createGlobalSession>(
+                            GetProcAddress(Mod, "slang_createGlobalSession"));
+                        if (Fn)
+                        {
+                            UNICORN_LOG(LogShader, Display, "已加载进程内 Slang API: %s", Cand.c_str());
+                            return;
+                        }
+                    }
+                }
+                UNICORN_LOG(LogShader, Warning, "未加载到进程内 slang.dll，回退至 slangc CLI 编译");
+#else
+                TArray<FString> Candidates;
+                if (const char* EnvSlang = std::getenv("SLANG_SDK"))
+                {
+                    Candidates.push_back(FString(EnvSlang) + "/lib/libslang.so");
+                }
+                if (const char* EnvVulkan = std::getenv("VULKAN_SDK"))
+                {
+                    Candidates.push_back(FString(EnvVulkan) + "/lib/libslang.so");
+                }
+                Candidates.push_back("libslang.so");
+                Candidates.push_back("libslang.so.0");
+                for (const auto& Cand : Candidates)
+                {
+                    void* Handle = dlopen(Cand.c_str(), RTLD_LAZY | RTLD_LOCAL);
+                    if (Handle)
+                    {
+                        Fn = reinterpret_cast<PFN_slang_createGlobalSession>(
+                            dlsym(Handle, "slang_createGlobalSession"));
+                        if (Fn)
+                        {
+                            UNICORN_LOG(LogShader, Display, "已加载进程内 Slang API: %s", Cand.c_str());
+                            return;
+                        }
+                    }
+                }
+                UNICORN_LOG(LogShader, Warning, "未加载到进程内 libslang.so，回退至 slangc CLI 编译");
+#endif
+            });
+            return Fn;
+        }
+
+        bool TryCompileInProcess(const FShaderCompileRequest& Request, const FString& PhysicalPath, FShaderCompileOutput& Out)
+        {
+            PFN_slang_createGlobalSession CreateFn = LoadSlangEntryPoint();
+            if (!CreateFn)
+            {
+                return false;
+            }
+
+            static std::mutex SlangMutex;
+            std::lock_guard Lock(SlangMutex);
+
+            static Slang::ComPtr<slang::IGlobalSession> GlobalSession;
+            if (!GlobalSession)
+            {
+                if (SLANG_FAILED(CreateFn(SLANG_API_VERSION, GlobalSession.writeRef())) || !GlobalSession)
+                {
+                    return false;
+                }
+            }
+
+            slang::TargetDesc Target{};
+            Target.format = SLANG_SPIRV;
+            Target.profile = GlobalSession->findProfile("spirv_1_6");
+
+            const TArray<FString> SearchDirs = Manager->GetAllPhysicalShaderDirs();
+            TArray<const char*> SearchPathPtrs;
+            SearchPathPtrs.reserve(SearchDirs.size());
+            for (const auto& D : SearchDirs)
+            {
+                SearchPathPtrs.push_back(D.c_str());
+            }
+
+            TArray<slang::PreprocessorMacroDesc> Macros;
+            Macros.reserve(Request.Defines.size());
+            for (const auto& Def : Request.Defines)
+            {
+                Macros.push_back({ Def.Name.c_str(), Def.Value.c_str() });
+            }
+
+            slang::CompilerOptionEntry Opts[2]{};
+            Opts[0].name = slang::CompilerOptionName::EmitSpirvDirectly;
+            Opts[0].value.kind = slang::CompilerOptionValueKind::Int;
+            Opts[0].value.intValue0 = 1;
+            Opts[1].name = slang::CompilerOptionName::ForceCLayout;
+            Opts[1].value.kind = slang::CompilerOptionValueKind::Int;
+            Opts[1].value.intValue0 = 0;
+
+            slang::SessionDesc SessionDesc{};
+            SessionDesc.targets = &Target;
+            SessionDesc.targetCount = 1;
+            SessionDesc.defaultMatrixLayoutMode = SLANG_MATRIX_LAYOUT_COLUMN_MAJOR;
+            SessionDesc.searchPaths = SearchPathPtrs.empty() ? nullptr : SearchPathPtrs.data();
+            SessionDesc.searchPathCount = static_cast<SlangInt>(SearchPathPtrs.size());
+            SessionDesc.preprocessorMacros = Macros.empty() ? nullptr : Macros.data();
+            SessionDesc.preprocessorMacroCount = static_cast<SlangInt>(Macros.size());
+            SessionDesc.compilerOptionEntries = Opts;
+            SessionDesc.compilerOptionEntryCount = 1;
+
+            Slang::ComPtr<slang::ISession> Session;
+            if (SLANG_FAILED(GlobalSession->createSession(SessionDesc, Session.writeRef())) || !Session)
+            {
+                return false;
+            }
+
+            const FString SourceCode = ReadTextFileUtf8(PhysicalPath);
+            if (SourceCode.empty())
+            {
+                return false;
+            }
+
+            const FString ModuleName = ToFsPath(PhysicalPath).stem().string();
+            Slang::ComPtr<slang::IBlob> Diag;
+            slang::IModule* Module = Session->loadModuleFromSourceString(
+                ModuleName.c_str(), PhysicalPath.c_str(), SourceCode.c_str(), Diag.writeRef());
+            if (!Module)
+            {
+                if (Diag && Diag->getBufferSize() > 0)
+                {
+                    Out.ErrorMessage = FString(static_cast<const char*>(Diag->getBufferPointer()), Diag->getBufferSize());
+                }
+                return false;
+            }
+
+            Slang::ComPtr<slang::IEntryPoint> EntryPoint;
+            if (SLANG_FAILED(Module->findEntryPointByName(Request.EntryPoint.c_str(), EntryPoint.writeRef())) || !EntryPoint)
+            {
+                return false;
+            }
+
+            slang::IComponentType* Components[2] = { Module, EntryPoint.get() };
+            Slang::ComPtr<slang::IComponentType> Program;
+            if (SLANG_FAILED(Session->createCompositeComponentType(Components, 2, Program.writeRef(), Diag.writeRef())) || !Program)
+            {
+                return false;
+            }
+
+            Slang::ComPtr<slang::IComponentType> Linked;
+            if (SLANG_FAILED(Program->link(Linked.writeRef(), Diag.writeRef())) || !Linked)
+            {
+                return false;
+            }
+
+            Slang::ComPtr<slang::IBlob> SpirvBlob;
+            if (SLANG_FAILED(Linked->getEntryPointCode(0, 0, SpirvBlob.writeRef(), Diag.writeRef())) || !SpirvBlob || SpirvBlob->getBufferSize() == 0)
+            {
+                return false;
+            }
+
+            const uint8* Bytes = static_cast<const uint8*>(SpirvBlob->getBufferPointer());
+            Out.SpirvBytes.assign(Bytes, Bytes + SpirvBlob->getBufferSize());
+            Out.bSuccess = true;
+            return true;
+        }
+#endif
     };
 }
 
@@ -1042,15 +1246,22 @@ bool FShaderCompilerManager::ReflectSpirv(TSpan<const uint8> SpirvBytes, FShader
                 B.Binding = Reflect.get_decoration(Res.id, spv::DecorationBinding);
                 B.Name = Res.name;
                 B.TypeName = TypeLabel;
+                if (B.Set < 32u)
+                {
+                    OutReflection.DescriptorSetMask |= (1u << B.Set);
+                }
                 OutReflection.Bindings.push_back(std::move(B));
             }
         };
 
+        OutReflection.DescriptorSetMask = 0u;
         Collect(Resources.separate_images, "Texture");
         Collect(Resources.separate_samplers, "Sampler");
+        Collect(Resources.sampled_images, "CombinedImageSampler");
         Collect(Resources.storage_images, "RWTexture");
         Collect(Resources.storage_buffers, "StorageBuffer");
         Collect(Resources.uniform_buffers, "UniformBuffer");
+        Collect(Resources.acceleration_structures, "AccelerationStructure");
 
         if (!Resources.push_constant_buffers.empty())
         {
@@ -1065,6 +1276,26 @@ bool FShaderCompilerManager::ReflectSpirv(TSpan<const uint8> SpirvBytes, FShader
         UNICORN_LOG(LogShader, Warning, "SPIRV-Cross 反射异常: %s", Ex.what());
         return false;
     }
+}
+
+bool FShaderCompilerManager::ValidatePushConstantSizeBytes(
+    const FShaderReflectionData& Refl,
+    uint32 CppStructBytes,
+    FStringView DebugName)
+{
+    if (Refl.PushConstantSizeBytes == 0u)
+    {
+        return true;
+    }
+    if (CppStructBytes != Refl.PushConstantSizeBytes)
+    {
+        UNICORN_LOG(LogShader, Warning,
+            "PushConstant 尺寸校验不一致 [%.*s]: C++=%uB, SPIR-V=%uB",
+            static_cast<int>(DebugName.size()), DebugName.data(),
+            CppStructBytes, Refl.PushConstantSizeBytes);
+        return false;
+    }
+    return true;
 }
 
 FString FShaderCompilerManager::ComputePrecompiledSpirvFilename(const FShaderCompileRequest& Request)

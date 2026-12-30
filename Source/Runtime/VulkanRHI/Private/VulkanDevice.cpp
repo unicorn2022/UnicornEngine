@@ -1097,6 +1097,17 @@ void FVulkanDynamicRHI::Shutdown()
     if (UploadCommandPool) vkDestroyCommandPool(Device, UploadCommandPool, nullptr);
     if (TimelineSemaphore) vkDestroySemaphore(Device, TimelineSemaphore, nullptr);
     SavePipelineCache();
+    {
+        std::lock_guard Lock(PipelineLayoutCacheMutex);
+        for (const auto& [Key, Layout] : PipelineLayoutCache)
+        {
+            if (Layout != VK_NULL_HANDLE)
+            {
+                vkDestroyPipelineLayout(Device, Layout, nullptr);
+            }
+        }
+        PipelineLayoutCache.clear();
+    }
     if (SharedPipelineLayout) vkDestroyPipelineLayout(Device, SharedPipelineLayout, nullptr);
     if (ASDescriptorPool) vkDestroyDescriptorPool(Device, ASDescriptorPool, nullptr);
     if (ASSetLayout) vkDestroyDescriptorSetLayout(Device, ASSetLayout, nullptr);

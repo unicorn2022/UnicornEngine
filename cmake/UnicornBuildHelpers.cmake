@@ -66,10 +66,17 @@ function(unicorn_setup_vulkan_sdk)
     # DXC (DirectX Shader Compiler) target
     add_library(Unicorn_DXC SHARED IMPORTED GLOBAL)
     add_library(Unicorn::DXC ALIAS Unicorn_DXC)
+    set(_UNICORN_DXC_INC "${UNICORN_VULKAN_SDK}/Include/dxc")
+    set(_UNICORN_DXC_DEFS "UNICORN_VULKAN_SDK_DIR=\"${UNICORN_VULKAN_SDK}\"")
+    if(EXISTS "${UNICORN_VULKAN_SDK}/Include/slang/slang.h")
+        list(APPEND _UNICORN_DXC_INC "${UNICORN_VULKAN_SDK}/Include/slang")
+        list(APPEND _UNICORN_DXC_DEFS "UNICORN_HAS_SLANG_HEADER=1")
+    endif()
     set_target_properties(Unicorn_DXC PROPERTIES
         IMPORTED_IMPLIB "${UNICORN_VULKAN_SDK}/Lib/dxcompiler.lib"
         IMPORTED_LOCATION "${UNICORN_VULKAN_SDK}/Bin/dxcompiler.dll"
-        INTERFACE_INCLUDE_DIRECTORIES "${UNICORN_VULKAN_SDK}/Include/dxc"
+        INTERFACE_INCLUDE_DIRECTORIES "${_UNICORN_DXC_INC}"
+        INTERFACE_COMPILE_DEFINITIONS "${_UNICORN_DXC_DEFS}"
     )
 
     # SPIRV-Cross reflection target
@@ -148,9 +155,28 @@ function(unicorn_setup_vulkan_sdk)
         target_link_libraries(Unicorn_SDL2 INTERFACE ${SDL2_LIBRARIES})
     endif()
 
-    # DXC on Linux is invoked cleanly via CLI (virtual-include expansion avoids COM ABI mismatch)
+    # DXC / Slang on Linux: probe headers for in-process dlopen API, with honest CLI fallback
     add_library(Unicorn_DXC INTERFACE)
     add_library(Unicorn::DXC ALIAS Unicorn_DXC)
+    target_link_libraries(Unicorn_DXC INTERFACE ${CMAKE_DL_LIBS})
+    find_path(UNICORN_DXC_INCLUDE_DIR
+        NAMES dxcapi.h dxc/dxcapi.h
+        HINTS ${_VK_SEARCH_ROOTS}
+        PATH_SUFFIXES include include/dxc
+    )
+    if(UNICORN_DXC_INCLUDE_DIR)
+        target_include_directories(Unicorn_DXC INTERFACE "${UNICORN_DXC_INCLUDE_DIR}")
+        target_compile_definitions(Unicorn_DXC INTERFACE UNICORN_HAS_LIBDXC=1)
+    endif()
+    find_path(UNICORN_SLANG_INCLUDE_DIR
+        NAMES slang.h slang/slang.h
+        HINTS ${_VK_SEARCH_ROOTS}
+        PATH_SUFFIXES include include/slang
+    )
+    if(UNICORN_SLANG_INCLUDE_DIR)
+        target_include_directories(Unicorn_DXC INTERFACE "${UNICORN_SLANG_INCLUDE_DIR}")
+        target_compile_definitions(Unicorn_DXC INTERFACE UNICORN_HAS_SLANG_HEADER=1)
+    endif()
 
     # SPIRV-Cross reflection target
     find_path(UNICORN_SPIRV_CROSS_INCLUDE_DIR

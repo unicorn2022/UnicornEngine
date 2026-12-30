@@ -1,4 +1,5 @@
 #include "VulkanInternal.h"
+#include <spirv_cross/spirv_reflect.hpp>
 
 // ============================================================================
 // Resource Destructors
@@ -909,6 +910,56 @@ FRHIShaderRef FVulkanDynamicRHI::CreateShader(EShaderFrequency Frequency, TSpan<
         UNICORN_LOG(LogVulkanRHI, Error, "vkCreateShaderModule 失败: %s", Out->DebugName.c_str());
         return nullptr;
     }
+
+    // M40-2 (SHADER-03): Reflect descriptor sets & push constant byte size via SPIRV-Cross
+    // to build compact cached VkPipelineLayout instances instead of forcing 128B ALL-stage layouts.
+    if (SpirvBytes.size() >= 4 && (SpirvBytes.size() % 4) == 0)
+    {
+        try
+        {
+            const uint32* Words = reinterpret_cast<const uint32*>(SpirvBytes.data());
+            spirv_cross::CompilerReflection Reflect(Words, SpirvBytes.size() / 4);
+            const auto Resources = Reflect.get_shader_resources();
+
+            uint32 SetMask = 0u;
+            auto AccumSets = [&](const auto& List) {
+                for (const auto& Res : List)
+                {
+                    const uint32 SetIdx = Reflect.get_decoration(Res.id, spv::DecorationDescriptorSet);
+                    if (SetIdx < 32u)
+                    {
+                        SetMask |= (1u << SetIdx);
+                    }
+                }
+            };
+            AccumSets(Resources.separate_images);
+            AccumSets(Resources.separate_samplers);
+            AccumSets(Resources.sampled_images);
+            AccumSets(Resources.storage_images);
+            AccumSets(Resources.storage_buffers);
+            AccumSets(Resources.uniform_buffers);
+            AccumSets(Resources.acceleration_structures);
+            // Ensure Set 0 remains compatible with global Bindless descriptor binding
+            Out->ReflectedDescriptorSetMask = SetMask | 1u;
+
+            if (!Resources.push_constant_buffers.empty())
+            {
+                const auto& PC = Resources.push_constant_buffers[0];
+                const auto& Type = Reflect.get_type(PC.base_type_id);
+                const uint32 RawBytes = static_cast<uint32>(Reflect.get_declared_struct_size(Type));
+                const uint32 AlignedBytes = (RawBytes + 3u) & ~3u;
+                Out->ReflectedPushConstantBytes = std::min(AlignedBytes, GMaxPushConstantSize);
+            }
+        }
+        catch (const std::exception& Ex)
+        {
+            UNICORN_LOG(LogVulkanRHI, Warning, "CreateShader SPIRV-Cross 反射失败 [%s]: %s，回退至保守布局",
+                Out->DebugName.c_str(), Ex.what());
+            Out->ReflectedDescriptorSetMask = Capabilities.bRayQuery ? 0x3u : 0x1u;
+            Out->ReflectedPushConstantBytes = GMaxPushConstantSize;
+        }
+    }
+
     SetObjectDebugName(reinterpret_cast<uint64>(Out->Module), VK_OBJECT_TYPE_SHADER_MODULE, Out->DebugName);
     return Out;
 }

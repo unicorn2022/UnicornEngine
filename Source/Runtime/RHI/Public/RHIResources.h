@@ -39,6 +39,14 @@ class FRHIShader : public IRHIResource
 public:
     virtual EShaderFrequency GetFrequency() const = 0;
     virtual const FString& GetEntryPoint() const = 0;
+    virtual uint32 GetReflectedPushConstantSize() const { return 0; }
+    virtual uint32 GetReflectedDescriptorSetMask() const { return 1u; }
+};
+
+struct FRHISpecializationConstant
+{
+    uint32 ConstantId = 0;
+    uint32 Value = 0;
 };
 
 struct FRHIGraphicsPipelineDesc
@@ -59,6 +67,7 @@ struct FRHIGraphicsPipelineDesc
     bool bAlphaBlend = false;
     ECompareOp DepthCompareOp = ECompareOp::GreaterOrEqual; // Reversed-Z default
     FString DebugName;
+    TArray<FRHISpecializationConstant> SpecializationConstants;
 };
 
 class FRHIGraphicsPipelineState : public IRHIResource

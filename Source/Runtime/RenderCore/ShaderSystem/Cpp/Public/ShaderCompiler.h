@@ -28,6 +28,7 @@ struct FShaderReflectionBinding
 struct FShaderReflectionData
 {
     uint32 PushConstantSizeBytes = 0;
+    uint32 DescriptorSetMask = 0;
     TArray<FShaderReflectionBinding> Bindings;
     uint32 ThreadGroupSizeX = 0;
     uint32 ThreadGroupSizeY = 0;
@@ -125,6 +126,13 @@ public:
 
     FShaderCompileOutput CompileShader(const FShaderCompileRequest& Request);
     FShaderCompileOutput CompilePermutation(const FShaderCompileRequest& BaseRequest, const FShaderPermutationKey& Key);
+
+    static bool ValidatePushConstantSizeBytes(const FShaderReflectionData& Refl, uint32 CppStructBytes, FStringView DebugName = "");
+    template<typename T>
+    static bool ValidatePushConstantSize(const FShaderReflectionData& Refl, FStringView DebugName = "")
+    {
+        return ValidatePushConstantSizeBytes(Refl, static_cast<uint32>(sizeof(T)), DebugName);
+    }
 
     // M18 Offline Precompiled SPIR-V export/lookup for standalone packaged builds
     static FString ComputePrecompiledSpirvFilename(const FShaderCompileRequest& Request);

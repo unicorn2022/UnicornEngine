@@ -24,7 +24,10 @@ public:
     FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) override;
     FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) override;
     FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) override;
-    FRHIComputePipelineStateRef CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName) override;
+    FRHIComputePipelineStateRef CreateComputePipelineState(
+        const FRHIShaderRef& ComputeShader,
+        FStringView DebugName,
+        TSpan<const FRHISpecializationConstant> SpecializationConstants = {}) override;
 
     void BeginFrame_RHI(uint64 FrameNumber) override;
     void SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool bPresent = true) override;

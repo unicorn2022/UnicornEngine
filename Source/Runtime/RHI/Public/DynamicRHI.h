@@ -30,7 +30,10 @@ public:
     virtual FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) = 0;
     virtual FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) = 0;
     virtual FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) = 0;
-    virtual FRHIComputePipelineStateRef CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName) = 0;
+    virtual FRHIComputePipelineStateRef CreateComputePipelineState(
+        const FRHIShaderRef& ComputeShader,
+        FStringView DebugName,
+        TSpan<const FRHISpecializationConstant> SpecializationConstants = {}) = 0;
 
     // Optional hardware ray tracing acceleration structures (VK_KHR_acceleration_structure + VK_KHR_ray_query)
     virtual FRHIAccelerationStructureRef BuildBottomLevelAS(const FRHIBLASGeometryDesc& /*Geom*/, FStringView /*DebugName*/) { return nullptr; }

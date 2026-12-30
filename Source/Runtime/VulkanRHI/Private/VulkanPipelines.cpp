@@ -37,6 +37,67 @@ FVulkanComputePipelineState::~FVulkanComputePipelineState()
     }
 }
 
+VkPipelineLayout FVulkanDynamicRHI::GetOrCreateCompactPipelineLayout(
+    uint32 DescriptorSetMask,
+    VkShaderStageFlags PushStageFlags,
+    uint32 PushConstantBytes)
+{
+    const bool bNeedsASSet = Capabilities.bRayQuery && ((DescriptorSetMask & (1u << 1)) != 0u) && (ASSetLayout != VK_NULL_HANDLE);
+    const uint32 NormSetMask = bNeedsASSet ? 0x3u : 0x1u;
+    const uint32 NormPushBytes = (PushConstantBytes > 0u && PushStageFlags != 0u)
+        ? std::min((PushConstantBytes + 3u) & ~3u, GMaxPushConstantSize)
+        : 0u;
+    const VkShaderStageFlags NormPushStages = (NormPushBytes > 0u) ? PushStageFlags : 0u;
+
+    const FPipelineLayoutKey Key{ NormSetMask, static_cast<uint32>(NormPushStages), NormPushBytes };
+    {
+        std::lock_guard Lock(PipelineLayoutCacheMutex);
+        auto It = PipelineLayoutCache.find(Key);
+        if (It != PipelineLayoutCache.end())
+        {
+            return It->second;
+        }
+    }
+
+    VkDescriptorSetLayout SetLayouts[2]{ BindlessSetLayout, ASSetLayout };
+    const uint32 SetLayoutCount = bNeedsASSet ? 2u : 1u;
+
+    VkPushConstantRange PushRange{};
+    PushRange.stageFlags = NormPushStages;
+    PushRange.offset = 0;
+    PushRange.size = NormPushBytes;
+
+    VkPipelineLayoutCreateInfo PLInfo{};
+    PLInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    PLInfo.setLayoutCount = SetLayoutCount;
+    PLInfo.pSetLayouts = SetLayouts;
+    PLInfo.pushConstantRangeCount = (NormPushBytes > 0u) ? 1u : 0u;
+    PLInfo.pPushConstantRanges = (NormPushBytes > 0u) ? &PushRange : nullptr;
+
+    VkPipelineLayout NewLayout = VK_NULL_HANDLE;
+    if (vkCreatePipelineLayout(Device, &PLInfo, nullptr, &NewLayout) != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogVulkanRHI, Warning, "创建紧凑 VkPipelineLayout 失败 (Sets=0x%x, Stages=0x%x, PC=%uB)，回退至 SharedPipelineLayout",
+            NormSetMask, static_cast<uint32>(NormPushStages), NormPushBytes);
+        return SharedPipelineLayout;
+    }
+
+    std::lock_guard Lock(PipelineLayoutCacheMutex);
+    auto [It, bInserted] = PipelineLayoutCache.emplace(Key, NewLayout);
+    if (!bInserted)
+    {
+        vkDestroyPipelineLayout(Device, NewLayout, nullptr);
+        return It->second;
+    }
+    return NewLayout;
+}
+
+uint32 FVulkanDynamicRHI::GetCachedPipelineLayoutCount() const
+{
+    std::lock_guard Lock(PipelineLayoutCacheMutex);
+    return static_cast<uint32>(PipelineLayoutCache.size());
+}
+
 FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc)
 {
     const bool bMeshPipeline = (Desc.MeshShader != nullptr);
@@ -45,6 +106,44 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
     auto MeshSh = std::static_pointer_cast<FVulkanShader>(Desc.MeshShader);
     auto PS = std::static_pointer_cast<FVulkanShader>(Desc.PixelShader);
     check((bMeshPipeline ? (MeshSh != nullptr) : (VS != nullptr)) && (PS != nullptr || Desc.ColorAttachmentFormats.empty()));
+
+    // Build optional VkSpecializationInfo from Desc.SpecializationConstants
+    TArray<VkSpecializationMapEntry> SpecEntries;
+    TArray<uint32> SpecData;
+    VkSpecializationInfo SpecInfo{};
+    const VkSpecializationInfo* SpecInfoPtr = nullptr;
+    if (!Desc.SpecializationConstants.empty())
+    {
+        SpecEntries.reserve(Desc.SpecializationConstants.size());
+        SpecData.reserve(Desc.SpecializationConstants.size());
+        for (size_t i = 0; i < Desc.SpecializationConstants.size(); ++i)
+        {
+            VkSpecializationMapEntry E{};
+            E.constantID = Desc.SpecializationConstants[i].ConstantId;
+            E.offset = static_cast<uint32>(i * sizeof(uint32));
+            E.size = sizeof(uint32);
+            SpecEntries.push_back(E);
+            SpecData.push_back(Desc.SpecializationConstants[i].Value);
+        }
+        SpecInfo.mapEntryCount = static_cast<uint32>(SpecEntries.size());
+        SpecInfo.pMapEntries = SpecEntries.data();
+        SpecInfo.dataSize = SpecData.size() * sizeof(uint32);
+        SpecInfo.pData = SpecData.data();
+        SpecInfoPtr = &SpecInfo;
+    }
+
+    uint32 AggSetMask = 1u;
+    VkShaderStageFlags PushStageFlags = 0;
+    uint32 MaxPushBytes = 0;
+    auto AccumStage = [&](const std::shared_ptr<FVulkanShader>& Sh, VkShaderStageFlagBits StageBit) {
+        if (!Sh) return;
+        AggSetMask |= Sh->ReflectedDescriptorSetMask;
+        if (Sh->ReflectedPushConstantBytes > 0)
+        {
+            PushStageFlags |= StageBit;
+            MaxPushBytes = std::max(MaxPushBytes, Sh->ReflectedPushConstantBytes);
+        }
+    };
 
     VkPipelineShaderStageCreateInfo Stages[3]{};
     uint32 StageCount = 0;
@@ -56,12 +155,16 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
             Stages[StageCount].stage = VK_SHADER_STAGE_TASK_BIT_EXT;
             Stages[StageCount].module = TaskSh->Module;
             Stages[StageCount].pName = TaskSh->EntryPoint.c_str();
+            Stages[StageCount].pSpecializationInfo = SpecInfoPtr;
+            AccumStage(TaskSh, VK_SHADER_STAGE_TASK_BIT_EXT);
             ++StageCount;
         }
         Stages[StageCount].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         Stages[StageCount].stage = VK_SHADER_STAGE_MESH_BIT_EXT;
         Stages[StageCount].module = MeshSh->Module;
         Stages[StageCount].pName = MeshSh->EntryPoint.c_str();
+        Stages[StageCount].pSpecializationInfo = SpecInfoPtr;
+        AccumStage(MeshSh, VK_SHADER_STAGE_MESH_BIT_EXT);
         ++StageCount;
     }
     else
@@ -70,6 +173,8 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
         Stages[StageCount].stage = VK_SHADER_STAGE_VERTEX_BIT;
         Stages[StageCount].module = VS->Module;
         Stages[StageCount].pName = VS->EntryPoint.c_str();
+        Stages[StageCount].pSpecializationInfo = SpecInfoPtr;
+        AccumStage(VS, VK_SHADER_STAGE_VERTEX_BIT);
         ++StageCount;
     }
 
@@ -79,6 +184,8 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
         Stages[StageCount].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
         Stages[StageCount].module = PS->Module;
         Stages[StageCount].pName = PS->EntryPoint.c_str();
+        Stages[StageCount].pSpecializationInfo = SpecInfoPtr;
+        AccumStage(PS, VK_SHADER_STAGE_FRAGMENT_BIT);
         ++StageCount;
     }
 
@@ -188,6 +295,8 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
     RenderingInfo.depthAttachmentFormat = (Desc.DepthAttachmentFormat != EPixelFormat::Unknown)
         ? ToVkFormat(Desc.DepthAttachmentFormat) : VK_FORMAT_UNDEFINED;
 
+    VkPipelineLayout CompactLayout = GetOrCreateCompactPipelineLayout(AggSetMask, PushStageFlags, MaxPushBytes);
+
     VkGraphicsPipelineCreateInfo PipeInfo{};
     PipeInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     PipeInfo.pNext = &RenderingInfo;
@@ -201,10 +310,13 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
     PipeInfo.pDepthStencilState = &DS;
     PipeInfo.pColorBlendState = &CB;
     PipeInfo.pDynamicState = &Dyn;
-    PipeInfo.layout = SharedPipelineLayout;
+    PipeInfo.layout = CompactLayout;
 
     auto Out = std::make_shared<FVulkanGraphicsPipelineState>();
     Out->Device = Device;
+    Out->PipelineLayout = CompactLayout;
+    Out->PushConstantStageFlags = (MaxPushBytes > 0u) ? PushStageFlags : 0u;
+    Out->PushConstantSizeBytes = (PushStageFlags != 0u) ? MaxPushBytes : 0u;
     Out->Desc = Desc;
     if (vkCreateGraphicsPipelines(Device, PipelineCache, 1, &PipeInfo, nullptr, &Out->Pipeline) != VK_SUCCESS)
     {
@@ -215,24 +327,59 @@ FRHIGraphicsPipelineStateRef FVulkanDynamicRHI::CreateGraphicsPipelineState(cons
     return Out;
 }
 
-FRHIComputePipelineStateRef FVulkanDynamicRHI::CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName)
+FRHIComputePipelineStateRef FVulkanDynamicRHI::CreateComputePipelineState(
+    const FRHIShaderRef& ComputeShader,
+    FStringView DebugName,
+    TSpan<const FRHISpecializationConstant> SpecializationConstants)
 {
     auto CS = std::static_pointer_cast<FVulkanShader>(ComputeShader);
     check(CS);
+
+    TArray<VkSpecializationMapEntry> SpecEntries;
+    TArray<uint32> SpecData;
+    VkSpecializationInfo SpecInfo{};
+    const VkSpecializationInfo* SpecInfoPtr = nullptr;
+    if (!SpecializationConstants.empty())
+    {
+        SpecEntries.reserve(SpecializationConstants.size());
+        SpecData.reserve(SpecializationConstants.size());
+        for (size_t i = 0; i < SpecializationConstants.size(); ++i)
+        {
+            VkSpecializationMapEntry E{};
+            E.constantID = SpecializationConstants[i].ConstantId;
+            E.offset = static_cast<uint32>(i * sizeof(uint32));
+            E.size = sizeof(uint32);
+            SpecEntries.push_back(E);
+            SpecData.push_back(SpecializationConstants[i].Value);
+        }
+        SpecInfo.mapEntryCount = static_cast<uint32>(SpecEntries.size());
+        SpecInfo.pMapEntries = SpecEntries.data();
+        SpecInfo.dataSize = SpecData.size() * sizeof(uint32);
+        SpecInfo.pData = SpecData.data();
+        SpecInfoPtr = &SpecInfo;
+    }
+
+    const VkShaderStageFlags PushStageFlags = (CS->ReflectedPushConstantBytes > 0u) ? VK_SHADER_STAGE_COMPUTE_BIT : 0u;
+    VkPipelineLayout CompactLayout = GetOrCreateCompactPipelineLayout(
+        CS->ReflectedDescriptorSetMask, PushStageFlags, CS->ReflectedPushConstantBytes);
 
     VkPipelineShaderStageCreateInfo Stage{};
     Stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     Stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     Stage.module = CS->Module;
     Stage.pName = CS->EntryPoint.c_str();
+    Stage.pSpecializationInfo = SpecInfoPtr;
 
     VkComputePipelineCreateInfo PipeInfo{};
     PipeInfo.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
     PipeInfo.stage = Stage;
-    PipeInfo.layout = SharedPipelineLayout;
+    PipeInfo.layout = CompactLayout;
 
     auto Out = std::make_shared<FVulkanComputePipelineState>();
     Out->Device = Device;
+    Out->PipelineLayout = CompactLayout;
+    Out->PushConstantStageFlags = PushStageFlags;
+    Out->PushConstantSizeBytes = CS->ReflectedPushConstantBytes;
     Out->ComputeShader = ComputeShader;
     Out->DebugName = FString(DebugName);
     if (vkCreateComputePipelines(Device, PipelineCache, 1, &PipeInfo, nullptr, &Out->Pipeline) != VK_SUCCESS)

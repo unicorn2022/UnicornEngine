@@ -554,6 +554,35 @@ int main()
         UNICORN_LOG(LogRDG, Display, "[PASS] M40-1 有向边拓扑排序、环路检测与 v1->v2 .ugraph 自动迁移测试 (Edges=%zu)", MigratedEdgeCount);
     }
 
+    // 14. Test M40-2 (SHADER-03): SPIR-V reflection DescriptorSetMask & PushConstantSize validation
+    {
+        auto& Compiler = FShaderCompilerManager::Get();
+        Compiler.InitializeDefaultMappings();
+        FShaderCompileRequest Req;
+        Req.VirtualPath = "/Features/PostProcess/Bloom.usf";
+        Req.EntryPoint = "BloomExtractCS";
+        Req.Frequency = EShaderFrequency::Compute;
+        const FShaderCompileOutput Out = Compiler.CompileShader(Req);
+        check(Out.bSuccess && !Out.SpirvBytes.empty());
+        check(Out.Reflection.PushConstantSizeBytes > 0u);
+        check((Out.Reflection.DescriptorSetMask & 1u) != 0u);
+        check(FShaderCompilerManager::ValidatePushConstantSizeBytes(Out.Reflection, Out.Reflection.PushConstantSizeBytes, "BloomExtractCS"));
+        check(!FShaderCompilerManager::ValidatePushConstantSizeBytes(Out.Reflection, Out.Reflection.PushConstantSizeBytes + 16u, "BloomExtractCS_Mismatch"));
+
+        // Exercise Slang in-process API path (zero temp files when slang.dll/libslang.so is available)
+        FShaderCompileRequest SlangReq;
+        SlangReq.VirtualPath = "/Features/PostProcess/ToneMappingACES.slang";
+        SlangReq.EntryPoint = "MainPS";
+        SlangReq.Frequency = EShaderFrequency::Pixel;
+        const FShaderCompileOutput SlangOut = Compiler.CompileShader(SlangReq);
+        check(SlangOut.bSuccess && !SlangOut.SpirvBytes.empty());
+        check((SlangOut.Reflection.DescriptorSetMask & 1u) != 0u);
+        UNICORN_LOG(LogRDG, Display,
+            "[PASS] M40-2 SPIR-V 反射 DescriptorSetMask/PushConstant 校验与 Slang 编译测试 (BloomPC=%uB Sets=0x%x, SlangPC=%uB Sets=0x%x)",
+            Out.Reflection.PushConstantSizeBytes, Out.Reflection.DescriptorSetMask,
+            SlangOut.Reflection.PushConstantSizeBytes, SlangOut.Reflection.DescriptorSetMask);
+    }
+
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");
     return 0;
 }

@@ -602,7 +602,10 @@ FRHIGraphicsPipelineStateRef FWebGPUDynamicRHI::CreateGraphicsPipelineState(cons
     return std::make_shared<FWebGPUGraphicsPSO>(Desc);
 }
 
-FRHIComputePipelineStateRef FWebGPUDynamicRHI::CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName)
+FRHIComputePipelineStateRef FWebGPUDynamicRHI::CreateComputePipelineState(
+    const FRHIShaderRef& ComputeShader,
+    FStringView DebugName,
+    TSpan<const FRHISpecializationConstant> /*SpecializationConstants*/)
 {
     return std::make_shared<FWebGPUComputePSO>(ComputeShader, DebugName);
 }

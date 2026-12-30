@@ -529,6 +529,28 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
 
 void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHICommandPacket& Packet, FFrameSync& Sync, uint32 AcquiredImageIndex)
 {
+    VkPipelineLayout BoundPipelineLayout = SharedPipelineLayout;
+    VkPipelineLayout BoundGfxDescLayout = SharedPipelineLayout;
+    VkPipelineLayout BoundCmpDescLayout = SharedPipelineLayout;
+    VkShaderStageFlags BoundPushStageFlags = VK_SHADER_STAGE_ALL;
+    uint32 BoundPushConstantBytes = GMaxPushConstantSize;
+    static std::atomic<bool> bWarnedPushConstantClamp{ false };
+    const uint32 AsSlotIdx = static_cast<uint32>(&Sync - &FrameSyncs[0]);
+
+    auto RebindSetsIfNeeded = [&](VkPipelineBindPoint BindPoint, VkPipelineLayout TargetLayout, bool bNeedsSet1, VkPipelineLayout& TrackedLayout)
+    {
+        if (TrackedLayout == TargetLayout)
+        {
+            return;
+        }
+        vkCmdBindDescriptorSets(Cmd, BindPoint, TargetLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+        if (bNeedsSet1 && Capabilities.bRayQuery && AsSlotIdx < GMaxFramesInFlight && PerFrameASDescriptorSets[AsSlotIdx] != VK_NULL_HANDLE)
+        {
+            vkCmdBindDescriptorSets(Cmd, BindPoint, TargetLayout, 1, 1, &PerFrameASDescriptorSets[AsSlotIdx], 0, nullptr);
+        }
+        TrackedLayout = TargetLayout;
+    };
+
     Packet.ForEachCommand([&](ERHICommandType Type, const void* Payload)
     {
         switch (Type)
@@ -775,6 +797,15 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             const auto& C = *static_cast<const FRHICmdGraphicsPipeline*>(Payload);
             auto* PSO = static_cast<FVulkanGraphicsPipelineState*>(C.Pipeline);
             vkCmdBindPipeline(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, PSO->Pipeline);
+            BoundPipelineLayout = (PSO->PipelineLayout != VK_NULL_HANDLE) ? PSO->PipelineLayout : SharedPipelineLayout;
+            BoundPushStageFlags = PSO->PushConstantStageFlags;
+            BoundPushConstantBytes = PSO->PushConstantSizeBytes;
+            const bool bNeedsSet1 = (BoundPipelineLayout == SharedPipelineLayout) ||
+                ((PSO->Desc.VertexShader && (PSO->Desc.VertexShader->GetReflectedDescriptorSetMask() & 2u)) ||
+                 (PSO->Desc.MeshShader && (PSO->Desc.MeshShader->GetReflectedDescriptorSetMask() & 2u)) ||
+                 (PSO->Desc.TaskShader && (PSO->Desc.TaskShader->GetReflectedDescriptorSetMask() & 2u)) ||
+                 (PSO->Desc.PixelShader && (PSO->Desc.PixelShader->GetReflectedDescriptorSetMask() & 2u)));
+            RebindSetsIfNeeded(VK_PIPELINE_BIND_POINT_GRAPHICS, BoundPipelineLayout, bNeedsSet1, BoundGfxDescLayout);
             break;
         }
         case ERHICommandType::SetComputePipeline:
@@ -782,12 +813,33 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             const auto& C = *static_cast<const FRHICmdComputePipeline*>(Payload);
             auto* PSO = static_cast<FVulkanComputePipelineState*>(C.Pipeline);
             vkCmdBindPipeline(Cmd, VK_PIPELINE_BIND_POINT_COMPUTE, PSO->Pipeline);
+            BoundPipelineLayout = (PSO->PipelineLayout != VK_NULL_HANDLE) ? PSO->PipelineLayout : SharedPipelineLayout;
+            BoundPushStageFlags = PSO->PushConstantStageFlags;
+            BoundPushConstantBytes = PSO->PushConstantSizeBytes;
+            const bool bNeedsSet1 = (BoundPipelineLayout == SharedPipelineLayout) ||
+                (PSO->ComputeShader && (PSO->ComputeShader->GetReflectedDescriptorSetMask() & 2u));
+            RebindSetsIfNeeded(VK_PIPELINE_BIND_POINT_COMPUTE, BoundPipelineLayout, bNeedsSet1, BoundCmpDescLayout);
             break;
         }
         case ERHICommandType::SetPushConstants:
         {
             const auto* C = static_cast<const FRHICmdPushConstants*>(Payload);
-            vkCmdPushConstants(Cmd, SharedPipelineLayout, VK_SHADER_STAGE_ALL, 0, C->SizeBytes, C + 1);
+            if (BoundPushConstantBytes == 0u || BoundPushStageFlags == 0u)
+            {
+                break;
+            }
+            if (C->SizeBytes > BoundPushConstantBytes)
+            {
+                bool Expected = false;
+                if (bWarnedPushConstantClamp.compare_exchange_strong(Expected, true))
+                {
+                    UNICORN_LOG(LogVulkanRHI, Warning,
+                        "PushConstant 尺寸 mismatch: 提交 %uB > SPIR-V 反射 %uB，已按反射上限截断",
+                        C->SizeBytes, BoundPushConstantBytes);
+                }
+            }
+            const uint32 PushBytes = std::min(C->SizeBytes, BoundPushConstantBytes);
+            vkCmdPushConstants(Cmd, BoundPipelineLayout, BoundPushStageFlags, 0, PushBytes, C + 1);
             break;
         }
         case ERHICommandType::BindVertexBuffer:
