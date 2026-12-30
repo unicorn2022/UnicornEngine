@@ -32,7 +32,8 @@ namespace
         uint32 VertsPerChar;
         uint32 InstanceCount;
         uint32 MaxBonesPerInstance;
-        uint32 Pad[2];
+        uint32 MorphDataBufIdx;
+        uint32 MorphWeightBufIdx;
     };
 
     struct FSkeletalDrawPC
@@ -397,6 +398,53 @@ FSkeletalSkinningPass::FAssetRestCache* FSkeletalSkinningPass::GetOrCreateRestCa
     }
     BuildRTMaterials(Rest, ComputeTexSig());
 
+    // M30-4: Pack sparse GPU MorphTarget table ([Offset, Count] per vertex + FMorphDeltaGPU array)
+    if (Skel.HasMorphTargets())
+    {
+        Rest.MorphTargetCount = static_cast<uint32>(Skel.MorphTargets.size());
+        TArray<TArray<FMorphDeltaGPU>> PerVert(Rest.VertexCount);
+        for (uint32 t = 0; t < Rest.MorphTargetCount; ++t)
+        {
+            for (const auto& D : Skel.MorphTargets[t].SparseDeltas)
+            {
+                if (D.VertexIndex >= Rest.VertexCount) continue;
+                FMorphDeltaGPU GD{};
+                GD.TargetIndex = t;
+                GD.PosDelta[0] = D.PosDelta[0]; GD.PosDelta[1] = D.PosDelta[1]; GD.PosDelta[2] = D.PosDelta[2];
+                GD.NormDelta[0] = D.NormalDelta[0]; GD.NormDelta[1] = D.NormalDelta[1]; GD.NormDelta[2] = D.NormalDelta[2];
+                PerVert[D.VertexIndex].push_back(GD);
+            }
+        }
+        TArray<uint32> RangeTable(static_cast<size_t>(Rest.VertexCount) * 2u, 0u);
+        TArray<FMorphDeltaGPU> FlatDeltas;
+        for (uint32 v = 0; v < Rest.VertexCount; ++v)
+        {
+            RangeTable[static_cast<size_t>(v) * 2u]      = static_cast<uint32>(FlatDeltas.size());
+            RangeTable[static_cast<size_t>(v) * 2u + 1u] = static_cast<uint32>(PerVert[v].size());
+            FlatDeltas.insert(FlatDeltas.end(), PerVert[v].begin(), PerVert[v].end());
+        }
+        const uint64 RangeBytes = RangeTable.size() * sizeof(uint32);
+        const uint64 DeltaBytes = FlatDeltas.size() * sizeof(FMorphDeltaGPU);
+        const uint64 TotalMorphBytes = std::max<uint64>(16ull, RangeBytes + DeltaBytes);
+        Rest.MorphDataBuffer = RHI.CreateBuffer({
+            TotalMorphBytes, 4u,
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
+            Mesh->Name + "_SkelMorphData"
+        }, nullptr);
+        if (Rest.MorphDataBuffer && (RangeBytes + DeltaBytes) > 0)
+        {
+            FPendingRestUpload Up;
+            Up.DstBuffer = Rest.MorphDataBuffer;
+            Up.Bytes.resize(static_cast<size_t>(RangeBytes + DeltaBytes));
+            std::memcpy(Up.Bytes.data(), RangeTable.data(), static_cast<size_t>(RangeBytes));
+            if (DeltaBytes > 0)
+            {
+                std::memcpy(Up.Bytes.data() + RangeBytes, FlatDeltas.data(), static_cast<size_t>(DeltaBytes));
+            }
+            PendingRestUploads.push_back(std::move(Up));
+        }
+    }
+
     auto [InsIt, bOk] = AssetRestCaches.emplace(Mesh, std::move(Rest));
     return bOk ? &InsIt->second : nullptr;
 }
@@ -431,6 +479,14 @@ FSkeletalSkinningPass::FInstanceSkinState* FSkeletalSkinningPass::GetOrCreateIns
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             Mesh->Name + "_Inst" + Tag + "_Bones_" + std::to_string(i)
         });
+        if (Rest.MorphTargetCount > 0u)
+        {
+            State.MorphWeightBuffers[i] = RHI.CreateBuffer({
+                static_cast<uint64>(std::max<uint32>(4u, Rest.MorphTargetCount)) * sizeof(float), sizeof(float),
+                EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
+                Mesh->Name + "_Inst" + Tag + "_MorphW_" + std::to_string(i)
+            });
+        }
     }
     if (!State.SkinnedVertexBuffers[0] || !State.SkinnedVertexBuffers[1])
     {
@@ -511,6 +567,13 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         FRHIBufferRef ActiveBoneBuf = State->BoneBuffers[Slot];
         FRHIBufferRef RestVB = Rest->RestVertexBuffer;
         FRHIBufferRef OutVB = State->SkinnedVertexBuffers[CurrBufIdx];
+        FRHIBufferRef MorphDataBuf = Rest->MorphDataBuffer;
+        FRHIBufferRef ActiveMorphWeightBuf = State->MorphWeightBuffers[Slot];
+        TArray<float> MorphWeights;
+        if (Rest->MorphTargetCount > 0u && MorphDataBuf && ActiveMorphWeightBuf)
+        {
+            Sk.Mesh->RenderData.Skeleton.EvaluateMorphWeights(View.TimeSeconds * Sk.AnimSpeed, MorphWeights, true);
+        }
         const uint32 VertCount = Rest->VertexCount;
         const uint32 BoneCount = static_cast<uint32>(SkinMats.size());
 
@@ -546,14 +609,28 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         }
         LastRTInputs.push_back(std::move(RTIn));
 
+        TArray<FRDGBufferUsage> SkinWrites = { { OutVBHandle, ERHIAccess::UAVCompute } };
+        FRDGBufferHandle MorphWeightHandle;
+        if (!MorphWeights.empty() && ActiveMorphWeightBuf)
+        {
+            MorphWeightHandle = Builder.RegisterExternalBuffer(
+                "SkelMorphWeights_Inst_" + std::to_string(i), ActiveMorphWeightBuf, ERHIAccess::Unknown);
+            Builder.QueueBufferExtraction(MorphWeightHandle, ERHIAccess::SRVCompute);
+            SkinWrites.push_back({ MorphWeightHandle, ERHIAccess::CopyDst });
+        }
+
         Builder.AddPass("Skeletal_AssetSkinning_" + std::to_string(i),
             {}, {},
-            {}, { { OutVBHandle, ERHIAccess::UAVCompute } },
-            [this, ActiveBoneBuf, RestVB, OutVB, SkinMats = std::move(SkinMats), VertCount, BoneCount](FRDGPassExecuteContext& Ctx)
+            {}, SkinWrites,
+            [this, ActiveBoneBuf, RestVB, OutVB, MorphDataBuf, ActiveMorphWeightBuf, MorphWeights = std::move(MorphWeights), SkinMats = std::move(SkinMats), VertCount, BoneCount](FRDGPassExecuteContext& Ctx)
         {
             if (!ActiveBoneBuf || !RestVB || !OutVB || BoneCount == 0u) return;
             auto& Cmd = Ctx.RHICmdList;
             Cmd.UpdateBuffer(ActiveBoneBuf, SkinMats.data(), static_cast<uint64>(SkinMats.size() * sizeof(FMatrix)));
+            if (!MorphWeights.empty() && ActiveMorphWeightBuf)
+            {
+                Cmd.UpdateBuffer(ActiveMorphWeightBuf, MorphWeights.data(), static_cast<uint64>(MorphWeights.size() * sizeof(float)));
+            }
             Cmd.SetComputePipeline(SkinningPSO);
             FComputeSkinningPC PC{};
             PC.RestVBBufIdx        = RestVB->GetBindlessIndex();
@@ -562,6 +639,8 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
             PC.VertsPerChar        = VertCount;
             PC.InstanceCount       = 1u;
             PC.MaxBonesPerInstance = MaxBones;
+            PC.MorphDataBufIdx     = (MorphDataBuf && ActiveMorphWeightBuf && !MorphWeights.empty()) ? MorphDataBuf->GetBindlessIndex() : UINT32_MAX;
+            PC.MorphWeightBufIdx   = (MorphDataBuf && ActiveMorphWeightBuf && !MorphWeights.empty()) ? ActiveMorphWeightBuf->GetBindlessIndex() : UINT32_MAX;
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.Dispatch((VertCount + 63u) / 64u, 1u, 1u);
         }, /*bNeverCull=*/false);

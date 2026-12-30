@@ -516,6 +516,66 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] M29-4 FAudioSystem (miniaudio 无头初始化 + 3D 衰减声像)");
     }
 
+    // M30-1: FAnimStateMachine Bool/Trigger/Montage/Notify & FSkeletonData Socket
+    {
+        FSkeletonData MockSkel;
+        MockSkel.Nodes.resize(2);
+        MockSkel.Nodes[0].Name = "Root";
+        MockSkel.Nodes[0].ParentIndex = -1;
+        MockSkel.Nodes[0].LocalBindMatrix = FMatrix::Identity();
+        MockSkel.Nodes[1].Name = "Hand_R";
+        MockSkel.Nodes[1].ParentIndex = 0;
+        MockSkel.Nodes[1].LocalBindMatrix = FMatrix::Translation(FVector(0.0f, 30.0f, 120.0f));
+        MockSkel.Clips.resize(3);
+        MockSkel.Clips[0].Name = "Idle";
+        MockSkel.Clips[1].Name = "Combat";
+        MockSkel.Clips[2].Name = "SkillSlash";
+
+        FAnimStateMachine SM = FAnimStateMachine::CreateDefaultForSkeleton(MockSkel);
+        SM.Transitions.clear();
+        SM.Transitions.push_back({ 0, 1, "InCombat", EAnimCompareOp::BoolTrue, 0.0f, 0.1f });
+        SM.Transitions.push_back({ 1, 0, "ExitCombat", EAnimCompareOp::Trigger, 0.0f, 0.1f });
+        SM.AddNotify(2u, 0.25f, "HitFrame");
+
+        FSkeletalPoseEval Eval;
+        SM.SetBoolParam("InCombat", true);
+        SM.Tick(0.05f, Eval);
+        check(SM.CurrentState == 1);
+
+        SM.PlayMontage(2u, 0.6f, 0.1f, 0.1f, 1.0f);
+        check(SM.IsPlayingMontage());
+        SM.Tick(0.30f, Eval);
+        check(Eval.ClipB == 2u && Eval.BlendAlpha > 0.99f);
+        TArray<FString> Fired;
+        SM.DrainFiredNotifies(Fired);
+        check(Fired.size() == 1 && Fired[0] == "HitFrame");
+
+        SM.FireTrigger("ExitCombat");
+        SM.Tick(0.05f, Eval);
+        check(SM.CurrentState == 0);
+
+        FSkeletonLocalPose Pose;
+        MockSkel.EvaluateBindLocalPose(Pose);
+        FMatrix SocketW;
+        check(MockSkel.EvaluateBoneSocketMatrix(Pose, "Hand_R", FMatrix::Translation(FVector(100.0f, 0.0f, 0.0f)), SocketW));
+        check(std::abs(SocketW.M[3][0] - 100.0f) < 1e-3f && std::abs(SocketW.M[3][2] - 120.0f) < 1e-3f);
+        UNICORN_LOG(LogTemp, Display, "[PASS] M30-1 Bool/Trigger/Montage/Notify 与骨骼 Socket 查询测试");
+    }
+
+    // M30-4: MorphTarget weight interpolation
+    {
+        FSkeletonData Sk;
+        FMorphTarget MT;
+        MT.Name = "Blink";
+        MT.SparseDeltas.push_back({ 0u, { 0.0f, 0.0f, -1.0f }, { 0.0f, 0.0f, 0.0f } });
+        Sk.MorphTargets.push_back(MT);
+        Sk.MorphTracks.push_back({ 0u, { { 0.0f, 0.0f }, { 1.0f, 1.0f } } });
+        TArray<float> Weights;
+        Sk.EvaluateMorphWeights(0.5f, Weights, false);
+        check(Weights.size() == 1 && std::abs(Weights[0] - 0.5f) < 1e-4f);
+        UNICORN_LOG(LogTemp, Display, "[PASS] M30-4 MorphTarget 权重曲线求值测试");
+    }
+
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");
     return 0;
 }

@@ -252,6 +252,31 @@ def bezier_eval(t: float, x1: float, y1: float, x2: float, y2: float) -> float:
     return 3.0 * inv * inv * s * y1 + 3.0 * inv * s * s * y2 + s * s * s
 
 
+def parse_vmd_morphs(vmd_path: str) -> Dict[str, List[Tuple[int, float]]]:
+    """Parse VMD morph/expression/lip-sync keyframes (M30-4 / GAP-09)."""
+    with open(vmd_path, "rb") as f:
+        data = f.read()
+    off = 50
+    bone_count = struct.unpack_from("<I", data, off)[0]
+    off += 4 + bone_count * 111
+    if off + 4 > len(data):
+        return {}
+    morph_count = struct.unpack_from("<I", data, off)[0]
+    off += 4
+    morph_tracks: Dict[str, List[Tuple[int, float]]] = {}
+    for _ in range(morph_count):
+        if off + 23 > len(data):
+            break
+        nm = data[off:off + 15].split(b"\x00")[0].decode("shift_jis", errors="replace")
+        frame, weight = struct.unpack_from("<If", data, off + 15)
+        morph_tracks.setdefault(nm, []).append((frame, float(max(0.0, min(1.0, weight)))))
+        off += 23
+    for nm in morph_tracks:
+        morph_tracks[nm].sort(key=lambda x: x[0])
+    print(f"[vmd] Parsed {morph_count:,} morph keyframes across {len(morph_tracks)} expressions")
+    return morph_tracks
+
+
 def parse_vmd(vmd_path: str) -> Tuple[Dict[str, list], int]:
     with open(vmd_path, "rb") as f:
         data = f.read()

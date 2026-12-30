@@ -59,6 +59,31 @@ struct FSkeletonLocalPose
     TArray<FVector> Scales;
 };
 
+struct FMorphDeltaEntry
+{
+    uint32 VertexIndex = 0;
+    float PosDelta[3]{ 0.0f, 0.0f, 0.0f };
+    float NormalDelta[3]{ 0.0f, 0.0f, 0.0f };
+};
+
+struct FMorphTarget
+{
+    FString Name;
+    TArray<FMorphDeltaEntry> SparseDeltas;
+};
+
+struct FMorphWeightKey
+{
+    float TimeSeconds = 0.0f;
+    float Weight = 0.0f;
+};
+
+struct FMorphWeightTrack
+{
+    uint32 TargetIndex = 0;
+    TArray<FMorphWeightKey> Keys;
+};
+
 struct FSkeletonData
 {
     static constexpr uint32 MaxGpuBones = 512;
@@ -67,6 +92,8 @@ struct FSkeletonData
     TArray<FSkeletonBone> Bones;
     TArray<FSkeletalAnimationClip> Clips;
     TArray<FBoneInfluence> VertexInfluences; // 1:1 with LOD0.Vertices
+    TArray<FMorphTarget> MorphTargets;       // Optional glTF/FBX sparse BlendShapes (M30-4)
+    TArray<FMorphWeightTrack> MorphTracks;   // Optional morph weight animation curves
 
     // Basis conversion between Assimp source space (RH Y-Up meters) and Unicorn space (LH Z-Up cm)
     FMatrix CoordConvertMatrix = FMatrix::Identity();
@@ -88,4 +115,15 @@ struct FSkeletonData
         uint32 ClipB, float TimeB, bool bLoopB,
         float BlendAlpha,
         TArray<FMatrix>& OutSkinningMatrices) const;
+
+    // Socket attachment query (M30-1 / GAP-05)
+    bool EvaluateBoneSocketMatrix(
+        const FSkeletonLocalPose& LocalPose,
+        FStringView BoneName,
+        const FMatrix& ComponentWorldMatrix,
+        FMatrix& OutSocketWorld) const;
+
+    // MorphTarget weight evaluation (M30-4 / GAP-09)
+    bool HasMorphTargets() const { return !MorphTargets.empty(); }
+    void EvaluateMorphWeights(float TimeSeconds, TArray<float>& OutWeights, bool bLoop = true) const;
 };

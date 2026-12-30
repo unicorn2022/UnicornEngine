@@ -79,6 +79,76 @@ void FAnimStateMachine::ResetRuntime()
     PrevStateTime = 0.0f;
     BlendElapsed = 0.0f;
     BlendDuration = 0.0f;
+    ActiveMontage = FAnimMontageState{};
+    PendingTriggers.clear();
+    FiredNotifies.clear();
+}
+
+void FAnimStateMachine::SetBoolParam(const FString& Name, bool bValue)
+{
+    for (auto& P : BoolParams)
+    {
+        if (P.Name == Name)
+        {
+            P.Value = bValue;
+            return;
+        }
+    }
+    BoolParams.push_back({ Name, bValue });
+}
+
+bool FAnimStateMachine::GetBoolParam(const FString& Name, bool bDefault) const
+{
+    for (const auto& P : BoolParams)
+    {
+        if (P.Name == Name) return P.Value;
+    }
+    return bDefault;
+}
+
+void FAnimStateMachine::FireTrigger(const FString& Name)
+{
+    if (std::find(PendingTriggers.begin(), PendingTriggers.end(), Name) == PendingTriggers.end())
+    {
+        PendingTriggers.push_back(Name);
+    }
+}
+
+bool FAnimStateMachine::ConsumeTrigger(const FString& Name)
+{
+    auto It = std::find(PendingTriggers.begin(), PendingTriggers.end(), Name);
+    if (It == PendingTriggers.end()) return false;
+    PendingTriggers.erase(It);
+    return true;
+}
+
+void FAnimStateMachine::PlayMontage(uint32 ClipIndex, float DurationSec, float BlendInSec, float BlendOutSec, float PlayRate)
+{
+    ActiveMontage.bActive = true;
+    ActiveMontage.ClipIndex = ClipIndex;
+    ActiveMontage.DurationSec = std::max(0.05f, DurationSec);
+    ActiveMontage.BlendInSec = std::max(0.01f, BlendInSec);
+    ActiveMontage.BlendOutSec = std::max(0.01f, BlendOutSec);
+    ActiveMontage.PlayRate = std::max(0.01f, PlayRate);
+    ActiveMontage.ElapsedSec = 0.0f;
+    ActiveMontage.PrevElapsedSec = 0.0f;
+    ActiveMontage.bStopping = false;
+}
+
+void FAnimStateMachine::StopMontage()
+{
+    ActiveMontage.bStopping = true;
+}
+
+void FAnimStateMachine::AddNotify(uint32 ClipIndex, float TimeSec, const FString& NotifyName)
+{
+    Notifies.push_back({ ClipIndex, std::max(0.0f, TimeSec), NotifyName });
+}
+
+void FAnimStateMachine::DrainFiredNotifies(TArray<FString>& OutNotifies)
+{
+    OutNotifies = std::move(FiredNotifies);
+    FiredNotifies.clear();
 }
 
 void FAnimStateMachine::SetFloatParam(const FString& Name, float Value)
@@ -175,6 +245,7 @@ void FAnimStateMachine::Tick(float DeltaSec, FSkeletalPoseEval& OutEval)
     const float SafeDt = std::max(0.0f, DeltaSec);
 
     // Advance current state time
+    const float PrevStateTimeLocal = StateTime;
     StateTime += SafeDt * std::max(0.0f, States[static_cast<size_t>(CurrentState)].PlayRate);
 
     // Advance active blend
@@ -194,15 +265,31 @@ void FAnimStateMachine::Tick(float DeltaSec, FSkeletalPoseEval& OutEval)
         PrevState = -1;
     }
 
-    // Evaluate outgoing transitions from CurrentState
+    // Evaluate outgoing transitions from CurrentState (float, bool, trigger)
     for (const auto& Tr : Transitions)
     {
         if (Tr.FromState != CurrentState) continue;
         if (Tr.ToState < 0 || static_cast<size_t>(Tr.ToState) >= States.size()) continue;
         if (Tr.ToState == CurrentState) continue;
 
-        const float ParamVal = GetFloatParam(Tr.ParamName, 0.0f);
-        if (EvaluateCondition(ParamVal, Tr.Op, Tr.Threshold))
+        bool bTriggered = false;
+        if (Tr.Op == EAnimCompareOp::BoolTrue)
+        {
+            bTriggered = GetBoolParam(Tr.ParamName, false);
+        }
+        else if (Tr.Op == EAnimCompareOp::BoolFalse)
+        {
+            bTriggered = !GetBoolParam(Tr.ParamName, false);
+        }
+        else if (Tr.Op == EAnimCompareOp::Trigger)
+        {
+            bTriggered = ConsumeTrigger(Tr.ParamName);
+        }
+        else
+        {
+            bTriggered = EvaluateCondition(GetFloatParam(Tr.ParamName, 0.0f), Tr.Op, Tr.Threshold);
+        }
+        if (bTriggered)
         {
             ForceTransitionTo(Tr.ToState, Tr.BlendDuration);
             break;
@@ -210,7 +297,53 @@ void FAnimStateMachine::Tick(float DeltaSec, FSkeletalPoseEval& OutEval)
     }
 
     const FAnimStateNode& Cur = States[static_cast<size_t>(CurrentState)];
+    // Fire locomotion clip notifies crossed this tick
+    for (const auto& N : Notifies)
+    {
+        if (N.ClipIndex == Cur.ClipIndex && N.TimeSec >= PrevStateTimeLocal && N.TimeSec < StateTime)
+        {
+            FiredNotifies.push_back(N.NotifyName);
+        }
+    }
+
     OutEval.bUseExplicitPose = true;
+    if (ActiveMontage.bActive)
+    {
+        ActiveMontage.PrevElapsedSec = ActiveMontage.ElapsedSec;
+        ActiveMontage.ElapsedSec += SafeDt * ActiveMontage.PlayRate;
+        for (const auto& N : Notifies)
+        {
+            if (N.ClipIndex == ActiveMontage.ClipIndex &&
+                N.TimeSec >= ActiveMontage.PrevElapsedSec && N.TimeSec < ActiveMontage.ElapsedSec)
+            {
+                FiredNotifies.push_back(N.NotifyName);
+            }
+        }
+        if (ActiveMontage.ElapsedSec >= ActiveMontage.DurationSec || ActiveMontage.bStopping)
+        {
+            ActiveMontage.bActive = false;
+        }
+        else
+        {
+            float W = 1.0f;
+            if (ActiveMontage.ElapsedSec < ActiveMontage.BlendInSec)
+            {
+                W = SmoothStep01(ActiveMontage.ElapsedSec / ActiveMontage.BlendInSec);
+            }
+            else if (ActiveMontage.DurationSec - ActiveMontage.ElapsedSec < ActiveMontage.BlendOutSec)
+            {
+                W = SmoothStep01((ActiveMontage.DurationSec - ActiveMontage.ElapsedSec) / ActiveMontage.BlendOutSec);
+            }
+            OutEval.ClipA = Cur.ClipIndex;
+            OutEval.TimeA = StateTime;
+            OutEval.bLoopA = Cur.bLoop;
+            OutEval.ClipB = ActiveMontage.ClipIndex;
+            OutEval.TimeB = ActiveMontage.ElapsedSec;
+            OutEval.bLoopB = false;
+            OutEval.BlendAlpha = W;
+            return;
+        }
+    }
     if (IsBlending())
     {
         const FAnimStateNode& Prev = States[static_cast<size_t>(PrevState)];

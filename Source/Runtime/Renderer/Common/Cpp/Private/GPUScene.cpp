@@ -405,6 +405,12 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                     EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
                     FString("GPUScene_SkinnedRTInstances_") + std::to_string(s)
                 });
+                InstanceOverrideBuffers[s] = RHI.CreateBuffer({
+                    static_cast<uint64>(std::max<size_t>(1, CachedInstances.size())) * sizeof(FInstanceMaterialOverrideGPU),
+                    sizeof(FInstanceMaterialOverrideGPU),
+                    EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
+                    FString("GPUScene_InstanceOverrides_") + std::to_string(s)
+                });
             }
 
             TArray<FRHITLASInstanceDesc> TLASInstances;
@@ -830,6 +836,42 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
     {
         Cmd.UpdateBuffer(InstanceBuffer, CachedInstances.data(), CachedInstances.size() * sizeof(FGPUSceneInstance));
     }
+
+    // M30-3: Partial per-instance dynamic material override updates via Staging Ring (no full GPUScene rebuild)
+    if (!CachedInstances.empty())
+    {
+        if (CachedOverrides.size() != CachedInstances.size())
+        {
+            CachedOverrides.assign(CachedInstances.size(), FInstanceMaterialOverrideGPU{});
+        }
+        for (size_t i = 0; i < CachedInstances.size(); ++i)
+        {
+            const auto& Proxy = Scene.Primitives[i];
+            if (!Proxy) continue;
+            const auto& Ov = Proxy->MaterialOverride;
+            auto& Dst = CachedOverrides[i];
+            const float NextHit[4] = { Ov.HitFlashColor.X, Ov.HitFlashColor.Y, Ov.HitFlashColor.Z, Ov.HitFlashStrength };
+            const float NextRim[4] = { Ov.RimEmissiveColor.X, Ov.RimEmissiveColor.Y, Ov.RimEmissiveColor.Z, Ov.RimEmissiveStrength };
+            const bool bOvChanged = (std::memcmp(Dst.HitFlashColorAndStrength, NextHit, sizeof(NextHit)) != 0) ||
+                                    (std::memcmp(Dst.RimColorAndStrength, NextRim, sizeof(NextRim)) != 0);
+            if (bOvChanged || Ov.bDirty)
+            {
+                std::memcpy(Dst.HitFlashColorAndStrength, NextHit, sizeof(NextHit));
+                std::memcpy(Dst.RimColorAndStrength, NextRim, sizeof(NextRim));
+                for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+                {
+                    if (InstanceOverrideBuffers[s])
+                    {
+                        Cmd.UpdateBuffer(
+                            InstanceOverrideBuffers[s],
+                            &Dst,
+                            sizeof(FInstanceMaterialOverrideGPU),
+                            static_cast<uint64>(i * sizeof(FInstanceMaterialOverrideGPU)));
+                    }
+                }
+            }
+        }
+    }
     if (OutTLASDirty) *OutTLASDirty = bTLASDirty;
     if (OutEmissiveDirty) *OutEmissiveDirty = bEmissiveDirty;
     return bDirty;
@@ -1070,8 +1112,10 @@ void FGPUScene::Shutdown()
         SkinnedBLASSlots[s].clear();
         TLASSlots[s].reset();
         SkinnedRTInstBuffers[s].reset();
+        InstanceOverrideBuffers[s].reset();
         SlotTLASVersion[s] = 0;
     }
+    CachedOverrides.clear();
     TLAS.reset();
     ActiveTLASSlot = 0;
     ActiveSkinnedRTCount = 0;

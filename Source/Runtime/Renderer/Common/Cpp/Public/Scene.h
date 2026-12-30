@@ -23,6 +23,18 @@ struct FSceneGeometryStats
     bool   bHasGpuCullStats   = false;
 };
 
+struct FInstanceMaterialOverride
+{
+    FVector HitFlashColor = FVector(1.0f, 1.0f, 1.0f);
+    float HitFlashStrength = 0.0f;
+    FVector RimEmissiveColor = FVector(0.25f, 0.85f, 1.0f);
+    float RimEmissiveStrength = 0.0f;
+    float DissolveAmount = 0.0f;
+    float OcclusionFade = 1.0f;
+    float FogBias = 0.0f;
+    bool bDirty = false;
+};
+
 struct FPrimitiveSceneProxy
 {
     FString Name;
@@ -34,6 +46,7 @@ struct FPrimitiveSceneProxy
     bool bIsFoliage = false;
     float FoliageWindStrength = 14.0f;
     float FoliageWindSpeed = 1.8f;
+    FInstanceMaterialOverride MaterialOverride;
 };
 
 struct FDirectionalLightData
@@ -75,6 +88,19 @@ struct FParticleEmitterData
     float ParticleSizeScale = 1.0f;
     float SimulationSpeed = 1.0f;
     float SoftFadeCm = 35.0f;
+    bool bBurst = false;
+    float BurstTimeSec = 0.0f;
+    float BurstDurationSec = 0.35f;
+};
+
+struct FRibbonTrailData
+{
+    TArray<FVector> Points;
+    FVector Color = FVector(0.35f, 0.85f, 1.0f);
+    float WidthCm = 14.0f;
+    float Intensity = 3.0f;
+    float LifetimeSec = 0.5f;
+    float AgeSec = 0.0f;
 };
 
 enum class EBillboardStyle : uint32
@@ -127,6 +153,8 @@ struct FDecalData
     FString AlbedoTexturePath;
     FString NormalTexturePath;
     FString ORMTexturePath;
+    float LifetimeSec = 0.0f; // 0 = persistent, >0 = auto-fading dynamic decal (M30-2)
+    float AgeSec = 0.0f;
 };
 
 enum class ETranslucentShape : uint32
@@ -246,6 +274,7 @@ public:
     TArray<FPointLightData> PointLights;
     FSkyAtmosphereData SkyAtmosphere;
     TArray<FParticleEmitterData> ParticleEmitters;
+    TArray<FRibbonTrailData> Ribbons;
     TArray<FBillboardData> Billboards;
     TArray<FDecalData> Decals;
     TArray<FTranslucentObjectData> TranslucentObjects;
@@ -272,6 +301,7 @@ public:
         }
         Snap.SkyAtmosphere = SkyAtmosphere;
         Snap.ParticleEmitters = ParticleEmitters;
+        Snap.Ribbons = Ribbons;
         Snap.Billboards = Billboards;
         Snap.Decals = Decals;
         Snap.TranslucentObjects = TranslucentObjects;

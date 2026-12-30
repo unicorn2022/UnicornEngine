@@ -399,6 +399,21 @@ bool FAssetArchive::SaveStaticMesh(
             }
         }
         WriteArrayChunked(Out, Skel.VertexInfluences, WrittenBytes, TotalBytes, nullptr);
+        // MorphTargets & MorphTracks (v10)
+        const uint32 MorphCount = static_cast<uint32>(Skel.MorphTargets.size());
+        WritePOD(Out, MorphCount);
+        for (const auto& MT : Skel.MorphTargets)
+        {
+            WriteString(Out, MT.Name);
+            WriteArrayChunked(Out, MT.SparseDeltas, WrittenBytes, TotalBytes, nullptr);
+        }
+        const uint32 MorphTrackCount = static_cast<uint32>(Skel.MorphTracks.size());
+        WritePOD(Out, MorphTrackCount);
+        for (const auto& Tr : Skel.MorphTracks)
+        {
+            WritePOD(Out, Tr.TargetIndex);
+            WriteArrayChunked(Out, Tr.Keys, WrittenBytes, TotalBytes, nullptr);
+        }
     }
 
     const uint32 LodCount = static_cast<uint32>(Mesh.RenderData.LODs.size());
@@ -564,6 +579,28 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, u
             }
         }
         if (!ReadArray(In, Skel.VertexInfluences)) return nullptr;
+        uint32 MorphCount = 0;
+        if (!ReadPOD(In, MorphCount)) return nullptr;
+        Skel.MorphTargets.resize(MorphCount);
+        for (uint32 i = 0; i < MorphCount; ++i)
+        {
+            if (!ReadString(In, Skel.MorphTargets[i].Name) ||
+                !ReadArray(In, Skel.MorphTargets[i].SparseDeltas))
+            {
+                return nullptr;
+            }
+        }
+        uint32 MorphTrackCount = 0;
+        if (!ReadPOD(In, MorphTrackCount)) return nullptr;
+        Skel.MorphTracks.resize(MorphTrackCount);
+        for (uint32 i = 0; i < MorphTrackCount; ++i)
+        {
+            if (!ReadPOD(In, Skel.MorphTracks[i].TargetIndex) ||
+                !ReadArray(In, Skel.MorphTracks[i].Keys))
+            {
+                return nullptr;
+            }
+        }
     }
 
     uint32 LodCount = 0;

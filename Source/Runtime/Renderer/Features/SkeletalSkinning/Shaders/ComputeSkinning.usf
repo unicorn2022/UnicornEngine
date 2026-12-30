@@ -12,8 +12,8 @@ struct FComputeSkinningPC
     uint VertsPerChar;
     uint InstanceCount;
     uint MaxBonesPerInstance;
-    uint Pad1;
-    uint Pad2;
+    uint MorphDataBufIdx;   // UINT32_MAX when no morph targets (zero overhead branch)
+    uint MorphWeightBufIdx; // Per-instance per-frame weights (packed after MorphOffsetTable)
 };
 
 [[vk::push_constant]]
@@ -42,6 +42,26 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 Pos   = Pos4.xyz;
     float3 Norm  = Norm4.xyz;
     float2 UV    = float2(Pos4.w, Norm4.w);
+
+    // M30-4: Optional sparse GPU MorphTarget / BlendShape accumulation BEFORE skeletal skinning
+    if (PC.MorphDataBufIdx != 0xFFFFFFFFu && PC.MorphWeightBufIdx != 0xFFFFFFFFu)
+    {
+        RWByteAddressBuffer MorphBuf   = BindlessBuffers[NonUniformResourceIndex(PC.MorphDataBufIdx)];
+        RWByteAddressBuffer WeightBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MorphWeightBufIdx)];
+        FMorphRangeGPU Range = MorphBuf.Load<FMorphRangeGPU>(LocalVertIdx * sizeof(FMorphRangeGPU));
+        uint DeltaTableBase = PC.VertsPerChar * sizeof(FMorphRangeGPU);
+        for (uint d = 0u; d < Range.Count; ++d)
+        {
+            FMorphDeltaGPU MD = MorphBuf.Load<FMorphDeltaGPU>(DeltaTableBase + (Range.Offset + d) * sizeof(FMorphDeltaGPU));
+            float MW = WeightBuf.Load<FFloatElemGPU>(MD.TargetIndex * sizeof(FFloatElemGPU)).Value;
+            if (abs(MW) > 1e-5)
+            {
+                Pos  += float3(MD.PosDelta[0],  MD.PosDelta[1],  MD.PosDelta[2])  * MW;
+                Norm += float3(MD.NormDelta[0], MD.NormDelta[1], MD.NormDelta[2]) * MW;
+            }
+        }
+        Norm = normalize(Norm + float3(0.0, 0.0, 1e-6));
+    }
     uint4  BIdx  = uint4(RestV.BIdx[0], RestV.BIdx[1], RestV.BIdx[2], RestV.BIdx[3]);
     float4 BWgt  = RestV.BWgt;
 

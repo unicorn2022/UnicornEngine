@@ -262,3 +262,93 @@ void FSkeletonData::EvaluateBlendedPose(
     BlendLocalPoses(PoseA, PoseB, Alpha, Blended);
     BuildSkinningMatrices(Blended, OutSkinningMatrices);
 }
+
+bool FSkeletonData::EvaluateBoneSocketMatrix(
+    const FSkeletonLocalPose& LocalPose,
+    FStringView BoneName,
+    const FMatrix& ComponentWorldMatrix,
+    FMatrix& OutSocketWorld) const
+{
+    int32 TargetNodeIdx = -1;
+    for (size_t i = 0; i < Nodes.size(); ++i)
+    {
+        if (Nodes[i].Name == BoneName)
+        {
+            TargetNodeIdx = static_cast<int32>(i);
+            break;
+        }
+    }
+    if (TargetNodeIdx < 0)
+    {
+        for (const auto& B : Bones)
+        {
+            if (B.Name == BoneName && B.NodeIndex >= 0 && static_cast<size_t>(B.NodeIndex) < Nodes.size())
+            {
+                TargetNodeIdx = B.NodeIndex;
+                break;
+            }
+        }
+    }
+    if (TargetNodeIdx < 0) return false;
+
+    TArray<FMatrix> GlobalAssimp(Nodes.size(), FMatrix::Identity());
+    for (size_t i = 0; i < Nodes.size(); ++i)
+    {
+        const auto& Node = Nodes[i];
+        FMatrix Local = Node.LocalBindMatrix;
+        if (i < LocalPose.Positions.size() && i < LocalPose.Rotations.size() && i < LocalPose.Scales.size())
+        {
+            Local = FMatrix::Translation(LocalPose.Positions[i]) *
+                    FMatrix::Rotation(LocalPose.Rotations[i]) *
+                    FMatrix::Scale(LocalPose.Scales[i]);
+        }
+        if (Node.ParentIndex >= 0 && static_cast<size_t>(Node.ParentIndex) < i)
+        {
+            GlobalAssimp[i] = GlobalAssimp[static_cast<size_t>(Node.ParentIndex)] * Local;
+        }
+        else
+        {
+            GlobalAssimp[i] = Local;
+        }
+    }
+
+    const FMatrix LocalSocket = CoordConvertMatrix * GlobalAssimp[static_cast<size_t>(TargetNodeIdx)] * InvCoordConvertMatrix;
+    OutSocketWorld = ComponentWorldMatrix * LocalSocket;
+    return true;
+}
+
+void FSkeletonData::EvaluateMorphWeights(float TimeSeconds, TArray<float>& OutWeights, bool bLoop) const
+{
+    OutWeights.assign(MorphTargets.size(), 0.0f);
+    if (MorphTargets.empty() || MorphTracks.empty()) return;
+
+    for (const auto& Tr : MorphTracks)
+    {
+        if (Tr.TargetIndex >= OutWeights.size() || Tr.Keys.empty()) continue;
+        const auto& Keys = Tr.Keys;
+        if (Keys.size() == 1)
+        {
+            OutWeights[Tr.TargetIndex] = std::clamp(Keys[0].Weight, 0.0f, 1.0f);
+            continue;
+        }
+        const float Dur = std::max(Keys.back().TimeSeconds, 1e-4f);
+        const float T = bLoop ? std::fmod(std::max(0.0f, TimeSeconds), Dur) : std::clamp(TimeSeconds, 0.0f, Dur);
+        if (T <= Keys.front().TimeSeconds)
+        {
+            OutWeights[Tr.TargetIndex] = std::clamp(Keys.front().Weight, 0.0f, 1.0f);
+            continue;
+        }
+        if (T >= Keys.back().TimeSeconds)
+        {
+            OutWeights[Tr.TargetIndex] = std::clamp(Keys.back().Weight, 0.0f, 1.0f);
+            continue;
+        }
+        auto It = std::upper_bound(Keys.begin(), Keys.end(), T,
+            [](float S, const FMorphWeightKey& K) { return S < K.TimeSeconds; });
+        const auto& K0 = *(It - 1);
+        const auto& K1 = *It;
+        const float Span = std::max(K1.TimeSeconds - K0.TimeSeconds, 1e-6f);
+        const float Alpha = std::clamp((T - K0.TimeSeconds) / Span, 0.0f, 1.0f);
+        OutWeights[Tr.TargetIndex] = std::clamp(K0.Weight + (K1.Weight - K0.Weight) * Alpha, 0.0f, 1.0f);
+    }
+}

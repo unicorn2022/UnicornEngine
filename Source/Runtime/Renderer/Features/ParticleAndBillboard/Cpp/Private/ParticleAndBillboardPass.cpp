@@ -190,7 +190,29 @@ void FParticleAndBillboardPass::AddToRDG(
     FRHIBufferRef ActiveUniformBuf = UniformBuffers[Slot];
 
     const uint32 EmitterCount = static_cast<uint32>(std::min<size_t>(Scene.ParticleEmitters.size(), MaxEmitters));
-    const uint32 BillboardCount = static_cast<uint32>(std::min<size_t>(Scene.Billboards.size(), MaxBillboards));
+    const uint32 RibbonSegCap = static_cast<uint32>(MaxBillboards);
+    TArray<FBillboardData> CombinedBillboards = Scene.Billboards;
+    // Expand Ribbon/Beam trails (M30-2 / GAP-06) into oriented luminous billboard segments
+    for (const auto& R : Scene.Ribbons)
+    {
+        if (R.Points.size() < 2) continue;
+        const float Fade = (R.LifetimeSec > 1e-4f) ? std::clamp(1.0f - R.AgeSec / R.LifetimeSec, 0.0f, 1.0f) : 1.0f;
+        if (Fade <= 1e-3f) continue;
+        for (size_t p = 0; p + 1 < R.Points.size() && CombinedBillboards.size() < RibbonSegCap; ++p)
+        {
+            const FVector Mid = (R.Points[p] + R.Points[p + 1]) * 0.5f;
+            const float SegLen = (R.Points[p + 1] - R.Points[p]).Size();
+            FBillboardData Seg;
+            Seg.WorldPosition = Mid;
+            Seg.Size = FVector2D(std::max(R.WidthCm, SegLen), R.WidthCm);
+            Seg.Color = R.Color;
+            Seg.Intensity = R.Intensity * Fade;
+            Seg.Style = EBillboardStyle::SoftGlow;
+            Seg.SoftFadeCm = 15.0f;
+            CombinedBillboards.push_back(Seg);
+        }
+    }
+    const uint32 BillboardCount = static_cast<uint32>(std::min<size_t>(CombinedBillboards.size(), MaxBillboards));
     if (EmitterCount == 0u && BillboardCount == 0u)
     {
         return;
@@ -219,7 +241,14 @@ void FParticleAndBillboardPass::AddToRDG(
             PackedEmitters[i].BoundsMinAndEmit[0] = BMin.X;
             PackedEmitters[i].BoundsMinAndEmit[1] = BMin.Y;
             PackedEmitters[i].BoundsMinAndEmit[2] = BMin.Z;
-            PackedEmitters[i].BoundsMinAndEmit[3] = E.EmissionScale;
+            float BurstScale = 1.0f;
+            if (E.bBurst)
+            {
+                const float Dur = std::max(0.05f, E.BurstDurationSec);
+                BurstScale = (E.BurstTimeSec <= Dur) ? (1.0f - E.BurstTimeSec / Dur) * 3.5f : 0.0f;
+            }
+            const float EffectiveEmit = E.EmissionScale * BurstScale;
+            PackedEmitters[i].BoundsMinAndEmit[3] = EffectiveEmit;
             PackedEmitters[i].BoundsMaxAndSize[0] = BMax.X;
             PackedEmitters[i].BoundsMaxAndSize[1] = BMax.Y;
             PackedEmitters[i].BoundsMaxAndSize[2] = BMax.Z;
@@ -338,7 +367,7 @@ void FParticleAndBillboardPass::AddToRDG(
         TArray<FGPUBillboard> PackedBB(BillboardCount);
         for (uint32 i = 0; i < BillboardCount; ++i)
         {
-            const auto& BB = Scene.Billboards[i];
+            const auto& BB = CombinedBillboards[i];
             PackedBB[i].PosAndSizeX[0]   = BB.WorldPosition.X;
             PackedBB[i].PosAndSizeX[1]   = BB.WorldPosition.Y;
             PackedBB[i].PosAndSizeX[2]   = BB.WorldPosition.Z;

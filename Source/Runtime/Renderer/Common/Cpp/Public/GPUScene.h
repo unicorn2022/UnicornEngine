@@ -54,6 +54,7 @@ public:
     uint32 GetActiveTLASSlot() const { return ActiveTLASSlot; }
     uint32 GetActiveSkinnedRTCount() const { return ActiveSkinnedRTCount; }
     FRHIBufferRef GetActiveSkinnedRTBuffer() const { return SkinnedRTInstBuffers[ActiveTLASSlot]; }
+    FRHIBufferRef GetActiveInstanceOverrideBuffer() const { return InstanceOverrideBuffers[ActiveTLASSlot]; }
 
     uint32 GetInstanceCount() const { return InstanceCount; }
     uint32 GetUniqueModelCount() const { return UniqueModelCount; }
@@ -83,6 +84,7 @@ public:
     FRHIAccelerationStructureRef TLAS;
     FRHIAccelerationStructureRef TLASSlots[GMaxFramesInFlight];
     FRHIBufferRef SkinnedRTInstBuffers[GMaxFramesInFlight];
+    FRHIBufferRef InstanceOverrideBuffers[GMaxFramesInFlight];
 
     // Software fallback: 32x16x32 surface voxel albedo cache (float4: rgb=avg albedo+emissive, a=occupancy)
     FRHIBufferRef VoxelGridBuffer;
@@ -120,6 +122,7 @@ private:
 
     TArray<FSkinnedBLASSlotEntry> SkinnedBLASSlots[GMaxFramesInFlight];
 
+    TArray<FInstanceMaterialOverrideGPU> CachedOverrides;
     TArray<FGPUSceneInstance> CachedInstances;
     TArray<const FPrimitiveSceneProxy*> InstanceProxies;
     TArray<float> CachedLocalRadii;

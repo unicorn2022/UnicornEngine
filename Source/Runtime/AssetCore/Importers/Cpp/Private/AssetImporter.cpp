@@ -1275,6 +1275,79 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
             UNICORN_LOG(LogAssetCore, Display, "骨骼动画片段 [%u]: %s (%.2fs, %zu 通道)",
                 a, Clip.Name.c_str(), Clip.DurationSeconds, Clip.Channels.size());
             Skel.Clips.push_back(std::move(Clip));
+
+            // M30-4: Parse aiMeshMorphAnim weight curves when present
+            for (unsigned int mc = 0; mc < Anim->mNumMorphMeshChannels; ++mc)
+            {
+                const aiMeshMorphAnim* MMA = Anim->mMorphMeshChannels[mc];
+                if (!MMA || MMA->mNumKeys == 0) continue;
+                for (unsigned int k = 0; k < MMA->mNumKeys; ++k)
+                {
+                    const auto& MK = MMA->mKeys[k];
+                    const float TSec = static_cast<float>(MK.mTime) / Clip.TicksPerSecond;
+                    for (unsigned int v = 0; v < MK.mNumValuesAndWeights; ++v)
+                    {
+                        const uint32 TargetIdx = MK.mValues[v];
+                        const float Weight = static_cast<float>(MK.mWeights[v]);
+                        FMorphWeightTrack* Found = nullptr;
+                        for (auto& Existing : Skel.MorphTracks)
+                        {
+                            if (Existing.TargetIndex == TargetIdx) { Found = &Existing; break; }
+                        }
+                        if (!Found)
+                        {
+                            Skel.MorphTracks.push_back({ TargetIdx, {} });
+                            Found = &Skel.MorphTracks.back();
+                        }
+                        Found->Keys.push_back({ TSec, Weight });
+                    }
+                }
+            }
+        }
+        // Import sparse aiMesh::mAnimMeshes morph target vertex deltas when present
+        for (unsigned int mi = 0; mi < Scene->mNumMeshes; ++mi)
+        {
+            const aiMesh* AM = Scene->mMeshes[mi];
+            if (!AM || AM->mNumAnimMeshes == 0 || !AM->mAnimMeshes) continue;
+            for (unsigned int t = 0; t < AM->mNumAnimMeshes; ++t)
+            {
+                const aiAnimMesh* Morph = AM->mAnimMeshes[t];
+                if (!Morph || !Morph->mVertices) continue;
+                FMorphTarget MT;
+                MT.Name = (Morph->mName.length > 0) ? Morph->mName.C_Str() : (FString("Morph_") + std::to_string(t));
+                const unsigned int VCount = std::min(Morph->mNumVertices, AM->mNumVertices);
+                for (unsigned int v = 0; v < VCount; ++v)
+                {
+                    const aiVector3D DP = Morph->mVertices[v] - AM->mVertices[v];
+                    const float LenSq = DP.x * DP.x + DP.y * DP.y + DP.z * DP.z;
+                    aiVector3D DN(0.0f, 0.0f, 0.0f);
+                    float NLenSq = 0.0f;
+                    if (Morph->mNormals && AM->mNormals)
+                    {
+                        DN = Morph->mNormals[v] - AM->mNormals[v];
+                        NLenSq = DN.x * DN.x + DN.y * DN.y + DN.z * DN.z;
+                    }
+                    if (LenSq > 1e-8f || NLenSq > 1e-6f)
+                    {
+                        const FVector UE_DP = ConvertPositionToUE(DP, Options.UniformScale, Options.bConvertToUECoords);
+                        const FVector UE_DN = ConvertDirToUE(DN, Options.bConvertToUECoords);
+                        MT.SparseDeltas.push_back({
+                            v,
+                            { UE_DP.X, UE_DP.Y, UE_DP.Z },
+                            { UE_DN.X, UE_DN.Y, UE_DN.Z }
+                        });
+                    }
+                }
+                if (!MT.SparseDeltas.empty())
+                {
+                    Skel.MorphTargets.push_back(std::move(MT));
+                }
+            }
+        }
+        if (!Skel.MorphTargets.empty())
+        {
+            UNICORN_LOG(LogAssetCore, Display, "导入 MorphTargets=%zu, 权重轨道=%zu",
+                Skel.MorphTargets.size(), Skel.MorphTracks.size());
         }
     }
 

@@ -67,6 +67,8 @@ private:
         FRHIBufferRef IndexBuffer;
         FRHIBufferRef RTTriangleMaterialBuffer;
         FRHIBufferRef RTMaterialBuffer;
+        FRHIBufferRef MorphDataBuffer; // Sparse per-vertex ranges + FMorphDeltaGPU table (M30-4)
+        uint32 MorphTargetCount = 0;
         uint32 CachedTextureBindingSignature = 0;
         uint32 VertexCount = 0;
         uint32 IndexCount = 0;
@@ -78,6 +80,7 @@ private:
         const UStaticMesh* SourceMesh = nullptr;
         FRHIBufferRef SkinnedVertexBuffers[2]; // Per-instance ping-pong Curr & Prev
         FRHIBufferRef BoneBuffers[GMaxFramesInFlight];
+        FRHIBufferRef MorphWeightBuffers[GMaxFramesInFlight]; // M30-4 per-instance per-frame weights
         ERHIAccess LastSkinnedAccess[2]{ ERHIAccess::Unknown, ERHIAccess::Unknown };
         uint32 PingPongIdx = 0;
         uint32 ActiveCurrBufIdx = 0;

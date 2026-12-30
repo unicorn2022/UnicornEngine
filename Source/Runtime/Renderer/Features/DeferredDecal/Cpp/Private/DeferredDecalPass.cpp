@@ -148,7 +148,12 @@ void FDeferredDecalPass::AddToRDG(
         Packed[i].ColorAndOpacity[0] = Src.Color.X;
         Packed[i].ColorAndOpacity[1] = Src.Color.Y;
         Packed[i].ColorAndOpacity[2] = Src.Color.Z;
-        Packed[i].ColorAndOpacity[3] = Src.Opacity;
+        float DecayFade = 1.0f;
+        if (Src.LifetimeSec > 1e-4f)
+        {
+            DecayFade = std::clamp(1.0f - Src.AgeSec / Src.LifetimeSec, 0.0f, 1.0f);
+        }
+        Packed[i].ColorAndOpacity[3] = Src.Opacity * DecayFade;
         Packed[i].RoughMetalPad[0]   = Src.Roughness;
         Packed[i].RoughMetalPad[1]   = Src.Metallic;
         Packed[i].RoughMetalPad[2]   = 0.0f;
