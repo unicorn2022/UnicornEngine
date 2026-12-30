@@ -150,6 +150,7 @@ public:
 
     FIntPoint GetSize() const override { return Size; }
     void Resize(uint32 NewWidth, uint32 NewHeight) override;
+    bool NeedsResize() const override { return bNeedsResize.load(std::memory_order_acquire); }
     FRHITextureRef GetCurrentBackBuffer() const override;
     FRHITextureRef GetBackBufferByIndex(uint32 Index) const;
     FRHITextureRef GetDepthTexture() const override { return DepthTexture; }

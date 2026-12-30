@@ -249,14 +249,22 @@ bool FVulkanViewport::AcquireNextImage(VkSemaphore SignalSemaphore, uint32& OutI
     {
         return false;
     }
-    if (Res == VK_ERROR_OUT_OF_DATE_KHR)
+    if (Res == VK_ERROR_OUT_OF_DATE_KHR || Res == VK_ERROR_SURFACE_LOST_KHR)
     {
+        UNICORN_LOG(LogVulkanRHI, Warning, "vkAcquireNextImageKHR 需要重建交换链: VkResult=%d", static_cast<int>(Res));
         bNeedsResize.store(true, std::memory_order_release);
         return false;
     }
     if (Res == VK_SUBOPTIMAL_KHR)
     {
+        UNICORN_LOG(LogVulkanRHI, Warning, "vkAcquireNextImageKHR 返回 VK_SUBOPTIMAL_KHR，标记重建交换链");
         bNeedsResize.store(true, std::memory_order_release);
+    }
+    else if (Res != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogVulkanRHI, Error, "vkAcquireNextImageKHR 失败: VkResult=%d", static_cast<int>(Res));
+        bNeedsResize.store(true, std::memory_order_release);
+        return false;
     }
     CurrentImageIndex.store(OutImageIndex, std::memory_order_release);
     return Res == VK_SUCCESS || Res == VK_SUBOPTIMAL_KHR;
@@ -273,10 +281,17 @@ bool FVulkanViewport::Present(VkQueue Queue, VkSemaphore WaitSemaphore, uint32 I
     Info.pImageIndices = &ImageIndex;
 
     const VkResult Res = vkQueuePresentKHR(Queue, &Info);
-    if (Res == VK_ERROR_OUT_OF_DATE_KHR || Res == VK_SUBOPTIMAL_KHR)
+    if (Res == VK_ERROR_OUT_OF_DATE_KHR || Res == VK_SUBOPTIMAL_KHR || Res == VK_ERROR_SURFACE_LOST_KHR)
     {
+        UNICORN_LOG(LogVulkanRHI, Warning, "vkQueuePresentKHR 需要重建交换链: VkResult=%d (ImageIndex=%u)", static_cast<int>(Res), ImageIndex);
         bNeedsResize.store(true, std::memory_order_release);
         return false;
     }
-    return Res == VK_SUCCESS;
+    if (Res != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogVulkanRHI, Error, "vkQueuePresentKHR 失败: VkResult=%d (ImageIndex=%u)", static_cast<int>(Res), ImageIndex);
+        bNeedsResize.store(true, std::memory_order_release);
+        return false;
+    }
+    return true;
 }

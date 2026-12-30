@@ -6,6 +6,7 @@
 #include "Profiling/ThreadTimelineProfiler.h"
 
 #include <SDL.h>
+#include <SDL_vulkan.h>
 #include <imgui.h>
 #include <imgui_internal.h>
 #include <imgui_impl_sdl2.h>
@@ -681,11 +682,48 @@ void UEditorEngine::RestoreEditorAfterPIE()
     {
         SDL_SetWindowTitle(Window, InitParams.WindowTitle.c_str());
     }
+
+    // Wait for GPU to settle and rebuild swapchain cleanly after child PIE process exits
+    FRenderThread::Get().Flush();
+    VulkanRHI.FlushRHIThread();
+    VulkanRHI.WaitIdle();
+
+    int DrawW = 0;
+    int DrawH = 0;
+    if (Window)
+    {
+        SDL_Vulkan_GetDrawableSize(Window, &DrawW, &DrawH);
+    }
+    if (DrawW > 0 && DrawH > 0 && VulkanRHI.GetViewport())
+    {
+        ResetAllTransientPools();
+        Pipeline.ResetHistoryResources();
+        VulkanRHI.GetViewport()->Resize(static_cast<uint32>(DrawW), static_cast<uint32>(DrawH));
+    }
+    bPendingPIESwapchainRecreate = false;
+
+    if (bImGuiInitialized)
+    {
+        ImGuiIO& IO = ImGui::GetIO();
+        IO.ClearInputKeys();
+        for (int i = 0; i < IM_ARRAYSIZE(IO.MouseDown); ++i)
+        {
+            IO.MouseDown[i] = false;
+        }
+    }
 }
 
 bool UEditorEngine::ShouldSuspendMainLoop()
 {
 #ifdef _WIN32
+    if (bRequestEnterPIE && !bInPIE)
+    {
+        bRequestEnterPIE = false;
+        FRenderThread::Get().Flush();
+        VulkanRHI.FlushRHIThread();
+        VulkanRHI.WaitIdle();
+        EnterPIE();
+    }
     if (!bInPIE)
     {
         return false;
@@ -999,6 +1037,11 @@ bool UEditorEngine::HandleEvent(const SDL_Event& Ev)
 #ifdef _WIN32
     if (bInPIE)
     {
+        if (Ev.type == SDL_WINDOWEVENT && Ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
+        {
+            bPendingPIESwapchainRecreate = true;
+            return true;
+        }
         if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_ESCAPE && (Ev.key.keysym.mod & KMOD_SHIFT) != 0)
         {
             ExitPIE();
@@ -1006,6 +1049,24 @@ bool UEditorEngine::HandleEvent(const SDL_Event& Ev)
         return true;
     }
 #endif
+    if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_SPACE && Ev.key.repeat == 0 && !ActiveImportTask && ActiveWorld)
+    {
+        const bool bTypingText = bImGuiInitialized && ImGui::GetIO().WantTextInput;
+        if (!bTypingText)
+        {
+            auto& Seq = ActiveWorld->AnimationSequence;
+            bool bResetFromEnd = false;
+            if (!Seq.bPlaying && !Seq.bLoop && Seq.Duration > 0.0f && Seq.CurrentTime >= Seq.Duration - 1e-3f)
+            {
+                Seq.CurrentTime = 0.0f;
+                bResetFromEnd = true;
+            }
+            Seq.bPlaying = !Seq.bPlaying;
+            SyncSceneBGMWithSequence(ActiveWorld.get(), bResetFromEnd);
+            ShowSceneToast(Seq.bPlaying ? "动画序列：已播放 (Space)" : "动画序列：已暂停 (Space)");
+            return true;
+        }
+    }
     if (bImGuiInitialized)
     {
         ImGui_ImplSDL2_ProcessEvent(&Ev);
@@ -1221,7 +1282,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         {
             ImGui::PushStyleColor(ImGuiCol_Button, SRGBToLinear(ImVec4(0.14f, 0.52f, 0.28f, 1.0f)));
             if (ImGui::SmallButton(LOCTEXT("Toolbar_PlayPIE", "运行 (PIE)").ToString().c_str()))
-                EnterPIE();
+                bRequestEnterPIE = true;
             ImGui::PopStyleColor();
         }
         else

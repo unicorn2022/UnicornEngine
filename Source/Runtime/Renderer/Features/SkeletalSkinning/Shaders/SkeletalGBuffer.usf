@@ -31,6 +31,7 @@ struct FVSOutput
     [[vk::location(1)]] float4 CurrClipUnjit : TEXCOORD1;
     [[vk::location(2)]] float4 PrevClipUnjit : TEXCOORD2;
     [[vk::location(3)]] float2 UV            : TEXCOORD3;
+    [[vk::location(4)]] float3 WorldPosRel   : TEXCOORD4;
 };
 
 struct FGBufferOutput
@@ -41,7 +42,7 @@ struct FGBufferOutput
     float2 MotionVector : SV_TARGET3;
 };
 
-FVSOutput MainVS(FVSInput Input)
+FVSOutput MainVS(FVSInput Input, uint VertexID : SV_VertexID)
 {
     FVSOutput Out;
     Out.Position = mul(PC.MVP, float4(Input.Position, 1.0));
@@ -52,8 +53,17 @@ FVSOutput MainVS(FVSInput Input)
     FSkeletalDrawMatricesGPU DM = MatBuf.Load<FSkeletalDrawMatricesGPU>(InstIdx * sizeof(FSkeletalDrawMatricesGPU));
     float4x4 CurrMVPUnjit = UnpackMat4(DM.CurrMVPUnjit);
     float4x4 PrevMVPUnjit = UnpackMat4(DM.PrevMVPUnjit);
+
+    float3 PrevLocalPos = Input.Position;
+    if (DM.ExtraParams[3] != 0u)
+    {
+        ByteAddressBuffer PrevVB = BindlessBuffers[NonUniformResourceIndex(DM.ExtraParams[0])];
+        FSkinnedOutVertexGPU PrevV = PrevVB.Load<FSkinnedOutVertexGPU>(VertexID * sizeof(FSkinnedOutVertexGPU));
+        PrevLocalPos = float3(PrevV.PosX, PrevV.PosY, PrevV.PosZ);
+    }
+
     Out.CurrClipUnjit = mul(CurrMVPUnjit, float4(Input.Position, 1.0));
-    Out.PrevClipUnjit = mul(PrevMVPUnjit, float4(Input.Position, 1.0));
+    Out.PrevClipUnjit = mul(PrevMVPUnjit, float4(PrevLocalPos, 1.0));
 
     float3 WN = float3(
         dot(PC.NormalRow0.xyz, Input.Normal),
@@ -61,12 +71,23 @@ FVSOutput MainVS(FVSInput Input)
         dot(PC.NormalRow2.xyz, Input.Normal)
     );
     Out.WorldNormal = normalize(WN);
+    Out.WorldPosRel = float3(
+        dot(PC.NormalRow0.xyz, Input.Position),
+        dot(PC.NormalRow1.xyz, Input.Position),
+        dot(PC.NormalRow2.xyz, Input.Position)
+    );
     Out.UV = Input.UV;
     return Out;
 }
 
 FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
 {
+    // Compute screen-space derivatives unconditionally before any branch or discard
+    float3 dp1 = ddx(Input.WorldPosRel);
+    float3 dp2 = ddy(Input.WorldPosRel);
+    float2 duv1 = ddx(Input.UV);
+    float2 duv2 = ddy(Input.UV);
+
     FGBufferOutput Out;
     uint PackedDraw = asuint(PC.NormalRow2.w);
     uint DrawBufIdx = PackedDraw >> 16u;
@@ -77,6 +98,7 @@ FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
     uint MRTexIdx     = DM.TexParams[1];
     uint SampIdx      = DM.TexParams[2];
     uint Flags        = DM.TexParams[3];
+    uint NormalTexIdx = DM.ExtraParams[1];
 
     float3 Albedo = PC.BaseColor.rgb;
     float Metallic = PC.NormalRow0.w;
@@ -84,7 +106,7 @@ FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
     SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SampIdx)];
     if (AlbedoTexIdx != 0xFFFFu)
     {
-        float4 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].Sample(Samp, Input.UV);
+        float4 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].SampleBias(Samp, Input.UV, -0.5);
         if ((Flags & 1u) != 0u)
         {
             float Cutoff = float(Flags >> 16u) / 65535.0;
@@ -97,7 +119,7 @@ FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
     }
     if (MRTexIdx != 0xFFFFu)
     {
-        float4 MR = BindlessTextures[NonUniformResourceIndex(MRTexIdx)].Sample(Samp, Input.UV);
+        float4 MR = BindlessTextures[NonUniformResourceIndex(MRTexIdx)].SampleBias(Samp, Input.UV, -0.5);
         Roughness = clamp(Roughness * MR.g, 0.05, 1.0);
         Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
     }
@@ -106,6 +128,24 @@ FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
     if (!bIsFrontFace)
     {
         N = -N;
+    }
+
+    if (NormalTexIdx != 0xFFFFu)
+    {
+        float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleBias(Samp, Input.UV, -0.5).rgb * 2.0 - 1.0;
+        float3 dp2perp = cross(dp2, N);
+        float3 dp1perp = cross(N, dp1);
+        float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+        float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+        float InvMax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-12));
+        if (dot(T, T) > 1e-10 && dot(B, B) > 1e-10)
+        {
+            float3 Perturbed = T * (InvMax * NMap.x) + B * (InvMax * NMap.y) + N * NMap.z;
+            if (dot(Perturbed, Perturbed) > 1e-10)
+            {
+                N = normalize(Perturbed);
+            }
+        }
     }
 
     float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;

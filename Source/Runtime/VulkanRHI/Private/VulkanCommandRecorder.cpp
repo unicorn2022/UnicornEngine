@@ -272,12 +272,26 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
             }
         }
 
-        vkResetCommandPool(Device, Sync.CommandPool, 0);
+        const VkResult ResetRes = vkResetCommandPool(Device, Sync.CommandPool, 0);
+        if (ResetRes != VK_SUCCESS)
+        {
+            UNICORN_LOG(LogVulkanRHI, Error, "vkResetCommandPool 失败: VkResult=%d (Frame=%llu, Slot=%u)",
+                static_cast<int>(ResetRes), static_cast<unsigned long long>(FrameNum), Slot);
+            FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
+            return;
+        }
 
         VkCommandBufferBeginInfo BeginInfo{};
         BeginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         BeginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        vkBeginCommandBuffer(Sync.CommandBuffer, &BeginInfo);
+        const VkResult BeginRes = vkBeginCommandBuffer(Sync.CommandBuffer, &BeginInfo);
+        if (BeginRes != VK_SUCCESS)
+        {
+            UNICORN_LOG(LogVulkanRHI, Error, "vkBeginCommandBuffer 失败: VkResult=%d (Frame=%llu, Slot=%u)",
+                static_cast<int>(BeginRes), static_cast<unsigned long long>(FrameNum), Slot);
+            FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
+            return;
+        }
 
         if (Sync.TimestampQueryPool != VK_NULL_HANDLE)
         {
@@ -299,10 +313,14 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         FTransferStats XferStats{};
         FDrawStats DrawStats{};
         uint32 BarrierCount = 0;
+        bool bPacketFlushesAS = false;
         Job.Packet->ForEachCommand([&](ERHICommandType Type, const void* Payload)
         {
             switch (Type)
             {
+            case ERHICommandType::FlushPendingASBuilds:
+                bPacketFlushesAS = true;
+                break;
             case ERHICommandType::TransitionTexture:
             case ERHICommandType::TransitionBuffer:
             case ERHICommandType::RHIMemoryBarrier:
@@ -364,14 +382,24 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
                 break;
             }
         });
-        FlushPendingASBuilds(Sync.CommandBuffer);
+        if (!bPacketFlushesAS)
+        {
+            FlushPendingASBuilds(Sync.CommandBuffer);
+        }
         RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync, ImageIndex);
         if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex < GMaxTimestampQueriesPerFrame)
         {
             Sync.FrameEndQuery = Sync.NextQueryIndex++;
             vkCmdWriteTimestamp2(Sync.CommandBuffer, VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT, Sync.TimestampQueryPool, Sync.FrameEndQuery);
         }
-        vkEndCommandBuffer(Sync.CommandBuffer);
+        const VkResult EndRes = vkEndCommandBuffer(Sync.CommandBuffer);
+        if (EndRes != VK_SUCCESS)
+        {
+            UNICORN_LOG(LogVulkanRHI, Error, "vkEndCommandBuffer 失败: VkResult=%d (Frame=%llu, Slot=%u)",
+                static_cast<int>(EndRes), static_cast<unsigned long long>(FrameNum), Slot);
+            FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
+            return;
+        }
         if (XferStats.CopyCount > 0 && DrawStats.DrawCalls == 0 && DrawStats.Dispatches == 0)
         {
             XferStats.BarrierCount = static_cast<uint16>(std::min<uint32>(BarrierCount, 65535u));
@@ -422,7 +450,30 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     {
         UNICORN_TIMELINE_SCOPE(FrameNum, EThreadLane::RHIThread, ESpanCategory::SubmitPresent, "队列提交与呈现");
         std::lock_guard QueueLock(GraphicsQueueMutex);
-        check(vkQueueSubmit2(GraphicsQueue, 1, &SubInfo, VK_NULL_HANDLE) == VK_SUCCESS);
+        const VkResult SubmitRes = vkQueueSubmit2(GraphicsQueue, 1, &SubInfo, VK_NULL_HANDLE);
+        if (SubmitRes != VK_SUCCESS)
+        {
+            UNICORN_LOG(LogVulkanRHI, Error,
+                "vkQueueSubmit2 失败: VkResult=%d | Frame=%llu | Slot=%u | bPresent=%d | ImageIndex=%u | SignalVal=%llu",
+                static_cast<int>(SubmitRes),
+                static_cast<unsigned long long>(FrameNum),
+                Slot,
+                Job.bPresent ? 1 : 0,
+                ImageIndex,
+                static_cast<unsigned long long>(SignalVal));
+            Sync.SubmittedTimelineValue = 0;
+            if (SubmitRes == VK_ERROR_OUT_OF_DATE_KHR || SubmitRes == VK_ERROR_SURFACE_LOST_KHR)
+            {
+                if (Viewport)
+                {
+                    Viewport->bNeedsResize.store(true, std::memory_order_release);
+                }
+                RHIFrameSpan.Finish();
+                FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
+                return;
+            }
+            check(SubmitRes == VK_SUCCESS);
+        }
 
         if (Job.bPresent)
         {

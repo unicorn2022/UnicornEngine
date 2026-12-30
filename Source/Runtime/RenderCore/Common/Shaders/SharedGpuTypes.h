@@ -565,12 +565,13 @@ struct FForwardDrawMatricesGPU
     FShaderMat4 PrevMVPUnjit; // 64..127
 };
 
-// 144 bytes skeletal draw matrices
+// 160 bytes skeletal draw matrices
 struct FSkeletalDrawMatricesGPU
 {
-    FShaderMat4 CurrMVPUnjit;  //   0..63
-    FShaderMat4 PrevMVPUnjit;  //  64..127
-    UNICORN_UINT TexParams[4]; // 128..143
+    FShaderMat4 CurrMVPUnjit;   //   0..63
+    FShaderMat4 PrevMVPUnjit;   //  64..127
+    UNICORN_UINT TexParams[4];  // 128..143 (AlbedoTexIdx, MRTexIdx, SamplerIdx, Flags)
+    UNICORN_UINT ExtraParams[4];// 144..159 (PrevSkinnedVBBufIdx, NormalTexIdx, Reserved, bHasPrevSkinnedVB)
 };
 
 // 144 bytes vegetation draw matrices
@@ -823,7 +824,7 @@ static_assert(sizeof(FDDGIVoxelCellGPU) == 16, "FDDGIVoxelCellGPU must be 16 byt
 static_assert(sizeof(FVisResolveCameraGPU) == 336, "FVisResolveCameraGPU must be 336 bytes");
 static_assert(sizeof(FTAAViewUniformGPU) == 128, "FTAAViewUniformGPU must be 128 bytes");
 static_assert(sizeof(FForwardDrawMatricesGPU) == 128, "FForwardDrawMatricesGPU must be 128 bytes");
-static_assert(sizeof(FSkeletalDrawMatricesGPU) == 144, "FSkeletalDrawMatricesGPU must be 144 bytes");
+static_assert(sizeof(FSkeletalDrawMatricesGPU) == 160, "FSkeletalDrawMatricesGPU must be 160 bytes");
 static_assert(sizeof(FVegetationDrawMatricesGPU) == 144, "FVegetationDrawMatricesGPU must be 144 bytes");
 static_assert(sizeof(FSkinnedOutVertexGPU) == 32, "FSkinnedOutVertexGPU must be 32 bytes");
 static_assert(sizeof(FTranslucentViewFullGPU) == 368, "FTranslucentViewFullGPU must be 368 bytes");

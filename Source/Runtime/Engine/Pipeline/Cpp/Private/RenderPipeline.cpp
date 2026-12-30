@@ -101,6 +101,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
 
 void FRenderPipeline::ResetHistoryResources()
 {
+    SkeletalSkinningPass.ResetHistoryResources();
     SSGIPass.ResetHistoryResources();
     ReSTIRGIPass.ResetHistoryResources();
     SVGFDenoiserPass.ResetHistoryResources();

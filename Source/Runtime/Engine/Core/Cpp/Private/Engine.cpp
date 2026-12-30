@@ -967,6 +967,18 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         bWasSuspended = false;
         LastFrameTime = Now;
 
+        if (VulkanRHI.GetViewport() && VulkanRHI.GetViewport()->NeedsResize())
+        {
+            int DrawW = 0, DrawH = 0;
+            SDL_Vulkan_GetDrawableSize(Window, &DrawW, &DrawH);
+            if (DrawW > 0 && DrawH > 0)
+            {
+                FRenderThread::Get().Flush();
+                ResetAllTransientPools();
+                VulkanRHI.GetViewport()->Resize(static_cast<uint32>(DrawW), static_cast<uint32>(DrawH));
+            }
+        }
+
         TickAndRenderFrame(DeltaSec, TimeSec, FrameIndex++);
         if (!bDeterministicStep && InitParams.SmokeFrames == 0 && ActiveWorld)
         {
@@ -1175,9 +1187,10 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
                 UNICORN_LOG(LogTemp, Display, "[PIE] 状态机 Speed=%.0f (%s)", Speed, Label);
             };
 
-            if (Ev.key.keysym.sym == SDLK_SPACE)
+            if (Ev.key.keysym.sym == SDLK_SPACE && Ev.key.repeat == 0)
             {
                 ActiveWorld->AnimationSequence.bPlaying = !ActiveWorld->AnimationSequence.bPlaying;
+                SyncSceneBGMWithSequence(ActiveWorld.get(), /*bUserScrubbed=*/false);
                 UNICORN_LOG(LogTemp, Display, "[PIE] 动画序列已%s", ActiveWorld->AnimationSequence.bPlaying ? "播放" : "暂停");
             }
             else if (Ev.key.keysym.sym == SDLK_F1)

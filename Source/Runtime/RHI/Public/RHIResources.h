@@ -78,6 +78,7 @@ public:
     virtual ~FRHIViewport() = default;
     virtual FIntPoint GetSize() const = 0;
     virtual void Resize(uint32 NewWidth, uint32 NewHeight) = 0;
+    virtual bool NeedsResize() const { return false; }
     virtual TSharedPtr<FRHITexture> GetCurrentBackBuffer() const = 0;
     virtual TSharedPtr<FRHITexture> GetDepthTexture() const = 0;
 };

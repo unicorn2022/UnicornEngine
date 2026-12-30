@@ -83,7 +83,9 @@ private:
     TSharedPtr<UWorld> EditorWorld;
     TSharedPtr<UWorld> PIEWorld;
     bool bInPIE = false;
+    bool bRequestEnterPIE = false;
     bool bPendingPIESuspendFlush = false;
+    bool bPendingPIESwapchainRecreate = false;
     void* PIEProcessHandle = nullptr;
     uint32 PIEProcessId = 0;
     FString PIESnapshotPath;

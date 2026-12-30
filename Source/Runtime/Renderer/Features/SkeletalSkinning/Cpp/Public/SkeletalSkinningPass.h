@@ -42,6 +42,7 @@ public:
 
     bool Initialize(class FDynamicRHI& RHI);
     void Shutdown();
+    void ResetHistoryResources();
 
     void AddSkinningComputeToRDG(
         FRDGBuilder& Builder,
@@ -79,7 +80,10 @@ private:
         FRHIBufferRef BoneBuffers[GMaxFramesInFlight];
         ERHIAccess LastSkinnedAccess[2]{ ERHIAccess::Unknown, ERHIAccess::Unknown };
         uint32 PingPongIdx = 0;
+        uint32 ActiveCurrBufIdx = 0;
+        uint32 ActivePrevBufIdx = 0;
         bool bHasPrevFrame = false;
+        bool bPrevValidForDraw = false;
     };
 
     FAssetRestCache* GetOrCreateRestCache(class FDynamicRHI& RHI, const UStaticMesh* Mesh);
@@ -94,6 +98,7 @@ private:
     TMap<const UStaticMesh*, FAssetRestCache> AssetRestCaches;
     TMap<uint64, FInstanceSkinState> InstanceStates;
     TMap<uint64, FRDGBufferHandle> FrameSkinnedVBHandles;
+    TMap<uint64, FRDGBufferHandle> FramePrevSkinnedVBHandles;
     TArray<FSkinnedShadowDrawItem> LastShadowDrawItems;
     TArray<FSkinnedRTInstanceInput> LastRTInputs;
 };

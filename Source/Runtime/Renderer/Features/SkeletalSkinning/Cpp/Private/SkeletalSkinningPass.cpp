@@ -187,14 +187,6 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
     PDesc.DebugName = "SkeletalGBufferPSO";
     GBufferPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
-    struct FSkeletalDrawMatricesGPU
-    {
-        float CurrMVPUnjit[16];
-        float PrevMVPUnjit[16];
-        uint32 TexParams[4]; // x=AlbedoTexIdx, y=MRTexIdx, z=SamplerIdx, w=Flags
-    };
-    static_assert(sizeof(FSkeletalDrawMatricesGPU) == 144, "FSkeletalDrawMatricesGPU must be 144 bytes");
-
     LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f });
 
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
@@ -209,9 +201,19 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
     return SkinningPSO && GBufferPSO && LinearRepeatSampler && DrawMatrixBuffers[0];
 }
 
+void FSkeletalSkinningPass::ResetHistoryResources()
+{
+    for (auto& [Key, State] : InstanceStates)
+    {
+        State.bHasPrevFrame = false;
+        State.bPrevValidForDraw = false;
+    }
+}
+
 void FSkeletalSkinningPass::Shutdown()
 {
     FrameSkinnedVBHandles.clear();
+    FramePrevSkinnedVBHandles.clear();
     InstanceStates.clear();
     AssetRestCaches.clear();
     LastShadowDrawItems.clear();
@@ -429,6 +431,7 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
     LastShadowDrawItems.clear();
     LastRTInputs.clear();
     FrameSkinnedVBHandles.clear();
+    FramePrevSkinnedVBHandles.clear();
     if (!SkinningPSO || !GDynamicRHI || Scene.SkeletalMeshes.empty())
     {
         return;
@@ -450,10 +453,27 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         if (!State) continue;
 
         const uint32 CurrBufIdx = State->PingPongIdx;
+        const bool bHadPrev = State->bHasPrevFrame;
+        const uint32 PrevBufIdx = bHadPrev ? (1u - CurrBufIdx) : CurrBufIdx;
         const ERHIAccess PrevAccess = State->LastSkinnedAccess[CurrBufIdx];
-        State->PingPongIdx = 1u - State->PingPongIdx;
+
+        State->ActiveCurrBufIdx = CurrBufIdx;
+        State->ActivePrevBufIdx = PrevBufIdx;
+        State->bPrevValidForDraw = bHadPrev;
+        State->PingPongIdx = 1u - CurrBufIdx;
         State->bHasPrevFrame = true;
         State->LastSkinnedAccess[CurrBufIdx] = ERHIAccess::VertexBuffer;
+
+        if (bHadPrev && State->SkinnedVertexBuffers[PrevBufIdx])
+        {
+            FRDGBufferHandle PrevVBHandle = Builder.RegisterExternalBuffer(
+                "SkinnedPrevVB_Inst_" + std::to_string(i),
+                State->SkinnedVertexBuffers[PrevBufIdx],
+                State->LastSkinnedAccess[PrevBufIdx]);
+            Builder.QueueBufferExtraction(PrevVBHandle, ERHIAccess::SRVGraphics);
+            FramePrevSkinnedVBHandles[InstanceKey] = PrevVBHandle;
+            State->LastSkinnedAccess[PrevBufIdx] = ERHIAccess::SRVGraphics;
+        }
 
         TArray<FMatrix> SkinMats;
         if (Sk.PoseEval.bUseExplicitPose)
@@ -548,12 +568,6 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveMatBuf = DrawMatrixBuffers[Slot];
 
-    struct FSkeletalDrawMatricesGPU
-    {
-        float CurrMVPUnjit[16];
-        float PrevMVPUnjit[16];
-        uint32 TexParams[4];
-    };
     const uint32 SampIdx = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : 0u;
     TArray<FSkeletalDrawMatricesGPU> DrawMats;
     DrawMats.reserve(512);
@@ -564,6 +578,18 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
         const auto& Sk = Instances[i];
         const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * Sk.LocalToWorld;
         const FMatrix PrevUnjit = View.PrevViewProjMatrixUnjittered * Sk.PrevLocalToWorld;
+        const uint64 InstanceKey = (Sk.InstanceId != 0) ? Sk.InstanceId : (0x8000000000000000ull | static_cast<uint64>(i));
+        uint32 PrevVBBufIdx = 0u;
+        uint32 bHasPrevSkinned = 0u;
+        if (auto SIt = InstanceStates.find(InstanceKey); SIt != InstanceStates.end())
+        {
+            const auto& State = SIt->second;
+            if (State.bPrevValidForDraw && State.SkinnedVertexBuffers[State.ActivePrevBufIdx])
+            {
+                PrevVBBufIdx = State.SkinnedVertexBuffers[State.ActivePrevBufIdx]->GetBindlessIndex();
+                bHasPrevSkinned = 1u;
+            }
+        }
         if (Sk.Mesh && Sk.Mesh->HasSkeleton() && !Sk.Mesh->RenderData.LODs.empty() && !Sk.Mesh->RenderData.LODs[0].Sections.empty())
         {
             const auto& Secs = Sk.Mesh->RenderData.LODs[0].Sections;
@@ -572,10 +598,11 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
             {
                 if (DrawMats.size() >= 512) break;
                 FSkeletalDrawMatricesGPU DM{};
-                std::memcpy(DM.CurrMVPUnjit, CurrUnjit.Data(), 64);
-                std::memcpy(DM.PrevMVPUnjit, PrevUnjit.Data(), 64);
+                DM.CurrMVPUnjit.StoreFrom(CurrUnjit);
+                DM.PrevMVPUnjit.StoreFrom(PrevUnjit);
                 uint32 AlbedoIdx = 0xFFFFu;
                 uint32 MRIdx = 0xFFFFu;
+                uint32 NormalIdx = 0xFFFFu;
                 uint32 Flags = 0u;
                 if (Sec.MaterialIndex < Sk.Mesh->MaterialAlbedoTextures.size() && Sk.Mesh->MaterialAlbedoTextures[Sec.MaterialIndex])
                 {
@@ -585,27 +612,47 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
                 {
                     MRIdx = Sk.Mesh->MaterialMetallicRoughnessTextures[Sec.MaterialIndex]->GetBindlessIndex();
                 }
-                if (Sec.MaterialIndex < Mats.size() && Mats[Sec.MaterialIndex].bAlphaMasked)
+                if (Sec.MaterialIndex < Sk.Mesh->MaterialNormalTextures.size() && Sk.Mesh->MaterialNormalTextures[Sec.MaterialIndex])
                 {
-                    const uint32 CutoffU16 = static_cast<uint32>(std::clamp(Mats[Sec.MaterialIndex].AlphaCutoff, 0.01f, 0.99f) * 65535.0f);
-                    Flags = 1u | (CutoffU16 << 16u);
+                    NormalIdx = Sk.Mesh->MaterialNormalTextures[Sec.MaterialIndex]->GetBindlessIndex();
+                }
+                if (Sec.MaterialIndex < Mats.size())
+                {
+                    if (Mats[Sec.MaterialIndex].bAlphaMasked)
+                    {
+                        const uint32 CutoffU16 = static_cast<uint32>(std::clamp(Mats[Sec.MaterialIndex].AlphaCutoff, 0.01f, 0.99f) * 65535.0f);
+                        Flags = 1u | (CutoffU16 << 16u);
+                    }
+                    else if (Mats[Sec.MaterialIndex].IsTranslucent())
+                    {
+                        const uint32 CutoffU16 = static_cast<uint32>(0.35f * 65535.0f);
+                        Flags = 1u | (CutoffU16 << 16u);
+                    }
                 }
                 DM.TexParams[0] = AlbedoIdx;
                 DM.TexParams[1] = MRIdx;
                 DM.TexParams[2] = SampIdx;
                 DM.TexParams[3] = Flags;
+                DM.ExtraParams[0] = PrevVBBufIdx;
+                DM.ExtraParams[1] = NormalIdx;
+                DM.ExtraParams[2] = 0xFFFFu;
+                DM.ExtraParams[3] = bHasPrevSkinned;
                 DrawMats.push_back(DM);
             }
         }
         else if (DrawMats.size() < 512)
         {
             FSkeletalDrawMatricesGPU DM{};
-            std::memcpy(DM.CurrMVPUnjit, CurrUnjit.Data(), 64);
-            std::memcpy(DM.PrevMVPUnjit, PrevUnjit.Data(), 64);
+            DM.CurrMVPUnjit.StoreFrom(CurrUnjit);
+            DM.PrevMVPUnjit.StoreFrom(PrevUnjit);
             DM.TexParams[0] = 0xFFFFu;
             DM.TexParams[1] = 0xFFFFu;
             DM.TexParams[2] = SampIdx;
             DM.TexParams[3] = 0u;
+            DM.ExtraParams[0] = PrevVBBufIdx;
+            DM.ExtraParams[1] = 0xFFFFu;
+            DM.ExtraParams[2] = 0xFFFFu;
+            DM.ExtraParams[3] = bHasPrevSkinned;
             DrawMats.push_back(DM);
         }
     }
@@ -624,6 +671,13 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
         if (Handle.IsValid())
         {
             BufReads.push_back({ Handle, ERHIAccess::VertexBuffer });
+        }
+    }
+    for (const auto& [Key, Handle] : FramePrevSkinnedVBHandles)
+    {
+        if (Handle.IsValid())
+        {
+            BufReads.push_back({ Handle, ERHIAccess::SRVGraphics });
         }
     }
 
@@ -665,8 +719,7 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
                 auto SIt = InstanceStates.find(InstanceKey);
                 if (SIt == InstanceStates.end()) continue;
                 const auto& State = SIt->second;
-                const uint32 CurrBufIdx = 1u - State.PingPongIdx;
-                Cmd.BindVertexBuffer(State.SkinnedVertexBuffers[CurrBufIdx], 0);
+                Cmd.BindVertexBuffer(State.SkinnedVertexBuffers[State.ActiveCurrBufIdx], 0);
                 Cmd.BindIndexBuffer(RIt->second.IndexBuffer, 0, true);
 
                 const FMatrix MVP = View.ViewProjMatrix * Sk.LocalToWorld;
