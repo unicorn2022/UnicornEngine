@@ -459,8 +459,8 @@ def convert_vmd_clip(
 
     vmd_names = [
         "全ての親", "センター", "グルーブ", "下半身", "上半身", "上半身2", "首", "頭", "両目",
-        "左肩", "右肩", "左腕", "右腕", "左ひじ", "右ひじ", "左手首", "右手首",
-        "左足ＩＫ", "右足ＩＫ", "左足", "右足", "左足首", "右足首",
+        "左肩", "右肩", "左腕", "右腕", "左ひじ", "右ひじ", "左手捩", "右手捩", "左手首", "右手首",
+        "左足ＩＫ", "右足ＩＫ", "左足", "右足", "左ひざ", "右ひざ", "左足首", "右足首",
     ]
     for side in ("左", "右"):
         for fbase, digits in (("親指", ("１", "２")), ("人指", ("１", "２", "３")),
@@ -468,6 +468,14 @@ def convert_vmd_clip(
                               ("小指", ("１", "２", "３"))):
             for d in digits:
                 vmd_names.append(f"{side}{fbase}{d}")
+
+    def track_has_motion(t_list: Optional[list]) -> bool:
+        if not t_list or len(t_list) <= 1:
+            return False
+        for _fr, p, q, _ib in t_list:
+            if float(np.linalg.norm(p)) > 1e-4 or float(np.linalg.norm(q[:3])) > 1e-4:
+                return True
+        return False
 
     sampled = {nm: sample_vmd_track(tracks.get(nm), n_frames) for nm in vmd_names}
 
@@ -548,9 +556,14 @@ def convert_vmd_clip(
         wr_arr, tw_arr = alloc_rc(wr_i), alloc_rc(tw_i)
         tw123_arrs = [alloc_rc(k) for k in tw123]
         _, wr_qs = sampled[f"{side}手首"]
+        _, tw_qs = sampled[f"{side}手捩"]
+        has_vmd_tw = track_has_motion(tracks.get(f"{side}手捩"))
         for i in range(n_frames):
             q_wr_raw = rig.world_delta_to_local(wr_i, wr_qs[i])
             swing, twist_rad = swing_twist_y(q_mul(q_conj(rig.rest_r[wr_i]), q_wr_raw))
+            if has_vmd_tw:
+                _, vmd_tw_rad = swing_twist_y(q_mul(q_conj(rig.rest_r[tw_i]), rig.world_delta_to_local(tw_i, tw_qs[i])))
+                twist_rad += vmd_tw_rad
             twist_rad = max(-math.radians(85.0), min(math.radians(85.0), twist_rad))
             wr_arr[i] = q_norm(q_mul(rig.rest_r[wr_i], swing))
             tw_arr[i] = q_norm(q_mul(rig.rest_r[tw_i], q_from_axis_angle(np.array([0.0, 1.0, 0.0]), twist_rad)))
@@ -575,60 +588,134 @@ def convert_vmd_clip(
                     arr[j] = rig.world_delta_to_local(ni, qs[min(n_frames - 1, j * 2)])
                 rot_sec[ni] = arr
 
-    # Real MMD Leg CCD-IK
+    # Real MMD Leg CCD-IK (or Direct-FK Legs for MotionBuilder-baked VMDs)
     _, lower_qs = sampled["下半身"]
+    use_leg_ik = track_has_motion(tracks.get("左足ＩＫ")) or track_has_motion(tracks.get("右足ＩＫ"))
     ik_errs = []
     thigh_lift = {"左": np.zeros(n_frames), "右": np.zeros(n_frames)}
-    for side in ("左", "右"):
-        hip_d = rig.idx(f"{side}足D")
-        knee_d = rig.idx(f"{side}ひざD")
-        ank_d = rig.idx(f"{side}足首D")
-        toe_i = rig.idx(f"{side}足先EX")
-        hip_m, knee_m, ank_m = rig.idx(f"{side}足"), rig.idx(f"{side}ひざ"), rig.idx(f"{side}足首")
-        hd_a, kd_a, ad_a, toe_a = alloc_rc(hip_d), alloc_rc(knee_d), alloc_rc(ank_d), alloc_rc(toe_i)
-        hm_a, km_a, am_a = alloc_rc(hip_m), alloc_rc(knee_m), alloc_rc(ank_m)
+    if use_leg_ik:
+        for side in ("左", "右"):
+            hip_d = rig.idx(f"{side}足D")
+            knee_d = rig.idx(f"{side}ひざD")
+            ank_d = rig.idx(f"{side}足首D")
+            toe_i = rig.idx(f"{side}足先EX")
+            hip_m, knee_m, ank_m = rig.idx(f"{side}足"), rig.idx(f"{side}ひざ"), rig.idx(f"{side}足首")
+            hd_a, kd_a, ad_a, toe_a = alloc_rc(hip_d), alloc_rc(knee_d), alloc_rc(ank_d), alloc_rc(toe_i)
+            hm_a, km_a, am_a = alloc_rc(hip_m), alloc_rc(knee_m), alloc_rc(ank_m)
 
-        ik_pos, ik_rot = sampled[f"{side}足ＩＫ"]
-        _, pre_hip = sampled[f"{side}足"]
-        _, ank_r = sampled[f"{side}足首"]
-        rest_ank_wp = rig.rest_wp[ank_d]
+            ik_pos, ik_rot = sampled[f"{side}足ＩＫ"]
+            _, pre_hip = sampled[f"{side}足"]
+            _, ank_r = sampled[f"{side}足首"]
+            rest_ank_wp = rig.rest_wp[ank_d]
+            off_cg = rig.rest_wp[i_groove] - rig.rest_wp[i_center]
+            off_gw = rig.rest_wp[i_waist_root] - rig.rest_wp[i_groove]
+            off_wl = rig.rest_wp[i_lower] - rig.rest_wp[i_waist_root]
+            off_lh = rig.rest_wp[hip_d] - rig.rest_wp[i_lower]
+            hip_par_rest_wr = rig.rest_wr[rig.parent[hip_d]]
+
+            for i in range(n_frames):
+                q_cwd = root_rot_wd[i]
+                p_g = c_trans[i] + q_rot(q_cwd, off_cg)
+                p_w = p_g + q_rot(q_cwd, off_gw)
+                q_lw = q_mul(q_cwd, lower_qs[i])
+                p_l = p_w + q_rot(q_lw, off_wl)
+                hip_pos = p_l + q_rot(q_lw, off_lh)
+                par_leg_q = q_norm(q_mul(q_lw, hip_par_rest_wr))
+
+                tgt_ank = rest_ank_wp + ik_pos[i] + stage_offset
+                tgt_ank[1] = max(rest_ank_wp[1] - 0.005, tgt_ank[1])
+                qh_l, qk_l, qk_w, err = solve_mmd_leg_ccd_ik(
+                    hip_pos, par_leg_q, pre_hip[i], tgt_ank, hip_d, knee_d, ank_d, rig, max_iters=28,
+                )
+                ik_errs.append(err)
+
+                q_foot_wd = q_mul(ik_rot[i], ank_r[i])
+                q_ank_w = q_norm(q_mul(q_foot_wd, rig.rest_wr[ank_d]))
+                q_ank_l = q_norm(q_mul(q_conj(qk_w), q_ank_w))
+
+                rv_f = q_to_rotvec_deg(q_foot_wd)
+                toe_deg = -min(35.0, rv_f[0] * 0.65) if (tgt_ank[1] < rest_ank_wp[1] + 0.06 and rv_f[0] > 8.0) else 0.0
+                q_toe_l = rig.world_delta_to_local(toe_i, q_from_axis_angle(np.array([1.0, 0.0, 0.0]), math.radians(toe_deg)))
+
+                hd_a[i] = hm_a[i] = qh_l
+                kd_a[i] = km_a[i] = qk_l
+                ad_a[i] = am_a[i] = q_ank_l
+                toe_a[i] = q_toe_l
+
+                qh_w = q_norm(q_mul(par_leg_q, qh_l))
+                thigh_lift[side][i] = max(0.0, float(q_rot(qh_w, np.array([0.0, -1.0, 0.0]))[2]))
+    else:
         off_cg = rig.rest_wp[i_groove] - rig.rest_wp[i_center]
         off_gw = rig.rest_wp[i_waist_root] - rig.rest_wp[i_groove]
         off_wl = rig.rest_wp[i_lower] - rig.rest_wp[i_waist_root]
-        off_lh = rig.rest_wp[hip_d] - rig.rest_wp[i_lower]
-        hip_par_rest_wr = rig.rest_wr[rig.parent[hip_d]]
+        x_axis = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+        for side in ("左", "右"):
+            hip_d = rig.idx(f"{side}足D")
+            knee_d = rig.idx(f"{side}ひざD")
+            ank_d = rig.idx(f"{side}足首D")
+            toe_i = rig.idx(f"{side}足先EX")
+            hip_m, knee_m, ank_m = rig.idx(f"{side}足"), rig.idx(f"{side}ひざ"), rig.idx(f"{side}足首")
+            hd_a, kd_a, ad_a, toe_a = alloc_rc(hip_d), alloc_rc(knee_d), alloc_rc(ank_d), alloc_rc(toe_i)
+            hm_a, km_a, am_a = alloc_rc(hip_m), alloc_rc(knee_m), alloc_rc(ank_m)
+            _, pre_hip = sampled[f"{side}足"]
+            _, knee_r = sampled[f"{side}ひざ"]
+            _, ank_r = sampled[f"{side}足首"]
+            hip_par_rest_wr = rig.rest_wr[rig.parent[hip_d]]
+            for i in range(n_frames):
+                qh_l = rig.world_delta_to_local(hip_d, pre_hip[i])
+                rv_k = q_to_rotvec_deg(knee_r[i])
+                kx_deg = max(0.5, min(162.0, float(rv_k[0])))
+                qk_l = q_norm(q_mul(rig.rest_r[knee_d], q_from_axis_angle(x_axis, math.radians(kx_deg))))
+                q_ank_l = rig.world_delta_to_local(ank_d, ank_r[i])
+                q_toe_l = rig.rest_r[toe_i]
 
+                hd_a[i] = hm_a[i] = qh_l
+                kd_a[i] = km_a[i] = qk_l
+                ad_a[i] = am_a[i] = q_ank_l
+                toe_a[i] = q_toe_l
+
+                q_lw = q_mul(root_rot_wd[i], lower_qs[i])
+                par_leg_q = q_norm(q_mul(q_lw, hip_par_rest_wr))
+                qh_w = q_norm(q_mul(par_leg_q, qh_l))
+                thigh_lift[side][i] = max(0.0, float(q_rot(qh_w, np.array([0.0, -1.0, 0.0]))[2]))
+
+        # Smooth floor-contact anti-sink pass for Direct-FK legs
+        raw_lift = np.zeros(n_frames, dtype=np.float64)
+        leg_l = (rig.idx("左足D"), rig.idx("左ひざD"), rig.idx("左足首D"), rig.idx("左足先EX"))
+        leg_r = (rig.idx("右足D"), rig.idx("右ひざD"), rig.idx("右足首D"), rig.idx("右足先EX"))
+        off_lh_l = rig.rest_wp[leg_l[0]] - rig.rest_wp[i_lower]
+        off_lh_r = rig.rest_wp[leg_r[0]] - rig.rest_wp[i_lower]
+        par_rest_l = rig.rest_wr[rig.parent[leg_l[0]]]
+        par_rest_r = rig.rest_wr[rig.parent[leg_r[0]]]
         for i in range(n_frames):
             q_cwd = root_rot_wd[i]
             p_g = c_trans[i] + q_rot(q_cwd, off_cg)
             p_w = p_g + q_rot(q_cwd, off_gw)
             q_lw = q_mul(q_cwd, lower_qs[i])
             p_l = p_w + q_rot(q_lw, off_wl)
-            hip_pos = p_l + q_rot(q_lw, off_lh)
-            par_leg_q = q_norm(q_mul(q_lw, hip_par_rest_wr))
 
-            tgt_ank = rest_ank_wp + ik_pos[i] + stage_offset
-            tgt_ank[1] = max(rest_ank_wp[1] - 0.005, tgt_ank[1])
-            qh_l, qk_l, qk_w, err = solve_mmd_leg_ccd_ik(
-                hip_pos, par_leg_q, pre_hip[i], tgt_ank, hip_d, knee_d, ank_d, rig, max_iters=28,
-            )
-            ik_errs.append(err)
+            ank_ys = []
+            toe_ys = []
+            for (hd, kd, ad, td), off_lh, par_rest in ((leg_l, off_lh_l, par_rest_l), (leg_r, off_lh_r, par_rest_r)):
+                hip_pos = p_l + q_rot(q_lw, off_lh)
+                q_hw = q_norm(q_mul(q_norm(q_mul(q_lw, par_rest)), rot_core[hd][i]))
+                knee_pos = hip_pos + q_rot(q_hw, rig.rest_t[kd])
+                q_kw = q_norm(q_mul(q_hw, rot_core[kd][i]))
+                ank_pos = knee_pos + q_rot(q_kw, rig.rest_t[ad])
+                q_aw = q_norm(q_mul(q_kw, rot_core[ad][i]))
+                toe_pos = ank_pos + q_rot(q_aw, rig.rest_t[td])
+                ank_ys.append(float(ank_pos[1]))
+                toe_ys.append(float(toe_pos[1]))
 
-            q_foot_wd = q_mul(ik_rot[i], ank_r[i])
-            q_ank_w = q_norm(q_mul(q_foot_wd, rig.rest_wr[ank_d]))
-            q_ank_l = q_norm(q_mul(q_conj(qk_w), q_ank_w))
+            raw_lift[i] = max(0.0, 0.004 - min(toe_ys), 0.035 - min(ank_ys))
 
-            rv_f = q_to_rotvec_deg(q_foot_wd)
-            toe_deg = -min(35.0, rv_f[0] * 0.65) if (tgt_ank[1] < rest_ank_wp[1] + 0.06 and rv_f[0] > 8.0) else 0.0
-            q_toe_l = rig.world_delta_to_local(toe_i, q_from_axis_angle(np.array([1.0, 0.0, 0.0]), math.radians(toe_deg)))
-
-            hd_a[i] = hm_a[i] = qh_l
-            kd_a[i] = km_a[i] = qk_l
-            ad_a[i] = am_a[i] = q_ank_l
-            toe_a[i] = q_toe_l
-
-            qh_w = q_norm(q_mul(par_leg_q, qh_l))
-            thigh_lift[side][i] = max(0.0, float(q_rot(qh_w, np.array([0.0, -1.0, 0.0]))[2]))
+        kernel = np.array([1.0, 4.0, 6.0, 4.0, 1.0], dtype=np.float64)
+        kernel /= kernel.sum()
+        smooth_lift = np.convolve(np.pad(raw_lift, (2, 2), mode="edge"), kernel, mode="valid")
+        lift = np.maximum(raw_lift, smooth_lift)
+        c_trans[:, 1] += lift
+        tr_core[i_center] = c_trans
+        ik_errs = [0.0]
 
     # Secondary Physics (15 fps): Skirt, 8 Hems, Hair, Curls, Ribbons, Bows
     hem_names = [
@@ -755,7 +842,8 @@ def convert_vmd_clip(
 
     ik_arr = np.array(ik_errs)
     dur = float(times_30[-1])
-    print(f"[clip] {clip_name:18s} | {dur:6.2f}s | IK med={np.median(ik_arr)*1000:5.2f}mm | keys {raw_keys:,} -> {kept_keys:,} ({kept_keys*100.0/max(1,raw_keys):.1f}%)")
+    mode_str = f"IK med={np.median(ik_arr)*1000:5.2f}mm" if use_leg_ik else "mode=FK-Direct"
+    print(f"[clip] {clip_name:18s} | {dur:6.2f}s | {mode_str} | keys {raw_keys:,} -> {kept_keys:,} ({kept_keys*100.0/max(1,raw_keys):.1f}%)")
     return {
         "name": clip_name,
         "duration": dur,
@@ -1074,12 +1162,27 @@ def audit_vmd_against_rig(vmd_path: str, gltf: dict) -> bool:
     eye_keys = {k: active_bones.get(k, 0) for k in ("両目", "左目", "右目")}
     active_m = {k: v for k, v in morph_counts.items() if v > 1}
     matched_m = [k for k in active_m if k in rig_morphs]
-    missing_m = [k for k in active_m if k not in rig_morphs]
+    missing_m = [k for k, v in active_m.items() if k not in rig_morphs]
+
+    has_ik_legs = all(len(ik_y[k]) > 1 for k in ("左足ＩＫ", "右足ＩＫ"))
+    has_fk_legs = (
+        not has_ik_legs
+        and all(k in active_bones for k in ("左足", "左ひざ", "右足", "右ひざ"))
+        and ("グルーブ" in active_bones or "センター" in active_bones)
+    )
+    fk_upper_core = [
+        "上半身", "上半身2", "首", "頭",
+        "左肩", "右肩", "左腕", "右腕", "左ひじ", "右ひじ",
+        "左手首", "右手首",
+    ]
+    fk_core_absent = [k for k in fk_upper_core if k not in active_bones]
 
     print(f"\n=== AUDIT: {os.path.basename(vmd_path)} ===")
     print(f"  Model={model!r} | dur={max_f/VMD_FPS:.2f}s | bone_keys={bc:,} | morph_keys={mc:,}")
     print(f"  Active bones: {len(active_bones)} -> Matched={len(matched_b)}, Missing={len(missing_b)} {missing_b[:10]}")
     print(f"  Core bones: {len(core_req)-len(core_absent)}/{len(core_req)} (absent={core_absent})")
+    if has_fk_legs:
+        print(f"  [mode] Direct-FK Legs (no active 足ＩＫ; upper/arm core={len(fk_upper_core)-len(fk_core_absent)}/{len(fk_upper_core)})")
     print(f"  Eye gaze keys: {eye_keys}")
     for ikn, ys in ik_y.items():
         if ys:
@@ -1087,7 +1190,11 @@ def audit_vmd_against_rig(vmd_path: str, gltf: dict) -> bool:
             print(f"  {ikn} Y(m): min={a.min():+.3f}, med={np.median(a):+.3f}, max={a.max():+.3f}")
     print(f"  Morph targets: {len(matched_m)}/{len(active_m)} matched in glTF (missing={missing_m[:10]})")
     print("  [note] UnicornEngine currently drives skeletal bones (incl. eye gaze) only; GPU MorphTarget playback is not yet implemented.")
-    return len(core_absent) <= 1 and all(bool(ik_y[k]) for k in ("左足ＩＫ", "右足ＩＫ"))
+    if has_ik_legs:
+        return len(core_absent) <= 1
+    if has_fk_legs:
+        return len(fk_core_absent) <= 1
+    return False
 
 
 def main() -> int:
