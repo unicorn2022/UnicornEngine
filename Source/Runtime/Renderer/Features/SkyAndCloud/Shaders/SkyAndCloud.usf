@@ -83,22 +83,27 @@ float3 EvaluateSkyAtmosphere(float3 RayDir, float3 SunDir, float3 SunColor, floa
     float Up = saturate(RayDir.z);
     float SunUp = saturate(SunDir.z);
     float CosTheta = dot(RayDir, SunDir);
+    float TwilightFactor = saturate(1.0 - SunUp / 0.35);
 
-    // Rayleigh zenith-to-horizon gradient
-    float3 ZenithCol  = lerp(float3(0.06, 0.14, 0.38), float3(0.14, 0.36, 0.85), saturate(SunUp * 2.5));
-    float3 HorizonCol = lerp(float3(0.45, 0.32, 0.25), float3(0.55, 0.72, 0.96), saturate(SunUp * 2.0));
-    float HorizonPow = pow(1.0 - Up, 3.2);
+    // Rayleigh zenith-to-horizon gradient (blends into deep twilight blue-violet + amber sunset at low sun angles)
+    float3 DayZenith    = lerp(float3(0.06, 0.14, 0.38), float3(0.14, 0.36, 0.85), saturate(SunUp * 2.5));
+    float3 DayHorizon   = lerp(float3(0.45, 0.32, 0.25), float3(0.55, 0.72, 0.96), saturate(SunUp * 2.0));
+    float3 TwiZenith    = float3(0.08, 0.11, 0.32);
+    float3 TwiHorizon   = float3(0.95, 0.50, 0.24);
+    float3 ZenithCol    = lerp(DayZenith, TwiZenith, TwilightFactor);
+    float3 HorizonCol   = lerp(DayHorizon, TwiHorizon, TwilightFactor);
+    float HorizonPow = pow(1.0 - Up, lerp(3.2, 2.4, TwilightFactor));
     float3 Sky = lerp(ZenithCol, HorizonCol, HorizonPow) * max(0.35, SunIntensity * 0.38);
 
-    // Mie forward scattering halo
+    // Mie forward scattering halo (enhanced golden sunset glow during twilight)
     float Mie = PhaseHG(CosTheta, 0.78);
-    Sky += SunColor * Mie * max(0.0, SunIntensity) * 0.18 * (0.35 + 0.65 * HorizonPow);
+    Sky += SunColor * Mie * max(0.0, SunIntensity) * lerp(0.18, 0.34, TwilightFactor) * (0.35 + 0.65 * HorizonPow);
 
     // Crisp sun disk
     float SunDisk = smoothstep(0.99945, 0.99985, CosTheta);
     Sky += SunColor * SunDisk * max(0.0, SunIntensity) * 18.0;
 
-    // Ground hemisphere fade below horizon (continuous at RayDir.z == 0)
+    // Ground hemisphere fade below horizon (continuous warm-indigo twilight abyss under cloud sea)
     if (RayDir.z < 0.0)
     {
         float2 HorizXY = RayDir.xy;
@@ -106,9 +111,10 @@ float3 EvaluateSkyAtmosphere(float3 RayDir, float3 SunDir, float3 SunColor, floa
         float3 HorizonRay = (HorizLen > 1e-5) ? float3(HorizXY / HorizLen, 0.0) : float3(1.0, 0.0, 0.0);
         float HorizonMie = PhaseHG(dot(HorizonRay, SunDir), 0.78);
         float3 HorizonBase = HorizonCol * max(0.35, SunIntensity * 0.38)
-                           + SunColor * HorizonMie * max(0.0, SunIntensity) * 0.18;
-        float GroundFade = smoothstep(0.0, 0.25, -RayDir.z);
-        Sky = lerp(HorizonBase, float3(0.08, 0.09, 0.11), GroundFade);
+                           + SunColor * HorizonMie * max(0.0, SunIntensity) * lerp(0.18, 0.34, TwilightFactor);
+        float GroundFade = smoothstep(0.0, 0.32, -RayDir.z);
+        float3 LowerBase = lerp(float3(0.08, 0.09, 0.11), float3(0.11, 0.10, 0.22), TwilightFactor);
+        Sky = lerp(HorizonBase, LowerBase, GroundFade);
     }
     float SunVisScale = (SunIntensity > 1e-4) ? saturate(SunIntensity / 1.5) : 0.0;
     return Sky * SunVisScale;
@@ -143,10 +149,65 @@ float4 RayMarchVolumetricClouds(
     float DensityScale,
     float WindSpeed)
 {
-    // Cloud slab: 900m - 2600m (1 unit = 1 cm)
+    if (Coverage <= 0.005 || DensityScale <= 0.005)
+    {
+        return float4(0.0, 0.0, 0.0, 1.0);
+    }
+
+    float SunUp = saturate(SunDir.z);
+    float TwilightFactor = saturate(1.0 - SunUp / 0.35);
+
+    // Lower billowing cloud sea beneath the floating arena (when looking down & Coverage > 0.45)
+    if (RayDir.z < -0.01)
+    {
+        if (Coverage <= 0.45)
+        {
+            return float4(0.0, 0.0, 0.0, 1.0);
+        }
+        const float SeaBottom = -52000.0;
+        const float SeaTop    = -10000.0;
+        float T0 = (SeaTop    - CamPos.z) / RayDir.z;
+        float T1 = (SeaBottom - CamPos.z) / RayDir.z;
+        float TStart = max(0.0, min(T0, T1));
+        float TEnd   = min(max(T0, T1), TStart + 550000.0);
+        if (TEnd <= TStart)
+        {
+            return float4(0.0, 0.0, 0.0, 1.0);
+        }
+
+        const int SeaSteps = 20;
+        float StepLen = (TEnd - TStart) / float(SeaSteps);
+        float3 LightAccum = float3(0.0, 0.0, 0.0);
+        float Transmittance = 1.0;
+        float3 TopCol = lerp(float3(0.95, 0.88, 0.78), float3(1.0, 0.62, 0.34), TwilightFactor) * max(0.35, SunIntensity * 0.45);
+        float3 ValleyCol = lerp(float3(0.32, 0.38, 0.52), float3(0.24, 0.18, 0.36), TwilightFactor) * max(0.30, SunIntensity * 0.25);
+
+        [loop]
+        for (int i = 0; i < SeaSteps; ++i)
+        {
+            float T = TStart + (float(i) + 0.5) * StepLen;
+            float3 P = CamPos + RayDir * T;
+            float D = SampleCloudDensity(P, TimeSec, min(Coverage + 0.12, 0.92), DensityScale * 1.15, WindSpeed, SeaBottom, SeaTop);
+            if (D > 0.001)
+            {
+                float H = saturate((P.z - SeaBottom) / (SeaTop - SeaBottom));
+                float3 StepCol = lerp(ValleyCol, TopCol, smoothstep(0.15, 0.88, H));
+                float Alpha = 1.0 - exp(-D * StepLen * 0.000085);
+                LightAccum += Transmittance * StepCol * Alpha;
+                Transmittance *= (1.0 - Alpha);
+                if (Transmittance < 0.02) break;
+            }
+        }
+        float HorizonFade = smoothstep(-0.01, -0.14, RayDir.z);
+        LightAccum *= HorizonFade;
+        Transmittance = lerp(1.0, Transmittance, HorizonFade);
+        return float4(LightAccum, Transmittance);
+    }
+
+    // Upper cloud slab: 900m - 2600m (1 unit = 1 cm)
     const float CloudBottom = 90000.0;
     const float CloudTop    = 260000.0;
-    if (RayDir.z <= 0.015 || Coverage <= 0.005 || DensityScale <= 0.005)
+    if (RayDir.z <= 0.01)
     {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
@@ -167,7 +228,7 @@ float4 RayMarchVolumetricClouds(
 
     float3 LightAccum = float3(0.0, 0.0, 0.0);
     float Transmittance = 1.0;
-    float3 AmbientCol = float3(0.42, 0.56, 0.78) * max(0.35, SunIntensity * 0.25);
+    float3 AmbientCol = lerp(float3(0.42, 0.56, 0.78), float3(0.48, 0.32, 0.48), TwilightFactor) * max(0.35, SunIntensity * 0.25);
     float3 SunRad = SunColor * max(0.25, SunIntensity * 0.85);
 
     [loop]
@@ -199,7 +260,7 @@ float4 RayMarchVolumetricClouds(
     }
 
     // Distance fade toward horizon so clouds blend naturally into atmosphere
-    float HorizonFade = smoothstep(0.015, 0.16, RayDir.z);
+    float HorizonFade = smoothstep(0.01, 0.16, RayDir.z);
     LightAccum *= HorizonFade;
     Transmittance = lerp(1.0, Transmittance, HorizonFade);
     return float4(LightAccum, Transmittance);

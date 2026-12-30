@@ -589,6 +589,21 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd, FFrameSync& Sy
             UNICORN_LOG(LogVulkanRHI, Error, "AS Scratch 池分配失败 (TLAS=%llu B)", static_cast<unsigned long long>(B.RequiredScratchSize));
             continue;
         }
+        if (bBuiltTLAS)
+        {
+            // Serialize consecutive TLAS builds/updates targeting the same acceleration structure
+            VkMemoryBarrier2 InterBarrier{};
+            InterBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            InterBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            InterBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            InterBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            InterBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            VkDependencyInfo InterDep{};
+            InterDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            InterDep.memoryBarrierCount = 1;
+            InterDep.pMemoryBarriers = &InterBarrier;
+            vkCmdPipelineBarrier2(Cmd, &InterDep);
+        }
         B.BuildInfo.dstAccelerationStructure = B.DstHandle;
         B.BuildInfo.srcAccelerationStructure = B.bIsUpdate ? B.DstHandle : VK_NULL_HANDLE;
         B.BuildInfo.scratchData.deviceAddress = ScratchAddr;
