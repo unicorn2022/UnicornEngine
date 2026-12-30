@@ -476,6 +476,8 @@ def solve_mmd_leg_ccd_ik(
 
 def convert_vmd_clip(
     clip_name: str, vmd_path: str, rig: RigInfo, auto_center: bool = True,
+    core_pos_tol: float = 0.0025, core_rot_tol: float = 0.75,
+    sec_pos_tol: float = 0.0050, sec_rot_tol: float = 2.20,
 ) -> dict:
     tracks, max_frame = parse_vmd(vmd_path)
     n_frames = max_frame + 1
@@ -847,21 +849,21 @@ def convert_vmd_clip(
     raw_keys = 0
     kept_keys = 0
     for ni, arr in tr_core.items():
-        t_d, v_d = decimate_vec3(times_30, arr, tol=0.0020)
+        t_d, v_d = decimate_vec3(times_30, arr, tol=core_pos_tol)
         dec_trans[ni] = (t_d, v_d)
         raw_keys += len(arr); kept_keys += len(v_d)
     for ni, arr in rot_core.items():
         arr_c = q_continuity(q_norm(arr))
-        t_d, q_d = decimate_quat(times_30, arr_c, tol_deg=0.55)
+        t_d, q_d = decimate_quat(times_30, arr_c, tol_deg=core_rot_tol)
         dec_rot[ni] = (t_d, q_d)
         raw_keys += len(arr); kept_keys += len(q_d)
     for ni, arr in tr_sec.items():
-        t_d, v_d = decimate_vec3(times_15, arr, tol=0.0040)
+        t_d, v_d = decimate_vec3(times_15, arr, tol=sec_pos_tol)
         dec_trans[ni] = (t_d, v_d)
         raw_keys += len(arr); kept_keys += len(v_d)
     for ni, arr in rot_sec.items():
         arr_c = q_continuity(q_norm(arr))
-        t_d, q_d = decimate_quat(times_15, arr_c, tol_deg=1.40)
+        t_d, q_d = decimate_quat(times_15, arr_c, tol_deg=sec_rot_tol)
         dec_rot[ni] = (t_d, q_d)
         raw_keys += len(arr); kept_keys += len(q_d)
 
@@ -1230,6 +1232,10 @@ def main() -> int:
     ap.add_argument("--gltf", default=DEFAULT_GLTF)
     ap.add_argument("--bin", default=DEFAULT_BIN)
     ap.add_argument("--no-auto-center", action="store_true")
+    ap.add_argument("--core-pos-tol", type=float, default=0.0025)
+    ap.add_argument("--core-rot-tol", type=float, default=0.75)
+    ap.add_argument("--sec-pos-tol", type=float, default=0.0050)
+    ap.add_argument("--sec-rot-tol", type=float, default=2.20)
     ap.add_argument("--audit-only", action="store_true", help="Only audit bone/foot/morph compatibility without writing glTF")
     ap.add_argument("--preview", default=None)
     args = ap.parse_args()
@@ -1255,7 +1261,14 @@ def main() -> int:
         return 0 if ok else 1
 
     rig = RigInfo(gltf)
-    clips = [convert_vmd_clip(nm, p, rig, auto_center=not args.no_auto_center) for nm, p in specs]
+    clips = [
+        convert_vmd_clip(
+            nm, p, rig, auto_center=not args.no_auto_center,
+            core_pos_tol=args.core_pos_tol, core_rot_tol=args.core_rot_tol,
+            sec_pos_tol=args.sec_pos_tol, sec_rot_tol=args.sec_rot_tol,
+        )
+        for nm, p in specs
+    ]
     write_gltf_multiclip(args.gltf, args.bin, clips)
     ok = verify_multiclip(args.gltf, args.bin, args.preview)
     return 0 if ok else 1
