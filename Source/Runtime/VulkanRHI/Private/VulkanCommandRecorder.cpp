@@ -586,7 +586,10 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 const uint32 LevelCount = (TB.MipLevelCount == UINT32_MAX)
                     ? ((Tex->Desc.MipLevels > TB.BaseMipLevel) ? (Tex->Desc.MipLevels - TB.BaseMipLevel) : 1u)
                     : TB.MipLevelCount;
-                const uint32 LayerCount = (TB.ArrayLayerCount == UINT32_MAX) ? 1u : TB.ArrayLayerCount;
+                const uint32 TotalLayers = std::max(1u, Tex->Desc.ArrayLayers);
+                const uint32 LayerCount = (TB.ArrayLayerCount == UINT32_MAX)
+                    ? ((TotalLayers > TB.BaseArrayLayer) ? (TotalLayers - TB.BaseArrayLayer) : 1u)
+                    : TB.ArrayLayerCount;
                 B.subresourceRange = {
                     bDepth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
                     TB.BaseMipLevel, LevelCount, TB.BaseArrayLayer, LayerCount

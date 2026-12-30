@@ -466,6 +466,38 @@ int main()
         UNICORN_LOG(LogRDG, Display, "[PASS] M25-2 FRenderCommandArena 多块溢出 1,000 次交替入队 FIFO 严格保序与高水位复用测试 (WarmChunks=%zu)", WarmChunks);
     }
 
+    // 12. Test M36-2 (RDG-02): Transient buffer aliasing & ArrayLayers default/override & pool SweepExpired
+    {
+        FRDGBuilder::SetAliasingEnabled(true);
+        FRDGBuilder Builder(/*Pool=*/nullptr, /*bEnableTimestamps=*/false);
+        FRHIBufferDesc BufDesc{ 1024 * 1024, 16, EBufferUsageFlags::StorageBuffer, "TransientAliasedBuf" };
+        FRHITextureDesc OutDesc{ 64, 64, 1, 1, EPixelFormat::R8G8B8A8_UNORM, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled, "Out" };
+        check(OutDesc.ArrayLayers == 1u);
+        OutDesc.ArrayLayers = 6u;
+        check(OutDesc.ArrayLayers == 6u);
+
+        FRDGBufferHandle B0 = Builder.CreateBuffer("B0", BufDesc);
+        FRDGBufferHandle B1 = Builder.CreateBuffer("B1", BufDesc);
+        FRDGBufferHandle B2 = Builder.CreateBuffer("B2", BufDesc);
+        FRDGTextureHandle Out = Builder.CreateTexture("Out", OutDesc);
+        Builder.QueueTextureExtraction(Out, ERHIAccess::SRVGraphics);
+
+        Builder.AddPass("BufP0", {}, {}, {}, { { B0, ERHIAccess::UAVCompute } }, [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("BufP1", {}, {}, { { B0, ERHIAccess::SRVCompute } }, { { B1, ERHIAccess::UAVCompute } }, [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("BufP2", {}, {}, { { B1, ERHIAccess::SRVCompute } }, { { B2, ERHIAccess::UAVCompute } }, [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("BufP3", {}, { { Out, ERHIAccess::RTV } }, { { B2, ERHIAccess::SRVCompute } }, {}, [](FRDGPassExecuteContext&) {});
+        Builder.Compile();
+        check(Builder.GetAliasedSavedBytes() >= 1024 * 1024);
+
+        FRDGBufferPool BufPool;
+        BufPool.BeginFrame(0);
+        check(BufPool.SweepExpired(120) == 0);
+        BufPool.BeginFrame(600);
+        check(BufPool.SweepExpired(120) == 0);
+        UNICORN_LOG(LogRDG, Display, "[PASS] M36-2 瞬态 FRDGBuffer 区间别名、ArrayLayers 与 Pool SweepExpired 测试 (AliasedSaved=%llu B)",
+            static_cast<unsigned long long>(Builder.GetAliasedSavedBytes()));
+    }
+
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");
     return 0;
 }

@@ -91,6 +91,7 @@ private:
         uint64 OffsetBytes = 0;
         FRHITextureDesc Desc;
         FRHITextureRef Texture;
+        uint64 LastUsedFrame = 0;
     };
 
     TArray<FPoolEntry> Entries;
@@ -110,12 +111,16 @@ class FRDGBufferPool
 public:
     FRHIBufferRef Acquire(const FRHIBufferDesc& Desc, ERHIAccess* OutLastAccess = nullptr);
     void Release(const FRHIBufferRef& Buffer, ERHIAccess CurrentAccess = ERHIAccess::Unknown);
+    FRHIMemoryHeapRef AcquireAliasingHeap(uint32 MemoryTypeBits, uint64 MinSizeBytes, uint64 Alignment);
+    FRHIBufferRef AcquireAliasedBuffer(const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes, const FRHIBufferDesc& Desc);
+    void SetAliasedHeapPeakBytes(uint64 Bytes) { AliasedHeapPeakBytes = std::max(AliasedHeapPeakBytes, Bytes); }
     void BeginFrame(uint64 FrameNumber);
     uint32 SweepExpired(uint64 MaxUnusedFrames = 120);
     void ResetAll();
 
-    uint64 GetTransientPeakBytes() const { return TransientPeakBytes; }
-    uint32 GetEntryCount() const { return static_cast<uint32>(Entries.size()); }
+    uint64 GetTransientPeakBytes() const { return std::max(TransientPeakBytes, AliasedHeapPeakBytes); }
+    uint64 GetAliasedHeapPeakBytes() const { return AliasedHeapPeakBytes; }
+    uint32 GetEntryCount() const { return static_cast<uint32>(Entries.size() + AliasedEntries.size()); }
 
 private:
     struct FPoolEntry
@@ -128,10 +133,28 @@ private:
         bool bInUse = false;
     };
 
+    struct FAliasedHeapEntry
+    {
+        uint32 MemoryTypeBits = 0;
+        FRHIMemoryHeapRef Heap;
+    };
+
+    struct FAliasedBufEntry
+    {
+        const FRHIMemoryHeap* HeapPtr = nullptr;
+        uint64 OffsetBytes = 0;
+        FRHIBufferDesc Desc;
+        FRHIBufferRef Buffer;
+        uint64 LastUsedFrame = 0;
+    };
+
     TArray<FPoolEntry> Entries;
+    TArray<FAliasedHeapEntry> AliasingHeaps;
+    TArray<FAliasedBufEntry> AliasedEntries;
     uint64 CurrentFrame = 0;
     uint64 CurrentInUseBytes = 0;
     uint64 TransientPeakBytes = 0;
+    uint64 AliasedHeapPeakBytes = 0;
 };
 
 struct FRDGPassExecuteContext

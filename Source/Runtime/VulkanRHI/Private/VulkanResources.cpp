@@ -12,15 +12,26 @@ FVulkanBuffer::~FVulkanBuffer()
         VmaAllocation A = Allocation;
         VmaAllocator Alloc = Allocator;
         uint32 Slot = BindlessIndex;
-        VkRHI->EnqueueDeferredDeletion([VkRHI, Alloc, B, A, Slot]() {
-            if (Alloc && B != VK_NULL_HANDLE)
+        const bool bOwnBuf = bOwnsBuffer;
+        const bool bOwnAlloc = bOwnsAllocation;
+        FRHIMemoryHeapRef HeldHeap = std::move(AliasedHeap);
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Alloc, B, A, Slot, bOwnBuf, bOwnAlloc, HeldHeap = std::move(HeldHeap)]() mutable {
+            if (bOwnBuf && B != VK_NULL_HANDLE)
             {
-                vmaDestroyBuffer(Alloc, B, A);
+                if (bOwnAlloc && Alloc)
+                {
+                    vmaDestroyBuffer(Alloc, B, A);
+                }
+                else if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
+                {
+                    vkDestroyBuffer(VkRHI->Device, B, nullptr);
+                }
             }
             if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
             {
                 VkRHI->FreeBindlessStorageBufferSlot(Slot);
             }
+            HeldHeap.reset();
         });
     }
 }
@@ -520,7 +531,8 @@ bool FVulkanDynamicRHI::GetTextureMemoryRequirements(const FRHITextureDesc& Desc
         return false;
     }
 
-    const FTexMemReqKey Key{ Desc.Width, Desc.Height, Desc.MipLevels, Desc.Format, Desc.Usage };
+    const uint32 Layers = std::max(1u, Desc.ArrayLayers);
+    const FTexMemReqKey Key{ Desc.Width, Desc.Height, Desc.MipLevels, Layers, Desc.Format, Desc.Usage };
     {
         std::lock_guard Lock(TexMemReqMutex);
         for (const auto& [K, V] : TexMemReqCache)
@@ -542,7 +554,7 @@ bool FVulkanDynamicRHI::GetTextureMemoryRequirements(const FRHITextureDesc& Desc
     ImgInfo.format = ToVkFormat(Desc.Format);
     ImgInfo.extent = { Desc.Width, Desc.Height, 1 };
     ImgInfo.mipLevels = std::max(1u, Desc.MipLevels);
-    ImgInfo.arrayLayers = 1;
+    ImgInfo.arrayLayers = std::max(1u, Desc.ArrayLayers);
     ImgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     ImgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     ImgInfo.usage = ToVkImageUsageFlags(Desc.Usage);
@@ -620,7 +632,7 @@ FRHITextureRef FVulkanDynamicRHI::CreateAliasedTexture2D(const FRHITextureDesc& 
     ImgInfo.format = VkFmt;
     ImgInfo.extent = { Desc.Width, Desc.Height, 1 };
     ImgInfo.mipLevels = std::max(1u, Desc.MipLevels);
-    ImgInfo.arrayLayers = 1;
+    ImgInfo.arrayLayers = std::max(1u, Desc.ArrayLayers);
     ImgInfo.samples = VK_SAMPLE_COUNT_1_BIT;
     ImgInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
     ImgInfo.usage = ToVkImageUsageFlags(Desc.Usage);
@@ -644,6 +656,108 @@ FRHITextureRef FVulkanDynamicRHI::CreateAliasedTexture2D(const FRHITextureDesc& 
     }
 
     FinalizeTextureViewsAndBindless(Out, Desc, bDepth, VkFmt);
+    return Out;
+}
+
+bool FVulkanDynamicRHI::GetBufferMemoryRequirements(const FRHIBufferDesc& Desc, uint64& OutSize, uint64& OutAlignment, uint32& OutMemoryTypeBits)
+{
+    if (Device == VK_NULL_HANDLE || Desc.SizeBytes == 0)
+    {
+        return false;
+    }
+
+    VkBufferUsageFlags VkUsage = 0;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::VertexBuffer))   VkUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndexBuffer))    VkUsage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::UniformBuffer))  VkUsage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))  VkUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndirectBuffer)) VkUsage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferSrc))    VkUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferDst))    VkUsage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (Capabilities.bBufferDeviceAddress && EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress))
+    {
+        VkUsage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+
+    VkBufferCreateInfo BufInfo{};
+    BufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    BufInfo.size = Desc.SizeBytes;
+    BufInfo.usage = VkUsage;
+    BufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    VkBuffer TempBuf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(Device, &BufInfo, nullptr, &TempBuf) != VK_SUCCESS)
+    {
+        return false;
+    }
+    VkMemoryRequirements Reqs{};
+    vkGetBufferMemoryRequirements(Device, TempBuf, &Reqs);
+    vkDestroyBuffer(Device, TempBuf, nullptr);
+
+    OutSize = Reqs.size;
+    OutAlignment = Reqs.alignment;
+    OutMemoryTypeBits = Reqs.memoryTypeBits;
+    return true;
+}
+
+FRHIBufferRef FVulkanDynamicRHI::CreateAliasedBuffer(const FRHIBufferDesc& Desc, const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes)
+{
+    if (!Heap || Allocator == VK_NULL_HANDLE || Device == VK_NULL_HANDLE || Desc.SizeBytes == 0)
+    {
+        return nullptr;
+    }
+    auto VkHeap = std::static_pointer_cast<FVulkanMemoryHeap>(Heap);
+
+    VkBufferUsageFlags VkUsage = 0;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::VertexBuffer))   VkUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndexBuffer))    VkUsage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::UniformBuffer))  VkUsage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))  VkUsage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndirectBuffer)) VkUsage |= VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferSrc))    VkUsage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::TransferDst))    VkUsage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    if (Capabilities.bBufferDeviceAddress && EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress))
+    {
+        VkUsage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
+
+    VkBufferCreateInfo BufInfo{};
+    BufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    BufInfo.size = Desc.SizeBytes;
+    BufInfo.usage = VkUsage;
+    BufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+
+    auto Out = std::make_shared<FVulkanBuffer>();
+    Out->Allocator = Allocator;
+    Out->SizeBytes = Desc.SizeBytes;
+    Out->DebugName = Desc.DebugName;
+    Out->bOwnsBuffer = true;
+    Out->bOwnsAllocation = false;
+    Out->AliasedHeap = Heap;
+
+    const VkResult Res = vmaCreateAliasingBuffer2(Allocator, VkHeap->Allocation, OffsetBytes, &BufInfo, &Out->Buffer);
+    if (Res != VK_SUCCESS)
+    {
+        UNICORN_LOG(LogVulkanRHI, Warning, "vmaCreateAliasingBuffer2 失败 (%s, offset=%llu, VkResult=%d)",
+            Desc.DebugName.c_str(), static_cast<unsigned long long>(OffsetBytes), static_cast<int>(Res));
+        return nullptr;
+    }
+
+    if (Capabilities.bBufferDeviceAddress && EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress))
+    {
+        VkBufferDeviceAddressInfo AddrInfo{};
+        AddrInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        AddrInfo.buffer = Out->Buffer;
+        Out->DeviceAddress = vkGetBufferDeviceAddress(Device, &AddrInfo);
+    }
+
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::StorageBuffer))
+    {
+        Out->BindlessIndex = AllocateBindlessStorageBufferSlot();
+        UpdateBindlessStorageBuffer(Out->BindlessIndex, Out->Buffer, Desc.SizeBytes);
+    }
+
+    SetObjectDebugName(reinterpret_cast<uint64>(Out->Buffer), VK_OBJECT_TYPE_BUFFER, Desc.DebugName);
     return Out;
 }
 

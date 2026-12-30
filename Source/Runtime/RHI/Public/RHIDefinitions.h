@@ -218,6 +218,7 @@ struct FRHITextureDesc
     EPixelFormat Format = EPixelFormat::R8G8B8A8_UNORM;
     ETextureUsageFlags Usage = ETextureUsageFlags::Sampled;
     FString DebugName;
+    uint32 ArrayLayers = 1;
 };
 
 enum class ESamplerFilter : uint8

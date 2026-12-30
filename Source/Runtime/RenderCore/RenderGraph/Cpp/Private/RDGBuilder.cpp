@@ -101,6 +101,17 @@ uint32 FRDGTexturePool::SweepExpired(uint64 MaxUnusedFrames)
             return false;
         }),
         Entries.end());
+    AliasedEntries.erase(
+        std::remove_if(AliasedEntries.begin(), AliasedEntries.end(), [&](const FAliasedTexEntry& TE)
+        {
+            if (CurrentFrame > TE.LastUsedFrame + MaxUnusedFrames)
+            {
+                ++Removed;
+                return true;
+            }
+            return false;
+        }),
+        AliasedEntries.end());
     return Removed;
 }
 
@@ -161,7 +172,7 @@ FRHITextureRef FRDGTexturePool::AcquireAliasedTexture(const FRHIMemoryHeapRef& H
     }
 
     const FRHIMemoryHeap* HeapPtr = Heap.get();
-    for (const auto& TE : AliasedEntries)
+    for (auto& TE : AliasedEntries)
     {
         if (TE.HeapPtr == HeapPtr &&
             TE.OffsetBytes == OffsetBytes &&
@@ -169,8 +180,10 @@ FRHITextureRef FRDGTexturePool::AcquireAliasedTexture(const FRHIMemoryHeapRef& H
             TE.Desc.Height == Desc.Height &&
             TE.Desc.Format == Desc.Format &&
             TE.Desc.Usage == Desc.Usage &&
-            TE.Desc.MipLevels == Desc.MipLevels)
+            TE.Desc.MipLevels == Desc.MipLevels &&
+            TE.Desc.ArrayLayers == Desc.ArrayLayers)
         {
+            TE.LastUsedFrame = CurrentFrame;
             ++ReusedCount;
             return TE.Texture;
         }
@@ -179,7 +192,7 @@ FRHITextureRef FRDGTexturePool::AcquireAliasedTexture(const FRHIMemoryHeapRef& H
     FRHITextureRef NewTex = GDynamicRHI->CreateAliasedTexture2D(Desc, Heap, OffsetBytes);
     if (NewTex)
     {
-        AliasedEntries.push_back({ HeapPtr, OffsetBytes, Desc, NewTex });
+        AliasedEntries.push_back({ HeapPtr, OffsetBytes, Desc, NewTex, CurrentFrame });
         ++CreatedCount;
     }
     return NewTex;
@@ -261,14 +274,90 @@ uint32 FRDGBufferPool::SweepExpired(uint64 MaxUnusedFrames)
             return false;
         }),
         Entries.end());
+    AliasedEntries.erase(
+        std::remove_if(AliasedEntries.begin(), AliasedEntries.end(), [&](const FAliasedBufEntry& BE)
+        {
+            if (CurrentFrame > BE.LastUsedFrame + MaxUnusedFrames)
+            {
+                ++Removed;
+                return true;
+            }
+            return false;
+        }),
+        AliasedEntries.end());
     return Removed;
 }
 
 void FRDGBufferPool::ResetAll()
 {
     Entries.clear();
+    AliasedEntries.clear();
+    AliasingHeaps.clear();
     CurrentInUseBytes = 0;
     TransientPeakBytes = 0;
+    AliasedHeapPeakBytes = 0;
+}
+
+FRHIMemoryHeapRef FRDGBufferPool::AcquireAliasingHeap(uint32 MemoryTypeBits, uint64 MinSizeBytes, uint64 Alignment)
+{
+    if (!GDynamicRHI || MinSizeBytes == 0)
+    {
+        return nullptr;
+    }
+
+    for (auto& HE : AliasingHeaps)
+    {
+        if (HE.MemoryTypeBits == MemoryTypeBits)
+        {
+            if (HE.Heap && HE.Heap->GetSizeBytes() >= MinSizeBytes && HE.Heap->GetAlignment() >= Alignment)
+            {
+                return HE.Heap;
+            }
+            const FRHIMemoryHeap* OldPtr = HE.Heap.get();
+            AliasedEntries.erase(
+                std::remove_if(AliasedEntries.begin(), AliasedEntries.end(),
+                    [OldPtr](const FAliasedBufEntry& BE) { return BE.HeapPtr == OldPtr; }),
+                AliasedEntries.end());
+            const uint64 AllocBytes = std::max(MinSizeBytes, (HE.Heap ? (HE.Heap->GetSizeBytes() * 3u / 2u) : MinSizeBytes));
+            HE.Heap = GDynamicRHI->CreateAliasingMemoryHeap(AllocBytes, Alignment, MemoryTypeBits, "RDG_BufAliasHeap");
+            return HE.Heap;
+        }
+    }
+
+    FRHIMemoryHeapRef NewHeap = GDynamicRHI->CreateAliasingMemoryHeap(MinSizeBytes, Alignment, MemoryTypeBits, "RDG_BufAliasHeap");
+    if (NewHeap)
+    {
+        AliasingHeaps.push_back({ MemoryTypeBits, NewHeap });
+    }
+    return NewHeap;
+}
+
+FRHIBufferRef FRDGBufferPool::AcquireAliasedBuffer(const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes, const FRHIBufferDesc& Desc)
+{
+    if (!Heap || !GDynamicRHI)
+    {
+        return nullptr;
+    }
+
+    const FRHIMemoryHeap* HeapPtr = Heap.get();
+    for (auto& BE : AliasedEntries)
+    {
+        if (BE.HeapPtr == HeapPtr &&
+            BE.OffsetBytes == OffsetBytes &&
+            BE.Desc.SizeBytes == Desc.SizeBytes &&
+            BE.Desc.Usage == Desc.Usage)
+        {
+            BE.LastUsedFrame = CurrentFrame;
+            return BE.Buffer;
+        }
+    }
+
+    FRHIBufferRef NewBuf = GDynamicRHI->CreateAliasedBuffer(Desc, Heap, OffsetBytes);
+    if (NewBuf)
+    {
+        AliasedEntries.push_back({ HeapPtr, OffsetBytes, Desc, NewBuf, CurrentFrame });
+    }
+    return NewBuf;
 }
 
 // ============================================================================
@@ -790,7 +879,137 @@ void FRDGBuilder::Compile()
         }
         if (TotalUnaliased > TotalAliased)
         {
-            AliasedSavedBytes = TotalUnaliased - TotalAliased;
+            AliasedSavedBytes += (TotalUnaliased - TotalAliased);
+        }
+
+        // M36-2 (RDG-02): Transient FRDGBuffer aligned strip-packing physical memory aliasing
+        struct FTransientBufItem
+        {
+            uint32 BufIdx = 0;
+            uint64 Size = 0;
+            uint64 Alignment = 256;
+            uint32 MemoryTypeBits = 0xFFFFFFFFu;
+            int32 First = 0;
+            int32 Last = 0;
+        };
+        struct FBufBucket
+        {
+            uint32 MemTypeBits = 0;
+            uint64 MaxAlignment = 65536;
+            uint64 PeakBytes = 0;
+            TArray<FTransientBufItem> Items;
+        };
+
+        TArray<FTransientBufItem> BufItems;
+        uint64 TotalBufUnaliased = 0;
+        for (uint32 BufIdx = 0; BufIdx < static_cast<uint32>(Buffers.size()); ++BufIdx)
+        {
+            auto& B = Buffers[BufIdx];
+            if (!B.bLive || B.bExternal || B.bExtract || B.LastPass < B.FirstPass || B.Desc.SizeBytes == 0)
+            {
+                continue;
+            }
+            if (EnumHasAnyFlags(B.Desc.Usage, EBufferUsageFlags::CpuVisible))
+            {
+                continue;
+            }
+            uint64 Size = 0;
+            uint64 Alignment = 256;
+            uint32 MemTypeBits = 0xFFFFFFFFu;
+            if (!GDynamicRHI || !GDynamicRHI->GetBufferMemoryRequirements(B.Desc, Size, Alignment, MemTypeBits))
+            {
+                Size = B.Desc.SizeBytes;
+                Alignment = 256;
+                MemTypeBits = 0xFFFFFFFFu;
+            }
+            TotalBufUnaliased += Size;
+            BufItems.push_back({ BufIdx, Size, std::max<uint64>(Alignment, 256ull), MemTypeBits, B.FirstPass, B.LastPass });
+        }
+
+        TArray<FBufBucket> BufBuckets;
+        for (const auto& It : BufItems)
+        {
+            FBufBucket* Found = nullptr;
+            for (auto& BB : BufBuckets)
+            {
+                if (BB.MemTypeBits == It.MemoryTypeBits) { Found = &BB; break; }
+            }
+            if (!Found)
+            {
+                BufBuckets.push_back({ It.MemoryTypeBits, std::max<uint64>(It.Alignment, 65536ull), 0, {} });
+                Found = &BufBuckets.back();
+            }
+            Found->MaxAlignment = std::max(Found->MaxAlignment, It.Alignment);
+            Found->Items.push_back(It);
+        }
+
+        uint64 TotalBufAliased = 0;
+        for (auto& BB : BufBuckets)
+        {
+            std::sort(BB.Items.begin(), BB.Items.end(), [](const FTransientBufItem& A, const FTransientBufItem& C)
+            {
+                return (A.First != C.First) ? (A.First < C.First) : (A.Size > C.Size);
+            });
+
+            TArray<FPlacedItem> Placed;
+            uint64 BucketPeak = 0;
+            TArray<uint64> Offsets(BB.Items.size(), 0);
+            for (size_t k = 0; k < BB.Items.size(); ++k)
+            {
+                const auto& Iv = BB.Items[k];
+                uint64 Candidate = 0;
+                for (;;)
+                {
+                    Candidate = AlignUp(Candidate, Iv.Alignment);
+                    uint64 NextCandidate = 0;
+                    bool bOverlap = false;
+                    for (const auto& P : Placed)
+                    {
+                        if (P.Last < Iv.First) continue;
+                        if (Candidate < P.End && Candidate + Iv.Size > P.Begin)
+                        {
+                            bOverlap = true;
+                            NextCandidate = std::max(NextCandidate, P.End);
+                        }
+                    }
+                    if (!bOverlap) break;
+                    Candidate = NextCandidate;
+                }
+                Offsets[k] = Candidate;
+                Placed.push_back({ Candidate, Candidate + Iv.Size, Iv.Last });
+                BucketPeak = std::max(BucketPeak, Candidate + Iv.Size);
+            }
+            BB.PeakBytes = AlignUp(BucketPeak, BB.MaxAlignment);
+            TotalBufAliased += BB.PeakBytes;
+
+            if (GDynamicRHI && ActiveBufferPool && BB.PeakBytes > 0)
+            {
+                FRHIMemoryHeapRef Heap = ActiveBufferPool->AcquireAliasingHeap(BB.MemTypeBits, BB.PeakBytes, BB.MaxAlignment);
+                if (Heap)
+                {
+                    for (size_t k = 0; k < BB.Items.size(); ++k)
+                    {
+                        auto& B = Buffers[BB.Items[k].BufIdx];
+                        FRHIBufferRef AliasedBuf = ActiveBufferPool->AcquireAliasedBuffer(Heap, Offsets[k], B.Desc);
+                        if (AliasedBuf)
+                        {
+                            B.PhysicalBuffer = AliasedBuf;
+                            B.bAliased = true;
+                            B.bPendingAliasingBarrier = true;
+                            B.AliasOffsetBytes = Offsets[k];
+                            B.CurrentAccess = ERHIAccess::Unknown;
+                        }
+                    }
+                }
+            }
+        }
+        if (ActiveBufferPool && TotalBufAliased > 0)
+        {
+            ActiveBufferPool->SetAliasedHeapPeakBytes(TotalBufAliased);
+        }
+        if (TotalBufUnaliased > TotalBufAliased)
+        {
+            AliasedSavedBytes += (TotalBufUnaliased - TotalBufAliased);
         }
     }
 
@@ -857,8 +1076,12 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
                 const uint32 MipCount = (U.SubresourceRange.MipLevelCount == UINT32_MAX)
                     ? ((Tex.Desc.MipLevels > U.SubresourceRange.BaseMipLevel) ? (Tex.Desc.MipLevels - U.SubresourceRange.BaseMipLevel) : 1u)
                     : U.SubresourceRange.MipLevelCount;
-                const uint32 LayerCount = (U.SubresourceRange.ArrayLayerCount == UINT32_MAX) ? 1u : U.SubresourceRange.ArrayLayerCount;
+                const uint32 TotalLayers = std::max(1u, Tex.Desc.ArrayLayers);
+                const uint32 LayerCount = (U.SubresourceRange.ArrayLayerCount == UINT32_MAX)
+                    ? ((TotalLayers > U.SubresourceRange.BaseArrayLayer) ? (TotalLayers - U.SubresourceRange.BaseArrayLayer) : 1u)
+                    : U.SubresourceRange.ArrayLayerCount;
 
+                const bool bAliasing = Tex.bPendingAliasingBarrier;
                 for (uint32 l = 0; l < LayerCount; ++l)
                 {
                     for (uint32 m = 0; m < MipCount; ++m)
@@ -870,21 +1093,21 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
                             if (Pair.first == Key) { Found = &Pair.second; break; }
                         }
                         const ERHIAccess Prev = Found ? *Found : Tex.CurrentAccess;
-                        if (NeedsBarrier(Prev, U.Access) || Tex.bPendingAliasingBarrier)
+                        if (NeedsBarrier(Prev, U.Access) || bAliasing)
                         {
                             Batch.TextureBarriers.push_back({
                                 Tex.PhysicalTexture,
-                                Tex.bPendingAliasingBarrier ? ERHIAccess::Unknown : Prev,
+                                bAliasing ? ERHIAccess::Unknown : Prev,
                                 U.Access, Key.Mip, 1u, Key.Layer, 1u,
-                                Tex.bPendingAliasingBarrier
+                                bAliasing
                             });
-                            Tex.bPendingAliasingBarrier = false;
                             ++EmittedBarrierCount;
                         }
                         if (Found) *Found = U.Access;
                         else Tex.SubresourceStates.push_back({ Key, U.Access });
                     }
                 }
+                Tex.bPendingAliasingBarrier = false;
                 return;
             }
 
@@ -961,7 +1184,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
         }
         for (auto& Buf : Buffers)
         {
-            if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && Buf.PhysicalBuffer && Buf.LastPass == static_cast<int32>(OrderIdx))
+            if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && !Buf.bAliased && Buf.PhysicalBuffer && Buf.LastPass == static_cast<int32>(OrderIdx))
             {
                 ActiveBufferPool->Release(Buf.PhysicalBuffer, Buf.CurrentAccess);
             }
@@ -1001,7 +1224,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
     }
     for (auto& Buf : Buffers)
     {
-        if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && Buf.PhysicalBuffer)
+        if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && !Buf.bAliased && Buf.PhysicalBuffer)
         {
             ActiveBufferPool->Release(Buf.PhysicalBuffer, Buf.CurrentAccess);
         }

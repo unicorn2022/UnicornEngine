@@ -18,6 +18,9 @@ public:
     uint32 BindlessIndex = UINT32_MAX;
     FString DebugName;
 
+    FRHIMemoryHeapRef AliasedHeap;
+    bool bOwnsBuffer = true;
+    bool bOwnsAllocation = true;
     ~FVulkanBuffer() override;
     const FString& GetDebugName() const override { return DebugName; }
     uint64 GetSize() const override { return SizeBytes; }
@@ -205,8 +208,10 @@ public:
     FRHIBufferRef CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData = nullptr) override;
     FRHITextureRef CreateTexture2D(const FRHITextureDesc& Desc, const void* InitialData = nullptr, uint64 DataSizeBytes = 0) override;
     bool GetTextureMemoryRequirements(const FRHITextureDesc& Desc, uint64& OutSize, uint64& OutAlignment, uint32& OutMemoryTypeBits) override;
+    bool GetBufferMemoryRequirements(const FRHIBufferDesc& Desc, uint64& OutSize, uint64& OutAlignment, uint32& OutMemoryTypeBits) override;
     FRHIMemoryHeapRef CreateAliasingMemoryHeap(uint64 SizeBytes, uint64 Alignment, uint32 MemoryTypeBits, const FString& DebugName = "RDG_AliasHeap") override;
     FRHITextureRef CreateAliasedTexture2D(const FRHITextureDesc& Desc, const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes) override;
+    FRHIBufferRef CreateAliasedBuffer(const FRHIBufferDesc& Desc, const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes) override;
     bool GetGpuMemoryHeapBudget(uint64& OutAllocatedBytes, uint64& OutUsageBytes) const override;
     bool ReadbackTexture2D(const FRHITextureRef& Texture, TArray<uint8>& OutRGBA8, ERHIAccess CurrentAccess = ERHIAccess::SRVGraphics) override;
     FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) override;
@@ -373,6 +378,7 @@ private:
         uint32 Width = 0;
         uint32 Height = 0;
         uint32 MipLevels = 1;
+        uint32 ArrayLayers = 1;
         EPixelFormat Format = EPixelFormat::Unknown;
         ETextureUsageFlags Usage = ETextureUsageFlags::None;
         bool operator==(const FTexMemReqKey& O) const = default;
