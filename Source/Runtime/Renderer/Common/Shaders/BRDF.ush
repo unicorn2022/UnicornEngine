@@ -160,8 +160,9 @@ float3 EvaluateShadingModelIBL(
     {
         return BaseColor;
     }
+    // M39-2 (PBR-03): bSuppressDiffuse suppresses ONLY the diffuse term, preserving specular IBL
     return bSuppressDiffuse
-        ? float3(0.0, 0.0, 0.0)
+        ? EvaluateHemisphereSpecularIBL(N, V, BaseColor, Metallic, Roughness, AO)
         : EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
 }
 

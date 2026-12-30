@@ -496,7 +496,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             const float SkyIBLScale = (Ctx.Scene.DirectionalLight.Intensity > 1e-4f)
                 ? std::min(Ctx.Scene.DirectionalLight.Intensity / 2.0f, 1.0f)
                 : 0.0f;
-            LightingCompositePass.AddToRDG(Ctx.Builder, State.GBuffer, State.DirectHDR, State.SSGIHandle, State.DDGIHandle, State.CurrCompositeHDR, Ctx.View, State.GIMode, GIIntensity, SkyIBLScale);
+            LightingCompositePass.AddToRDG(Ctx.Builder, State.GBuffer, State.DirectHDR, State.SSGIHandle, State.DDGIHandle, State.CurrCompositeHDR, Ctx.View, State.GIMode, GIIntensity, SkyIBLScale, State.PrevCompositeHDR, &Ctx.Scene);
             State.FinalHDR = State.CurrCompositeHDR;
         }
         Ctx.Blackboard.SetTexture("CompositeHDR", State.FinalHDR);

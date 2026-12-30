@@ -1,0 +1,150 @@
+// ============================================================================
+// Dynamic Octahedral Sky Prefilter (GGX Mip Chain) + 2D Split-Sum BRDF LUT
+// M39-2 (PBR-03)
+// ============================================================================
+#include "/Engine/Common/BRDF.ush"
+
+struct FSkyIBLPrefilterPC
+{
+    uint SrcMipIdx;
+    uint DstMipUavIdx;
+    uint DstSize;
+    float Roughness;
+    float SunDirX;
+    float SunDirY;
+    float SunDirZ;
+    float SunIntensity;
+    float SunColR;
+    float SunColG;
+    float SunColB;
+    uint LinearSamplerIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FSkyIBLPrefilterPC> PC;
+
+float RadicalInverse_VdC(uint Bits)
+{
+    Bits = (Bits << 16u) | (Bits >> 16u);
+    Bits = ((Bits & 0x55555555u) << 1u) | ((Bits & 0xAAAAAAAAu) >> 1u);
+    Bits = ((Bits & 0x33333333u) << 2u) | ((Bits & 0xCCCCCCCCu) >> 2u);
+    Bits = ((Bits & 0x0F0F0F0Fu) << 4u) | ((Bits & 0xF0F0F0F0u) >> 4u);
+    Bits = ((Bits & 0x00FF00FFu) << 8u) | ((Bits & 0xFF00FF00u) >> 8u);
+    return float(Bits) * 2.3283064365386963e-10;
+}
+
+float2 Hammersley2D(uint i, uint N)
+{
+    return float2(float(i) / float(N), RadicalInverse_VdC(i));
+}
+
+float3 ImportanceSampleGGX(float2 Xi, float3 N, float Roughness)
+{
+    float A = max(Roughness * Roughness, 0.0025);
+    float Phi = 2.0 * PI * Xi.x;
+    float CosTheta = sqrt((1.0 - Xi.y) / (1.0 + (A * A - 1.0) * Xi.y));
+    float SinTheta = sqrt(max(1.0 - CosTheta * CosTheta, 0.0));
+
+    float3 H = float3(cos(Phi) * SinTheta, sin(Phi) * SinTheta, CosTheta);
+    float3 Up = abs(N.z) < 0.999 ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    float3 Tangent = normalize(cross(Up, N));
+    float3 Bitangent = cross(N, Tangent);
+    return normalize(Tangent * H.x + Bitangent * H.y + N * H.z);
+}
+
+[numthreads(8, 8, 1)]
+void PrefilterSkyMip0CS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.DstSize || DTid.y >= PC.DstSize)
+    {
+        return;
+    }
+    float2 UV = (float2(DTid.xy) + 0.5) / float(PC.DstSize);
+    float3 Dir = DecodeOctNormal(UV);
+    float3 SunDir = normalize(float3(PC.SunDirX, PC.SunDirY, PC.SunDirZ));
+    float3 SunCol = float3(PC.SunColR, PC.SunColG, PC.SunColB);
+    float3 Sky = EvalPhysicalSky(Dir, SunDir, SunCol, PC.SunIntensity, true);
+
+    RWTexture2D<float4> Dst = BindlessStorageImages[NonUniformResourceIndex(PC.DstMipUavIdx)];
+    Dst[DTid.xy] = float4(Sky, 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void PrefilterSkyGGXCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.DstSize || DTid.y >= PC.DstSize)
+    {
+        return;
+    }
+    float2 UV = (float2(DTid.xy) + 0.5) / float(PC.DstSize);
+    float3 N = DecodeOctNormal(UV);
+    float3 R = N;
+    float3 V = R;
+
+    Texture2D SrcTex = BindlessTextures[NonUniformResourceIndex(PC.SrcMipIdx)];
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    const uint SampleCount = 32u;
+    float3 Prefiltered = float3(0.0, 0.0, 0.0);
+    float TotalWeight = 0.0;
+
+    for (uint i = 0u; i < SampleCount; ++i)
+    {
+        float2 Xi = Hammersley2D(i, SampleCount);
+        float3 H = ImportanceSampleGGX(Xi, N, PC.Roughness);
+        float3 L = normalize(2.0 * dot(V, H) * H - V);
+        float NdotL = saturate(dot(N, L));
+        if (NdotL > 0.0)
+        {
+            float2 LUV = EncodeOctNormal(L);
+            Prefiltered += SrcTex.SampleLevel(LinSamp, LUV, 0).rgb * NdotL;
+            TotalWeight += NdotL;
+        }
+    }
+    Prefiltered = (TotalWeight > 1e-4) ? (Prefiltered / TotalWeight) : float3(0.0, 0.0, 0.0);
+
+    RWTexture2D<float4> Dst = BindlessStorageImages[NonUniformResourceIndex(PC.DstMipUavIdx)];
+    Dst[DTid.xy] = float4(Prefiltered, 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void IntegrateBRDFLUTCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.DstSize || DTid.y >= PC.DstSize)
+    {
+        return;
+    }
+    float NdotV = max((float(DTid.x) + 0.5) / float(PC.DstSize), 1e-4);
+    float Roughness = max((float(DTid.y) + 0.5) / float(PC.DstSize), 0.04);
+
+    float3 V = float3(sqrt(max(1.0 - NdotV * NdotV, 0.0)), 0.0, NdotV);
+    float3 N = float3(0.0, 0.0, 1.0);
+
+    float A = 0.0;
+    float B = 0.0;
+    const uint SampleCount = 64u;
+    float K = (Roughness * Roughness) * 0.5;
+
+    for (uint i = 0u; i < SampleCount; ++i)
+    {
+        float2 Xi = Hammersley2D(i, SampleCount);
+        float3 H = ImportanceSampleGGX(Xi, N, Roughness);
+        float3 L = normalize(2.0 * dot(V, H) * H - V);
+        float NdotL = saturate(L.z);
+        float NdotH = saturate(H.z);
+        float VdotH = saturate(dot(V, H));
+        if (NdotL > 0.0)
+        {
+            float Gv = NdotV / max(NdotV * (1.0 - K) + K, 1e-6);
+            float Gl = NdotL / max(NdotL * (1.0 - K) + K, 1e-6);
+            float G = Gv * Gl;
+            float GVis = (G * VdotH) / max(NdotH * NdotV, 1e-6);
+            float Fc = pow(1.0 - VdotH, 5.0);
+            A += (1.0 - Fc) * GVis;
+            B += Fc * GVis;
+        }
+    }
+
+    RWTexture2D<float4> Dst = BindlessStorageImages[NonUniformResourceIndex(PC.DstMipUavIdx)];
+    Dst[DTid.xy] = float4(A / float(SampleCount), B / float(SampleCount), 0.0, 1.0);
+}

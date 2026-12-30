@@ -25,6 +25,46 @@ namespace
         uint32 bHasDDGI;
         float SkyIBLScale;
         uint32 UniformBufIdx;
+        uint32 SpecReflIdx;
+        uint32 BRDFLUTIdx;
+        uint32 bHasSpecRefl;
+        uint32 PadRefl;
+    };
+
+    struct FSkyIBLPrefilterPC
+    {
+        uint32 SrcMipIdx;
+        uint32 DstMipUavIdx;
+        uint32 DstSize;
+        float Roughness;
+        float SunDirX;
+        float SunDirY;
+        float SunDirZ;
+        float SunIntensity;
+        float SunColR;
+        float SunColG;
+        float SunColB;
+        uint32 LinearSamplerIdx;
+    };
+
+    struct FSpecularReflectionPC
+    {
+        uint32 GBufferAIdx;
+        uint32 GBufferBIdx;
+        uint32 DepthIdx;
+        uint32 PrevHDRIdx;
+        uint32 PrefilteredSkyIdx;
+        uint32 OutReflUavIdx;
+        uint32 LinearSamplerIdx;
+        uint32 NearestSamplerIdx;
+        uint32 ViewportWidth;
+        uint32 ViewportHeight;
+        uint32 UniformBufIdx;
+        uint32 SkyMipCount;
+        uint32 bHasPrevHDR;
+        uint32 bHasSkyIBL;
+        float SkyIBLScale;
+        uint32 Pad0;
     };
 }
 
@@ -75,6 +115,52 @@ bool FLightingCompositePass::Initialize(FDynamicRHI& RHI)
     }
     CompositePSO = RHI.CreateComputePipelineState(
         RHI.CreateShader(EShaderFrequency::Compute, Out.SpirvBytes, "MainCS", "LightingComposite_CS"), "LightingComposite_PSO");
+
+    // M39-2 (PBR-03): Dynamic octahedral sky IBL prefilter + Split-Sum BRDF LUT + Specular Reflection pass
+    const auto SpecOut   = SCM.CompileShader({ "/Features/LightingComposite/SpecularReflection.usf", "MainCS", EShaderFrequency::Compute });
+    const auto Sky0Out   = SCM.CompileShader({ "/Features/LightingComposite/SkyIBLPrefilter.usf", "PrefilterSkyMip0CS", EShaderFrequency::Compute });
+    const auto SkyGGXOut = SCM.CompileShader({ "/Features/LightingComposite/SkyIBLPrefilter.usf", "PrefilterSkyGGXCS", EShaderFrequency::Compute });
+    const auto LutOut    = SCM.CompileShader({ "/Features/LightingComposite/SkyIBLPrefilter.usf", "IntegrateBRDFLUTCS", EShaderFrequency::Compute });
+
+    if (SpecOut.bSuccess)
+    {
+        SpecReflPSO = RHI.CreateComputePipelineState(
+            RHI.CreateShader(EShaderFrequency::Compute, SpecOut.SpirvBytes, "MainCS", "SpecularReflection_CS"), "SpecularReflection_PSO");
+    }
+    if (Sky0Out.bSuccess && SkyGGXOut.bSuccess && LutOut.bSuccess)
+    {
+        SkyMip0PSO = RHI.CreateComputePipelineState(
+            RHI.CreateShader(EShaderFrequency::Compute, Sky0Out.SpirvBytes, "PrefilterSkyMip0CS", "SkyIBLMip0_CS"), "SkyIBLMip0_PSO");
+        SkyGGXPSO = RHI.CreateComputePipelineState(
+            RHI.CreateShader(EShaderFrequency::Compute, SkyGGXOut.SpirvBytes, "PrefilterSkyGGXCS", "SkyIBLGGX_CS"), "SkyIBLGGX_PSO");
+        BRDFLUTPSO = RHI.CreateComputePipelineState(
+            RHI.CreateShader(EShaderFrequency::Compute, LutOut.SpirvBytes, "IntegrateBRDFLUTCS", "BRDFLUT_CS"), "BRDFLUT_PSO");
+
+        FRHITextureDesc SkyDesc{};
+        SkyDesc.Width = SkyIBLSize;
+        SkyDesc.Height = SkyIBLSize;
+        SkyDesc.Depth = 1;
+        SkyDesc.MipLevels = SkyIBLMipCount;
+        SkyDesc.Format = EPixelFormat::R16G16B16A16_SFLOAT;
+        SkyDesc.Usage = ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage;
+        SkyDesc.DebugName = "SkyIBL_OctPrefiltered";
+        PrefilteredSkyTex = RHI.CreateTexture2D(SkyDesc);
+
+        FRHITextureDesc LutDesc{};
+        LutDesc.Width = BRDFLUTSize;
+        LutDesc.Height = BRDFLUTSize;
+        LutDesc.Depth = 1;
+        LutDesc.MipLevels = 1;
+        LutDesc.Format = EPixelFormat::R16G16_SFLOAT;
+        LutDesc.Usage = ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage;
+        LutDesc.DebugName = "IBL_BRDFLUT";
+        BRDFLUTTex = RHI.CreateTexture2D(LutDesc);
+    }
+
+    bBRDFLUTInitialized = false;
+    bSkyIBLInitialized = false;
+    CachedSunIntensity = -1.0f;
+
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         UniformBuffers[i] = RHI.CreateBuffer({
@@ -92,9 +178,17 @@ void FLightingCompositePass::Shutdown()
     {
         UniformBuffers[i].reset();
     }
+    BRDFLUTTex.reset();
+    PrefilteredSkyTex.reset();
+    BRDFLUTPSO.reset();
+    SkyGGXPSO.reset();
+    SkyMip0PSO.reset();
+    SpecReflPSO.reset();
     CompositePSO.reset();
     NearestClampSampler.reset();
     LinearClampSampler.reset();
+    bBRDFLUTInitialized = false;
+    bSkyIBLInitialized = false;
 }
 
 void FLightingCompositePass::AddToRDG(
@@ -107,7 +201,9 @@ void FLightingCompositePass::AddToRDG(
     const FSceneView& View,
     EGIBlendMode Mode,
     float GIIntensity,
-    float SkyIBLScale)
+    float SkyIBLScale,
+    FRDGTextureHandle PrevCompositeHDR,
+    const FScene* Scene)
 {
     if (!CompositePSO || !OutputCompositeHDR.IsValid())
     {
@@ -116,6 +212,139 @@ void FLightingCompositePass::AddToRDG(
 
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
+
+    const uint32 Slot = static_cast<uint32>(FrameCounter++ % GMaxFramesInFlight);
+    FRHIBufferRef ActiveUB = UniformBuffers[Slot];
+    FLightingCompositeUniformGPU U{};
+    U.InvViewProj.StoreFrom(View.InvViewProjMatrix);
+    U.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
+    U.Pad0 = 0.0f;
+
+    // 1. One-time Split-Sum BRDF LUT integration & dynamic octahedral sky prefilter update
+    FRDGTextureHandle LutH;
+    FRDGTextureHandle SkyH;
+    if (BRDFLUTTex && BRDFLUTPSO)
+    {
+        LutH = Builder.RegisterExternalTexture("IBL_BRDFLUT", BRDFLUTTex,
+            bBRDFLUTInitialized ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+        if (!bBRDFLUTInitialized)
+        {
+            Builder.AddPass("IBL_IntegrateBRDFLUT", {}, { { LutH, ERHIAccess::UAVCompute } },
+                [this, LutH](FRDGPassExecuteContext& Ctx)
+            {
+                auto& Cmd = Ctx.RHICmdList;
+                Cmd.SetComputePipeline(BRDFLUTPSO);
+                FSkyIBLPrefilterPC PC{};
+                PC.DstMipUavIdx = Ctx.GetTexture(LutH)->GetBindlessUAVIndex();
+                PC.DstSize = BRDFLUTSize;
+                Cmd.SetPushConstants(&PC, sizeof(PC));
+                Cmd.Dispatch((BRDFLUTSize + 7u) / 8u, (BRDFLUTSize + 7u) / 8u, 1u);
+            });
+            bBRDFLUTInitialized = true;
+        }
+        Builder.QueueTextureExtraction(LutH, ERHIAccess::SRVCompute);
+    }
+
+    if (PrefilteredSkyTex && SkyMip0PSO && SkyGGXPSO)
+    {
+        const FVector SunDir = Scene
+            ? (-Scene->DirectionalLight.Direction).GetSafeNormal()
+            : FVector(0.35f, -0.45f, 0.82f).GetSafeNormal();
+        const float SunInt = Scene ? Scene->DirectionalLight.Intensity : 1.5f;
+        const FVector SunCol = Scene
+            ? FVector(Scene->DirectionalLight.Color.X, Scene->DirectionalLight.Color.Y, Scene->DirectionalLight.Color.Z)
+            : FVector(1.0f, 0.96f, 0.90f);
+        const bool bNeedSkyUpdate = !bSkyIBLInitialized ||
+            std::abs(SunInt - CachedSunIntensity) > 1e-3f ||
+            FVector::DotProduct(SunDir, CachedSunDir) < 0.9995f;
+
+        SkyH = Builder.RegisterExternalTexture("SkyIBL_OctPrefiltered", PrefilteredSkyTex,
+            bSkyIBLInitialized ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+        if (bNeedSkyUpdate)
+        {
+            CachedSunDir = SunDir;
+            CachedSunIntensity = SunInt;
+            Builder.AddPass("IBL_PrefilterSky", {}, { { SkyH, ERHIAccess::UAVCompute } },
+                [this, SkyH, SunDir, SunCol, SunInt](FRDGPassExecuteContext& Ctx)
+            {
+                auto& Cmd = Ctx.RHICmdList;
+                auto Tex = Ctx.GetTexture(SkyH);
+                Cmd.SetComputePipeline(SkyMip0PSO);
+                FSkyIBLPrefilterPC PC{};
+                PC.DstMipUavIdx = Tex->GetMipBindlessUAVIndex(0);
+                PC.DstSize = SkyIBLSize;
+                PC.SunDirX = SunDir.X; PC.SunDirY = SunDir.Y; PC.SunDirZ = SunDir.Z;
+                PC.SunIntensity = SunInt;
+                PC.SunColR = SunCol.X; PC.SunColG = SunCol.Y; PC.SunColB = SunCol.Z;
+                PC.LinearSamplerIdx = LinearClampSampler->GetBindlessIndex();
+                Cmd.SetPushConstants(&PC, sizeof(PC));
+                Cmd.Dispatch((SkyIBLSize + 7u) / 8u, (SkyIBLSize + 7u) / 8u, 1u);
+
+                Cmd.SetComputePipeline(SkyGGXPSO);
+                uint32 MipSize = SkyIBLSize / 2u;
+                for (uint32 m = 1u; m < SkyIBLMipCount; ++m)
+                {
+                    Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+                    PC.SrcMipIdx = Tex->GetBindlessIndex();
+                    PC.DstMipUavIdx = Tex->GetMipBindlessUAVIndex(m);
+                    PC.DstSize = MipSize;
+                    PC.Roughness = static_cast<float>(m) / static_cast<float>(SkyIBLMipCount - 1u);
+                    Cmd.SetPushConstants(&PC, sizeof(PC));
+                    Cmd.Dispatch((MipSize + 7u) / 8u, (MipSize + 7u) / 8u, 1u);
+                    MipSize = std::max(1u, MipSize / 2u);
+                }
+            });
+            bSkyIBLInitialized = true;
+        }
+        Builder.QueueTextureExtraction(SkyH, ERHIAccess::SRVCompute);
+    }
+
+    // 2. Independent Glossy Specular Reflection Pass (SSR + Prefiltered Sky IBL)
+    FRDGTextureHandle SpecReflH;
+    const bool bRunSpecRefl = SpecReflPSO && LutH.IsValid();
+    if (bRunSpecRefl)
+    {
+        SpecReflH = Builder.CreateTexture("SpecularReflectionHDR",
+            { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage });
+        TArray<FRDGTextureUsage> SpecReads = {
+            { GBuffer.GBufferA,   ERHIAccess::SRVCompute },
+            { GBuffer.GBufferB,   ERHIAccess::SRVCompute },
+            { GBuffer.SceneDepth, ERHIAccess::SRVCompute }
+        };
+        const bool bHasPrev = PrevCompositeHDR.IsValid();
+        const bool bHasSky = SkyH.IsValid();
+        if (bHasPrev) SpecReads.push_back({ PrevCompositeHDR, ERHIAccess::SRVCompute });
+        if (bHasSky)  SpecReads.push_back({ SkyH, ERHIAccess::SRVCompute });
+
+        Builder.AddPass("SpecularReflectionPass", SpecReads, { { SpecReflH, ERHIAccess::UAVCompute } },
+            [this, ActiveUB, U, GBuffer, PrevCompositeHDR, SkyH, SpecReflH, W, H, SkyIBLScale, bHasPrev, bHasSky](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            if (ActiveUB)
+            {
+                Cmd.UpdateBuffer(ActiveUB, &U, sizeof(U));
+            }
+            Cmd.SetComputePipeline(SpecReflPSO);
+            FSpecularReflectionPC SPC{};
+            SPC.GBufferAIdx       = Ctx.GetTexture(GBuffer.GBufferA)->GetBindlessIndex();
+            SPC.GBufferBIdx       = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
+            SPC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+            SPC.PrevHDRIdx        = bHasPrev ? Ctx.GetTexture(PrevCompositeHDR)->GetBindlessIndex() : SPC.GBufferAIdx;
+            SPC.PrefilteredSkyIdx = bHasSky ? Ctx.GetTexture(SkyH)->GetBindlessIndex() : SPC.GBufferAIdx;
+            SPC.OutReflUavIdx     = Ctx.GetTexture(SpecReflH)->GetBindlessUAVIndex();
+            SPC.LinearSamplerIdx  = LinearClampSampler->GetBindlessIndex();
+            SPC.NearestSamplerIdx = NearestClampSampler->GetBindlessIndex();
+            SPC.ViewportWidth     = W;
+            SPC.ViewportHeight    = H;
+            SPC.UniformBufIdx     = ActiveUB ? ActiveUB->GetBindlessIndex() : 0xFFFFFFFFu;
+            SPC.SkyMipCount       = SkyIBLMipCount;
+            SPC.bHasPrevHDR       = bHasPrev ? 1u : 0u;
+            SPC.bHasSkyIBL        = bHasSky ? 1u : 0u;
+            SPC.SkyIBLScale       = SkyIBLScale;
+            Cmd.SetPushConstants(&SPC, sizeof(SPC));
+            Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
+        });
+    }
 
     TArray<FRDGTextureUsage> Reads = {
         { DirectHDR,          ERHIAccess::SRVCompute },
@@ -128,19 +357,17 @@ void FLightingCompositePass::AddToRDG(
     const bool bHasDDGI = DDGIIrradiance.IsValid();
     if (bHasSSGI) Reads.push_back({ SSGIIrradiance, ERHIAccess::SRVCompute });
     if (bHasDDGI) Reads.push_back({ DDGIIrradiance, ERHIAccess::SRVCompute });
-
-    const uint32 Slot = static_cast<uint32>(FrameCounter++ % GMaxFramesInFlight);
-    FRHIBufferRef ActiveUB = UniformBuffers[Slot];
-    FLightingCompositeUniformGPU U{};
-    U.InvViewProj.StoreFrom(View.InvViewProjMatrix);
-    U.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
-    U.Pad0 = 0.0f;
+    if (bRunSpecRefl)
+    {
+        Reads.push_back({ SpecReflH, ERHIAccess::SRVCompute });
+        Reads.push_back({ LutH, ERHIAccess::SRVCompute });
+    }
 
     Builder.AddPass("LightingCompositePass", Reads, { { OutputCompositeHDR, ERHIAccess::UAVCompute } },
-        [this, ActiveUB, U, DirectHDR, GBuffer, SSGIIrradiance, DDGIIrradiance, OutputCompositeHDR, W, H, Mode, GIIntensity, SkyIBLScale, bHasSSGI, bHasDDGI](FRDGPassExecuteContext& Ctx)
+        [this, ActiveUB, U, DirectHDR, GBuffer, SSGIIrradiance, DDGIIrradiance, SpecReflH, LutH, OutputCompositeHDR, W, H, Mode, GIIntensity, SkyIBLScale, bHasSSGI, bHasDDGI, bRunSpecRefl](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
-        if (ActiveUB)
+        if (ActiveUB && !bRunSpecRefl)
         {
             Cmd.UpdateBuffer(ActiveUB, &U, sizeof(U));
         }
@@ -165,6 +392,10 @@ void FLightingCompositePass::AddToRDG(
         PC.bHasDDGI          = bHasDDGI ? 1u : 0u;
         PC.SkyIBLScale       = std::clamp(SkyIBLScale, 0.0f, 1.0f);
         PC.UniformBufIdx     = ActiveUB ? ActiveUB->GetBindlessIndex() : UINT32_MAX;
+        PC.SpecReflIdx       = bRunSpecRefl ? Ctx.GetTexture(SpecReflH)->GetBindlessIndex() : DirectIdx;
+        PC.BRDFLUTIdx        = bRunSpecRefl ? Ctx.GetTexture(LutH)->GetBindlessIndex() : DirectIdx;
+        PC.bHasSpecRefl      = bRunSpecRefl ? 1u : 0u;
+        PC.PadRefl           = 0u;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
     });

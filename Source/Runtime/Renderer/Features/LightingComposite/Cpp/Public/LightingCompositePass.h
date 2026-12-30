@@ -33,13 +33,29 @@ public:
         const FSceneView& View,
         EGIBlendMode Mode,
         float GIIntensity = 1.0f,
-        float SkyIBLScale = 1.0f);
+        float SkyIBLScale = 1.0f,
+        FRDGTextureHandle PrevCompositeHDR = {},
+        const FScene* Scene = nullptr);
 
 private:
+    static constexpr uint32 SkyIBLSize = 128;
+    static constexpr uint32 SkyIBLMipCount = 5;
+    static constexpr uint32 BRDFLUTSize = 128;
+
     FRenderPassDesc Desc;
     FRHISamplerRef LinearClampSampler;
     FRHISamplerRef NearestClampSampler;
     FRHIComputePipelineStateRef CompositePSO;
+    FRHIComputePipelineStateRef SpecReflPSO;
+    FRHIComputePipelineStateRef SkyMip0PSO;
+    FRHIComputePipelineStateRef SkyGGXPSO;
+    FRHIComputePipelineStateRef BRDFLUTPSO;
+    FRHITextureRef PrefilteredSkyTex;
+    FRHITextureRef BRDFLUTTex;
+    bool bBRDFLUTInitialized = false;
+    bool bSkyIBLInitialized = false;
+    FVector CachedSunDir{ 0.0f, 0.0f, 0.0f };
+    float CachedSunIntensity = -1.0f;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
     uint64 FrameCounter = 0;
 };

@@ -1,0 +1,133 @@
+// ============================================================================
+// Glossy Specular Reflection Pass (Hi-Z/Screen-Space SSR + Prefiltered Sky IBL)
+// M39-2 (PBR-03): Traces along R = reflect(-V, N) instead of reusing diffuse GI
+// ============================================================================
+#include "/Engine/Common/BRDF.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FSpecularReflectionPC
+{
+    uint GBufferAIdx;
+    uint GBufferBIdx;
+    uint DepthIdx;
+    uint PrevHDRIdx;
+    uint PrefilteredSkyIdx;
+    uint OutReflUavIdx;
+    uint LinearSamplerIdx;
+    uint NearestSamplerIdx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+    uint UniformBufIdx;
+    uint SkyMipCount;
+    uint bHasPrevHDR;
+    uint bHasSkyIBL;
+    float SkyIBLScale;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FSpecularReflectionPC> PC;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.ViewportWidth || DTid.y >= PC.ViewportHeight)
+    {
+        return;
+    }
+
+    RWTexture2D<float4> OutRefl = BindlessStorageImages[NonUniformResourceIndex(PC.OutReflUavIdx)];
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
+    float Depth = DepthTex.Load(int3(DTid.xy, 0)).r;
+    if (Depth <= 1e-6 || PC.UniformBufIdx == 0xFFFFFFFFu)
+    {
+        OutRefl[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
+    float2 UV = (float2(DTid.xy) + 0.5) * InvVP;
+
+    float4 GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].Load(int3(DTid.xy, 0));
+    float3 N = DecodeOctNormal(GBB.xy);
+    float Roughness = clamp(GBB.z, 0.05, 1.0);
+
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FLightingCompositeUniformGPU U = UBuf.Load<FLightingCompositeUniformGPU>(0u);
+    float4x4 InvVPMat = UnpackMat4(U.InvViewProj);
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVPMat);
+    float3 V = normalize(U.CameraPos - WorldPos);
+    float3 R = reflect(-V, N);
+
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    // Far-field prefiltered octahedral sky IBL along reflection vector R
+    float3 SkyRefl = float3(0.0, 0.0, 0.0);
+    if (PC.bHasSkyIBL != 0u)
+    {
+        float SkyMip = Roughness * float(max(PC.SkyMipCount, 1u) - 1u);
+        float2 OctUV = EncodeOctNormal(R);
+        SkyRefl = BindlessTextures[NonUniformResourceIndex(PC.PrefilteredSkyIdx)].SampleLevel(LinSamp, OctUV, SkyMip).rgb * PC.SkyIBLScale;
+    }
+    else
+    {
+        float HemiR = R.z * 0.5 + 0.5;
+        SkyRefl = lerp(float3(0.08, 0.08, 0.09), float3(0.28, 0.36, 0.48), HemiR) * PC.SkyIBLScale;
+    }
+
+    // Screen-space glossy reflection ray march along R (when previous composite HDR is available)
+    float3 HitColor = float3(0.0, 0.0, 0.0);
+    float HitConf = 0.0;
+    if (PC.bHasPrevHDR != 0u && Roughness < 0.75)
+    {
+        // Reconstruct ViewProj from InvViewProj via world-space ray marching with binary depth check
+        // Derive approximate ray step scale from view distance
+        float ViewDist = length(U.CameraPos - WorldPos);
+        float StepWorld = clamp(ViewDist * 0.03, 4.0, 60.0);
+        // Estimate screen projection using finite differences of ReconstructWorldPos
+        float3 WorldRight = ReconstructWorldPos(UV + float2(InvVP.x, 0.0), Depth, InvVPMat) - WorldPos;
+        float3 WorldDown  = ReconstructWorldPos(UV + float2(0.0, InvVP.y), Depth, InvVPMat) - WorldPos;
+        float RightLenSq = max(dot(WorldRight, WorldRight), 1e-6);
+        float DownLenSq  = max(dot(WorldDown, WorldDown), 1e-6);
+        float2 ScreenDir = float2(dot(R, WorldRight) / RightLenSq, dot(R, WorldDown) / DownLenSq);
+        float ScreenLen = length(ScreenDir);
+
+        if (ScreenLen > 1e-4)
+        {
+            SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
+            Texture2D PrevHDRTex = BindlessTextures[NonUniformResourceIndex(PC.PrevHDRIdx)];
+            float2 StepUV = (ScreenDir / ScreenLen) * InvVP * 4.0;
+            float2 CurUV = UV + StepUV * 2.0;
+            const uint MaxSteps = 20u;
+            for (uint s = 0u; s < MaxSteps; ++s)
+            {
+                if (any(CurUV < 0.01) || any(CurUV > 0.99)) break;
+                float SampleDepth = DepthTex.SampleLevel(NearSamp, CurUV, 0).r;
+                if (SampleDepth > 1e-6)
+                {
+                    float3 SamplePos = ReconstructWorldPos(CurUV, SampleDepth, InvVPMat);
+                    float3 Delta = SamplePos - WorldPos;
+                    float ProjDist = dot(Delta, R);
+                    if (ProjDist > StepWorld * 0.5)
+                    {
+                        float PerpDist = length(Delta - R * ProjDist);
+                        float Thickness = clamp(ProjDist * 0.12, 6.0, 90.0);
+                        if (PerpDist < Thickness)
+                        {
+                            float EdgeFade = saturate(min(min(CurUV.x, 1.0 - CurUV.x), min(CurUV.y, 1.0 - CurUV.y)) * 10.0);
+                            float RoughFade = saturate(1.0 - (Roughness - 0.15) / 0.60);
+                            HitColor = PrevHDRTex.SampleLevel(LinSamp, CurUV, Roughness * 3.0).rgb;
+                            HitConf = EdgeFade * RoughFade;
+                            break;
+                        }
+                    }
+                }
+                CurUV += StepUV;
+                StepUV *= 1.12;
+            }
+        }
+    }
+
+    float3 FinalRefl = lerp(SkyRefl, HitColor, HitConf);
+    OutRefl[DTid.xy] = float4(FinalRefl, HitConf);
+}

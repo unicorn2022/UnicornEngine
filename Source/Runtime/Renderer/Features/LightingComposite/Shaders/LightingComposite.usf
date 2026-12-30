@@ -24,6 +24,10 @@ struct FLightingCompositePC
     uint bHasDDGI;
     float SkyIBLScale;
     uint UniformBufIdx;
+    uint SpecReflIdx;
+    uint BRDFLUTIdx;
+    uint bHasSpecRefl;
+    uint PadRefl;
 };
 
 [[vk::push_constant]]
@@ -214,10 +218,22 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         IndirectIrr = SampleHalfResBilateral(SSGITex, DepthTex, GBBTex, NearSamp, LinSamp, DTid.xy, UV, Depth, N, PC.ViewportWidth, PC.ViewportHeight).rgb;
     }
 
-    // M26-2: Energy-conserving indirect specular compensation for both metals and dielectrics
-    // (weighted by roughness fallback to balance unoccluded analytical IBL removal in ClusteredLighting).
-    float RoughSpecFallbackWeight = lerp(0.35, 1.0, Roughness * Roughness);
-    float3 SpecIndirect = SpecBRDF * lerp(RoughSpecFallbackWeight, 1.0, Metallic) * IndirectIrr * AO * PC.GIIntensity;
+    // M39-2 (PBR-03): True glossy specular reflection along R = reflect(-V, N) with Split-Sum BRDF LUT
+    // (removes broken diffuse IndirectIrr impersonating metallic specular highlights)
+    float3 SpecIndirect = float3(0.0, 0.0, 0.0);
+    if (PC.bHasSpecRefl != 0u && PC.UniformBufIdx != 0xFFFFFFFFu)
+    {
+        ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+        FLightingCompositeUniformGPU U = UBuf.Load<FLightingCompositeUniformGPU>(0u);
+        float4x4 InvVP = UnpackMat4(U.InvViewProj);
+        float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVP);
+        float3 V = normalize(U.CameraPos - WorldPos);
+        float NdotV = saturate(dot(N, V));
+        float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+        float2 EnvBRDF = BindlessTextures[NonUniformResourceIndex(PC.BRDFLUTIdx)].SampleLevel(LinSamp, float2(NdotV, Roughness), 0).rg;
+        float3 SpecReflRadiance = BindlessTextures[NonUniformResourceIndex(PC.SpecReflIdx)].Load(int3(DTid.xy, 0)).rgb;
+        SpecIndirect = SpecReflRadiance * (F0 * EnvBRDF.x + EnvBRDF.y) * AO;
+    }
     float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity + SpecIndirect;
     OutHDR[DTid.xy] = float4(FinalColor, 1.0);
 }
