@@ -85,37 +85,37 @@ float3 EvaluateSkyAtmosphere(float3 RayDir, float3 SunDir, float3 SunColor, floa
     float CosTheta = dot(RayDir, SunDir);
     float TwilightFactor = saturate(1.0 - SunUp / 0.38);
 
-    // Rich deep twilight cobalt/violet zenith & warm amber sunset horizon (concept art 图1/图2)
+    // Deep dark gothic twilight sky & amber horizon (no washed-out milky fog)
     float3 DayZenith    = lerp(float3(0.05, 0.12, 0.34), float3(0.11, 0.30, 0.72), saturate(SunUp * 2.5));
     float3 DayHorizon   = lerp(float3(0.38, 0.26, 0.18), float3(0.46, 0.62, 0.86), saturate(SunUp * 2.0));
-    float3 TwiZenith    = float3(0.030, 0.068, 0.190);
-    float3 TwiHorizon   = float3(0.620, 0.340, 0.150);
+    float3 TwiZenith    = float3(0.007, 0.012, 0.032);
+    float3 TwiHorizon   = float3(0.220, 0.095, 0.055);
     float3 ZenithCol    = lerp(DayZenith, TwiZenith, TwilightFactor);
     float3 HorizonCol   = lerp(DayHorizon, TwiHorizon, TwilightFactor);
-    float HorizonPow = pow(1.0 - Up, lerp(3.2, 2.0, TwilightFactor));
-    float SkyScale = min(1.10, max(0.45, SunIntensity * 0.22));
+    float HorizonPow = pow(1.0 - Up, lerp(3.2, 2.2, TwilightFactor));
+    float SkyScale = min(1.05, max(0.38, SunIntensity * 0.24));
     float3 Sky = lerp(ZenithCol, HorizonCol, HorizonPow) * SkyScale;
 
-    // Dramatic crepuscular god-rays fanning out from the upper-left sunset sun
+    // Dramatic crepuscular god-rays fanning out from the low twilight sun
     float Mie = PhaseHG(CosTheta, 0.80);
     float RayAngle = atan2(RayDir.z - SunDir.z, dot(RayDir.xy, normalize(float2(-SunDir.y, SunDir.x) + 1e-5)));
-    float GodRay = (0.50 + 0.50 * sin(RayAngle * 14.0)) * pow(saturate(CosTheta), 2.6) * TwilightFactor;
-    Sky += SunColor * (Mie * 0.18 + GodRay * 0.36) * SkyScale * (0.48 + 0.52 * HorizonPow);
+    float GodRay = (0.50 + 0.50 * sin(RayAngle * 14.0)) * pow(saturate(CosTheta), 2.8) * TwilightFactor;
+    Sky += SunColor * (Mie * 0.14 + GodRay * 0.28) * SkyScale * (0.45 + 0.55 * HorizonPow);
 
     // Crisp sun disk
     float SunDisk = smoothstep(0.99935, 0.99985, CosTheta);
     Sky += SunColor * SunDisk * min(10.0, max(0.0, SunIntensity) * 2.2);
 
-    // Lower hemisphere continuous dusk gradient
+    // Lower hemisphere deep abyssal dusk gradient
     if (RayDir.z < 0.0)
     {
         float2 HorizXY = RayDir.xy;
         float HorizLen = length(HorizXY);
         float3 HorizonRay = (HorizLen > 1e-5) ? float3(HorizXY / HorizLen, 0.0) : float3(1.0, 0.0, 0.0);
         float HorizonMie = PhaseHG(dot(HorizonRay, SunDir), 0.78);
-        float3 HorizonBase = HorizonCol * SkyScale + SunColor * HorizonMie * 0.14 * SkyScale;
-        float GroundFade = smoothstep(0.0, 0.36, -RayDir.z);
-        float3 LowerBase = lerp(float3(0.06, 0.08, 0.12), float3(0.07, 0.09, 0.18), TwilightFactor);
+        float3 HorizonBase = HorizonCol * SkyScale + SunColor * HorizonMie * 0.10 * SkyScale;
+        float GroundFade = smoothstep(0.0, 0.34, -RayDir.z);
+        float3 LowerBase = lerp(float3(0.05, 0.07, 0.11), float3(0.010, 0.014, 0.026), TwilightFactor);
         Sky = lerp(HorizonBase, LowerBase, GroundFade);
     }
     float SunVisScale = (SunIntensity > 1e-4) ? saturate(SunIntensity / 1.5) : 0.0;
@@ -184,8 +184,8 @@ float4 RayMarchVolumetricClouds(
         float PhaseSea = DualLobeHG(CosThetaSea);
         float3 LightAccum = float3(0.0, 0.0, 0.0);
         float Transmittance = 1.0;
-        float3 TopCol = lerp(float3(0.95, 0.88, 0.78), float3(1.00, 0.78, 0.48), TwilightFactor) * min(1.12, max(0.35, SunIntensity * 0.25));
-        float3 ValleyCol = lerp(float3(0.18, 0.22, 0.34), float3(0.10, 0.13, 0.24), TwilightFactor) * min(0.82, max(0.22, SunIntensity * 0.19));
+        float3 TopCol = lerp(float3(0.88, 0.80, 0.70), float3(0.20, 0.13, 0.12), TwilightFactor) * min(1.00, max(0.32, SunIntensity * 0.25));
+        float3 ValleyCol = lerp(float3(0.16, 0.20, 0.30), float3(0.012, 0.018, 0.036), TwilightFactor) * min(0.80, max(0.22, SunIntensity * 0.20));
 
         [loop]
         for (int i = 0; i < SeaSteps; ++i)
@@ -236,8 +236,8 @@ float4 RayMarchVolumetricClouds(
 
     float3 LightAccum = float3(0.0, 0.0, 0.0);
     float Transmittance = 1.0;
-    float3 AmbientCol = lerp(float3(0.28, 0.38, 0.56), float3(0.14, 0.18, 0.28), TwilightFactor) * min(0.95, max(0.28, SunIntensity * 0.22));
-    float3 SunRad = SunColor * min(1.35, max(0.30, SunIntensity * 0.30));
+    float3 AmbientCol = lerp(float3(0.24, 0.34, 0.50), float3(0.025, 0.035, 0.070), TwilightFactor) * min(0.90, max(0.26, SunIntensity * 0.22));
+    float3 SunRad = SunColor * min(1.20, max(0.28, SunIntensity * 0.28));
 
     [loop]
     for (int i = 0; i < Steps; ++i)

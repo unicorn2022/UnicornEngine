@@ -39,7 +39,7 @@ private:
     FRHIGraphicsPipelineStateRef TranslucentPSO;
     FRHIGraphicsPipelineStateRef StaticMeshTranslucentPSO;
     FRHISamplerRef LinearRepeatSampler;
-    FShapeMesh ShapeMeshes[3]; // 0=Sphere, 1=GlassPanel, 2=CrystalCube
+    FShapeMesh ShapeMeshes[6]; // 0=Sphere, 1=GlassPanel, 2=CrystalCube, 3=BeamCylinder, 4=FireVortex, 5=RuneRing
     FRHIBufferRef ViewBuffers[GMaxFramesInFlight];
     FRHIBufferRef ObjectBuffers[GMaxFramesInFlight];
     FRHIBufferRef AssetObjectBuffers[GMaxFramesInFlight];

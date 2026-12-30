@@ -159,9 +159,12 @@ struct FDecalData
 
 enum class ETranslucentShape : uint32
 {
-    CrystalSphere = 0,
-    GlassPanel    = 1,
-    EnergyCube    = 2
+    CrystalSphere   = 0,
+    GlassPanel      = 1,
+    EnergyCube      = 2,
+    VfxBeamCylinder = 3,
+    VfxFireVortex   = 4,
+    VfxRuneRing     = 5
 };
 
 struct FTranslucentObjectData

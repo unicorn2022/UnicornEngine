@@ -53,6 +53,39 @@ FVSOutput MainVS(FVSInput Input)
     return Out;
 }
 
+float VfxHash21(float2 P)
+{
+    P = frac(P * float2(123.34, 456.21));
+    P += dot(P, P + 45.32);
+    return frac(P.x * P.y);
+}
+
+float VfxNoise2D(float2 P)
+{
+    float2 I = floor(P);
+    float2 F = frac(P);
+    F = F * F * (3.0 - 2.0 * F);
+    float A = VfxHash21(I);
+    float B = VfxHash21(I + float2(1.0, 0.0));
+    float C = VfxHash21(I + float2(0.0, 1.0));
+    float D = VfxHash21(I + float2(1.0, 1.0));
+    return lerp(lerp(A, B, F.x), lerp(C, D, F.x), F.y);
+}
+
+float VfxFbm3(float2 P)
+{
+    float Sum = 0.0;
+    float Amp = 0.55;
+    [unroll]
+    for (int i = 0; i < 3; ++i)
+    {
+        Sum += VfxNoise2D(P) * Amp;
+        P = P * 2.13 + float2(11.7, 7.3);
+        Amp *= 0.48;
+    }
+    return Sum;
+}
+
 float4 MainPS(FVSOutput Input) : SV_TARGET0
 {
     ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
@@ -200,6 +233,62 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
               + SkyRefl * Fresnel * 0.9;
         FinalAlpha = saturate((InnerMist * 0.72 + RimBand * 0.96 + OuterAura * 0.45) * FrameMask);
         if (FinalAlpha < 0.04) discard;
+    }
+    else if (ShapeId == 3) // VfxBeamCylinder: soft volumetric golden/energy light beam
+    {
+        float EdgeSoft = pow(saturate(NdotV), 1.45);
+        float Stream = 0.65 + 0.25 * sin(Input.UV.x * 25.13 + TimeSec * 2.2)
+                     + 0.18 * cos(Input.UV.x * 43.98 - Input.UV.y * 12.0 + TimeSec * 5.5);
+        float VerticalFade = smoothstep(0.0, 0.08, Input.UV.y) * smoothstep(1.0, 0.88, Input.UV.y);
+        float CoreMask = pow(saturate(NdotV), 2.6);
+        float3 BeamRGB = lerp(BaseColor, float3(1.0, 0.96, 0.82), CoreMask * 0.68);
+        Color = BeamRGB * (Stream * (0.85 + Emissive * 0.85));
+        FinalAlpha = saturate(EdgeSoft * VerticalFade * Opacity * Stream);
+        if (FinalAlpha < 0.02) discard;
+    }
+    else if (ShapeId == 4) // VfxFireVortex: swirling FBM roaring flame tornado
+    {
+        float SpiralU = Input.UV.x * 6.0 + Input.UV.y * 2.2 - TimeSec * 1.4;
+        float RiseV = Input.UV.y * 4.5 - TimeSec * 3.2;
+        float N1 = VfxFbm3(float2(SpiralU, RiseV));
+        float N2 = VfxFbm3(float2(SpiralU * 1.8 - TimeSec * 0.9, RiseV * 1.5 - TimeSec * 2.1));
+        float FlameRaw = (N1 * 0.62 + N2 * 0.38);
+        float HeightErode = lerp(0.16, 0.64, pow(saturate(Input.UV.y), 1.15));
+        float FlameMask = smoothstep(HeightErode - 0.12, HeightErode + 0.26, FlameRaw);
+        float TopFade = smoothstep(1.0, 0.72, Input.UV.y);
+        float BotFade = smoothstep(0.0, 0.12, Input.UV.y);
+        float EdgeSoft = pow(saturate(NdotV), 0.75);
+        float Temp = saturate((FlameRaw - HeightErode) * 2.2 + (1.0 - Input.UV.y) * 0.35);
+        float3 DeepCrimson = lerp(float3(0.68, 0.08, 0.02), BaseColor * 0.45, 0.35);
+        float3 HotOrange   = lerp(float3(1.0, 0.44, 0.06), BaseColor, 0.45);
+        float3 CoreWhite   = float3(1.0, 0.96, 0.72);
+        float3 FireRGB = lerp(DeepCrimson, HotOrange, smoothstep(0.0, 0.55, Temp));
+        FireRGB = lerp(FireRGB, CoreWhite, smoothstep(0.55, 1.0, Temp));
+        Color = FireRGB * (1.25 + Emissive * 0.85);
+        FinalAlpha = saturate(FlameMask * TopFade * BotFade * EdgeSoft * Opacity);
+        if (FinalAlpha < 0.05) discard;
+    }
+    else if (ShapeId == 5) // VfxRuneRing: horizontal glowing rotating rune/fire halo disc
+    {
+        float2 P = Input.UV * 2.0 - 1.0;
+        float R = length(P);
+        if (R > 0.98) discard;
+        float Ang = atan2(P.y, P.x) + TimeSec * 0.85;
+        float RingOuter = exp(-pow((R - 0.86) * 26.0, 2.0));
+        float RingInner = exp(-pow((R - 0.64) * 28.0, 2.0));
+        float HaloGlow  = exp(-pow((R - 0.75) * 6.5, 2.0)) * 0.42;
+        float RuneTicks = 0.0;
+        if (R > 0.66 && R < 0.84)
+        {
+            float Sector = abs(sin(Ang * 12.0));
+            float Gly = VfxNoise2D(float2(Ang * 6.0, R * 18.0));
+            RuneTicks = smoothstep(0.28, 0.05, Sector) * (0.45 + 0.55 * step(0.35, Gly));
+        }
+        float RingMask = saturate(RingOuter + RingInner * 0.9 + RuneTicks * 0.95 + HaloGlow) * smoothstep(0.98, 0.88, R);
+        float3 RingRGB = lerp(BaseColor, float3(1.0, 0.96, 0.82), smoothstep(0.45, 0.98, RingOuter + RingInner));
+        Color = RingRGB * (1.05 + Emissive * 0.95);
+        FinalAlpha = saturate(RingMask * Opacity);
+        if (FinalAlpha < 0.03) discard;
     }
 #endif
     return float4(Color, FinalAlpha);

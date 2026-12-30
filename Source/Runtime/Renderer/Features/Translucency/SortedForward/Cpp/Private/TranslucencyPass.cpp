@@ -123,6 +123,43 @@ namespace
             OutI.push_back(Base + 0); OutI.push_back(Base + 2); OutI.push_back(Base + 3);
         }
     }
+
+    void BuildOpenCylinder(TArray<FTranslucentVertex>& OutV, TArray<uint32>& OutI, float RadiusBot, float RadiusTop, float ZMin, float ZMax, uint32 Segments)
+    {
+        for (uint32 i = 0; i <= Segments; ++i)
+        {
+            const float U = static_cast<float>(i) / static_cast<float>(Segments);
+            const float Theta = U * 2.0f * UNICORN_PI;
+            const float Cx = std::cos(Theta);
+            const float Sy = std::sin(Theta);
+            const float Slope = (RadiusBot - RadiusTop) / std::max(ZMax - ZMin, 1e-3f);
+            const float NLen = std::sqrt(1.0f + Slope * Slope);
+            const float Nx = Cx / NLen;
+            const float Ny = Sy / NLen;
+            const float Nz = Slope / NLen;
+            OutV.push_back({ { Cx * RadiusBot, Sy * RadiusBot, ZMin }, { Nx, Ny, Nz }, { U, 0.0f } });
+            OutV.push_back({ { Cx * RadiusTop, Sy * RadiusTop, ZMax }, { Nx, Ny, Nz }, { U, 1.0f } });
+        }
+        for (uint32 i = 0; i < Segments; ++i)
+        {
+            const uint32 B0 = i * 2;
+            const uint32 T0 = B0 + 1;
+            const uint32 B1 = B0 + 2;
+            const uint32 T1 = B0 + 3;
+            OutI.push_back(B0); OutI.push_back(B1); OutI.push_back(T0);
+            OutI.push_back(T0); OutI.push_back(B1); OutI.push_back(T1);
+        }
+    }
+
+    void BuildHorizontalDisc(TArray<FTranslucentVertex>& OutV, TArray<uint32>& OutI, float HalfSize)
+    {
+        OutV.push_back({ { -HalfSize, -HalfSize, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 0.0f } });
+        OutV.push_back({ {  HalfSize, -HalfSize, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 0.0f } });
+        OutV.push_back({ {  HalfSize,  HalfSize, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 1.0f, 1.0f } });
+        OutV.push_back({ { -HalfSize,  HalfSize, 0.0f }, { 0.0f, 0.0f, 1.0f }, { 0.0f, 1.0f } });
+        OutI.push_back(0); OutI.push_back(1); OutI.push_back(2);
+        OutI.push_back(0); OutI.push_back(2); OutI.push_back(3);
+    }
 }
 
 FTranslucencyPass::FTranslucencyPass()
@@ -173,15 +210,21 @@ bool FTranslucencyPass::CreateProceduralShapes(FDynamicRHI& RHI)
         return true;
     };
 
-    TArray<FTranslucentVertex> V0, V1, V2;
-    TArray<uint32> I0, I1, I2;
+    TArray<FTranslucentVertex> V0, V1, V2, V3, V4, V5;
+    TArray<uint32> I0, I1, I2, I3, I4, I5;
     BuildSphere(V0, I0, 50.0f, 28, 18);
     BuildBox(V1, I1, 60.0f, 4.0f, 80.0f);
     BuildBox(V2, I2, 48.0f, 48.0f, 48.0f);
+    BuildOpenCylinder(V3, I3, 50.0f, 50.0f, -50.0f, 50.0f, 32);
+    BuildOpenCylinder(V4, I4, 65.0f, 32.0f, 0.0f, 100.0f, 32);
+    BuildHorizontalDisc(V5, I5, 100.0f);
 
     return UploadShape(0, V0, I0, "TranslucentSphere") &&
            UploadShape(1, V1, I1, "TranslucentPanel") &&
-           UploadShape(2, V2, I2, "TranslucentCube");
+           UploadShape(2, V2, I2, "TranslucentCube") &&
+           UploadShape(3, V3, I3, "TranslucentBeamCylinder") &&
+           UploadShape(4, V4, I4, "TranslucentFireVortex") &&
+           UploadShape(5, V5, I5, "TranslucentRuneRing");
 }
 
 bool FTranslucencyPass::Initialize(FDynamicRHI& RHI)
@@ -270,7 +313,7 @@ void FTranslucencyPass::Shutdown()
         ObjectBuffers[i].reset();
         ViewBuffers[i].reset();
     }
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < 6; ++i)
     {
         ShapeMeshes[i].VertexBuffer.reset();
         ShapeMeshes[i].IndexBuffer.reset();
@@ -379,7 +422,7 @@ void FTranslucencyPass::AddToRDG(
     {
         FProcDrawItem Item;
         const uint32 ShapeRaw = static_cast<uint32>(Obj.Shape);
-        Item.ShapeIndex = (ShapeRaw < 3u) ? ShapeRaw : 0u;
+        Item.ShapeIndex = (ShapeRaw < 6u) ? ShapeRaw : 0u;
         Item.DistSq = (Obj.WorldPosition - View.CameraPosition).SizeSquared();
         std::memcpy(Item.GPUData.LocalToWorld, Obj.LocalToWorld.Data(), 64);
         Item.GPUData.BaseColorAndOpacity[0] = Obj.BaseColor.X;
