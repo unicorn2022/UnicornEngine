@@ -76,11 +76,9 @@ function(unicorn_setup_third_party)
         GIT_REPOSITORY https://github.com/nothings/stb.git
         GIT_TAG        master
         GIT_SHALLOW    TRUE
+        SOURCE_SUBDIR  "__nonexistent__"
     )
-    FetchContent_GetProperties(stb)
-    if(NOT stb_POPULATED)
-        FetchContent_Populate(stb)
-    endif()
+    FetchContent_MakeAvailable(stb)
     if(NOT TARGET Unicorn::STB)
         add_library(Unicorn_STB INTERFACE)
         add_library(Unicorn::STB ALIAS Unicorn_STB)
@@ -95,11 +93,9 @@ function(unicorn_setup_third_party)
         GIT_REPOSITORY https://github.com/ocornut/imgui.git
         GIT_TAG        v1.91.5-docking
         GIT_SHALLOW    TRUE
+        SOURCE_SUBDIR  "__nonexistent__"
     )
-    FetchContent_GetProperties(imgui)
-    if(NOT imgui_POPULATED)
-        FetchContent_Populate(imgui)
-    endif()
+    FetchContent_MakeAvailable(imgui)
     if(NOT TARGET Unicorn::ImGui)
         add_library(Unicorn_ImGui STATIC
             "${imgui_SOURCE_DIR}/imgui.cpp"
@@ -129,12 +125,10 @@ function(unicorn_setup_third_party)
             GIT_REPOSITORY https://github.com/NVIDIA/DLSS.git
             GIT_TAG        v310.5.3
             GIT_SHALLOW    TRUE
+            SOURCE_SUBDIR  "__nonexistent__"
         )
-        FetchContent_GetProperties(nvidia_dlss)
-        if(NOT nvidia_dlss_POPULATED)
-            message(STATUS "[UnicornEngine] 正在下载 NVIDIA DLSS/NGX SDK (v310.5.3) 至 ThirdParty/nvidia_dlss-src ...")
-            FetchContent_Populate(nvidia_dlss)
-        endif()
+        message(STATUS "[UnicornEngine] 正在准备 NVIDIA DLSS/NGX SDK (v310.5.3) 至 ThirdParty/nvidia_dlss-src ...")
+        FetchContent_MakeAvailable(nvidia_dlss)
         set(UNICORN_NGX_SDK_DIR "${nvidia_dlss_SOURCE_DIR}" CACHE PATH "Path to NVIDIA NGX SDK" FORCE)
     endif()
 
@@ -146,22 +140,37 @@ function(unicorn_setup_third_party)
                 "${UNICORN_NGX_SDK_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_d.lib"
                 "${UNICORN_NGX_SDK_DIR}/lib/Windows_x86_64/x64/nvsdk_ngx_s.lib")
                 if(EXISTS "${_CAND}")
-                    set(_NGX_LIB "${_CAND}")
-                    break()
+                    file(SIZE "${_CAND}" _NGX_LIB_SIZE)
+                    if(_NGX_LIB_SIZE GREATER 4096)
+                        set(_NGX_LIB "${_CAND}")
+                        break()
+                    else()
+                        message(WARNING "[UnicornEngine] 检测到疑似 Git LFS 指针文件 (${_NGX_LIB_SIZE}B): ${_CAND}，跳过 DLSS 链接并自动降级。")
+                    endif()
                 endif()
             endforeach()
             foreach(_DLL
                 "${UNICORN_NGX_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlss.dll"
                 "${UNICORN_NGX_SDK_DIR}/lib/Windows_x86_64/rel/nvngx_dlssd.dll")
                 if(EXISTS "${_DLL}")
-                    list(APPEND _NGX_DLLS "${_DLL}")
+                    file(SIZE "${_DLL}" _NGX_DLL_SIZE)
+                    if(_NGX_DLL_SIZE GREATER 4096)
+                        list(APPEND _NGX_DLLS "${_DLL}")
+                    else()
+                        message(WARNING "[UnicornEngine] 检测到疑似 Git LFS 指针 DLL (${_NGX_DLL_SIZE}B): ${_DLL}，已跳过。")
+                    endif()
                 endif()
             endforeach()
         elseif(UNIX AND NOT APPLE)
             foreach(_CAND "${UNICORN_NGX_SDK_DIR}/lib/Linux_x86_64/libnvsdk_ngx.a")
                 if(EXISTS "${_CAND}")
-                    set(_NGX_LIB "${_CAND}")
-                    break()
+                    file(SIZE "${_CAND}" _NGX_LIB_SIZE)
+                    if(_NGX_LIB_SIZE GREATER 4096)
+                        set(_NGX_LIB "${_CAND}")
+                        break()
+                    else()
+                        message(WARNING "[UnicornEngine] 检测到疑似 Git LFS 指针文件 (${_NGX_LIB_SIZE}B): ${_CAND}，跳过 DLSS 链接并自动降级。")
+                    endif()
                 endif()
             endforeach()
         endif()
@@ -195,12 +204,9 @@ function(unicorn_setup_third_party)
             wgpu_native
             URL "${_WGPU_URL}"
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            SOURCE_SUBDIR "__nonexistent__"
         )
-        FetchContent_GetProperties(wgpu_native)
-        if(NOT wgpu_native_POPULATED)
-            message(STATUS "[UnicornEngine] 正在下载 wgpu-native (v27.0.4.1) 至 ThirdParty/wgpu_native-src ...")
-            FetchContent_Populate(wgpu_native)
-        endif()
+        FetchContent_MakeAvailable(wgpu_native)
 
         if(EXISTS "${wgpu_native_SOURCE_DIR}/include/webgpu/webgpu.h")
             if(WIN32 AND EXISTS "${wgpu_native_SOURCE_DIR}/lib/wgpu_native.dll.lib" AND EXISTS "${wgpu_native_SOURCE_DIR}/lib/wgpu_native.dll")
@@ -242,12 +248,9 @@ function(unicorn_setup_third_party)
             GIT_REPOSITORY https://github.com/emscripten-core/emsdk.git
             GIT_TAG        3.1.74
             GIT_SHALLOW    TRUE
+            SOURCE_SUBDIR  "__nonexistent__"
         )
-        FetchContent_GetProperties(emsdk)
-        if(NOT emsdk_POPULATED)
-            message(STATUS "[UnicornEngine] 正在下载 Emscripten SDK (3.1.74) 至 ThirdParty/emsdk-src ...")
-            FetchContent_Populate(emsdk)
-        endif()
+        FetchContent_MakeAvailable(emsdk)
     endif()
 
     if(UNICORN_FETCH_ANDROID_NDK)
@@ -256,17 +259,9 @@ function(unicorn_setup_third_party)
         else()
             set(_NDK_URL "https://dl.google.com/android/repository/android-ndk-r27c-linux.zip")
         endif()
-        FetchContent_Declare(android_ndk URL "${_NDK_URL}" DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-        FetchContent_GetProperties(android_ndk)
-        if(NOT android_ndk_POPULATED)
-            message(STATUS "[UnicornEngine] 正在下载 Android NDK r27c 至 ThirdParty/android_ndk-src ...")
-            FetchContent_Populate(android_ndk)
-        endif()
-        FetchContent_Declare(gradle_dist URL "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip" DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
-        FetchContent_GetProperties(gradle_dist)
-        if(NOT gradle_dist_POPULATED)
-            message(STATUS "[UnicornEngine] 正在下载 Gradle 8.11.1 至 ThirdParty/gradle_dist-src ...")
-            FetchContent_Populate(gradle_dist)
-        endif()
+        FetchContent_Declare(android_ndk URL "${_NDK_URL}" DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR "__nonexistent__")
+        FetchContent_MakeAvailable(android_ndk)
+        FetchContent_Declare(gradle_dist URL "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip" DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR "__nonexistent__")
+        FetchContent_MakeAvailable(gradle_dist)
     endif()
 endfunction()

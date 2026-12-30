@@ -21,6 +21,7 @@ jobs:
             build-essential ninja-build cmake python3 curl xz-utils \
             libsdl2-dev libglm-dev libvulkan-dev vulkan-validationlayers \
             glslang-tools spirv-tools libspirv-cross-c-shared-dev \
+            xvfb mesa-vulkan-drivers \
             libxi-dev libxrandr-dev libxinerama-dev libxcursor-dev libwayland-dev libxkbcommon-dev
 
       - name: Run shader contract checks
@@ -29,22 +30,31 @@ jobs:
       - name: Install LunarG Vulkan SDK (Volk, VMA, SPIRV-Cross, DXC, Slang)
         run: |
           SDK_VER="1.4.304.0"
-          curl -fsSL "https://sdk.lunarg.com/sdk/download/${SDK_VER}/linux/vulkansdk-linux-x86_64-${SDK_VER}.tar.xz" -o /tmp/vulkansdk.tar.xz
-          mkdir -p /opt/vulkansdk
-          tar -xf /tmp/vulkansdk.tar.xz -C /opt/vulkansdk --strip-components=1
-          echo "VULKAN_SDK=/opt/vulkansdk/x86_64" >> "$GITHUB_ENV"
-          echo "/opt/vulkansdk/x86_64/bin" >> "$GITHUB_PATH"
-          rm -f /tmp/vulkansdk.tar.xz
+          SDK_DIR="${RUNNER_TEMP}/vulkansdk"
+          curl -fsSL "https://sdk.lunarg.com/sdk/download/${SDK_VER}/linux/vulkansdk-linux-x86_64-${SDK_VER}.tar.xz" -o "${RUNNER_TEMP}/vulkansdk.tar.xz"
+          mkdir -p "${SDK_DIR}"
+          tar -xf "${RUNNER_TEMP}/vulkansdk.tar.xz" -C "${SDK_DIR}" --strip-components=1
+          echo "VULKAN_SDK=${SDK_DIR}/x86_64" >> "$GITHUB_ENV"
+          echo "${SDK_DIR}/x86_64/bin" >> "$GITHUB_PATH"
+          rm -f "${RUNNER_TEMP}/vulkansdk.tar.xz"
 
       - name: Configure (CMake + Ninja)
         run: |
           cmake -S . -B build-linux -G Ninja \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DUNICORN_BUILD_TESTS=ON \
-            -DUNICORN_ENABLE_VALIDATION=ON
+            -DUNICORN_ENABLE_VALIDATION=ON \
+            -DUNICORN_FETCH_DLSS=OFF
 
       - name: Build
         run: cmake --build build-linux --parallel
 
       - name: Run unit tests (CTest)
         run: ctest --test-dir build-linux --output-on-failure
+
+      - name: Headless Lavapipe smoke test
+        env:
+          VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          UNICORN_SYNC_VALIDATION: "1"
+        run: |
+          xvfb-run -a ./build-linux/bin/UnicornGame --smoke-frames 4

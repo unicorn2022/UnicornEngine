@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -90,7 +91,13 @@ private:
 };
 
 // Assertions (aligned with UE)
-#define UNICORN_DEBUG_BREAK() __debugbreak()
+#if defined(_MSC_VER)
+    #define UNICORN_DEBUG_BREAK() __debugbreak()
+#elif defined(__clang__) || defined(__GNUC__)
+    #define UNICORN_DEBUG_BREAK() __builtin_trap()
+#else
+    #define UNICORN_DEBUG_BREAK() std::raise(SIGTRAP)
+#endif
 
 inline void UnicornAssertFail(const char* Expr, const char* File, int Line, const char* Format = nullptr, ...)
 {

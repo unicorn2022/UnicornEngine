@@ -185,9 +185,10 @@ bool TraceEmissiveShadowRay(
     {
         if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
         {
-            if (EvalRayQueryAlphaMaskCandidate(
+            if (EvalRayQueryAlphaMaskCandidateWithSkinned(
                 Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
-                InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp))
+                InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp))
             {
                 Q.CommitNonOpaqueTriangleHit();
             }
@@ -425,9 +426,10 @@ float3 ShadeRTHit(
                 {
                     if (BQ.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                     {
-                        if (EvalRayQueryAlphaMaskCandidate(
+                        if (EvalRayQueryAlphaMaskCandidateWithSkinned(
                             BQ.CandidateInstanceID(), BQ.CandidatePrimitiveIndex(), BQ.CandidateTriangleBarycentrics(),
-                            InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp))
+                            InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                            View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp))
                         {
                             BQ.CommitNonOpaqueTriangleHit();
                         }
@@ -448,7 +450,11 @@ float3 ShadeRTHit(
                 float3 BNorm = -BDir;
                 float3 BAlbedo = float3(0.75, 0.75, 0.75);
                 float3 BEm = float3(0.0, 0.0, 0.0);
-                if (!LoadSkinnedRTHit(BInstIdx, BPrimIdx, BBary, BDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp, BNorm, BAlbedo))
+                if ((BInstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
+                {
+                    LoadSkinnedRTHit(BInstIdx, BPrimIdx, BBary, BDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp, BNorm, BAlbedo);
+                }
+                else
                 {
                     float BW0 = 1.0 - BBary.x - BBary.y;
                     FRTInstanceInfo BInfo = InfoBuf.Load<FRTInstanceInfo>(BInstIdx * sizeof(FRTInstanceInfo));
@@ -692,9 +698,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             {
                 if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                 {
-                    if (EvalRayQueryAlphaMaskCandidate(
+                    if (EvalRayQueryAlphaMaskCandidateWithSkinned(
                         Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
-                        InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp))
+                        InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                        View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp))
                     {
                         Q.CommitNonOpaqueTriangleHit();
                     }
@@ -718,7 +725,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float2 Bary  = Q.CommittedTriangleBarycentrics();
                 float3 Albedo = float3(0.75, 0.75, 0.75);
                 float3 Emissive = float3(0.0, 0.0, 0.0);
-                if (!LoadSkinnedRTHit(InstIdx, PrimIdx, Bary, RayDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp, HitNorm, Albedo))
+                if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
+                {
+                    LoadSkinnedRTHit(InstIdx, PrimIdx, Bary, RayDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp, HitNorm, Albedo);
+                }
+                else
                 {
                     float W0 = 1.0 - Bary.x - Bary.y;
                     FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));

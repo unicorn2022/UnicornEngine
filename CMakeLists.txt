@@ -21,7 +21,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib")
 
 option(UNICORN_BUILD_TESTS "Build UnicornEngine unit tests" ON)
 option(UNICORN_ENABLE_VALIDATION "Enable Vulkan validation layers" ON)
-option(UNICORN_FETCH_DLSS "Auto-fetch NVIDIA DLSS/NGX SDK into ThirdParty/" ON)
+option(UNICORN_FETCH_DLSS "Auto-fetch NVIDIA DLSS/NGX SDK into ThirdParty/" OFF)
 option(UNICORN_FETCH_WGPU "Auto-fetch gfx-rs wgpu-native SDK into ThirdParty/" ON)
 option(UNICORN_FETCH_EMSDK "Auto-fetch Emscripten SDK into ThirdParty/ (for Web WASM export)" OFF)
 option(UNICORN_FETCH_ANDROID_NDK "Auto-fetch Android NDK & Gradle into ThirdParty/ (for Android APK export)" OFF)

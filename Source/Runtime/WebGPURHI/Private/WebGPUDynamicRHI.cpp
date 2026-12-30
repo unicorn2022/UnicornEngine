@@ -134,7 +134,7 @@ namespace
 
         const FString& GetDebugName() const override { return Desc.DebugName; }
         uint64 GetSize() const override { return Desc.SizeBytes; }
-        uint64 GetDeviceAddress() const override { return reinterpret_cast<uint64>(Storage.data()); }
+        uint64 GetDeviceAddress() const override { return 0; }
         void* GetMappedData() const override { return const_cast<uint8*>(Storage.data()); }
         uint32 GetBindlessIndex() const override { return SlotIndex; }
 
@@ -479,6 +479,9 @@ void FWebGPUDynamicRHI::Shutdown()
         NativeInstance = nullptr;
     }
 #endif
+    NextBufferSlot = 0;
+    NextTextureSlot = 2;
+    NextSamplerSlot = 0;
     bUsingNativeWgpu = false;
     bInitialized = false;
 }
@@ -495,20 +498,17 @@ void FWebGPUDynamicRHI::WaitIdle()
 
 FRHIBufferRef FWebGPUDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData)
 {
-    static uint32 NextSlot = 0;
-    return std::make_shared<FWebGPUBuffer>(Desc, InitialData, NextSlot++, NativeDevice, NativeQueue);
+    return std::make_shared<FWebGPUBuffer>(Desc, InitialData, NextBufferSlot++, NativeDevice, NativeQueue);
 }
 
 FRHITextureRef FWebGPUDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, const void* /*InitialData*/, uint64 /*DataSizeBytes*/)
 {
-    static uint32 NextSlot = 2;
-    return std::make_shared<FWebGPUTexture>(Desc, NextSlot++, NativeDevice);
+    return std::make_shared<FWebGPUTexture>(Desc, NextTextureSlot++, NativeDevice);
 }
 
 FRHISamplerRef FWebGPUDynamicRHI::CreateSampler(const FRHISamplerDesc& /*Desc*/)
 {
-    static uint32 NextSlot = 0;
-    return std::make_shared<FWebGPUSampler>(NextSlot++, NativeDevice);
+    return std::make_shared<FWebGPUSampler>(NextSamplerSlot++, NativeDevice);
 }
 
 FRHIShaderRef FWebGPUDynamicRHI::CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName)
@@ -532,6 +532,7 @@ void FWebGPUDynamicRHI::BeginFrame_RHI(uint64 /*FrameNumber*/)
 
 void FWebGPUDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet, bool /*bPresent*/)
 {
+    // [Stub / Unimplemented until M28-3]: Packet commands are not yet replayed onto WGPU encoders.
     (void)Packet;
 #if UNICORN_WGPU_API_ACTIVE
     if (NativeDevice && NativeQueue)

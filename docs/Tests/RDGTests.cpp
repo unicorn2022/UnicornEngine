@@ -4,6 +4,7 @@
 #include "RDGBlackboard.h"
 #include "RenderPass.h"
 #include "ShaderCompiler.h"
+#include "RenderingThread.h"
 
 int main()
 {
@@ -389,6 +390,78 @@ int main()
         check(Builder.GetCulledPassCount() == 0);
         check(Builder.DoesPassDependOn("Skeletal_GBufferDraw", "Skeletal_AssetSkinning_0"));
         UNICORN_LOG(LogRDG, Display, "[PASS] M20 FRenderGraphAsset 并发读写与骨骼蒙皮真 RDG 依赖测试");
+    }
+
+    // 11. Test M25-2 FRenderCommandArena FIFO ordering under >256KB chunk overflow
+    {
+        FRenderCommandArena Arena(4096u); // Small chunk size to trigger rapid multi-chunk rollover
+        TArray<uint32> ExecutedOrder;
+        ExecutedOrder.reserve(1000u);
+
+        struct FLargePayload
+        {
+            uint8 Bytes[8192]; // > chunk capacity (4096B)
+            uint32 Seq = 0;
+        };
+
+        for (uint32 i = 0u; i < 1000u; ++i)
+        {
+            if ((i & 1u) == 0u)
+            {
+                FLargePayload Big{};
+                Big.Bytes[0] = static_cast<uint8>(i & 0xFFu);
+                Big.Seq = i;
+                Arena.Emplace("BigRenderFrame", [Big, &ExecutedOrder](FRHICommandListImmediate&) {
+                    ExecutedOrder.push_back(Big.Seq);
+                });
+            }
+            else
+            {
+                Arena.Emplace("SmallFenceSignal", [i, &ExecutedOrder](FRHICommandListImmediate&) {
+                    ExecutedOrder.push_back(i);
+                });
+            }
+        }
+
+        check(Arena.GetCommandCount() == 1000u);
+        check(Arena.GetChunkCount() > 1u);
+        FRHICommandListImmediate Imm;
+        Arena.ExecuteAndReset(Imm);
+        check(Arena.IsEmpty());
+        check(ExecutedOrder.size() == 1000u);
+        for (uint32 i = 0u; i < 1000u; ++i)
+        {
+            checkf(ExecutedOrder[i] == i, "FIFO order violated at %u: got %u", i, ExecutedOrder[i]);
+        }
+
+        // Verify high-water chunk reuse on second batch (zero new chunk allocations)
+        const size_t WarmChunks = Arena.GetChunkCount();
+        ExecutedOrder.clear();
+        for (uint32 i = 0u; i < 1000u; ++i)
+        {
+            if ((i & 1u) == 0u)
+            {
+                FLargePayload Big{};
+                Big.Seq = i;
+                Arena.Emplace("BigRenderFrame", [Big, &ExecutedOrder](FRHICommandListImmediate&) {
+                    ExecutedOrder.push_back(Big.Seq);
+                });
+            }
+            else
+            {
+                Arena.Emplace("SmallFenceSignal", [i, &ExecutedOrder](FRHICommandListImmediate&) {
+                    ExecutedOrder.push_back(i);
+                });
+            }
+        }
+        check(Arena.GetChunkCount() == WarmChunks);
+        Arena.ExecuteAndReset(Imm);
+        check(ExecutedOrder.size() == 1000u);
+        for (uint32 i = 0u; i < 1000u; ++i)
+        {
+            check(ExecutedOrder[i] == i);
+        }
+        UNICORN_LOG(LogRDG, Display, "[PASS] M25-2 FRenderCommandArena 多块溢出 1,000 次交替入队 FIFO 严格保序与高水位复用测试 (WarmChunks=%zu)", WarmChunks);
     }
 
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");

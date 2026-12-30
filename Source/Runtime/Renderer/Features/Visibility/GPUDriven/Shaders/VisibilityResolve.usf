@@ -208,13 +208,6 @@ FGBufferOutput MainPS(FVSOutput Input)
     {
         Albedo *= BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb;
     }
-    else
-    {
-        float2 ScaledUV = UV * 2.0;
-        float2 Grid = abs(frac(ScaledUV - 0.5) - 0.5) / max(dUV * 2.0, 1e-4);
-        float GridLine = 1.0 - min(min(Grid.x, Grid.y), 1.0);
-        Albedo *= lerp(1.0, 0.86, GridLine * 0.65);
-    }
 
     if (MRTexIdx != 0xFFFFu)
     {

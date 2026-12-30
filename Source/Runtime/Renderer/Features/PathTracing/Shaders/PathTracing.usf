@@ -455,9 +455,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             {
                 if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                 {
-                    if (EvalRayQueryAlphaMaskCandidate(
+                    if (EvalRayQueryAlphaMaskCandidateWithSkinned(
                         Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
-                        InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp))
+                        InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                        U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp))
                     {
                         Q.CommitNonOpaqueTriangleHit();
                     }
@@ -487,7 +488,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float3 Emissive = float3(0.0, 0.0, 0.0);
             float TriArea = 0.0;
 
-            if (!LoadSkinnedRTHitFull(InstIdx, PrimIdx, Bary, RayDir, U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp, HitN, BaseColor, Metallic, Roughness, Emissive, TriArea))
+            if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
+            {
+                LoadSkinnedRTHitFull(InstIdx, PrimIdx, Bary, RayDir, U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp, HitN, BaseColor, Metallic, Roughness, Emissive, TriArea);
+            }
+            else
             {
                 float W0 = 1.0 - Bary.x - Bary.y;
                 FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));

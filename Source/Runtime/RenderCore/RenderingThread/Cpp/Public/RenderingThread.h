@@ -27,15 +27,16 @@ private:
     std::atomic<bool> bSignaled{ false };
 };
 
-// Double-buffered Linear Arena command stream for zero per-command heap allocations on GameThread.
+// Double-buffered Chunked Linear Arena command stream for FIFO-ordered, zero steady-state heap allocations on GameThread.
 class FRenderCommandArena
 {
 public:
-    static constexpr size_t DefaultCapacity = 256u * 1024u; // 256 KB
+    static constexpr size_t DefaultCapacity = 256u * 1024u; // 256 KB per chunk
 
     explicit FRenderCommandArena(size_t InitialCapacity = DefaultCapacity)
-        : Capacity(InitialCapacity), Storage(std::make_unique<uint8[]>(InitialCapacity))
+        : ChunkCapacity(std::max<size_t>(InitialCapacity, 1024u))
     {
+        Chunks.push_back({ std::make_unique<uint8[]>(ChunkCapacity), ChunkCapacity, 0u });
     }
 
     ~FRenderCommandArena() { Reset(); }
@@ -51,24 +52,35 @@ public:
         const size_t PayloadOffset = AlignUp(sizeof(FCommandHeader), alignof(TDecay));
         const size_t TotalSize = AlignUp(PayloadOffset + sizeof(TDecay), alignof(std::max_align_t));
 
-        size_t BaseOffset = AlignUp(WriteOffset, Align);
-        if (BaseOffset + TotalSize > Capacity)
+        size_t BaseOffset = AlignUp(Chunks[ActiveChunkIndex].WriteOffset, Align);
+        if (BaseOffset + TotalSize > Chunks[ActiveChunkIndex].Capacity)
         {
-            // Fallback heap-chained overflow node (rare, only for unusually large command bursts)
-            auto* Overflow = new FOverflowNode();
-            Overflow->Name = Name;
-            Overflow->Func = std::forward<TFunc>(Func);
-            if (!OverflowHead) OverflowHead = Overflow;
-            else OverflowTail->Next = Overflow;
-            OverflowTail = Overflow;
-            ++CommandCount;
-            return;
+            // Advance through existing high-water chunks before allocating a new one.
+            size_t NextIdx = ActiveChunkIndex + 1u;
+            while (NextIdx < Chunks.size())
+            {
+                const size_t CandOffset = AlignUp(Chunks[NextIdx].WriteOffset, Align);
+                if (CandOffset + TotalSize <= Chunks[NextIdx].Capacity)
+                {
+                    BaseOffset = CandOffset;
+                    break;
+                }
+                ++NextIdx;
+            }
+            if (NextIdx == Chunks.size())
+            {
+                const size_t NewCap = std::max(ChunkCapacity, AlignUp(TotalSize + Align, alignof(std::max_align_t)));
+                Chunks.push_back({ std::make_unique<uint8[]>(NewCap), NewCap, 0u });
+                BaseOffset = 0u;
+            }
+            ActiveChunkIndex = NextIdx;
         }
 
-        auto* Header = reinterpret_cast<FCommandHeader*>(Storage.get() + BaseOffset);
+        uint8* BasePtr = Chunks[ActiveChunkIndex].Data.get() + BaseOffset;
+        auto* Header = reinterpret_cast<FCommandHeader*>(BasePtr);
         Header->Name = Name;
         Header->PayloadOffset = static_cast<uint32>(PayloadOffset);
-        Header->NextOffset = static_cast<uint32>(BaseOffset + TotalSize);
+        Header->NextPtr = nullptr;
         Header->Invoke = [](void* Ptr, FRHICommandListImmediate& CmdList)
         {
             (*static_cast<TDecay*>(Ptr))(CmdList);
@@ -78,15 +90,15 @@ public:
             static_cast<TDecay*>(Ptr)->~TDecay();
         };
 
-        void* PayloadPtr = Storage.get() + BaseOffset + PayloadOffset;
+        void* PayloadPtr = BasePtr + PayloadOffset;
         new (PayloadPtr) TDecay(std::forward<TFunc>(Func));
 
+        // Always append strictly at tail to preserve FIFO order across chunk boundaries.
         if (!FirstHeader) FirstHeader = Header;
         if (LastHeader) LastHeader->NextPtr = Header;
-        Header->NextPtr = nullptr;
         LastHeader = Header;
 
-        WriteOffset = BaseOffset + TotalSize;
+        Chunks[ActiveChunkIndex].WriteOffset = BaseOffset + TotalSize;
         ++CommandCount;
     }
 
@@ -98,20 +110,7 @@ public:
             H->Invoke(PayloadPtr, CmdList);
             H->Destroy(PayloadPtr);
         }
-        FirstHeader = nullptr;
-        LastHeader = nullptr;
-        WriteOffset = 0;
-
-        for (FOverflowNode* Node = OverflowHead; Node != nullptr; )
-        {
-            FOverflowNode* Next = Node->Next;
-            if (Node->Func) Node->Func(CmdList);
-            delete Node;
-            Node = Next;
-        }
-        OverflowHead = nullptr;
-        OverflowTail = nullptr;
-        CommandCount = 0;
+        ResetCursors();
     }
 
     void Reset()
@@ -121,26 +120,35 @@ public:
             void* PayloadPtr = reinterpret_cast<uint8*>(H) + H->PayloadOffset;
             H->Destroy(PayloadPtr);
         }
-        FirstHeader = nullptr;
-        LastHeader = nullptr;
-        WriteOffset = 0;
-
-        for (FOverflowNode* Node = OverflowHead; Node != nullptr; )
-        {
-            FOverflowNode* Next = Node->Next;
-            delete Node;
-            Node = Next;
-        }
-        OverflowHead = nullptr;
-        OverflowTail = nullptr;
-        CommandCount = 0;
+        ResetCursors();
     }
 
     bool IsEmpty() const { return CommandCount == 0; }
-    size_t GetBytesUsed() const { return WriteOffset; }
+    size_t GetBytesUsed() const
+    {
+        size_t Sum = 0u;
+        for (size_t i = 0u; i <= ActiveChunkIndex && i < Chunks.size(); ++i)
+        {
+            Sum += Chunks[i].WriteOffset;
+        }
+        return Sum;
+    }
     uint32 GetCommandCount() const { return CommandCount; }
+    size_t GetChunkCount() const { return Chunks.size(); }
 
 private:
+    void ResetCursors()
+    {
+        FirstHeader = nullptr;
+        LastHeader = nullptr;
+        for (auto& Chunk : Chunks)
+        {
+            Chunk.WriteOffset = 0u;
+        }
+        ActiveChunkIndex = 0u;
+        CommandCount = 0u;
+    }
+
     static size_t AlignUp(size_t Value, size_t Alignment)
     {
         return (Value + (Alignment - 1u)) & ~(Alignment - 1u);
@@ -150,26 +158,23 @@ private:
     {
         const char* Name = "";
         uint32 PayloadOffset = 0;
-        uint32 NextOffset = 0;
         FCommandHeader* NextPtr = nullptr;
         void (*Invoke)(void*, FRHICommandListImmediate&) = nullptr;
         void (*Destroy)(void*) = nullptr;
     };
 
-    struct FOverflowNode
+    struct FChunk
     {
-        const char* Name = "";
-        std::function<void(FRHICommandListImmediate&)> Func;
-        FOverflowNode* Next = nullptr;
+        std::unique_ptr<uint8[]> Data;
+        size_t Capacity = 0;
+        size_t WriteOffset = 0;
     };
 
-    size_t Capacity = 0;
-    std::unique_ptr<uint8[]> Storage;
-    size_t WriteOffset = 0;
+    size_t ChunkCapacity = DefaultCapacity;
+    TArray<FChunk> Chunks;
+    size_t ActiveChunkIndex = 0;
     FCommandHeader* FirstHeader = nullptr;
     FCommandHeader* LastHeader = nullptr;
-    FOverflowNode* OverflowHead = nullptr;
-    FOverflowNode* OverflowTail = nullptr;
     uint32 CommandCount = 0;
 };
 

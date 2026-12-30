@@ -195,6 +195,7 @@ struct FRHIBLASGeometryDesc
     uint64 IndexOffsetBytes = 0;
     uint32 TriangleCount = 0;
     bool bOpaque = true;
+    bool bPreferFastBuild = false;
 };
 
 struct FRHITLASInstanceDesc

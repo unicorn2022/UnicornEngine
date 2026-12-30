@@ -929,6 +929,7 @@ void FGPUScene::AddDynamicSyncToRDG(
                     Geom.IndexOffsetBytes = 0;
                     Geom.TriangleCount = SIn.TriangleCount;
                     Geom.bOpaque = !SIn.bHasAlphaMasked;
+                    Geom.bPreferFastBuild = true;
                     FRHIAccelerationStructureRef SkinnedBLAS = RHI.BuildBottomLevelAS(Geom, "GPUScene_SkinnedBLAS_" + std::to_string(k));
                     if (!SkinnedBLAS) continue;
 

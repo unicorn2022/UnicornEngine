@@ -47,6 +47,9 @@ private:
     void* NativeAdapter = nullptr;
     void* NativeDevice = nullptr;
     void* NativeQueue = nullptr;
+    uint32 NextBufferSlot = 0;
+    uint32 NextTextureSlot = 2;
+    uint32 NextSamplerSlot = 0;
     bool bUsingNativeWgpu = false;
     bool bInitialized = false;
 };

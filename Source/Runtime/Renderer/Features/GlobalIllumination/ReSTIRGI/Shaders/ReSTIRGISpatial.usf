@@ -149,15 +149,17 @@ bool CheckVisibility(
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
     if (View.bUseHardwareRayQuery != 0u)
     {
+        if (!all(isfinite(StartPos)) || !all(isfinite(EndPos))) return false;
         float3 Delta = EndPos - StartPos;
         float Dist = length(Delta);
+        if (!isfinite(Dist)) return false;
         if (Dist <= max(0.6, RayBias * 1.5)) return true;
 
         RayDesc Desc;
         Desc.Origin    = StartPos;
         Desc.Direction = Delta / Dist;
         Desc.TMin      = max(0.15, RayBias * 0.5);
-        Desc.TMax      = max(Dist - max(0.4, RayBias), 0.2);
+        Desc.TMax      = clamp(Dist - max(0.4, RayBias), 0.2, 1e6);
 
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
         Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(View.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
@@ -177,9 +179,10 @@ bool CheckVisibility(
                     RWByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTTriMatBufIdx)];
                     RWByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
                     SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
-                    if (EvalRayQueryAlphaMaskCandidate(
+                    if (EvalRayQueryAlphaMaskCandidateWithSkinned(
                         Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
-                        InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp))
+                        InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                        View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp))
                     {
                         Q.CommitNonOpaqueTriangleHit();
                     }
