@@ -10,6 +10,29 @@
 #include <miniaudio.h>
 #endif
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+namespace
+{
+    std::wstring Utf8ToWide(const FString& Utf8)
+    {
+        if (Utf8.empty()) return {};
+        const int Len = MultiByteToWideChar(CP_UTF8, 0, Utf8.c_str(), static_cast<int>(Utf8.size()), nullptr, 0);
+        if (Len <= 0) return {};
+        std::wstring Wide(static_cast<size_t>(Len), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, Utf8.c_str(), static_cast<int>(Utf8.size()), Wide.data(), Len);
+        return Wide;
+    }
+}
+#endif
+
 struct FAudioSystem::FImpl
 {
 #if defined(UNICORN_HAS_MINIAUDIO) && UNICORN_HAS_MINIAUDIO
@@ -147,7 +170,11 @@ bool FAudioSystem::PlayBGM(const FString& FilePath, float CrossFadeSec, float Ta
         ma_sound_uninit(&Impl->BgmSlots[NextSlot]);
         Impl->bBgmLoaded[NextSlot] = false;
     }
+#if defined(_WIN32)
+    if (ma_sound_init_from_file_w(&Impl->Engine, Utf8ToWide(FilePath).c_str(), MA_SOUND_FLAG_STREAM, nullptr, nullptr, &Impl->BgmSlots[NextSlot]) != MA_SUCCESS)
+#else
     if (ma_sound_init_from_file(&Impl->Engine, FilePath.c_str(), MA_SOUND_FLAG_STREAM, nullptr, nullptr, &Impl->BgmSlots[NextSlot]) != MA_SUCCESS)
+#endif
     {
         return false;
     }
@@ -203,7 +230,11 @@ bool FAudioSystem::PlaySFX(const FString& FilePath, float Volume, bool bSpatial3
         ma_sound_uninit(&V.Sound);
         V.bLoaded = false;
     }
+#if defined(_WIN32)
+    if (ma_sound_init_from_file_w(&Impl->Engine, Utf8ToWide(FilePath).c_str(), 0, nullptr, nullptr, &V.Sound) != MA_SUCCESS)
+#else
     if (ma_sound_init_from_file(&Impl->Engine, FilePath.c_str(), 0, nullptr, nullptr, &V.Sound) != MA_SUCCESS)
+#endif
     {
         return false;
     }
