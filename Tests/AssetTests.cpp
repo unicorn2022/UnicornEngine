@@ -377,6 +377,29 @@ int main()
         UNICORN_LOG(LogAssetCore, Display, "[PASS] M38-1 三角面绕序与法线符号一致性测试 (SignedArea2=%.5f CW)", SignedArea2);
     }
 
+    // 11. Test M38-2 (VIS-04): Mirrored UV tangent handedness W (+1 vs -1)
+    {
+        FStaticMeshLOD LOD;
+        auto AddV = [&](float X, float Y, float Z, float U, float V) {
+            FStaticMeshVertex Vert{};
+            Vert.Position[0] = X; Vert.Position[1] = Y; Vert.Position[2] = Z;
+            Vert.Normal[0] = 0.0f; Vert.Normal[1] = 0.0f; Vert.Normal[2] = 1.0f;
+            Vert.UV[0] = U; Vert.UV[1] = V;
+            LOD.Vertices.push_back(Vert);
+        };
+        // Standard UV triangle -> W = +1
+        AddV(0, 0, 0, 0, 0); AddV(1, 0, 0, 1, 0); AddV(0, 1, 0, 0, 1);
+        // Mirrored U triangle -> W = -1
+        AddV(2, 0, 0, 1, 0); AddV(3, 0, 0, 0, 0); AddV(2, 1, 0, 1, 1);
+        LOD.Indices = { 0, 1, 2, 3, 4, 5 };
+
+        FMeshProcessor::ComputeTangents(LOD);
+        check(LOD.Vertices[0].Tangent[3] > 0.5f);
+        check(LOD.Vertices[3].Tangent[3] < -0.5f);
+        UNICORN_LOG(LogAssetCore, Display, "[PASS] M38-2 镜像 UV 切线手性符号测试 (StdW=%.1f, MirroredW=%.1f)",
+            LOD.Vertices[0].Tangent[3], LOD.Vertices[3].Tangent[3]);
+    }
+
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");
     return 0;
 }

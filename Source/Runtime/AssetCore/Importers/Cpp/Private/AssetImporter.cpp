@@ -676,16 +676,21 @@ namespace
                 }
 
                 FVector UETan(1.0f, 0.0f, 0.0f);
+                float TanHandedness = 1.0f;
                 if (Mesh->HasTangentsAndBitangents())
                 {
                     const aiVector3D T = bMeshSkinned ? Mesh->mTangents[v] : (NormalMat * Mesh->mTangents[v]);
+                    const aiVector3D B = bMeshSkinned ? Mesh->mBitangents[v] : (NormalMat * Mesh->mBitangents[v]);
                     UETan = ConvertDirToUE(T, Options.bConvertToUECoords);
+                    const FVector UEBit = ConvertDirToUE(B, Options.bConvertToUECoords);
+                    // M38-2 (VIS-04): Compute true tangent handedness W from bitangent instead of hardcoding 1.0f
+                    TanHandedness = (FVector::DotProduct(FVector::CrossProduct(UENorm, UETan), UEBit) < 0.0f) ? -1.0f : 1.0f;
                 }
 
                 FStaticMeshVertex Vert;
                 Vert.Position[0] = UEPos.X; Vert.Position[1] = UEPos.Y; Vert.Position[2] = UEPos.Z;
                 Vert.Normal[0]   = UENorm.X; Vert.Normal[1]   = UENorm.Y; Vert.Normal[2]   = UENorm.Z;
-                Vert.Tangent[0]  = UETan.X;  Vert.Tangent[1]  = UETan.Y;  Vert.Tangent[2]  = UETan.Z; Vert.Tangent[3] = 1.0f;
+                Vert.Tangent[0]  = UETan.X;  Vert.Tangent[1]  = UETan.Y;  Vert.Tangent[2]  = UETan.Z; Vert.Tangent[3] = TanHandedness;
                 if (Mesh->HasTextureCoords(0))
                 {
                     Vert.UV[0] = Mesh->mTextureCoords[0][v].x;

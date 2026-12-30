@@ -11,6 +11,8 @@ public:
     static constexpr uint32 MaxMeshletTriangles = 124;
 
     static void OptimizeLOD(FStaticMeshLOD& LOD, FSceneImportProgress* Progress = nullptr);
+    // M38-2 (VIS-04): Orthogonalized tangent + exact bitangent handedness (W = +1 / -1) generation
+    static void ComputeTangents(FStaticMeshLOD& LOD);
     static void BuildMeshlets(
         FStaticMeshLOD& LOD,
         FSceneImportProgress* Progress = nullptr,

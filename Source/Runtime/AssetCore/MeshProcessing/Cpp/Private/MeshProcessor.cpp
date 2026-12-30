@@ -348,3 +348,72 @@ FBox FMeshProcessor::ComputeBounds(const FStaticMeshLOD& LOD)
     Box.bIsValid = true;
     return Box;
 }
+
+void FMeshProcessor::ComputeTangents(FStaticMeshLOD& LOD)
+{
+    const size_t VertCount = LOD.Vertices.size();
+    const size_t IdxCount = LOD.Indices.size();
+    if (VertCount == 0 || IdxCount < 3)
+    {
+        return;
+    }
+
+    TArray<FVector> Tan1(VertCount, FVector(0.0f, 0.0f, 0.0f));
+    TArray<FVector> Tan2(VertCount, FVector(0.0f, 0.0f, 0.0f));
+
+    for (size_t i = 0; i + 2 < IdxCount; i += 3)
+    {
+        const uint32 I0 = LOD.Indices[i + 0];
+        const uint32 I1 = LOD.Indices[i + 1];
+        const uint32 I2 = LOD.Indices[i + 2];
+        if (I0 >= VertCount || I1 >= VertCount || I2 >= VertCount) continue;
+
+        const auto& V0 = LOD.Vertices[I0];
+        const auto& V1 = LOD.Vertices[I1];
+        const auto& V2 = LOD.Vertices[I2];
+
+        const FVector E1(V1.Position[0] - V0.Position[0], V1.Position[1] - V0.Position[1], V1.Position[2] - V0.Position[2]);
+        const FVector E2(V2.Position[0] - V0.Position[0], V2.Position[1] - V0.Position[1], V2.Position[2] - V0.Position[2]);
+        const float Du1 = V1.UV[0] - V0.UV[0];
+        const float Dv1 = V1.UV[1] - V0.UV[1];
+        const float Du2 = V2.UV[0] - V0.UV[0];
+        const float Dv2 = V2.UV[1] - V0.UV[1];
+
+        const float Det = Du1 * Dv2 - Du2 * Dv1;
+        if (std::abs(Det) < 1e-12f) continue;
+        const float InvDet = 1.0f / Det;
+
+        const FVector SDir((Dv2 * E1.X - Dv1 * E2.X) * InvDet, (Dv2 * E1.Y - Dv1 * E2.Y) * InvDet, (Dv2 * E1.Z - Dv1 * E2.Z) * InvDet);
+        const FVector TDir((Du1 * E2.X - Du2 * E1.X) * InvDet, (Du1 * E2.Y - Du2 * E1.Y) * InvDet, (Du1 * E2.Z - Du2 * E1.Z) * InvDet);
+
+        Tan1[I0] = Tan1[I0] + SDir; Tan1[I1] = Tan1[I1] + SDir; Tan1[I2] = Tan1[I2] + SDir;
+        Tan2[I0] = Tan2[I0] + TDir; Tan2[I1] = Tan2[I1] + TDir; Tan2[I2] = Tan2[I2] + TDir;
+    }
+
+    for (size_t v = 0; v < VertCount; ++v)
+    {
+        auto& Vert = LOD.Vertices[v];
+        const FVector N = FVector(Vert.Normal[0], Vert.Normal[1], Vert.Normal[2]).GetSafeNormal();
+        const FVector& T = Tan1[v];
+        const float DotNT = FVector::DotProduct(N, T);
+        FVector OrthoT = FVector(T.X - N.X * DotNT, T.Y - N.Y * DotNT, T.Z - N.Z * DotNT);
+        if (OrthoT.SizeSquared() > 1e-12f)
+        {
+            OrthoT = OrthoT.GetSafeNormal();
+            const float W = (FVector::DotProduct(FVector::CrossProduct(N, OrthoT), Tan2[v]) < 0.0f) ? -1.0f : 1.0f;
+            Vert.Tangent[0] = OrthoT.X;
+            Vert.Tangent[1] = OrthoT.Y;
+            Vert.Tangent[2] = OrthoT.Z;
+            Vert.Tangent[3] = W;
+        }
+        else
+        {
+            const FVector Ref = (std::abs(N.Z) < 0.99f) ? FVector(0.0f, 0.0f, 1.0f) : FVector(1.0f, 0.0f, 0.0f);
+            OrthoT = FVector::CrossProduct(Ref, N).GetSafeNormal();
+            Vert.Tangent[0] = OrthoT.X;
+            Vert.Tangent[1] = OrthoT.Y;
+            Vert.Tangent[2] = OrthoT.Z;
+            Vert.Tangent[3] = 1.0f;
+        }
+    }
+}

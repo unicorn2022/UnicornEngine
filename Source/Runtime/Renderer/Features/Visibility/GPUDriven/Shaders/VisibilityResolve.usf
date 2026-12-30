@@ -57,11 +57,12 @@ float3 ComputeClipBary(float2 NDC, float3 E0, float3 E1, float3 E2)
     return (abs(Sum) > 1e-12) ? (W / Sum) : float3(1.0, 0.0, 0.0);
 }
 
-void LoadVertex(ByteAddressBuffer VBuf, uint VertexIndex, out float3 Pos, out float3 Norm, out float2 UV)
+void LoadVertex(ByteAddressBuffer VBuf, uint VertexIndex, out float3 Pos, out float3 Norm, out float4 Tan, out float2 UV)
 {
     FStaticMeshVertexGPU V = VBuf.Load<FStaticMeshVertexGPU>(VertexIndex * sizeof(FStaticMeshVertexGPU));
     Pos  = V.Position;
     Norm = V.Normal;
+    Tan  = V.Tangent;
     UV   = V.UV;
 }
 
@@ -124,10 +125,11 @@ FGBufferOutput MainPS(FVSOutput Input)
 
     float3 Pos0, Pos1, Pos2;
     float3 N0, N1, N2;
+    float4 T0, T1, T2;
     float2 UV0, UV1, UV2;
-    LoadVertex(VBuf, I0, Pos0, N0, UV0);
-    LoadVertex(VBuf, I1, Pos1, N1, UV1);
-    LoadVertex(VBuf, I2, Pos2, N2, UV2);
+    LoadVertex(VBuf, I0, Pos0, N0, T0, UV0);
+    LoadVertex(VBuf, I1, Pos1, N1, T1, UV1);
+    LoadVertex(VBuf, I2, Pos2, N2, T2, UV2);
 
     float4 C0 = mul(ViewProj, mul(WorldMat, float4(Pos0, 1.0)));
     float4 C1 = mul(ViewProj, mul(WorldMat, float4(Pos1, 1.0)));
@@ -178,28 +180,45 @@ FGBufferOutput MainPS(FVSOutput Input)
     uint   NormalTexIdx   = PackEmNorm >> 16u;
     float  NormalScale    = Mat.NormalScale;
 
-    float2 dUVdx = clamp(UVdx - UV, -0.25, 0.25);
-    float2 dUVdy = clamp(UVdy - UV, -0.25, 0.25);
+    // M38-2 (VIS-04): Separate clamped SampleGrad gradients from unclamped cotangent-frame gradients
+    float2 RawDUVdx = UVdx - UV;
+    float2 RawDUVdy = UVdy - UV;
+    float2 dUVdx = clamp(RawDUVdx, -0.25, 0.25);
+    float2 dUVdy = clamp(RawDUVdy, -0.25, 0.25);
     SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
 
-    // Tangent-space normal mapping via cotangent frame when NormalTexIdx is bound
+    // Tangent-space normal mapping preferring vertex tangent + handedness W (mirrored UV safe)
     float3 WorldPos = mul(WorldMat, float4(LocalPos, 1.0)).xyz;
     if (NormalTexIdx != 0xFFFFu)
     {
         float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb * 2.0 - 1.0;
         NMap.xy *= NormalScale;
-        float3 LocalPosDx = Pos0 * Bdx.x + Pos1 * Bdx.y + Pos2 * Bdx.z;
-        float3 LocalPosDy = Pos0 * Bdy.x + Pos1 * Bdy.y + Pos2 * Bdy.z;
-        float3 WorldPosDx = mul(WorldMat, float4(LocalPosDx, 1.0)).xyz;
-        float3 WorldPosDy = mul(WorldMat, float4(LocalPosDy, 1.0)).xyz;
-        float3 dp1 = WorldPosDx - WorldPos;
-        float3 dp2 = WorldPosDy - WorldPos;
-        float3 dp2perp = cross(dp2, WorldN);
-        float3 dp1perp = cross(WorldN, dp1);
-        float3 T = dp2perp * dUVdx.x + dp1perp * dUVdy.x;
-        float3 B = dp2perp * dUVdx.y + dp1perp * dUVdy.y;
-        float InvMax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-8));
-        WorldN = normalize(T * (NMap.x * InvMax) + B * (NMap.y * InvMax) + WorldN * NMap.z);
+
+        float4 InterpT = T0 * B.x + T1 * B.y + T2 * B.z;
+        float3 WorldT = mul((float3x3)WorldMat, InterpT.xyz);
+        WorldT = WorldT - WorldN * dot(WorldT, WorldN);
+        if (dot(WorldT, WorldT) > 1e-8)
+        {
+            float3 T = normalize(WorldT);
+            float Handedness = (InterpT.w < 0.0) ? -1.0 : 1.0;
+            float3 Bit = cross(WorldN, T) * Handedness;
+            WorldN = normalize(T * NMap.x + Bit * NMap.y + WorldN * NMap.z);
+        }
+        else
+        {
+            float3 LocalPosDx = Pos0 * Bdx.x + Pos1 * Bdx.y + Pos2 * Bdx.z;
+            float3 LocalPosDy = Pos0 * Bdy.x + Pos1 * Bdy.y + Pos2 * Bdy.z;
+            float3 WorldPosDx = mul(WorldMat, float4(LocalPosDx, 1.0)).xyz;
+            float3 WorldPosDy = mul(WorldMat, float4(LocalPosDy, 1.0)).xyz;
+            float3 dp1 = WorldPosDx - WorldPos;
+            float3 dp2 = WorldPosDy - WorldPos;
+            float3 dp2perp = cross(dp2, WorldN);
+            float3 dp1perp = cross(WorldN, dp1);
+            float3 T = dp2perp * RawDUVdx.x + dp1perp * RawDUVdy.x;
+            float3 Bit = dp2perp * RawDUVdx.y + dp1perp * RawDUVdy.y;
+            float InvMax = rsqrt(max(max(dot(T, T), dot(Bit, Bit)), 1e-8));
+            WorldN = normalize(T * (NMap.x * InvMax) + Bit * (NMap.y * InvMax) + WorldN * NMap.z);
+        }
     }
 
     float3 Albedo = BaseColor;
