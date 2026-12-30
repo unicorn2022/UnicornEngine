@@ -100,6 +100,9 @@ endif()
 if(EXISTS "${CMAKE_SOURCE_DIR}/Source/Programs/UnicornGame/CMakeLists.txt")
     add_subdirectory(Source/Programs/UnicornGame)
 endif()
+if(TARGET UnicornEditorApp AND TARGET UnicornGame)
+    add_dependencies(UnicornEditorApp UnicornGame)
+endif()
 
 # Tests
 if(UNICORN_BUILD_TESTS AND EXISTS "${CMAKE_SOURCE_DIR}/docs/Tests/CMakeLists.txt")

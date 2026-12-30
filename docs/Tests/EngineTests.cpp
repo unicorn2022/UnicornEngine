@@ -138,6 +138,39 @@ int main()
             std::filesystem::remove(TmpScene);
             UNICORN_LOG(LogTemp, Display, "[PASS] Fox.uscene 骨骼轨道/状态机/AssetCacheDir 往返序列化测试");
         }
+
+        // Verify cross-directory PIE snapshot rebases auxiliary skeletal mesh & BGM relative paths
+        const FString LuoScene = FPaths::ScenesDir() + "/LuoTianyiDate/LuoTianyiDate.uscene";
+        if (std::filesystem::exists(LuoScene))
+        {
+            UWorld World;
+            check(World.PrepareSceneFromFileCPU(LuoScene, nullptr));
+            const FString TmpScene = FPaths::CacheDir() + "/Tests/PIE_LuoTianyiRoundtrip.uscene";
+            const FString CacheDir = FPaths::SceneAssetCacheDir(World.SceneDirectory);
+            check(World.SaveSceneToFile(TmpScene, /*bUpdateActivePaths=*/false, CacheDir));
+
+            UWorld Reloaded;
+            check(Reloaded.PrepareSceneFromFileCPU(TmpScene, nullptr));
+            bool bFoundValidSkel = false;
+            for (const auto& N : Reloaded.Nodes)
+            {
+                if (N && N->Type == ESceneNodeType::SkeletalMesh)
+                {
+                    check(N->SkelMesh && N->SkelMesh->IsValid());
+                    bFoundValidSkel = true;
+                }
+            }
+            check(bFoundValidSkel);
+            if (!Reloaded.BgmRelativePath.empty())
+            {
+                const std::filesystem::path BgmPath = std::filesystem::path(Reloaded.BgmRelativePath).is_absolute()
+                    ? std::filesystem::path(Reloaded.BgmRelativePath)
+                    : (std::filesystem::path(Reloaded.SceneDirectory) / Reloaded.BgmRelativePath);
+                check(std::filesystem::exists(BgmPath));
+            }
+            std::filesystem::remove(TmpScene);
+            UNICORN_LOG(LogTemp, Display, "[PASS] LuoTianyiDate 跨目录 PIE 快照辅助骨骼与 BGM 路径重定位测试");
+        }
     }
 
     // 4. Test M12 dynamic point shadow atlas allocator (512^2 / 256^2 / 128^2, zero overlap)

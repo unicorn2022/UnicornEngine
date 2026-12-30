@@ -284,6 +284,30 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
     const std::filesystem::path SceneDirObj = ScenePathObj.has_parent_path()
         ? ScenePathObj.parent_path()
         : std::filesystem::current_path();
+    const std::filesystem::path OrigSceneDir = !SceneDirectory.empty()
+        ? std::filesystem::path(SceneDirectory)
+        : std::filesystem::current_path();
+
+    auto RebasePath = [&](const FString& RawPath) -> FString
+    {
+        if (RawPath.empty()) return "";
+        std::filesystem::path P(RawPath);
+        if (!P.is_absolute())
+        {
+            P = OrigSceneDir / P;
+        }
+        std::error_code NormEc;
+        std::filesystem::path Abs = std::filesystem::weakly_canonical(P, NormEc);
+        if (NormEc)
+        {
+            std::error_code AbsEc2;
+            Abs = std::filesystem::absolute(P, AbsEc2);
+            if (AbsEc2) Abs = P;
+        }
+        std::error_code RelEc2;
+        const std::filesystem::path Rel = std::filesystem::relative(Abs, SceneDirObj, RelEc2);
+        return (!RelEc2 && !Rel.empty()) ? Rel.generic_string() : Abs.generic_string();
+    };
 
     std::error_code AbsEc;
     const std::filesystem::path AbsModel = std::filesystem::absolute(std::filesystem::path(LoadedModelPath), AbsEc);
@@ -310,7 +334,7 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
     const FString& RootBgm = !DefaultBgmRelativePath.empty() ? DefaultBgmRelativePath : BgmRelativePath;
     if (!RootBgm.empty())
     {
-        Out << "  \"BgmRelativePath\": \"" << EscapeJson(RootBgm) << "\",\n";
+        Out << "  \"BgmRelativePath\": \"" << EscapeJson(RebasePath(RootBgm)) << "\",\n";
     }
     if (!ExportCacheDir.empty())
     {
@@ -372,7 +396,7 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
         Out << "        \"DecalStyle\": " << static_cast<uint32>(N->DecalStyle) << ",\n";
         Out << "        \"DecalBlendMode\": " << static_cast<uint32>(N->DecalBlendMode) << ",\n";
         Out << "        \"DecalSortOrder\": " << N->DecalSortOrder << ",\n";
-        Out << "        \"DecalAlbedoTexturePath\": \"" << EscapeJson(N->DecalAlbedoTexturePath) << "\",\n";
+        Out << "        \"DecalAlbedoTexturePath\": \"" << EscapeJson(RebasePath(N->DecalAlbedoTexturePath)) << "\",\n";
         Out << "        \"TranslucentColor\": "; WriteVec3(Out, N->TranslucentColor); Out << ",\n";
         Out << "        \"TranslucentOpacity\": " << N->TranslucentOpacity << ",\n";
         Out << "        \"TranslucentRoughness\": " << N->TranslucentRoughness << ",\n";
@@ -386,7 +410,7 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
         Out << "        \"SkelAnimClip\": " << static_cast<uint32>(N->SkelAnimClip) << ",\n";
         if (!N->SkelModelRelativePath.empty())
         {
-            Out << "        \"SkelModelRelativePath\": \"" << EscapeJson(N->SkelModelRelativePath) << "\",\n";
+            Out << "        \"SkelModelRelativePath\": \"" << EscapeJson(RebasePath(N->SkelModelRelativePath)) << "\",\n";
         }
         Out << "        \"SkelClipIndex\": " << N->SkelClipIndex << ",\n";
         Out << "        \"SkelAnimMode\": \"" << SkelAnimModeToString(N->SkelAnimMode) << "\",\n";
@@ -446,7 +470,7 @@ bool UWorld::SaveSceneToFile(const FString& FilePath, bool bUpdateActivePaths, c
         Out << Ind << "  \"Name\": \"" << EscapeJson(Seq.Name) << "\",\n";
         if (!Seq.BgmRelativePath.empty())
         {
-            Out << Ind << "  \"BgmRelativePath\": \"" << EscapeJson(Seq.BgmRelativePath) << "\",\n";
+            Out << Ind << "  \"BgmRelativePath\": \"" << EscapeJson(RebasePath(Seq.BgmRelativePath)) << "\",\n";
         }
         Out << Ind << "  \"Duration\": " << Seq.Duration << ",\n";
         Out << Ind << "  \"PlaybackRate\": " << Seq.PlaybackRate << ",\n";
