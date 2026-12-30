@@ -34,7 +34,7 @@ namespace
         uint32 NearestSamplerIdx;
         uint32 OutResBufIdx;
         uint32 bHasHistory;
-        uint32 Pad0;
+        uint32 DepthIdx;
         uint32 Pad1;
         uint32 Pad2;
     };
@@ -445,7 +445,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     // 2. Temporal reuse writes pure temporal history to CurrResBuf (never polluted by spatial reuse)
     TArray<FRDGTextureUsage> TempReads = {
         { GBuffer.MotionVector, ERHIAccess::SRVCompute },
-        { CurrDNH,              ERHIAccess::SRVCompute }
+        { CurrDNH,              ERHIAccess::SRVCompute },
+        { GBuffer.SceneDepth,   ERHIAccess::SRVCompute }
     };
     if (bCanUseHist) TempReads.push_back({ PrevDNH, ERHIAccess::SRVCompute });
 
@@ -467,6 +468,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.NearestSamplerIdx = NearestClampSampler->GetBindlessIndex();
         PC.OutResBufIdx      = CurrResBuf->GetBindlessIndex();
         PC.bHasHistory       = bCanUseHist ? 1u : 0u;
+        PC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);

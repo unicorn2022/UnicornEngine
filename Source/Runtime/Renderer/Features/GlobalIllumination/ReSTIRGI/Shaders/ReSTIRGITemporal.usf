@@ -16,7 +16,7 @@ struct FReSTIRTemporalPC
     uint NearestSamplerIdx;
     uint OutResBufIdx;
     uint bHasHistory;
-    uint Pad0;
+    uint DepthIdx;
     uint Pad1;
     uint Pad2;
 };
@@ -114,10 +114,55 @@ float ComputeJacobian(FReservoir R, float3 CurrPos)
     return (CosCurr / CosPrev) * (PrevDistSq / CurrDistSq);
 }
 
-bool CheckTemporalVisibility(in FReSTIRViewUniformGPU View, float3 StartPos, float3 EndPos, float RayBias)
+float ComputeJacobianBetween(float3 SamplePos, float3 SampleNormal, float3 SrcPos, float3 DstPos)
+{
+    float3 SrcVec = SrcPos - SamplePos;
+    float3 DstVec = DstPos - SamplePos;
+    float SrcDistSq = max(dot(SrcVec, SrcVec), 1e-2);
+    float DstDistSq = max(dot(DstVec, DstVec), 1e-2);
+    float3 SrcDir = SrcVec * rsqrt(SrcDistSq);
+    float3 DstDir = DstVec * rsqrt(DstDistSq);
+    float CosSrc = max(abs(dot(SampleNormal, SrcDir)), 0.05);
+    float CosDst = max(abs(dot(SampleNormal, DstDir)), 0.05);
+    return (CosDst / CosSrc) * (SrcDistSq / DstDistSq);
+}
+
+bool CheckScreenVisibility(
+    float3 StartPos, float3 EndPos,
+    float4x4 ViewProj, float NearZ,
+    Texture2D DepthTex, SamplerState NearSamp)
+{
+    const uint Steps = 6u;
+    for (uint s = 1u; s < Steps; ++s)
+    {
+        float T = float(s) / float(Steps);
+        float3 P = lerp(StartPos, EndPos, T);
+        float4 Clip = mul(ViewProj, float4(P, 1.0));
+        if (Clip.w <= 1e-4) continue;
+        float2 UV = (Clip.xy / Clip.w) * 0.5 + 0.5;
+        if (any(UV < 0.0) || any(UV > 1.0)) continue;
+        float SceneD = DepthTex.SampleLevel(NearSamp, UV, 0).r;
+        if (SceneD <= 1e-6) continue;
+        float RayLin = NearZ / max(Clip.z / Clip.w, 1e-6);
+        float SceneLin = NearZ / max(SceneD, 1e-6);
+        if (RayLin - SceneLin > 12.0 && RayLin - SceneLin < 160.0)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CheckTemporalVisibility(
+    in FReSTIRViewUniformGPU View,
+    float3 StartPos,
+    float3 EndPos,
+    float RayBias,
+    Texture2D DepthTex,
+    SamplerState NearSamp)
 {
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
-    if (false && View.bUseHardwareRayQuery != 0u)
+    if (View.bUseHardwareRayQuery != 0u)
     {
         if (!all(isfinite(StartPos)) || !all(isfinite(EndPos))) return false;
         float3 Delta = EndPos - StartPos;
@@ -166,7 +211,7 @@ bool CheckTemporalVisibility(in FReSTIRViewUniformGPU View, float3 StartPos, flo
         return Q.CommittedStatus() == COMMITTED_NOTHING;
     }
 #endif
-    return true;
+    return CheckScreenVisibility(StartPos, EndPos, UnpackMat4(View.ViewProj), View.NearZ, DepthTex, NearSamp);
 }
 
 [numthreads(8, 8, 1)]
@@ -212,12 +257,19 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     OutR.M = CurrM;
     float CurrPHat = ComputeTargetPdf(Curr, CurrPos, CurrNorm);
     OutR.WeightSum = CurrPHat * Curr.W * float(CurrM);
+    bool bSelectedHist = false;
+    bool bDidPairwiseMIS = false;
+    uint HistM = 0u;
+    float3 HistPos = CurrPos;
+    float3 HistNorm = CurrNorm;
+    float HistBias = max(0.25, DN.x * 0.0005);
 
     if (PC.bHasHistory != 0u && CurrM < MaxM)
     {
         SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
-        Texture2D MVTex = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)];
-        Texture2D PrevDN = BindlessTextures[NonUniformResourceIndex(PC.PrevDNIdx)];
+        Texture2D MVTex    = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)];
+        Texture2D PrevDN   = BindlessTextures[NonUniformResourceIndex(PC.PrevDNIdx)];
+        Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
 
         float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
         float2 MV = MVTex.SampleLevel(NearSamp, UV, 0).xy;
@@ -235,24 +287,46 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 FReservoir Hist = LoadReservoir(PrevBuf, PrevIdx);
                 if (Hist.Valid != 0u && Hist.M > 0u)
                 {
-                    // M21-6: Pre-clamp HistM BEFORE accumulating HistWeight & verify occlusion
-                    uint HistM = min(Hist.M, MaxM - CurrM);
+                    // Pre-clamp HistM BEFORE accumulating HistWeight & verify occlusion
+                    HistM = min(Hist.M, MaxM - CurrM);
+                    HistPos = Hist.VisiblePos;
+                    HistNorm = PDN.yzw;
+                    HistBias = max(0.25, PDN.x * 0.0005);
                     float HistPHat = ComputeTargetPdf(Hist, CurrPos, CurrNorm);
                     float J = ComputeJacobian(Hist, CurrPos);
                     if (HistM > 0u && HistPHat > 1e-5 && J >= (1.0 / 3.0) && J <= 3.0)
                     {
                         float RayBias = max(0.25, DN.x * 0.0005);
-                        if (CheckTemporalVisibility(ViewU, CurrPos + CurrNorm * RayBias, Hist.SamplePos, RayBias))
+                        if (CheckTemporalVisibility(ViewU, CurrPos + CurrNorm * RayBias, Hist.SamplePos, RayBias, DepthTex, NearSamp))
                         {
-                            float HistWeight = HistPHat * Hist.W * float(HistM) * J;
-                            OutR.WeightSum += HistWeight;
-                            OutR.M += HistM;
-                            if (HistWeight > 0.0 && Rand01(Rng) * OutR.WeightSum <= HistWeight)
+                            // Symmetric 2-sample Balance Heuristic (Pairwise MIS):
+                            //   W_out = (1 / pHat_out(y)) * sum_i m_i(x_i) * pHat_curr(x_i) * W_i
+                            float PHatHistAtPrev = ComputeTargetPdf(Hist, HistPos, HistNorm);
+                            float wCurr = CurrPHat * Curr.W;
+                            float wHist = HistPHat * Hist.W * J;
+
+                            float BalanceCurr = 0.0;
+                            if (Curr.Valid != 0u && CurrM > 0u && CurrPHat > 1e-5)
+                            {
+                                float PHatCurrAtPrev = ComputeTargetPdf(Curr, HistPos, HistNorm);
+                                float JRev = ComputeJacobianBetween(Curr.SamplePos, Curr.SampleNormal, CurrPos, HistPos);
+                                float pPrev = (PHatCurrAtPrev > 1e-5 && JRev >= (1.0 / 3.0) && JRev <= 3.0 &&
+                                    CheckTemporalVisibility(ViewU, HistPos + HistNorm * HistBias, Curr.SamplePos, HistBias, DepthTex, NearSamp))
+                                    ? (PHatCurrAtPrev * JRev) : 0.0;
+                                BalanceCurr = (float(CurrM) * CurrPHat / max(float(CurrM) * CurrPHat + float(HistM) * pPrev, 1e-8)) * wCurr;
+                            }
+                            float BalanceHist = (float(HistM) * PHatHistAtPrev / max(float(CurrM) * HistPHat * J + float(HistM) * PHatHistAtPrev, 1e-8)) * wHist;
+
+                            OutR.WeightSum = BalanceCurr + BalanceHist;
+                            OutR.M = CurrM + HistM;
+                            bDidPairwiseMIS = true;
+                            if (BalanceHist > 0.0 && Rand01(Rng) * OutR.WeightSum <= BalanceHist)
                             {
                                 OutR.SamplePos = Hist.SamplePos;
                                 OutR.SampleNormal = Hist.SampleNormal;
                                 OutR.SampleRadiance = Hist.SampleRadiance;
                                 OutR.Valid = 1u;
+                                bSelectedHist = true;
                             }
                         }
                     }
@@ -260,9 +334,17 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             }
         }
     }
+    (void)bSelectedHist;
 
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
-    OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? (OutR.WeightSum / (float(OutR.M) * FinalPHat)) : 0.0;
+    if (bDidPairwiseMIS)
+    {
+        OutR.W = (OutR.Valid != 0u && FinalPHat > 1e-5) ? (OutR.WeightSum / FinalPHat) : 0.0;
+    }
+    else
+    {
+        OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? (OutR.WeightSum / (float(OutR.M) * FinalPHat)) : 0.0;
+    }
     if (!isfinite(OutR.W)) OutR.W = 0.0;
     StoreReservoir(OutBuf, PixelIdx, OutR);
 }
