@@ -537,6 +537,18 @@ bool UEngine::HandleEvent(const SDL_Event& Ev)
         bRunning = false;
         return true;
     }
+    if (Ev.type == SDL_KEYDOWN && Ev.key.repeat == 0 && InitParams.SmokeFrames == 0 && Window)
+    {
+        const bool bAltEnter = (Ev.key.keysym.sym == SDLK_RETURN || Ev.key.keysym.sym == SDLK_KP_ENTER) &&
+                               ((Ev.key.keysym.mod & KMOD_ALT) != 0);
+        if (Ev.key.keysym.sym == SDLK_F11 || bAltEnter)
+        {
+            const Uint32 Flags = SDL_GetWindowFlags(Window);
+            const bool bIsFull = (Flags & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0 || (Flags & SDL_WINDOW_FULLSCREEN) != 0;
+            SDL_SetWindowFullscreen(Window, bIsFull ? 0u : SDL_WINDOW_FULLSCREEN_DESKTOP);
+            return true;
+        }
+    }
     if (Ev.type == SDL_WINDOWEVENT && Ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED)
     {
         int DrawW = 0;
@@ -602,6 +614,8 @@ FEngineInitParams UEngine::ParseCommandLine(int Argc, char** Argv, bool bIsEdito
         if (std::strcmp(Argv[i], "--stress-hot-switch") == 0) { P.bStressHotSwitch = true; continue; }
         if (std::strcmp(Argv[i], "--no-mesh-shader") == 0) { P.bNoMeshShader = true; continue; }
         if (std::strcmp(Argv[i], "--skip-splash") == 0) { P.bSkipSplash = true; continue; }
+        if (std::strcmp(Argv[i], "--fullscreen") == 0) { P.bFullscreenDesktop = true; continue; }
+        if (std::strcmp(Argv[i], "--windowed") == 0) { P.bFullscreenDesktop = false; continue; }
         if (std::strcmp(Argv[i], "--pie") == 0)
         {
             P.bPIEMode = true;
@@ -740,7 +754,11 @@ int32 UEngine::Run(const FEngineInitParams& Params)
             WinW = std::min(WinW, std::max(640, Usable.w - 32));
             WinH = std::min(WinH, std::max(480, Usable.h - 64));
         }
-        if (InitParams.bStartMaximized)
+        if (InitParams.bFullscreenDesktop)
+        {
+            WindowFlags |= SDL_WINDOW_FULLSCREEN_DESKTOP;
+        }
+        else if (InitParams.bStartMaximized)
         {
             WindowFlags |= SDL_WINDOW_MAXIMIZED;
         }
@@ -1516,10 +1534,11 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
     FrameScene.SceneBounds = ActiveWorld->SceneBounds;
 
+    TSharedPtr<const void> UiSnapshot;
     if (GameMode)
     {
         FGameModeContext Ctx = BuildGameModeContext();
-        GameMode->OnPrepareUI(Ctx, View.ViewProjMatrixUnjittered, VPSize);
+        UiSnapshot = GameMode->OnPrepareUI(Ctx, View.ViewProjMatrixUnjittered, VPSize);
     }
 
     const FRHITextureRef FrameDumpTarget = DumpTarget;
@@ -1531,7 +1550,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     IGameMode* RawGameMode = GameMode.get();
 
     ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
-        [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), FramePipelineMode, View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess, RawGameMode, VPSize](FRHICommandListImmediate& RHICmdList)
+        [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), FramePipelineMode, View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess, RawGameMode, VPSize, UiSnapshot = std::move(UiSnapshot)](FRHICommandListImmediate& RHICmdList)
     {
         const uint32 PoolSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
         auto& TexPool = TransientPools[PoolSlot];
@@ -1553,7 +1572,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, "", FrameIndex, &FrameStageImpls, FramePipelineMode, /*bUseAssetMode=*/false);
         if (RawGameMode)
         {
-            RawGameMode->OnEnqueueUIPass(Builder, TargetHandle, VPSize);
+            RawGameMode->OnEnqueueUIPass(Builder, TargetHandle, VPSize, UiSnapshot);
         }
 
         Builder.Compile();

@@ -24,6 +24,7 @@ class FUIOverlayPass final : public IGameHudRenderer
 {
 public:
     using FCustomDrawFn = std::function<void(const FMatrix& ViewProj, const FIntPoint& ViewportSize)>;
+    using FUIDrawSnapshotRef = TSharedPtr<const void>;
 
     FUIOverlayPass() = default;
     ~FUIOverlayPass() override;
@@ -39,6 +40,11 @@ public:
     void BeginFrame();
     void Render(FGameHudState& State, const FMatrix& ViewProj, const FIntPoint& ViewportSize) override;
     void RenderCustom(const FCustomDrawFn& DrawFn, const FMatrix& ViewProj, const FIntPoint& ViewportSize);
+    // GameThread-only: calls ImGui::Render() and returns an immutable cloned draw snapshot.
+    FUIDrawSnapshotRef EndFrameCaptureSnapshot();
+    // RenderThread-safe: never touches global ImGui context, only replays the immutable snapshot.
+    void EnqueueSnapshot(FRDGBuilder& Builder, FRDGTextureHandle TargetHandle, const FIntPoint& ViewportSize, const FUIDrawSnapshotRef& Snapshot);
+    // Convenience single-threaded helper (do NOT call from RenderThread during pipelined execution).
     void EndFrameAndEnqueue(FRDGBuilder& Builder, FRDGTextureHandle TargetHandle, const FIntPoint& ViewportSize);
 
     // Pure CPU 3D -> 2D projection helper (returns false if behind camera).

@@ -50,17 +50,18 @@ public:
     virtual void OnTick(FGameModeContext& Ctx, float DeltaSec, float TimeSec, uint64 FrameIndex) = 0;
 
     // Called on GameThread AFTER ViewProj is computed and BEFORE ENQUEUE_RENDER_COMMAND.
-    // Record ImGui / UI draw snapshots strictly on GameThread here.
-    virtual void OnPrepareUI(FGameModeContext& Ctx, const FMatrix& ViewProj, const FIntPoint& ViewportSize)
+    // Must capture and return an immutable UI draw snapshot so RenderThread never touches global ImGui state.
+    virtual TSharedPtr<const void> OnPrepareUI(FGameModeContext& Ctx, const FMatrix& ViewProj, const FIntPoint& ViewportSize)
     {
         (void)Ctx; (void)ViewProj; (void)ViewportSize;
+        return nullptr;
     }
 
     // Called on RenderThread inside RDG build AFTER Pipeline.BuildFrame(...).
-    // Only enqueue immutable snapshots captured during OnPrepareUI.
-    virtual void OnEnqueueUIPass(FRDGBuilder& Builder, FRDGTextureHandle TargetHandle, const FIntPoint& ViewportSize)
+    // Only enqueue the immutable snapshot captured during OnPrepareUI.
+    virtual void OnEnqueueUIPass(FRDGBuilder& Builder, FRDGTextureHandle TargetHandle, const FIntPoint& ViewportSize, const TSharedPtr<const void>& UiSnapshot)
     {
-        (void)Builder; (void)TargetHandle; (void)ViewportSize;
+        (void)Builder; (void)TargetHandle; (void)ViewportSize; (void)UiSnapshot;
     }
 
     // Called on GameThread before Pipeline/GPUScene/World teardown.

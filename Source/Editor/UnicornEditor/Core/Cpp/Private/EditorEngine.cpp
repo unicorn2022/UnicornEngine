@@ -348,7 +348,7 @@ bool UEditorEngine::InitImGui()
             }
         }
     }
-    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败切换新建共个极乐净土叮当乘风开心摇元气爵士舞台完整");
+    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败切换新建共个极乐净土叮当乘风开心摇元气爵士舞台完整四层领域言灵博弈新手教程启动游戏竞技场窗口化全屏");
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -711,6 +711,71 @@ void UEditorEngine::EnterPIE()
 #endif
 }
 
+void UEditorEngine::LaunchExternalGame(const FString& ExeName, const FString& ExtraArgs, const FString& DisplayName)
+{
+    if (bInPIE || ActiveImportTask) return;
+#ifdef _WIN32
+    wchar_t ExePathBuf[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, ExePathBuf, MAX_PATH);
+    const std::filesystem::path GameExePath = std::filesystem::path(ExePathBuf).parent_path() / Utf8ToWide(ExeName);
+    if (!std::filesystem::exists(GameExePath))
+    {
+        ShowSceneToast("启动失败：未找到同目录 " + ExeName);
+        UNICORN_LOG(LogTemp, Error, "启动外部游戏失败，未找到: %s", WideToUtf8(GameExePath.wstring()).c_str());
+        return;
+    }
+
+    FString CmdArgs = "\"" + WideToUtf8(GameExePath.wstring()) + "\"";
+    if (!ExtraArgs.empty())
+    {
+        CmdArgs += " " + ExtraArgs;
+    }
+
+    std::wstring CmdWide = Utf8ToWide(CmdArgs);
+    const std::wstring WorkDirWide = std::filesystem::current_path().wstring();
+
+    STARTUPINFOW SI{};
+    SI.cb = sizeof(SI);
+    PROCESS_INFORMATION PI{};
+    if (!CreateProcessW(
+            GameExePath.c_str(),
+            CmdWide.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            0,
+            nullptr,
+            WorkDirWide.c_str(),
+            &SI,
+            &PI))
+    {
+        const DWORD Err = GetLastError();
+        ShowSceneToast("启动游戏失败：CreateProcessW 错误 " + std::to_string(Err));
+        UNICORN_LOG(LogTemp, Error, "LaunchExternalGame CreateProcessW 失败 (Err=%lu): %s", Err, CmdArgs.c_str());
+        return;
+    }
+
+    CloseHandle(PI.hThread);
+    PIEProcessHandle = PI.hProcess;
+    PIEProcessId = static_cast<uint32>(PI.dwProcessId);
+    bInPIE = true;
+    bPendingPIESuspendFlush = true;
+    bLookingWithMouse = false;
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+    SetSceneBgmSuspended(true);
+    if (Window)
+    {
+        const FString PausedTitle = InitParams.WindowTitle + " [" + DisplayName + " 运行中 - 后台渲染已暂停 | 关闭游戏窗口恢复]";
+        SDL_SetWindowTitle(Window, PausedTitle.c_str());
+    }
+    ShowSceneToast("已启动 " + DisplayName + "（后台编辑器已暂停渲染）");
+    UNICORN_LOG(LogTemp, Display, "已从编辑器启动游戏 [%s] (PID=%u, Cmd=%s)", DisplayName.c_str(), PIEProcessId, CmdArgs.c_str());
+#else
+    (void)ExeName; (void)ExtraArgs; (void)DisplayName;
+    ShowSceneToast("当前平台暂未接入外部游戏进程启动");
+#endif
+}
+
 void UEditorEngine::RestoreEditorAfterPIE()
 {
     bPendingPIESuspendFlush = false;
@@ -762,6 +827,14 @@ bool UEditorEngine::ShouldSuspendMainLoop()
         VulkanRHI.FlushRHIThread();
         VulkanRHI.WaitIdle();
         EnterPIE();
+    }
+    if (bRequestLaunchGame && !bInPIE)
+    {
+        bRequestLaunchGame = false;
+        FRenderThread::Get().Flush();
+        VulkanRHI.FlushRHIThread();
+        VulkanRHI.WaitIdle();
+        LaunchExternalGame(PendingGameExeName, PendingGameArgs, PendingGameDisplayName);
     }
     if (!bInPIE)
     {
@@ -1316,12 +1389,53 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             }
             ImGui::EndMenu();
         }
+        if (ImGui::BeginMenu("游戏"))
+        {
+            if (ImGui::MenuItem("启动《四层领域：言灵博弈》（全屏）", nullptr, false, !bInPIE))
+            {
+                PendingGameExeName = "FourTiersGame.exe";
+                PendingGameArgs = "";
+                PendingGameDisplayName = "《四层领域：言灵博弈》";
+                bRequestLaunchGame = true;
+            }
+            if (ImGui::MenuItem("启动《四层领域：言灵博弈》（新手教程）", nullptr, false, !bInPIE))
+            {
+                PendingGameExeName = "FourTiersGame.exe";
+                PendingGameArgs = "--skip-splash --start-screen tutorial";
+                PendingGameDisplayName = "《四层领域》新手教程";
+                bRequestLaunchGame = true;
+            }
+            if (ImGui::MenuItem("启动《四层领域：言灵博弈》（窗口化 1280×720）", nullptr, false, !bInPIE))
+            {
+                PendingGameExeName = "FourTiersGame.exe";
+                PendingGameArgs = "--windowed --width 1280 --height 720";
+                PendingGameDisplayName = "《四层领域》（窗口）";
+                bRequestLaunchGame = true;
+            }
+            ImGui::Separator();
+            if (ImGui::MenuItem("打开《四层领域》竞技场场景 (.uscene)", nullptr, false, !bInPIE && !ActiveImportTask))
+            {
+                const FString ArenaPath = FPaths::GamesDir() + "/FourTiers/Content/Scenes/Arena_FourTiers.uscene";
+                OpenSceneFile(ArenaPath);
+            }
+            ImGui::EndMenu();
+        }
         ImGui::Separator();
         if (!bInPIE)
         {
             ImGui::PushStyleColor(ImGuiCol_Button, SRGBToLinear(ImVec4(0.14f, 0.52f, 0.28f, 1.0f)));
             if (ImGui::SmallButton(LOCTEXT("Toolbar_PlayPIE", "运行 (PIE)").ToString().c_str()))
                 bRequestEnterPIE = true;
+            ImGui::PopStyleColor();
+            ImGui::SameLine();
+            ImGui::PushStyleColor(ImGuiCol_Button, SRGBToLinear(ImVec4(0.16f, 0.42f, 0.58f, 1.0f)));
+            if (ImGui::SmallButton("启动游戏"))
+            {
+                PendingGameExeName = "FourTiersGame.exe";
+                PendingGameArgs = "";
+                PendingGameDisplayName = "《四层领域：言灵博弈》";
+                bRequestLaunchGame = true;
+            }
             ImGui::PopStyleColor();
         }
         else

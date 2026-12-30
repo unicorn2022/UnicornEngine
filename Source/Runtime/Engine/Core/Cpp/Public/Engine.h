@@ -53,6 +53,7 @@ struct FEngineInitParams
     uint32 InitialW = 1280;
     uint32 InitialH = 720;
     bool bStartMaximized = false;
+    bool bFullscreenDesktop = false;
     bool bCameraSweep = false;
     bool bPlaySequence = false;
     bool bPIEMode = false;

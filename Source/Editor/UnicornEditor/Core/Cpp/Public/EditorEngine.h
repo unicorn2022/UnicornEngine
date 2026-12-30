@@ -33,6 +33,7 @@ private:
     void ReleaseViewportRT();
     void BuildEditorUI(float DeltaSec, const FSceneView& SceneView);
     void EnterPIE();
+    void LaunchExternalGame(const FString& ExeName, const FString& ExtraArgs, const FString& DisplayName);
     void ExitPIE();
     void PollPIEProcess();
     void RestoreEditorAfterPIE();
@@ -84,6 +85,10 @@ private:
     TSharedPtr<UWorld> PIEWorld;
     bool bInPIE = false;
     bool bRequestEnterPIE = false;
+    bool bRequestLaunchGame = false;
+    FString PendingGameExeName;
+    FString PendingGameArgs;
+    FString PendingGameDisplayName;
     bool bPendingPIESuspendFlush = false;
     bool bPendingPIESwapchainRecreate = false;
     void* PIEProcessHandle = nullptr;

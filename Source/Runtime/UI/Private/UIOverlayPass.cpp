@@ -569,11 +569,16 @@ void FUIOverlayPass::Render(FGameHudState& State, const FMatrix& ViewProj, const
     }
 }
 
-void FUIOverlayPass::EndFrameAndEnqueue(FRDGBuilder& Builder, FRDGTextureHandle TargetHandle, const FIntPoint& ViewportSize)
+FUIOverlayPass::FUIDrawSnapshotRef FUIOverlayPass::EndFrameCaptureSnapshot()
 {
-    if (!bInitialized) return;
+    if (!bInitialized) return nullptr;
     ImGui::Render();
-    auto DrawSnap = CloneImDrawData(ImGui::GetDrawData());
+    return std::static_pointer_cast<const void>(CloneImDrawData(ImGui::GetDrawData()));
+}
+
+void FUIOverlayPass::EnqueueSnapshot(FRDGBuilder& Builder, FRDGTextureHandle TargetHandle, const FIntPoint& ViewportSize, const FUIDrawSnapshotRef& Snapshot)
+{
+    auto DrawSnap = std::static_pointer_cast<const FHudDrawSnapshot>(Snapshot);
     if (!DrawSnap) return;
 
     Builder.AddPass("RuntimeUIOverlayPass", {}, { { TargetHandle, ERHIAccess::RTV } },
@@ -586,8 +591,13 @@ void FUIOverlayPass::EndFrameAndEnqueue(FRDGBuilder& Builder, FRDGTextureHandle 
         };
         Ctx.RHICmdList.BeginRendering(Info);
         Ctx.RHICmdList.ExecuteCustomNative([DrawSnap](void* NativeCmd) {
-            ImGui_ImplVulkan_RenderDrawData(&DrawSnap->DrawData, static_cast<VkCommandBuffer>(NativeCmd));
+            ImGui_ImplVulkan_RenderDrawData(const_cast<ImDrawData*>(&DrawSnap->DrawData), static_cast<VkCommandBuffer>(NativeCmd));
         });
         Ctx.RHICmdList.EndRendering();
     });
+}
+
+void FUIOverlayPass::EndFrameAndEnqueue(FRDGBuilder& Builder, FRDGTextureHandle TargetHandle, const FIntPoint& ViewportSize)
+{
+    EnqueueSnapshot(Builder, TargetHandle, ViewportSize, EndFrameCaptureSnapshot());
 }
