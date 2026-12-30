@@ -315,6 +315,25 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
             vkCmdWriteTimestamp2(Sync.CommandBuffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Sync.TimestampQueryPool, Sync.FrameBeginQuery);
         }
 
+        // M36-3 (RHI-03): When descriptorBindingAccelerationStructureUpdateAfterBind is unavailable,
+        // pre-scan and update Set 1 BEFORE the first vkCmdBindDescriptorSets.
+        if (Capabilities.bRayQuery && !bASUpdateAfterBind && PerFrameASDescriptorSets[Slot] != VK_NULL_HANDLE)
+        {
+            bool bUpdatedFirst = false;
+            Job.Packet->ForEachCommand([&](ERHICommandType Type, const void* Payload)
+            {
+                if (!bUpdatedFirst && Type == ERHICommandType::BindTopLevelAS)
+                {
+                    const auto& C = *static_cast<const FRHICmdBindTopLevelAS*>(Payload);
+                    if (C.ASIndex < Job.Packet->KeepAliveAS.size() && Job.Packet->KeepAliveAS[C.ASIndex])
+                    {
+                        BindTopLevelAS(Job.Packet->KeepAliveAS[C.ASIndex], C.Slot);
+                        bUpdatedFirst = true;
+                    }
+                }
+            });
+        }
+
         // Bind global Bindless Descriptor Set (Set 0) and per-frame AS Descriptor Set (Set 1) once
         vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
         vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
@@ -952,7 +971,46 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             const auto& C = *static_cast<const FRHICmdBindTopLevelAS*>(Payload);
             if (C.ASIndex < Packet.KeepAliveAS.size() && Packet.KeepAliveAS[C.ASIndex])
             {
-                BindTopLevelAS(Packet.KeepAliveAS[C.ASIndex], C.Slot);
+                const auto& TargetTLAS = Packet.KeepAliveAS[C.ASIndex];
+                const uint32 SafeSlot = C.Slot % GMaxFramesInFlight;
+                auto VkTLAS = std::static_pointer_cast<FVulkanAccelerationStructure>(TargetTLAS);
+                if (!bASUpdateAfterBind && VkTLAS && VkTLAS->Handle != VK_NULL_HANDLE &&
+                    BoundTLASHandles[SafeSlot] != VkTLAS->Handle && ASSetLayout != VK_NULL_HANDLE && ASDescriptorPool != VK_NULL_HANDLE)
+                {
+                    // On devices without UPDATE_AFTER_BIND, allocate a separate descriptor set instead of
+                    // mutating the one already bound to this command buffer.
+                    VkDescriptorSet NewASSet = VK_NULL_HANDLE;
+                    VkDescriptorSetAllocateInfo AllocInfo{};
+                    AllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+                    AllocInfo.descriptorPool = ASDescriptorPool;
+                    AllocInfo.descriptorSetCount = 1;
+                    AllocInfo.pSetLayouts = &ASSetLayout;
+                    if (vkAllocateDescriptorSets(Device, &AllocInfo, &NewASSet) == VK_SUCCESS && NewASSet != VK_NULL_HANDLE)
+                    {
+                        VkDescriptorSet OldSet = PerFrameASDescriptorSets[SafeSlot];
+                        PerFrameASDescriptorSets[SafeSlot] = NewASSet;
+                        BindTopLevelAS(TargetTLAS, SafeSlot);
+                        vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 1, 1, &NewASSet, 0, nullptr);
+                        vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 1, 1, &NewASSet, 0, nullptr);
+                        if (OldSet != VK_NULL_HANDLE)
+                        {
+                            EnqueueDeferredDeletion([this, OldSet]() {
+                                if (ASDescriptorPool != VK_NULL_HANDLE)
+                                {
+                                    vkFreeDescriptorSets(Device, ASDescriptorPool, 1, &OldSet);
+                                }
+                            });
+                        }
+                    }
+                    else
+                    {
+                        UNICORN_LOG(LogVulkanRHI, Warning, "非 UPDATE_AFTER_BIND 设备 mid-command TLAS 切换分配新 DescriptorSet 失败，跳过非法原地更新");
+                    }
+                }
+                else
+                {
+                    BindTopLevelAS(TargetTLAS, C.Slot);
+                }
             }
             break;
         }

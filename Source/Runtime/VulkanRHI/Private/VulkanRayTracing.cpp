@@ -531,14 +531,51 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd, FFrameSync& Sy
     }
 
     bool bBuiltBLAS = false;
+    TArray<VkAccelerationStructureKHR> SeenBLASHandles;
+    TArray<std::pair<uint64, uint64>> UsedBLASScratchRanges;
     for (auto& B : LocalBuilds)
     {
         if (B.bIsTLAS) continue;
+        const uint64 ScratchSize = std::max<uint64>(B.RequiredScratchSize, 256ull);
         uint64 ScratchAddr = 0;
-        if (!EnsureFrameASScratchSpace(Sync, std::max<uint64>(B.RequiredScratchSize, 256ull), MinASScratchAlignment, ScratchAddr))
+        if (!EnsureFrameASScratchSpace(Sync, ScratchSize, MinASScratchAlignment, ScratchAddr))
         {
             UNICORN_LOG(LogVulkanRHI, Error, "AS Scratch 池分配失败 (BLAS=%llu B)", static_cast<unsigned long long>(B.RequiredScratchSize));
             continue;
+        }
+        const uint64 ScratchEnd = ScratchAddr + ScratchSize;
+        bool bNeedsInterBarrier = false;
+        if (std::find(SeenBLASHandles.begin(), SeenBLASHandles.end(), B.DstHandle) != SeenBLASHandles.end())
+        {
+            bNeedsInterBarrier = true;
+        }
+        else
+        {
+            for (const auto& Range : UsedBLASScratchRanges)
+            {
+                if (ScratchAddr < Range.second && ScratchEnd > Range.first)
+                {
+                    bNeedsInterBarrier = true;
+                    break;
+                }
+            }
+        }
+        if (bNeedsInterBarrier)
+        {
+            // Serialize WAW hazards when updating the same dynamic/skinned BLAS or overlapping scratch memory
+            VkMemoryBarrier2 InterBarrier{};
+            InterBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+            InterBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            InterBarrier.srcAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            InterBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            InterBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+            VkDependencyInfo InterDep{};
+            InterDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            InterDep.memoryBarrierCount = 1;
+            InterDep.pMemoryBarriers = &InterBarrier;
+            vkCmdPipelineBarrier2(Cmd, &InterDep);
+            SeenBLASHandles.clear();
+            UsedBLASScratchRanges.clear();
         }
         B.BuildInfo.dstAccelerationStructure = B.DstHandle;
         B.BuildInfo.srcAccelerationStructure = B.bIsUpdate ? B.DstHandle : VK_NULL_HANDLE;
@@ -548,6 +585,8 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd, FFrameSync& Sy
         Range.primitiveCount = B.PrimitiveCount;
         const VkAccelerationStructureBuildRangeInfoKHR* RangePtr = &Range;
         vkCmdBuildAccelerationStructuresKHR(Cmd, 1, &B.BuildInfo, &RangePtr);
+        SeenBLASHandles.push_back(B.DstHandle);
+        UsedBLASScratchRanges.push_back({ ScratchAddr, ScratchEnd });
         bBuiltBLAS = true;
     }
 

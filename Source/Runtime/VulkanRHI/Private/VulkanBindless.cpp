@@ -102,11 +102,13 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
             return false;
         }
 
-        VkDescriptorPoolSize ASPoolSize{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, GMaxFramesInFlight * GMaxFramesInFlight };
+        VkDescriptorPoolSize ASPoolSize{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, GMaxFramesInFlight * GMaxFramesInFlight * 4u };
         VkDescriptorPoolCreateInfo ASPoolInfo{};
         ASPoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
-        ASPoolInfo.flags = bASUpdateAfterBind ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0u;
-        ASPoolInfo.maxSets = GMaxFramesInFlight;
+        ASPoolInfo.flags = bASUpdateAfterBind
+            ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT
+            : VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+        ASPoolInfo.maxSets = GMaxFramesInFlight * 4u;
         ASPoolInfo.poolSizeCount = 1u;
         ASPoolInfo.pPoolSizes = &ASPoolSize;
         if (vkCreateDescriptorPool(Device, &ASPoolInfo, nullptr, &ASDescriptorPool) != VK_SUCCESS)
