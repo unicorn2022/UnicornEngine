@@ -79,7 +79,8 @@ enum class EBufferUsageFlags : uint32
     ShaderDeviceAddress          = 1 << 7,
     CpuVisible                   = 1 << 8,
     AccelerationStructureInput   = 1 << 9,
-    AccelerationStructureStorage = 1 << 10
+    AccelerationStructureStorage = 1 << 10,
+    AccelerationStructureScratch = 1 << 11
 };
 
 inline EBufferUsageFlags operator|(EBufferUsageFlags A, EBufferUsageFlags B)
@@ -196,6 +197,7 @@ struct FRHIBLASGeometryDesc
     uint32 TriangleCount = 0;
     bool bOpaque = true;
     bool bPreferFastBuild = false;
+    bool bAllowUpdate = false;
 };
 
 struct FRHITLASInstanceDesc

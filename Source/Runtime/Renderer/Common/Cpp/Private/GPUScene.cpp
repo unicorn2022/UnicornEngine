@@ -860,6 +860,21 @@ void FGPUScene::AddDynamicSyncToRDG(
 
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
 
+    // M27-1: Lock ActiveTLASSlot and ActiveSkinnedRTCount during Setup (outside Execute lambda)
+    // so downstream passes (ReSTIRGI / DDGI / PathTracing) capture the exact slot for this frame.
+    ActiveTLASSlot = Slot;
+    uint32 ValidSkinnedCount = 0;
+    const uint32 SkinnedSetupCap = static_cast<uint32>(std::min<size_t>(InputsCopy.size(), MaxSkinnedRTInstances));
+    for (uint32 k = 0; k < SkinnedSetupCap; ++k)
+    {
+        const auto& SIn = InputsCopy[k];
+        if (SIn.VertexBuffer && SIn.IndexBuffer && SIn.VertexCount > 0 && SIn.TriangleCount > 0)
+        {
+            ++ValidSkinnedCount;
+        }
+    }
+    ActiveSkinnedRTCount = ValidSkinnedCount;
+
     Builder.AddPass("GPUScene_DynamicSync", {}, {}, BufferReads, {},
         [this, &RHI, &Scene, InputsCopy = std::move(InputsCopy), Slot](FRDGPassExecuteContext& Ctx)
     {
@@ -909,10 +924,10 @@ void FGPUScene::AddDynamicSyncToRDG(
             Cmd.TransitionBuffer(EmissiveTriangleBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
         }
 
-        // Dynamic TLAS & skeletal BLAS rebuild (rotated per frame slot so in-flight GPU work is never overwritten)
+        // Dynamic TLAS & skeletal BLAS refit (rotated per frame slot so in-flight GPU work is never overwritten)
         if (RHI.GetCapabilities().bRayQuery && HasAccelerationStructure())
         {
-            const bool bNeedSkinned = !InputsCopy.empty() || ActiveSkinnedRTCount > 0;
+            const bool bNeedSkinned = !InputsCopy.empty() || !SkinnedBLASSlots[Slot].empty();
             if (SlotTLASVersion[Slot] != TLASVersion || bNeedSkinned)
             {
                 TArray<FRHITLASInstanceDesc> TLASInstances;
@@ -932,9 +947,14 @@ void FGPUScene::AddDynamicSyncToRDG(
                     }
                 }
 
+                auto& SlotBLAS = SkinnedBLASSlots[Slot];
                 TArray<FSkinnedRTInstanceGPU> SkinnedGPU;
                 const uint32 SkinnedCap = static_cast<uint32>(std::min<size_t>(InputsCopy.size(), MaxSkinnedRTInstances));
                 SkinnedGPU.reserve(SkinnedCap);
+                if (SlotBLAS.size() < SkinnedCap)
+                {
+                    SlotBLAS.resize(SkinnedCap);
+                }
                 for (uint32 k = 0; k < SkinnedCap; ++k)
                 {
                     const auto& SIn = InputsCopy[k];
@@ -952,8 +972,25 @@ void FGPUScene::AddDynamicSyncToRDG(
                     Geom.TriangleCount = SIn.TriangleCount;
                     Geom.bOpaque = !SIn.bHasAlphaMasked;
                     Geom.bPreferFastBuild = true;
-                    FRHIAccelerationStructureRef SkinnedBLAS = RHI.BuildBottomLevelAS(Geom, "GPUScene_SkinnedBLAS_" + std::to_string(k));
-                    if (!SkinnedBLAS) continue;
+                    Geom.bAllowUpdate = true;
+
+                    auto& Entry = SlotBLAS[k];
+                    const bool bCanRefit = Entry.BLAS &&
+                                           Entry.BoundVertexBuffer == SIn.VertexBuffer.get() &&
+                                           Entry.VertexCount == SIn.VertexCount &&
+                                           Entry.TriangleCount == SIn.TriangleCount &&
+                                           Entry.bOpaque == Geom.bOpaque;
+                    FRHIAccelerationStructureRef SkinnedBLAS = Entry.BLAS;
+                    if (!bCanRefit || !RHI.UpdateBottomLevelAS(SkinnedBLAS, Geom))
+                    {
+                        SkinnedBLAS = RHI.BuildBottomLevelAS(Geom, "GPUScene_SkinnedBLAS_" + std::to_string(Slot) + "_" + std::to_string(k));
+                        if (!SkinnedBLAS) continue;
+                        Entry.BLAS = SkinnedBLAS;
+                        Entry.BoundVertexBuffer = SIn.VertexBuffer.get();
+                        Entry.VertexCount = SIn.VertexCount;
+                        Entry.TriangleCount = SIn.TriangleCount;
+                        Entry.bOpaque = Geom.bOpaque;
+                    }
 
                     const uint32 SkinSlotIdx = static_cast<uint32>(SkinnedGPU.size());
                     FRHITLASInstanceDesc Desc;
@@ -974,30 +1011,39 @@ void FGPUScene::AddDynamicSyncToRDG(
                     SG.MatBufIdx = SIn.MaterialBuffer ? SIn.MaterialBuffer->GetBindlessIndex() : UINT32_MAX;
                     SkinnedGPU.push_back(SG);
                 }
+                if (SkinnedCap == 0 && !SlotBLAS.empty())
+                {
+                    SlotBLAS.clear();
+                }
 
                 if (!SkinnedGPU.empty() && SkinnedRTInstBuffers[Slot])
                 {
                     Cmd.UpdateBuffer(SkinnedRTInstBuffers[Slot], SkinnedGPU.data(), static_cast<uint64>(SkinnedGPU.size() * sizeof(FSkinnedRTInstanceGPU)));
                 }
-                ActiveSkinnedRTCount = static_cast<uint32>(SkinnedGPU.size());
 
                 if (!TLASInstances.empty())
                 {
-                    FRHIAccelerationStructureRef NewTLAS = RHI.BuildTopLevelAS(TLASInstances, "GPUScene_TLAS_Dynamic_" + std::to_string(Slot));
-                    if (NewTLAS)
+                    bool bUpdated = (TLASSlots[Slot] != nullptr) && RHI.UpdateTopLevelAS(TLASSlots[Slot], TLASInstances);
+                    if (bUpdated)
                     {
-                        TLASSlots[Slot] = NewTLAS;
-                        TLAS = NewTLAS;
-                        ActiveTLASSlot = Slot;
+                        TLAS = TLASSlots[Slot];
                         SlotTLASVersion[Slot] = TLASVersion;
-                        Cmd.BindTopLevelAS(NewTLAS, Slot);
+                        Cmd.BindTopLevelAS(TLASSlots[Slot], Slot);
                         Cmd.FlushPendingASBuilds();
                     }
+                    else
+                    {
+                        FRHIAccelerationStructureRef NewTLAS = RHI.BuildTopLevelAS(TLASInstances, "GPUScene_TLAS_Dynamic_" + std::to_string(Slot));
+                        if (NewTLAS)
+                        {
+                            TLASSlots[Slot] = NewTLAS;
+                            TLAS = NewTLAS;
+                            SlotTLASVersion[Slot] = TLASVersion;
+                            Cmd.BindTopLevelAS(NewTLAS, Slot);
+                            Cmd.FlushPendingASBuilds();
+                        }
+                    }
                 }
-            }
-            else
-            {
-                ActiveTLASSlot = Slot;
             }
         }
     }, /*bNeverCull=*/true);
@@ -1021,6 +1067,7 @@ void FGPUScene::Shutdown()
     CachedLocalRadii.clear();
     for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
     {
+        SkinnedBLASSlots[s].clear();
         TLASSlots[s].reset();
         SkinnedRTInstBuffers[s].reset();
         SlotTLASVersion[s] = 0;

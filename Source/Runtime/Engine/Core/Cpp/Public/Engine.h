@@ -82,6 +82,8 @@ protected:
     static void ApplyWindowIcon(SDL_Window* Window);
     void ResetAllTransientPools();
     uint64 GetTransientPoolPeakBytes() const;
+    uint32 GetTransientTexturePoolEntryCount() const;
+    uint32 GetTransientBufferPoolEntryCount() const;
     void UpdateSceneBGM(const UWorld* World);
     void StopSceneBGM();
     void SetSceneBgmSuspended(bool bSuspended);
@@ -98,6 +100,7 @@ protected:
     TSharedPtr<UWorld> ActiveWorld;
     FRenderPipeline Pipeline;
     FRDGTexturePool TransientPools[GMaxFramesInFlight];
+    FRDGBufferPool TransientBufferPools[GMaxFramesInFlight];
     FFrameEndSync FrameEndSync;
 
     uint32 GTIdHash = 0;

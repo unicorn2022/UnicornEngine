@@ -95,10 +95,17 @@ private:
     FRHISamplerRef LinearRepeatSampler;
     FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];
 
+    struct FPendingRestUpload
+    {
+        FRHIBufferRef DstBuffer;
+        TArray<uint8> Bytes;
+    };
+
     TMap<const UStaticMesh*, FAssetRestCache> AssetRestCaches;
     TMap<uint64, FInstanceSkinState> InstanceStates;
     TMap<uint64, FRDGBufferHandle> FrameSkinnedVBHandles;
     TMap<uint64, FRDGBufferHandle> FramePrevSkinnedVBHandles;
+    TArray<FPendingRestUpload> PendingRestUploads;
     TArray<FSkinnedShadowDrawItem> LastShadowDrawItems;
     TArray<FSkinnedRTInstanceInput> LastRTInputs;
 };

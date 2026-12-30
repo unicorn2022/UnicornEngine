@@ -289,8 +289,9 @@ bool FRDGBuilder::NeedsBarrier(ERHIAccess Before, ERHIAccess After)
     return (Before != After) || IsWriteAccess(Before);
 }
 
-FRDGBuilder::FRDGBuilder(FRDGTexturePool* InExternalPool, bool bInEnableTimestamps)
+FRDGBuilder::FRDGBuilder(FRDGTexturePool* InExternalPool, bool bInEnableTimestamps, FRDGBufferPool* InExternalBufferPool)
     : ActivePool(InExternalPool ? InExternalPool : &OwnedPool)
+    , ActiveBufferPool(InExternalBufferPool ? InExternalBufferPool : &OwnedBufferPool)
     , bEnableTimestamps(bInEnableTimestamps)
 {
 }
@@ -835,7 +836,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             if (Buf.bLive && !Buf.bExternal && !Buf.PhysicalBuffer && Buf.FirstPass == static_cast<int32>(OrderIdx))
             {
                 ERHIAccess PoolLastAccess = ERHIAccess::Unknown;
-                Buf.PhysicalBuffer = BufferPool.Acquire(Buf.Desc, &PoolLastAccess);
+                Buf.PhysicalBuffer = ActiveBufferPool->Acquire(Buf.Desc, &PoolLastAccess);
                 Buf.CurrentAccess = PoolLastAccess;
             }
         }
@@ -962,7 +963,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
         {
             if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && Buf.PhysicalBuffer && Buf.LastPass == static_cast<int32>(OrderIdx))
             {
-                BufferPool.Release(Buf.PhysicalBuffer, Buf.CurrentAccess);
+                ActiveBufferPool->Release(Buf.PhysicalBuffer, Buf.CurrentAccess);
             }
         }
     }
@@ -1002,7 +1003,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
     {
         if (Buf.bLive && !Buf.bExternal && !Buf.bExtract && Buf.PhysicalBuffer)
         {
-            BufferPool.Release(Buf.PhysicalBuffer, Buf.CurrentAccess);
+            ActiveBufferPool->Release(Buf.PhysicalBuffer, Buf.CurrentAccess);
         }
     }
 }

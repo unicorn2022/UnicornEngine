@@ -371,6 +371,11 @@ struct FRHICmdBindTopLevelAS
     uint32 Slot = 0;
 };
 
+struct FRHICmdFlushPendingASBuilds
+{
+    uint64 BatchId = 0;
+};
+
 struct FRHICommandPacket
 {
     static constexpr size_t GRecentCacheSize = 16;

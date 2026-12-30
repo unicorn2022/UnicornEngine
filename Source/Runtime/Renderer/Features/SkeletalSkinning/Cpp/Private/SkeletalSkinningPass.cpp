@@ -214,6 +214,7 @@ void FSkeletalSkinningPass::Shutdown()
 {
     FrameSkinnedVBHandles.clear();
     FramePrevSkinnedVBHandles.clear();
+    PendingRestUploads.clear();
     InstanceStates.clear();
     AssetRestCaches.clear();
     LastShadowDrawItems.clear();
@@ -279,11 +280,20 @@ FSkeletalSkinningPass::FAssetRestCache* FSkeletalSkinningPass::GetOrCreateRestCa
                 GpuMats.push_back(GM);
             }
         }
+        const uint64 MatBytes = static_cast<uint64>(GpuMats.size() * sizeof(FGPUMaterialData));
         Target.RTMaterialBuffer = RHI.CreateBuffer({
-            static_cast<uint64>(GpuMats.size() * sizeof(FGPUMaterialData)), sizeof(FGPUMaterialData),
-            EBufferUsageFlags::StorageBuffer,
+            MatBytes, sizeof(FGPUMaterialData),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
             Mesh->Name + "_SkelRTMaterials"
-        }, GpuMats.data());
+        }, nullptr);
+        if (Target.RTMaterialBuffer && MatBytes > 0)
+        {
+            FPendingRestUpload Up;
+            Up.DstBuffer = Target.RTMaterialBuffer;
+            Up.Bytes.resize(static_cast<size_t>(MatBytes));
+            std::memcpy(Up.Bytes.data(), GpuMats.data(), static_cast<size_t>(MatBytes));
+            PendingRestUploads.push_back(std::move(Up));
+        }
         Target.CachedTextureBindingSignature = Sig;
     };
 
@@ -371,11 +381,20 @@ FSkeletalSkinningPass::FAssetRestCache* FSkeletalSkinningPass::GetOrCreateRestCa
             TriMats[t] = MatIdx;
         }
     }
+    const uint64 TriMatBytes = static_cast<uint64>(std::max<uint32>(1u, TriCount) * sizeof(uint32));
     Rest.RTTriangleMaterialBuffer = RHI.CreateBuffer({
-        static_cast<uint64>(std::max<uint32>(1u, TriCount) * sizeof(uint32)), sizeof(uint32),
-        EBufferUsageFlags::StorageBuffer,
+        TriMatBytes, sizeof(uint32),
+        EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
         Mesh->Name + "_SkelRTTriMats"
-    }, TriMats.empty() ? nullptr : TriMats.data());
+    }, nullptr);
+    if (Rest.RTTriangleMaterialBuffer && !TriMats.empty())
+    {
+        FPendingRestUpload Up;
+        Up.DstBuffer = Rest.RTTriangleMaterialBuffer;
+        Up.Bytes.resize(TriMats.size() * sizeof(uint32));
+        std::memcpy(Up.Bytes.data(), TriMats.data(), Up.Bytes.size());
+        PendingRestUploads.push_back(std::move(Up));
+    }
     BuildRTMaterials(Rest, ComputeTexSig());
 
     auto [InsIt, bOk] = AssetRestCaches.emplace(Mesh, std::move(Rest));
@@ -546,6 +565,36 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.Dispatch((VertCount + 63u) / 64u, 1u, 1u);
         }, /*bNeverCull=*/false);
+    }
+
+    // M27-3: Flush deferred skeletal RT material/tri-mat uploads on the GPU command buffer (zero ImmediateSubmit)
+    if (!PendingRestUploads.empty())
+    {
+        TArray<FPendingRestUpload> Uploads = std::move(PendingRestUploads);
+        PendingRestUploads.clear();
+        TArray<FRDGBufferUsage> BufWrites;
+        BufWrites.reserve(Uploads.size());
+        for (size_t u = 0; u < Uploads.size(); ++u)
+        {
+            if (Uploads[u].DstBuffer)
+            {
+                FRDGBufferHandle H = Builder.RegisterExternalBuffer(
+                    "SkelRestUpload_" + std::to_string(u), Uploads[u].DstBuffer, ERHIAccess::Unknown);
+                Builder.QueueBufferExtraction(H, ERHIAccess::SRVCompute);
+                BufWrites.push_back({ H, ERHIAccess::CopyDst });
+            }
+        }
+        Builder.AddPass("Skeletal_RestUpload", {}, {}, {}, BufWrites,
+            [Uploads = std::move(Uploads)](FRDGPassExecuteContext& Ctx)
+        {
+            for (const auto& Up : Uploads)
+            {
+                if (Up.DstBuffer && !Up.Bytes.empty())
+                {
+                    Ctx.RHICmdList.UpdateBuffer(Up.DstBuffer, Up.Bytes.data(), static_cast<uint64>(Up.Bytes.size()));
+                }
+            }
+        }, /*bNeverCull=*/true);
     }
 }
 

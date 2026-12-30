@@ -133,6 +133,14 @@ public:
     FRHIBufferRef StorageBuffer;
     uint64 DeviceAddress = 0;
     VkDevice Device = VK_NULL_HANDLE;
+    bool bIsTLAS = false;
+    bool bAllowUpdate = false;
+    bool bPreferFastBuild = false;
+    bool bOpaque = true;
+    uint32 MaxPrimitiveCapacity = 0;
+    uint32 VertexCount = 0;
+    uint64 BuildScratchSize = 0;
+    uint64 UpdateScratchSize = 0;
     FString DebugName;
 
     ~FVulkanAccelerationStructure() override;
@@ -207,7 +215,10 @@ public:
     FRHIComputePipelineStateRef CreateComputePipelineState(const FRHIShaderRef& ComputeShader, FStringView DebugName) override;
 
     FRHIAccelerationStructureRef BuildBottomLevelAS(const FRHIBLASGeometryDesc& Geom, FStringView DebugName) override;
+    bool UpdateBottomLevelAS(const FRHIAccelerationStructureRef& ExistingBLAS, const FRHIBLASGeometryDesc& Geom) override;
     FRHIAccelerationStructureRef BuildTopLevelAS(TSpan<const FRHITLASInstanceDesc> Instances, FStringView DebugName) override;
+    bool UpdateTopLevelAS(const FRHIAccelerationStructureRef& ExistingTLAS, TSpan<const FRHITLASInstanceDesc> Instances) override;
+    uint64 SealPendingASBatch() override;
     void BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS, uint32 Slot = 0) override;
 
     void BeginFrame_RHI(uint64 FrameNumber) override;
@@ -221,6 +232,8 @@ public:
     bool TryGetPassGpuTimeMs(FStringView PassName, float& OutMs) const override;
     float GetLastFrameGpuTotalMs() const override;
     uint64 GetRuntimeImmediateSubmitCount() const override { return RuntimeImmediateSubmitCount.load(std::memory_order_relaxed); }
+    uint64 GetSteadyStateBufferCreateCount() const override { return SteadyStateBufferCreateCount.load(std::memory_order_relaxed); }
+    uint64 GetSteadyStateASCreateCount() const override { return SteadyStateASCreateCount.load(std::memory_order_relaxed); }
 
     void EnqueueDeferredDeletion(std::function<void()> DestroyFunc);
     void FlushDeferredDeletions(bool bForceAll = false);
@@ -236,6 +249,10 @@ public:
     VkDescriptorSetLayout BindlessSetLayout = VK_NULL_HANDLE;
     VkDescriptorPool BindlessDescriptorPool = VK_NULL_HANDLE;
     VkDescriptorSet BindlessDescriptorSet = VK_NULL_HANDLE;
+    VkDescriptorSetLayout ASSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool ASDescriptorPool = VK_NULL_HANDLE;
+    VkDescriptorSet PerFrameASDescriptorSets[GMaxFramesInFlight]{};
+    VkAccelerationStructureKHR BoundTLASHandles[GMaxFramesInFlight]{};
     VkPipelineLayout SharedPipelineLayout = VK_NULL_HANDLE;
     VkPipelineCache PipelineCache = VK_NULL_HANDLE;
     uint32 MinASScratchAlignment = 256;
@@ -295,24 +312,33 @@ private:
         VkBuffer StagingBuffer = VK_NULL_HANDLE;
         VmaAllocation StagingAllocation = VK_NULL_HANDLE;
         void* StagingMappedPtr = nullptr;
+        uint64 StagingDeviceAddress = 0;
         uint64 StagingCapacity = 0;
         uint64 StagingHead = 0;
+        FRHIBufferRef ASScratchBuffer;
+        uint64 ASScratchHead = 0;
     };
 
     bool EnsureFrameStagingSpace(FFrameSync& Sync, uint64 NeededBytes, uint64 Alignment, uint64& OutOffset);
+    bool EnsureFrameASScratchSpace(FFrameSync& Sync, uint64 NeededBytes, uint64 Alignment, uint64& OutDeviceAddress);
 
     struct FPendingASBuild
     {
+        uint64 BatchId = 0;
         bool bIsTLAS = false;
+        bool bIsUpdate = false;
         VkAccelerationStructureKHR DstHandle = VK_NULL_HANDLE;
         VkAccelerationStructureGeometryKHR Geom{};
         VkAccelerationStructureBuildGeometryInfoKHR BuildInfo{};
         uint32 PrimitiveCount = 0;
+        uint64 RequiredScratchSize = 0;
+        TArray<VkAccelerationStructureInstanceKHR> TLASInstancesCPU;
         TArray<FRHIBufferRef> KeepAliveBuffers;
         FRHIAccelerationStructureRef KeepAliveAS;
     };
-    void FlushPendingASBuilds(VkCommandBuffer Cmd);
+    void FlushPendingASBuilds(VkCommandBuffer Cmd, FFrameSync& Sync, uint64 MaxBatchId);
     std::mutex PendingASMutex;
+    uint64 CurrentASEpoch = 1;
     TArray<FPendingASBuild> PendingASBuilds;
 
     static constexpr uint32 GMaxTimestampQueriesPerFrame = 512;
@@ -324,6 +350,8 @@ private:
     mutable std::mutex TimestampMutex;
     TMap<FString, float> PassGpuTimesMs;
     std::atomic<uint64> RuntimeImmediateSubmitCount{ 0 };
+    std::atomic<uint64> SteadyStateBufferCreateCount{ 0 };
+    std::atomic<uint64> SteadyStateASCreateCount{ 0 };
     std::mutex BindlessDescriptorMutex;
 
     struct FTexMemReqKey
@@ -350,6 +378,7 @@ private:
         TUniquePtr<FRHICommandPacket> Packet;
         bool bPresent = false;
         uint64 FrameNumber = 0;
+        uint64 FallbackASBatchId = 0;
     };
 
     bool CreateInstance(void* SDLWindow);

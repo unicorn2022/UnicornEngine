@@ -41,6 +41,54 @@ FVulkanAccelerationStructure::~FVulkanAccelerationStructure()
     }
 }
 
+bool FVulkanDynamicRHI::EnsureFrameASScratchSpace(FFrameSync& Sync, uint64 NeededBytes, uint64 Alignment, uint64& OutDeviceAddress)
+{
+    if (NeededBytes == 0 || Allocator == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+    const uint64 Align = std::max<uint64>(Alignment, MinASScratchAlignment);
+    const uint64 AlignedHead = AlignUpU64(Sync.ASScratchHead, Align);
+    if (Sync.ASScratchBuffer && Sync.ASScratchBuffer->GetDeviceAddress() != 0 &&
+        AlignedHead + NeededBytes <= Sync.ASScratchBuffer->GetSize())
+    {
+        OutDeviceAddress = Sync.ASScratchBuffer->GetDeviceAddress() + AlignedHead;
+        Sync.ASScratchHead = AlignedHead + NeededBytes;
+        return true;
+    }
+
+    const uint64 OldCap = Sync.ASScratchBuffer ? Sync.ASScratchBuffer->GetSize() : 0ull;
+    const uint64 MinAlloc = AlignUpU64(NeededBytes + Align, 1024ull * 1024ull);
+    const uint64 NewCap = std::max(OldCap * 2ull, std::max<uint64>(MinAlloc, 16ull * 1024ull * 1024ull));
+
+    if (Sync.ASScratchBuffer)
+    {
+        FRHIBufferRef OldBuf = std::move(Sync.ASScratchBuffer);
+        EnqueueDeferredDeletion([OldBuf = std::move(OldBuf)]() mutable {
+            OldBuf.reset();
+        });
+    }
+
+    Sync.ASScratchBuffer = CreateBuffer({
+        NewCap, 0,
+        EBufferUsageFlags::AccelerationStructureScratch,
+        "ASScratch_Pool"
+    });
+    if (!Sync.ASScratchBuffer || Sync.ASScratchBuffer->GetDeviceAddress() == 0)
+    {
+        Sync.ASScratchBuffer.reset();
+        Sync.ASScratchHead = 0;
+        return false;
+    }
+
+    const uint64 BaseAddr = Sync.ASScratchBuffer->GetDeviceAddress();
+    const uint64 AlignedBase = AlignUpU64(BaseAddr, Align);
+    const uint64 BasePad = AlignedBase - BaseAddr;
+    OutDeviceAddress = AlignedBase;
+    Sync.ASScratchHead = BasePad + NeededBytes;
+    return true;
+}
+
 FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildBottomLevelAS(const FRHIBLASGeometryDesc& Geom, FStringView DebugName)
 {
     if (!Capabilities.bRayQuery || !Geom.VertexBuffer || !Geom.IndexBuffer || Geom.TriangleCount == 0 || Geom.VertexCount == 0)
@@ -75,12 +123,18 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildBottomLevelAS(const FRHIBLA
     AsGeom.flags = Geom.bOpaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0u;
     AsGeom.geometry.triangles = Tris;
 
+    VkBuildAccelerationStructureFlagsKHR BuildFlags = Geom.bPreferFastBuild
+        ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+        : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    if (Geom.bAllowUpdate)
+    {
+        BuildFlags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    }
+
     VkAccelerationStructureBuildGeometryInfoKHR BuildInfo{};
     BuildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     BuildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-    BuildInfo.flags = Geom.bPreferFastBuild
-        ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
-        : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    BuildInfo.flags = BuildFlags;
     BuildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     BuildInfo.geometryCount = 1;
     BuildInfo.pGeometries = &AsGeom;
@@ -111,15 +165,11 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildBottomLevelAS(const FRHIBLA
     {
         return nullptr;
     }
+    if (CompletedFrames.load(std::memory_order_relaxed) >= 5)
+    {
+        SteadyStateASCreateCount.fetch_add(1, std::memory_order_relaxed);
+    }
     SetObjectDebugName(reinterpret_cast<uint64>(Handle), VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, NameStr);
-
-    const uint64 ScratchAllocSize = Sizes.buildScratchSize + MinASScratchAlignment;
-    FRHIBufferRef Scratch = CreateBuffer({
-        ScratchAllocSize, 0,
-        EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress,
-        NameStr + "_Scratch"
-    });
-    const uint64 AlignedScratchAddr = AlignUpU64(Scratch->GetDeviceAddress(), MinASScratchAlignment);
 
     VkAccelerationStructureDeviceAddressInfoKHR AddrInfo{};
     AddrInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
@@ -130,24 +180,107 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildBottomLevelAS(const FRHIBLA
     Out->StorageBuffer = std::move(Storage);
     Out->DeviceAddress = vkGetAccelerationStructureDeviceAddressKHR(Device, &AddrInfo);
     Out->Device = Device;
+    Out->bIsTLAS = false;
+    Out->bAllowUpdate = Geom.bAllowUpdate;
+    Out->bPreferFastBuild = Geom.bPreferFastBuild;
+    Out->bOpaque = Geom.bOpaque;
+    Out->MaxPrimitiveCapacity = Geom.TriangleCount;
+    Out->VertexCount = Geom.VertexCount;
+    Out->BuildScratchSize = Sizes.buildScratchSize;
+    Out->UpdateScratchSize = Sizes.updateScratchSize;
     Out->DebugName = NameStr;
 
     FPendingASBuild Pending;
     Pending.bIsTLAS = false;
+    Pending.bIsUpdate = false;
     Pending.DstHandle = Handle;
     Pending.Geom = AsGeom;
     Pending.BuildInfo = BuildInfo;
     Pending.BuildInfo.dstAccelerationStructure = Handle;
-    Pending.BuildInfo.scratchData.deviceAddress = AlignedScratchAddr;
     Pending.BuildInfo.pGeometries = nullptr; // Fixed up at record time
     Pending.PrimitiveCount = Geom.TriangleCount;
-    Pending.KeepAliveBuffers = { Scratch, Geom.VertexBuffer, Geom.IndexBuffer };
+    Pending.RequiredScratchSize = Sizes.buildScratchSize;
+    Pending.KeepAliveBuffers = { Geom.VertexBuffer, Geom.IndexBuffer };
     Pending.KeepAliveAS = Out;
     {
         std::lock_guard Lock(PendingASMutex);
+        Pending.BatchId = CurrentASEpoch;
         PendingASBuilds.push_back(std::move(Pending));
     }
     return Out;
+}
+
+bool FVulkanDynamicRHI::UpdateBottomLevelAS(const FRHIAccelerationStructureRef& ExistingBLAS, const FRHIBLASGeometryDesc& Geom)
+{
+    if (!Capabilities.bRayQuery || !ExistingBLAS || !Geom.VertexBuffer || !Geom.IndexBuffer ||
+        Geom.TriangleCount == 0 || Geom.VertexCount == 0 || !vkCmdBuildAccelerationStructuresKHR)
+    {
+        return false;
+    }
+
+    auto VkBLAS = std::static_pointer_cast<FVulkanAccelerationStructure>(ExistingBLAS);
+    if (VkBLAS->Handle == VK_NULL_HANDLE || VkBLAS->bIsTLAS || !VkBLAS->bAllowUpdate ||
+        VkBLAS->MaxPrimitiveCapacity != Geom.TriangleCount ||
+        VkBLAS->VertexCount != Geom.VertexCount ||
+        VkBLAS->bOpaque != Geom.bOpaque)
+    {
+        return false;
+    }
+
+    const uint64 VBAddr = Geom.VertexBuffer->GetDeviceAddress() + Geom.VertexOffsetBytes;
+    const uint64 IBAddr = Geom.IndexBuffer->GetDeviceAddress() + Geom.IndexOffsetBytes;
+    if (VBAddr == 0 || IBAddr == 0)
+    {
+        return false;
+    }
+
+    VkAccelerationStructureGeometryTrianglesDataKHR Tris{};
+    Tris.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+    Tris.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+    Tris.vertexData.deviceAddress = VBAddr;
+    Tris.vertexStride = Geom.VertexStride;
+    Tris.maxVertex = Geom.VertexCount - 1u;
+    Tris.indexType = VK_INDEX_TYPE_UINT32;
+    Tris.indexData.deviceAddress = IBAddr;
+
+    VkAccelerationStructureGeometryKHR AsGeom{};
+    AsGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    AsGeom.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+    AsGeom.flags = VkBLAS->bOpaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0u;
+    AsGeom.geometry.triangles = Tris;
+
+    VkBuildAccelerationStructureFlagsKHR BuildFlags = VkBLAS->bPreferFastBuild
+        ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+        : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+    BuildFlags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+
+    VkAccelerationStructureBuildGeometryInfoKHR BuildInfo{};
+    BuildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    BuildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    BuildInfo.flags = BuildFlags;
+    BuildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+    BuildInfo.srcAccelerationStructure = VkBLAS->Handle;
+    BuildInfo.dstAccelerationStructure = VkBLAS->Handle;
+    BuildInfo.geometryCount = 1;
+    BuildInfo.pGeometries = &AsGeom;
+
+    FPendingASBuild Pending;
+    Pending.bIsTLAS = false;
+    Pending.bIsUpdate = true;
+    Pending.DstHandle = VkBLAS->Handle;
+    Pending.Geom = AsGeom;
+    Pending.BuildInfo = BuildInfo;
+    Pending.BuildInfo.pGeometries = nullptr;
+    Pending.PrimitiveCount = Geom.TriangleCount;
+    Pending.RequiredScratchSize = std::max<uint64>(VkBLAS->UpdateScratchSize, 256ull);
+    Pending.KeepAliveBuffers = { Geom.VertexBuffer, Geom.IndexBuffer };
+    Pending.KeepAliveAS = ExistingBLAS;
+    {
+        std::lock_guard Lock(PendingASMutex);
+        Pending.BatchId = CurrentASEpoch;
+        PendingASBuilds.push_back(std::move(Pending));
+    }
+    return true;
 }
 
 FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildTopLevelAS(TSpan<const FRHITLASInstanceDesc> Instances, FStringView DebugName)
@@ -175,18 +308,10 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildTopLevelAS(TSpan<const FRHI
         Dst.accelerationStructureReference = Instances[i].BlasDeviceAddress;
     }
 
-    const FString NameStr(DebugName);
-    const uint64 InstBytes = static_cast<uint64>(VkInsts.size() * sizeof(VkAccelerationStructureInstanceKHR));
-    FRHIBufferRef InstBuf = CreateBuffer({
-        InstBytes, sizeof(VkAccelerationStructureInstanceKHR),
-        EBufferUsageFlags::AccelerationStructureInput | EBufferUsageFlags::ShaderDeviceAddress | EBufferUsageFlags::CpuVisible,
-        NameStr + "_Instances"
-    }, VkInsts.data());
-
     VkAccelerationStructureGeometryInstancesDataKHR InstData{};
     InstData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
     InstData.arrayOfPointers = VK_FALSE;
-    InstData.data.deviceAddress = InstBuf->GetDeviceAddress();
+    InstData.data.deviceAddress = 0; // Filled from Sync.StagingBuffer in FlushPendingASBuilds
 
     VkAccelerationStructureGeometryKHR AsGeom{};
     AsGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
@@ -196,7 +321,8 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildTopLevelAS(TSpan<const FRHI
     VkAccelerationStructureBuildGeometryInfoKHR BuildInfo{};
     BuildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
     BuildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    BuildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
+    BuildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+                      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
     BuildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
     BuildInfo.geometryCount = 1;
     BuildInfo.pGeometries = &AsGeom;
@@ -208,6 +334,7 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildTopLevelAS(TSpan<const FRHI
         Device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
         &BuildInfo, &PrimCount, &Sizes);
 
+    const FString NameStr(DebugName);
     FRHIBufferRef Storage = CreateBuffer({
         Sizes.accelerationStructureSize, 0,
         EBufferUsageFlags::AccelerationStructureStorage,
@@ -227,15 +354,11 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildTopLevelAS(TSpan<const FRHI
     {
         return nullptr;
     }
+    if (CompletedFrames.load(std::memory_order_relaxed) >= 5)
+    {
+        SteadyStateASCreateCount.fetch_add(1, std::memory_order_relaxed);
+    }
     SetObjectDebugName(reinterpret_cast<uint64>(Handle), VK_OBJECT_TYPE_ACCELERATION_STRUCTURE_KHR, NameStr);
-
-    const uint64 ScratchAllocSize = Sizes.buildScratchSize + MinASScratchAlignment;
-    FRHIBufferRef Scratch = CreateBuffer({
-        ScratchAllocSize, 0,
-        EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress,
-        NameStr + "_Scratch"
-    });
-    const uint64 AlignedScratchAddr = AlignUpU64(Scratch->GetDeviceAddress(), MinASScratchAlignment);
 
     VkAccelerationStructureDeviceAddressInfoKHR AddrInfo{};
     AddrInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR;
@@ -246,29 +369,111 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildTopLevelAS(TSpan<const FRHI
     Out->StorageBuffer = std::move(Storage);
     Out->DeviceAddress = vkGetAccelerationStructureDeviceAddressKHR(Device, &AddrInfo);
     Out->Device = Device;
+    Out->bIsTLAS = true;
+    Out->bAllowUpdate = true;
+    Out->bPreferFastBuild = true;
+    Out->MaxPrimitiveCapacity = PrimCount;
+    Out->BuildScratchSize = Sizes.buildScratchSize;
+    Out->UpdateScratchSize = Sizes.updateScratchSize;
     Out->DebugName = NameStr;
 
     FPendingASBuild Pending;
     Pending.bIsTLAS = true;
+    Pending.bIsUpdate = false;
     Pending.DstHandle = Handle;
     Pending.Geom = AsGeom;
     Pending.BuildInfo = BuildInfo;
     Pending.BuildInfo.dstAccelerationStructure = Handle;
-    Pending.BuildInfo.scratchData.deviceAddress = AlignedScratchAddr;
     Pending.BuildInfo.pGeometries = nullptr; // Fixed up at record time
     Pending.PrimitiveCount = PrimCount;
-    Pending.KeepAliveBuffers = { Scratch, InstBuf };
+    Pending.RequiredScratchSize = Sizes.buildScratchSize;
+    Pending.TLASInstancesCPU = std::move(VkInsts);
     Pending.KeepAliveAS = Out;
     {
         std::lock_guard Lock(PendingASMutex);
+        Pending.BatchId = CurrentASEpoch;
         PendingASBuilds.push_back(std::move(Pending));
     }
     return Out;
 }
 
-void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd)
+bool FVulkanDynamicRHI::UpdateTopLevelAS(const FRHIAccelerationStructureRef& ExistingTLAS, TSpan<const FRHITLASInstanceDesc> Instances)
 {
-    if (!Capabilities.bRayQuery || !vkCmdBuildAccelerationStructuresKHR)
+    if (!Capabilities.bRayQuery || !ExistingTLAS || Instances.empty() || !vkCmdBuildAccelerationStructuresKHR)
+    {
+        return false;
+    }
+
+    auto VkTLAS = std::static_pointer_cast<FVulkanAccelerationStructure>(ExistingTLAS);
+    const uint32 PrimCount = static_cast<uint32>(Instances.size());
+    if (VkTLAS->Handle == VK_NULL_HANDLE || !VkTLAS->bIsTLAS || !VkTLAS->bAllowUpdate ||
+        VkTLAS->MaxPrimitiveCapacity != PrimCount)
+    {
+        return false;
+    }
+
+    TArray<VkAccelerationStructureInstanceKHR> VkInsts(Instances.size());
+    for (size_t i = 0; i < Instances.size(); ++i)
+    {
+        auto& Dst = VkInsts[i];
+        std::memset(&Dst, 0, sizeof(Dst));
+        Dst.transform = ToVkTransformMatrix(Instances[i].WorldMatrix);
+        Dst.instanceCustomIndex = Instances[i].CustomInstanceId & 0x00FFFFFFu;
+        Dst.mask = Instances[i].Mask & 0xFFu;
+        Dst.instanceShaderBindingTableRecordOffset = 0;
+        Dst.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+        Dst.accelerationStructureReference = Instances[i].BlasDeviceAddress;
+    }
+
+    VkAccelerationStructureGeometryInstancesDataKHR InstData{};
+    InstData.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+    InstData.arrayOfPointers = VK_FALSE;
+    InstData.data.deviceAddress = 0;
+
+    VkAccelerationStructureGeometryKHR AsGeom{};
+    AsGeom.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+    AsGeom.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+    AsGeom.geometry.instances = InstData;
+
+    VkAccelerationStructureBuildGeometryInfoKHR BuildInfo{};
+    BuildInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    BuildInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
+    BuildInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR |
+                      VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+    BuildInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+    BuildInfo.srcAccelerationStructure = VkTLAS->Handle;
+    BuildInfo.dstAccelerationStructure = VkTLAS->Handle;
+    BuildInfo.geometryCount = 1;
+    BuildInfo.pGeometries = &AsGeom;
+
+    FPendingASBuild Pending;
+    Pending.bIsTLAS = true;
+    Pending.bIsUpdate = true;
+    Pending.DstHandle = VkTLAS->Handle;
+    Pending.Geom = AsGeom;
+    Pending.BuildInfo = BuildInfo;
+    Pending.BuildInfo.pGeometries = nullptr;
+    Pending.PrimitiveCount = PrimCount;
+    Pending.RequiredScratchSize = std::max<uint64>(VkTLAS->UpdateScratchSize, 256ull);
+    Pending.TLASInstancesCPU = std::move(VkInsts);
+    Pending.KeepAliveAS = ExistingTLAS;
+    {
+        std::lock_guard Lock(PendingASMutex);
+        Pending.BatchId = CurrentASEpoch;
+        PendingASBuilds.push_back(std::move(Pending));
+    }
+    return true;
+}
+
+uint64 FVulkanDynamicRHI::SealPendingASBatch()
+{
+    std::lock_guard Lock(PendingASMutex);
+    return CurrentASEpoch++;
+}
+
+void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd, FFrameSync& Sync, uint64 MaxBatchId)
+{
+    if (!Capabilities.bRayQuery || !vkCmdBuildAccelerationStructuresKHR || MaxBatchId == 0)
     {
         return;
     }
@@ -280,17 +485,44 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd)
         {
             return;
         }
-        LocalBuilds.swap(PendingASBuilds);
+        TArray<FPendingASBuild> Remaining;
+        Remaining.reserve(PendingASBuilds.size());
+        for (auto& B : PendingASBuilds)
+        {
+            if (B.BatchId <= MaxBatchId)
+            {
+                LocalBuilds.push_back(std::move(B));
+            }
+            else
+            {
+                Remaining.push_back(std::move(B));
+            }
+        }
+        PendingASBuilds.swap(Remaining);
+        if (LocalBuilds.empty())
+        {
+            return;
+        }
     }
 
-    // Ensure prior compute skinning / staging transfer writes are visible to BLAS builds
+    // Ensure prior compute skinning, staging transfers, host writes, and previous AS reads/writes are visible
     {
         VkMemoryBarrier2 PreBarrier{};
         PreBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-        PreBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-        PreBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        PreBarrier.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                                  VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+                                  VK_PIPELINE_STAGE_2_HOST_BIT |
+                                  VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR |
+                                  VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        PreBarrier.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT |
+                                   VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                                   VK_ACCESS_2_HOST_WRITE_BIT |
+                                   VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                                   VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
         PreBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
-        PreBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_2_SHADER_READ_BIT;
+        PreBarrier.dstAccessMask = VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR |
+                                   VK_ACCESS_2_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                                   VK_ACCESS_2_SHADER_READ_BIT;
         VkDependencyInfo PreDep{};
         PreDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
         PreDep.memoryBarrierCount = 1;
@@ -302,7 +534,15 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd)
     for (auto& B : LocalBuilds)
     {
         if (B.bIsTLAS) continue;
+        uint64 ScratchAddr = 0;
+        if (!EnsureFrameASScratchSpace(Sync, std::max<uint64>(B.RequiredScratchSize, 256ull), MinASScratchAlignment, ScratchAddr))
+        {
+            UNICORN_LOG(LogVulkanRHI, Error, "AS Scratch 池分配失败 (BLAS=%llu B)", static_cast<unsigned long long>(B.RequiredScratchSize));
+            continue;
+        }
         B.BuildInfo.dstAccelerationStructure = B.DstHandle;
+        B.BuildInfo.srcAccelerationStructure = B.bIsUpdate ? B.DstHandle : VK_NULL_HANDLE;
+        B.BuildInfo.scratchData.deviceAddress = ScratchAddr;
         B.BuildInfo.pGeometries = &B.Geom;
         VkAccelerationStructureBuildRangeInfoKHR Range{};
         Range.primitiveCount = B.PrimitiveCount;
@@ -331,8 +571,27 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd)
     bool bBuiltTLAS = false;
     for (auto& B : LocalBuilds)
     {
-        if (!B.bIsTLAS) continue;
+        if (!B.bIsTLAS || B.TLASInstancesCPU.empty()) continue;
+        const uint64 InstBytes = static_cast<uint64>(B.TLASInstancesCPU.size() * sizeof(VkAccelerationStructureInstanceKHR));
+        uint64 InstOffset = 0;
+        if (!EnsureFrameStagingSpace(Sync, InstBytes, 16ull, InstOffset) || Sync.StagingDeviceAddress == 0)
+        {
+            UNICORN_LOG(LogVulkanRHI, Error, "TLAS 实例 Staging 切片分配失败 (%llu B)", static_cast<unsigned long long>(InstBytes));
+            continue;
+        }
+        std::memcpy(static_cast<uint8*>(Sync.StagingMappedPtr) + InstOffset, B.TLASInstancesCPU.data(), static_cast<size_t>(InstBytes));
+        vmaFlushAllocation(Allocator, Sync.StagingAllocation, InstOffset, InstBytes);
+        B.Geom.geometry.instances.data.deviceAddress = Sync.StagingDeviceAddress + InstOffset;
+
+        uint64 ScratchAddr = 0;
+        if (!EnsureFrameASScratchSpace(Sync, std::max<uint64>(B.RequiredScratchSize, 256ull), MinASScratchAlignment, ScratchAddr))
+        {
+            UNICORN_LOG(LogVulkanRHI, Error, "AS Scratch 池分配失败 (TLAS=%llu B)", static_cast<unsigned long long>(B.RequiredScratchSize));
+            continue;
+        }
         B.BuildInfo.dstAccelerationStructure = B.DstHandle;
+        B.BuildInfo.srcAccelerationStructure = B.bIsUpdate ? B.DstHandle : VK_NULL_HANDLE;
+        B.BuildInfo.scratchData.deviceAddress = ScratchAddr;
         B.BuildInfo.pGeometries = &B.Geom;
         VkAccelerationStructureBuildRangeInfoKHR Range{};
         Range.primitiveCount = B.PrimitiveCount;
@@ -357,7 +616,7 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd)
         vkCmdPipelineBarrier2(Cmd, &Dep);
     }
 
-    // Keep scratch/instance buffers alive until GPU timeline finishes this command buffer
+    // Keep source VB/IB and AS handles alive until GPU timeline finishes this command buffer
     EnqueueDeferredDeletion([Held = std::move(LocalBuilds)]() mutable {
         Held.clear();
     });
@@ -365,7 +624,12 @@ void FVulkanDynamicRHI::FlushPendingASBuilds(VkCommandBuffer Cmd)
 
 void FVulkanDynamicRHI::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS, uint32 Slot)
 {
-    if (!Capabilities.bRayQuery || !TLAS || BindlessDescriptorSet == VK_NULL_HANDLE)
+    if (!Capabilities.bRayQuery || !TLAS)
+    {
+        return;
+    }
+    const uint32 SafeSlot = Slot % GMaxFramesInFlight;
+    if (PerFrameASDescriptorSets[SafeSlot] == VK_NULL_HANDLE)
     {
         return;
     }
@@ -376,6 +640,12 @@ void FVulkanDynamicRHI::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS,
     }
 
     std::lock_guard Lock(BindlessDescriptorMutex);
+    if (BoundTLASHandles[SafeSlot] == VkTLAS->Handle)
+    {
+        return;
+    }
+    BoundTLASHandles[SafeSlot] = VkTLAS->Handle;
+
     VkWriteDescriptorSetAccelerationStructureKHR AsWrite{};
     AsWrite.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR;
     AsWrite.accelerationStructureCount = 1;
@@ -384,9 +654,9 @@ void FVulkanDynamicRHI::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS,
     VkWriteDescriptorSet Write{};
     Write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
     Write.pNext = &AsWrite;
-    Write.dstSet = BindlessDescriptorSet;
-    Write.dstBinding = 4;
-    Write.dstArrayElement = Slot % GMaxFramesInFlight;
+    Write.dstSet = PerFrameASDescriptorSets[SafeSlot];
+    Write.dstBinding = 0;
+    Write.dstArrayElement = SafeSlot;
     Write.descriptorCount = 1;
     Write.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
     vkUpdateDescriptorSets(Device, 1, &Write, 0, nullptr);

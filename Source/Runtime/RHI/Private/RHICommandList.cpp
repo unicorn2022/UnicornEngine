@@ -372,7 +372,9 @@ void FRHICommandList::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS, u
 void FRHICommandList::FlushPendingASBuilds()
 {
     EnsurePacket();
-    CurrentPacket->AllocateCommand(ERHICommandType::FlushPendingASBuilds, 0);
+    auto* Cmd = static_cast<FRHICmdFlushPendingASBuilds*>(
+        CurrentPacket->AllocateCommand(ERHICommandType::FlushPendingASBuilds, sizeof(FRHICmdFlushPendingASBuilds)));
+    Cmd->BatchId = GDynamicRHI ? GDynamicRHI->SealPendingASBatch() : 0ull;
 }
 
 void FRHICommandList::ExecuteCustomNative(std::function<void(void*)> Callback)

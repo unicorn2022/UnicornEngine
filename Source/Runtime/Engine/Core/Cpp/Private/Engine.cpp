@@ -495,6 +495,7 @@ void UEngine::ResetAllTransientPools()
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         TransientPools[i].ResetAll();
+        TransientBufferPools[i].ResetAll();
     }
 }
 
@@ -503,7 +504,27 @@ uint64 UEngine::GetTransientPoolPeakBytes() const
     uint64 Total = 0;
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
-        Total += TransientPools[i].GetTransientPeakBytes();
+        Total += TransientPools[i].GetTransientPeakBytes() + TransientBufferPools[i].GetTransientPeakBytes();
+    }
+    return Total;
+}
+
+uint32 UEngine::GetTransientTexturePoolEntryCount() const
+{
+    uint32 Total = 0;
+    for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+    {
+        Total += TransientPools[i].GetEntryCount();
+    }
+    return Total;
+}
+
+uint32 UEngine::GetTransientBufferPoolEntryCount() const
+{
+    uint32 Total = 0;
+    for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+    {
+        Total += TransientBufferPools[i].GetEntryCount();
     }
     return Total;
 }
@@ -1031,7 +1052,7 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     VulkanRHI.GetGpuMemoryHeapBudget(VmaAllocBytes, VmaUsageBytes);
 
     UNICORN_LOG(LogTemp, Display,
-        "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB | VMA物理显存=%.2f MB (使用=%.2f MB) | RDG别名=%s | RuntimeImmediateSubmits=%llu | RealGpuFrame=%.2f ms | 退出=%.2f ms | ValidationErrors=%llu",
+        "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB (TexPool=%u BufPool=%u) | VMA物理显存=%.2f MB (使用=%.2f MB) | RDG别名=%s | RuntimeImmediateSubmits=%llu | SteadyBufCreates=%llu SteadyASCreates=%llu | RealGpuFrame=%.2f ms | 退出=%.2f ms | ValidationErrors=%llu",
         Pipeline.GetGraphAsset().GetStageImpl("Visibility").c_str(),
         Pipeline.GetGraphAsset().GetStageImpl("DeferredLighting").c_str(),
         Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination").c_str(),
@@ -1045,10 +1066,14 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         InitParams.LightCount,
         LastExecutedPasses, LastCulledPasses,
         static_cast<double>(GetTransientPoolPeakBytes()) / (1024.0 * 1024.0),
+        GetTransientTexturePoolEntryCount(),
+        GetTransientBufferPoolEntryCount(),
         static_cast<double>(VmaAllocBytes) / (1024.0 * 1024.0),
         static_cast<double>(VmaUsageBytes) / (1024.0 * 1024.0),
         FRDGBuilder::IsAliasingEnabled() ? "ON" : "OFF",
         static_cast<unsigned long long>(VulkanRHI.GetRuntimeImmediateSubmitCount()),
+        static_cast<unsigned long long>(VulkanRHI.GetSteadyStateBufferCreateCount()),
+        static_cast<unsigned long long>(VulkanRHI.GetSteadyStateASCreateCount()),
         VulkanRHI.GetLastFrameGpuTotalMs(),
         ShutdownMs,
         static_cast<unsigned long long>(ValErrors));
@@ -1371,7 +1396,10 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     ENQUEUE_RENDER_COMMAND(RenderGameFrame)(
         [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), FramePipelineMode, View, FrameIndex, bUseOffscreenDump, FrameDumpTarget, PrevDumpAccess](FRHICommandListImmediate& RHICmdList)
     {
-        FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
+        const uint32 PoolSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+        auto& TexPool = TransientPools[PoolSlot];
+        auto& BufPool = TransientBufferPools[PoolSlot];
+        FRDGBuilder Builder(&TexPool, /*bEnableTimestamps=*/true, &BufPool);
         FRDGTextureHandle TargetHandle;
         if (bUseOffscreenDump)
         {
@@ -1390,7 +1418,11 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         Builder.Compile();
         Pipeline.SetLatestCompiledGraph(Builder.CaptureCompiledGraph(FrameIndex));
         RHICmdList.BeginFrame(FrameIndex);
+        TexPool.BeginFrame(FrameIndex);
+        BufPool.BeginFrame(FrameIndex);
         Builder.Execute(RHICmdList);
+        TexPool.SweepExpired(120);
+        BufPool.SweepExpired(120);
         LastCulledPasses = Builder.GetCulledPassCount();
         LastExecutedPasses = Builder.GetExecutedPassCount();
 

@@ -3,9 +3,8 @@
 bool FVulkanDynamicRHI::CreateBindlessResources()
 {
     const bool bEnableAS = Capabilities.bRayQuery;
-    const uint32 BindingCount = bEnableAS ? 5u : 4u;
 
-    VkDescriptorSetLayoutBinding Bindings[5]{};
+    VkDescriptorSetLayoutBinding Bindings[4]{};
     Bindings[0].binding = 0;
     Bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     Bindings[0].descriptorCount = GMaxBindlessTextures;
@@ -26,46 +25,38 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
     Bindings[3].descriptorCount = GMaxBindlessStorageBuffers;
     Bindings[3].stageFlags = VK_SHADER_STAGE_ALL;
 
-    Bindings[4].binding = 4;
-    Bindings[4].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
-    Bindings[4].descriptorCount = GMaxFramesInFlight;
-    Bindings[4].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
-
     const VkDescriptorBindingFlags CommonFlags =
         VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
-    const VkDescriptorBindingFlags ASFlags =
-        VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | (bASUpdateAfterBind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0u);
-    VkDescriptorBindingFlags Flags[5] = { CommonFlags, CommonFlags, CommonFlags, CommonFlags, ASFlags };
+    VkDescriptorBindingFlags Flags[4] = { CommonFlags, CommonFlags, CommonFlags, CommonFlags };
 
     VkDescriptorSetLayoutBindingFlagsCreateInfo FlagsInfo{};
     FlagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
-    FlagsInfo.bindingCount = BindingCount;
+    FlagsInfo.bindingCount = 4u;
     FlagsInfo.pBindingFlags = Flags;
 
     VkDescriptorSetLayoutCreateInfo LayoutInfo{};
     LayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
     LayoutInfo.pNext = &FlagsInfo;
     LayoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
-    LayoutInfo.bindingCount = BindingCount;
+    LayoutInfo.bindingCount = 4u;
     LayoutInfo.pBindings = Bindings;
     if (vkCreateDescriptorSetLayout(Device, &LayoutInfo, nullptr, &BindlessSetLayout) != VK_SUCCESS)
     {
         return false;
     }
 
-    VkDescriptorPoolSize PoolSizes[5] = {
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,              GMaxBindlessTextures },
-        { VK_DESCRIPTOR_TYPE_SAMPLER,                    GMaxBindlessSamplers },
-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,              GMaxBindlessStorageImages },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,             GMaxBindlessStorageBuffers },
-        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, GMaxFramesInFlight }
+    VkDescriptorPoolSize PoolSizes[4] = {
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  GMaxBindlessTextures },
+        { VK_DESCRIPTOR_TYPE_SAMPLER,        GMaxBindlessSamplers },
+        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  GMaxBindlessStorageImages },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, GMaxBindlessStorageBuffers }
     };
 
     VkDescriptorPoolCreateInfo PoolInfo{};
     PoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     PoolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     PoolInfo.maxSets = 1;
-    PoolInfo.poolSizeCount = BindingCount;
+    PoolInfo.poolSizeCount = 4u;
     PoolInfo.pPoolSizes = PoolSizes;
     if (vkCreateDescriptorPool(Device, &PoolInfo, nullptr, &BindlessDescriptorPool) != VK_SUCCESS)
     {
@@ -82,6 +73,66 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
         return false;
     }
 
+    VkDescriptorSetLayout SetLayouts[2] = { BindlessSetLayout, VK_NULL_HANDLE };
+    uint32 SetLayoutCount = 1u;
+    if (bEnableAS)
+    {
+        VkDescriptorSetLayoutBinding ASBinding{};
+        ASBinding.binding = 0;
+        ASBinding.descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        ASBinding.descriptorCount = GMaxFramesInFlight;
+        ASBinding.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+        const VkDescriptorBindingFlags ASFlags =
+            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+            (bASUpdateAfterBind ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0u);
+        VkDescriptorSetLayoutBindingFlagsCreateInfo ASFlagsInfo{};
+        ASFlagsInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        ASFlagsInfo.bindingCount = 1u;
+        ASFlagsInfo.pBindingFlags = &ASFlags;
+
+        VkDescriptorSetLayoutCreateInfo ASLayoutInfo{};
+        ASLayoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        ASLayoutInfo.pNext = &ASFlagsInfo;
+        ASLayoutInfo.flags = bASUpdateAfterBind ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0u;
+        ASLayoutInfo.bindingCount = 1u;
+        ASLayoutInfo.pBindings = &ASBinding;
+        if (vkCreateDescriptorSetLayout(Device, &ASLayoutInfo, nullptr, &ASSetLayout) != VK_SUCCESS)
+        {
+            return false;
+        }
+
+        VkDescriptorPoolSize ASPoolSize{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, GMaxFramesInFlight * GMaxFramesInFlight };
+        VkDescriptorPoolCreateInfo ASPoolInfo{};
+        ASPoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        ASPoolInfo.flags = bASUpdateAfterBind ? VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT : 0u;
+        ASPoolInfo.maxSets = GMaxFramesInFlight;
+        ASPoolInfo.poolSizeCount = 1u;
+        ASPoolInfo.pPoolSizes = &ASPoolSize;
+        if (vkCreateDescriptorPool(Device, &ASPoolInfo, nullptr, &ASDescriptorPool) != VK_SUCCESS)
+        {
+            return false;
+        }
+
+        VkDescriptorSetLayout ASLayouts[GMaxFramesInFlight];
+        for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
+        {
+            ASLayouts[i] = ASSetLayout;
+        }
+        VkDescriptorSetAllocateInfo ASAllocInfo{};
+        ASAllocInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ASAllocInfo.descriptorPool = ASDescriptorPool;
+        ASAllocInfo.descriptorSetCount = GMaxFramesInFlight;
+        ASAllocInfo.pSetLayouts = ASLayouts;
+        if (vkAllocateDescriptorSets(Device, &ASAllocInfo, PerFrameASDescriptorSets) != VK_SUCCESS)
+        {
+            return false;
+        }
+
+        SetLayouts[1] = ASSetLayout;
+        SetLayoutCount = 2u;
+    }
+
     VkPushConstantRange PushRange{};
     PushRange.stageFlags = VK_SHADER_STAGE_ALL;
     PushRange.offset = 0;
@@ -89,8 +140,8 @@ bool FVulkanDynamicRHI::CreateBindlessResources()
 
     VkPipelineLayoutCreateInfo PLInfo{};
     PLInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
-    PLInfo.setLayoutCount = 1;
-    PLInfo.pSetLayouts = &BindlessSetLayout;
+    PLInfo.setLayoutCount = SetLayoutCount;
+    PLInfo.pSetLayouts = SetLayouts;
     PLInfo.pushConstantRangeCount = 1;
     PLInfo.pPushConstantRanges = &PushRange;
     return vkCreatePipelineLayout(Device, &PLInfo, nullptr, &SharedPipelineLayout) == VK_SUCCESS;

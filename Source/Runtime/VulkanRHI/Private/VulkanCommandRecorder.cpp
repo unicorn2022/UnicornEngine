@@ -94,7 +94,18 @@ void FVulkanDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet
         return;
     }
     const uint64 FrameNum = Packet->FrameNumber;
-    FRHIJob Job{ std::move(Packet), bPresent, FrameNum };
+    uint64 FallbackBatch = 0;
+    {
+        bool bHasExplicitFlush = false;
+        Packet->ForEachCommand([&](ERHICommandType Type, const void*) {
+            if (Type == ERHICommandType::FlushPendingASBuilds) bHasExplicitFlush = true;
+        });
+        if (!bHasExplicitFlush)
+        {
+            FallbackBatch = SealPendingASBatch();
+        }
+    }
+    FRHIJob Job{ std::move(Packet), bPresent, FrameNum, FallbackBatch };
 
     if (bUseRHIThread)
     {
@@ -172,6 +183,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         WaitInfo.pValues = &Sync.SubmittedTimelineValue;
         vkWaitSemaphores(Device, &WaitInfo, UINT64_MAX);
         Sync.StagingHead = 0;
+        Sync.ASScratchHead = 0;
 
         // Harvest completed GPU timestamps for this slot
         if (Sync.TimestampQueryPool != VK_NULL_HANDLE)
@@ -303,9 +315,14 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
             vkCmdWriteTimestamp2(Sync.CommandBuffer, VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT, Sync.TimestampQueryPool, Sync.FrameBeginQuery);
         }
 
-        // Bind global Bindless Descriptor Set (Set 0) once for both Graphics and Compute
+        // Bind global Bindless Descriptor Set (Set 0) and per-frame AS Descriptor Set (Set 1) once
         vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
         vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+        if (Capabilities.bRayQuery && PerFrameASDescriptorSets[Slot] != VK_NULL_HANDLE)
+        {
+            vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 1, 1, &PerFrameASDescriptorSets[Slot], 0, nullptr);
+            vkCmdBindDescriptorSets(Sync.CommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 1, 1, &PerFrameASDescriptorSets[Slot], 0, nullptr);
+        }
     }
 
     {
@@ -382,9 +399,9 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
                 break;
             }
         });
-        if (!bPacketFlushesAS)
+        if (!bPacketFlushesAS && Job.FallbackASBatchId > 0)
         {
-            FlushPendingASBuilds(Sync.CommandBuffer);
+            FlushPendingASBuilds(Sync.CommandBuffer, Sync, Job.FallbackASBatchId);
         }
         RecordCommandPacket(Sync.CommandBuffer, *Job.Packet, Sync, ImageIndex);
         if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex < GMaxTimestampQueriesPerFrame)
@@ -938,7 +955,8 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
         }
         case ERHICommandType::FlushPendingASBuilds:
         {
-            FlushPendingASBuilds(Cmd);
+            const auto& C = *static_cast<const FRHICmdFlushPendingASBuilds*>(Payload);
+            FlushPendingASBuilds(Cmd, Sync, C.BatchId);
             break;
         }
         case ERHICommandType::ExecuteCustomNative:
@@ -947,9 +965,15 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             if (C.CallbackIndex < Packet.CustomCallbacks.size() && Packet.CustomCallbacks[C.CallbackIndex])
             {
                 Packet.CustomCallbacks[C.CallbackIndex](Cmd);
-                // Rebind global Bindless Descriptor Set (Set 0) after external pipeline/descriptor usage
+                // Rebind global Bindless Descriptor Set (Set 0) and per-frame AS Set (Set 1) after external usage
                 vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
                 vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 0, 1, &BindlessDescriptorSet, 0, nullptr);
+                const uint32 AsSlot = static_cast<uint32>(&Sync - &FrameSyncs[0]);
+                if (Capabilities.bRayQuery && AsSlot < GMaxFramesInFlight && PerFrameASDescriptorSets[AsSlot] != VK_NULL_HANDLE)
+                {
+                    vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 1, 1, &PerFrameASDescriptorSets[AsSlot], 0, nullptr);
+                    vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 1, 1, &PerFrameASDescriptorSets[AsSlot], 0, nullptr);
+                }
             }
             break;
         }

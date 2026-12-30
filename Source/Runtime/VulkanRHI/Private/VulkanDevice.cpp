@@ -833,6 +833,10 @@ bool FVulkanDynamicRHI::CreateFrameSyncObjects()
         BufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
         BufInfo.size = InitialStagingBytes;
         BufInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        if (Capabilities.bRayQuery)
+        {
+            BufInfo.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        }
         BufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         VmaAllocationCreateInfo VmaInfo{};
         VmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -843,8 +847,16 @@ bool FVulkanDynamicRHI::CreateFrameSyncObjects()
             return false;
         }
         Sync.StagingMappedPtr = ResultInfo.pMappedData;
+        if (Capabilities.bRayQuery)
+        {
+            VkBufferDeviceAddressInfo AddrInfo{};
+            AddrInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+            AddrInfo.buffer = Sync.StagingBuffer;
+            Sync.StagingDeviceAddress = vkGetBufferDeviceAddress(Device, &AddrInfo);
+        }
         Sync.StagingCapacity = InitialStagingBytes;
         Sync.StagingHead = 0;
+        Sync.ASScratchHead = 0;
     }
     return true;
 }
@@ -884,6 +896,10 @@ bool FVulkanDynamicRHI::EnsureFrameStagingSpace(FFrameSync& Sync, uint64 NeededB
     BufInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
     BufInfo.size = NewCapacity;
     BufInfo.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    if (Capabilities.bRayQuery)
+    {
+        BufInfo.usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    }
     BufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     VmaAllocationCreateInfo VmaInfo{};
     VmaInfo.usage = VMA_MEMORY_USAGE_AUTO;
@@ -894,11 +910,19 @@ bool FVulkanDynamicRHI::EnsureFrameStagingSpace(FFrameSync& Sync, uint64 NeededB
         Sync.StagingBuffer = VK_NULL_HANDLE;
         Sync.StagingAllocation = VK_NULL_HANDLE;
         Sync.StagingMappedPtr = nullptr;
+        Sync.StagingDeviceAddress = 0;
         Sync.StagingCapacity = 0;
         Sync.StagingHead = 0;
         return false;
     }
     Sync.StagingMappedPtr = ResultInfo.pMappedData;
+    if (Capabilities.bRayQuery)
+    {
+        VkBufferDeviceAddressInfo AddrInfo{};
+        AddrInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        AddrInfo.buffer = Sync.StagingBuffer;
+        Sync.StagingDeviceAddress = vkGetBufferDeviceAddress(Device, &AddrInfo);
+    }
     Sync.StagingCapacity = NewCapacity;
     OutOffset = 0;
     Sync.StagingHead = NeededBytes;
@@ -1037,17 +1061,24 @@ void FVulkanDynamicRHI::Shutdown()
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         auto& Sync = FrameSyncs[i];
+        Sync.ASScratchBuffer.reset();
         if (Sync.StagingBuffer && Allocator) vmaDestroyBuffer(Allocator, Sync.StagingBuffer, Sync.StagingAllocation);
         if (Sync.ImageAvailableSemaphore) vkDestroySemaphore(Device, Sync.ImageAvailableSemaphore, nullptr);
         if (Sync.TimestampQueryPool) vkDestroyQueryPool(Device, Sync.TimestampQueryPool, nullptr);
         if (Sync.CommandPool) vkDestroyCommandPool(Device, Sync.CommandPool, nullptr);
         Sync = {};
+        BoundTLASHandles[i] = VK_NULL_HANDLE;
+        PerFrameASDescriptorSets[i] = VK_NULL_HANDLE;
     }
+    // Flush deferred deletions queued by resetting per-frame ASScratchBuffers before destroying VMA allocator
+    FlushDeferredDeletions(true);
 
     if (UploadCommandPool) vkDestroyCommandPool(Device, UploadCommandPool, nullptr);
     if (TimelineSemaphore) vkDestroySemaphore(Device, TimelineSemaphore, nullptr);
     SavePipelineCache();
     if (SharedPipelineLayout) vkDestroyPipelineLayout(Device, SharedPipelineLayout, nullptr);
+    if (ASDescriptorPool) vkDestroyDescriptorPool(Device, ASDescriptorPool, nullptr);
+    if (ASSetLayout) vkDestroyDescriptorSetLayout(Device, ASSetLayout, nullptr);
     if (BindlessDescriptorPool) vkDestroyDescriptorPool(Device, BindlessDescriptorPool, nullptr);
     if (BindlessSetLayout) vkDestroyDescriptorSetLayout(Device, BindlessSetLayout, nullptr);
 

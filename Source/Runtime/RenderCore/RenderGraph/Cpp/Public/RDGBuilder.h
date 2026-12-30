@@ -180,7 +180,7 @@ struct FRDGCompiledGraphSnapshot
 class FRDGBuilder
 {
 public:
-    explicit FRDGBuilder(FRDGTexturePool* InExternalPool = nullptr, bool bInEnableTimestamps = true);
+    explicit FRDGBuilder(FRDGTexturePool* InExternalPool = nullptr, bool bInEnableTimestamps = true, FRDGBufferPool* InExternalBufferPool = nullptr);
 
     static bool IsWriteAccess(ERHIAccess Access);
     static bool NeedsBarrier(ERHIAccess Before, ERHIAccess After);
@@ -297,7 +297,8 @@ private:
     TArray<FRHITextureRef> AcquiredThisFrame;
     FRDGTexturePool OwnedPool;
     FRDGTexturePool* ActivePool = nullptr;
-    FRDGBufferPool BufferPool;
+    FRDGBufferPool OwnedBufferPool;
+    FRDGBufferPool* ActiveBufferPool = nullptr;
     TArray<uint32> ExecutionOrder;
     bool bEnableTimestamps = true;
     bool bCompiled = false;

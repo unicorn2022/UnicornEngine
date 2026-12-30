@@ -32,7 +32,10 @@ public:
 
     // Optional hardware ray tracing acceleration structures (VK_KHR_acceleration_structure + VK_KHR_ray_query)
     virtual FRHIAccelerationStructureRef BuildBottomLevelAS(const FRHIBLASGeometryDesc& /*Geom*/, FStringView /*DebugName*/) { return nullptr; }
+    virtual bool UpdateBottomLevelAS(const FRHIAccelerationStructureRef& /*ExistingBLAS*/, const FRHIBLASGeometryDesc& /*Geom*/) { return false; }
     virtual FRHIAccelerationStructureRef BuildTopLevelAS(TSpan<const FRHITLASInstanceDesc> /*Instances*/, FStringView /*DebugName*/) { return nullptr; }
+    virtual bool UpdateTopLevelAS(const FRHIAccelerationStructureRef& /*ExistingTLAS*/, TSpan<const FRHITLASInstanceDesc> /*Instances*/) { return false; }
+    virtual uint64 SealPendingASBatch() { return 0; }
     virtual void BindTopLevelAS(const FRHIAccelerationStructureRef& /*TLAS*/, uint32 /*Slot*/ = 0) {}
 
     // Frame execution (dispatches to RHI Thread when enabled)
@@ -47,6 +50,8 @@ public:
     virtual bool TryGetPassGpuTimeMs(FStringView /*PassName*/, float& /*OutMs*/) const { return false; }
     virtual float GetLastFrameGpuTotalMs() const { return 0.0f; }
     virtual uint64 GetRuntimeImmediateSubmitCount() const { return 0; }
+    virtual uint64 GetSteadyStateBufferCreateCount() const { return 0; }
+    virtual uint64 GetSteadyStateASCreateCount() const { return 0; }
     virtual bool GetNativeVulkanHandles(void*& /*OutInstance*/, void*& /*OutPhysicalDevice*/, void*& /*OutDevice*/, void*& /*OutGetInstProcAddr*/, void*& /*OutGetDevProcAddr*/) const { return false; }
 };
 

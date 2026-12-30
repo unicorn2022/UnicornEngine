@@ -147,7 +147,23 @@ FVulkanShader::~FVulkanShader()
 {
     if (Module != VK_NULL_HANDLE && Device != VK_NULL_HANDLE)
     {
-        vkDestroyShaderModule(Device, Module, nullptr);
+        VkDevice Dev = Device;
+        VkShaderModule Mod = Module;
+        if (GDynamicRHI)
+        {
+            auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
+            VkRHI->EnqueueDeferredDeletion([Dev, Mod]() {
+                if (Dev != VK_NULL_HANDLE && Mod != VK_NULL_HANDLE)
+                {
+                    vkDestroyShaderModule(Dev, Mod, nullptr);
+                }
+            });
+        }
+        else
+        {
+            vkDestroyShaderModule(Dev, Mod, nullptr);
+        }
+        Module = VK_NULL_HANDLE;
     }
 }
 
@@ -167,6 +183,7 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress))          Usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureInput))   Usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureStorage)) Usage |= VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureScratch)) Usage |= VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (InitialData)                                                         Usage |= VK_BUFFER_USAGE_TRANSFER_DST_BIT;
 
     const bool bCpuVisible = EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::CpuVisible);
@@ -199,11 +216,16 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
 
     VmaAllocationInfo ResultInfo{};
     check(vmaCreateBuffer(Allocator, &BufInfo, &VmaInfo, &Out->Buffer, &Out->Allocation, &ResultInfo) == VK_SUCCESS);
+    if (CompletedFrames.load(std::memory_order_relaxed) >= 5)
+    {
+        SteadyStateBufferCreateCount.fetch_add(1, std::memory_order_relaxed);
+    }
     Out->MappedPtr = ResultInfo.pMappedData;
 
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::ShaderDeviceAddress) ||
         EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureInput) ||
-        EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureStorage))
+        EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureStorage) ||
+        EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::AccelerationStructureScratch))
     {
         VkBufferDeviceAddressInfo AddrInfo{};
         AddrInfo.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
@@ -218,6 +240,7 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
         if (bCpuVisible && Out->MappedPtr)
         {
             std::memcpy(Out->MappedPtr, InitialData, static_cast<size_t>(Desc.SizeBytes));
+            vmaFlushAllocation(Allocator, Out->Allocation, 0, Desc.SizeBytes);
         }
         else
         {

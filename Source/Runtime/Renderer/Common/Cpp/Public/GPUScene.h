@@ -109,6 +109,17 @@ private:
     FRHIComputePipelineStateRef EmissiveGlobalScanPSO;
     FRHIComputePipelineStateRef EmissiveNormalizePSO;
 
+    struct FSkinnedBLASSlotEntry
+    {
+        FRHIAccelerationStructureRef BLAS;
+        const FRHIBuffer* BoundVertexBuffer = nullptr;
+        uint32 VertexCount = 0;
+        uint32 TriangleCount = 0;
+        bool bOpaque = true;
+    };
+
+    TArray<FSkinnedBLASSlotEntry> SkinnedBLASSlots[GMaxFramesInFlight];
+
     TArray<FGPUSceneInstance> CachedInstances;
     TArray<const FPrimitiveSceneProxy*> InstanceProxies;
     TArray<float> CachedLocalRadii;

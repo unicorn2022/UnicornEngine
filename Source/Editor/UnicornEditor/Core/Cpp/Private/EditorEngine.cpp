@@ -1594,7 +1594,8 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
             {
                 FScopedThreadTimelineSpan RTFrameSpan(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "RenderThread Frame", 0);
                 auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
-                FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
+                const uint32 PoolSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+                FRDGBuilder Builder(&TransientPools[PoolSlot], /*bEnableTimestamps=*/true, &TransientBufferPools[PoolSlot]);
 
                 FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
                 Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
@@ -1660,7 +1661,8 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
         {
             FScopedThreadTimelineSpan RTFrameSpan(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "RenderThread Frame", 0);
             auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
-            FRDGBuilder Builder(&TransientPools[FrameIndex % GMaxFramesInFlight], /*bEnableTimestamps=*/true);
+            const uint32 PoolSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+            FRDGBuilder Builder(&TransientPools[PoolSlot], /*bEnableTimestamps=*/true, &TransientBufferPools[PoolSlot]);
 
             FRDGTextureHandle VPHandle = Builder.RegisterExternalTexture("Editor_ViewportRT", FrameViewportRT, PrevVPAccess);
             Builder.QueueTextureExtraction(VPHandle, ERHIAccess::SRVGraphics);
@@ -1708,10 +1710,14 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
             {
                 UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "命令录制");
                 RHICmdList.BeginFrame(FrameIndex);
-                auto& Pool = TransientPools[FrameIndex % GMaxFramesInFlight];
+                const uint32 PoolSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+                auto& Pool = TransientPools[PoolSlot];
+                auto& BufPool = TransientBufferPools[PoolSlot];
                 Pool.BeginFrame(FrameIndex);
+                BufPool.BeginFrame(FrameIndex);
                 Builder.Execute(RHICmdList);
                 Pool.SweepExpired(120);
+                BufPool.SweepExpired(120);
                 LastCulledPasses = Builder.GetCulledPassCount();
                 LastExecutedPasses = Builder.GetExecutedPassCount();
             }
