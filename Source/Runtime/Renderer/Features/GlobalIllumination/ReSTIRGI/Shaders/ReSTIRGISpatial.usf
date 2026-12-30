@@ -96,6 +96,9 @@ float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)
     if (DistSq < 1e-2) return 0.0;
     float3 Dir = ToS * rsqrt(DistSq);
     float NdotL = max(dot(CurrNorm, Dir), 0.0);
+    // M39-1 (GI-02): Reject samples viewed from the back side of the secondary surface
+    float SampleCos = dot(R.SampleNormal, -Dir);
+    if (NdotL <= 0.0 || SampleCos <= 0.0) return 0.0;
     return Luminance(R.SampleRadiance) * NdotL;
 }
 
@@ -107,8 +110,11 @@ float ComputeJacobianBetween(float3 SamplePos, float3 SampleNormal, float3 SrcPo
     float DstDistSq = max(dot(DstVec, DstVec), 1e-2);
     float3 SrcDir = SrcVec * rsqrt(SrcDistSq);
     float3 DstDir = DstVec * rsqrt(DstDistSq);
-    float CosSrc = max(abs(dot(SampleNormal, SrcDir)), 0.05);
-    float CosDst = max(abs(dot(SampleNormal, DstDir)), 0.05);
+    float RawSrc = dot(SampleNormal, SrcDir);
+    float RawDst = dot(SampleNormal, DstDir);
+    if (RawSrc <= 0.0 || RawDst <= 0.0) return 0.0;
+    float CosSrc = max(RawSrc, 0.05);
+    float CosDst = max(RawDst, 0.05);
     return (CosDst / CosSrc) * (SrcDistSq / DstDistSq);
 }
 
@@ -250,7 +256,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
         float4 NDN = CurrDN.Load(int3(NPx, 0));
         if (NDN.x <= 1e-4) continue;
-        float DepthDiff = abs(NDN.x - DN.x) / max(DN.x, 10.0);
+        // M39-1 (GI-02): Symmetric depth similarity check for Pairwise MIS neighborhood reciprocity
+        float DepthDiff = abs(NDN.x - DN.x) / max(0.5 * (DN.x + NDN.x), 10.0);
         if (DepthDiff > 0.04 || dot(NDN.yzw, CurrNorm) < 0.90) continue;
 
         ValidNPx[ValidK] = NPx;

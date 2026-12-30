@@ -98,6 +98,9 @@ float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)
     if (DistSq < 1e-2) return 0.0;
     float3 Dir = ToS * rsqrt(DistSq);
     float NdotL = max(dot(CurrNorm, Dir), 0.0);
+    // M39-1 (GI-02): Reject samples viewed from the back side of the secondary surface
+    float SampleCos = dot(R.SampleNormal, -Dir);
+    if (NdotL <= 0.0 || SampleCos <= 0.0) return 0.0;
     return Luminance(R.SampleRadiance) * NdotL;
 }
 
@@ -109,8 +112,11 @@ float ComputeJacobian(FReservoir R, float3 CurrPos)
     float CurrDistSq = max(dot(CurrVec, CurrVec), 1e-2);
     float3 PrevDir = PrevVec * rsqrt(PrevDistSq);
     float3 CurrDir = CurrVec * rsqrt(CurrDistSq);
-    float CosPrev = max(abs(dot(R.SampleNormal, PrevDir)), 0.05);
-    float CosCurr = max(abs(dot(R.SampleNormal, CurrDir)), 0.05);
+    float RawPrev = dot(R.SampleNormal, PrevDir);
+    float RawCurr = dot(R.SampleNormal, CurrDir);
+    if (RawPrev <= 0.0 || RawCurr <= 0.0) return 0.0;
+    float CosPrev = max(RawPrev, 0.05);
+    float CosCurr = max(RawCurr, 0.05);
     return (CosCurr / CosPrev) * (PrevDistSq / CurrDistSq);
 }
 
@@ -122,8 +128,11 @@ float ComputeJacobianBetween(float3 SamplePos, float3 SampleNormal, float3 SrcPo
     float DstDistSq = max(dot(DstVec, DstVec), 1e-2);
     float3 SrcDir = SrcVec * rsqrt(SrcDistSq);
     float3 DstDir = DstVec * rsqrt(DstDistSq);
-    float CosSrc = max(abs(dot(SampleNormal, SrcDir)), 0.05);
-    float CosDst = max(abs(dot(SampleNormal, DstDir)), 0.05);
+    float RawSrc = dot(SampleNormal, SrcDir);
+    float RawDst = dot(SampleNormal, DstDir);
+    if (RawSrc <= 0.0 || RawDst <= 0.0) return 0.0;
+    float CosSrc = max(RawSrc, 0.05);
+    float CosDst = max(RawDst, 0.05);
     return (CosDst / CosSrc) * (SrcDistSq / DstDistSq);
 }
 
