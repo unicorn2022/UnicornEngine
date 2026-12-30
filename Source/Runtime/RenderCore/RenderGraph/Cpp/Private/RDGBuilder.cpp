@@ -760,6 +760,7 @@ void FRDGBuilder::Compile()
             uint64 Begin = 0;
             uint64 End = 0;
             int32 Last = 0;
+            ERHIAccess FinalAccess = ERHIAccess::Unknown;
         };
 
         TArray<FTransientItem> Items;
@@ -821,6 +822,18 @@ void FRDGBuilder::Compile()
             TArray<FPlacedItem> Placed;
             uint64 BucketPeak = 0;
             TArray<uint64> Offsets(B.Items.size(), 0);
+            TArray<ERHIAccess> PrevAccesses(B.Items.size(), ERHIAccess::Unknown);
+
+            auto GetTexFinalAccess = [&](uint32 TexIdx) -> ERHIAccess
+            {
+                for (int32 oi = static_cast<int32>(ExecutionOrder.size()) - 1; oi >= 0; --oi)
+                {
+                    const auto& P = Passes[ExecutionOrder[static_cast<size_t>(oi)]];
+                    for (const auto& W : P.Writes) { if (W.Texture.Index == TexIdx) return W.Access; }
+                    for (const auto& R : P.Reads)  { if (R.Texture.Index == TexIdx) return R.Access; }
+                }
+                return ERHIAccess::Unknown;
+            };
 
             for (size_t k = 0; k < B.Items.size(); ++k)
             {
@@ -843,8 +856,18 @@ void FRDGBuilder::Compile()
                     if (!bOverlap) break;
                     Candidate = NextCandidate;
                 }
+                // Record real preceding access from evicted overlapping ranges (avoids ALL_COMMANDS_BIT)
+                ERHIAccess EvictedAccess = ERHIAccess::Unknown;
+                for (const auto& P : Placed)
+                {
+                    if (P.Last < Iv.First && Candidate < P.End && Candidate + Iv.Size > P.Begin && P.FinalAccess != ERHIAccess::Unknown)
+                    {
+                        EvictedAccess = P.FinalAccess;
+                    }
+                }
                 Offsets[k] = Candidate;
-                Placed.push_back({ Candidate, Candidate + Iv.Size, Iv.Last });
+                PrevAccesses[k] = EvictedAccess;
+                Placed.push_back({ Candidate, Candidate + Iv.Size, Iv.Last, GetTexFinalAccess(Iv.TexIdx) });
                 BucketPeak = std::max(BucketPeak, Candidate + Iv.Size);
             }
 
@@ -865,6 +888,7 @@ void FRDGBuilder::Compile()
                             T.PhysicalTexture = AliasedTex;
                             T.bAliased = true;
                             T.bPendingAliasingBarrier = true;
+                            T.AliasPrevAccess = PrevAccesses[k];
                             T.AliasOffsetBytes = Offsets[k];
                             T.CurrentAccess = ERHIAccess::Unknown;
                         }
@@ -1097,7 +1121,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
                         {
                             Batch.TextureBarriers.push_back({
                                 Tex.PhysicalTexture,
-                                bAliasing ? ERHIAccess::Unknown : Prev,
+                                bAliasing ? Tex.AliasPrevAccess : Prev,
                                 U.Access, Key.Mip, 1u, Key.Layer, 1u,
                                 bAliasing
                             });
@@ -1116,7 +1140,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             {
                 Batch.TextureBarriers.push_back({
                     Tex.PhysicalTexture,
-                    Tex.bPendingAliasingBarrier ? ERHIAccess::Unknown : Tex.CurrentAccess,
+                    Tex.bPendingAliasingBarrier ? Tex.AliasPrevAccess : Tex.CurrentAccess,
                     U.Access,
                     0u, UINT32_MAX, 0u, UINT32_MAX,
                     Tex.bPendingAliasingBarrier

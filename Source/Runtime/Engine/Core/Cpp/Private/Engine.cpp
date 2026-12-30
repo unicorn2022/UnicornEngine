@@ -1565,7 +1565,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         else
         {
             auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
-            TargetHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
+            TargetHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::SwapchainAcquire);
             Builder.QueueTextureExtraction(TargetHandle, ERHIAccess::Present);
         }
 

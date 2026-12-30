@@ -549,11 +549,11 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
 
             VkImageMemoryBarrier2 Barrier{};
             Barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            Barrier.srcStageMask = C.bAliasingBarrier ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : Src.Stage;
-            Barrier.srcAccessMask = C.bAliasingBarrier ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : Src.Access;
+            Barrier.srcStageMask = Src.Stage;
+            Barrier.srcAccessMask = Src.Access;
             Barrier.dstStageMask = Dst.Stage;
             Barrier.dstAccessMask = Dst.Access;
-            Barrier.oldLayout = (C.bAliasingBarrier || C.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
+            Barrier.oldLayout = (C.bAliasingBarrier || C.Before == ERHIAccess::Unknown || C.Before == ERHIAccess::SwapchainAcquire) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
             Barrier.newLayout = Dst.Layout;
             Barrier.image = Tex->Image;
             Barrier.subresourceRange = {
@@ -596,11 +596,11 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
 
                 VkImageMemoryBarrier2 B{};
                 B.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                B.srcStageMask = TB.bAliasingBarrier ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT : Src.Stage;
-                B.srcAccessMask = TB.bAliasingBarrier ? (VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT) : Src.Access;
+                B.srcStageMask = Src.Stage;
+                B.srcAccessMask = Src.Access;
                 B.dstStageMask = Dst.Stage;
                 B.dstAccessMask = Dst.Access;
-                B.oldLayout = (TB.bAliasingBarrier || TB.Before == ERHIAccess::Unknown) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
+                B.oldLayout = (TB.bAliasingBarrier || TB.Before == ERHIAccess::Unknown || TB.Before == ERHIAccess::SwapchainAcquire) ? VK_IMAGE_LAYOUT_UNDEFINED : Src.Layout;
                 B.newLayout = Dst.Layout;
                 B.image = Tex->Image;
                 const uint32 LevelCount = (TB.MipLevelCount == UINT32_MAX)
@@ -913,10 +913,28 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             std::memcpy(static_cast<uint8*>(Sync.StagingMappedPtr) + StagingOffset, C + 1, static_cast<size_t>(C->SizeBytes));
             vmaFlushAllocation(Allocator, Sync.StagingAllocation, StagingOffset, C->SizeBytes);
 
+            // M37-1 (RHI-04): Replace ALL_COMMANDS_BIT with exact shader/indirect/transfer stages
+            const VkPipelineStageFlags2 NonAllStages =
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+                VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
+                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
+                VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
+                VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            const VkAccessFlags2 NonAllReadWrite =
+                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
+                VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
+                VK_ACCESS_2_INDEX_READ_BIT |
+                VK_ACCESS_2_TRANSFER_READ_BIT |
+                VK_ACCESS_2_TRANSFER_WRITE_BIT;
+
             VkBufferMemoryBarrier2 PreBarrier{};
             PreBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
-            PreBarrier.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            PreBarrier.srcAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            PreBarrier.srcStageMask = NonAllStages;
+            PreBarrier.srcAccessMask = NonAllReadWrite;
             PreBarrier.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
             PreBarrier.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
             PreBarrier.buffer = Dst->Buffer;
@@ -939,8 +957,8 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             PostBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
             PostBarrier.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
             PostBarrier.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            PostBarrier.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            PostBarrier.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+            PostBarrier.dstStageMask = NonAllStages;
+            PostBarrier.dstAccessMask = NonAllReadWrite;
             PostBarrier.buffer = Dst->Buffer;
             PostBarrier.offset = C->Offset;
             PostBarrier.size = C->SizeBytes;

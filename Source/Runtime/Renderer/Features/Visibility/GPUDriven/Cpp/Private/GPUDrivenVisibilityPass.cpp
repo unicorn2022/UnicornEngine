@@ -864,7 +864,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         {
             auto& Cmd = Ctx.RHICmdList;
             const uint32 InitArgs[4]{ 0u, 1u, 0u, 0u };
-            Cmd.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+            (void)InitArgs;
+            Cmd.FillBuffer(CompactedDrawArgsBuffer, 0, 16, 0u);
+            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::CopyDst);
+            Cmd.FillBuffer(CompactedDrawArgsBuffer, 4, 4, 1u);
 
             FCompactPC CPC{};
             CPC.VisibleCountIdx = DrawCountBuffer->GetBindlessIndex();
@@ -1117,7 +1120,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         {
             auto& Cmd = Ctx.RHICmdList;
             const uint32 InitArgs[4]{ 0u, 1u, 0u, 0u };
-            Cmd.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+            (void)InitArgs;
+            Cmd.FillBuffer(CompactedDrawArgsBuffer, 0, 16, 0u);
+            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::CopyDst);
+            Cmd.FillBuffer(CompactedDrawArgsBuffer, 4, 4, 1u);
 
             FCompactPC CPC{};
             CPC.VisibleCountIdx = DrawCountBuffer->GetBindlessIndex();

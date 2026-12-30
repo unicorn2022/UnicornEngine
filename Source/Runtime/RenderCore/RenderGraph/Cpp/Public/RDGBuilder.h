@@ -273,6 +273,7 @@ private:
         bool bExtract = false;
         bool bAliased = false;
         bool bPendingAliasingBarrier = false;
+        ERHIAccess AliasPrevAccess = ERHIAccess::Unknown;
         uint64 AliasOffsetBytes = 0;
         int32 FirstPass = INT32_MAX;
         int32 LastPass = -1;
@@ -293,6 +294,7 @@ private:
         bool bExtract = false;
         bool bAliased = false;
         bool bPendingAliasingBarrier = false;
+        ERHIAccess AliasPrevAccess = ERHIAccess::Unknown;
         uint64 AliasOffsetBytes = 0;
         int32 FirstPass = INT32_MAX;
         int32 LastPass = -1;

@@ -53,8 +53,9 @@ enum class ERHIAccess : uint32
     UAVCompute      = 1 << 9,
     VertexBuffer    = 1 << 10,
     IndexBuffer     = 1 << 11,
-    IndirectArgs    = 1 << 12,
-    SRVTaskMesh     = 1 << 13
+    IndirectArgs     = 1 << 12,
+    SRVTaskMesh      = 1 << 13,
+    SwapchainAcquire = 1 << 14
 };
 
 inline ERHIAccess operator|(ERHIAccess A, ERHIAccess B)

@@ -67,9 +67,14 @@ namespace VulkanInternal
             return { VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
                      VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
                      VK_IMAGE_LAYOUT_UNDEFINED };
+        case ERHIAccess::SwapchainAcquire:
+            return { VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                     0,
+                     VK_IMAGE_LAYOUT_UNDEFINED };
+        case ERHIAccess::Unknown:
         default:
-            return { VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            return { VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+                     0,
                      VK_IMAGE_LAYOUT_UNDEFINED };
         }
     }
