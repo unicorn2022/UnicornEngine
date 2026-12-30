@@ -851,7 +851,7 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
         Cmd.UpdateBuffer(InstanceBuffer, CachedInstances.data(), CachedInstances.size() * sizeof(FGPUSceneInstance));
     }
 
-    // M30-3: Partial per-instance dynamic material override updates via Staging Ring (no full GPUScene rebuild)
+    // M37-4 (VIS-05): Per-slot incremental dynamic material override updates (preserves GMaxFramesInFlight isolation)
     if (!CachedInstances.empty())
     {
         if (CachedOverrides.size() != CachedInstances.size())
@@ -861,7 +861,12 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
             {
                 OvDef.EffectParams[1] = 1.0f;
             }
+            for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+            {
+                DirtyOverrideIndices[s].clear();
+            }
         }
+        const uint32 ActiveSlot = ActiveTLASSlot % GMaxFramesInFlight;
         for (size_t i = 0; i < CachedInstances.size(); ++i)
         {
             const auto& Proxy = Scene.Primitives[i];
@@ -879,18 +884,32 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
                 std::memcpy(Dst.HitFlashColorAndStrength, NextHit, sizeof(NextHit));
                 std::memcpy(Dst.RimColorAndStrength, NextRim, sizeof(NextRim));
                 std::memcpy(Dst.EffectParams, NextParams, sizeof(NextParams));
+                const uint32 InstIdx = static_cast<uint32>(i);
                 for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
                 {
-                    if (InstanceOverrideBuffers[s])
+                    auto& List = DirtyOverrideIndices[s];
+                    if (std::find(List.begin(), List.end(), InstIdx) == List.end())
                     {
-                        Cmd.UpdateBuffer(
-                            InstanceOverrideBuffers[s],
-                            &Dst,
-                            sizeof(FInstanceMaterialOverrideGPU),
-                            static_cast<uint64>(i * sizeof(FInstanceMaterialOverrideGPU)));
+                        List.push_back(InstIdx);
                     }
                 }
             }
+        }
+        // Only write the current frame's slot buffer — never overwrite in-flight slots
+        if (InstanceOverrideBuffers[ActiveSlot] && !DirtyOverrideIndices[ActiveSlot].empty())
+        {
+            for (uint32 InstIdx : DirtyOverrideIndices[ActiveSlot])
+            {
+                if (InstIdx < CachedOverrides.size())
+                {
+                    Cmd.UpdateBuffer(
+                        InstanceOverrideBuffers[ActiveSlot],
+                        &CachedOverrides[InstIdx],
+                        sizeof(FInstanceMaterialOverrideGPU),
+                        static_cast<uint64>(InstIdx) * sizeof(FInstanceMaterialOverrideGPU));
+                }
+            }
+            DirtyOverrideIndices[ActiveSlot].clear();
         }
     }
     if (OutTLASDirty) *OutTLASDirty = bTLASDirty;
@@ -1156,6 +1175,7 @@ void FGPUScene::Shutdown()
         TLASSlots[s].reset();
         SkinnedRTInstBuffers[s].reset();
         InstanceOverrideBuffers[s].reset();
+        DirtyOverrideIndices[s].clear();
         SlotTLASVersion[s] = 0;
     }
     CachedOverrides.clear();

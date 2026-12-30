@@ -137,6 +137,7 @@ private:
     TArray<FSkinnedBLASSlotEntry> SkinnedBLASSlots[GMaxFramesInFlight];
 
     TArray<FInstanceMaterialOverrideGPU> CachedOverrides;
+    TArray<uint32> DirtyOverrideIndices[GMaxFramesInFlight];
     TArray<FGPUSceneInstance> CachedInstances;
     TArray<const FPrimitiveSceneProxy*> InstanceProxies;
     TArray<float> CachedLocalRadii;
