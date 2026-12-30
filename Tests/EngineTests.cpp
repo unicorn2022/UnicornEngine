@@ -10,6 +10,11 @@
 #include "GameExporter.h"
 #include "WebGPUDynamicRHI.h"
 #include "GPUScene.h"
+#include "InputActionMap.h"
+#include "TacticalOrbitCamera.h"
+#include "PhysicsScene.h"
+#include "UIOverlayPass.h"
+#include "AudioSystem.h"
 #include <cmath>
 #include <filesystem>
 
@@ -433,6 +438,82 @@ int main()
         check(SeqWorld.AnimationSequences.size() == 1);
         check(!SeqWorld.RemoveAnimationSequence(0)); // cannot delete last remaining sequence
         UNICORN_LOG(LogTemp, Display, "[PASS] 多动画序列管理、切换与独立 BGM 联动测试");
+    }
+
+    // M29-1: FInputActionMap & FTacticalOrbitCameraController
+    {
+        FInputActionMap Map;
+        Map.BeginFrame();
+        Map.InjectKeyState('2', true);
+        check(Map.WasActionPressed(EInputAction::FocusTier2));
+        check(Map.IsActionHeld(EInputAction::FocusTier2));
+
+        FTacticalOrbitCameraController CamCtrl;
+        CamCtrl.Reset();
+        FCameraState CamOut;
+        const float SimDt0 = CamCtrl.Update(0.016f, &Map, CamOut);
+        check(SimDt0 > 0.0f && CamCtrl.GetTargetTier() == 1);
+
+        // Hit-Stop freezes simulation dt while camera shake still ticks
+        CamCtrl.TriggerHitStop(0.08f);
+        CamCtrl.TriggerShake(12.0f, 0.25f);
+        Map.BeginFrame();
+        const float FrozenDt = CamCtrl.Update(0.016f, &Map, CamOut);
+        check(FrozenDt == 0.0f && CamCtrl.IsHitStopActive());
+        UNICORN_LOG(LogTemp, Display, "[PASS] M29-1 FInputActionMap 与战术轨道相机(切层/Hit-Stop/震屏)");
+    }
+
+    // M29-2: FGeometricPhysicsScene raycast & sphere overlap
+    {
+        FGeometricPhysicsScene Phys;
+        FPhysicsBodyDesc BoxDesc;
+        BoxDesc.Shape = EPhysicsShapeType::Box;
+        BoxDesc.InitialTransform = FMatrix::Identity();
+        BoxDesc.BoxHalfExtents = FVector(50.0f, 50.0f, 50.0f);
+        BoxDesc.UserTag = 101;
+        const auto HBox = Phys.AddBody(BoxDesc);
+
+        FPhysicsBodyDesc CapDesc;
+        CapDesc.Shape = EPhysicsShapeType::Capsule;
+        CapDesc.InitialTransform = FMatrix::Translation(FVector(250.0f, 0.0f, 90.0f));
+        CapDesc.Radius = 30.0f;
+        CapDesc.HalfHeight = 60.0f;
+        CapDesc.UserTag = 202;
+        const auto HCap = Phys.AddBody(CapDesc);
+
+        FRaycastHit Hit;
+        check(Phys.Raycast(FVector(-300.0f, 0.0f, 0.0f), FVector(1.0f, 0.0f, 0.0f), 1000.0f, Hit));
+        check(Hit.BodyHandle == HBox && Hit.UserTag == 101);
+        check(Phys.Raycast(FVector(250.0f, -300.0f, 90.0f), FVector(0.0f, 1.0f, 0.0f), 1000.0f, Hit));
+        check(Hit.BodyHandle == HCap && Hit.UserTag == 202);
+
+        TArray<FPhysicsBodyHandle> Overlaps;
+        Phys.SphereOverlap(FVector(250.0f, 0.0f, 160.0f), 30.0f, Overlaps);
+        check(Overlaps.size() == 1 && Overlaps[0] == HCap);
+        UNICORN_LOG(LogTemp, Display, "[PASS] M29-2 FGeometricPhysicsScene 射线拾取与球体重叠测试");
+    }
+
+    // M29-3: FUIOverlayPass::ProjectWorldToScreen
+    {
+        FVector2D ScreenPos;
+        const bool bVisible = FUIOverlayPass::ProjectWorldToScreen(
+            FVector(0.0f, 0.0f, 0.0f), FMatrix::Identity(), FIntPoint(1280, 720), ScreenPos);
+        check(bVisible && std::abs(ScreenPos.X - 640.0f) < 1.0f && std::abs(ScreenPos.Y - 360.0f) < 1.0f);
+        UNICORN_LOG(LogTemp, Display, "[PASS] M29-3 UI 3D->2D 投影辅助测试");
+    }
+
+    // M29-4: FAudioSystem headless init + spatial attenuation math
+    {
+        FAudioSystem Audio;
+        check(Audio.Initialize(/*bHeadlessNoDevice=*/true));
+        const auto NearAtt = FAudioSystem::ComputeSpatialAttenuation(
+            FVector(0, 0, 0), FVector(1, 0, 0), FVector(0, 0, 1), FVector(0, 50, 0), 150.0f, 2500.0f);
+        const auto RightAtt = FAudioSystem::ComputeSpatialAttenuation(
+            FVector(0, 0, 0), FVector(1, 0, 0), FVector(0, 0, 1), FVector(0, -1000, 0), 150.0f, 2500.0f);
+        check(NearAtt.Gain == 1.0f);
+        check(RightAtt.Gain > 0.0f && RightAtt.Gain < 1.0f && RightAtt.Pan > 0.5f);
+        Audio.Shutdown();
+        UNICORN_LOG(LogTemp, Display, "[PASS] M29-4 FAudioSystem (miniaudio 无头初始化 + 3D 衰减声像)");
     }
 
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");

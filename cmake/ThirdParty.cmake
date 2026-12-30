@@ -27,6 +27,12 @@ function(unicorn_setup_third_party)
     if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/emsdk-src/emsdk.py")
         set(FETCHCONTENT_SOURCE_DIR_EMSDK "${CMAKE_SOURCE_DIR}/ThirdParty/emsdk-src" CACHE PATH "" FORCE)
     endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/miniaudio-src/miniaudio.h")
+        set(FETCHCONTENT_SOURCE_DIR_MINIAUDIO "${CMAKE_SOURCE_DIR}/ThirdParty/miniaudio-src" CACHE PATH "" FORCE)
+    endif()
+    if(EXISTS "${CMAKE_SOURCE_DIR}/ThirdParty/enet-src/include/enet/enet.h")
+        set(FETCHCONTENT_SOURCE_DIR_ENET "${CMAKE_SOURCE_DIR}/ThirdParty/enet-src" CACHE PATH "" FORCE)
+    endif()
 
     # ------------------------------------------------------------------------
     # 1. meshoptimizer (Vertex cache, overdraw, auto LOD, Meshlet builder)
@@ -263,5 +269,52 @@ function(unicorn_setup_third_party)
         FetchContent_MakeAvailable(android_ndk)
         FetchContent_Declare(gradle_dist URL "https://services.gradle.org/distributions/gradle-8.11.1-bin.zip" DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR "__nonexistent__")
         FetchContent_MakeAvailable(gradle_dist)
+    endif()
+
+    # ------------------------------------------------------------------------
+    # 8. miniaudio (M29-4: single-header cross-platform 3D audio engine)
+    # ------------------------------------------------------------------------
+    FetchContent_Declare(
+        miniaudio
+        GIT_REPOSITORY https://github.com/mackron/miniaudio.git
+        GIT_TAG        877ea4a7c2601c7b0f2a44e83dfac42e6470fea6
+        GIT_SHALLOW    TRUE
+        SOURCE_SUBDIR  "__nonexistent__"
+    )
+    FetchContent_MakeAvailable(miniaudio)
+    if(NOT TARGET Unicorn::miniaudio AND EXISTS "${miniaudio_SOURCE_DIR}/miniaudio.h")
+        add_library(Unicorn_miniaudio INTERFACE)
+        add_library(Unicorn::miniaudio ALIAS Unicorn_miniaudio)
+        target_include_directories(Unicorn_miniaudio INTERFACE "${miniaudio_SOURCE_DIR}")
+    endif()
+
+    # ------------------------------------------------------------------------
+    # 9. ENet (M31-2: lightweight reliable UDP networking)
+    # ------------------------------------------------------------------------
+    FetchContent_Declare(
+        enet
+        GIT_REPOSITORY https://github.com/lsalzman/enet.git
+        GIT_TAG        5aa1b688acc939f315307eb5e59df109638dbcdd
+        GIT_SHALLOW    TRUE
+        SOURCE_SUBDIR  "__nonexistent__"
+    )
+    FetchContent_MakeAvailable(enet)
+    if(NOT TARGET Unicorn::ENet AND EXISTS "${enet_SOURCE_DIR}/include/enet/enet.h")
+        add_library(Unicorn_ENet STATIC
+            "${enet_SOURCE_DIR}/callbacks.c"
+            "${enet_SOURCE_DIR}/compress.c"
+            "${enet_SOURCE_DIR}/host.c"
+            "${enet_SOURCE_DIR}/list.c"
+            "${enet_SOURCE_DIR}/packet.c"
+            "${enet_SOURCE_DIR}/peer.c"
+            "${enet_SOURCE_DIR}/protocol.c"
+            "${enet_SOURCE_DIR}/unix.c"
+            "${enet_SOURCE_DIR}/win32.c"
+        )
+        add_library(Unicorn::ENet ALIAS Unicorn_ENet)
+        target_include_directories(Unicorn_ENet PUBLIC "${enet_SOURCE_DIR}/include")
+        if(WIN32)
+            target_link_libraries(Unicorn_ENet PUBLIC ws2_32 winmm)
+        endif()
     endif()
 endfunction()
