@@ -54,7 +54,11 @@ public:
     uint32 GetActiveTLASSlot() const { return ActiveTLASSlot; }
     uint32 GetActiveSkinnedRTCount() const { return ActiveSkinnedRTCount; }
     FRHIBufferRef GetActiveSkinnedRTBuffer() const { return SkinnedRTInstBuffers[ActiveTLASSlot]; }
-    FRHIBufferRef GetActiveInstanceOverrideBuffer() const { return InstanceOverrideBuffers[ActiveTLASSlot]; }
+    FRHIBufferRef GetActiveInstanceOverrideBuffer() const
+    {
+        const uint32 Slot = ActiveTLASSlot % GMaxFramesInFlight;
+        return InstanceOverrideBuffers[Slot] ? InstanceOverrideBuffers[Slot] : InstanceOverrideBuffers[0];
+    }
 
     uint32 GetInstanceCount() const { return InstanceCount; }
     uint32 GetUniqueModelCount() const { return UniqueModelCount; }

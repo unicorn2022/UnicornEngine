@@ -22,6 +22,7 @@ struct FResolvePC
     uint LinearSamplerIdx;
     uint ViewportWidth;
     uint ViewportHeight;
+    uint OverrideBufferIdx;
 };
 
 [[vk::push_constant]]
@@ -183,13 +184,13 @@ FGBufferOutput MainPS(FVSOutput Input)
     SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
 
     // Tangent-space normal mapping via cotangent frame when NormalTexIdx is bound
+    float3 WorldPos = mul(WorldMat, float4(LocalPos, 1.0)).xyz;
     if (NormalTexIdx != 0xFFFFu)
     {
         float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb * 2.0 - 1.0;
         NMap.xy *= NormalScale;
         float3 LocalPosDx = Pos0 * Bdx.x + Pos1 * Bdx.y + Pos2 * Bdx.z;
         float3 LocalPosDy = Pos0 * Bdy.x + Pos1 * Bdy.y + Pos2 * Bdy.z;
-        float3 WorldPos   = mul(WorldMat, float4(LocalPos, 1.0)).xyz;
         float3 WorldPosDx = mul(WorldMat, float4(LocalPosDx, 1.0)).xyz;
         float3 WorldPosDy = mul(WorldMat, float4(LocalPosDy, 1.0)).xyz;
         float3 dp1 = WorldPosDx - WorldPos;
@@ -218,6 +219,33 @@ FGBufferOutput MainPS(FVSOutput Input)
     if (EmissiveTexIdx != 0xFFFFu)
     {
         Emissive *= BindlessTextures[NonUniformResourceIndex(EmissiveTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb;
+    }
+
+    // M30-3: Per-instance dynamic material override (HitFlash / Fresnel Rim / Faded holo tint)
+    if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
+    {
+        RWByteAddressBuffer OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
+        FInstanceMaterialOverrideGPU Ov = OvBuf.Load<FInstanceMaterialOverrideGPU>(InstanceID * sizeof(FInstanceMaterialOverrideGPU));
+        float HitS = saturate(Ov.HitFlashColorAndStrength[3]);
+        if (HitS > 0.001)
+        {
+            float3 HitCol = float3(Ov.HitFlashColorAndStrength[0], Ov.HitFlashColorAndStrength[1], Ov.HitFlashColorAndStrength[2]);
+            Albedo = lerp(Albedo, HitCol, HitS * 0.65);
+            Emissive += HitCol * (HitS * 2.2);
+        }
+        float RimS = max(Ov.RimColorAndStrength[3], 0.0);
+        if (RimS > 0.001)
+        {
+            float3 RimCol = float3(Ov.RimColorAndStrength[0], Ov.RimColorAndStrength[1], Ov.RimColorAndStrength[2]);
+            float3 ViewDir = normalize(CamU.CameraPos - WorldPos);
+            float Rim = pow(1.0 - saturate(dot(WorldN, ViewDir)), 3.0);
+            Emissive += RimCol * (Rim * RimS);
+        }
+        float Fade = Ov.EffectParams[1];
+        if (Fade < 0.95)
+        {
+            Emissive += float3(0.18, 0.55, 0.85) * ((1.0 - Fade) * 0.25);
+        }
     }
 
     Out.GBufferA = float4(Albedo, Metallic);

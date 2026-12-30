@@ -28,6 +28,7 @@ public:
 
     // Multi-track BGM with smooth cross-fade
     bool PlayBGM(const FString& FilePath, float CrossFadeSec = 1.0f, float TargetVolume = 0.7f);
+    void SetBGMVolume(float Volume);
     void StopBGM(float FadeOutSec = 0.4f);
 
     // Pooled SFX playback (optional 3D world position)

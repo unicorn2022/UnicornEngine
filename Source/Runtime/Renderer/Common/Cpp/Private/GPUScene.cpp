@@ -346,6 +346,26 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
           "GPUScene_Materials" },
         Materials.data());
 
+    // M30-3: Always allocate per-instance material override buffers (even without RT) with OcclusionFade=1.0 default
+    CachedOverrides.assign(std::max<size_t>(1, CachedInstances.size()), FInstanceMaterialOverrideGPU{});
+    for (auto& Ov : CachedOverrides)
+    {
+        Ov.EffectParams[0] = 0.0f; // DissolveAmount
+        Ov.EffectParams[1] = 1.0f; // OcclusionFade (opaque default)
+        Ov.EffectParams[2] = 0.0f; // FogBias
+        Ov.EffectParams[3] = 0.0f;
+    }
+    const uint64 OvBytes = static_cast<uint64>(CachedOverrides.size()) * sizeof(FInstanceMaterialOverrideGPU);
+    for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+    {
+        InstanceOverrideBuffers[s] = RHI.CreateBuffer({
+            OvBytes,
+            sizeof(FInstanceMaterialOverrideGPU),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
+            FString("GPUScene_InstanceOverrides_") + std::to_string(s)
+        }, CachedOverrides.data());
+    }
+
     UniqueModelCount = static_cast<uint32>(ModelCache.size());
     UniqueMeshletCount = static_cast<uint32>(Meshlets.size());
     InstanceCount = static_cast<uint32>(Instances.size());
@@ -404,12 +424,6 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                     sizeof(FSkinnedRTInstanceGPU),
                     EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
                     FString("GPUScene_SkinnedRTInstances_") + std::to_string(s)
-                });
-                InstanceOverrideBuffers[s] = RHI.CreateBuffer({
-                    static_cast<uint64>(std::max<size_t>(1, CachedInstances.size())) * sizeof(FInstanceMaterialOverrideGPU),
-                    sizeof(FInstanceMaterialOverrideGPU),
-                    EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
-                    FString("GPUScene_InstanceOverrides_") + std::to_string(s)
                 });
             }
 
@@ -843,6 +857,10 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
         if (CachedOverrides.size() != CachedInstances.size())
         {
             CachedOverrides.assign(CachedInstances.size(), FInstanceMaterialOverrideGPU{});
+            for (auto& OvDef : CachedOverrides)
+            {
+                OvDef.EffectParams[1] = 1.0f;
+            }
         }
         for (size_t i = 0; i < CachedInstances.size(); ++i)
         {
@@ -850,14 +868,17 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
             if (!Proxy) continue;
             const auto& Ov = Proxy->MaterialOverride;
             auto& Dst = CachedOverrides[i];
-            const float NextHit[4] = { Ov.HitFlashColor.X, Ov.HitFlashColor.Y, Ov.HitFlashColor.Z, Ov.HitFlashStrength };
-            const float NextRim[4] = { Ov.RimEmissiveColor.X, Ov.RimEmissiveColor.Y, Ov.RimEmissiveColor.Z, Ov.RimEmissiveStrength };
+            const float NextHit[4]    = { Ov.HitFlashColor.X, Ov.HitFlashColor.Y, Ov.HitFlashColor.Z, Ov.HitFlashStrength };
+            const float NextRim[4]    = { Ov.RimEmissiveColor.X, Ov.RimEmissiveColor.Y, Ov.RimEmissiveColor.Z, Ov.RimEmissiveStrength };
+            const float NextParams[4] = { Ov.DissolveAmount, Ov.OcclusionFade, Ov.FogBias, 0.0f };
             const bool bOvChanged = (std::memcmp(Dst.HitFlashColorAndStrength, NextHit, sizeof(NextHit)) != 0) ||
-                                    (std::memcmp(Dst.RimColorAndStrength, NextRim, sizeof(NextRim)) != 0);
-            if (bOvChanged || Ov.bDirty)
+                                    (std::memcmp(Dst.RimColorAndStrength, NextRim, sizeof(NextRim)) != 0) ||
+                                    (std::memcmp(Dst.EffectParams, NextParams, sizeof(NextParams)) != 0);
+            if (bOvChanged)
             {
                 std::memcpy(Dst.HitFlashColorAndStrength, NextHit, sizeof(NextHit));
                 std::memcpy(Dst.RimColorAndStrength, NextRim, sizeof(NextRim));
+                std::memcpy(Dst.EffectParams, NextParams, sizeof(NextParams));
                 for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
                 {
                     if (InstanceOverrideBuffers[s])

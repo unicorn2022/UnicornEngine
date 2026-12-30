@@ -164,6 +164,17 @@ bool FAudioSystem::PlayBGM(const FString& FilePath, float CrossFadeSec, float Ta
 #endif
 }
 
+void FAudioSystem::SetBGMVolume(float Volume)
+{
+    BgmTargetVolume = std::clamp(Volume, 0.0f, 2.0f);
+#if defined(UNICORN_HAS_MINIAUDIO) && UNICORN_HAS_MINIAUDIO
+    if (Impl && Impl->bEngineInit && Impl->bBgmLoaded[Impl->ActiveBgmSlot])
+    {
+        ma_sound_set_volume(&Impl->BgmSlots[Impl->ActiveBgmSlot], BgmTargetVolume * BgmCrossFadeBlend);
+    }
+#endif
+}
+
 void FAudioSystem::StopBGM(float FadeOutSec)
 {
     BgmTargetVolume = 0.0f;

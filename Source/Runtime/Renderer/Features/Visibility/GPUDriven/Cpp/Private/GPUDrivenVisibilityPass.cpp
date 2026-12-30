@@ -43,8 +43,9 @@ namespace
         uint32 MeshletInstanceBufferIdx;
         uint32 MaterialBufferIdx;
         uint32 LinearSamplerIdx;
+        uint32 OverrideBufferIdx;
     };
-    static_assert(sizeof(FVisRasterPC) == 84, "FVisRasterPC must be 84 bytes");
+    static_assert(sizeof(FVisRasterPC) == 88, "FVisRasterPC must be 88 bytes");
 
     struct FResolvePC
     {
@@ -59,8 +60,9 @@ namespace
         uint32 LinearSamplerIdx;
         uint32 ViewportWidth;
         uint32 ViewportHeight;
+        uint32 OverrideBufferIdx;
     };
-    static_assert(sizeof(FResolvePC) == 44, "FResolvePC must be 44 bytes");
+    static_assert(sizeof(FResolvePC) == 48, "FResolvePC must be 48 bytes");
 
     struct FMeshVisPC
     {
@@ -75,8 +77,9 @@ namespace
         uint32 LocalTriBufIdx;
         uint32 VisibleListIdx;
         uint32 VisibleCountIdx;
+        uint32 OverrideBufferIdx;
     };
-    static_assert(sizeof(FMeshVisPC) == 104, "FMeshVisPC must be 104 bytes");
+    static_assert(sizeof(FMeshVisPC) == 108, "FMeshVisPC must be 108 bytes");
 
     struct FCompactPC
     {
@@ -94,8 +97,8 @@ namespace
         uint32 CompactedDrawArgsIdx;
         uint32 MaterialBufferIdx;
         uint32 LinearSamplerIdx;
-        uint32 ViewportWidth;
-        uint32 ViewportHeight;
+        uint32 PackViewportWH;
+        uint32 OverrideBufferIdx;
         uint32 MaxCompactedTris;
     };
     static_assert(sizeof(FCompactPC) == 128, "FCompactPC must be 128 bytes");
@@ -731,6 +734,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             MPC.LocalTriBufIdx           = GPUScene.MeshletLocalTrianglesBuffer->GetBindlessIndex();
             MPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
             MPC.VisibleCountIdx          = DrawCountBuffer->GetBindlessIndex();
+            MPC.OverrideBufferIdx        = GPUScene.GetActiveInstanceOverrideBuffer()
+                                           ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                           : 0xFFFFFFFFu;
             Cmd.SetPushConstants(&MPC, sizeof(MPC));
             Cmd.DrawMeshTasksIndirect(MeshTaskArgsBuffer, 0, 1, sizeof(FGPUDrawMeshTasksIndirectCommand));
             Cmd.EndRendering();
@@ -759,8 +765,11 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             CPC.CompactedDrawArgsIdx     = CompactedDrawArgsBuffer->GetBindlessIndex();
             CPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
             CPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
-            CPC.ViewportWidth            = static_cast<uint32>(View.ViewportSize.X);
-            CPC.ViewportHeight           = static_cast<uint32>(View.ViewportSize.Y);
+            CPC.PackViewportWH           = (static_cast<uint32>(View.ViewportSize.X) & 0xFFFFu) |
+                                           ((static_cast<uint32>(View.ViewportSize.Y) & 0xFFFFu) << 16u);
+            CPC.OverrideBufferIdx        = GPUScene.GetActiveInstanceOverrideBuffer()
+                                           ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                           : 0xFFFFFFFFu;
             CPC.MaxCompactedTris         = CompactedTriCapacity;
             Cmd.SetComputePipeline(CompactTrianglesPSO);
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
@@ -905,6 +914,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             MPC.LocalTriBufIdx           = GPUScene.MeshletLocalTrianglesBuffer->GetBindlessIndex();
             MPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
             MPC.VisibleCountIdx          = DrawCountBuffer->GetBindlessIndex();
+            MPC.OverrideBufferIdx        = GPUScene.GetActiveInstanceOverrideBuffer()
+                                           ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                           : 0xFFFFFFFFu;
             Cmd.SetPushConstants(&MPC, sizeof(MPC));
             Cmd.DrawMeshTasksIndirect(MeshTaskArgsBuffer, 0, 1, sizeof(FGPUDrawMeshTasksIndirectCommand));
             Cmd.EndRendering();
@@ -933,8 +945,11 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             CPC.CompactedDrawArgsIdx     = CompactedDrawArgsBuffer->GetBindlessIndex();
             CPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
             CPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
-            CPC.ViewportWidth            = static_cast<uint32>(View.ViewportSize.X);
-            CPC.ViewportHeight           = static_cast<uint32>(View.ViewportSize.Y);
+            CPC.PackViewportWH           = (static_cast<uint32>(View.ViewportSize.X) & 0xFFFFu) |
+                                           ((static_cast<uint32>(View.ViewportSize.Y) & 0xFFFFu) << 16u);
+            CPC.OverrideBufferIdx        = GPUScene.GetActiveInstanceOverrideBuffer()
+                                           ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                           : 0xFFFFFFFFu;
             CPC.MaxCompactedTris         = CompactedTriCapacity;
             Cmd.SetComputePipeline(CompactTrianglesPSO);
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
@@ -1009,6 +1024,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         RPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
         RPC.ViewportWidth            = W;
         RPC.ViewportHeight           = H;
+        RPC.OverrideBufferIdx        = GPUScene.GetActiveInstanceOverrideBuffer()
+                                       ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                       : 0xFFFFFFFFu;
         Cmd.SetPushConstants(&RPC, sizeof(RPC));
 
         Cmd.Draw(3, 1, 0, 0);

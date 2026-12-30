@@ -779,11 +779,12 @@ struct FShadowTaskArgsSlotGPU
     UNICORN_UINT Pad0;
 };
 
-// 32 bytes per-instance dynamic material override (M30-3 / GAP-07)
+// 48 bytes per-instance dynamic material override (M30-3 / GAP-07)
 struct FInstanceMaterialOverrideGPU
 {
     float HitFlashColorAndStrength[4];
     float RimColorAndStrength[4];
+    float EffectParams[4]; // x=DissolveAmount, y=OcclusionFade, z=FogBias, w=0
 };
 
 // 8 bytes per-vertex sparse morph delta range (M30-4 / GAP-09)
@@ -857,7 +858,7 @@ static_assert(sizeof(FForwardDrawMatricesGPU) == 144, "FForwardDrawMatricesGPU m
 static_assert(sizeof(FSkeletalDrawMatricesGPU) == 160, "FSkeletalDrawMatricesGPU must be 160 bytes");
 static_assert(sizeof(FVegetationDrawMatricesGPU) == 144, "FVegetationDrawMatricesGPU must be 144 bytes");
 static_assert(sizeof(FSkinnedOutVertexGPU) == 32, "FSkinnedOutVertexGPU must be 32 bytes");
-static_assert(sizeof(FInstanceMaterialOverrideGPU) == 32, "FInstanceMaterialOverrideGPU must be 32 bytes");
+static_assert(sizeof(FInstanceMaterialOverrideGPU) == 48, "FInstanceMaterialOverrideGPU must be 48 bytes");
 static_assert(sizeof(FMorphRangeGPU) == 8, "FMorphRangeGPU must be 8 bytes");
 static_assert(sizeof(FFloatElemGPU) == 4, "FFloatElemGPU must be 4 bytes");
 static_assert(sizeof(FMorphDeltaGPU) == 32, "FMorphDeltaGPU must be 32 bytes");

@@ -1247,6 +1247,7 @@ TSharedPtr<UWorld> UWorld::CloneForPIE() const
     Copy->Scene.PointLights = Scene.PointLights;
     Copy->Scene.SkyAtmosphere = Scene.SkyAtmosphere;
     Copy->Scene.ParticleEmitters = Scene.ParticleEmitters;
+    Copy->Scene.Ribbons = Scene.Ribbons;
     Copy->Scene.Billboards = Scene.Billboards;
     Copy->Scene.Decals = Scene.Decals;
     Copy->Scene.TranslucentObjects = Scene.TranslucentObjects;

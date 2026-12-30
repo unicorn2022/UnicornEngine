@@ -152,7 +152,8 @@ void FUIOverlayPass::LoadChineseFonts(float DpiScale)
         "弈昕焉钮悬停切层观察剖面引导垂直立体战术欢迎来到领域右键拖动旋转视角"
         "教学木桩对手倾向暗选赢下回合抢占高地头顶光球亮起轰击伤害震屏开启穿透解除"
         "系统渲染管线设置选项顶层模式光栅化独立纯光追可见性延迟光照全局降噪器时域抗锯齿"
-        "关闭曝光强度动态点光源体积云海切换全屏窗口化继续游戏分辨率当前帧耗时实测");
+        "关闭曝光强度动态点光源体积云海切换全屏窗口化继续游戏分辨率当前帧耗时实测"
+        "音音乐效静静音音量背景遮挡淡化上层平台自动开启龙焰审判王权镜碎总主控");
     ImVector<ImWchar> BuiltRanges;
     Builder.BuildRanges(&BuiltRanges);
     FontGlyphRanges.assign(BuiltRanges.Data, BuiltRanges.Data + BuiltRanges.Size);

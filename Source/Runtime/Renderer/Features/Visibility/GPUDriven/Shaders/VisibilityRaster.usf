@@ -15,6 +15,7 @@ struct FVisRasterPC
     uint MeshletInstanceBufferIdx;
     uint MaterialBufferIdx;
     uint LinearSamplerIdx;
+    uint OverrideBufferIdx;
 };
 
 [[vk::push_constant]]
@@ -32,6 +33,7 @@ struct FVSOutput
     [[vk::location(0)]] nointerpolation uint MeshletInstID : MESHLETINSTID;
     [[vk::location(1)]] float2 UV : TEXCOORD0;
     [[vk::location(2)]] nointerpolation uint MaterialIndex : MATERIALINDEX;
+    [[vk::location(3)]] nointerpolation uint InstanceID : INSTANCEID;
 };
 
 FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
@@ -55,11 +57,34 @@ FVSOutput MainVS(FVSInput Input, uint MeshletInstID : SV_InstanceID)
     Out.MeshletInstID = MeshletInstID;
     Out.UV = Input.UV;
     Out.MaterialIndex = MaterialIndex;
+    Out.InstanceID = InstanceID;
     return Out;
+}
+
+float Bayer4x4(uint2 Pix)
+{
+    static const float Thresholds[16] = {
+         0.0 / 16.0,  8.0 / 16.0,  2.0 / 16.0, 10.0 / 16.0,
+        12.0 / 16.0,  4.0 / 16.0, 14.0 / 16.0,  6.0 / 16.0,
+         3.0 / 16.0, 11.0 / 16.0,  1.0 / 16.0,  9.0 / 16.0,
+        15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0
+    };
+    return Thresholds[(Pix.y & 3u) * 4u + (Pix.x & 3u)];
 }
 
 uint MainPS(FVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
+    if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
+    {
+        ByteAddressBuffer OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
+        FInstanceMaterialOverrideGPU Ov = OvBuf.Load<FInstanceMaterialOverrideGPU>(Input.InstanceID * sizeof(FInstanceMaterialOverrideGPU));
+        float EffectiveOpacity = saturate(Ov.EffectParams[1] * (1.0 - Ov.EffectParams[0]));
+        if (EffectiveOpacity < 0.995 && EffectiveOpacity <= Bayer4x4(uint2(Input.Position.xy)))
+        {
+            discard;
+        }
+    }
+
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
     FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(Input.MaterialIndex * sizeof(FGPUMaterialData));
     uint Flags = Mat.Flags;
