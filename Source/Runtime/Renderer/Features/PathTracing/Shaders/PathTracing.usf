@@ -114,36 +114,7 @@ float3 PT_EvalPBR_BSDF_Cos(
 
 float3 PT_EvalSky(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity, bool bIncludeSunDisk)
 {
-    if (SunIntensity <= 1e-4)
-    {
-        return float3(0.0, 0.0, 0.0);
-    }
-    float Up = saturate(RayDir.z);
-    float SunUp = saturate(SunDir.z);
-    float CosTheta = dot(RayDir, SunDir);
-
-    float3 ZenithCol  = lerp(float3(0.06, 0.14, 0.38), float3(0.14, 0.36, 0.85), saturate(SunUp * 2.5));
-    float3 HorizonCol = lerp(float3(0.45, 0.32, 0.25), float3(0.55, 0.72, 0.96), saturate(SunUp * 2.0));
-    float HorizonPow = pow(1.0 - Up, 3.2);
-    float3 Sky = lerp(ZenithCol, HorizonCol, HorizonPow) * max(0.35, SunIntensity * 0.38);
-
-    float G = 0.78;
-    float G2 = G * G;
-    float Mie = (1.0 - G2) / (4.0 * PI * pow(max(1.0 + G2 - 2.0 * G * CosTheta, 1e-4), 1.5));
-    Sky += SunCol * Mie * max(0.0, SunIntensity) * 0.18 * (0.35 + 0.65 * HorizonPow);
-
-    if (bIncludeSunDisk)
-    {
-        float SunDisk = smoothstep(0.99945, 0.99985, CosTheta);
-        Sky += SunCol * SunDisk * max(0.0, SunIntensity) * 18.0;
-    }
-
-    if (RayDir.z < 0.0)
-    {
-        float GroundFade = smoothstep(0.0, 0.25, -RayDir.z);
-        Sky = lerp(HorizonCol * max(0.35, SunIntensity * 0.38), float3(0.08, 0.09, 0.11), GroundFade);
-    }
-    return Sky * saturate(SunIntensity / 1.5);
+    return EvalPhysicalSky(RayDir, SunDir, SunCol, SunIntensity, bIncludeSunDisk);
 }
 
 bool PT_SampleEmissiveTriangle(
@@ -317,11 +288,10 @@ bool PT_TraceShadow(
     float3 Origin,
     float3 Dir,
     float MaxDist,
-    float RayBias,
-    bool bAllowEmissiveEndHit)
+    float RayBias)
 {
-    float TMin = max(0.15, RayBias * 0.5);
-    float TMax = max(MaxDist - max(0.5, RayBias), 0.2);
+    float TMin = max(0.05, RayBias * 0.25);
+    float TMax = MaxDist - max(0.05, MaxDist * 1e-3);
     if (TMax <= TMin) return true;
 
     RayDesc Desc;
@@ -345,27 +315,7 @@ bool PT_TraceShadow(
             }
         }
     }
-    if (Q.CommittedStatus() == COMMITTED_NOTHING)
-    {
-        return true;
-    }
-    if (!bAllowEmissiveEndHit)
-    {
-        return false;
-    }
-    uint InstIdx = Q.CommittedInstanceID();
-    if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
-    {
-        return false;
-    }
-    uint PrimIdx = Q.CommittedPrimitiveIndex();
-    FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
-    uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
-    uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
-    FGPUMaterialData HitMat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
-    float3 HitEm = float3(HitMat.EmissiveColor[0], HitMat.EmissiveColor[1], HitMat.EmissiveColor[2]);
-    float HitT = Q.CommittedRayT();
-    return (PT_Luminance(HitEm) >= 0.08 && (HitT > MaxDist * 0.80 || (MaxDist - HitT) < 40.0));
+    return Q.CommittedStatus() == COMMITTED_NOTHING;
 }
 #endif
 
@@ -412,7 +362,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     bool bEnableSky   = (U.ModeFlags & 4u) != 0u;
     uint RisMCfg      = clamp((U.ModeFlags >> 16u) & 0xFFu, 1u, 64u);
     uint RisM         = (U.EmissiveTriCount <= 4u) ? 1u : RisMCfg;
-    float MisScale    = (RisM > 1u) ? 4.0 : 1.0;
+    bool bHasEmLookup = bEmissiveNEE && (U.EmissiveTriLookupBufIdx != 0xFFFFFFFFu);
     uint SPP = max(U.SamplesPerPixel, 1u);
     uint MaxBounces = bDirectOnly ? 1u : max(U.MaxBounces, 1u);
     float3 SunDir = normalize(U.DirLightDir);
@@ -487,6 +437,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float Roughness = 0.5;
             float3 Emissive = float3(0.0, 0.0, 0.0);
             float TriArea = 0.0;
+            uint HitGlobalTriIdx = 0xFFFFFFFFu;
 
             if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
             {
@@ -497,6 +448,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float W0 = 1.0 - Bary.x - Bary.y;
                 FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
                 uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
+                HitGlobalTriIdx = GlobalTriIdx;
 
                 FTriangleIndicesGPU Tri = RTIdxBuf.Load<FTriangleIndicesGPU>(GlobalTriIdx * sizeof(FTriangleIndicesGPU));
                 FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>((Info.BaseVertex + Tri.I0) * sizeof(FStaticMeshVertexGPU));
@@ -513,7 +465,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float3 WV2 = mul(WMat, float4(V2.Position, 1.0)).xyz;
                 TriArea = 0.5 * length(cross(WV1 - WV0, WV2 - WV0));
 
-                HitN = normalize(mul((float3x3)WMat, LocalN));
+                HitN = TransformLocalNormalToWorld(LocalN, WMat);
                 if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
 
                 uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
@@ -570,16 +522,26 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float3 V = -RayDir;
             float EmLum = PT_Luminance(Emissive);
 
-            // Emissive contribution with MIS against explicit NEE
+            // Emissive contribution with exact bit-identical MIS against explicit NEE
             if (EmLum > 1e-4)
             {
                 float MisW = 1.0;
-                if (bounce > 0u && bEmissiveNEE && TriArea > 1e-3 && EmTotalPower > 1e-5)
+                if (bounce > 0u && bHasEmLookup && HitGlobalTriIdx != 0xFFFFFFFFu)
                 {
-                    float CosLight = max(abs(dot(HitN, V)), 0.05);
-                    float AreaPdf = EmLum / EmTotalPower;
-                    float LightPdf = AreaPdf * max(HitT * HitT, 1e-2) / CosLight;
-                    MisW = PrevBsdfPdf / max(PrevBsdfPdf + MisScale * LightPdf, 1e-6);
+                    RWByteAddressBuffer EmLookupBuf = BindlessBuffers[NonUniformResourceIndex(U.EmissiveTriLookupBufIdx)];
+                    uint EmTriIdx = EmLookupBuf.Load<FUIntElemGPU>(HitGlobalTriIdx * sizeof(FUIntElemGPU)).Value;
+                    if (EmTriIdx != 0xFFFFFFFFu && EmTriIdx < U.EmissiveTriCount)
+                    {
+                        RWByteAddressBuffer EmBufHit = BindlessBuffers[NonUniformResourceIndex(U.EmissiveTriBufIdx)];
+                        FGPUEmissiveTriangle ETri = EmBufHit.Load<FGPUEmissiveTriangle>(EmTriIdx * sizeof(FGPUEmissiveTriangle));
+                        float AreaPdf = ETri.Power / max(ETri.TotalPower * ETri.Area, 1e-20);
+                        if (AreaPdf > 1e-20)
+                        {
+                            float CosLight = max(abs(dot(HitN, V)), 0.05);
+                            float LightPdf = AreaPdf * max(HitT * HitT, 1e-2) / CosLight;
+                            MisW = PrevBsdfPdf / max(PrevBsdfPdf + LightPdf, 1e-6);
+                        }
+                    }
                 }
                 Radiance += Throughput * Emissive * MisW;
             }
@@ -591,7 +553,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 if (NdotL > 1e-4)
                 {
                     if (PT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
-                        HitPos + HitN * RayBias, SunDir, 1e6, RayBias, false))
+                        HitPos + HitN * RayBias, SunDir, 1e6, RayBias))
                     {
                         float DummyS, DummyD;
                         float3 BSDF = PT_EvalPBR_BSDF_Cos(HitN, V, SunDir, BaseColor, Metallic, Roughness, DummyS, DummyD);
@@ -616,7 +578,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                         if (dot(HitN, LDir) > 1e-4)
                         {
                             if (PT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
-                                HitPos + HitN * RayBias, LDir, D, RayBias, false))
+                                HitPos + HitN * RayBias, LDir, D, RayBias))
                             {
                                 float NormD = D / max(L.Radius, 1.0);
                                 float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
@@ -640,6 +602,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float SelDist = 0.0;
                 float SelDistSq = 0.0;
                 float SelCosL = 0.0;
+                float3 SelNorm = float3(0.0, 0.0, 1.0);
                 float3 SelLDir = float3(0.0, 0.0, 1.0);
                 float3 SelEm = float3(0.0, 0.0, 0.0);
                 float3 SelBSDF = float3(0.0, 0.0, 0.0);
@@ -678,6 +641,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                                         SelDist = Dist;
                                         SelDistSq = DistSq;
                                         SelCosL = CosL;
+                                        SelNorm = (dot(CNorm, -LDir) >= 0.0) ? CNorm : -CNorm;
                                         SelLDir = LDir;
                                         SelEm = CEm;
                                         SelBSDF = CandBSDF;
@@ -692,14 +656,19 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
                 if (Wsum > 0.0 && SelPhat > 1e-20)
                 {
+                    float3 ShadowOrigin = HitPos + HitN * RayBias;
+                    float3 ShadowTarget = (HitPos + SelLDir * SelDist) + SelNorm * max(0.05, RayBias * 0.25);
+                    float3 ShadowDelta = ShadowTarget - ShadowOrigin;
+                    float ShadowDist = length(ShadowDelta);
+                    float3 ShadowDir = (ShadowDist > 1e-4) ? (ShadowDelta / ShadowDist) : SelLDir;
                     if (PT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
-                        HitPos + HitN * RayBias, SelLDir, SelDist, RayBias, true))
+                        ShadowOrigin, ShadowDir, ShadowDist, RayBias))
                     {
                         float InvAreaPdf = Wsum / (float(RisM) * SelPhat);
                         float LightPdfBase = SelAreaPdf * max(SelDistSq, 1e-2) / max(SelCosL, 0.05);
                         float SpecProb = clamp(0.5 * Metallic + 0.25 * (1.0 - Roughness), 0.1, 0.9);
                         float BsdfPdf = SpecProb * SelSpecPdf + (1.0 - SpecProb) * SelDiffPdf;
-                        float MisW = (MisScale * LightPdfBase) / max(MisScale * LightPdfBase + BsdfPdf, 1e-6);
+                        float MisW = LightPdfBase / max(LightPdfBase + BsdfPdf, 1e-6);
                         Radiance += Throughput * SelBSDF * SelEm * (SelCosL / max(SelDistSq, 1.0)) * InvAreaPdf * MisW;
                     }
                 }

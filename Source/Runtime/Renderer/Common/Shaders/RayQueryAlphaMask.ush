@@ -171,7 +171,7 @@ bool LoadSkinnedRTHitFull(
     float3 WV2 = mul(WMat, float4(P2, 1.0)).xyz;
     OutTriArea = 0.5 * length(cross(WV1 - WV0, WV2 - WV0));
 
-    float3 WorldN = normalize(mul((float3x3)WMat, LocalN));
+    float3 WorldN = TransformLocalNormalToWorld(LocalN, WMat);
     if (dot(WorldN, RayDir) > 0.0) WorldN = -WorldN;
 
     if (SInfo.TriMatBufIdx != 0xFFFFFFFFu && SInfo.MatBufIdx != 0xFFFFFFFFu)
@@ -186,6 +186,7 @@ bool LoadSkinnedRTHitFull(
         float Roughness = clamp(Mat.Roughness, 0.05, 1.0);
         uint AlbIdx = Mat.PackTexIndices & 0xFFFFu;
         uint MRIdx  = Mat.PackTexIndices >> 16u;
+        OutWorldNormal = WorldN; OutAlbedo = Albedo; OutRoughness = Roughness; OutMetallic = Metallic; return true;
         if (AlbIdx != 0xFFFFu)
         {
             Albedo *= BindlessTextures[NonUniformResourceIndex(AlbIdx)].SampleLevel(RepSamp, HitUV, 0.0).rgb;

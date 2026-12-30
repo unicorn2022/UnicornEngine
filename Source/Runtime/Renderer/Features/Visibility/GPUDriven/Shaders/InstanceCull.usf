@@ -220,7 +220,7 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
         {
             float3 LocalAxis = float3(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2]);
             float3 WorldApex = mul(WorldMat, float4(ML.ConeApex[0], ML.ConeApex[1], ML.ConeApex[2], 1.0)).xyz;
-            float3 WorldAxis = normalize(mul((float3x3)WorldMat, LocalAxis));
+            float3 WorldAxis = TransformLocalNormalToWorld(LocalAxis, WorldMat);
             if (dot(normalize(WorldApex - CameraPos), WorldAxis) >= ML.ConeCutoff)
             {
                 return false;

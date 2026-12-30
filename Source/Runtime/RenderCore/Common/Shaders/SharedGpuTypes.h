@@ -235,7 +235,7 @@ struct FPathTracingUniformGPU
     float CloudDensity;                    // 208..211
     float WindSpeed;                       // 212..215
     float TimeSec;                         // 216..219
-    UNICORN_UINT Pad0;                     // 220..223
+    UNICORN_UINT EmissiveTriLookupBufIdx;  // 220..223 (global RT tri -> EmissiveTriangleBuffer index, or UINT32_MAX)
     FShaderMat4 ViewProjUnjit;             // 224..287
     UNICORN_UINT DecalBufIdx;              // 288..291
     UNICORN_UINT DecalCount;               // 292..295
@@ -402,7 +402,7 @@ struct FReSTIRViewUniformGPU
     UNICORN_UINT TLASSlot;                 // 336..339
     UNICORN_UINT SkinnedRTInstBufIdx;      // 340..343
     UNICORN_UINT SkinnedRTInstCount;       // 344..347
-    UNICORN_UINT RTPad0;                   // 348..351
+    UNICORN_UINT EmissiveTriLookupBufIdx;  // 348..351 (global RT tri -> EmissiveTriangleBuffer index, or UINT32_MAX)
 };
 
 // 64 bytes world-space emissive triangle for explicit NEE / ReSTIR light sampling

@@ -214,9 +214,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         IndirectIrr = SampleHalfResBilateral(SSGITex, DepthTex, GBBTex, NearSamp, LinSamp, DTid.xy, UV, Depth, N, PC.ViewportWidth, PC.ViewportHeight).rgb;
     }
 
-    // Energy-conserving metallic indirect specular GI so high-metal accessories (e.g. gold trims)
-    // reflect local warm GI instead of collapsing to pitch black; dielectrics (Metallic=0) are untouched.
-    float3 SpecIndirect = SpecBRDF * Metallic * IndirectIrr * AO * PC.GIIntensity;
+    // M26-2: Energy-conserving indirect specular compensation for both metals and dielectrics
+    // (weighted by roughness fallback to balance unoccluded analytical IBL removal in ClusteredLighting).
+    float RoughSpecFallbackWeight = lerp(0.35, 1.0, Roughness * Roughness);
+    float3 SpecIndirect = SpecBRDF * lerp(RoughSpecFallbackWeight, 1.0, Metallic) * IndirectIrr * AO * PC.GIIntensity;
     float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity + SpecIndirect;
     OutHDR[DTid.xy] = float4(FinalColor, 1.0);
 }

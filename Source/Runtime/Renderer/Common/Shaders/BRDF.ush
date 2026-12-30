@@ -161,7 +161,7 @@ float3 EvaluateShadingModelIBL(
         return BaseColor;
     }
     return bSuppressDiffuse
-        ? EvaluateHemisphereSpecularIBL(N, V, BaseColor, Metallic, Roughness, AO)
+        ? float3(0.0, 0.0, 0.0)
         : EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);
 }
 

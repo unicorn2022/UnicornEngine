@@ -42,6 +42,57 @@ float3 ReconstructWorldPos(float2 UV, float Depth, float4x4 InvViewProj)
     return World.xyz / max(World.w, 1e-6);
 }
 
+// Exact cofactor/adjugate normal transform (handles non-uniform scale & mirrored reflection without extra matrix storage)
+float3 TransformLocalNormalToWorld(float3 LocalN, float4x4 WorldMat)
+{
+    float3 C0 = float3(WorldMat[0][0], WorldMat[1][0], WorldMat[2][0]);
+    float3 C1 = float3(WorldMat[0][1], WorldMat[1][1], WorldMat[2][1]);
+    float3 C2 = float3(WorldMat[0][2], WorldMat[1][2], WorldMat[2][2]);
+    float3 Cof0 = cross(C1, C2);
+    float3 Cof1 = cross(C2, C0);
+    float3 Cof2 = cross(C0, C1);
+    float Det = dot(C0, Cof0);
+    float Sign = (Det < 0.0) ? -1.0 : 1.0;
+    float3 WorldN = (Cof0 * LocalN.x + Cof1 * LocalN.y + Cof2 * LocalN.z) * Sign;
+    float LenSq = dot(WorldN, WorldN);
+    return (LenSq > 1e-12) ? (WorldN * rsqrt(LenSq)) : float3(0.0, 0.0, 1.0);
+}
+
+// Unified physical sky radiance model shared across PathTracing, ReSTIR GI, and DDGI
+float3 EvalPhysicalSky(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity, bool bIncludeSunDisk)
+{
+    if (SunIntensity <= 1e-4)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float Up = saturate(RayDir.z);
+    float SunUp = saturate(SunDir.z);
+    float CosTheta = dot(RayDir, SunDir);
+
+    float3 ZenithCol  = lerp(float3(0.06, 0.14, 0.38), float3(0.14, 0.36, 0.85), saturate(SunUp * 2.5));
+    float3 HorizonCol = lerp(float3(0.45, 0.32, 0.25), float3(0.55, 0.72, 0.96), saturate(SunUp * 2.0));
+    float HorizonPow = pow(1.0 - Up, 3.2);
+    float3 Sky = lerp(ZenithCol, HorizonCol, HorizonPow) * max(0.35, SunIntensity * 0.38);
+
+    float G = 0.78;
+    float G2 = G * G;
+    float Mie = (1.0 - G2) / (4.0 * PI * pow(max(1.0 + G2 - 2.0 * G * CosTheta, 1e-4), 1.5));
+    Sky += SunCol * Mie * max(0.0, SunIntensity) * 0.18 * (0.35 + 0.65 * HorizonPow);
+
+    if (bIncludeSunDisk)
+    {
+        float SunDisk = smoothstep(0.99945, 0.99985, CosTheta);
+        Sky += SunCol * SunDisk * max(0.0, SunIntensity) * 18.0;
+    }
+
+    if (RayDir.z < 0.0)
+    {
+        float GroundFade = smoothstep(0.0, 0.25, -RayDir.z);
+        Sky = lerp(HorizonCol * max(0.35, SunIntensity * 0.38), float3(0.08, 0.09, 0.11), GroundFade);
+    }
+    return Sky * saturate(SunIntensity / 1.5);
+}
+
 // Fullscreen triangle vertex helper (3 vertices, no VB)
 void GenerateFullscreenTriangle(uint VertexID, out float4 OutPos, out float2 OutUV)
 {

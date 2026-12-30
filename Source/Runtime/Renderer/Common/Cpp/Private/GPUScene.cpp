@@ -516,6 +516,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         constexpr float MinEmissiveLuma = 0.08f;
         TArray<FGPUEmissiveTriangle> EmissiveTris;
         TArray<FGPUEmissiveSourceTriangle> EmissiveSrcTris;
+        TArray<uint32> EmissiveOrigTriIndices;
         TMap<FString, TSharedPtr<UTexture2D>> EmTexCache;
         auto SampleEmissiveTexRGB = [&](const UTexture2D& Tex, float U, float V, float OutRGB[3])
         {
@@ -608,6 +609,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 S.LocalV2 = { V2.Position[0], V2.Position[1], V2.Position[2] };
                 S.Emissive = { EffEmissive[0], EffEmissive[1], EffEmissive[2] };
                 EmissiveSrcTris.push_back(S);
+                EmissiveOrigTriIndices.push_back(TriIdx);
             }
         }
         if (EmissiveTris.size() > MaxEmissiveTriangles)
@@ -621,15 +623,19 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 [&](uint32 A, uint32 B) { return EmissiveTris[A].Power > EmissiveTris[B].Power; });
             TArray<FGPUEmissiveTriangle> TopTris;
             TArray<FGPUEmissiveSourceTriangle> TopSrcs;
+            TArray<uint32> TopOrigIdx;
             TopTris.reserve(MaxEmissiveTriangles);
             TopSrcs.reserve(MaxEmissiveTriangles);
+            TopOrigIdx.reserve(MaxEmissiveTriangles);
             for (uint32 k = 0; k < MaxEmissiveTriangles; ++k)
             {
                 TopTris.push_back(EmissiveTris[Order[k]]);
                 TopSrcs.push_back(EmissiveSrcTris[Order[k]]);
+                TopOrigIdx.push_back(EmissiveOrigTriIndices[Order[k]]);
             }
             EmissiveTris.swap(TopTris);
             EmissiveSrcTris.swap(TopSrcs);
+            EmissiveOrigTriIndices.swap(TopOrigIdx);
         }
         for (const auto& S : EmissiveSrcTris)
         {
@@ -647,6 +653,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         EmissiveTriangleBuffer.reset();
         EmissiveSourceBuffer.reset();
         EmissiveBlockSumsBuffer.reset();
+        RTTriangleEmissiveIndexBuffer.reset();
         EmissiveTriangleCount = 0;
         if (!EmissiveTris.empty() && TotalEmPower > 1e-5f)
         {
@@ -668,10 +675,25 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             const uint64 BlockBytes = 257ull * sizeof(float);
             EmissiveBlockSumsBuffer = RHI.CreateBuffer(
                 { BlockBytes, sizeof(float), EBufferUsageFlags::StorageBuffer, "GPUScene_EmissiveBlockSums" });
+
+            const uint32 TotalRTTriCount = static_cast<uint32>(RTOpaqueIndices.size() / 3u);
+            TArray<uint32> EmLookup(std::max<uint32>(1u, TotalRTTriCount), UINT32_MAX);
+            for (uint32 k = 0; k < static_cast<uint32>(EmissiveOrigTriIndices.size()); ++k)
+            {
+                const uint32 OrigTri = EmissiveOrigTriIndices[k];
+                if (OrigTri < EmLookup.size())
+                {
+                    EmLookup[OrigTri] = k;
+                }
+            }
+            const uint64 LookupBytes = static_cast<uint64>(EmLookup.size() * sizeof(uint32));
+            RTTriangleEmissiveIndexBuffer = RHI.CreateBuffer(
+                { LookupBytes, sizeof(uint32), EBufferUsageFlags::StorageBuffer, "GPUScene_RTTriEmissiveLookup" },
+                EmLookup.data());
             if (EmissiveTriangleBuffer)
             {
                 EmissiveTriangleCount = static_cast<uint32>(EmissiveTris.size());
-                GpuPersistentBytes += EmBytes + SrcBytes + BlockBytes;
+                GpuPersistentBytes += EmBytes + SrcBytes + BlockBytes + LookupBytes;
             }
         }
     }
@@ -1009,6 +1031,7 @@ void FGPUScene::Shutdown()
     TLASVersion = 0;
     ModelBLASList.clear();
     RTInstanceInfoBuffer.reset();
+    RTTriangleEmissiveIndexBuffer.reset();
     RTTriangleMaterialBuffer.reset();
     RTIndexBuffer.reset();
     EmissiveBlockSumsBuffer.reset();

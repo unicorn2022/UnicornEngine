@@ -155,8 +155,7 @@ FGBufferOutput MainPS(FVSOutput Input)
     float3 LocalPos = Pos0 * B.x + Pos1 * B.y + Pos2 * B.z;
     float3 RawLocalN = N0 * B.x + N1 * B.y + N2 * B.z;
     float3 LocalN   = (dot(RawLocalN, RawLocalN) > 1e-12) ? normalize(RawLocalN) : float3(0.0, 0.0, 1.0);
-    float3 RawWorldN = mul((float3x3)WorldMat, LocalN);
-    float3 WorldN   = (dot(RawWorldN, RawWorldN) > 1e-12) ? normalize(RawWorldN) : float3(0.0, 0.0, 1.0);
+    float3 WorldN   = TransformLocalNormalToWorld(LocalN, WorldMat);
 
     // Motion Vector (strictly unjittered)
     float4 CurrClip = mul(ViewProjUnjit,     mul(WorldMat,     float4(LocalPos, 1.0)));

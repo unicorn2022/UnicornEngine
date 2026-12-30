@@ -32,14 +32,7 @@ float3 SphericalFibonacci(uint Idx, uint Total)
 
 float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity)
 {
-    if (SunIntensity <= 1e-4)
-    {
-        return float3(0.0, 0.0, 0.0);
-    }
-    float Up = saturate(RayDir.z);
-    float3 Sky = lerp(float3(0.22, 0.28, 0.38), float3(0.38, 0.52, 0.74), pow(Up, 0.6));
-    float SunGlow = pow(max(dot(RayDir, SunDir), 0.0), 32.0) * 0.35;
-    return (Sky + SunCol * SunGlow) * saturate(SunIntensity / 2.0);
+    return EvalPhysicalSky(RayDir, SunDir, SunCol, SunIntensity, false);
 }
 
 float3 ShadeSurfaceHit(
@@ -202,7 +195,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
                 float2 UV = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
                 float4x4 WMat = LoadInstanceWorldMat(InstBuf, InstIdx);
-                HitN = normalize(mul((float3x3)WMat, LocalN));
+                HitN = TransformLocalNormalToWorld(LocalN, WMat);
                 if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
 
                 uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;

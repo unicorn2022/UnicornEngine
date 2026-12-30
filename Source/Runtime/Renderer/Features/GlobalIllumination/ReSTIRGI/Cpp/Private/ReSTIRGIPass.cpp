@@ -374,7 +374,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         ViewData.SkinnedRTInstBufIdx  = (SkinRTBuf && GPUScene->GetActiveSkinnedRTCount() > 0u) ? SkinRTBuf->GetBindlessIndex() : UINT32_MAX;
         ViewData.SkinnedRTInstCount   = GPUScene ? GPUScene->GetActiveSkinnedRTCount() : 0u;
     }
-    ViewData.RTPad0                   = 0u;
+    ViewData.EmissiveTriLookupBufIdx  = (GPUScene && GPUScene->HasEmissiveTriangles() && GPUScene->RTTriangleEmissiveIndexBuffer) ? GPUScene->RTTriangleEmissiveIndexBuffer->GetBindlessIndex() : UINT32_MAX;
 
     FRDGTextureHandle CurrDNH = Builder.RegisterExternalTexture(
         "ReSTIRGI_CurrDN", DepthNormalHistory[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);

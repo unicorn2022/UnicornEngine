@@ -47,11 +47,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float DirLightInt    = ViewU.DirLightInt;
     float SkyIBLScale    = (DirLightInt > 1e-4) ? saturate(DirLightInt / 2.0) : 0.0;
 
-    // Reversed-Z sky background (Depth == 0.0)
+    // Reversed-Z sky background (Depth == 0.0) aligned with unified EvalPhysicalSky
     if (Depth <= 1e-6)
     {
-        float Grad = saturate(1.0 - UV.y);
-        float3 Sky = lerp(float3(0.07, 0.09, 0.14), float3(0.24, 0.38, 0.62), Grad) * SkyIBLScale;
+        float4x4 SkyInvVP = UnpackMat4(ViewU.InvViewProj);
+        float3 WorldNear = ReconstructWorldPos(UV, 1.0, SkyInvVP);
+        float3 WorldMid  = ReconstructWorldPos(UV, 0.5, SkyInvVP);
+        float3 RayDir    = normalize(WorldMid - WorldNear);
+        float3 Sky = EvalPhysicalSky(RayDir, normalize(ViewU.DirLightDir), ViewU.DirLightColor, DirLightInt, false);
         OutHDR[DTid.xy] = float4(Sky, 1.0);
         return;
     }

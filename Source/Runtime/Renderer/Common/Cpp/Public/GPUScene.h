@@ -74,6 +74,7 @@ public:
     // Hardware RayQuery lookup buffers & acceleration structures
     FRHIBufferRef RTIndexBuffer;
     FRHIBufferRef RTTriangleMaterialBuffer;
+    FRHIBufferRef RTTriangleEmissiveIndexBuffer;
     FRHIBufferRef RTInstanceInfoBuffer;
     FRHIBufferRef EmissiveTriangleBuffer;
     FRHIBufferRef EmissiveSourceBuffer;

@@ -49,7 +49,7 @@ FUnbiasedPathTracerPass::FUnbiasedPathTracerPass()
         { "PathTracingHDR", LOCTEXT("Pin_PTHDR", "路径追踪 HDR"), LOCTEXT("Pin_PTHDR_D", "单帧线性 HDR 辐射度输出"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };
     Desc.PrivateResources = {
-        { "PTUniform[2]", LOCTEXT("Res_PTUBO", "双缓冲路径追踪常量"), EPassResourceKind::Buffer, "224B ×2", 0, sizeof(FPathTracingUniformGPU) * GMaxFramesInFlight, true }
+        { "PTUniform[2]", LOCTEXT("Res_PTUBO", "双缓冲路径追踪常量"), EPassResourceKind::Buffer, "304B ×2", 0, sizeof(FPathTracingUniformGPU) * GMaxFramesInFlight, true }
     };
 }
 
@@ -237,6 +237,7 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     U.GPUSceneRTInstInfoBufIdx = GPUScene.RTInstanceInfoBuffer ? GPUScene.RTInstanceInfoBuffer->GetBindlessIndex() : UINT32_MAX;
     U.EmissiveTriBufIdx        = GPUScene.HasEmissiveTriangles() ? GPUScene.EmissiveTriangleBuffer->GetBindlessIndex() : UINT32_MAX;
     U.EmissiveTriCount         = GPUScene.HasEmissiveTriangles() ? GPUScene.GetEmissiveTriangleCount() : 0u;
+    U.EmissiveTriLookupBufIdx  = (GPUScene.HasEmissiveTriangles() && GPUScene.RTTriangleEmissiveIndexBuffer) ? GPUScene.RTTriangleEmissiveIndexBuffer->GetBindlessIndex() : UINT32_MAX;
     FRHIBufferRef SkinRTBuf    = GPUScene.GetActiveSkinnedRTBuffer();
     U.SkinnedRTInstBufIdx      = (SkinRTBuf && GPUScene.GetActiveSkinnedRTCount() > 0u) ? SkinRTBuf->GetBindlessIndex() : UINT32_MAX;
     U.SkinnedRTInstCount       = GPUScene.GetActiveSkinnedRTCount();
