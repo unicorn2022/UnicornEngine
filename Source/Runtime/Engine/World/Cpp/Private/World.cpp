@@ -715,6 +715,13 @@ void UWorld::DeleteSubtreeRecursive(uint64 NodeId)
         DeleteSubtreeRecursive(ChildId);
     }
     DetachFromParent(*Node);
+    if (Node->PrimitiveIndex >= 0 && Node->PrimitiveIndex < static_cast<int32>(Scene.Primitives.size()))
+    {
+        if (Scene.Primitives[Node->PrimitiveIndex])
+        {
+            Scene.Primitives[Node->PrimitiveIndex]->bVisible = false;
+        }
+    }
     AnimationSequence.RemoveTrack(NodeId);
     AnimationSequence.RemoveSkeletalTrack(NodeId);
     for (auto& Seq : AnimationSequences)

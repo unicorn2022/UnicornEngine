@@ -31,6 +31,8 @@ void RespawnParticle(
     float3 BMax,
     float3 ColorA,
     float3 ColorB,
+    float EmitScale,
+    float SimSpeed,
     bool bRandomAge)
 {
     uint S0 = Idx * 747796405u + Salt * 2891336453u + 1u;
@@ -42,27 +44,54 @@ void RespawnParticle(
     float RCol  = Hash11(S0 + 197u);
     float RSpd  = Hash11(S0 + 251u);
 
-    float3 Pos = lerp(BMin, BMax, float3(RX, RY, RZ));
-    float Life = lerp(4.5, 11.0, RLife);
-    float Age  = bRandomAge ? (Life * Hash11(S0 + 313u)) : 0.0;
-    bool bEmber = (RCol > 0.65);
+    bool bBattleVfx = (EmitScale >= 2.8) || (SimSpeed >= 1.8);
+    float3 Center = (BMin + BMax) * 0.5;
+    float3 HalfExt = (BMax - BMin) * 0.5;
 
-    float Size = bEmber ? lerp(2.2, 4.5, RSize) : lerp(1.6, 3.8, RSize);
-    float3 Vel = float3(
-        lerp(-14.0, 14.0, Hash11(S0 + 401u)),
-        lerp(-14.0, 14.0, Hash11(S0 + 461u)),
-        bEmber ? lerp(24.0, 52.0, RSpd) : lerp(6.0, 18.0, RSpd));
+    float3 Pos;
+    float Life;
+    float Size;
+    float3 Vel;
+    float3 Color;
+    float Alpha;
 
-    float3 Color = bEmber
-        ? ColorA * lerp(0.75, 1.25, Hash11(S0 + 521u))
-        : ColorB * lerp(0.75, 1.15, Hash11(S0 + 601u));
-    float Alpha = bEmber ? 0.95 : 0.45;
+    if (bBattleVfx)
+    {
+        float Ang = RX * 6.2831853;
+        float Rad = sqrt(RY) * 0.92;
+        Pos = Center + float3(cos(Ang) * HalfExt.x * Rad, sin(Ang) * HalfExt.y * Rad, -HalfExt.z * 0.75 + RZ * HalfExt.z * 0.55);
+        Life = lerp(1.1, 2.8, RLife);
+        Size = lerp(10.0, 26.0, RSize);
+        // Tangential vortex swirl + strong upward fire/energy draft
+        float3 Tang = float3(-sin(Ang), cos(Ang), 0.0);
+        Vel = Tang * lerp(65.0, 145.0, RSpd) + float3(0.0, 0.0, lerp(95.0, 220.0, Hash11(S0 + 401u)));
+        float Hot = pow(RCol, 0.7);
+        Color = lerp(ColorB, lerp(ColorA, float3(1.0, 0.96, 0.82), Hot * 0.55), RCol);
+        Alpha = lerp(0.75, 1.0, RCol);
+    }
+    else
+    {
+        Pos = lerp(BMin, BMax, float3(RX, RY, RZ));
+        Life = lerp(4.5, 11.0, RLife);
+        bool bEmber = (RCol > 0.65);
+        Size = bEmber ? lerp(2.2, 4.5, RSize) : lerp(1.6, 3.8, RSize);
+        Vel = float3(
+            lerp(-14.0, 14.0, Hash11(S0 + 401u)),
+            lerp(-14.0, 14.0, Hash11(S0 + 461u)),
+            bEmber ? lerp(24.0, 52.0, RSpd) : lerp(6.0, 18.0, RSpd));
+        Color = bEmber
+            ? ColorA * lerp(0.75, 1.25, Hash11(S0 + 521u))
+            : ColorB * lerp(0.75, 1.15, Hash11(S0 + 601u));
+        Alpha = bEmber ? 0.95 : 0.45;
+    }
+
+    float Age = bRandomAge ? (Life * Hash11(S0 + 313u)) : 0.0;
 
     FParticleGPU NewP;
     NewP.PosAndSize = float4(Pos, Size);
     NewP.VelAndAge  = float4(Vel, Age);
     NewP.ColAndA    = float4(Color, Alpha);
-    NewP.LifeSeed   = float4(Life, float(Idx) * 1.37, Hash11(S0 + 701u) * 6.28318, bEmber ? 1.0 : 0.0);
+    NewP.LifeSeed   = float4(Life, float(Idx) * 1.37, Hash11(S0 + 701u) * 6.28318, bBattleVfx ? 2.0 : ((RCol > 0.65) ? 1.0 : 0.0));
     Buf.Store<FParticleGPU>(ParticleIdx * sizeof(FParticleGPU), NewP);
 }
 
@@ -86,6 +115,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     FParticleEmitterGPU Em = Emitters.Load<FParticleEmitterGPU>(EmIdx * sizeof(FParticleEmitterGPU));
     float3 BMin    = Em.BMin.xyz;
     float3 BMax    = Em.BMax.xyz;
+    float  EmScale = Em.BMin.w;
     float4 ColASpd = Em.ColASpd;
     float4 ColBFad = Em.ColBFad;
     float SimSpeed = clamp(ColASpd.w, 0.0, 5.0);
@@ -94,7 +124,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     if (ViewU.Params[2] != 0u)
     {
-        RespawnParticle(Particles, Idx, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, true);
+        RespawnParticle(Particles, Idx, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SimSpeed, true);
         return;
     }
 
@@ -107,20 +137,33 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float Age = VelAndAge.w + Dt;
     float Life = max(LifeSeed.x, 0.5);
 
-    if (Age >= Life || PosAndSize.z > BMax.z + 120.0)
+    if (Age >= Life || PosAndSize.z > BMax.z + 180.0)
     {
         uint Salt = uint(TimeSec * 60.0) + 17u;
-        RespawnParticle(Particles, Idx, Idx, Salt, BMin, BMax, ColASpd.rgb, ColBFad.rgb, false);
+        RespawnParticle(Particles, Idx, Idx, Salt, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SimSpeed, false);
         return;
     }
 
     float Phase = LifeSeed.z + TimeSec * 1.1;
-    float3 Turb = float3(
-        sin(Phase + PosAndSize.y * 0.015),
-        cos(Phase * 0.87 + PosAndSize.x * 0.015),
-        sin(Phase * 0.65) * 0.35) * 16.0;
-
-    PosAndSize.xyz += (VelAndAge.xyz + Turb) * Dt;
+    if (LifeSeed.w > 1.5)
+    {
+        // Vortex swirl force pulling battle flames/sparks gently inward as they rise
+        float3 Center = (BMin + BMax) * 0.5;
+        float2 RelXY = PosAndSize.xy - Center.xy;
+        float DistXY = max(length(RelXY), 12.0);
+        float2 DirOut = RelXY / DistXY;
+        float2 Tang = float2(-DirOut.y, DirOut.x);
+        float3 Swirl = float3(Tang * 45.0 - DirOut * 18.0, 22.0 + sin(Phase * 2.5) * 18.0);
+        PosAndSize.xyz += (VelAndAge.xyz * 0.72 + Swirl) * Dt;
+    }
+    else
+    {
+        float3 Turb = float3(
+            sin(Phase + PosAndSize.y * 0.015),
+            cos(Phase * 0.87 + PosAndSize.x * 0.015),
+            sin(Phase * 0.65) * 0.35) * 16.0;
+        PosAndSize.xyz += (VelAndAge.xyz + Turb) * Dt;
+    }
     VelAndAge.w = Age;
 
     P.PosAndSize = PosAndSize;

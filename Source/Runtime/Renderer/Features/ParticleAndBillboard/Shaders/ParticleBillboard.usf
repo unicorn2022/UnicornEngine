@@ -92,6 +92,8 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
 
     float SoftFade = saturate((SceneLinearDepth - Input.LinearDepth) / max(SoftFadeCm, 1.0));
     float Glow = exp(-DistSq * 4.5) * (1.0 - DistSq);
-    float3 FinalRGB = Input.Color * (Input.Alpha * Glow * SoftFade);
+    float Core = exp(-DistSq * 14.0) * 0.65;
+    float3 HotTint = lerp(Input.Color, Input.Color * 1.35 + float3(0.35, 0.25, 0.10), Core);
+    float3 FinalRGB = HotTint * (Input.Alpha * (Glow + Core * 0.45) * SoftFade);
     return float4(FinalRGB, 1.0);
 }
