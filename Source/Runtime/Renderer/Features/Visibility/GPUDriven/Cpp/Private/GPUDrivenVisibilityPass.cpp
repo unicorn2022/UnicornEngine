@@ -600,16 +600,73 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     };
 
     // ------------------------------------------------------------------------
-    // Pass 1: Phase 1 Instance Culling (Frustum + Prev Hi-Z) + VisBuffer Raster
+    // M36-1 (RDG-01): Register all GPU-Driven buffers into RDG for automatic
+    // RAW/WAR/WAW barrier tracking (including SRVTaskMesh stage masks).
+    // ------------------------------------------------------------------------
     const uint32 ReadbackSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveReadbackBuf = CullReadbackBuffers[ReadbackSlot];
 
+    const bool bMeshNow = bUseMeshShaderPath && VisMeshPSO && BuildMeshTaskArgsPSO &&
+                          GPUScene.MeshletUniqueVerticesBuffer && GPUScene.MeshletLocalTrianglesBuffer;
+
+    FRDGBufferHandle DrawArgsH      = Builder.RegisterExternalBuffer("GPUDriven_DrawArgs", DrawArgsBuffer, ERHIAccess::IndirectArgs);
+    FRDGBufferHandle DrawCountH     = Builder.RegisterExternalBuffer("GPUDriven_DrawCount", DrawCountBuffer, ERHIAccess::IndirectArgs);
+    FRDGBufferHandle CullFlagsH     = Builder.RegisterExternalBuffer("GPUDriven_CullFlags", CullFlagsBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle CullPrefixH    = Builder.RegisterExternalBuffer("GPUDriven_CullLocalPrefix", CullLocalPrefixBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle CullBlockSumsH = Builder.RegisterExternalBuffer("GPUDriven_CullBlockSums", CullBlockSumsBuffer, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(DrawArgsH, ERHIAccess::IndirectArgs);
+    Builder.QueueBufferExtraction(DrawCountH, ERHIAccess::IndirectArgs);
+    Builder.QueueBufferExtraction(CullFlagsH, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(CullPrefixH, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(CullBlockSumsH, ERHIAccess::UAVCompute);
+
+    FRDGBufferHandle MeshTaskArgsH;
+    FRDGBufferHandle CompactIdxH;
+    FRDGBufferHandle CompactMetaH;
+    FRDGBufferHandle CompactArgsH;
+    if (bMeshNow)
+    {
+        MeshTaskArgsH = Builder.RegisterExternalBuffer("GPUDriven_MeshTaskArgs", MeshTaskArgsBuffer, ERHIAccess::IndirectArgs);
+        Builder.QueueBufferExtraction(MeshTaskArgsH, ERHIAccess::IndirectArgs);
+    }
+    else
+    {
+        CompactIdxH  = Builder.RegisterExternalBuffer("GPUDriven_CompactedIndices", CompactedIndexBuffer, ERHIAccess::SRVGraphics);
+        CompactMetaH = Builder.RegisterExternalBuffer("GPUDriven_CompactedTriMeta", CompactedMetaBuffer, ERHIAccess::SRVGraphics);
+        CompactArgsH = Builder.RegisterExternalBuffer("GPUDriven_CompactedDrawArgs", CompactedDrawArgsBuffer, ERHIAccess::IndirectArgs);
+        Builder.QueueBufferExtraction(CompactIdxH, ERHIAccess::SRVGraphics);
+        Builder.QueueBufferExtraction(CompactMetaH, ERHIAccess::SRVGraphics);
+        Builder.QueueBufferExtraction(CompactArgsH, ERHIAccess::IndirectArgs);
+    }
+
+    TArray<FRDGBufferUsage> CullBufReads;
+    if (GPUScene.GetInstanceBufferRDG().IsValid())
+    {
+        CullBufReads.push_back({ GPUScene.GetInstanceBufferRDG(), ERHIAccess::SRVCompute });
+    }
+    TArray<FRDGBufferUsage> RasterBufReads;
+    if (GPUScene.GetInstanceBufferRDG().IsValid())
+    {
+        RasterBufReads.push_back({ GPUScene.GetInstanceBufferRDG(), bMeshNow ? ERHIAccess::SRVTaskMesh : ERHIAccess::SRVGraphics });
+    }
+    if (GPUScene.GetInstanceOverrideBufferRDG().IsValid())
+    {
+        RasterBufReads.push_back({ GPUScene.GetInstanceOverrideBufferRDG(), bMeshNow ? ERHIAccess::SRVTaskMesh : ERHIAccess::SRVGraphics });
+    }
+
     // ------------------------------------------------------------------------
-    // Pass 1: Phase 1 Frustum + Previous-Frame Hi-Z Culling & Raster
+    // Pass 1a: Phase 1 Frustum + Previous-Frame Hi-Z Culling
     // ------------------------------------------------------------------------
-    Builder.AddPass("GPUDriven_Phase1_CullAndRaster", {},
-        { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
-        [this, VisBuffer, Out, &GPUScene, SceneForSync, ActiveCamBuf, ActiveReadbackBuf, ReadbackSlot, CamData, View, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+    Builder.AddPass("GPUDriven_Phase1_Cull", {}, {},
+        CullBufReads,
+        {
+            { DrawArgsH,      ERHIAccess::UAVCompute },
+            { DrawCountH,     ERHIAccess::UAVCompute },
+            { CullFlagsH,     ERHIAccess::UAVCompute },
+            { CullPrefixH,    ERHIAccess::UAVCompute },
+            { CullBlockSumsH, ERHIAccess::UAVCompute }
+        },
+        [this, &GPUScene, ActiveCamBuf, ActiveReadbackBuf, ReadbackSlot, CamData, PrevHiZTex, bUsePrevHiZ, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
@@ -633,15 +690,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         }
 
         // Upload camera matrices strictly on RHIThread after semaphore wait
-        // (Instance transforms, TLAS, and dynamic emissive CDF are synced by FGPUScene::AddDynamicSyncToRDG)
         Cmd.UpdateBuffer(ActiveCamBuf, &CamData, sizeof(CamData));
-
-        // Clear DrawCount and prepare deterministic stream compaction buffers
-        Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(CullFlagsBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(CullLocalPrefixBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(CullBlockSumsBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
 
         FCullPushConstants CullPC{};
         CullPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
@@ -683,33 +732,49 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.SetComputePipeline(CullScatterPSO);
         Cmd.SetPushConstants(&CullPC, sizeof(CullPC));
         Cmd.Dispatch(DispatchGroups, 1u, 1u);
+    });
 
-        Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-        if (ActiveReadbackBuf)
+    if (ActiveReadbackBuf)
+    {
+        Builder.AddPass("GPUDriven_Phase1_Readback", {}, {},
+            { { DrawCountH, ERHIAccess::CopySrc } },
+            {},
+            [this, ActiveReadbackBuf](FRDGPassExecuteContext& Ctx)
         {
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::CopySrc);
-            Cmd.CopyBuffer(DrawCountBuffer, 0, ActiveReadbackBuf, 0, 4);
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::CopySrc, ERHIAccess::SRVCompute);
-        }
-        else
-        {
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
-        }
+            Ctx.RHICmdList.CopyBuffer(DrawCountBuffer, 0, ActiveReadbackBuf, 0, 4);
+        }, /*bNeverCull=*/true);
+    }
 
-        const bool bMeshNow = bUseMeshShaderPath && VisMeshPSO && BuildMeshTaskArgsPSO &&
-                              GPUScene.MeshletUniqueVerticesBuffer && GPUScene.MeshletLocalTrianglesBuffer;
-        if (bMeshNow)
+    if (bMeshNow)
+    {
+        // Pass 1b: Build VkDrawMeshTasksIndirectCommandEXT
+        Builder.AddPass("GPUDriven_Phase1_BuildMeshArgs", {}, {},
+            { { DrawCountH, ERHIAccess::SRVCompute } },
+            { { MeshTaskArgsH, ERHIAccess::UAVCompute } },
+            [this](FRDGPassExecuteContext& Ctx)
         {
-            Cmd.TransitionBuffer(MeshTaskArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+            auto& Cmd = Ctx.RHICmdList;
             FCompactPC CPC{};
             CPC.VisibleCountIdx = DrawCountBuffer->GetBindlessIndex();
             CPC.MeshTaskArgsIdx = MeshTaskArgsBuffer->GetBindlessIndex();
             Cmd.SetComputePipeline(BuildMeshTaskArgsPSO);
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
             Cmd.Dispatch(1u, 1u, 1u);
-            Cmd.TransitionBuffer(MeshTaskArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-            Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::SRVCompute);
+        });
 
+        // Pass 1c: Phase 1 Task+Mesh VisBuffer Raster (RDG SRVTaskMesh + IndirectArgs barriers)
+        TArray<FRDGBufferUsage> MeshReads = RasterBufReads;
+        MeshReads.push_back({ DrawArgsH, ERHIAccess::SRVTaskMesh });
+        MeshReads.push_back({ DrawCountH, ERHIAccess::SRVTaskMesh });
+        MeshReads.push_back({ MeshTaskArgsH, ERHIAccess::IndirectArgs });
+
+        Builder.AddPass("GPUDriven_Phase1_Raster", {},
+            { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
+            MeshReads,
+            {},
+            [this, VisBuffer, Out, &GPUScene, View](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
             FRHIRenderingInfo Info;
             Info.RenderArea = View.ViewportSize;
             Info.ColorAttachments = {
@@ -740,17 +805,35 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.SetPushConstants(&MPC, sizeof(MPC));
             Cmd.DrawMeshTasksIndirect(MeshTaskArgsBuffer, 0, 1, sizeof(FGPUDrawMeshTasksIndirectCommand));
             Cmd.EndRendering();
-        }
-        else
+        });
+    }
+    else
+    {
+        // Pass 1b: Reset compacted draw args
+        Builder.AddPass("GPUDriven_Phase1_ResetCompactArgs", {}, {},
+            {},
+            { { CompactArgsH, ERHIAccess::CopyDst } },
+            [this](FRDGPassExecuteContext& Ctx)
         {
             const uint32 InitArgs[4]{ 0u, 1u, 0u, 0u };
-            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::CopyDst);
-            Cmd.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
-            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
-            Cmd.TransitionBuffer(CompactedIndexBuffer, ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
-            Cmd.TransitionBuffer(CompactedMetaBuffer, ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
-            Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::SRVCompute);
+            Ctx.RHICmdList.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+        });
 
+        // Pass 1c: Compute triangle compaction
+        TArray<FRDGBufferUsage> CompactReads = CullBufReads;
+        CompactReads.push_back({ DrawArgsH, ERHIAccess::SRVCompute });
+        CompactReads.push_back({ DrawCountH, ERHIAccess::SRVCompute });
+
+        Builder.AddPass("GPUDriven_Phase1_Compact", {}, {},
+            CompactReads,
+            {
+                { CompactIdxH,  ERHIAccess::UAVCompute },
+                { CompactMetaH, ERHIAccess::UAVCompute },
+                { CompactArgsH, ERHIAccess::UAVCompute }
+            },
+            [this, &GPUScene, View, InstCount](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
             FCompactPC CPC{};
             std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
             CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
@@ -774,10 +857,41 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.SetComputePipeline(CompactTrianglesPSO);
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
             Cmd.Dispatch(InstCount, 1u, 1u);
+        });
 
-            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-            Cmd.TransitionBuffer(CompactedIndexBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
-            Cmd.TransitionBuffer(CompactedMetaBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+        // Pass 1d: Indirect raster of compacted triangles
+        TArray<FRDGBufferUsage> CompactRasterReads = RasterBufReads;
+        CompactRasterReads.push_back({ CompactIdxH,  ERHIAccess::SRVGraphics });
+        CompactRasterReads.push_back({ CompactMetaH, ERHIAccess::SRVGraphics });
+        CompactRasterReads.push_back({ CompactArgsH, ERHIAccess::IndirectArgs });
+
+        Builder.AddPass("GPUDriven_Phase1_Raster", {},
+            { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
+            CompactRasterReads,
+            {},
+            [this, VisBuffer, Out, &GPUScene, View](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            FCompactPC CPC{};
+            std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
+            CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+            CPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+            CPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            CPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            CPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
+            CPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
+            CPC.VisibleCountIdx          = DrawCountBuffer->GetBindlessIndex();
+            CPC.CompactedIndexBufIdx     = CompactedIndexBuffer->GetBindlessIndex();
+            CPC.CompactedMetaBufIdx      = CompactedMetaBuffer->GetBindlessIndex();
+            CPC.CompactedDrawArgsIdx     = CompactedDrawArgsBuffer->GetBindlessIndex();
+            CPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+            CPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
+            CPC.PackViewportWH           = (static_cast<uint32>(View.ViewportSize.X) & 0xFFFFu) |
+                                           ((static_cast<uint32>(View.ViewportSize.Y) & 0xFFFFu) << 16u);
+            CPC.OverrideBufferIdx        = GPUScene.GetActiveInstanceOverrideBuffer()
+                                           ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                           : 0xFFFFFFFFu;
+            CPC.MaxCompactedTris         = CompactedTriCapacity;
 
             FRHIRenderingInfo Info;
             Info.RenderArea = View.ViewportSize;
@@ -793,8 +907,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
             Cmd.DrawIndirect(CompactedDrawArgsBuffer, 0, 1, 16);
             Cmd.EndRendering();
-        }
-    });
+        });
+    }
 
     // ------------------------------------------------------------------------
     // Pass 2: Build Phase 1 Hi-Z Pyramid
@@ -808,20 +922,22 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     });
 
     // ------------------------------------------------------------------------
-    // Pass 3: Phase 2 Disocclusion Culling (using fresh Hi-Z) + Append Raster
+    // Pass 3a: Phase 2 Disocclusion Culling (using fresh Hi-Z)
     // ------------------------------------------------------------------------
-    Builder.AddPass("GPUDriven_Phase2_Disocclusion",
+    Builder.AddPass("GPUDriven_Phase2_Cull",
         { { CurrHiZHandle, ERHIAccess::SRVCompute } },
-        { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
-        [this, VisBuffer, Out, CurrHiZHandle, &GPUScene, ActiveCamBuf, ActiveReadbackBuf, View, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+        {},
+        CullBufReads,
+        {
+            { DrawArgsH,      ERHIAccess::UAVCompute },
+            { DrawCountH,     ERHIAccess::UAVCompute },
+            { CullFlagsH,     ERHIAccess::UAVCompute },
+            { CullPrefixH,    ERHIAccess::UAVCompute },
+            { CullBlockSumsH, ERHIAccess::UAVCompute }
+        },
+        [this, CurrHiZHandle, &GPUScene, ActiveCamBuf, InstCount, DispatchGroups, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
-
-        Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(CullFlagsBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(CullLocalPrefixBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
-        Cmd.TransitionBuffer(CullBlockSumsBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
 
         FCullPushConstants CullPC{};
         CullPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
@@ -863,33 +979,47 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.SetComputePipeline(CullScatterPSO);
         Cmd.SetPushConstants(&CullPC, sizeof(CullPC));
         Cmd.Dispatch(DispatchGroups, 1u, 1u);
+    });
 
-        Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-        if (ActiveReadbackBuf)
+    if (ActiveReadbackBuf)
+    {
+        Builder.AddPass("GPUDriven_Phase2_Readback", {}, {},
+            { { DrawCountH, ERHIAccess::CopySrc } },
+            {},
+            [this, ActiveReadbackBuf](FRDGPassExecuteContext& Ctx)
         {
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::CopySrc);
-            Cmd.CopyBuffer(DrawCountBuffer, 0, ActiveReadbackBuf, 4, 4);
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::CopySrc, ERHIAccess::SRVCompute);
-        }
-        else
-        {
-            Cmd.TransitionBuffer(DrawCountBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
-        }
+            Ctx.RHICmdList.CopyBuffer(DrawCountBuffer, 0, ActiveReadbackBuf, 4, 4);
+        }, /*bNeverCull=*/true);
+    }
 
-        const bool bMeshNow = bUseMeshShaderPath && VisMeshPSO && BuildMeshTaskArgsPSO &&
-                              GPUScene.MeshletUniqueVerticesBuffer && GPUScene.MeshletLocalTrianglesBuffer;
-        if (bMeshNow)
+    if (bMeshNow)
+    {
+        Builder.AddPass("GPUDriven_Phase2_BuildMeshArgs", {}, {},
+            { { DrawCountH, ERHIAccess::SRVCompute } },
+            { { MeshTaskArgsH, ERHIAccess::UAVCompute } },
+            [this](FRDGPassExecuteContext& Ctx)
         {
-            Cmd.TransitionBuffer(MeshTaskArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+            auto& Cmd = Ctx.RHICmdList;
             FCompactPC CPC{};
             CPC.VisibleCountIdx = DrawCountBuffer->GetBindlessIndex();
             CPC.MeshTaskArgsIdx = MeshTaskArgsBuffer->GetBindlessIndex();
             Cmd.SetComputePipeline(BuildMeshTaskArgsPSO);
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
             Cmd.Dispatch(1u, 1u, 1u);
-            Cmd.TransitionBuffer(MeshTaskArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-            Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::SRVCompute);
+        });
 
+        TArray<FRDGBufferUsage> MeshReads = RasterBufReads;
+        MeshReads.push_back({ DrawArgsH, ERHIAccess::SRVTaskMesh });
+        MeshReads.push_back({ DrawCountH, ERHIAccess::SRVTaskMesh });
+        MeshReads.push_back({ MeshTaskArgsH, ERHIAccess::IndirectArgs });
+
+        Builder.AddPass("GPUDriven_Phase2_Disocclusion", {},
+            { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
+            MeshReads,
+            {},
+            [this, VisBuffer, Out, &GPUScene, View](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
             FRHIRenderingInfo Info;
             Info.RenderArea = View.ViewportSize;
             Info.ColorAttachments = {
@@ -920,17 +1050,33 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.SetPushConstants(&MPC, sizeof(MPC));
             Cmd.DrawMeshTasksIndirect(MeshTaskArgsBuffer, 0, 1, sizeof(FGPUDrawMeshTasksIndirectCommand));
             Cmd.EndRendering();
-        }
-        else
+        });
+    }
+    else
+    {
+        Builder.AddPass("GPUDriven_Phase2_ResetCompactArgs", {}, {},
+            {},
+            { { CompactArgsH, ERHIAccess::CopyDst } },
+            [this](FRDGPassExecuteContext& Ctx)
         {
             const uint32 InitArgs[4]{ 0u, 1u, 0u, 0u };
-            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::CopyDst);
-            Cmd.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
-            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
-            Cmd.TransitionBuffer(CompactedIndexBuffer, ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
-            Cmd.TransitionBuffer(CompactedMetaBuffer, ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
-            Cmd.TransitionBuffer(DrawArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::SRVCompute);
+            Ctx.RHICmdList.UpdateBuffer(CompactedDrawArgsBuffer, InitArgs, sizeof(InitArgs));
+        });
 
+        TArray<FRDGBufferUsage> CompactReads = CullBufReads;
+        CompactReads.push_back({ DrawArgsH, ERHIAccess::SRVCompute });
+        CompactReads.push_back({ DrawCountH, ERHIAccess::SRVCompute });
+
+        Builder.AddPass("GPUDriven_Phase2_Compact", {}, {},
+            CompactReads,
+            {
+                { CompactIdxH,  ERHIAccess::UAVCompute },
+                { CompactMetaH, ERHIAccess::UAVCompute },
+                { CompactArgsH, ERHIAccess::UAVCompute }
+            },
+            [this, &GPUScene, View, InstCount](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
             FCompactPC CPC{};
             std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
             CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
@@ -954,10 +1100,40 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.SetComputePipeline(CompactTrianglesPSO);
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
             Cmd.Dispatch(InstCount, 1u, 1u);
+        });
 
-            Cmd.TransitionBuffer(CompactedDrawArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-            Cmd.TransitionBuffer(CompactedIndexBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
-            Cmd.TransitionBuffer(CompactedMetaBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+        TArray<FRDGBufferUsage> CompactRasterReads = RasterBufReads;
+        CompactRasterReads.push_back({ CompactIdxH,  ERHIAccess::SRVGraphics });
+        CompactRasterReads.push_back({ CompactMetaH, ERHIAccess::SRVGraphics });
+        CompactRasterReads.push_back({ CompactArgsH, ERHIAccess::IndirectArgs });
+
+        Builder.AddPass("GPUDriven_Phase2_Disocclusion", {},
+            { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
+            CompactRasterReads,
+            {},
+            [this, VisBuffer, Out, &GPUScene, View](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            FCompactPC CPC{};
+            std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
+            CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+            CPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+            CPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            CPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            CPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
+            CPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
+            CPC.VisibleCountIdx          = DrawCountBuffer->GetBindlessIndex();
+            CPC.CompactedIndexBufIdx     = CompactedIndexBuffer->GetBindlessIndex();
+            CPC.CompactedMetaBufIdx      = CompactedMetaBuffer->GetBindlessIndex();
+            CPC.CompactedDrawArgsIdx     = CompactedDrawArgsBuffer->GetBindlessIndex();
+            CPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+            CPC.LinearSamplerIdx         = LinearRepeatSampler->GetBindlessIndex();
+            CPC.PackViewportWH           = (static_cast<uint32>(View.ViewportSize.X) & 0xFFFFu) |
+                                           ((static_cast<uint32>(View.ViewportSize.Y) & 0xFFFFu) << 16u);
+            CPC.OverrideBufferIdx        = GPUScene.GetActiveInstanceOverrideBuffer()
+                                           ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                           : 0xFFFFFFFFu;
+            CPC.MaxCompactedTris         = CompactedTriCapacity;
 
             FRHIRenderingInfo Info;
             Info.RenderArea = View.ViewportSize;
@@ -973,8 +1149,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.SetPushConstants(&CPC, sizeof(CPC));
             Cmd.DrawIndirect(CompactedDrawArgsBuffer, 0, 1, 16);
             Cmd.EndRendering();
-        }
-    });
+        });
+    }
 
     // ------------------------------------------------------------------------
     // Pass 4: Build Final Hi-Z Pyramid (for next frame Phase 1 & SSGI)

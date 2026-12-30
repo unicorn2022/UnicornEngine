@@ -524,8 +524,8 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 if (!Tex) break;
             }
             const bool bDepth = VulkanInternal::IsDepthFormat(Tex->Desc.Format);
-            const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(C.Before, bDepth);
-            const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(C.After, bDepth);
+            const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(C.Before, bDepth, Capabilities.bMeshShader);
+            const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(C.After, bDepth, Capabilities.bMeshShader);
 
             VkImageMemoryBarrier2 Barrier{};
             Barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -571,8 +571,8 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                     if (!Tex) continue;
                 }
                 const bool bDepth = VulkanInternal::IsDepthFormat(Tex->Desc.Format);
-                const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(TB.Before, bDepth);
-                const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(TB.After, bDepth);
+                const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(TB.Before, bDepth, Capabilities.bMeshShader);
+                const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(TB.After, bDepth, Capabilities.bMeshShader);
 
                 VkImageMemoryBarrier2 B{};
                 B.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -600,8 +600,8 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 const auto& BB = BufEntries[i];
                 if (!BB.Buffer) continue;
                 auto* Buf = static_cast<FVulkanBuffer*>(BB.Buffer);
-                const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(BB.Before, false);
-                const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(BB.After, false);
+                const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(BB.Before, false, Capabilities.bMeshShader);
+                const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(BB.After, false, Capabilities.bMeshShader);
 
                 VkBufferMemoryBarrier2 B{};
                 B.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
@@ -632,8 +632,8 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             const auto& C = *static_cast<const FRHICmdTransitionBuffer*>(Payload);
             if (!C.Buffer) break;
             auto* Buf = static_cast<FVulkanBuffer*>(C.Buffer);
-            const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(C.Before, false);
-            const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(C.After, false);
+            const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(C.Before, false, Capabilities.bMeshShader);
+            const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(C.After, false, Capabilities.bMeshShader);
 
             VkBufferMemoryBarrier2 Barrier{};
             Barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
@@ -655,8 +655,8 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
         case ERHICommandType::RHIMemoryBarrier:
         {
             const auto& C = *static_cast<const FRHICmdMemoryBarrier*>(Payload);
-            const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(C.Before, false);
-            const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(C.After, false);
+            const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(C.Before, false, Capabilities.bMeshShader);
+            const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(C.After, false, Capabilities.bMeshShader);
 
             VkMemoryBarrier2 Barrier{};
             Barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;

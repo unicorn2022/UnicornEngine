@@ -923,6 +923,28 @@ void FGPUScene::AddDynamicSyncToRDG(
 
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
 
+    // M36-1 (RDG-01): Register dynamic GPUScene buffers into RDG so downstream passes declare explicit dependencies
+    ClearFrameRDGHandles();
+    TArray<FRDGBufferUsage> BufferWrites;
+    if (InstanceBuffer)
+    {
+        FrameInstanceBufferHandle = Builder.RegisterExternalBuffer("GPUScene_InstanceBuffer", InstanceBuffer, ERHIAccess::SRVCompute);
+        Builder.QueueBufferExtraction(FrameInstanceBufferHandle, ERHIAccess::SRVCompute);
+        BufferWrites.push_back({ FrameInstanceBufferHandle, ERHIAccess::CopyDst });
+    }
+    if (EmissiveTriangleBuffer)
+    {
+        FrameEmissiveBufferHandle = Builder.RegisterExternalBuffer("GPUScene_EmissiveTriangles", EmissiveTriangleBuffer, ERHIAccess::SRVCompute);
+        Builder.QueueBufferExtraction(FrameEmissiveBufferHandle, ERHIAccess::SRVCompute);
+        BufferWrites.push_back({ FrameEmissiveBufferHandle, ERHIAccess::UAVCompute });
+    }
+    if (InstanceOverrideBuffers[Slot])
+    {
+        FrameOverrideBufferHandle = Builder.RegisterExternalBuffer("GPUScene_InstanceOverrides", InstanceOverrideBuffers[Slot], ERHIAccess::SRVGraphics);
+        Builder.QueueBufferExtraction(FrameOverrideBufferHandle, ERHIAccess::SRVGraphics);
+        BufferWrites.push_back({ FrameOverrideBufferHandle, ERHIAccess::CopyDst });
+    }
+
     // M27-1: Lock ActiveTLASSlot and ActiveSkinnedRTCount during Setup (outside Execute lambda)
     // so downstream passes (ReSTIRGI / DDGI / PathTracing) capture the exact slot for this frame.
     ActiveTLASSlot = Slot;
@@ -938,7 +960,7 @@ void FGPUScene::AddDynamicSyncToRDG(
     }
     ActiveSkinnedRTCount = ValidSkinnedCount;
 
-    Builder.AddPass("GPUScene_DynamicSync", {}, {}, BufferReads, {},
+    Builder.AddPass("GPUScene_DynamicSync", {}, {}, BufferReads, BufferWrites,
         [this, &RHI, &Scene, InputsCopy = std::move(InputsCopy), Slot](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;

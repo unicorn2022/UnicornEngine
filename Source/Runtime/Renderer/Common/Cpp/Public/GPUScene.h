@@ -60,6 +60,16 @@ public:
         return InstanceOverrideBuffers[Slot] ? InstanceOverrideBuffers[Slot] : InstanceOverrideBuffers[0];
     }
 
+    FRDGBufferHandle GetInstanceBufferRDG() const { return FrameInstanceBufferHandle; }
+    FRDGBufferHandle GetEmissiveTriangleBufferRDG() const { return FrameEmissiveBufferHandle; }
+    FRDGBufferHandle GetInstanceOverrideBufferRDG() const { return FrameOverrideBufferHandle; }
+    void ClearFrameRDGHandles()
+    {
+        FrameInstanceBufferHandle = {};
+        FrameEmissiveBufferHandle = {};
+        FrameOverrideBufferHandle = {};
+    }
+
     uint32 GetInstanceCount() const { return InstanceCount; }
     uint32 GetUniqueModelCount() const { return UniqueModelCount; }
     uint32 GetUniqueMeshletCount() const { return UniqueMeshletCount; }
@@ -137,4 +147,7 @@ private:
     TArray<FMatrix> CachedWorldMatrices;
     TArray<uint8> CachedModelHasAlphaMasked;
     TArray<uint8> CachedInstanceHasEmissive;
+    FRDGBufferHandle FrameInstanceBufferHandle;
+    FRDGBufferHandle FrameEmissiveBufferHandle;
+    FRDGBufferHandle FrameOverrideBufferHandle;
 };

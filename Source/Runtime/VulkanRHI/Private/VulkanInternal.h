@@ -11,7 +11,7 @@ namespace VulkanInternal
         VkImageLayout Layout = VK_IMAGE_LAYOUT_UNDEFINED;
     };
 
-    inline FBarrierState ToBarrierState(ERHIAccess Access, bool bIsDepth)
+    inline FBarrierState ToBarrierState(ERHIAccess Access, bool bIsDepth, bool bMeshShaderEnabled = true)
     {
         switch (Access)
         {
@@ -35,6 +35,12 @@ namespace VulkanInternal
                      VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
         case ERHIAccess::SRVGraphics:
             return { VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                     VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                     bIsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
+        case ERHIAccess::SRVTaskMesh:
+            return { bMeshShaderEnabled
+                         ? (VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT)
+                         : VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
                      VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
                      bIsDepth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL };
         case ERHIAccess::SRVCompute:
