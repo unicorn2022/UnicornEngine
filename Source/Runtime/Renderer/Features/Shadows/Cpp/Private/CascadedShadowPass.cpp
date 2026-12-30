@@ -33,9 +33,9 @@ namespace
         uint32 FirstViewIndex = 0u;
         uint32 PerViewSlotCapacity = 0u;
         uint32 bParallelMultiView = 0u;
-        uint32 Pad0 = 0u;
-        uint32 Pad1 = 0u;
-        uint32 Pad2 = 0u;
+        uint32 MaskedListOrArgsIdx = 0u;
+        uint32 MaskedCountIdx = 0u;
+        uint32 MaskedMeshTaskArgsIdx = 0u;
     };
     static_assert(sizeof(FShadowCullPC) == 64, "FShadowCullPC must be 64 bytes");
 
@@ -174,7 +174,8 @@ bool FShadowCullingContext::EnsureCapacity(
     const uint32 Stride = bMeshShaderPath ? static_cast<uint32>(sizeof(uint32))
                                           : static_cast<uint32>(sizeof(FGPUDrawIndexedIndirectCommand));
 
-    if (Capacity < SafeReq || ContextCount != SafeCtx || ElementStrideBytes != Stride || !VisibleListOrArgsBuffer)
+    if (Capacity < SafeReq || ContextCount != SafeCtx || ElementStrideBytes != Stride ||
+        !VisibleListOrArgsBuffer || !MaskedListOrArgsBuffer)
     {
         const uint32 NewCap = (Capacity < SafeReq) ? std::max(SafeReq, Capacity * 2u) : Capacity;
         const uint64 TotalBytes = static_cast<uint64>(SafeCtx) * static_cast<uint64>(NewCap) * static_cast<uint64>(Stride);
@@ -182,6 +183,10 @@ bool FShadowCullingContext::EnsureCapacity(
             { TotalBytes, Stride,
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
               FString("ShadowCull_VisListOrArgs_") + std::to_string(SafeCtx) + "ctx" });
+        MaskedListOrArgsBuffer = RHI.CreateBuffer(
+            { TotalBytes, Stride,
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
+              FString("ShadowCull_MaskedListOrArgs_") + std::to_string(SafeCtx) + "ctx" });
         Capacity = NewCap;
         ContextCount = SafeCtx;
         ElementStrideBytes = Stride;
@@ -194,6 +199,13 @@ bool FShadowCullingContext::EnsureCapacity(
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer | EBufferUsageFlags::TransferSrc,
               "ShadowCull_VisCounts" });
     }
+    if (!MaskedCountBuffer)
+    {
+        MaskedCountBuffer = RHI.CreateBuffer(
+            { static_cast<uint64>(MaxTotalShadowViews) * sizeof(uint32), sizeof(uint32),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
+              "ShadowCull_MaskedCounts" });
+    }
 
     if (!MeshTaskArgsBuffer)
     {
@@ -202,6 +214,14 @@ bool FShadowCullingContext::EnsureCapacity(
               sizeof(FShadowTaskArgsSlotGPU),
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
               "ShadowCull_MeshTaskArgs" });
+    }
+    if (!MaskedMeshTaskArgsBuffer)
+    {
+        MaskedMeshTaskArgsBuffer = RHI.CreateBuffer(
+            { static_cast<uint64>(MaxTotalShadowViews) * sizeof(FShadowTaskArgsSlotGPU),
+              sizeof(FShadowTaskArgsSlotGPU),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
+              "ShadowCull_MaskedMeshTaskArgs" });
     }
 
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
@@ -231,20 +251,25 @@ bool FShadowCullingContext::EnsureCapacity(
         }
     }
 
-    return VisibleListOrArgsBuffer && VisibleCountBuffer && MeshTaskArgsBuffer && ViewUniformBuffers[0];
+    return VisibleListOrArgsBuffer && MaskedListOrArgsBuffer &&
+           VisibleCountBuffer && MaskedCountBuffer &&
+           MeshTaskArgsBuffer && MaskedMeshTaskArgsBuffer && ViewUniformBuffers[0];
 }
 
 uint64 FShadowCullingContext::GetBufferBytes() const
 {
-    uint64 Bytes = static_cast<uint64>(ContextCount) * static_cast<uint64>(Capacity) * static_cast<uint64>(ElementStrideBytes);
-    Bytes += static_cast<uint64>(MaxTotalShadowViews) * sizeof(uint32);
-    Bytes += static_cast<uint64>(MaxTotalShadowViews) * sizeof(FShadowTaskArgsSlotGPU);
+    uint64 Bytes = 2ull * static_cast<uint64>(ContextCount) * static_cast<uint64>(Capacity) * static_cast<uint64>(ElementStrideBytes);
+    Bytes += 2ull * static_cast<uint64>(MaxTotalShadowViews) * sizeof(uint32);
+    Bytes += 2ull * static_cast<uint64>(MaxTotalShadowViews) * sizeof(FShadowTaskArgsSlotGPU);
     Bytes += static_cast<uint64>(GMaxFramesInFlight) * MaxTotalShadowViews * (sizeof(FShadowCullViewGPU) + sizeof(uint32));
     return Bytes;
 }
 
 void FShadowCullingContext::Shutdown()
 {
+    MaskedMeshTaskArgsBuffer.reset();
+    MaskedCountBuffer.reset();
+    MaskedListOrArgsBuffer.reset();
     VisibleListOrArgsBuffer.reset();
     VisibleCountBuffer.reset();
     MeshTaskArgsBuffer.reset();
@@ -510,8 +535,15 @@ bool FCascadedShadowPass::Initialize(FDynamicRHI& RHI)
         IDesc.bDepthTestEnable = true;
         IDesc.bDepthWriteEnable = true;
         IDesc.DepthCompareOp = ECompareOp::GreaterOrEqual;
-        IDesc.DebugName = "Shadow_IndirectDepthPSO";
+        IDesc.DebugName = "Shadow_MaskedIndirectDepthPSO";
         IndirectDepthPSO = RHI.CreateGraphicsPipelineState(IDesc);
+
+        // M38-3 (SHD-01): Opaque pure-depth PSO (no PixelShader, ECullMode::Back -> Early-Z + 2x depth raster rate)
+        IDesc.PixelShader = nullptr;
+        IDesc.CullMode = ECullMode::Back;
+        IDesc.bFrontCounterClockwise = false;
+        IDesc.DebugName = "Shadow_OpaqueIndirectDepthPSO";
+        OpaqueIndirectDepthPSO = RHI.CreateGraphicsPipelineState(IDesc);
     }
 
     bUseMeshShaderPath = false;
@@ -532,9 +564,16 @@ bool FCascadedShadowPass::Initialize(FDynamicRHI& RHI)
             MDesc.bDepthTestEnable = true;
             MDesc.bDepthWriteEnable = true;
             MDesc.DepthCompareOp = ECompareOp::GreaterOrEqual;
-            MDesc.DebugName = "Shadow_MeshDepthPSO";
+            MDesc.DebugName = "Shadow_MaskedMeshDepthPSO";
             MeshDepthPSO = RHI.CreateGraphicsPipelineState(MDesc);
-            if (MeshDepthPSO)
+
+            // M38-3 (SHD-01): Opaque pure-depth Mesh Shader PSO (no PixelShader, ECullMode::Back)
+            MDesc.PixelShader = nullptr;
+            MDesc.CullMode = ECullMode::Back;
+            MDesc.bFrontCounterClockwise = false;
+            MDesc.DebugName = "Shadow_OpaqueMeshDepthPSO";
+            OpaqueMeshDepthPSO = RHI.CreateGraphicsPipelineState(MDesc);
+            if (MeshDepthPSO && OpaqueMeshDepthPSO)
             {
                 bUseMeshShaderPath = true;
             }
@@ -557,7 +596,9 @@ void FCascadedShadowPass::Shutdown()
     {
         ShadowDataBuffers[i].reset();
     }
+    OpaqueMeshDepthPSO.reset();
     MeshDepthPSO.reset();
+    OpaqueIndirectDepthPSO.reset();
     IndirectDepthPSO.reset();
     BuildTaskArgsPSO.reset();
     CullPSO.reset();
@@ -906,21 +947,23 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         }
     };
 
-    // Draw helper for an already-culled view (used by both SharedSequential and PerPassParallel)
+    // Draw helper for an already-culled view (M38-3: opaque pure-depth first, then masked/double-sided)
     auto RecordDrawCulledView = [this, GPUScene, ActiveCullViewsBuf, bUseMeshNow, MeshletInstCount, SlotCap]
                                 (FRHICommandList& Cmd, uint32 ViewIdx, uint32 ContextIdx,
                                  uint32 VX, uint32 VY, uint32 VW, uint32 VH)
     {
-        auto VisBuf  = SharedCullCtx.VisibleListOrArgsBuffer;
-        auto CntBuf  = SharedCullCtx.VisibleCountBuffer;
-        auto TaskBuf = SharedCullCtx.MeshTaskArgsBuffer;
+        auto VisBuf        = SharedCullCtx.VisibleListOrArgsBuffer;
+        auto CntBuf        = SharedCullCtx.VisibleCountBuffer;
+        auto TaskBuf       = SharedCullCtx.MeshTaskArgsBuffer;
+        auto MaskedVisBuf  = SharedCullCtx.MaskedListOrArgsBuffer;
+        auto MaskedCntBuf  = SharedCullCtx.MaskedCountBuffer;
+        auto MaskedTaskBuf = SharedCullCtx.MaskedMeshTaskArgsBuffer;
 
         Cmd.SetViewport(static_cast<float>(VX), static_cast<float>(VY), static_cast<float>(VW), static_cast<float>(VH));
         Cmd.SetScissor(static_cast<int32>(VX), static_cast<int32>(VY), VW, VH);
 
         if (bUseMeshNow)
         {
-            Cmd.SetGraphicsPipeline(MeshDepthPSO);
             FShadowDrawPC DrawPC{};
             DrawPC.ShadowViewsBufIdx        = ActiveCullViewsBuf->GetBindlessIndex();
             DrawPC.ViewIndex                = ViewIdx;
@@ -932,20 +975,33 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             DrawPC.VertexPoolIdx            = GPUScene->VertexPoolBuffer->GetBindlessIndex();
             DrawPC.UniqueVertBufIdx         = GPUScene->MeshletUniqueVerticesBuffer->GetBindlessIndex();
             DrawPC.LocalTriBufIdx           = GPUScene->MeshletLocalTrianglesBuffer->GetBindlessIndex();
-            DrawPC.VisibleListIdx           = VisBuf->GetBindlessIndex();
-            DrawPC.VisibleCountIdx          = CntBuf->GetBindlessIndex();
             DrawPC.VisibleListBaseElem      = ContextIdx * SlotCap;
             DrawPC.VisibleCountElemIdx      = ContextIdx;
+
+            // 1. Opaque pure-depth pass (no PixelShader, ECullMode::Back)
+            DrawPC.VisibleListIdx  = VisBuf->GetBindlessIndex();
+            DrawPC.VisibleCountIdx = CntBuf->GetBindlessIndex();
+            Cmd.SetGraphicsPipeline(OpaqueMeshDepthPSO ? OpaqueMeshDepthPSO : MeshDepthPSO);
             Cmd.SetPushConstants(&DrawPC, sizeof(DrawPC));
             Cmd.DrawMeshTasksIndirect(
                 TaskBuf,
                 static_cast<uint64>(ContextIdx) * sizeof(FShadowTaskArgsSlotGPU),
                 1u,
                 sizeof(FShadowTaskArgsSlotGPU));
+
+            // 2. Alpha-masked / double-sided pass (DepthPS discard, ECullMode::None)
+            DrawPC.VisibleListIdx  = MaskedVisBuf->GetBindlessIndex();
+            DrawPC.VisibleCountIdx = MaskedCntBuf->GetBindlessIndex();
+            Cmd.SetGraphicsPipeline(MeshDepthPSO);
+            Cmd.SetPushConstants(&DrawPC, sizeof(DrawPC));
+            Cmd.DrawMeshTasksIndirect(
+                MaskedTaskBuf,
+                static_cast<uint64>(ContextIdx) * sizeof(FShadowTaskArgsSlotGPU),
+                1u,
+                sizeof(FShadowTaskArgsSlotGPU));
         }
         else
         {
-            Cmd.SetGraphicsPipeline(IndirectDepthPSO);
             FShadowDrawPC DrawPC{};
             DrawPC.ShadowViewsBufIdx        = ActiveCullViewsBuf->GetBindlessIndex();
             DrawPC.ViewIndex                = ViewIdx;
@@ -957,13 +1013,20 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             DrawPC.VertexPoolIdx            = GPUScene->VertexPoolBuffer->GetBindlessIndex();
             DrawPC.VisibleListBaseElem      = ContextIdx * SlotCap;
             DrawPC.VisibleCountElemIdx      = ContextIdx;
-            Cmd.SetPushConstants(&DrawPC, sizeof(DrawPC));
-
             Cmd.BindVertexBuffer(GPUScene->VertexPoolBuffer, 0);
             Cmd.BindIndexBuffer(GPUScene->IndexPoolBuffer, 0, true);
             const uint64 ArgByteOff = static_cast<uint64>(ContextIdx) * static_cast<uint64>(SlotCap) * sizeof(FGPUDrawIndexedIndirectCommand);
             const uint64 CntByteOff = static_cast<uint64>(ContextIdx) * sizeof(uint32);
+
+            // 1. Opaque pure-depth pass
+            Cmd.SetGraphicsPipeline(OpaqueIndirectDepthPSO ? OpaqueIndirectDepthPSO : IndirectDepthPSO);
+            Cmd.SetPushConstants(&DrawPC, sizeof(DrawPC));
             Cmd.DrawIndexedIndirectCount(VisBuf, ArgByteOff, CntBuf, CntByteOff, MeshletInstCount, sizeof(FGPUDrawIndexedIndirectCommand));
+
+            // 2. Alpha-masked / double-sided pass
+            Cmd.SetGraphicsPipeline(IndirectDepthPSO);
+            Cmd.SetPushConstants(&DrawPC, sizeof(DrawPC));
+            Cmd.DrawIndexedIndirectCount(MaskedVisBuf, ArgByteOff, MaskedCntBuf, CntByteOff, MeshletInstCount, sizeof(FGPUDrawIndexedIndirectCommand));
         }
     };
 
@@ -979,15 +1042,22 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                                        const TArray<FSkinnedShadowDrawItem>* SkinnedPtr,
                                        const std::function<void(FRHICommandList&, const FMatrix&, const TArray<FSkinnedShadowDrawItem>&)>& DrawSkinnedFn)
     {
-        auto VisBuf  = SharedCullCtx.VisibleListOrArgsBuffer;
-        auto CntBuf  = SharedCullCtx.VisibleCountBuffer;
-        auto TaskBuf = SharedCullCtx.MeshTaskArgsBuffer;
+        auto VisBuf        = SharedCullCtx.VisibleListOrArgsBuffer;
+        auto CntBuf        = SharedCullCtx.VisibleCountBuffer;
+        auto TaskBuf       = SharedCullCtx.MeshTaskArgsBuffer;
+        auto MaskedVisBuf  = SharedCullCtx.MaskedListOrArgsBuffer;
+        auto MaskedCntBuf  = SharedCullCtx.MaskedCountBuffer;
+        auto MaskedTaskBuf = SharedCullCtx.MaskedMeshTaskArgsBuffer;
         const uint32 GroupsX = (MeshletInstCount + 63u) / 64u;
 
-        Cmd.TransitionBuffer(CntBuf, PostCullCntAccess,  ERHIAccess::CopyDst);
-        Cmd.TransitionBuffer(VisBuf, PostCullListAccess, ERHIAccess::UAVCompute);
+        Cmd.TransitionBuffer(CntBuf,       PostCullCntAccess,  ERHIAccess::CopyDst);
+        Cmd.TransitionBuffer(MaskedCntBuf, PostCullCntAccess,  ERHIAccess::CopyDst);
+        Cmd.TransitionBuffer(VisBuf,       PostCullListAccess, ERHIAccess::UAVCompute);
+        Cmd.TransitionBuffer(MaskedVisBuf, PostCullListAccess, ERHIAccess::UAVCompute);
         Cmd.FillBuffer(CntBuf, 0, 4, 0);
-        Cmd.TransitionBuffer(CntBuf, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+        Cmd.FillBuffer(MaskedCntBuf, 0, 4, 0);
+        Cmd.TransitionBuffer(CntBuf,       ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+        Cmd.TransitionBuffer(MaskedCntBuf, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
 
         FShadowCullPC CullPC{};
         CullPC.ShadowViewsBufIdx        = ActiveCullViewsBuf->GetBindlessIndex();
@@ -1003,6 +1073,9 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         CullPC.FirstViewIndex           = 0u;
         CullPC.PerViewSlotCapacity      = SlotCap;
         CullPC.bParallelMultiView       = 0u;
+        CullPC.MaskedListOrArgsIdx      = MaskedVisBuf->GetBindlessIndex();
+        CullPC.MaskedCountIdx           = MaskedCntBuf->GetBindlessIndex();
+        CullPC.MaskedMeshTaskArgsIdx    = MaskedTaskBuf ? MaskedTaskBuf->GetBindlessIndex() : 0u;
 
         Cmd.SetComputePipeline(CullPSO);
         Cmd.SetPushConstants(&CullPC, sizeof(CullPC));
@@ -1016,20 +1089,27 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
 
         if (bUseMeshNow)
         {
-            Cmd.TransitionBuffer(CntBuf,  ActiveReadbackBuf ? ERHIAccess::CopySrc : ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
-            Cmd.TransitionBuffer(TaskBuf, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(CntBuf,        ActiveReadbackBuf ? ERHIAccess::CopySrc : ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
+            Cmd.TransitionBuffer(MaskedCntBuf,  ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
+            Cmd.TransitionBuffer(TaskBuf,       ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(MaskedTaskBuf, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
             Cmd.SetComputePipeline(BuildTaskArgsPSO);
             Cmd.SetPushConstants(&CullPC, sizeof(CullPC));
             Cmd.Dispatch(1u, 1u, 1u);
 
-            Cmd.TransitionBuffer(TaskBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-            Cmd.TransitionBuffer(VisBuf,  ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
-            Cmd.TransitionBuffer(CntBuf,  ERHIAccess::SRVCompute, ERHIAccess::SRVGraphics);
+            Cmd.TransitionBuffer(TaskBuf,       ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(MaskedTaskBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(VisBuf,        ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+            Cmd.TransitionBuffer(MaskedVisBuf,  ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+            Cmd.TransitionBuffer(CntBuf,        ERHIAccess::SRVCompute, ERHIAccess::SRVGraphics);
+            Cmd.TransitionBuffer(MaskedCntBuf,  ERHIAccess::SRVCompute, ERHIAccess::SRVGraphics);
         }
         else
         {
-            Cmd.TransitionBuffer(CntBuf, ActiveReadbackBuf ? ERHIAccess::CopySrc : ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-            Cmd.TransitionBuffer(VisBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(CntBuf,       ActiveReadbackBuf ? ERHIAccess::CopySrc : ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(MaskedCntBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(VisBuf,       ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.TransitionBuffer(MaskedVisBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
         }
 
         FRHIRenderingInfo Info;
@@ -1068,15 +1148,22 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             UploadFrameShadowData(Ctx);
 
             auto& Cmd = Ctx.RHICmdList;
-            auto VisBuf  = SharedCullCtx.VisibleListOrArgsBuffer;
-            auto CntBuf  = SharedCullCtx.VisibleCountBuffer;
-            auto TaskBuf = SharedCullCtx.MeshTaskArgsBuffer;
+            auto VisBuf        = SharedCullCtx.VisibleListOrArgsBuffer;
+            auto CntBuf        = SharedCullCtx.VisibleCountBuffer;
+            auto TaskBuf       = SharedCullCtx.MeshTaskArgsBuffer;
+            auto MaskedVisBuf  = SharedCullCtx.MaskedListOrArgsBuffer;
+            auto MaskedCntBuf  = SharedCullCtx.MaskedCountBuffer;
+            auto MaskedTaskBuf = SharedCullCtx.MaskedMeshTaskArgsBuffer;
             const uint32 GroupsX = (MeshletInstCount + 63u) / 64u;
 
-            Cmd.TransitionBuffer(CntBuf, PostCullCntAccess,  ERHIAccess::CopyDst);
-            Cmd.TransitionBuffer(VisBuf, PostCullListAccess, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(CntBuf,       PostCullCntAccess,  ERHIAccess::CopyDst);
+            Cmd.TransitionBuffer(MaskedCntBuf, PostCullCntAccess,  ERHIAccess::CopyDst);
+            Cmd.TransitionBuffer(VisBuf,       PostCullListAccess, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(MaskedVisBuf, PostCullListAccess, ERHIAccess::UAVCompute);
             Cmd.FillBuffer(CntBuf, 0, static_cast<uint64>(ActiveViewCount) * sizeof(uint32), 0u);
-            Cmd.TransitionBuffer(CntBuf, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+            Cmd.FillBuffer(MaskedCntBuf, 0, static_cast<uint64>(ActiveViewCount) * sizeof(uint32), 0u);
+            Cmd.TransitionBuffer(CntBuf,       ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+            Cmd.TransitionBuffer(MaskedCntBuf, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
 
             FShadowCullPC CullPC{};
             CullPC.ShadowViewsBufIdx        = ActiveCullViewsBuf->GetBindlessIndex();
@@ -1092,6 +1179,9 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             CullPC.FirstViewIndex           = FirstCullView;
             CullPC.PerViewSlotCapacity      = SlotCap;
             CullPC.bParallelMultiView       = 1u;
+            CullPC.MaskedListOrArgsIdx      = MaskedVisBuf->GetBindlessIndex();
+            CullPC.MaskedCountIdx           = MaskedCntBuf->GetBindlessIndex();
+            CullPC.MaskedMeshTaskArgsIdx    = MaskedTaskBuf ? MaskedTaskBuf->GetBindlessIndex() : 0u;
 
             Cmd.SetComputePipeline(CullPSO);
             Cmd.SetPushConstants(&CullPC, sizeof(CullPC));
@@ -1105,20 +1195,27 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
 
             if (bUseMeshNow)
             {
-                Cmd.TransitionBuffer(CntBuf,  ActiveReadbackBuf ? ERHIAccess::CopySrc : ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
-                Cmd.TransitionBuffer(TaskBuf, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+                Cmd.TransitionBuffer(CntBuf,        ActiveReadbackBuf ? ERHIAccess::CopySrc : ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
+                Cmd.TransitionBuffer(MaskedCntBuf,  ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
+                Cmd.TransitionBuffer(TaskBuf,       ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+                Cmd.TransitionBuffer(MaskedTaskBuf, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
                 Cmd.SetComputePipeline(BuildTaskArgsPSO);
                 Cmd.SetPushConstants(&CullPC, sizeof(CullPC));
                 Cmd.Dispatch(NumCullViews, 1u, 1u);
 
-                Cmd.TransitionBuffer(TaskBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-                Cmd.TransitionBuffer(VisBuf,  ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
-                Cmd.TransitionBuffer(CntBuf,  ERHIAccess::SRVCompute, ERHIAccess::SRVGraphics);
+                Cmd.TransitionBuffer(TaskBuf,       ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+                Cmd.TransitionBuffer(MaskedTaskBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+                Cmd.TransitionBuffer(VisBuf,        ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+                Cmd.TransitionBuffer(MaskedVisBuf,  ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
+                Cmd.TransitionBuffer(CntBuf,        ERHIAccess::SRVCompute, ERHIAccess::SRVGraphics);
+                Cmd.TransitionBuffer(MaskedCntBuf,  ERHIAccess::SRVCompute, ERHIAccess::SRVGraphics);
             }
             else
             {
-                Cmd.TransitionBuffer(CntBuf, ActiveReadbackBuf ? ERHIAccess::CopySrc : ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-                Cmd.TransitionBuffer(VisBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+                Cmd.TransitionBuffer(CntBuf,       ActiveReadbackBuf ? ERHIAccess::CopySrc : ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+                Cmd.TransitionBuffer(MaskedCntBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+                Cmd.TransitionBuffer(VisBuf,       ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+                Cmd.TransitionBuffer(MaskedVisBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
             }
         });
     }

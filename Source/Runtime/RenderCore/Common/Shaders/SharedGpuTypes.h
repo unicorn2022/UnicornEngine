@@ -87,7 +87,7 @@ struct FGPUMeshlet
     float ConeCutoff;
     float ConeAxis[3];
     UNICORN_UINT FirstDrawIndex;
-    UNICORN_UINT VertexCount;
+    UNICORN_UINT VertexCount; // bits 0..15=VertexCount, bit16=bAlphaMasked, bit17=bDoubleSided
     UNICORN_UINT TriangleCount;
     UNICORN_UINT MaterialIndex;
     UNICORN_UINT FirstUniqueVertex;

@@ -88,7 +88,7 @@ void MainMS(
     FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
     FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
 
-    uint VertCount = min(ML.VertexCount, 64u);
+    uint VertCount = min(ML.VertexCount & 0xFFFFu, 64u);
     uint TriCount  = min(ML.TriangleCount, 124u);
     SetMeshOutputCounts(VertCount, TriCount);
 

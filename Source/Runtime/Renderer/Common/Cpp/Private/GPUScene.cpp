@@ -173,12 +173,16 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 std::memcpy(GML.BoundsCenter, ML.BoundsCenter, sizeof(GML.BoundsCenter));
                 GML.BoundsRadius = ML.BoundsRadius;
                 std::memcpy(GML.ConeApex, ML.ConeApex, sizeof(GML.ConeApex));
+                const bool bMatMasked = (!SrcMats.empty() && LocalMatIdx < SrcMats.size()) && SrcMats[LocalMatIdx].bAlphaMasked;
                 const bool bMatDoubleSided = (!SrcMats.empty() && LocalMatIdx < SrcMats.size()) &&
-                                             (SrcMats[LocalMatIdx].bDoubleSided || SrcMats[LocalMatIdx].bAlphaMasked);
+                                             (SrcMats[LocalMatIdx].bDoubleSided || bMatMasked);
                 GML.ConeCutoff = bMatDoubleSided ? 1.0f : ML.ConeCutoff;
                 std::memcpy(GML.ConeAxis, ML.ConeAxis, sizeof(GML.ConeAxis));
                 GML.FirstDrawIndex = BaseDrawIndex + ML.FirstDrawIndex;
-                GML.VertexCount = ML.VertexCount;
+                // M38-3 (SHD-01): Pack bAlphaMasked (bit 16) and bDoubleSided (bit 17) into VertexCount high bits
+                GML.VertexCount = (ML.VertexCount & 0xFFFFu) |
+                                  (bMatMasked ? (1u << 16u) : 0u) |
+                                  (bMatDoubleSided ? (1u << 17u) : 0u);
                 GML.TriangleCount = ML.TriangleCount;
                 GML.MaterialIndex = Range.MaterialBase + LocalMatIdx;
                 GML.FirstUniqueVertex = static_cast<uint32>(MeshletUniqueVerts.size());

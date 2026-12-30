@@ -41,6 +41,9 @@ struct FShadowCullingContext
     FRHIBufferRef VisibleListOrArgsBuffer;
     FRHIBufferRef VisibleCountBuffer;
     FRHIBufferRef MeshTaskArgsBuffer;
+    FRHIBufferRef MaskedListOrArgsBuffer;
+    FRHIBufferRef MaskedCountBuffer;
+    FRHIBufferRef MaskedMeshTaskArgsBuffer;
     FRHIBufferRef ViewUniformBuffers[GMaxFramesInFlight];
     FRHIBufferRef ReadbackBuffers[GMaxFramesInFlight];
     uint32 ReadbackTotalClusters[GMaxFramesInFlight]{};
@@ -115,9 +118,11 @@ public:
 
 private:
     FRenderPassDesc Desc;
-    FRHIGraphicsPipelineStateRef DepthPSO;         // Fallback & skeletal skinned draws
-    FRHIGraphicsPipelineStateRef IndirectDepthPSO; // GPU-Driven DrawIndexedIndirectCount
-    FRHIGraphicsPipelineStateRef MeshDepthPSO;     // GPU-Driven VK_EXT_mesh_shader (Task + Mesh)
+    FRHIGraphicsPipelineStateRef DepthPSO;               // Fallback & skeletal skinned draws
+    FRHIGraphicsPipelineStateRef IndirectDepthPSO;       // GPU-Driven Alpha-Masked / Double-Sided DrawIndexedIndirectCount
+    FRHIGraphicsPipelineStateRef OpaqueIndirectDepthPSO; // GPU-Driven Opaque Depth-Only (no PS, ECullMode::Back)
+    FRHIGraphicsPipelineStateRef MeshDepthPSO;           // GPU-Driven Alpha-Masked / Double-Sided VK_EXT_mesh_shader
+    FRHIGraphicsPipelineStateRef OpaqueMeshDepthPSO;     // GPU-Driven Opaque Depth-Only VK_EXT_mesh_shader (no PS, ECullMode::Back)
     FRHIComputePipelineStateRef CullPSO;           // ShadowCullCS
     FRHIComputePipelineStateRef BuildTaskArgsPSO;  // ShadowBuildTaskArgsCS
     bool bUseMeshShaderPath = false;

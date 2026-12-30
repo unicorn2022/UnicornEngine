@@ -24,9 +24,9 @@ struct FShadowCullPC
     uint FirstViewIndex;
     uint PerViewSlotCapacity;
     uint bParallelMultiView;
-    uint Pad0;
-    uint Pad1;
-    uint Pad2;
+    uint MaskedListOrArgsIdx;
+    uint MaskedCountIdx;
+    uint MaskedMeshTaskArgsIdx;
 };
 
 [[vk::push_constant]]
@@ -95,8 +95,13 @@ void ShadowCullCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    RWByteAddressBuffer CntBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
-    RWByteAddressBuffer OutBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.VisibleListOrArgsIdx)];
+    // M38-3 (SHD-01): Route alpha-masked / double-sided meshlets separately from opaque pure-depth meshlets
+    bool bIsMaskedOrDouble = (ML.VertexCount & (3u << 16u)) != 0u;
+    uint OutListIdx = bIsMaskedOrDouble ? PC.MaskedListOrArgsIdx : PC.VisibleListOrArgsIdx;
+    uint OutCntIdx  = bIsMaskedOrDouble ? PC.MaskedCountIdx      : PC.VisibleCountIdx;
+
+    RWByteAddressBuffer CntBuf = BindlessRWBuffers[NonUniformResourceIndex(OutCntIdx)];
+    RWByteAddressBuffer OutBuf = BindlessRWBuffers[NonUniformResourceIndex(OutListIdx)];
 
     uint CntByteOff = ContextIdx * sizeof(FUIntElemGPU);
     uint BaseElemOff = ContextIdx * PC.PerViewSlotCapacity;
@@ -137,4 +142,14 @@ void ShadowBuildTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
     Cmd.GroupCountZ = 1u;
     Cmd.Pad0        = 0u;
     TaskArgs.Store<FShadowTaskArgsSlotGPU>(ContextIdx * sizeof(FShadowTaskArgsSlotGPU), Cmd);
+
+    RWByteAddressBuffer MaskedCntBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.MaskedCountIdx)];
+    RWByteAddressBuffer MaskedTaskArgs = BindlessRWBuffers[NonUniformResourceIndex(PC.MaskedMeshTaskArgsIdx)];
+    uint TotalMasked = MaskedCntBuf.Load<FUIntElemGPU>(ContextIdx * sizeof(FUIntElemGPU)).Value;
+    FShadowTaskArgsSlotGPU MCmd;
+    MCmd.GroupCountX = (TotalMasked + 31u) / 32u;
+    MCmd.GroupCountY = 1u;
+    MCmd.GroupCountZ = 1u;
+    MCmd.Pad0        = 0u;
+    MaskedTaskArgs.Store<FShadowTaskArgsSlotGPU>(ContextIdx * sizeof(FShadowTaskArgsSlotGPU), MCmd);
 }
