@@ -651,14 +651,61 @@ void UEditorEngine::EnterPIE()
     PIEProcessHandle = PI.hProcess;
     PIEProcessId = static_cast<uint32>(PI.dwProcessId);
     bInPIE = true;
-    ShowSceneToast("已启动 PIE 独立运行窗口");
-    UNICORN_LOG(LogTemp, Display, "已启动 PIE 独立运行窗口 (PID=%u, Cmd=%s)", PIEProcessId, CmdArgs.c_str());
+    bPendingPIESuspendFlush = true;
+    bLookingWithMouse = false;
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+    SetSceneBgmSuspended(true);
+    if (Window)
+    {
+        const FString PausedTitle = InitParams.WindowTitle + " [PIE 运行中 - 后台渲染已暂停 | 关闭 PIE 或按 Shift+ESC 恢复]";
+        SDL_SetWindowTitle(Window, PausedTitle.c_str());
+    }
+    ShowSceneToast("已启动 PIE（后台编辑器已暂停渲染）");
+    UNICORN_LOG(LogTemp, Display, "已启动 PIE 独立运行窗口 (PID=%u, 后台渲染与时钟已暂停, Cmd=%s)", PIEProcessId, CmdArgs.c_str());
 #else
     FRenderThread::Get().Flush();
     PIEWorld = EditorWorld->CloneForPIE();
     ActiveWorld = PIEWorld;
     bInPIE = true;
     UNICORN_LOG(LogTemp, Display, "已进入运行 (PIE) 模式");
+#endif
+}
+
+void UEditorEngine::RestoreEditorAfterPIE()
+{
+    bPendingPIESuspendFlush = false;
+    bLookingWithMouse = false;
+    SDL_SetRelativeMouseMode(SDL_FALSE);
+    SetSceneBgmSuspended(false);
+    if (Window)
+    {
+        SDL_SetWindowTitle(Window, InitParams.WindowTitle.c_str());
+    }
+}
+
+bool UEditorEngine::ShouldSuspendMainLoop()
+{
+#ifdef _WIN32
+    if (!bInPIE)
+    {
+        return false;
+    }
+    PollPIEProcess();
+    if (!bInPIE)
+    {
+        return false;
+    }
+    if (bPendingPIESuspendFlush)
+    {
+        FRenderThread::Get().Flush();
+        VulkanRHI.FlushRHIThread();
+        VulkanRHI.WaitIdle();
+        bPendingPIESuspendFlush = false;
+        UNICORN_LOG(LogTemp, Display, "PIE 运行中：后台编辑器 GPU 已刷新并暂停渲染");
+    }
+    return true;
+#else
+    return false;
 #endif
 }
 
@@ -678,8 +725,9 @@ void UEditorEngine::PollPIEProcess()
             std::filesystem::remove(PIESnapshotPath, EC);
             PIESnapshotPath.clear();
         }
-        ShowSceneToast("PIE 独立窗口已关闭");
-        UNICORN_LOG(LogTemp, Display, "PIE 独立窗口进程已退出");
+        RestoreEditorAfterPIE();
+        ShowSceneToast("PIE 已关闭，编辑器已从暂停时刻恢复");
+        UNICORN_LOG(LogTemp, Display, "PIE 独立窗口进程已退出，编辑器从暂停时刻恢复渲染");
     }
 #endif
 }
@@ -712,8 +760,9 @@ void UEditorEngine::ExitPIE()
         PIESnapshotPath.clear();
     }
     bInPIE = false;
-    ShowSceneToast("已停止 PIE 运行窗口");
-    UNICORN_LOG(LogTemp, Display, "已停止 PIE 独立运行窗口");
+    RestoreEditorAfterPIE();
+    ShowSceneToast("已停止 PIE，编辑器已从暂停时刻恢复");
+    UNICORN_LOG(LogTemp, Display, "已停止 PIE 独立运行窗口，编辑器从暂停时刻恢复渲染");
 #else
     FRenderThread::Get().Flush();
     ActiveWorld = EditorWorld;
@@ -942,14 +991,24 @@ bool UEditorEngine::SaveCurrentScene(const FString& TargetPath)
 
 bool UEditorEngine::HandleEvent(const SDL_Event& Ev)
 {
-    if (bImGuiInitialized)
-    {
-        ImGui_ImplSDL2_ProcessEvent(&Ev);
-    }
     if (Ev.type == SDL_QUIT)
     {
         bRunning = false;
         return true;
+    }
+#ifdef _WIN32
+    if (bInPIE)
+    {
+        if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_ESCAPE && (Ev.key.keysym.mod & KMOD_SHIFT) != 0)
+        {
+            ExitPIE();
+        }
+        return true;
+    }
+#endif
+    if (bImGuiInitialized)
+    {
+        ImGui_ImplSDL2_ProcessEvent(&Ev);
     }
     if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_ESCAPE && !bInPIE)
     {

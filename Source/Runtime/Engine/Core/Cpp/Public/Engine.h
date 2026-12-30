@@ -72,6 +72,7 @@ protected:
     virtual bool OnPostInitialize() { return true; }
     virtual void OnPreShutdown() {}
     virtual bool HandleEvent(const union SDL_Event& Ev);
+    virtual bool ShouldSuspendMainLoop() { return false; }
     virtual void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) = 0;
     virtual EPixelFormat GetPipelineOutputFormat() const;
     virtual FRHITextureRef GetDumpFrameTarget() const { return nullptr; }
@@ -83,6 +84,7 @@ protected:
     uint64 GetTransientPoolPeakBytes() const;
     void UpdateSceneBGM(const UWorld* World);
     void StopSceneBGM();
+    void SetSceneBgmSuspended(bool bSuspended);
     double GetSceneBgmTimeSeconds() const;
     double GetSceneBgmDurationSeconds() const;
     void SeekSceneBGM(double TimeSec);
@@ -106,6 +108,7 @@ protected:
     FString ActiveBgmPath;
     std::unique_ptr<FBgmPlaybackState> BgmState;
     bool bAudioSubsystemReady = false;
+    bool bBgmSuspended = false;
 };
 
 class UGameEngine : public UEngine

@@ -20,6 +20,7 @@ protected:
     bool OnPostInitialize() override;
     void OnPreShutdown() override;
     bool HandleEvent(const union SDL_Event& Ev) override;
+    bool ShouldSuspendMainLoop() override;
     void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) override;
     EPixelFormat GetPipelineOutputFormat() const override { return EPixelFormat::R8G8B8A8_SRGB; }
     FRHITextureRef GetDumpFrameTarget() const override { return ViewportRT; }
@@ -34,6 +35,7 @@ private:
     void EnterPIE();
     void ExitPIE();
     void PollPIEProcess();
+    void RestoreEditorAfterPIE();
     bool OpenSceneFile(const FString& Path);
     bool ImportModelAsNewScene(const FString& ModelPath);
     void PollAsyncSceneImport();
@@ -81,6 +83,7 @@ private:
     TSharedPtr<UWorld> EditorWorld;
     TSharedPtr<UWorld> PIEWorld;
     bool bInPIE = false;
+    bool bPendingPIESuspendFlush = false;
     void* PIEProcessHandle = nullptr;
     uint32 PIEProcessId = 0;
     FString PIESnapshotPath;

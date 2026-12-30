@@ -310,7 +310,10 @@ void UEngine::UpdateSceneBGM(const UWorld* World)
         }
         RawState->DeviceId = Dev;
         RawState->bReady.store(true, std::memory_order_release);
-        SDL_PauseAudioDevice(Dev, 0);
+        if (!RawState->bPaused.load(std::memory_order_acquire))
+        {
+            SDL_PauseAudioDevice(Dev, 0);
+        }
         UNICORN_LOG(LogTemp, Display,
             "已通过 Media Foundation + SDL2 Audio 独立线程循环播放 BGM: %s (48000 Hz, 2ch, %.2fs, %zu 样本)",
             TargetKey.c_str(), DurationSec, SampleCount);
@@ -376,9 +379,22 @@ void UEngine::SeekSceneBGM(double TimeSec)
     BgmState->SampleCursor.store(TargetFrame * 2u, std::memory_order_relaxed);
 }
 
+void UEngine::SetSceneBgmSuspended(bool bSuspended)
+{
+    bBgmSuspended = bSuspended;
+    if (BgmState && BgmState->DeviceId != 0)
+    {
+        SDL_PauseAudioDevice(BgmState->DeviceId, bSuspended ? 1 : 0);
+    }
+    if (BgmState)
+    {
+        BgmState->bPaused.store(bSuspended, std::memory_order_release);
+    }
+}
+
 void UEngine::SyncSceneBGMWithSequence(UWorld* World, bool bUserScrubbed)
 {
-    if (InitParams.SmokeFrames > 0 || !World || !BgmState || !bAudioSubsystemReady)
+    if (bBgmSuspended || InitParams.SmokeFrames > 0 || !World || !BgmState || !bAudioSubsystemReady)
     {
         return;
     }
@@ -911,8 +927,9 @@ int32 UEngine::Run(const FEngineInitParams& Params)
 
     bRunning = true;
     uint64 FrameIndex = 0;
-    const auto StartTime = std::chrono::steady_clock::now();
+    auto StartTime = std::chrono::steady_clock::now();
     auto LastFrameTime = StartTime;
+    bool bWasSuspended = false;
 
     while (bRunning)
     {
@@ -923,21 +940,31 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         }
         if (!bRunning) break;
 
-        if ((SDL_GetWindowFlags(Window) & SDL_WINDOW_MINIMIZED) != 0)
+        if ((SDL_GetWindowFlags(Window) & SDL_WINDOW_MINIMIZED) != 0 || ShouldSuspendMainLoop())
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            const auto PauseNow = std::chrono::steady_clock::now();
+            StartTime += (PauseNow - LastFrameTime);
+            LastFrameTime = PauseNow;
+            bWasSuspended = true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(16));
             continue;
         }
 
         const bool bDeterministicStep = !InitParams.DumpFramePath.empty();
         const float FixedDt = 1.0f / 60.0f;
         const auto Now = std::chrono::steady_clock::now();
+        if (bWasSuspended && !bDeterministicStep)
+        {
+            StartTime += (Now - LastFrameTime);
+            LastFrameTime = Now;
+        }
         const float TimeSec = bDeterministicStep
             ? (static_cast<float>(FrameIndex) * FixedDt)
             : std::chrono::duration<float>(Now - StartTime).count();
         const float DeltaSec = bDeterministicStep
             ? FixedDt
-            : std::min(0.1f, std::chrono::duration<float>(Now - LastFrameTime).count());
+            : (bWasSuspended ? 0.0f : std::min(0.1f, std::chrono::duration<float>(Now - LastFrameTime).count()));
+        bWasSuspended = false;
         LastFrameTime = Now;
 
         TickAndRenderFrame(DeltaSec, TimeSec, FrameIndex++);
