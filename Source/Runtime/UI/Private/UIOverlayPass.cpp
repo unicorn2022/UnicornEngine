@@ -108,22 +108,22 @@ void FUIOverlayPass::ApplyDarkGoldCyanTheme(float DpiScale, bool bTargetIsSRGB)
     }
 
     auto* C = S.Colors;
-    C[ImGuiCol_WindowBg]      = ImVec4(0.05f, 0.07f, 0.11f, 0.88f);
-    C[ImGuiCol_ChildBg]       = ImVec4(0.07f, 0.10f, 0.15f, 0.72f);
-    C[ImGuiCol_PopupBg]       = ImVec4(0.06f, 0.08f, 0.13f, 0.96f);
-    C[ImGuiCol_Border]        = ImVec4(0.80f, 0.62f, 0.26f, 0.60f);
-    C[ImGuiCol_Text]          = ImVec4(0.94f, 0.96f, 0.99f, 1.00f);
-    C[ImGuiCol_TextDisabled]  = ImVec4(0.58f, 0.66f, 0.76f, 1.00f);
-    C[ImGuiCol_TitleBg]       = ImVec4(0.07f, 0.10f, 0.16f, 0.95f);
-    C[ImGuiCol_TitleBgActive] = ImVec4(0.11f, 0.17f, 0.25f, 0.98f);
-    C[ImGuiCol_Button]        = ImVec4(0.11f, 0.26f, 0.38f, 0.92f);
-    C[ImGuiCol_ButtonHovered] = ImVec4(0.18f, 0.45f, 0.60f, 0.96f);
-    C[ImGuiCol_ButtonActive]  = ImVec4(0.78f, 0.59f, 0.22f, 0.98f);
-    C[ImGuiCol_FrameBg]       = ImVec4(0.09f, 0.13f, 0.19f, 0.90f);
-    C[ImGuiCol_FrameBgHovered]= ImVec4(0.14f, 0.20f, 0.28f, 0.95f);
-    C[ImGuiCol_Header]        = ImVec4(0.14f, 0.36f, 0.48f, 0.88f);
-    C[ImGuiCol_HeaderHovered] = ImVec4(0.22f, 0.48f, 0.62f, 0.95f);
-    C[ImGuiCol_Separator]     = ImVec4(0.76f, 0.58f, 0.24f, 0.38f);
+    C[ImGuiCol_WindowBg]      = ImVec4(0.063f, 0.086f, 0.125f, 0.90f); // #101620 obsidian charcoal
+    C[ImGuiCol_ChildBg]       = ImVec4(0.075f, 0.100f, 0.145f, 0.78f);
+    C[ImGuiCol_PopupBg]       = ImVec4(0.055f, 0.075f, 0.110f, 0.96f);
+    C[ImGuiCol_Border]        = ImVec4(0.722f, 0.604f, 0.384f, 0.72f); // #B89A62 warm bronze
+    C[ImGuiCol_Text]          = ImVec4(0.925f, 0.902f, 0.847f, 1.00f); // #ECE6D8 soft pale gold
+    C[ImGuiCol_TextDisabled]  = ImVec4(0.560f, 0.600f, 0.650f, 1.00f);
+    C[ImGuiCol_TitleBg]       = ImVec4(0.065f, 0.085f, 0.122f, 0.96f);
+    C[ImGuiCol_TitleBgActive] = ImVec4(0.105f, 0.130f, 0.175f, 0.98f);
+    C[ImGuiCol_Button]        = ImVec4(0.105f, 0.132f, 0.176f, 0.94f);
+    C[ImGuiCol_ButtonHovered] = ImVec4(0.240f, 0.220f, 0.185f, 0.96f);
+    C[ImGuiCol_ButtonActive]  = ImVec4(0.680f, 0.520f, 0.240f, 0.98f);
+    C[ImGuiCol_FrameBg]       = ImVec4(0.082f, 0.108f, 0.150f, 0.92f);
+    C[ImGuiCol_FrameBgHovered]= ImVec4(0.135f, 0.165f, 0.215f, 0.96f);
+    C[ImGuiCol_Header]        = ImVec4(0.180f, 0.160f, 0.125f, 0.88f);
+    C[ImGuiCol_HeaderHovered] = ImVec4(0.280f, 0.240f, 0.170f, 0.95f);
+    C[ImGuiCol_Separator]     = ImVec4(0.722f, 0.604f, 0.384f, 0.42f);
 
     if (bTargetIsSRGB)
     {
@@ -154,6 +154,8 @@ void FUIOverlayPass::LoadChineseFonts(float DpiScale)
         "系统渲染管线设置选项顶层模式光栅化独立纯光追可见性延迟光照全局降噪器时域抗锯齿"
         "关闭曝光强度动态点光源体积云海切换全屏窗口化继续游戏分辨率当前帧耗时实测"
         "音音乐效静静音音量背景遮挡淡化上层平台自动开启龙焰审判王权镜碎总主控"
+        "预览特效重播舞台演示陨石入场受击木桩阵营属性被动主动技能说明基础动作点击选择切换正在重置"
+        "拽徽章滚轮缩放观看"
         "一丁上下不与且世中为主久之乐也乱了争于云互交享亮人仅仍从仔他以仲任伍会伤位住体余你佳使侧侵保俯倒倾偏停像充先光免入全公共关其典内再写冰冲决准减凯出击刀分切则创初判利到制刻削前剖剩剪力功加务动势化升单博占卡即厅原发取受叠口古只可台右号合同名后向君否启吸员命喜器噪四回国图在地场址坠坦垂型域基塞境处备复夏外多大天失头夺奥女好如始威子字存学安完定实审害家宽察对导封射小尔尘尚尼局层屏展山巫差己已布师帕带帧常平并幽序底度座康廊延建开弈式引弗弥弹强归当形影待很得循德心快态性总恢恭悬意戏成我或战房所手才打扣执找技抗折抢拉拖招择拳持指按挡换据掌接控提握携撒操攒收改攻放效敌教数整文斗断斯新方施旋族无日时昂昆明昏昕是昵显普景暗曜曝更最有服期木未末本术机权杉束来果某染查柱栅标校样核格桥桩梨楚模次欢正此步殊段每比气永汰法泽洞活测浮海消淘淡混渲游源溢满火灯灰灵灼点烧烬热焉焰照爆特状狙独狮猎猜率王玩环现球理生用画界留疫白的皇目直相盾真眼瞳知石破砸确碎示神禁离私积称移程稚穹空穿窗立竞童端第等管系索累红级纯纹线组终经结绘统继续缝置者耐耗联背胜能脉腿自至航色若获菜营落蚀血行衣补表衰被裁裂西见观规视觉角解触言计认记设识误请诺负贤败费赛赢起越足跃跌距跨路跳身轨转轰载辨达过迎运返进连迟迷追退选透逐递通速造逼遮部酒醒释重量金钮铜铭锁错锚键锯镜镰长门闪闭间队阵阶降限院除陷隐隔障零需震霍青静非面音顶项顺须领额风飞首驻验高麻黑默鼠鼬齿龙「」『』");
     ImVector<ImWchar> BuiltRanges;
     Builder.BuildRanges(&BuiltRanges);
@@ -251,7 +253,8 @@ bool FUIOverlayPass::Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelForm
     ImGuiIO& IO = ImGui::GetIO();
     IO.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
     IO.IniFilename = nullptr;
-    ApplyDarkGoldCyanTheme(CachedDpiScale, IsSRGBFormat(OutputFormat));
+    bTargetIsSRGB = IsSRGBFormat(OutputFormat);
+    ApplyDarkGoldCyanTheme(CachedDpiScale, bTargetIsSRGB);
     LoadChineseFonts(CachedDpiScale);
 
     ImGui_ImplVulkan_LoadFunctions([](const char* FnName, void* User) -> PFN_vkVoidFunction {

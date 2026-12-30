@@ -158,44 +158,47 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
 #ifndef TRANSMISSIVE_ASSET
     int ShapeId = int(round(Params.w));
     float TimeSec = CamPosTime.w;
-    if (ShapeId == 0) // CrystalSphere: 3D hexagonal honeycomb energy shield (concept-art style)
+    if (ShapeId == 0) // CrystalSphere: crisp hexagonal ice-crystal lattice dome (concept-art 图2 & 图3 top-right)
     {
         float3 ObjN = normalize(Input.WorldNormal);
         float2 TriUV = (abs(ObjN.z) > 0.65) ? ObjN.xy : ((abs(ObjN.x) > 0.5) ? ObjN.yz : ObjN.xz);
-        float2 HexP = TriUV * 5.2;
+        float2 HexP = TriUV * 5.8;
         // Hexagonal grid SDF approximation using dual offset lattice
         float2 S = float2(1.0, 1.7320508);
         float2 A = frac(HexP / S) * S - S * 0.5;
         float2 B = frac((HexP + S * 0.5) / S) * S - S * 0.5;
         float2 G = (dot(A, A) < dot(B, B)) ? A : B;
         float HexEdge = max(abs(G.x) * 0.866025 + abs(G.y) * 0.5, abs(G.y));
-        float GridLine = smoothstep(0.37, 0.48, HexEdge);
-        float InnerGlow = smoothstep(0.49, 0.28, HexEdge) * 0.25;
-        float Wave = 0.5 + 0.5 * sin(ObjN.z * 11.0 - TimeSec * 3.8 + ObjN.x * 3.0);
-        float Rim = pow(1.0 - NdotV, 2.1);
-        float3 ShieldCore = BaseColor * (0.55 + Emissive * 0.95);
-        float3 ShieldEdge = lerp(BaseColor, float3(1.0, 1.0, 1.0), 0.45) * (1.25 + Emissive * 1.15);
-        Color = ShieldCore * (0.35 + InnerGlow + Wave * 0.25)
-              + ShieldEdge * (GridLine * 1.35 + Rim * 1.65)
+        float GridLine = smoothstep(0.39, 0.475, HexEdge);
+        float InnerFacet = smoothstep(0.49, 0.16, HexEdge) * 0.18;
+        float Wave = 0.5 + 0.5 * sin(ObjN.z * 12.0 - TimeSec * 3.8 + ObjN.x * 3.0);
+        float Rim = pow(1.0 - NdotV, 1.85);
+        float BaseFrost = smoothstep(0.15, -0.82, ObjN.z);
+        float3 ShieldCore = BaseColor * (0.42 + Emissive * 0.82);
+        float3 ShieldEdge = lerp(BaseColor, float3(0.95, 0.99, 1.0), 0.68) * (1.45 + Emissive * 1.28);
+        Color = ShieldCore * (0.24 + InnerFacet + Wave * 0.18)
+              + ShieldEdge * (GridLine * 1.65 + Rim * 1.95 + BaseFrost * 0.55)
               + Direct * 0.35;
-        FinalAlpha = saturate(Opacity * 0.28 + GridLine * 0.48 + Rim * 0.72 + Wave * 0.12);
+        FinalAlpha = saturate(Opacity * 0.18 + GridLine * 0.58 + Rim * 0.78 + BaseFrost * 0.28 + Wave * 0.08);
     }
-    else if (ShapeId == 1) // GlassPanel: Swirling arcane rune mirror portal (Odin mirror)
+    else if (ShapeId == 1) // GlassPanel: Swirling arcane rune mirror portal (Odin mirror, 图3 bottom-left)
     {
         float2 P = Input.UV * 2.0 - 1.0;
-        float EllipR = length(float2(P.x * 1.18, P.y));
-        float Ang = atan2(P.y, P.x * 1.18);
-        float Swirl = sin(EllipR * 18.0 - TimeSec * 3.2 + Ang * 3.0) * 0.5 + 0.5;
-        float Swirl2 = cos(EllipR * 11.0 + TimeSec * 2.1 - Ang * 2.0) * 0.5 + 0.5;
-        float RimBand = exp(-pow((EllipR - 0.84) * 16.0, 2.0));
-        float InnerMist = smoothstep(0.92, 0.18, EllipR);
-        float FrameMask = smoothstep(1.0, 0.86, EllipR);
-        float RunePulse = 0.72 + 0.28 * sin(Ang * 8.0 + TimeSec * 2.4);
-        float3 MirrorCore = lerp(BaseColor * 0.45, float3(0.85, 0.96, 1.0), Swirl * 0.45 + Swirl2 * 0.25);
-        Color = MirrorCore * (InnerMist * (0.75 + Emissive * 0.65))
-              + lerp(BaseColor, float3(1.0, 1.0, 1.0), 0.6) * (RimBand * (2.6 + Emissive) * RunePulse)
-              + SkyRefl * Fresnel * 0.8;
-        FinalAlpha = saturate((InnerMist * 0.68 + RimBand * 0.95) * FrameMask);
+        float EllipR = length(float2(P.x * 1.22, P.y));
+        float Ang = atan2(P.y, P.x * 1.22);
+        float Swirl = sin(EllipR * 20.0 - TimeSec * 3.6 + Ang * 4.0) * 0.5 + 0.5;
+        float Swirl2 = cos(EllipR * 13.0 + TimeSec * 2.5 - Ang * 3.0) * 0.5 + 0.5;
+        float Vortex = smoothstep(0.15, 0.92, Swirl * 0.62 + Swirl2 * 0.38);
+        float RimBand = exp(-pow((EllipR - 0.83) * 18.0, 2.0));
+        float OuterAura = exp(-pow((EllipR - 0.88) * 9.0, 2.0)) * 0.55;
+        float InnerMist = smoothstep(0.92, 0.14, EllipR);
+        float FrameMask = smoothstep(1.0, 0.85, EllipR);
+        float RunePulse = 0.72 + 0.28 * sin(Ang * 10.0 + TimeSec * 2.8);
+        float3 MirrorCore = lerp(BaseColor * 0.32, float3(0.84, 0.97, 1.0), Vortex * 0.68);
+        Color = MirrorCore * (InnerMist * (0.85 + Emissive * 0.75))
+              + lerp(BaseColor, float3(0.94, 0.99, 1.0), 0.70) * ((RimBand * 3.1 + OuterAura * 1.6) * (0.8 + Emissive * 0.4) * RunePulse)
+              + SkyRefl * Fresnel * 0.9;
+        FinalAlpha = saturate((InnerMist * 0.72 + RimBand * 0.96 + OuterAura * 0.45) * FrameMask);
         if (FinalAlpha < 0.04) discard;
     }
 #endif

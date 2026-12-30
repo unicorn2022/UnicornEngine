@@ -85,22 +85,22 @@ float3 EvaluateSkyAtmosphere(float3 RayDir, float3 SunDir, float3 SunColor, floa
     float CosTheta = dot(RayDir, SunDir);
     float TwilightFactor = saturate(1.0 - SunUp / 0.38);
 
-    // Rich deep cobalt zenith & warm amber sunset horizon (kept well under ACES washout!)
+    // Rich deep twilight cobalt/violet zenith & warm amber sunset horizon (concept art 图1/图2)
     float3 DayZenith    = lerp(float3(0.05, 0.12, 0.34), float3(0.11, 0.30, 0.72), saturate(SunUp * 2.5));
     float3 DayHorizon   = lerp(float3(0.38, 0.26, 0.18), float3(0.46, 0.62, 0.86), saturate(SunUp * 2.0));
-    float3 TwiZenith    = float3(0.032, 0.082, 0.23);
-    float3 TwiHorizon   = float3(0.56, 0.34, 0.16);
+    float3 TwiZenith    = float3(0.030, 0.068, 0.190);
+    float3 TwiHorizon   = float3(0.620, 0.340, 0.150);
     float3 ZenithCol    = lerp(DayZenith, TwiZenith, TwilightFactor);
     float3 HorizonCol   = lerp(DayHorizon, TwiHorizon, TwilightFactor);
-    float HorizonPow = pow(1.0 - Up, lerp(3.2, 2.2, TwilightFactor));
+    float HorizonPow = pow(1.0 - Up, lerp(3.2, 2.0, TwilightFactor));
     float SkyScale = min(1.10, max(0.45, SunIntensity * 0.22));
     float3 Sky = lerp(ZenithCol, HorizonCol, HorizonPow) * SkyScale;
 
-    // Subtle crepuscular god-rays fanning out from the low sunset sun
-    float Mie = PhaseHG(CosTheta, 0.78);
+    // Dramatic crepuscular god-rays fanning out from the upper-left sunset sun
+    float Mie = PhaseHG(CosTheta, 0.80);
     float RayAngle = atan2(RayDir.z - SunDir.z, dot(RayDir.xy, normalize(float2(-SunDir.y, SunDir.x) + 1e-5)));
-    float GodRay = (0.55 + 0.45 * sin(RayAngle * 14.0)) * pow(saturate(CosTheta), 3.0) * TwilightFactor;
-    Sky += SunColor * (Mie * 0.14 + GodRay * 0.24) * SkyScale * (0.45 + 0.55 * HorizonPow);
+    float GodRay = (0.50 + 0.50 * sin(RayAngle * 14.0)) * pow(saturate(CosTheta), 2.6) * TwilightFactor;
+    Sky += SunColor * (Mie * 0.18 + GodRay * 0.36) * SkyScale * (0.48 + 0.52 * HorizonPow);
 
     // Crisp sun disk
     float SunDisk = smoothstep(0.99935, 0.99985, CosTheta);
@@ -180,10 +180,12 @@ float4 RayMarchVolumetricClouds(
 
         const int SeaSteps = 20;
         float StepLen = (TEnd - TStart) / float(SeaSteps);
+        float CosThetaSea = dot(RayDir, SunDir);
+        float PhaseSea = DualLobeHG(CosThetaSea);
         float3 LightAccum = float3(0.0, 0.0, 0.0);
         float Transmittance = 1.0;
-        float3 TopCol = lerp(float3(0.95, 0.88, 0.78), float3(0.92, 0.72, 0.44), TwilightFactor) * min(1.05, max(0.35, SunIntensity * 0.24));
-        float3 ValleyCol = lerp(float3(0.24, 0.28, 0.38), float3(0.14, 0.18, 0.28), TwilightFactor) * min(0.85, max(0.25, SunIntensity * 0.20));
+        float3 TopCol = lerp(float3(0.95, 0.88, 0.78), float3(1.00, 0.78, 0.48), TwilightFactor) * min(1.12, max(0.35, SunIntensity * 0.25));
+        float3 ValleyCol = lerp(float3(0.18, 0.22, 0.34), float3(0.10, 0.13, 0.24), TwilightFactor) * min(0.82, max(0.22, SunIntensity * 0.19));
 
         [loop]
         for (int i = 0; i < SeaSteps; ++i)
@@ -193,9 +195,12 @@ float4 RayMarchVolumetricClouds(
             float D = SampleCloudDensity(P, TimeSec, min(Coverage + 0.12, 0.92), DensityScale * 1.15, WindSpeed, SeaBottom, SeaTop);
             if (D > 0.001)
             {
+                float LightD = SampleCloudDensity(P + SunDir * 28000.0, TimeSec, min(Coverage + 0.12, 0.92), DensityScale * 1.15, WindSpeed, SeaBottom, SeaTop);
+                float BeerSun = exp(-LightD * 2.2);
                 float H = saturate((P.z - SeaBottom) / (SeaTop - SeaBottom));
-                float3 StepCol = lerp(ValleyCol, TopCol, smoothstep(0.15, 0.88, H));
-                float Alpha = 1.0 - exp(-D * StepLen * 0.000085);
+                float SunLit = saturate(0.22 + 0.78 * BeerSun) * (0.65 + 1.15 * PhaseSea);
+                float3 StepCol = lerp(ValleyCol, TopCol * SunLit, smoothstep(0.12, 0.85, H));
+                float Alpha = 1.0 - exp(-D * StepLen * 0.000095);
                 LightAccum += Transmittance * StepCol * Alpha;
                 Transmittance *= (1.0 - Alpha);
                 if (Transmittance < 0.02) break;

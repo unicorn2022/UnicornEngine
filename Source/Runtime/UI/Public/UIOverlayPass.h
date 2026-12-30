@@ -55,6 +55,7 @@ public:
         FVector2D& OutScreenPos);
 
     bool IsInitialized() const { return bInitialized; }
+    bool IsTargetSRGB() const { return bTargetIsSRGB; }
     float GetDpiScale() const { return CachedDpiScale; }
     void* GetTitleFont() const { return TitleFont; }
     void* GetBodyFont() const { return BodyFont; }
@@ -72,6 +73,7 @@ private:
     };
 
     bool bInitialized = false;
+    bool bTargetIsSRGB = false;
     float CachedDpiScale = 1.0f;
     FDynamicRHI* OwnerRHI = nullptr;
     void* DescriptorPool = nullptr; // VkDescriptorPool
