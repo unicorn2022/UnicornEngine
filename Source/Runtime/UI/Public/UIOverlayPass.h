@@ -60,6 +60,8 @@ public:
     void* GetTitleFont() const { return TitleFont; }
     void* GetBodyFont() const { return BodyFont; }
     void* GetSmallFont() const { return SmallFont; }
+    void* GetDisplayFont() const { return DisplayFont ? DisplayFont : TitleFont; }
+    void* GetNumeralFont() const { return NumeralFont ? NumeralFont : TitleFont; }
 
 private:
     void ApplyDarkGoldCyanTheme(float DpiScale, bool bTargetIsSRGB);
@@ -81,6 +83,8 @@ private:
     void* BodyFont = nullptr;       // ImFont*
     void* TitleFont = nullptr;      // ImFont*
     void* SmallFont = nullptr;      // ImFont*
+    void* DisplayFont = nullptr;    // ImFont* (serif display font)
+    void* NumeralFont = nullptr;    // ImFont* (serif numeral/Roman font, ASCII only)
     TArray<uint16> FontGlyphRanges;
     TArray<FLoadedUITexture> LoadedTextures;
 };

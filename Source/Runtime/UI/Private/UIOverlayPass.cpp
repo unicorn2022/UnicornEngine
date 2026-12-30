@@ -158,6 +158,7 @@ void FUIOverlayPass::LoadChineseFonts(float DpiScale)
         "拽徽章滚轮缩放观看"
         "思考锁定胜负落败平局重新出拳结果揭晓待选透视"
         "一丁上下不与且世中为主久之乐也乱了争于云互交享亮人仅仍从仔他以仲任伍会伤位住体余你佳使侧侵保俯倒倾偏停像充先光免入全公共关其典内再写冰冲决准减凯出击刀分切则创初判利到制刻削前剖剩剪力功加务动势化升单博占卡即厅原发取受叠口古只可台右号合同名后向君否启吸员命喜器噪四回国图在地场址坠坦垂型域基塞境处备复夏外多大天失头夺奥女好如始威子字存学安完定实审害家宽察对导封射小尔尘尚尼局层屏展山巫差己已布师帕带帧常平并幽序底度座康廊延建开弈式引弗弥弹强归当形影待很得循德心快态性总恢恭悬意戏成我或战房所手才打扣执找技抗折抢拉拖招择拳持指按挡换据掌接控提握携撒操攒收改攻放效敌教数整文斗断斯新方施旋族无日时昂昆明昏昕是昵显普景暗曜曝更最有服期木未末本术机权杉束来果某染查柱栅标校样核格桥桩梨楚模次欢正此步殊段每比气永汰法泽洞活测浮海消淘淡混渲游源溢满火灯灰灵灼点烧烬热焉焰照爆特状狙独狮猎猜率王玩环现球理生用画界留疫白的皇目直相盾真眼瞳知石破砸确碎示神禁离私积称移程稚穹空穿窗立竞童端第等管系索累红级纯纹线组终经结绘统继续缝置者耐耗联背胜能脉腿自至航色若获菜营落蚀血行衣补表衰被裁裂西见观规视觉角解触言计认记设识误请诺负贤败费赛赢起越足跃跌距跨路跳身轨转轰载辨达过迎运返进连迟迷追退选透逐递通速造逼遮部酒醒释重量金钮铜铭锁错锚键锯镜镰长门闪闭间队阵阶降限院除陷隐隔障零需震霍青静非面音顶项顺须领额风飞首驻验高麻黑默鼠鼬齿龙「」『』");
+    Builder.AddText("行动阶段出拳回合层第目标锁定思考中胜利战败返回主菜单普攻跳跃攒气下坠破裁决全员结果揭晓平局获得行动权落败侧写已透视新手教程完成");
     ImVector<ImWchar> BuiltRanges;
     Builder.BuildRanges(&BuiltRanges);
     FontGlyphRanges.assign(BuiltRanges.Data, BuiltRanges.Data + BuiltRanges.Size);
@@ -200,6 +201,37 @@ void FUIOverlayPass::LoadChineseFonts(float DpiScale)
         UNICORN_LOG(LogTemp, Display, "UIOverlayPass 已加载中文字体: %s (Body=%.0fpx, Title=%.0fpx, DPI=%.2fx)",
             SelectedFont, BodyPx, TitlePx, Scale);
     }
+
+    const float DisplayPx = std::round(34.0f * Scale);
+    const float NumeralPx = std::round(46.0f * Scale);
+    const char* SerifCandidates[] = {
+#ifdef _WIN32
+        "C:/Windows/Fonts/NotoSerifSC-VF.ttf",
+        "C:/Windows/Fonts/STZHONGS.TTF",
+        "C:/Windows/Fonts/STSONG.TTF",
+        "C:/Windows/Fonts/simsun.ttc"
+#else
+        nullptr
+#endif
+    };
+    const char* SelectedSerif = nullptr;
+    for (const char* Path : SerifCandidates)
+    {
+        if (Path && std::filesystem::exists(Path))
+        {
+            SelectedSerif = Path;
+            break;
+        }
+    }
+    if (SelectedSerif)
+    {
+        static const ImWchar AsciiRanges[] = { 0x0020, 0x007E, 0 };
+        const ImWchar* Ranges = reinterpret_cast<const ImWchar*>(FontGlyphRanges.data());
+        DisplayFont = IO.Fonts->AddFontFromFileTTF(SelectedSerif, DisplayPx, nullptr, Ranges);
+        NumeralFont = IO.Fonts->AddFontFromFileTTF(SelectedSerif, NumeralPx, nullptr, AsciiRanges);
+        UNICORN_LOG(LogTemp, Display, "UIOverlayPass 已加载衬线显示字体: %s (Display=%.0fpx, Numeral=%.0fpx)",
+            SelectedSerif, DisplayPx, NumeralPx);
+    }
     if (!BodyFont)
     {
         BodyFont = IO.Fonts->AddFontDefault();
@@ -207,6 +239,8 @@ void FUIOverlayPass::LoadChineseFonts(float DpiScale)
         SmallFont = BodyFont;
         UNICORN_LOG(LogTemp, Warning, "UIOverlayPass 未找到中文字体，回退默认字体");
     }
+    if (!DisplayFont) DisplayFont = TitleFont;
+    if (!NumeralFont) NumeralFont = TitleFont;
 }
 
 bool FUIOverlayPass::Initialize(SDL_Window* Window, FDynamicRHI& RHI, EPixelFormat OutputFormat, float DpiScale)
@@ -397,6 +431,8 @@ void FUIOverlayPass::Shutdown()
     BodyFont = nullptr;
     TitleFont = nullptr;
     SmallFont = nullptr;
+    DisplayFont = nullptr;
+    NumeralFont = nullptr;
 }
 
 bool FUIOverlayPass::ProcessEvent(const SDL_Event& Ev)
