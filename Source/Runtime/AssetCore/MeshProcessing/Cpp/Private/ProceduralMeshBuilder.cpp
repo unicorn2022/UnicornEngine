@@ -299,14 +299,17 @@ TSharedPtr<UStaticMesh> FProceduralMeshBuilder::CreateCapsule(
 TSharedPtr<UStaticMesh> FProceduralMeshBuilder::CreateStylizedFighter(
     const FVector& PrimaryColor, const FVector& AccentColor, bool bIsBoss, const FString& DebugName)
 {
-    const float S = bIsBoss ? 1.55f : 1.0f;
+    const float S = bIsBoss ? 2.60f : 1.90f; // Hero-scale silhouette (~300cm / ~440cm) clearly readable in 4-tier arena
     FMaterialAssetData PrimaryMat;
     PrimaryMat.Name = DebugName + "_Primary";
     PrimaryMat.BaseColor[0] = PrimaryColor.X;
     PrimaryMat.BaseColor[1] = PrimaryColor.Y;
     PrimaryMat.BaseColor[2] = PrimaryColor.Z;
-    PrimaryMat.Metallic = 0.55f;
-    PrimaryMat.Roughness = 0.34f;
+    PrimaryMat.Metallic = 0.45f;
+    PrimaryMat.Roughness = 0.30f;
+    PrimaryMat.EmissiveColor[0] = PrimaryColor.X * 0.25f;
+    PrimaryMat.EmissiveColor[1] = PrimaryColor.Y * 0.25f;
+    PrimaryMat.EmissiveColor[2] = PrimaryColor.Z * 0.25f;
 
     FMaterialAssetData AccentMat;
     AccentMat.Name = DebugName + "_Accent";
@@ -314,30 +317,39 @@ TSharedPtr<UStaticMesh> FProceduralMeshBuilder::CreateStylizedFighter(
     AccentMat.BaseColor[1] = AccentColor.Y;
     AccentMat.BaseColor[2] = AccentColor.Z;
     AccentMat.Metallic = 0.85f;
-    AccentMat.Roughness = 0.22f;
-    AccentMat.EmissiveColor[0] = AccentColor.X * 1.4f;
-    AccentMat.EmissiveColor[1] = AccentColor.Y * 1.4f;
-    AccentMat.EmissiveColor[2] = AccentColor.Z * 1.4f;
+    AccentMat.Roughness = 0.20f;
+    AccentMat.EmissiveColor[0] = AccentColor.X * 2.2f;
+    AccentMat.EmissiveColor[1] = AccentColor.Y * 2.2f;
+    AccentMat.EmissiveColor[2] = AccentColor.Z * 2.2f;
 
     FStaticMeshLOD LOD;
-    // Section 0: Primary body (boots, legs, torso, head)
+    // Section 0: Primary body (boots, armored skirt, torso, wide shoulders, head, cape)
     const uint32 Sec0Start = static_cast<uint32>(LOD.Indices.size());
-    AppendCylinderGeometry(LOD, FVector(0, 0, 22 * S), 28 * S, 36 * S, 44 * S, 12); // Base/skirt
-    AppendCylinderGeometry(LOD, FVector(0, 0, 86 * S), 32 * S, 24 * S, 86 * S, 12); // Torso
-    AppendBoxGeometry(LOD, FVector(0, -34 * S, 118 * S), FVector(12 * S, 14 * S, 14 * S)); // Left shoulder
-    AppendBoxGeometry(LOD, FVector(0,  34 * S, 118 * S), FVector(12 * S, 14 * S, 14 * S)); // Right shoulder
-    AppendSphereGeometry(LOD, FVector(0, 0, 152 * S), 21 * S, 14, 10); // Head
+    AppendCylinderGeometry(LOD, FVector(0, 0, 26 * S), 28 * S, 42 * S, 52 * S, 14); // Base/greaves
+    AppendCylinderGeometry(LOD, FVector(0, 0, 88 * S), 34 * S, 24 * S, 78 * S, 14); // Armored torso
+    AppendBoxGeometry(LOD, FVector(0, -39 * S, 118 * S), FVector(16 * S, 18 * S, 16 * S)); // Left pauldron
+    AppendBoxGeometry(LOD, FVector(0,  39 * S, 118 * S), FVector(16 * S, 18 * S, 16 * S)); // Right pauldron
+    AppendBoxGeometry(LOD, FVector(-20 * S, 0, 74 * S), FVector(5 * S, 28 * S, 42 * S));   // Flowing cape
+    AppendSphereGeometry(LOD, FVector(0, 0, 146 * S), 22 * S, 14, 10); // Helmet/head
     FStaticMeshSection Sec0{ 0u, Sec0Start, static_cast<uint32>(LOD.Indices.size()) - Sec0Start };
     LOD.Sections.push_back(Sec0);
 
-    // Section 1: Accent trim, glowing crest & weapon blade
+    // Section 1: High-contrast glowing crest, chest core, halo wings & weapon blade
     const uint32 Sec1Start = static_cast<uint32>(LOD.Indices.size());
-    AppendBoxGeometry(LOD, FVector(28 * S, 38 * S, 96 * S), FVector(42 * S, 3.5f * S, 5.5f * S)); // Sword/spear
-    AppendBoxGeometry(LOD, FVector(-14 * S, 0, 174 * S), FVector(4 * S, 16 * S, 10 * S)); // Crown/horn crest
+    AppendSphereGeometry(LOD, FVector(24 * S, 0, 96 * S), 10 * S, 10, 8); // Chest core
+    AppendBoxGeometry(LOD, FVector(19 * S, 0, 148 * S), FVector(6 * S, 15 * S, 5 * S)); // Glowing visor
+    AppendBoxGeometry(LOD, FVector(34 * S, 44 * S, 96 * S), FVector(58 * S, 4.5f * S, 7.0f * S)); // Weapon blade
+    AppendBoxGeometry(LOD, FVector(-14 * S, 0, 168 * S), FVector(5 * S, 22 * S, 12 * S)); // Crown crest
     if (bIsBoss)
     {
-        AppendBoxGeometry(LOD, FVector(-22 * S, -72 * S, 130 * S), FVector(8 * S, 48 * S, 32 * S)); // Left dragon wing
-        AppendBoxGeometry(LOD, FVector(-22 * S,  72 * S, 130 * S), FVector(8 * S, 48 * S, 32 * S)); // Right dragon wing
+        AppendBoxGeometry(LOD, FVector(-24 * S, -76 * S, 128 * S), FVector(8 * S, 52 * S, 36 * S));
+        AppendBoxGeometry(LOD, FVector(-24 * S,  76 * S, 128 * S), FVector(8 * S, 52 * S, 36 * S));
+    }
+    else
+    {
+        // Stylized back light-fins so characters pop clearly from every camera angle
+        AppendBoxGeometry(LOD, FVector(-24 * S, -32 * S, 118 * S), FVector(4 * S, 16 * S, 24 * S));
+        AppendBoxGeometry(LOD, FVector(-24 * S,  32 * S, 118 * S), FVector(4 * S, 16 * S, 24 * S));
     }
     FStaticMeshSection Sec1{ 1u, Sec1Start, static_cast<uint32>(LOD.Indices.size()) - Sec1Start };
     LOD.Sections.push_back(Sec1);

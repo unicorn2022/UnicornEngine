@@ -150,7 +150,9 @@ void FUIOverlayPass::LoadChineseFonts(float DpiScale)
         "新手教程经典对决四人混战组队赛联机大厅规则速查本机建房加入房间准备开始"
         "跳过完成点击按任意键返回主菜单重新再来获胜失败平局倒计时回合阶段"
         "弈昕焉钮悬停切层观察剖面引导垂直立体战术欢迎来到领域右键拖动旋转视角"
-        "教学木桩对手倾向暗选赢下回合抢占高地头顶光球亮起轰击伤害震屏开启穿透解除");
+        "教学木桩对手倾向暗选赢下回合抢占高地头顶光球亮起轰击伤害震屏开启穿透解除"
+        "系统渲染管线设置选项顶层模式光栅化独立纯光追可见性延迟光照全局降噪器时域抗锯齿"
+        "关闭曝光强度动态点光源体积云海切换全屏窗口化继续游戏分辨率当前帧耗时实测");
     ImVector<ImWchar> BuiltRanges;
     Builder.BuildRanges(&BuiltRanges);
     FontGlyphRanges.assign(BuiltRanges.Data, BuiltRanges.Data + BuiltRanges.Size);

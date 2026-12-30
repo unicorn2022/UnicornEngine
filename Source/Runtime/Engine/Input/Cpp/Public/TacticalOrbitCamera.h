@@ -15,6 +15,7 @@ public:
 
     void Reset();
     void SetTargetTier(uint32 TierIndex); // 0..3 -> Z=0/450/900/1450 cm
+    void SetPresetOrbit(float YawDeg, float PitchDeg, float DistanceCm, const FVector& Pivot, bool bImmediate = false);
     uint32 GetTargetTier() const { return TargetTier; }
 
     // Auto-frame alive character positions while preserving orbital yaw/pitch.

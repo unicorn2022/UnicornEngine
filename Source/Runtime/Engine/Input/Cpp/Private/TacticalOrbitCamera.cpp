@@ -46,6 +46,21 @@ void FTacticalOrbitCameraController::SetTargetTier(uint32 TierIndex)
     TargetPivot.Z = TierHeightsCm[TargetTier] + 100.0f;
 }
 
+void FTacticalOrbitCameraController::SetPresetOrbit(float YawDeg, float PitchDeg, float DistanceCm, const FVector& Pivot, bool bImmediate)
+{
+    TargetYawDeg = YawDeg;
+    TargetPitchDeg = std::clamp(PitchDeg, -72.0f, -8.0f);
+    TargetDistanceCm = std::clamp(DistanceCm, 380.0f, 3400.0f);
+    TargetPivot = Pivot;
+    if (bImmediate)
+    {
+        CurrentYawDeg = TargetYawDeg;
+        CurrentPitchDeg = TargetPitchDeg;
+        CurrentDistanceCm = TargetDistanceCm;
+        CurrentPivot = TargetPivot;
+    }
+}
+
 void FTacticalOrbitCameraController::SetFocusActors(TSpan<const FVector> ActorWorldPositions)
 {
     if (ActorWorldPositions.empty()) return;
