@@ -425,7 +425,7 @@ bool FUIOverlayPass::ProjectWorldToScreen(
     const float NdcY = Cy / Cw;
     if (NdcX < -1.1f || NdcX > 1.1f || NdcY < -1.1f || NdcY > 1.1f) return false;
     OutScreenPos.X = (NdcX * 0.5f + 0.5f) * static_cast<float>(ViewportSize.X);
-    OutScreenPos.Y = (0.5f - NdcY * 0.5f) * static_cast<float>(ViewportSize.Y);
+    OutScreenPos.Y = (0.5f + NdcY * 0.5f) * static_cast<float>(ViewportSize.Y);
     return true;
 }
 

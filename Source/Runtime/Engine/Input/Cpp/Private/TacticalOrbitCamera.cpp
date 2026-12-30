@@ -49,8 +49,8 @@ void FTacticalOrbitCameraController::SetTargetTier(uint32 TierIndex)
 void FTacticalOrbitCameraController::SetPresetOrbit(float YawDeg, float PitchDeg, float DistanceCm, const FVector& Pivot, bool bImmediate)
 {
     TargetYawDeg = YawDeg;
-    TargetPitchDeg = std::clamp(PitchDeg, -72.0f, -8.0f);
-    TargetDistanceCm = std::clamp(DistanceCm, 380.0f, 3400.0f);
+    TargetPitchDeg = std::clamp(PitchDeg, -76.0f, -4.0f);
+    TargetDistanceCm = std::clamp(DistanceCm, 420.0f, 4600.0f);
     TargetPivot = Pivot;
     if (bImmediate)
     {
@@ -58,6 +58,17 @@ void FTacticalOrbitCameraController::SetPresetOrbit(float YawDeg, float PitchDeg
         CurrentPitchDeg = TargetPitchDeg;
         CurrentDistanceCm = TargetDistanceCm;
         CurrentPivot = TargetPivot;
+    }
+}
+
+void FTacticalOrbitCameraController::SetAutoFraming(float DistanceCm, float PivotZ, bool bImmediate)
+{
+    TargetDistanceCm = std::clamp(DistanceCm, 420.0f, 4600.0f);
+    TargetPivot.Z = PivotZ;
+    if (bImmediate)
+    {
+        CurrentDistanceCm = TargetDistanceCm;
+        CurrentPivot.Z = TargetPivot.Z;
     }
 }
 
@@ -79,14 +90,14 @@ void FTacticalOrbitCameraController::SetFocusActors(TSpan<const FVector> ActorWo
 
 void FTacticalOrbitCameraController::ApplyOrbitDrag(float DeltaX, float DeltaY)
 {
-    TargetYawDeg += DeltaX * 0.25f;
-    TargetPitchDeg = std::clamp(TargetPitchDeg - DeltaY * 0.22f, -72.0f, -8.0f);
+    TargetYawDeg += DeltaX * 0.28f;
+    TargetPitchDeg = std::clamp(TargetPitchDeg - DeltaY * 0.24f, -76.0f, -4.0f);
 }
 
 void FTacticalOrbitCameraController::ApplyZoom(float WheelDelta)
 {
     if (std::abs(WheelDelta) < 1e-4f) return;
-    TargetDistanceCm = std::clamp(TargetDistanceCm * std::pow(0.88f, WheelDelta), 380.0f, 3400.0f);
+    TargetDistanceCm = std::clamp(TargetDistanceCm * std::pow(0.88f, WheelDelta), 420.0f, 4600.0f);
 }
 
 void FTacticalOrbitCameraController::TriggerSequenceCloseup(const FAnimationSequence* Seq, float BlendInSec, float BlendOutSec)
