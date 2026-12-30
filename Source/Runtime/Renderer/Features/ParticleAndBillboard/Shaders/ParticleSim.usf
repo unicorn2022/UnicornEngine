@@ -116,8 +116,9 @@ void RespawnParticle(
             lerp(-28.0, 28.0, Hash11(S0 + 461u)),
             -lerp(36.0, 92.0, RSpd));
         Color = lerp(ColorB, ColorA, RCol);
-        Alpha = lerp(0.55, 0.98, RCol);
-        RenderMode = 3.0;
+        Alpha = lerp(0.45, 0.96, RCol);
+        // Low EmitScale (<0.75) yields subtle soft falling battlefield ash; high EmitScale yields dazzling twinkling starlight rain for skills
+        RenderMode = (EmitScale < 0.75) ? 0.0 : 3.0;
     }
     else // AmbientEmbers (3D turbulent rising embers & drifting dust)
     {
