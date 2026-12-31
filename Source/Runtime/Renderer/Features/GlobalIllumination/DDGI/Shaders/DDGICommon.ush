@@ -61,9 +61,12 @@ float3 SampleDDGIIrradianceVolume(
         float3 Trilinear = lerp(1.0 - Alpha, Alpha, float3(Offset));
         float Weight     = Trilinear.x * Trilinear.y * Trilinear.z;
 
-        float3 ToProbe     = ProbePos - WorldPos;
-        float Dist         = length(ToProbe);
-        float3 DirToProbe  = ToProbe / max(Dist, 1e-4);
+        float3 ToProbeUnbiased = ProbePos - WorldPos;
+        float3 DirToProbe      = ToProbeUnbiased / max(length(ToProbeUnbiased), 1e-4);
+
+        float3 ToProbeBiased = ProbePos - BiasedPos;
+        float DistBiased     = length(ToProbeBiased);
+        float3 DirBiased     = ToProbeBiased / max(DistBiased, 1e-4);
 
         float2 IrrUV = DDGIProbeAtlasUV(ProbeIdx, N, DDGI_IRR_TILE, 8.0, DDGI_IRR_W, DDGI_IRR_H);
         float4 ProbeSample = IrrTex.SampleLevel(LinSamp, IrrUV, 0);
@@ -77,12 +80,12 @@ float3 SampleDDGIIrradianceVolume(
         float VisWeight = (Backface * Backface) + 0.0002;
 
         // Chebyshev variance visibility test with RTXGI crushThreshold to eliminate thin-wall leaks
-        float2 VisUV   = DDGIProbeAtlasUV(ProbeIdx, -DirToProbe, DDGI_VIS_TILE, 16.0, DDGI_VIS_W, DDGI_VIS_H);
+        float2 VisUV   = DDGIProbeAtlasUV(ProbeIdx, -DirBiased, DDGI_VIS_TILE, 16.0, DDGI_VIS_W, DDGI_VIS_H);
         float2 Moments = VisTex.SampleLevel(LinSamp, VisUV, 0).rg;
-        if (Dist > Moments.x)
+        if (all(isfinite(Moments)) && DistBiased > Moments.x)
         {
             float Variance = max(abs(Moments.y - Moments.x * Moments.x), 1e-3);
-            float Diff     = Dist - Moments.x;
+            float Diff     = DistBiased - Moments.x;
             float Cheb     = Variance / (Variance + Diff * Diff);
             VisWeight *= max(Cheb * Cheb * Cheb, 0.0);
         }

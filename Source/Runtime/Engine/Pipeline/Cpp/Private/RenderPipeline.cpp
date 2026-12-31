@@ -480,7 +480,9 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         }
         else if (GIModeState.bUseReSTIR)
         {
-            RawGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene);
+            const bool bUseUnifiedDLRR = (Ctx.GetStageImpl("GIDenoiser", "SVGFDenoiserPass") == "DLRRDenoiserPass") &&
+                                         DLRRPass.IsHardwareActive();
+            RawGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene, bUseUnifiedDLRR);
         }
         Ctx.SetOutputTexture("RawGI", RawGIHandle);
 

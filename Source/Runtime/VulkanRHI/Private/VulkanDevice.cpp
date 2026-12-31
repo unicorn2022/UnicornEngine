@@ -50,6 +50,7 @@ VkFormat FVulkanDynamicRHI::ToVkFormat(EPixelFormat Format)
     case EPixelFormat::B8G8R8A8_UNORM:     return VK_FORMAT_B8G8R8A8_UNORM;
     case EPixelFormat::B8G8R8A8_SRGB:      return VK_FORMAT_B8G8R8A8_SRGB;
     case EPixelFormat::R16G16_SFLOAT:      return VK_FORMAT_R16G16_SFLOAT;
+    case EPixelFormat::R32G32_SFLOAT:      return VK_FORMAT_R32G32_SFLOAT;
     case EPixelFormat::R16G16B16A16_UNORM: return VK_FORMAT_R16G16B16A16_UNORM;
     case EPixelFormat::R16G16B16A16_SFLOAT:return VK_FORMAT_R16G16B16A16_SFLOAT;
     case EPixelFormat::R32G32B32A32_SFLOAT:return VK_FORMAT_R32G32B32A32_SFLOAT;

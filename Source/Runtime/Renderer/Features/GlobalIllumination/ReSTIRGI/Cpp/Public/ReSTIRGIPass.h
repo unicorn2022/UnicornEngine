@@ -32,7 +32,8 @@ public:
         bool bRunInternalDenoise = false,
         const FScene* Scene = nullptr,
         const FCascadedShadowData* ShadowData = nullptr,
-        const FGPUScene* GPUScene = nullptr);
+        const FGPUScene* GPUScene = nullptr,
+        bool bFullResolution = false);
 
     float RayRadiusCm = 420.0f;
     float ThicknessCm = 55.0f;

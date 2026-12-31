@@ -92,9 +92,11 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint GI : SV_
         }
     }
 
+    float VolumeDiag = length(Vol.VolumeMax - Vol.VolumeMin);
+    float MaxProbeDist = max(length(float3(Vol.ProbeSpacingX, Vol.ProbeSpacingY, Vol.ProbeSpacingZ)) * 4.0, VolumeDiag * 1.25);
     float2 NewVis = (WeightSum > 1e-4)
         ? float2(SumDist / WeightSum, SumDistSq / WeightSum)
-        : float2(1000.0, 1000000.0);
+        : float2(MaxProbeDist, MaxProbeDist * MaxProbeDist);
 
     RWTexture2D<float2> OutAtlas = BindlessStorageImages2[NonUniformResourceIndex(PC.OutAtlasUavIdx)];
     if (bHasPrev != 0u)

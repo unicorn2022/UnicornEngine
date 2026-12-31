@@ -340,7 +340,11 @@ struct FDDGIVolumeUniformGPU
     UNICORN_UINT TLASSlot;
     UNICORN_UINT SkinnedRTInstBufIdx;
     UNICORN_UINT SkinnedRTInstCount;
+    UNICORN_UINT EmissiveTriBufIdx;
+    UNICORN_UINT EmissiveTriCount;
+    UNICORN_UINT EmissiveTriLookupBufIdx;
     UNICORN_UINT RTPad0;
+    UNICORN_UINT RTPad1;
 };
 
 // ----------------------------------------------------------------------------
@@ -481,7 +485,7 @@ static_assert(sizeof(FLightingCompositeUniformGPU) == 288, "FLightingCompositeUn
 static_assert(sizeof(FPathTracingUniformGPU) == 368, "FPathTracingUniformGPU must be 368 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
-static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");
+static_assert(sizeof(FDDGIVolumeUniformGPU) == 320, "FDDGIVolumeUniformGPU must be 320 bytes");
 static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80 bytes");
 static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
 static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");
@@ -984,7 +988,7 @@ static_assert(sizeof(FLightingCompositeUniformGPU) == 288, "FLightingCompositeUn
 static_assert(sizeof(FPathTracingUniformGPU) == 368, "FPathTracingUniformGPU must be 368 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
-static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");
+static_assert(sizeof(FDDGIVolumeUniformGPU) == 320, "FDDGIVolumeUniformGPU must be 320 bytes");
 static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80 bytes");
 static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
 static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");

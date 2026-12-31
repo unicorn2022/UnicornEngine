@@ -48,7 +48,15 @@ float4 SampleHalfResBilateral(
 {
     uint TexW = 0, TexH = 0;
     HalfTex.GetDimensions(TexW, TexH);
-    if (TexW == 0u || TexH == 0u || (TexW >= FullW && TexH >= FullH))
+    if (TexW == 0u || TexH == 0u)
+    {
+        return HalfTex.SampleLevel(LinSamp, UV, 0);
+    }
+    if (TexW == FullW && TexH == FullH)
+    {
+        return HalfTex.Load(int3(FullCoord, 0));
+    }
+    if (TexW > FullW || TexH > FullH)
     {
         return HalfTex.SampleLevel(LinSamp, UV, 0);
     }

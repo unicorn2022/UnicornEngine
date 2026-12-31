@@ -35,13 +35,190 @@ float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensi
     return EvalPhysicalSky(RayDir, SunDir, SunCol, SunIntensity, false);
 }
 
+uint DDGIHashU32(uint X)
+{
+    X ^= X >> 16;
+    X *= 0x7feb352du;
+    X ^= X >> 15;
+    X *= 0x846ca68bu;
+    X ^= X >> 16;
+    return X;
+}
+
+float DDGIRand01(inout uint State)
+{
+    State = DDGIHashU32(State);
+    return float(State & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+bool DDGISampleEmissiveTriangle(
+    ByteAddressBuffer EmBuf,
+    uint Count,
+    float U,
+    float2 BaryU,
+    out float3 OutPos,
+    out float3 OutNorm,
+    out float3 OutEmissive,
+    out float OutAreaPdf)
+{
+    if (Count == 0u)
+    {
+        OutPos = 0; OutNorm = float3(0, 0, 1); OutEmissive = 0; OutAreaPdf = 0;
+        return false;
+    }
+
+    uint Lo = 0u;
+    uint Hi = Count - 1u;
+    [loop]
+    for (uint iter = 0u; iter < 16u && Lo < Hi; ++iter)
+    {
+        uint Mid = (Lo + Hi) >> 1u;
+        FGPUEmissiveTriangle MidTri = EmBuf.Load<FGPUEmissiveTriangle>(Mid * sizeof(FGPUEmissiveTriangle));
+        if (U <= MidTri.CumulativeCDF) Hi = Mid;
+        else Lo = Mid + 1u;
+    }
+
+    FGPUEmissiveTriangle Tri = EmBuf.Load<FGPUEmissiveTriangle>(Lo * sizeof(FGPUEmissiveTriangle));
+    float S = sqrt(saturate(BaryU.x));
+    float B0 = 1.0 - S;
+    float B1 = BaryU.y * S;
+    float B2 = 1.0 - B0 - B1;
+
+    OutPos = Tri.V0 * B0 + Tri.V1 * B1 + Tri.V2 * B2;
+    float3 EdgeCross = cross(Tri.V1 - Tri.V0, Tri.V2 - Tri.V0);
+    float Len = length(EdgeCross);
+    OutNorm = (Len > 1e-6) ? (EdgeCross / Len) : float3(0.0, 0.0, -1.0);
+    OutEmissive = Tri.Emissive;
+    OutAreaPdf = Tri.Power / max(Tri.TotalPower * Tri.Area, 1e-20);
+    return (OutAreaPdf > 1e-20);
+}
+
+#ifdef UNICORN_ENABLE_RAY_QUERY
+float3 DDGIEvalEmissiveNEE(
+    in FDDGIVolumeUniformGPU Vol,
+    float3 HitPos,
+    float3 HitN,
+    float3 Albedo,
+    inout uint Rng)
+{
+    if (Vol.bUseHardwareRayQuery == 0u ||
+        Vol.EmissiveTriBufIdx == 0xFFFFFFFFu || Vol.EmissiveTriCount == 0u ||
+        Vol.GPUSceneRTInstInfoBufIdx == 0xFFFFFFFFu ||
+        Vol.GPUSceneRTIndexBufIdx == 0xFFFFFFFFu ||
+        Vol.GPUSceneVertexBufIdx == 0xFFFFFFFFu ||
+        Vol.GPUSceneRTTriMatBufIdx == 0xFFFFFFFFu ||
+        Vol.GPUSceneMaterialBufIdx == 0xFFFFFFFFu)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    ByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(Vol.EmissiveTriBufIdx)];
+    const uint NEECands = 4u;
+    float3 BestPos = 0, BestEm = 0;
+    float BestNdotL = 0.0, BestTarget = 0.0;
+    float WSum = 0.0;
+    float BaseU = DDGIRand01(Rng);
+    for (uint k = 0u; k < NEECands; ++k)
+    {
+        float3 LPos, LNorm, LEm;
+        float AreaPdf;
+        float U = frac(BaseU + float(k) / float(NEECands));
+        if (!DDGISampleEmissiveTriangle(EmBuf, Vol.EmissiveTriCount, U, float2(DDGIRand01(Rng), DDGIRand01(Rng)), LPos, LNorm, LEm, AreaPdf))
+            continue;
+        float3 ToL = LPos - HitPos;
+        float DistSq = dot(ToL, ToL);
+        if (DistSq < 1e-2) continue;
+        float3 Dir = ToL * rsqrt(DistSq);
+        float NdotL = dot(HitN, Dir);
+        float CosL = abs(dot(LNorm, -Dir));
+        if (NdotL <= 1e-4 || CosL <= 1e-4) continue;
+        float SolidAnglePdf = AreaPdf * max(DistSq, 1e-2) / max(CosL, 0.05);
+        float Target = dot(LEm, float3(0.2126, 0.7152, 0.0722)) * NdotL;
+        float w = Target / max(SolidAnglePdf, 1e-6);
+        WSum += w;
+        if (w > 0.0 && DDGIRand01(Rng) * WSum <= w)
+        {
+            BestPos = LPos; BestEm = LEm;
+            BestNdotL = NdotL; BestTarget = Target;
+        }
+    }
+    if (WSum <= 1e-6 || BestTarget <= 1e-6) return float3(0.0, 0.0, 0.0);
+
+    float3 ToL = BestPos - HitPos;
+    float Dist = length(ToL);
+    if (Dist <= 1e-2) return float3(0.0, 0.0, 0.0);
+    float3 Dir = ToL / Dist;
+    float HitBias = max(0.25, length(HitPos - Vol.CameraPos) * 0.0005);
+
+    float TMin = max(0.15, HitBias * 0.5);
+    float TMax = max(Dist - max(0.5, HitBias), 0.2);
+    if (TMax > TMin)
+    {
+        ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTInstInfoBufIdx)];
+        ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTIndexBufIdx)];
+        ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneVertexBufIdx)];
+        ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneRTTriMatBufIdx)];
+        ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(Vol.GPUSceneMaterialBufIdx)];
+        SamplerState RepSamp        = BindlessSamplers[NonUniformResourceIndex(Vol.LinearRepeatSamplerIdx)];
+
+        RayDesc SDesc;
+        SDesc.Origin    = HitPos + HitN * HitBias;
+        SDesc.Direction = Dir;
+        SDesc.TMin      = TMin;
+        SDesc.TMax      = TMax;
+
+        RayQuery<RAY_FLAG_NONE> SQ;
+        SQ.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(Vol.TLASSlot)], RAY_FLAG_NONE, 0xFFu, SDesc);
+        while (SQ.Proceed())
+        {
+            if (SQ.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                    SQ.CandidateInstanceID(), SQ.CandidatePrimitiveIndex(), SQ.CandidateTriangleBarycentrics(),
+                    InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                    Vol.SkinnedRTInstBufIdx, Vol.SkinnedRTInstCount, RepSamp))
+                {
+                    SQ.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        if (SQ.CommittedStatus() != COMMITTED_NOTHING)
+        {
+            float HitT = SQ.CommittedRayT();
+            uint InstIdx = SQ.CommittedInstanceID();
+            if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
+            {
+                return float3(0.0, 0.0, 0.0);
+            }
+            uint PrimIdx = SQ.CommittedPrimitiveIndex();
+            FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
+            uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
+            uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
+            FGPUMaterialData HitMat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
+            float3 HitEm = float3(HitMat.EmissiveColor[0], HitMat.EmissiveColor[1], HitMat.EmissiveColor[2]);
+            uint HitEmIdx = HitMat.EmissiveTexIdx & 0xFFFFu;
+            float HitEmLum = dot(HitEm, float3(0.2126, 0.7152, 0.0722));
+            if (!(HitEmLum >= 0.08 || (HitEmIdx != 0xFFFFu && HitT > Dist * 0.85)))
+            {
+                return float3(0.0, 0.0, 0.0);
+            }
+        }
+    }
+
+    float W_ris = WSum / (float(NEECands) * BestTarget);
+    float3 Contrib = (Albedo / PI) * BestEm * BestNdotL * W_ris;
+    return all(isfinite(Contrib)) ? Contrib : float3(0.0, 0.0, 0.0);
+}
+#endif
+
 float3 ShadeSurfaceHit(
     in FDDGIVolumeUniformGPU Vol,
     float3 HitPos,
     float3 HitN,
     float3 ViewDir,
     float3 Albedo,
-    float3 Emissive)
+    float3 Emissive,
+    inout uint Rng)
 {
     float3 SunDir = normalize(Vol.DirLightDir);
     float3 Radiance = Emissive;
@@ -50,6 +227,11 @@ float3 ShadeSurfaceHit(
     float SunVis = SampleCSMShadow(Vol.ShadowDataBufIdx, HitPos, HitN, 400.0);
     float NdotL = max(dot(HitN, SunDir), 0.0);
     Radiance += (Albedo / PI) * Vol.DirLightColor * Vol.DirLightIntensity * NdotL * SunVis;
+
+#ifdef UNICORN_ENABLE_RAY_QUERY
+    // 1b. Explicit Emissive Triangle NEE (4-candidate Talbot RIS) for accurate area-light diffuse bounce
+    Radiance += DDGIEvalEmissiveNEE(Vol, HitPos, HitN, Albedo, Rng);
+#endif
 
     // 2. Dynamic point lights lighting the hit surface (attenuation matched to ClusteredDeferredLighting)
     if (Vol.PointLightBufIdx != 0xFFFFFFFFu && Vol.PointLightCount > 0u)
@@ -117,7 +299,9 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     float3 LocalDir = SphericalFibonacci(RayIdx, Vol.RaysPerProbe);
     float3 RayDir = normalize(Vol.RandomBasis0 * LocalDir.x + Vol.RandomBasis1 * LocalDir.y + Vol.RandomBasis2 * LocalDir.z);
     float3 SunDir = normalize(Vol.DirLightDir);
-    float MaxProbeDist = length(float3(Vol.ProbeSpacingX, Vol.ProbeSpacingY, Vol.ProbeSpacingZ)) * 3.5;
+    float VolumeDiag = length(Vol.VolumeMax - Vol.VolumeMin);
+    float MaxProbeDist = max(length(float3(Vol.ProbeSpacingX, Vol.ProbeSpacingY, Vol.ProbeSpacingZ)) * 4.0, VolumeDiag * 1.25);
+    uint Rng = DDGIHashU32(ProbeIdx * 7919u + RayIdx * 104729u + Vol.FrameIndex * 26699u + 13u);
 
     float HitDist = MaxProbeDist;
     float3 Radiance = float3(0.0, 0.0, 0.0);
@@ -176,7 +360,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
             {
                 LoadSkinnedRTHit(InstIdx, PrimIdx, Bary, RayDir, Vol.SkinnedRTInstBufIdx, Vol.SkinnedRTInstCount, RepSamp, HitN, Albedo);
-                Radiance = ShadeSurfaceHit(Vol, HitPos, HitN, -RayDir, Albedo, Emissive);
+                Radiance = ShadeSurfaceHit(Vol, HitPos, HitN, -RayDir, Albedo, Emissive, Rng);
             }
             else
             {
@@ -229,7 +413,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
                         Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
                     }
 
-                    Radiance = ShadeSurfaceHit(Vol, HitPos, HitN, -RayDir, Albedo, Emissive);
+                    Radiance = ShadeSurfaceHit(Vol, HitPos, HitN, -RayDir, Albedo, Emissive, Rng);
                 }
             }
         }
@@ -268,7 +452,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
                 {
                     bHitVoxel = true;
                     HitDist = T;
-                    Radiance = ShadeSurfaceHit(Vol, P, -RayDir, -RayDir, V.rgb, float3(0.0, 0.0, 0.0));
+                    Radiance = ShadeSurfaceHit(Vol, P, -RayDir, -RayDir, V.rgb, float3(0.0, 0.0, 0.0), Rng);
                     break;
                 }
             }

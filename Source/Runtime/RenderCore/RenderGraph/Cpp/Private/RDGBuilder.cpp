@@ -12,6 +12,7 @@ uint64 FRDGTexturePool::EstimateTextureBytes(const FRHITextureDesc& Desc)
     {
     case EPixelFormat::R8_UNORM:            Bpp = 1; break;
     case EPixelFormat::R16G16_SFLOAT:       Bpp = 4; break;
+    case EPixelFormat::R32G32_SFLOAT:       Bpp = 8; break;
     case EPixelFormat::R16G16B16A16_UNORM:  Bpp = 8; break;
     case EPixelFormat::R16G16B16A16_SFLOAT: Bpp = 8; break;
     case EPixelFormat::D32_SFLOAT:          Bpp = 4; break;

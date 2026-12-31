@@ -614,7 +614,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     uint FullW = 1u, FullH = 1u;
     DepthTex.GetDimensions(FullW, FullH);
-    uint2 FullPx = min(DTid.xy * 2u, uint2(FullW - 1u, FullH - 1u));
+    uint2 Scale = uint2(max(1u, FullW / max(HalfW, 1u)), max(1u, FullH / max(HalfH, 1u)));
+    uint2 FullPx = min(DTid.xy * Scale, uint2(FullW - 1u, FullH - 1u));
     float2 UV = (float2(FullPx) + 0.5) / float2(float(FullW), float(FullH));
 
     float NearZ = View.NearZ;

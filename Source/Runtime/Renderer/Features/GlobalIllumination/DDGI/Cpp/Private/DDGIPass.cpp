@@ -74,7 +74,7 @@ FDDGIPass::FDDGIPass()
     };
     Desc.PrivateResources = {
         { "IrradianceAtlas[2]", LOCTEXT("Res_DDGI_Irr", "乒乓辐照度图集"), EPassResourceKind::Texture2D, "640×320 RGBA16F ×2", 0, IrrAtlasW * IrrAtlasH * 8ull * 2ull, true },
-        { "VisibilityAtlas[2]", LOCTEXT("Res_DDGI_Vis", "乒乓可见性图集"), EPassResourceKind::Texture2D, "1152×576 RG16F ×2",  0, VisAtlasW * VisAtlasH * 4ull * 2ull, true },
+        { "VisibilityAtlas[2]", LOCTEXT("Res_DDGI_Vis", "乒乓可见性图集"), EPassResourceKind::Texture2D, "1152×576 RG32F ×2",  0, VisAtlasW * VisAtlasH * 8ull * 2ull, true },
         { "RayRadianceBuffer",  LOCTEXT("Res_DDGI_Ray", "探针射线结果缓冲"), EPassResourceKind::Buffer, "2048×64×16B SSBO", 0, TotalProbes * RaysPerProbe * 16ull, true }
     };
 }
@@ -86,7 +86,7 @@ FPassMemoryFootprint FDDGIPass::GetMemoryFootprint(const FIntPoint& ViewportSize
     FP.CpuPersistentBytes = 0;
     FP.GpuPersistentBytes =
         static_cast<uint64>(IrrAtlasW) * IrrAtlasH * 8ull * 2ull +
-        static_cast<uint64>(VisAtlasW) * VisAtlasH * 4ull * 2ull +
+        static_cast<uint64>(VisAtlasW) * VisAtlasH * 8ull * 2ull +
         TotalProbes * 16ull +
         TotalProbes * RaysPerProbe * 16ull +
         GMaxFramesInFlight * (sizeof(FDDGIVolumeUniformGPU) + MaxDDGIPointLights * sizeof(FDDGIPointLightGPU));
@@ -144,7 +144,7 @@ bool FDDGIPass::Initialize(FDynamicRHI& RHI)
         FRHITextureDesc VisDesc = IrrDesc;
         VisDesc.Width = VisAtlasW;
         VisDesc.Height = VisAtlasH;
-        VisDesc.Format = EPixelFormat::R16G16_SFLOAT;
+        VisDesc.Format = EPixelFormat::R32G32_SFLOAT;
         VisDesc.DebugName = FString("DDGI_VisibilityAtlas_") + std::to_string(i);
         VisibilityAtlas[i] = RHI.CreateTexture2D(VisDesc);
         bAtlasInitialized[i] = false;
@@ -239,8 +239,8 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         Packed[i].Intensity = Src.Intensity;
     }
 
-    // Fit DDGI volume tightly inside scene bounds (-1% inset) so outer probes
-    // do not float outside enclosed rooms (e.g. Cornell Box) and leak sky light.
+    // Fit DDGI volume tightly inside scene bounds (-3% inset) so outer probes
+    // do not float outside or graze walls in enclosed rooms (e.g. Cornell Box).
     FVector BMin = SceneBounds.Min;
     FVector BMax = SceneBounds.Max;
     if ((BMax - BMin).SizeSquared() < 10.0f)
@@ -249,8 +249,8 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         BMax = FVector(1000.0f, 1000.0f, 600.0f);
     }
     const FVector Extent = BMax - BMin;
-    BMin = BMin + Extent * 0.01f;
-    BMax = BMax - Extent * 0.01f;
+    BMin = BMin + Extent * 0.03f;
+    BMax = BMax - Extent * 0.03f;
     const FVector VolExtent = BMax - BMin;
 
     const uint32 PrevIdx = AtlasReadIdx;
@@ -273,7 +273,11 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     Vol.ProbeCountY = ProbeCountY;
     Vol.ProbeCountZ = ProbeCountZ;
     ComputeRandomBasis(FrameCounter, Vol.RandomBasis0, Vol.RandomBasis1, Vol.RandomBasis2);
-    Vol.Hysteresis = std::clamp(Hysteresis, 0.0f, 0.99f);
+    const float TargetHyst = std::clamp(Hysteresis, 0.0f, 0.99f);
+    const float WarmupHyst = (FrameCounter > 0u)
+        ? (static_cast<float>(FrameCounter) / static_cast<float>(FrameCounter + 1u))
+        : 0.0f;
+    Vol.Hysteresis = bUsePrev ? std::min(TargetHyst, WarmupHyst) : 0.0f;
     Vol.NormalBiasCm = std::min(std::max(1.0f, NormalBiasCm), MinSpacing * 0.35f);
     Vol.RaysPerProbe = RaysPerProbe;
     const FVector LDir = (-Scene.DirectionalLight.Direction).GetSafeNormal();
@@ -310,7 +314,11 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         Vol.SkinnedRTInstBufIdx  = (SkinRTBuf && GPUScene->GetActiveSkinnedRTCount() > 0u) ? SkinRTBuf->GetBindlessIndex() : UINT32_MAX;
         Vol.SkinnedRTInstCount   = GPUScene ? GPUScene->GetActiveSkinnedRTCount() : 0u;
     }
+    Vol.EmissiveTriBufIdx        = (GPUScene && GPUScene->HasEmissiveTriangles()) ? GPUScene->EmissiveTriangleBuffer->GetBindlessIndex() : UINT32_MAX;
+    Vol.EmissiveTriCount         = (GPUScene && GPUScene->HasEmissiveTriangles()) ? GPUScene->GetEmissiveTriangleCount() : 0u;
+    Vol.EmissiveTriLookupBufIdx  = (GPUScene && GPUScene->HasEmissiveTriangles() && GPUScene->RTTriangleEmissiveIndexBuffer) ? GPUScene->RTTriangleEmissiveIndexBuffer->GetBindlessIndex() : UINT32_MAX;
     Vol.RTPad0                   = 0u;
+    Vol.RTPad1                   = 0u;
 
     FRDGTextureHandle CurrIrrH = Builder.RegisterExternalTexture(
         "DDGI_IrrAtlas_Curr", IrradianceAtlas[CurrIdx], bAtlasInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
