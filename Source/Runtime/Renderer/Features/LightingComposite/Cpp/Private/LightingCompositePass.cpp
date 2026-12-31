@@ -1,5 +1,6 @@
 #include "LightingCompositePass.h"
 #include "DynamicRHI.h"
+#include "GPUScene.h"
 #include "ShaderCompiler.h"
 #include "SharedGpuTypes.h"
 
@@ -104,7 +105,9 @@ FPassMemoryFootprint FLightingCompositePass::GetMemoryFootprint(const FIntPoint&
 
 bool FLightingCompositePass::Initialize(FDynamicRHI& RHI)
 {
+    bHardwareRayQueryAvailable = RHI.GetCapabilities().bRayQuery;
     LinearClampSampler  = RHI.CreateSampler({ ESamplerFilter::Linear,  ESamplerAddressMode::ClampToEdge, 1.0f });
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear,  ESamplerAddressMode::Repeat,      4.0f });
     NearestClampSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
@@ -116,8 +119,15 @@ bool FLightingCompositePass::Initialize(FDynamicRHI& RHI)
     CompositePSO = RHI.CreateComputePipelineState(
         RHI.CreateShader(EShaderFrequency::Compute, Out.SpirvBytes, "MainCS", "LightingComposite_CS"), "LightingComposite_PSO");
 
-    // M39-2 (PBR-03): Dynamic octahedral sky IBL prefilter + Split-Sum BRDF LUT + Specular Reflection pass
-    const auto SpecOut   = SCM.CompileShader({ "/Features/LightingComposite/SpecularReflection.usf", "MainCS", EShaderFrequency::Compute });
+    // M39-2 (PBR-03): Dynamic octahedral sky IBL prefilter + Split-Sum BRDF LUT + Specular Reflection pass (RayQuery / 3D SSR)
+    FShaderCompileRequest SpecReq{ "/Features/LightingComposite/SpecularReflection.usf", "MainCS", EShaderFrequency::Compute };
+    if (bHardwareRayQueryAvailable)
+    {
+        SpecReq.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+    }
+    FShaderPermutationKey RTKey;
+    RTKey.SetBool("USE_RAY_QUERY", bHardwareRayQueryAvailable);
+    const auto SpecOut   = SCM.CompilePermutation(SpecReq, RTKey);
     const auto Sky0Out   = SCM.CompileShader({ "/Features/LightingComposite/SkyIBLPrefilter.usf", "PrefilterSkyMip0CS", EShaderFrequency::Compute });
     const auto SkyGGXOut = SCM.CompileShader({ "/Features/LightingComposite/SkyIBLPrefilter.usf", "PrefilterSkyGGXCS", EShaderFrequency::Compute });
     const auto LutOut    = SCM.CompileShader({ "/Features/LightingComposite/SkyIBLPrefilter.usf", "IntegrateBRDFLUTCS", EShaderFrequency::Compute });
@@ -197,6 +207,7 @@ void FLightingCompositePass::Shutdown()
     SpecReflPSO.reset();
     CompositePSO.reset();
     NearestClampSampler.reset();
+    LinearRepeatSampler.reset();
     LinearClampSampler.reset();
     bBRDFLUTInitialized = false;
     bSkyIBLInitialized = false;
@@ -214,7 +225,9 @@ void FLightingCompositePass::AddToRDG(
     float GIIntensity,
     float SkyIBLScale,
     FRDGTextureHandle PrevCompositeHDR,
-    const FScene* Scene)
+    const FScene* Scene,
+    const FGPUScene* GPUScene,
+    uint64 FrameIndex)
 {
     if (!CompositePSO || !OutputCompositeHDR.IsValid())
     {
@@ -226,10 +239,40 @@ void FLightingCompositePass::AddToRDG(
 
     const uint32 Slot = static_cast<uint32>(FrameCounter++ % GMaxFramesInFlight);
     FRHIBufferRef ActiveUB = UniformBuffers[Slot];
+    const FVector SunDirForU = Scene
+        ? (-Scene->DirectionalLight.Direction).GetSafeNormal()
+        : FVector(0.35f, -0.45f, 0.82f).GetSafeNormal();
+    const float SunIntForU = Scene ? Scene->DirectionalLight.Intensity : 1.5f;
+    const FVector SunColForU = Scene
+        ? FVector(Scene->DirectionalLight.Color.X, Scene->DirectionalLight.Color.Y, Scene->DirectionalLight.Color.Z)
+        : FVector(1.0f, 0.96f, 0.90f);
+    const bool bUseRT = bHardwareRayQueryAvailable && GPUScene && GPUScene->HasAccelerationStructure();
+
     FLightingCompositeUniformGPU U{};
     U.InvViewProj.StoreFrom(View.InvViewProjMatrix);
-    U.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
-    U.Pad0 = 0.0f;
+    U.ViewProj.StoreFrom(View.ViewProjMatrix);
+    U.PrevViewProj.StoreFrom(View.PrevViewProjMatrix);
+    U.CameraPos                = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
+    U.NearZ                    = View.NearZ;
+    U.DirLightDir              = { SunDirForU.X, SunDirForU.Y, SunDirForU.Z };
+    U.DirLightIntensity        = SunIntForU;
+    U.DirLightColor            = { SunColForU.X, SunColForU.Y, SunColForU.Z };
+    U.FrameIndex               = static_cast<uint32>(FrameIndex);
+    U.bUseHardwareRayQuery     = bUseRT ? 1u : 0u;
+    U.TLASSlot                 = GPUScene ? GPUScene->GetActiveTLASSlot() : 0u;
+    U.LinearRepeatSamplerIdx   = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : LinearClampSampler->GetBindlessIndex();
+    U.GPUSceneInstanceBufIdx   = (GPUScene && GPUScene->InstanceBuffer) ? GPUScene->InstanceBuffer->GetBindlessIndex() : UINT32_MAX;
+    U.GPUSceneVertexBufIdx     = (GPUScene && GPUScene->VertexPoolBuffer) ? GPUScene->VertexPoolBuffer->GetBindlessIndex() : UINT32_MAX;
+    U.GPUSceneRTIndexBufIdx    = (GPUScene && GPUScene->RTIndexBuffer) ? GPUScene->RTIndexBuffer->GetBindlessIndex() : UINT32_MAX;
+    U.GPUSceneRTTriMatBufIdx   = (GPUScene && GPUScene->RTTriangleMaterialBuffer) ? GPUScene->RTTriangleMaterialBuffer->GetBindlessIndex() : UINT32_MAX;
+    U.GPUSceneMaterialBufIdx   = (GPUScene && GPUScene->MaterialBuffer) ? GPUScene->MaterialBuffer->GetBindlessIndex() : UINT32_MAX;
+    U.GPUSceneRTInstInfoBufIdx = (GPUScene && GPUScene->RTInstanceInfoBuffer) ? GPUScene->RTInstanceInfoBuffer->GetBindlessIndex() : UINT32_MAX;
+    {
+        FRHIBufferRef SkinRTBuf = GPUScene ? GPUScene->GetActiveSkinnedRTBuffer() : nullptr;
+        U.SkinnedRTInstBufIdx  = (SkinRTBuf && GPUScene->GetActiveSkinnedRTCount() > 0u) ? SkinRTBuf->GetBindlessIndex() : UINT32_MAX;
+        U.SkinnedRTInstCount   = GPUScene ? GPUScene->GetActiveSkinnedRTCount() : 0u;
+    }
+    U.Pad0 = 0u;
 
     // 1. One-time Split-Sum BRDF LUT integration & dynamic octahedral sky prefilter update
     FRDGTextureHandle LutH;

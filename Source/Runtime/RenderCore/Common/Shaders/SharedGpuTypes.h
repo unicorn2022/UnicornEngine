@@ -192,13 +192,34 @@ struct FCompactedTriMetaGPU
     UNICORN_UINT MaterialIndex;
 };
 
-// 80 bytes LightingComposite uniform buffer (camera pos + inverse VP for Fresnel KD)
+// 288 bytes LightingComposite / SpecularReflection uniform buffer (camera, sun, RayQuery RT bindings)
 struct FLightingCompositeUniformGPU
 {
-    FShaderMat4 InvViewProj;
-    UNICORN_FLOAT3 CameraPos;
-    float Pad0;
+    FShaderMat4 InvViewProj;               //   0..63
+    FShaderMat4 ViewProj;                  //  64..127
+    FShaderMat4 PrevViewProj;              // 128..191
+    UNICORN_FLOAT3 CameraPos;              // 192..203
+    float NearZ;                           // 204..207
+    UNICORN_FLOAT3 DirLightDir;            // 208..219
+    float DirLightIntensity;               // 220..223
+    UNICORN_FLOAT3 DirLightColor;          // 224..235
+    UNICORN_UINT FrameIndex;               // 236..239
+    UNICORN_UINT bUseHardwareRayQuery;     // 240..243
+    UNICORN_UINT TLASSlot;                 // 244..247
+    UNICORN_UINT LinearRepeatSamplerIdx;   // 248..251
+    UNICORN_UINT GPUSceneInstanceBufIdx;   // 252..255
+    UNICORN_UINT GPUSceneVertexBufIdx;     // 256..259
+    UNICORN_UINT GPUSceneRTIndexBufIdx;    // 260..263
+    UNICORN_UINT GPUSceneRTTriMatBufIdx;   // 264..267
+    UNICORN_UINT GPUSceneMaterialBufIdx;   // 268..271
+    UNICORN_UINT GPUSceneRTInstInfoBufIdx; // 272..275
+    UNICORN_UINT SkinnedRTInstBufIdx;      // 276..279
+    UNICORN_UINT SkinnedRTInstCount;       // 280..283
+    UNICORN_UINT Pad0;                     // 284..287
 };
+#ifdef __cplusplus
+static_assert(sizeof(FLightingCompositeUniformGPU) == 288, "FLightingCompositeUniformGPU must be 288 bytes");
+#endif
 
 // 304 bytes standalone Path Tracing uniform buffer (M23 Ground Truth + Shared Depth/Decals)
 struct FPathTracingUniformGPU
@@ -455,7 +476,7 @@ static_assert(sizeof(FGPUMaterialData) == 64, "FGPUMaterialData must be 64 bytes
 static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
 static_assert(sizeof(FGPUDrawMeshTasksIndirectCommand) == 12, "FGPUDrawMeshTasksIndirectCommand must be 12 bytes");
 static_assert(sizeof(FCompactedTriMetaGPU) == 8, "FCompactedTriMetaGPU must be 8 bytes");
-static_assert(sizeof(FLightingCompositeUniformGPU) == 80, "FLightingCompositeUniformGPU must be 80 bytes");
+static_assert(sizeof(FLightingCompositeUniformGPU) == 288, "FLightingCompositeUniformGPU must be 288 bytes");
 static_assert(sizeof(FPathTracingUniformGPU) == 304, "FPathTracingUniformGPU must be 304 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
@@ -833,7 +854,7 @@ static_assert(sizeof(FGPUMaterialData) == 64, "FGPUMaterialData must be 64 bytes
 static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
 static_assert(sizeof(FGPUDrawMeshTasksIndirectCommand) == 12, "FGPUDrawMeshTasksIndirectCommand must be 12 bytes");
 static_assert(sizeof(FCompactedTriMetaGPU) == 8, "FCompactedTriMetaGPU must be 8 bytes");
-static_assert(sizeof(FLightingCompositeUniformGPU) == 80, "FLightingCompositeUniformGPU must be 80 bytes");
+static_assert(sizeof(FLightingCompositeUniformGPU) == 288, "FLightingCompositeUniformGPU must be 288 bytes");
 static_assert(sizeof(FPathTracingUniformGPU) == 304, "FPathTracingUniformGPU must be 304 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");

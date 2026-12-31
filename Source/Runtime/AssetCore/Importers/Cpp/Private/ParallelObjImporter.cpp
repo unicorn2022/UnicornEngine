@@ -492,6 +492,10 @@ namespace
 
         int32 CurMatIdx = -1;
         std::unordered_map<uint32, bool> HasExplicitRoughness;
+        std::unordered_map<uint32, bool> HasNs;
+        std::unordered_map<uint32, float> ParsedNs;
+        std::unordered_map<uint32, bool> HasExplicitKs;
+        std::unordered_map<uint32, float> KsMax;
 
         FString Line;
         while (std::getline(In, Line))
@@ -579,15 +583,22 @@ namespace
                     HasExplicitRoughness[static_cast<uint32>(CurMatIdx)] = true;
                 }
             }
+            else if (Key == "Ks")
+            {
+                float R = 0.0f, G = 0.0f, B = 0.0f;
+                if (std::sscanf(Val.c_str(), "%f %f %f", &R, &G, &B) >= 3)
+                {
+                    HasExplicitKs[static_cast<uint32>(CurMatIdx)] = true;
+                    KsMax[static_cast<uint32>(CurMatIdx)] = std::max({ R, G, B });
+                }
+            }
             else if (Key == "Ns")
             {
-                if (!HasExplicitRoughness[static_cast<uint32>(CurMatIdx)])
+                float Ns = 100.0f;
+                if (std::sscanf(Val.c_str(), "%f", &Ns) == 1)
                 {
-                    float Ns = 100.0f;
-                    if (std::sscanf(Val.c_str(), "%f", &Ns) == 1)
-                    {
-                        Mat.Roughness = std::clamp(std::sqrt(2.0f / (std::max(Ns, 0.0f) + 2.0f)), 0.08f, 0.98f);
-                    }
+                    HasNs[static_cast<uint32>(CurMatIdx)] = true;
+                    ParsedNs[static_cast<uint32>(CurMatIdx)] = Ns;
                 }
             }
             else if (Key == "map_Kd")
@@ -628,6 +639,25 @@ namespace
                 Mat.bAlphaMasked = true;
                 Mat.bDoubleSided = true;
                 Mat.AlphaCutoff = 0.5f;
+            }
+        }
+
+        // Order-independent post-pass: explicitly zero-specular (Ks 0 0 0) diffuse materials are matte,
+        // even if a legacy exporter emitted a default Ns (e.g., CornellBox-Original.mtl Ns 10.0).
+        for (size_t i = 0; i < OutMaterials.size(); ++i)
+        {
+            const uint32 Idx = static_cast<uint32>(i);
+            auto& Mat = OutMaterials[i];
+            if (!HasExplicitRoughness[Idx] && Mat.MetallicRoughnessTexturePath.empty())
+            {
+                if (HasExplicitKs[Idx] && KsMax[Idx] <= 1e-4f)
+                {
+                    Mat.Roughness = 0.95f;
+                }
+                else if (HasNs[Idx])
+                {
+                    Mat.Roughness = std::clamp(std::sqrt(2.0f / (std::max(ParsedNs[Idx], 0.0f) + 2.0f)), 0.08f, 0.98f);
+                }
             }
         }
     }

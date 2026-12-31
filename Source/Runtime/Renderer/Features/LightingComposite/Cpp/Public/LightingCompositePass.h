@@ -35,7 +35,9 @@ public:
         float GIIntensity = 1.0f,
         float SkyIBLScale = 1.0f,
         FRDGTextureHandle PrevCompositeHDR = {},
-        const FScene* Scene = nullptr);
+        const FScene* Scene = nullptr,
+        const class FGPUScene* GPUScene = nullptr,
+        uint64 FrameIndex = 0);
 
 private:
     static constexpr uint32 SkyIBLSize = 128;
@@ -44,6 +46,7 @@ private:
 
     FRenderPassDesc Desc;
     FRHISamplerRef LinearClampSampler;
+    FRHISamplerRef LinearRepeatSampler;
     FRHISamplerRef NearestClampSampler;
     FRHIComputePipelineStateRef CompositePSO;
     FRHIComputePipelineStateRef SpecReflPSO;
@@ -53,6 +56,7 @@ private:
     FRHITextureRef SkyEnvMip0Tex;
     FRHITextureRef PrefilteredSkyTex;
     FRHITextureRef BRDFLUTTex;
+    bool bHardwareRayQueryAvailable = false;
     bool bBRDFLUTInitialized = false;
     bool bSkyIBLInitialized = false;
     FVector CachedSunDir{ 0.0f, 0.0f, 0.0f };

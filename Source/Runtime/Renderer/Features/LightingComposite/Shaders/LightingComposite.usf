@@ -231,7 +231,39 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float NdotV = saturate(dot(N, V));
         float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
         float2 EnvBRDF = BindlessTextures[NonUniformResourceIndex(PC.BRDFLUTIdx)].SampleLevel(LinSamp, float2(NdotV, Roughness), 0).rg;
-        float3 SpecReflRadiance = BindlessTextures[NonUniformResourceIndex(PC.SpecReflIdx)].Load(int3(DTid.xy, 0)).rgb;
+        Texture2D SpecReflTex = BindlessTextures[NonUniformResourceIndex(PC.SpecReflIdx)];
+        float3 SpecReflRadiance = SpecReflTex.Load(int3(DTid.xy, 0)).rgb;
+        if (Roughness >= 0.12)
+        {
+            int Step = (Roughness < 0.35) ? 1 : 2;
+            float3 SumR = SpecReflRadiance;
+            float WSumR = 1.0;
+            float FullInvZ = 1.0 / max(Depth, 1e-6);
+            int2 MaxPx = int2(int(PC.ViewportWidth) - 1, int(PC.ViewportHeight) - 1);
+            [unroll]
+            for (int dy = -1; dy <= 1; ++dy)
+            {
+                [unroll]
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    if (dx == 0 && dy == 0) continue;
+                    int2 P = clamp(int2(DTid.xy) + int2(dx, dy) * Step, int2(0, 0), MaxPx);
+                    float TapD = DepthTex.Load(int3(P, 0)).r;
+                    if (TapD <= 1e-6) continue;
+                    float3 TapN = DecodeOctNormal(GBBTex.Load(int3(P, 0)).xy);
+                    float TapInvZ = 1.0 / max(TapD, 1e-6);
+                    float RelD = abs(TapInvZ - FullInvZ) / max(FullInvZ, 1e-4);
+                    float NDot = dot(TapN, N);
+                    if (RelD < 0.03 && NDot > 0.88)
+                    {
+                        float W = exp(-float(dx * dx + dy * dy) * 0.5) * exp(-RelD * 30.0) * pow(NDot, 16.0);
+                        SumR += SpecReflTex.Load(int3(P, 0)).rgb * W;
+                        WSumR += W;
+                    }
+                }
+            }
+            SpecReflRadiance = SumR / max(WSumR, 1e-5);
+        }
         SpecIndirect = SpecReflRadiance * (F0 * EnvBRDF.x + EnvBRDF.y) * AO;
     }
     float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity + SpecIndirect;

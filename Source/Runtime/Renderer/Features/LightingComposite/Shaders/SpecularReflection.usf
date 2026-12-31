@@ -1,8 +1,10 @@
 // ============================================================================
-// Glossy Specular Reflection Pass (Hi-Z/Screen-Space SSR + Prefiltered Sky IBL)
-// M39-2 (PBR-03): Traces along R = reflect(-V, N) instead of reusing diffuse GI
+// Glossy Specular Reflection Pass
+// - Path A (USE_RAY_QUERY=1): Hardware VK_KHR_ray_query along R = reflect(-V, N)
+// - Path B (Fallback): Exact 3D perspective clip-space SSR with binary refine
 // ============================================================================
 #include "/Engine/Common/BRDF.ush"
+#include "/Engine/Common/RayQueryAlphaMask.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 
 struct FSpecularReflectionPC
@@ -28,6 +30,11 @@ struct FSpecularReflectionPC
 [[vk::push_constant]]
 ConstantBuffer<FSpecularReflectionPC> PC;
 
+float ReflLuminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -48,18 +55,29 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
     float2 UV = (float2(DTid.xy) + 0.5) * InvVP;
 
-    float4 GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].Load(int3(DTid.xy, 0));
+    Texture2D GBBTex = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)];
+    float4 GBB = GBBTex.Load(int3(DTid.xy, 0));
     float3 N = DecodeOctNormal(GBB.xy);
     float Roughness = clamp(GBB.z, 0.05, 1.0);
 
     ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
     FLightingCompositeUniformGPU U = UBuf.Load<FLightingCompositeUniformGPU>(0u);
-    float4x4 InvVPMat = UnpackMat4(U.InvViewProj);
+    float4x4 InvVPMat     = UnpackMat4(U.InvViewProj);
+    float4x4 ViewProjMat  = UnpackMat4(U.ViewProj);
+    float4x4 PrevVPMat    = UnpackMat4(U.PrevViewProj);
+
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVPMat);
-    float3 V = normalize(U.CameraPos - WorldPos);
+    float3 ToCam = U.CameraPos - WorldPos;
+    float ViewDist = length(ToCam);
+    float3 V = ToCam / max(ViewDist, 1e-4);
+    if (dot(N, V) < 0.0)
+    {
+        N = -N;
+    }
     float3 R = reflect(-V, N);
 
-    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+    SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
 
     // Far-field prefiltered octahedral sky IBL along reflection vector R
     float3 SkyRefl = float3(0.0, 0.0, 0.0);
@@ -75,55 +93,285 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         SkyRefl = lerp(float3(0.08, 0.08, 0.09), float3(0.28, 0.36, 0.48), HemiR) * PC.SkyIBLScale;
     }
 
-    // Screen-space glossy reflection ray march along R (when previous composite HDR is available)
+    // Smooth glossy fade: full sharpness for <= 0.30, skip tracing entirely for matte >= 0.65
+    float RoughFade = saturate((0.65 - Roughness) / 0.35);
+    if (RoughFade <= 1e-3)
+    {
+        OutRefl[DTid.xy] = float4(SkyRefl, 0.0);
+        return;
+    }
+
+    float RayBias = max(0.25, ViewDist * 0.0005);
     float3 HitColor = float3(0.0, 0.0, 0.0);
     float HitConf = 0.0;
-    if (PC.bHasPrevHDR != 0u && Roughness < 0.75)
-    {
-        // Reconstruct ViewProj from InvViewProj via world-space ray marching with binary depth check
-        // Derive approximate ray step scale from view distance
-        float ViewDist = length(U.CameraPos - WorldPos);
-        float StepWorld = clamp(ViewDist * 0.03, 4.0, 60.0);
-        // Estimate screen projection using finite differences of ReconstructWorldPos
-        float3 WorldRight = ReconstructWorldPos(UV + float2(InvVP.x, 0.0), Depth, InvVPMat) - WorldPos;
-        float3 WorldDown  = ReconstructWorldPos(UV + float2(0.0, InvVP.y), Depth, InvVPMat) - WorldPos;
-        float RightLenSq = max(dot(WorldRight, WorldRight), 1e-6);
-        float DownLenSq  = max(dot(WorldDown, WorldDown), 1e-6);
-        float2 ScreenDir = float2(dot(R, WorldRight) / RightLenSq, dot(R, WorldDown) / DownLenSq);
-        float ScreenLen = length(ScreenDir);
+    bool bUsedRT = false;
 
-        if (ScreenLen > 1e-4)
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+    if (U.bUseHardwareRayQuery != 0u &&
+        U.GPUSceneInstanceBufIdx != 0xFFFFFFFFu &&
+        U.GPUSceneVertexBufIdx != 0xFFFFFFFFu &&
+        U.GPUSceneRTIndexBufIdx != 0xFFFFFFFFu &&
+        U.GPUSceneRTTriMatBufIdx != 0xFFFFFFFFu &&
+        U.GPUSceneMaterialBufIdx != 0xFFFFFFFFu &&
+        U.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu)
+    {
+        bUsedRT = true;
+
+        ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTInstInfoBufIdx)];
+        ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTIndexBufIdx)];
+        ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneVertexBufIdx)];
+        ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneInstanceBufIdx)];
+        ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTTriMatBufIdx)];
+        ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneMaterialBufIdx)];
+        SamplerState RepSamp        = BindlessSamplers[NonUniformResourceIndex(U.LinearRepeatSamplerIdx)];
+
+        float3 RayOrigin = WorldPos + N * RayBias;
+        RayDesc Desc;
+        Desc.Origin    = RayOrigin;
+        Desc.Direction = R;
+        Desc.TMin      = max(0.15, RayBias * 0.5);
+        Desc.TMax      = 1e6;
+
+        RayQuery<RAY_FLAG_NONE> Q;
+        Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_NONE, 0xFFu, Desc);
+        while (Q.Proceed())
         {
-            SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
-            Texture2D PrevHDRTex = BindlessTextures[NonUniformResourceIndex(PC.PrevHDRIdx)];
-            float2 StepUV = (ScreenDir / ScreenLen) * InvVP * 4.0;
-            float2 CurUV = UV + StepUV * 2.0;
-            const uint MaxSteps = 20u;
-            for (uint s = 0u; s < MaxSteps; ++s)
+            if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
             {
-                if (any(CurUV < 0.01) || any(CurUV > 0.99)) break;
-                float SampleDepth = DepthTex.SampleLevel(NearSamp, CurUV, 0).r;
-                if (SampleDepth > 1e-6)
+                if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                    Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
+                    InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                    U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp))
                 {
-                    float3 SamplePos = ReconstructWorldPos(CurUV, SampleDepth, InvVPMat);
-                    float3 Delta = SamplePos - WorldPos;
-                    float ProjDist = dot(Delta, R);
-                    if (ProjDist > StepWorld * 0.5)
+                    Q.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+
+        if (Q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+        {
+            float HitT = Q.CommittedRayT();
+            float3 HitPos = RayOrigin + R * HitT;
+            uint InstIdx = Q.CommittedInstanceID();
+            uint PrimIdx = Q.CommittedPrimitiveIndex();
+            float2 Bary  = Q.CommittedTriangleBarycentrics();
+
+            float3 HitNorm     = -R;
+            float3 HitAlbedo   = float3(0.75, 0.75, 0.75);
+            float3 HitEmissive = float3(0.0, 0.0, 0.0);
+
+            if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
+            {
+                LoadSkinnedRTHit(InstIdx, PrimIdx, Bary, R, U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp, HitNorm, HitAlbedo);
+            }
+            else
+            {
+                float W0 = 1.0 - Bary.x - Bary.y;
+                FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
+                uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
+
+                FTriangleIndicesGPU Tri = RTIdxBuf.Load<FTriangleIndicesGPU>(GlobalTriIdx * sizeof(FTriangleIndicesGPU));
+                uint I0 = Info.BaseVertex + Tri.I0;
+                uint I1 = Info.BaseVertex + Tri.I1;
+                uint I2 = Info.BaseVertex + Tri.I2;
+
+                FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>(I0 * sizeof(FStaticMeshVertexGPU));
+                FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>(I1 * sizeof(FStaticMeshVertexGPU));
+                FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>(I2 * sizeof(FStaticMeshVertexGPU));
+                float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
+                float2 HitUV  = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
+
+                FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * sizeof(FGPUSceneInstance));
+                float4x4 WMat = UnpackMat4FromArray(Inst.WorldMatrix);
+                HitNorm = TransformLocalNormalToWorld(LocalN, WMat);
+                if (dot(HitNorm, R) > 0.0) HitNorm = -HitNorm;
+
+                uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
+                FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
+
+                HitAlbedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
+                uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+                if (AlbedoIdx != 0xFFFFu)
+                {
+                    HitAlbedo *= BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, HitUV, 1.0).rgb;
+                }
+                HitEmissive = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
+                uint EmIdx = Mat.EmissiveTexIdx & 0xFFFFu;
+                if (EmIdx != 0xFFFFu)
+                {
+                    HitEmissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, HitUV, 1.0).rgb;
+                }
+            }
+
+            bool bGotPrevHDR = false;
+            if (PC.bHasPrevHDR != 0u && ReflLuminance(HitEmissive) <= 1e-3)
+            {
+                float4 PrevClip = mul(PrevVPMat, float4(HitPos, 1.0));
+                if (PrevClip.w > 1e-4)
+                {
+                    float2 PrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+                    if (all(PrevUV >= 0.002) && all(PrevUV <= 0.998))
                     {
-                        float PerpDist = length(Delta - R * ProjDist);
-                        float Thickness = clamp(ProjDist * 0.12, 6.0, 90.0);
-                        if (PerpDist < Thickness)
+                        float SceneD = DepthTex.SampleLevel(NearSamp, PrevUV, 0).r;
+                        if (SceneD > 1e-6)
                         {
-                            float EdgeFade = saturate(min(min(CurUV.x, 1.0 - CurUV.x), min(CurUV.y, 1.0 - CurUV.y)) * 10.0);
-                            float RoughFade = saturate(1.0 - (Roughness - 0.15) / 0.60);
-                            HitColor = PrevHDRTex.SampleLevel(LinSamp, CurUV, Roughness * 3.0).rgb;
-                            HitConf = EdgeFade * RoughFade;
-                            break;
+                            float HitLinZ   = U.NearZ / max(PrevClip.z / PrevClip.w, 1e-6);
+                            float SceneLinZ = U.NearZ / max(SceneD, 1e-6);
+                            float3 SceneN   = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, PrevUV, 0).xy);
+                            float3 HitToCam = normalize(U.CameraPos - HitPos);
+                            if (dot(SceneN, HitToCam) < 0.0) SceneN = -SceneN;
+                            if (abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.04 && dot(HitNorm, SceneN) > 0.65)
+                            {
+                                Texture2D PrevHDRTex = BindlessTextures[NonUniformResourceIndex(PC.PrevHDRIdx)];
+                                HitColor = PrevHDRTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
+                                bGotPrevHDR = all(isfinite(HitColor));
+                            }
                         }
                     }
                 }
-                CurUV += StepUV;
-                StepUV *= 1.12;
+            }
+
+            if (!bGotPrevHDR)
+            {
+                HitColor = HitEmissive;
+                float3 SunDir = normalize(U.DirLightDir);
+                float NdotL = max(dot(HitNorm, SunDir), 0.0);
+                if (U.DirLightIntensity > 1e-4 && NdotL > 0.0)
+                {
+                    float HitBias = max(0.25, length(HitPos - U.CameraPos) * 0.0005);
+                    RayDesc SDesc;
+                    SDesc.Origin    = HitPos + HitNorm * HitBias;
+                    SDesc.Direction = SunDir;
+                    SDesc.TMin      = max(0.05, HitBias * 0.25);
+                    SDesc.TMax      = 1e6;
+                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> SQ;
+                    SQ.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, SDesc);
+                    while (SQ.Proceed())
+                    {
+                        if (SQ.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                        {
+                            if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                                SQ.CandidateInstanceID(), SQ.CandidatePrimitiveIndex(), SQ.CandidateTriangleBarycentrics(),
+                                InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                                U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp))
+                            {
+                                SQ.CommitNonOpaqueTriangleHit();
+                            }
+                        }
+                    }
+                    float SunVis = (SQ.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
+                    HitColor += (HitAlbedo / PI) * U.DirLightColor * U.DirLightIntensity * NdotL * SunVis;
+                }
+                HitColor += HitAlbedo * (SkyRefl * 0.35);
+            }
+
+            if (!all(isfinite(HitColor)))
+            {
+                HitColor = float3(0.0, 0.0, 0.0);
+            }
+            HitConf = RoughFade;
+        }
+    }
+#endif
+
+    // Path B: Exact 3D perspective clip-space SSR fallback with binary refinement
+    if (!bUsedRT && PC.bHasPrevHDR != 0u)
+    {
+        float3 P0 = WorldPos + N * RayBias;
+        float MaxDist = clamp(ViewDist * 3.0, 200.0, 2000.0);
+        float3 P1 = P0 + R * MaxDist;
+
+        float4 Clip0 = mul(ViewProjMat, float4(P0, 1.0));
+        float4 Clip1 = mul(ViewProjMat, float4(P1, 1.0));
+        float MinW = max(U.NearZ * 1.05, 1.0);
+        if (Clip0.w > MinW)
+        {
+            if (Clip1.w < MinW)
+            {
+                float Alpha = saturate((Clip0.w - MinW) / max(Clip0.w - Clip1.w, 1e-4));
+                P1 = lerp(P0, P1, Alpha);
+            }
+
+            float Jitter = frac(52.9829189 * frac(dot(float2(DTid.xy), float2(0.06711056, 0.00583715)) + float(U.FrameIndex & 63u) * 0.0618034));
+            const uint MaxSteps = 48u;
+            float PrevT = 0.0;
+            float PrevDeltaZ = -1.0;
+
+            for (uint s = 1u; s <= MaxSteps; ++s)
+            {
+                float TNorm = (float(s) - 1.0 + Jitter) / float(MaxSteps);
+                float T = pow(saturate(TNorm), 1.35);
+                if (T <= PrevT) continue;
+
+                float3 SamplePos = lerp(P0, P1, T);
+                float4 Clip = mul(ViewProjMat, float4(SamplePos, 1.0));
+                if (Clip.w <= MinW) break;
+                float2 CurUV = (Clip.xy / Clip.w) * 0.5 + 0.5;
+                if (any(CurUV < 0.005) || any(CurUV > 0.995)) break;
+
+                float SceneD = DepthTex.SampleLevel(NearSamp, CurUV, 0).r;
+                if (SceneD <= 1e-6)
+                {
+                    PrevT = T;
+                    PrevDeltaZ = -1.0;
+                    continue;
+                }
+
+                float RayLinZ   = U.NearZ / max(Clip.z / Clip.w, 1e-6);
+                float SceneLinZ = U.NearZ / max(SceneD, 1e-6);
+                float DeltaZ    = RayLinZ - SceneLinZ;
+                float Thickness = clamp(SceneLinZ * 0.025, 2.0, 20.0);
+
+                if (PrevDeltaZ <= 0.0 && DeltaZ > 0.0 && DeltaZ < Thickness)
+                {
+                    float LoT = PrevT;
+                    float HiT = T;
+                    [unroll]
+                    for (uint b = 0u; b < 4u; ++b)
+                    {
+                        float MidT = 0.5 * (LoT + HiT);
+                        float3 MidPos = lerp(P0, P1, MidT);
+                        float4 MidClip = mul(ViewProjMat, float4(MidPos, 1.0));
+                        if (MidClip.w <= MinW) break;
+                        float2 MidUV = (MidClip.xy / MidClip.w) * 0.5 + 0.5;
+                        float MidD = DepthTex.SampleLevel(NearSamp, MidUV, 0).r;
+                        if (MidD > 1e-6)
+                        {
+                            float MidRayZ = U.NearZ / max(MidClip.z / MidClip.w, 1e-6);
+                            float MidSceneZ = U.NearZ / max(MidD, 1e-6);
+                            if (MidRayZ > MidSceneZ) HiT = MidT;
+                            else LoT = MidT;
+                        }
+                        else
+                        {
+                            LoT = MidT;
+                        }
+                    }
+
+                    float3 HitPos = lerp(P0, P1, HiT);
+                    float4 HitClip = mul(ViewProjMat, float4(HitPos, 1.0));
+                    if (HitClip.w > MinW)
+                    {
+                        float2 HitUV = (HitClip.xy / HitClip.w) * 0.5 + 0.5;
+                        float3 HitSceneN = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, HitUV, 0).xy);
+                        if (all(HitUV >= 0.005) && all(HitUV <= 0.995) && dot(HitSceneN, -R) > 0.05)
+                        {
+                            float4 PrevClip = mul(PrevVPMat, float4(HitPos, 1.0));
+                            float2 PrevUV = (PrevClip.w > 1e-4) ? ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5) : HitUV;
+                            if (all(PrevUV >= 0.002) && all(PrevUV <= 0.998))
+                            {
+                                float EdgeFade = saturate(min(min(PrevUV.x, 1.0 - PrevUV.x), min(PrevUV.y, 1.0 - PrevUV.y)) * 10.0);
+                                Texture2D PrevHDRTex = BindlessTextures[NonUniformResourceIndex(PC.PrevHDRIdx)];
+                                HitColor = PrevHDRTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
+                                HitConf = EdgeFade * RoughFade;
+                            }
+                        }
+                    }
+                    break;
+                }
+
+                PrevT = T;
+                PrevDeltaZ = DeltaZ;
             }
         }
     }

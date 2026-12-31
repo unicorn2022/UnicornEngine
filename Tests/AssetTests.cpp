@@ -439,6 +439,52 @@ int main()
         }
     }
 
+    // 13. Regression test: OBJ/MTL material with Ks 0 0 0 must import as matte (even if Ns precedes Ks)
+    {
+        const std::filesystem::path TempDir = std::filesystem::temp_directory_path() / "unicorn_mtl_matte_test";
+        std::filesystem::create_directories(TempDir);
+        const std::filesystem::path MtlPath = TempDir / "matte.mtl";
+        const std::filesystem::path ObjPath = TempDir / "matte.obj";
+        {
+            std::ofstream MtlOut(MtlPath, std::ios::binary | std::ios::trunc);
+            MtlOut << "newmtl MatteWall\nNs 10.0000\nKd 0.72 0.71 0.68\nKs 0 0 0\n\n"
+                   << "newmtl GlossyTrim\nNs 100.0000\nKd 0.5 0.5 0.5\nKs 0.5 0.5 0.5\n";
+        }
+        {
+            std::ofstream ObjOut(ObjPath, std::ios::binary | std::ios::trunc);
+            ObjOut << "mtllib matte.mtl\n"
+                   << "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+                   << "v 2 0 0\nv 3 0 0\nv 2 1 0\n"
+                   << "usemtl MatteWall\nf 1 2 3\n"
+                   << "usemtl GlossyTrim\nf 4 5 6\n";
+        }
+
+        FAssimpImporter MtlImporter;
+        auto TestMesh = MtlImporter.ImportStaticMesh(ObjPath.string());
+        std::error_code Ec;
+        std::filesystem::remove_all(TempDir, Ec);
+
+        check(TestMesh != nullptr && TestMesh->RenderData.Materials.size() >= 2);
+        bool bFoundMatte = false;
+        bool bFoundGlossy = false;
+        for (const auto& M : TestMesh->RenderData.Materials)
+        {
+            if (M.Name == "MatteWall")
+            {
+                checkf(M.Roughness >= 0.90f, "MatteWall (Ks=0, Ns=10) roughness expected >= 0.90, got %.3f", M.Roughness);
+                bFoundMatte = true;
+            }
+            else if (M.Name == "GlossyTrim")
+            {
+                const float Expected = std::sqrt(2.0f / (100.0f + 2.0f));
+                checkf(std::abs(M.Roughness - Expected) < 0.03f, "GlossyTrim roughness expected ~%.3f, got %.3f", Expected, M.Roughness);
+                bFoundGlossy = true;
+            }
+        }
+        check(bFoundMatte && bFoundGlossy);
+        UNICORN_LOG(LogAssetCore, Display, "[PASS] OBJ/MTL 零高光 (Ks=0) 哑光粗糙度回归测试");
+    }
+
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");
     return 0;
 }

@@ -1056,6 +1056,15 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
         {
             MatData.Roughness = 1.0f;
         }
+        else if (MatData.MetallicRoughnessTexturePath.empty())
+        {
+            aiColor4D SpecCol(0.0f, 0.0f, 0.0f, 1.0f);
+            if (aiGetMaterialColor(Mat, AI_MATKEY_COLOR_SPECULAR, &SpecCol) == AI_SUCCESS &&
+                std::max({ SpecCol.r, SpecCol.g, SpecCol.b }) <= 1e-4f)
+            {
+                MatData.Roughness = 0.95f;
+            }
+        }
 
         aiColor4D Emissive(0.0f, 0.0f, 0.0f, 1.0f);
         if (aiGetMaterialColor(Mat, AI_MATKEY_COLOR_EMISSIVE, &Emissive) == AI_SUCCESS)
