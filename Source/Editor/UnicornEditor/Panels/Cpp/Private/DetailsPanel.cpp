@@ -54,108 +54,8 @@ namespace
             ImGui::TextDisabled("纯光追独立模式（零光栅化，用于 Ground Truth 参考）。");
         }
 
-        // 0.1 Intermediate Buffer / Output Preview Selector (migrated from Render Graph Editor)
-        struct FPreviewOption
-        {
-            const char* Label;
-            const char* PinName;
-            EPinInspectMode Mode;
-        };
-        static const FPreviewOption GRasterPreviews[] = {
-            { "GBuffer: 基础色 (Albedo)",                "Albedo",             EPinInspectMode::Albedo },
-            { "GBuffer: 金属度 (Metallic)",              "Metallic",           EPinInspectMode::Metallic },
-            { "GBuffer: 世界法线 (WorldNormal)",         "WorldNormal",        EPinInspectMode::WorldNormal },
-            { "GBuffer: 粗糙度 (Roughness)",             "Roughness",          EPinInspectMode::Roughness },
-            { "GBuffer: 自发光 (Emissive)",              "Emissive",           EPinInspectMode::HDRACES },
-            { "GBuffer: 环境遮蔽 (AO)",                  "AmbientOcclusion",   EPinInspectMode::AmbientOcclusion },
-            { "场景深度 (SceneDepth)",                   "SceneDepth",         EPinInspectMode::SceneDepth },
-            { "运动向量 (MotionVector)",                 "MotionVector",       EPinInspectMode::MotionVector },
-            { "Hi-Z 深度金字塔 (HiZPyramid)",            "HiZPyramid",         EPinInspectMode::HiZPyramid },
-            { "级联阴影图集 (ShadowAtlas)",              "ShadowAtlas",        EPinInspectMode::ShadowAtlas },
-            { "直接光照 HDR (SceneColorHDR)",            "SceneColorHDR",      EPinInspectMode::HDRACES },
-            { "全局光照辐照度 (GIIrradiance)",           "GIIrradiance",       EPinInspectMode::HDRACES },
-            { "SSGI / ReSTIR 降噪输出 (SSGIIrradiance)", "SSGIIrradiance",     EPinInspectMode::HDRACES },
-            { "DDGI 辐照度 (DDGIIrradiance)",            "DDGIIrradiance",     EPinInspectMode::HDRACES },
-            { "DDGI 探针图集 (DDGIAtlas)",               "DDGIAtlas",          EPinInspectMode::HDRACES },
-            { "光照合成 HDR (CompositeHDR)",             "CompositeHDR",       EPinInspectMode::HDRACES },
-            { "大气与体积云 HDR (SkyAndCloudHDR)",       "SkyAndCloudHDR",     EPinInspectMode::HDRACES },
-            { "半透明合成 HDR (TranslucentHDR)",         "TranslucentHDR",     EPinInspectMode::HDRACES },
-            { "粒子与公告牌 HDR (ParticleHDR)",          "ParticleHDR",        EPinInspectMode::HDRACES },
-            { "TAA / 超分输出 HDR (TemporalAAHDR)",      "TemporalAAHDR",      EPinInspectMode::HDRACES }
-        };
-        static const FPreviewOption GRayTracingPreviews[] = {
-            { "单帧光追输出 (PathTracingHDR)",           "PathTracingHDR",     EPinInspectMode::HDRACES },
-            { "渐进累积输出 (AccumulatedHDR)",           "AccumulatedHDR",     EPinInspectMode::HDRACES },
-            { "光追降噪输出 (DenoisedHDR)",              "DenoisedHDR",        EPinInspectMode::HDRACES },
-            { "光追引导: 基础色 (PTGuideAlbedo)",        "PTGuideAlbedo",      EPinInspectMode::Albedo },
-            { "光追引导: 世界法线 (PTGuideNormalDepth)", "PTGuideNormalDepth", EPinInspectMode::WorldNormal },
-            { "光追运动向量 (PTMotionVector)",           "PTMotionVector",     EPinInspectMode::MotionVector },
-            { "场景深度 (SceneDepth)",                   "SceneDepth",         EPinInspectMode::SceneDepth },
-            { "大气与体积云 HDR (SkyAndCloudHDR)",       "SkyAndCloudHDR",     EPinInspectMode::HDRACES },
-            { "半透明合成 HDR (TranslucentHDR)",         "TranslucentHDR",     EPinInspectMode::HDRACES },
-            { "粒子与公告牌 HDR (ParticleHDR)",          "ParticleHDR",        EPinInspectMode::HDRACES }
-        };
-
-        const FPreviewOption* PreviewOpts = (ActiveMode == ERenderPipelineMode::RayTracing) ? GRayTracingPreviews : GRasterPreviews;
-        const size_t PreviewCount = (ActiveMode == ERenderPipelineMode::RayTracing)
-            ? (sizeof(GRayTracingPreviews) / sizeof(GRayTracingPreviews[0]))
-            : (sizeof(GRasterPreviews) / sizeof(GRasterPreviews[0]));
-
-        const FString FinalOutLabel = LOCTEXT("Details_FinalOutput", "最终输出 (正常渲染)").ToString();
-        const FString PreviewComboLabel = LOCTEXT("Details_OutputPreview", "输出预览").ToString();
-        FString CurrentPreviewLabel = FinalOutLabel;
-        if (InOutInspect.IsActive())
-        {
-            CurrentPreviewLabel = InOutInspect.DisplayLabel.empty() ? InOutInspect.PinName : InOutInspect.DisplayLabel;
-            for (size_t i = 0; i < PreviewCount; ++i)
-            {
-                if (InOutInspect.PinName == PreviewOpts[i].PinName)
-                {
-                    CurrentPreviewLabel = PreviewOpts[i].Label;
-                    break;
-                }
-            }
-        }
-
-        const TArray<FString> PublishedPins = Pipeline.GetPublishedPinNames();
-        ImGui::Spacing();
-        if (ImGui::BeginCombo(PreviewComboLabel.c_str(), CurrentPreviewLabel.c_str()))
-        {
-            const bool bFinalSel = !InOutInspect.IsActive();
-            if (ImGui::Selectable(FinalOutLabel.c_str(), bFinalSel))
-            {
-                InOutInspect.Clear();
-            }
-            if (bFinalSel) ImGui::SetItemDefaultFocus();
-            ImGui::Separator();
-
-            for (size_t i = 0; i < PreviewCount; ++i)
-            {
-                const auto& Opt = PreviewOpts[i];
-                const bool bAvailable = PublishedPins.empty() ||
-                    std::find(PublishedPins.begin(), PublishedPins.end(), Opt.PinName) != PublishedPins.end();
-                const bool bSel = InOutInspect.IsActive() && InOutInspect.PinName == Opt.PinName;
-                const FString ItemLabel = bAvailable ? FString(Opt.Label) : (FString(Opt.Label) + " [未生成]");
-                if (ImGui::Selectable(ItemLabel.c_str(), bSel, bAvailable ? 0 : ImGuiSelectableFlags_Disabled))
-                {
-                    InOutInspect.PinName = Opt.PinName;
-                    InOutInspect.Mode = Opt.Mode;
-                    InOutInspect.DisplayLabel = Opt.Label;
-                }
-                if (bSel) ImGui::SetItemDefaultFocus();
-            }
-            ImGui::EndCombo();
-        }
-        if (InOutInspect.IsActive())
-        {
-            if (ImGui::SmallButton(LOCTEXT("Toolbar_ClearInspect", "恢复最终画面").ToString().c_str()))
-            {
-                InOutInspect.Clear();
-            }
-        }
-        ImGui::Separator();
-
         // Filter stages strictly to the active pipeline domain
+        ImGui::Separator();
         TArray<FRenderStageSlot> Slots;
         for (const auto& S : AllSlots)
         {
@@ -181,7 +81,8 @@ namespace
             InOutSelectedStageId = ActiveSlot->StageId;
         }
 
-        // 1. Read-only current stage header (selection is driven by clicking a node in the RenderGraph editor)
+        // 1. Read-only current stage & active implementation header
+        // (left-click selects stage, right-click switches impl, Ctrl+right-click switches output preview)
         const FString CurrentImpl = Graph.GetStageImpl(ActiveSlot->StageId, "NullRenderPass");
         const FRenderPass* ActivePass = Pipeline.GetPassByTypeName(ActiveSlot->StageId, CurrentImpl);
         {
@@ -189,7 +90,7 @@ namespace
             const ImU32 AccentCol = EditorUI::UiStageColor(ActiveSlot->StageId, CurrentImpl == "NullRenderPass");
             ImVec2 CardP0 = ImGui::GetCursorScreenPos();
             const float CardW = ImGui::GetContentRegionAvail().x;
-            const float CardH = 42.0f * Scale;
+            const float CardH = 56.0f * Scale;
             ImDrawList* DL = ImGui::GetWindowDrawList();
             DL->AddRectFilled(CardP0, ImVec2(CardP0.x + CardW, CardP0.y + CardH), EditorUI::UiHexCol32(0x131722, 235), 5.0f * Scale);
             DL->AddRect(CardP0, ImVec2(CardP0.x + CardW, CardP0.y + CardH), EditorUI::UiHexCol32(0x283142, 240), 5.0f * Scale, 0, 1.0f);
@@ -198,43 +99,14 @@ namespace
             const FString StageTitle = ActiveSlot->DisplayName.ToString() + " (" + ActiveSlot->StageId + ")";
             DL->AddText(nullptr, ImGui::GetFontSize() * 0.96f, ImVec2(CardP0.x + 25.0f * Scale, CardP0.y + 6.0f * Scale),
                 EditorUI::UiHexCol32(0xF1F5F9), StageTitle.c_str());
-            DL->AddText(nullptr, ImGui::GetFontSize() * 0.80f, ImVec2(CardP0.x + 25.0f * Scale, CardP0.y + 24.0f * Scale),
-                EditorUI::UiHexCol32(0x7C889C), "点击特效图中的阶段节点以切换当前阶段");
+            const FString ImplLabel = ActivePass
+                ? (ActivePass->GetDesc().DisplayName.ToString() + " (" + CurrentImpl + ")")
+                : CurrentImpl;
+            DL->AddText(nullptr, ImGui::GetFontSize() * 0.82f, ImVec2(CardP0.x + 25.0f * Scale, CardP0.y + 24.0f * Scale),
+                EditorUI::UiHexCol32(0xCBD5E1), ("当前实现: " + ImplLabel).c_str());
+            DL->AddText(nullptr, ImGui::GetFontSize() * 0.76f, ImVec2(CardP0.x + 25.0f * Scale, CardP0.y + 40.0f * Scale),
+                EditorUI::UiHexCol32(0x7C889C), "右键特效图节点切换实现 · Ctrl+右键切换输出预览");
             ImGui::Dummy(ImVec2(CardW, CardH + 4.0f * Scale));
-        }
-
-        // 2. Active implementation switcher
-        if (ImGui::BeginCombo("当前实现", CurrentImpl.c_str()))
-        {
-            for (const auto& ImplName : ActiveSlot->AvailablePassTypeNames)
-            {
-                const FRenderPass* P = Pipeline.GetPassByTypeName(ActiveSlot->StageId, ImplName);
-                const FString Label = P ? (P->GetDesc().DisplayName.ToString() + " (" + ImplName + ")") : ImplName;
-                const bool bSel = (CurrentImpl == ImplName);
-                if (ImGui::Selectable(Label.c_str(), bSel))
-                {
-                    Graph.SetStageImpl(ActiveSlot->StageId, ImplName);
-                    if (ActiveSlot->StageId == "GIDenoiser" || ActiveSlot->StageId == "TemporalAA")
-                    {
-                        FNvidiaDLSSContext::Get().RequestHistoryReset();
-                    }
-                }
-                if (bSel) ImGui::SetItemDefaultFocus();
-            }
-            if (ActiveSlot->bAllowNullImplementation)
-            {
-                ImGui::Separator();
-                const bool bSel = (CurrentImpl == "NullRenderPass");
-                if (ImGui::Selectable("NullRenderPass (关闭 / 零开销直通)", bSel))
-                {
-                    Graph.SetStageImpl(ActiveSlot->StageId, "NullRenderPass");
-                    if (ActiveSlot->StageId == "GIDenoiser" || ActiveSlot->StageId == "TemporalAA")
-                    {
-                        FNvidiaDLSSContext::Get().RequestHistoryReset();
-                    }
-                }
-            }
-            ImGui::EndCombo();
         }
 
         if (ActivePass)
@@ -521,7 +393,21 @@ namespace
                     RB.ResetHistoryResources();
                 }
             }
-            else
+            else if (CurrentImpl == "RayTracingDLRRDenoiserPass")
+            {
+                auto& DLSS = FNvidiaDLSSContext::Get();
+                ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "算法: NVIDIA DLRR (NGX 硬件光线重建)");
+                bool bAutoExp = DLSS.GetAutoExposure();
+                if (ImGui::Checkbox("自动曝光 (AutoExposure)", &bAutoExp))
+                    DLSS.SetAutoExposure(bAutoExp);
+                if (ImGui::Button("重置 DLRR 历史"))
+                    DLSS.RequestHistoryReset();
+                if (DLSS.IsRayReconAvailable())
+                    ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "硬件状态: NGX DLRR Active (Tensor Core)");
+                else
+                    ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "硬件状态: 当前设备不支持 NGX DLRR，自动透传");
+            }
+            else if (CurrentImpl == "RayTracingSVGFDenoiserPass")
             {
                 auto& DN = Pipeline.RayTracingSVGFDenoiserPass;
                 ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.98f, 1.0f), "算法: 全分辨率 SVGF (AOV 解调 + 方差小波)");

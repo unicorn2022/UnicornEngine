@@ -2,6 +2,7 @@
 #include "EditorUiStyle.h"
 #include "EditorUiWidgets.h"
 #include "DynamicRHI.h"
+#include "DLSSContext.h"
 #include "Misc/Paths.h"
 #include "Localization/LocalizationManager.h"
 
@@ -72,26 +73,152 @@ namespace
         DrawSeg(ImVec2(P0.x, P1.y), ImVec2(P0.x, P0.y));
     }
 
-    void DrawDashedBezier(ImDrawList* DL, ImVec2 P0, ImVec2 P1, ImVec2 P2, ImVec2 P3, ImU32 Color, float Thickness)
+    struct FStagePreviewOption
     {
-        constexpr int Segments = 24;
-        for (int i = 0; i < Segments; i += 2)
+        const char* Label;
+        const char* PinName;
+        EPinInspectMode Mode;
+    };
+
+    TArray<FStagePreviewOption> GetStagePreviewOptions(const FString& StageId, const FRenderPass* Pass)
+    {
+        TArray<FStagePreviewOption> Out;
+        if (StageId == "Visibility" || StageId == "DeferredDecal")
         {
-            const float T0 = static_cast<float>(i) / Segments;
-            const float T1 = static_cast<float>(i + 1) / Segments;
-            auto Eval = [&](float T) -> ImVec2
+            Out.push_back({ "GBuffer: 基础色 (Albedo)", "Albedo", EPinInspectMode::Albedo });
+            Out.push_back({ "GBuffer: 金属度 (Metallic)", "Metallic", EPinInspectMode::Metallic });
+            Out.push_back({ "GBuffer: 世界法线 (WorldNormal)", "WorldNormal", EPinInspectMode::WorldNormal });
+            Out.push_back({ "GBuffer: 粗糙度 (Roughness)", "Roughness", EPinInspectMode::Roughness });
+            if (StageId == "Visibility")
             {
-                const float U = 1.0f - T;
-                const float B0 = U * U * U;
-                const float B1 = 3.0f * U * U * T;
-                const float B2 = 3.0f * U * T * T;
-                const float B3 = T * T * T;
-                return ImVec2(
-                    B0 * P0.x + B1 * P1.x + B2 * P2.x + B3 * P3.x,
-                    B0 * P0.y + B1 * P1.y + B2 * P2.y + B3 * P3.y);
-            };
-            DL->AddLine(Eval(T0), Eval(T1), Color, Thickness);
+                Out.push_back({ "GBuffer: 自发光 (Emissive)", "Emissive", EPinInspectMode::HDRACES });
+                Out.push_back({ "GBuffer: 环境遮蔽 (AO)", "AmbientOcclusion", EPinInspectMode::AmbientOcclusion });
+                Out.push_back({ "场景深度 (SceneDepth)", "SceneDepth", EPinInspectMode::SceneDepth });
+                Out.push_back({ "运动向量 (MotionVector)", "MotionVector", EPinInspectMode::MotionVector });
+                Out.push_back({ "Hi-Z 深度金字塔 (HiZPyramid)", "HiZPyramid", EPinInspectMode::HiZPyramid });
+            }
         }
+        else if (StageId == "Shadow")
+        {
+            Out.push_back({ "级联阴影图集 (ShadowAtlas)", "ShadowAtlas", EPinInspectMode::ShadowAtlas });
+        }
+        else if (StageId == "DeferredLighting")
+        {
+            Out.push_back({ "直接光照 HDR (SceneColorHDR)", "SceneColorHDR", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "GlobalIllumination")
+        {
+            const FString Impl = Pass ? Pass->GetDesc().TypeName : "";
+            if (Impl == "DDGIPass")
+            {
+                Out.push_back({ "DDGI 辐照度 (DDGIIrradiance)", "DDGIIrradiance", EPinInspectMode::HDRACES });
+                Out.push_back({ "DDGI 探针图集 (DDGIAtlas)", "DDGIAtlas", EPinInspectMode::HDRACES });
+            }
+            else if (Impl == "HybridGIPass")
+            {
+                Out.push_back({ "全局光照辐照度 (GIIrradiance)", "GIIrradiance", EPinInspectMode::HDRACES });
+                Out.push_back({ "SSGI 降噪输出 (SSGIIrradiance)", "SSGIIrradiance", EPinInspectMode::HDRACES });
+                Out.push_back({ "DDGI 辐照度 (DDGIIrradiance)", "DDGIIrradiance", EPinInspectMode::HDRACES });
+                Out.push_back({ "DDGI 探针图集 (DDGIAtlas)", "DDGIAtlas", EPinInspectMode::HDRACES });
+            }
+            else
+            {
+                Out.push_back({ "全局光照辐照度 (GIIrradiance)", "GIIrradiance", EPinInspectMode::HDRACES });
+                Out.push_back({ "SSGI / ReSTIR 输出 (SSGIIrradiance)", "SSGIIrradiance", EPinInspectMode::HDRACES });
+            }
+        }
+        else if (StageId == "GIDenoiser")
+        {
+            Out.push_back({ "降噪后 GI (SSGIIrradiance)", "SSGIIrradiance", EPinInspectMode::HDRACES });
+            Out.push_back({ "全局光照辐照度 (GIIrradiance)", "GIIrradiance", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "LightingComposite")
+        {
+            Out.push_back({ "光照合成 HDR (CompositeHDR)", "CompositeHDR", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "SkyAndCloud")
+        {
+            Out.push_back({ "大气与体积云 HDR (SkyAndCloudHDR)", "SkyAndCloudHDR", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "Translucency")
+        {
+            Out.push_back({ "半透明合成 HDR (TranslucentHDR)", "TranslucentHDR", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "ParticleAndBillboard")
+        {
+            Out.push_back({ "粒子与公告牌 HDR (ParticleHDR)", "ParticleHDR", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "TemporalAA")
+        {
+            Out.push_back({ "TAA / 超分输出 HDR (TemporalAAHDR)", "TemporalAAHDR", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "RayTracingCore")
+        {
+            Out.push_back({ "单帧光追输出 (PathTracingHDR)", "PathTracingHDR", EPinInspectMode::HDRACES });
+            Out.push_back({ "光追引导: 基础色 (PTGuideAlbedo)", "PTGuideAlbedo", EPinInspectMode::Albedo });
+            Out.push_back({ "光追引导: 世界法线 (PTGuideNormalDepth)", "PTGuideNormalDepth", EPinInspectMode::WorldNormal });
+            Out.push_back({ "光追运动向量 (PTMotionVector)", "PTMotionVector", EPinInspectMode::MotionVector });
+            Out.push_back({ "场景深度 (SceneDepth)", "SceneDepth", EPinInspectMode::SceneDepth });
+        }
+        else if (StageId == "RayTracingAccumulation")
+        {
+            Out.push_back({ "渐进累积输出 (AccumulatedHDR)", "AccumulatedHDR", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "RayTracingDenoiser")
+        {
+            Out.push_back({ "光追降噪输出 (DenoisedHDR)", "DenoisedHDR", EPinInspectMode::HDRACES });
+        }
+        return Out;
+    }
+
+    void DrawOrthogonalSegment(ImDrawList* DL, ImVec2 A, ImVec2 B, ImU32 Color, float Thickness, bool bDashed, float DashLen = 6.0f)
+    {
+        if (!bDashed)
+        {
+            DL->AddLine(A, B, Color, Thickness);
+            return;
+        }
+        const float Dx = B.x - A.x;
+        const float Dy = B.y - A.y;
+        const float Len = std::sqrt(Dx * Dx + Dy * Dy);
+        if (Len <= 1.0f) return;
+        const float Step = DashLen * 1.75f;
+        for (float T = 0.0f; T < Len; T += Step)
+        {
+            const float T0 = T / Len;
+            const float T1 = std::min(T + DashLen, Len) / Len;
+            DL->AddLine(ImVec2(A.x + Dx * T0, A.y + Dy * T0), ImVec2(A.x + Dx * T1, A.y + Dy * T1), Color, Thickness);
+        }
+    }
+
+    void DrawOrthogonalWire(ImDrawList* DL, ImVec2 P0, ImVec2 P3, float MidX, ImU32 Color, float Thickness, bool bDashed, float StubLen)
+    {
+        if (P3.x >= P0.x + StubLen * 1.2f)
+        {
+            const float ClampedMidX = std::clamp(MidX, P0.x + 6.0f, P3.x - 6.0f);
+            const ImVec2 M0(ClampedMidX, P0.y);
+            const ImVec2 M1(ClampedMidX, P3.y);
+            DrawOrthogonalSegment(DL, P0, M0, Color, Thickness, bDashed);
+            DrawOrthogonalSegment(DL, M0, M1, Color, Thickness, bDashed);
+            DrawOrthogonalSegment(DL, M1, P3, Color, Thickness, bDashed);
+        }
+        else
+        {
+            const ImVec2 S0(P0.x + StubLen, P0.y);
+            const float MidY = (P0.y + P3.y) * 0.5f;
+            const ImVec2 S1(S0.x, MidY);
+            const ImVec2 S2(P3.x - StubLen, MidY);
+            const ImVec2 S3(S2.x, P3.y);
+            DrawOrthogonalSegment(DL, P0, S0, Color, Thickness, bDashed);
+            DrawOrthogonalSegment(DL, S0, S1, Color, Thickness, bDashed);
+            DrawOrthogonalSegment(DL, S1, S2, Color, Thickness, bDashed);
+            DrawOrthogonalSegment(DL, S2, S3, Color, Thickness, bDashed);
+            DrawOrthogonalSegment(DL, S3, P3, Color, Thickness, bDashed);
+        }
+        // Small crisp horizontal arrowhead pointing into P3
+        const float AH = 4.0f;
+        const float AW = 6.0f;
+        DL->AddTriangleFilled(P3, ImVec2(P3.x - AW, P3.y - AH), ImVec2(P3.x - AW, P3.y + AH), Color);
     }
 
     void DrawCtrlHoverTooltip(
@@ -284,7 +411,7 @@ void SRenderGraphEditor::Draw(
     ImGui::SameLine();
     if (ViewMode == ERenderGraphViewMode::StageView)
     {
-        ImGui::TextDisabled("  右键节点切换实现 | Ctrl+悬停查看详情");
+        ImGui::TextDisabled("  右键节点切换实现 | Ctrl+右键切换输出预览 | Ctrl+悬停查看详情");
     }
     else
     {
@@ -292,6 +419,19 @@ void SRenderGraphEditor::Draw(
         ImGui::TextDisabled("  %s: %u | %s: %u | 滚轮缩放 / 中键平移 / 悬停查看读写资源",
             LOCTEXT("Profiler_ActivePasses", "活跃 RDG Pass").ToString().c_str(), Snap.ActivePassCount,
             LOCTEXT("Profiler_CulledPasses", "裁剪 Pass").ToString().c_str(), Snap.CulledPassCount);
+    }
+    if (InOutInspect.IsActive())
+    {
+        ImGui::SameLine();
+        const FString PillLabel = "预览: " + (InOutInspect.DisplayLabel.empty() ? InOutInspect.PinName : InOutInspect.DisplayLabel) + "  ×";
+        ImGui::PushStyleColor(ImGuiCol_Button, EditorUI::UiHexRGBA(0x0E7490, 0.90f));
+        if (ImGui::SmallButton(PillLabel.c_str()))
+        {
+            InOutInspect.Clear();
+            StatusToast = "已恢复最终输出画面";
+            StatusToastTimer = 2.0f;
+        }
+        ImGui::PopStyleColor();
     }
     if (StatusToastTimer > 0.0f)
     {
@@ -483,9 +623,8 @@ void SRenderGraphEditor::Draw(
         const auto [B0, B1] = GetNodeRect(Edge.ToStage, ToP);
         const ImVec2 P0(A1.x, (A0.y + A1.y) * 0.5f);
         const ImVec2 P3(B0.x, (B0.y + B1.y) * 0.5f);
-        const float Span = std::max(45.0f * Scale, std::abs(P3.x - P0.x) * 0.48f);
-        const ImVec2 P1(P0.x + Span, P0.y);
-        const ImVec2 P2(P3.x - Span, P3.y);
+        const float LaneOffset = (static_cast<float>(ei % 5) - 2.0f) * 8.0f * Scale;
+        const float MidX = (P0.x + P3.x) * 0.5f + LaneOffset;
 
         const bool bFromNull = !FromP || FromP->GetDesc().bIsNullImplementation;
         const bool bToNull   = !ToP || ToP->GetDesc().bIsNullImplementation;
@@ -494,10 +633,7 @@ void SRenderGraphEditor::Draw(
             ? EditorUI::UiStageColorMuted(Edge.FromStage, (bFromNull || bToNull) ? 65 : 155)
             : SrcTint;
 
-        if (Edge.bDashed)
-            DrawDashedBezier(DL, P0, P1, P2, P3, LineCol, 1.7f);
-        else
-            DL->AddBezierCubic(P0, P1, P2, P3, LineCol, 2.2f);
+        DrawOrthogonalWire(DL, P0, P3, MidX, LineCol, Edge.bDashed ? 1.6f : 2.1f, Edge.bDashed, 18.0f * Scale);
     }
 
     // Draw stage nodes
@@ -631,7 +767,25 @@ void SRenderGraphEditor::Draw(
             }
         }
 
-        // Interaction: right-click context menu, left-drag node position, Ctrl+hover tooltip
+        const auto StagePreviews = GetStagePreviewOptions(Slot.StageId, Pass);
+        bool bStageIsPreviewed = false;
+        if (InOutInspect.IsActive())
+        {
+            for (const auto& Opt : StagePreviews)
+            {
+                if (InOutInspect.PinName == Opt.PinName) { bStageIsPreviewed = true; break; }
+            }
+        }
+        if (bStageIsPreviewed)
+        {
+            const ImVec2 TagP0(N0.x + 8.0f * Scale, N0.y - 16.0f * Scale);
+            const ImVec2 TagP1(TagP0.x + 54.0f * Scale, N0.y - 1.0f * Scale);
+            DL->AddRectFilled(TagP0, TagP1, EditorUI::UiHexCol32(0x0E7490, 240), 3.0f * Scale);
+            DL->AddText(nullptr, std::max(10.0f, 10.5f * Scale), ImVec2(TagP0.x + 8.0f * Scale, TagP0.y + 1.5f * Scale),
+                IM_COL32(255, 255, 255, 255), "预览中");
+        }
+
+        // Interaction: right-click switches impl, Ctrl+right-click switches output preview, left-drag moves node, Ctrl+hover tooltip
         if (bNodeHovered)
         {
             if (IO.KeyCtrl)
@@ -644,8 +798,47 @@ void SRenderGraphEditor::Draw(
             {
                 SelectedStageId = Slot.StageId;
                 bStageJustClicked = true;
-                ContextMenuStageId = Slot.StageId;
-                ImGui::OpenPopup("##StageContextMenu");
+                if (IO.KeyCtrl)
+                {
+                    if (Slot.StageId == "PostProcess")
+                    {
+                        InOutInspect.Clear();
+                        StatusToast = "已恢复最终输出画面";
+                        StatusToastTimer = 2.0f;
+                    }
+                    else if (bIsNull)
+                    {
+                        StatusToast = "该阶段已关闭，无可用输出预览";
+                        StatusToastTimer = 2.0f;
+                    }
+                    else if (StagePreviews.size() == 1)
+                    {
+                        const auto& Opt = StagePreviews[0];
+                        if (InOutInspect.IsActive() && InOutInspect.PinName == Opt.PinName)
+                        {
+                            InOutInspect.Clear();
+                            StatusToast = "已恢复最终输出画面";
+                        }
+                        else
+                        {
+                            InOutInspect.PinName = Opt.PinName;
+                            InOutInspect.Mode = Opt.Mode;
+                            InOutInspect.DisplayLabel = Opt.Label;
+                            StatusToast = FString("输出预览: ") + Opt.Label;
+                        }
+                        StatusToastTimer = 2.0f;
+                    }
+                    else if (StagePreviews.size() > 1)
+                    {
+                        PreviewMenuStageId = Slot.StageId;
+                        ImGui::OpenPopup("##StagePreviewMenu");
+                    }
+                }
+                else
+                {
+                    ContextMenuStageId = Slot.StageId;
+                    ImGui::OpenPopup("##StageContextMenu");
+                }
             }
             if (!IO.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && DraggingStageId.empty())
             {
@@ -727,6 +920,11 @@ void SRenderGraphEditor::Draw(
                 if (ImGui::MenuItem(Label.c_str(), nullptr, bSelected))
                 {
                     Graph.SetStageImpl(Slot->StageId, ImplName);
+                    Pipeline.ResetHistoryResources();
+                    if (Slot->StageId == "GIDenoiser" || Slot->StageId == "TemporalAA" || Slot->StageId == "RayTracingDenoiser")
+                    {
+                        FNvidiaDLSSContext::Get().RequestHistoryReset();
+                    }
                     StatusToast = "已切换: " + Slot->DisplayName.ToString() + " -> " + ImplName;
                     StatusToastTimer = 2.5f;
                 }
@@ -739,8 +937,51 @@ void SRenderGraphEditor::Draw(
                 if (ImGui::MenuItem(LOCTEXT("Stage_NullPass", "空实现 (关闭 / 零开销直通)").ToString().c_str(), nullptr, bSelected))
                 {
                     Graph.SetStageImpl(Slot->StageId, "NullRenderPass");
+                    Pipeline.ResetHistoryResources();
+                    if (Slot->StageId == "GIDenoiser" || Slot->StageId == "TemporalAA" || Slot->StageId == "RayTracingDenoiser")
+                    {
+                        FNvidiaDLSSContext::Get().RequestHistoryReset();
+                    }
                     StatusToast = "已关闭阶段: " + Slot->DisplayName.ToString();
                     StatusToastTimer = 2.5f;
+                }
+            }
+        }
+        ImGui::EndPopup();
+    }
+
+    // Ctrl+Right-click popup to switch intermediate output preview for this stage
+    if (ImGui::BeginPopup("##StagePreviewMenu"))
+    {
+        const FRenderStageSlot* Slot = FRenderStageRegistry::Get().FindStageSlot(PreviewMenuStageId);
+        if (Slot)
+        {
+            const FRenderPass* P = Pipeline.GetActivePass(Slot->StageId);
+            const auto Opts = GetStagePreviewOptions(Slot->StageId, P);
+            const auto PublishedPins = Pipeline.GetPublishedPinNames();
+
+            ImGui::TextDisabled("%s — 切换输出预览", Slot->DisplayName.ToString().c_str());
+            ImGui::Separator();
+            if (ImGui::MenuItem("最终输出 (正常渲染)", nullptr, !InOutInspect.IsActive()))
+            {
+                InOutInspect.Clear();
+                StatusToast = "已恢复最终输出画面";
+                StatusToastTimer = 2.0f;
+            }
+            if (!Opts.empty()) ImGui::Separator();
+            for (const auto& Opt : Opts)
+            {
+                const bool bAvailable = PublishedPins.empty() ||
+                    std::find(PublishedPins.begin(), PublishedPins.end(), Opt.PinName) != PublishedPins.end();
+                const bool bSel = InOutInspect.IsActive() && InOutInspect.PinName == Opt.PinName;
+                const FString ItemLabel = bAvailable ? FString(Opt.Label) : (FString(Opt.Label) + " [未生成]");
+                if (ImGui::MenuItem(ItemLabel.c_str(), nullptr, bSel, bAvailable))
+                {
+                    InOutInspect.PinName = Opt.PinName;
+                    InOutInspect.Mode = Opt.Mode;
+                    InOutInspect.DisplayLabel = Opt.Label;
+                    StatusToast = FString("输出预览: ") + Opt.Label;
+                    StatusToastTimer = 2.0f;
                 }
             }
         }
@@ -810,22 +1051,24 @@ void SRenderGraphEditor::DrawLiveCompiledDAG(
         return { ImVec2(X, Y), ImVec2(X + NodeW * Scale, Y + NodeH * Scale) };
     };
 
-    // Draw dependency edges
+    // Draw orthogonal dependency edges
     for (size_t i = 0; i < Count; ++i)
     {
         const auto& Node = Snap.Passes[i];
         const auto [B0, B1] = GetRect(i);
         const ImVec2 P3(B0.x, (B0.y + B1.y) * 0.5f);
-        for (uint32 Dep : Node.DependsOnPasses)
+        for (size_t di = 0; di < Node.DependsOnPasses.size(); ++di)
         {
+            const uint32 Dep = Node.DependsOnPasses[di];
             if (Dep >= Count) continue;
             const auto [A0, A1] = GetRect(Dep);
             const ImVec2 P0(A1.x, (A0.y + A1.y) * 0.5f);
-            const float Span = std::max(36.0f * Scale, std::abs(P3.x - P0.x) * 0.45f);
+            const float LaneOffset = (static_cast<float>((i + di) % 5) - 2.0f) * 6.0f * Scale;
+            const float MidX = (P0.x + P3.x) * 0.5f + LaneOffset;
             const ImU32 LineCol = (Node.bCulled || Snap.Passes[Dep].bCulled)
                 ? IM_COL32(105, 112, 122, 100)
                 : IM_COL32(115, 200, 175, 190);
-            DL->AddBezierCubic(P0, ImVec2(P0.x + Span, P0.y), ImVec2(P3.x - Span, P3.y), P3, LineCol, 1.8f);
+            DrawOrthogonalWire(DL, P0, P3, MidX, LineCol, 1.8f, Node.bCulled || Snap.Passes[Dep].bCulled, 16.0f * Scale);
         }
     }
 
