@@ -93,17 +93,20 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    bool bHasHistory     = (U.Flags & 1u) != 0u;
-    bool bEnableTemporal = (U.Flags & 2u) != 0u;
-    bool bDemodulate     = (U.Flags & 4u) != 0u;
-    bool bAccumFrozen    = (U.Flags & 8u) != 0u;
+    bool bHasHistory       = (U.Flags & 1u) != 0u;
+    bool bEnableTemporal   = (U.Flags & 2u) != 0u;
+    bool bDemodulate       = (U.Flags & 4u) != 0u;
+    bool bAccumFrozen      = (U.Flags & 8u) != 0u;
+    bool bAccumGuidesValid = (U.Flags & 64u) != 0u;
 
     float4 AlbRgh = GuideAlbTex.Load(int3(Px, 0));
     float4 EmHit  = GuideEmTex.Load(int3(Px, 0));
-    float3 CurrAlb = bDemodulate ? max(AlbRgh.rgb, 0.05) : float3(1.0, 1.0, 1.0);
-    float3 CurrEm  = bDemodulate ? max(EmHit.rgb, 0.0) : float3(0.0, 0.0, 0.0);
-    float  Rough   = clamp(AlbRgh.a, 0.05, 1.0);
-    float  HitD    = EmHit.a;
+    float3 RawAlb = all(isfinite(AlbRgh.rgb)) ? clamp(AlbRgh.rgb, 0.05, 1.0) : float3(1.0, 1.0, 1.0);
+    float3 RawEm  = all(isfinite(EmHit.rgb))  ? clamp(EmHit.rgb, 0.0, 65504.0) : float3(0.0, 0.0, 0.0);
+    float3 CurrAlb = bDemodulate ? RawAlb : float3(1.0, 1.0, 1.0);
+    float3 CurrEm  = bDemodulate ? RawEm  : float3(0.0, 0.0, 0.0);
+    float  Rough   = isfinite(AlbRgh.a) ? clamp(AlbRgh.a, 0.05, 1.0) : 1.0;
+    float  HitD    = isfinite(EmHit.a)  ? max(EmHit.a, 0.0) : 0.0;
 
     OutND[DTid.xy] = float4(LinearZ, N.x, N.y, N.z);
 
@@ -112,21 +115,30 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     {
         float3 EffAlb = CurrAlb;
         float3 EffEm  = CurrEm;
-        if (bAccumFrozen)
+        if (!bAccumGuidesValid)
+        {
+            AccumAlbTex[DTid.xy] = float4(EffAlb, 1.0);
+            AccumEmTex[DTid.xy]  = float4(EffEm, 1.0);
+        }
+        else if (bAccumFrozen)
         {
             if (bDemodulate)
             {
-                EffAlb = max(AccumAlbTex[DTid.xy].rgb, 0.05);
-                EffEm  = max(AccumEmTex[DTid.xy].rgb, 0.0);
+                float3 PrevAlb = AccumAlbTex[DTid.xy].rgb;
+                float3 PrevEm  = AccumEmTex[DTid.xy].rgb;
+                EffAlb = all(isfinite(PrevAlb)) ? clamp(PrevAlb, 0.05, 1.0) : CurrAlb;
+                EffEm  = all(isfinite(PrevEm))  ? clamp(PrevEm, 0.0, 65504.0) : CurrEm;
             }
         }
         else if (bDemodulate)
         {
             float AlphaN = 1.0 / float(U.AccumFrameCount);
-            float3 PrevAlb = max(AccumAlbTex[DTid.xy].rgb, 0.05);
-            float3 PrevEm  = max(AccumEmTex[DTid.xy].rgb, 0.0);
-            EffAlb = max(PrevAlb + (CurrAlb - PrevAlb) * AlphaN, 0.05);
-            EffEm  = max(PrevEm  + (CurrEm  - PrevEm)  * AlphaN, 0.0);
+            float3 PrevAlb = AccumAlbTex[DTid.xy].rgb;
+            float3 PrevEm  = AccumEmTex[DTid.xy].rgb;
+            PrevAlb = all(isfinite(PrevAlb)) ? clamp(PrevAlb, 0.05, 1.0) : CurrAlb;
+            PrevEm  = all(isfinite(PrevEm))  ? clamp(PrevEm, 0.0, 65504.0) : CurrEm;
+            EffAlb = clamp(PrevAlb + (CurrAlb - PrevAlb) * AlphaN, 0.05, 1.0);
+            EffEm  = clamp(PrevEm  + (CurrEm  - PrevEm)  * AlphaN, 0.0, 65504.0);
             AccumAlbTex[DTid.xy] = float4(EffAlb, 1.0);
             AccumEmTex[DTid.xy]  = float4(EffEm, 1.0);
         }
@@ -142,15 +154,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     // Mode B: Dynamic / real-time ReBLUR dual-speed temporal accumulation
-    if (bDemodulate)
-    {
-        AccumAlbTex[DTid.xy] = float4(CurrAlb, 1.0);
-        AccumEmTex[DTid.xy]  = float4(CurrEm, 1.0);
-    }
-    OutEffAlb[DTid.xy] = float4(CurrAlb, 1.0);
-    OutEffEm[DTid.xy]  = float4(CurrEm, 1.0);
+    AccumAlbTex[DTid.xy] = float4(CurrAlb, 1.0);
+    AccumEmTex[DTid.xy]  = float4(CurrEm, 1.0);
+    OutEffAlb[DTid.xy]   = float4(CurrAlb, 1.0);
+    OutEffEm[DTid.xy]    = float4(CurrEm, 1.0);
 
     float4 Curr = PrePassTex.Load(int3(Px, 0));
+    if (!all(isfinite(Curr))) Curr = float4(0.0, 0.0, 0.0, 1.0);
     if (!bHasHistory || !bEnableTemporal)
     {
         OutSlow[DTid.xy]    = Curr;
@@ -214,6 +224,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float4 PrevSlow = SlowSum / WSum;
     float4 PrevFast = FastSum / WSum;
     float  PrevLen  = LenSum  / WSum;
+    if (!all(isfinite(PrevSlow))) PrevSlow = Curr;
+    if (!all(isfinite(PrevFast))) PrevFast = Curr;
+    float MaxSlow = float(max(U.MaxAccumFrames, 1u));
+    float MaxFast = float(max(U.MaxFastAccumFrames, 1u));
+    PrevLen = isfinite(PrevLen) ? clamp(PrevLen, 0.0, MaxSlow) : 0.0;
 
     // ReBLUR Anti-Lag: smoothly reduce effective history when fast luminance diverges from slow history
     float SlowY = max(PrevSlow.x, 0.0);
@@ -223,8 +238,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float LagFactor = saturate(Diff / max(Threshold, 1e-4));
     float AdjLen = lerp(PrevLen, min(PrevLen, 2.0), LagFactor * saturate(U.AntiLagStrength));
 
-    float MaxSlow = float(max(U.MaxAccumFrames, 1u));
-    float MaxFast = float(max(U.MaxFastAccumFrames, 1u));
     float NewLen  = min(AdjLen + 1.0, MaxSlow);
     float FastLen = min(AdjLen + 1.0, MaxFast);
 

@@ -76,17 +76,22 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     int2 Px = int2(DTid.xy);
     float4 CenterND = NDTex.Load(int3(Px, 0));
     float4 Center   = SrcTex.Load(int3(Px, 0));
+    if (!all(isfinite(Center))) Center = float4(0.0, 0.0, 0.0, 1.0);
 
     if (CenterND.x <= 1e-4)
     {
+        float3 Sky = max(InHDRTex.Load(int3(Px, 0)).rgb, 0.0);
+        if (!all(isfinite(Sky))) Sky = float3(0.0, 0.0, 0.0);
         OutTex[DTid.xy] = (PC.bIsFinalPass != 0u)
-            ? float4(max(InHDRTex.Load(int3(Px, 0)).rgb, 0.0), 1.0)
+            ? float4(clamp(Sky, 0.0, 65504.0), 1.0)
             : Center;
         return;
     }
 
-    float3 EffAlb = max(EffAlbTex.Load(int3(Px, 0)).rgb, 0.05);
-    float3 EffEm  = max(EffEmTex.Load(int3(Px, 0)).rgb, 0.0);
+    float3 RawEffAlb = EffAlbTex.Load(int3(Px, 0)).rgb;
+    float3 RawEffEm  = EffEmTex.Load(int3(Px, 0)).rgb;
+    float3 EffAlb = all(isfinite(RawEffAlb)) ? clamp(RawEffAlb, 0.05, 1.0) : float3(1.0, 1.0, 1.0);
+    float3 EffEm  = all(isfinite(RawEffEm))  ? clamp(RawEffEm, 0.0, 65504.0) : float3(0.0, 0.0, 0.0);
     float  Rough  = clamp(AlbRghTex.Load(int3(Px, 0)).a, 0.05, 1.0);
     float  LinearZ = CenterND.x;
     float3 N = (length(CenterND.yzw) > 1e-4) ? normalize(CenterND.yzw) : float3(0.0, 0.0, 1.0);
@@ -106,7 +111,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         if (PC.bIsFinalPass != 0u)
         {
             float3 Lin = RBL_UnpackReblur(Center.xyz);
-            OutTex[DTid.xy] = float4(max(Lin * EffAlb + EffEm, 0.0), 1.0);
+            float3 FinalRgb = clamp(max(Lin * EffAlb + EffEm, 0.0), 0.0, 65504.0);
+            if (!all(isfinite(FinalRgb))) FinalRgb = float3(0.0, 0.0, 0.0);
+            OutTex[DTid.xy] = float4(FinalRgb, 1.0);
         }
         else
         {
@@ -142,6 +149,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         if (RelZ > 3.0) continue;
 
         float4 TVal = SrcTex.Load(int3(Tap, 0));
+        if (!all(isfinite(TVal))) continue;
         float TRough = clamp(AlbRghTex.Load(int3(Tap, 0)).a, 0.05, 1.0);
 
         float WPlane = exp(-RelZ);
@@ -161,7 +169,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (PC.bIsFinalPass != 0u)
     {
         float3 Lin = RBL_UnpackReblur(OutVal.xyz);
-        OutTex[DTid.xy] = float4(max(Lin * EffAlb + EffEm, 0.0), 1.0);
+        float3 FinalRgb = clamp(max(Lin * EffAlb + EffEm, 0.0), 0.0, 65504.0);
+        if (!all(isfinite(FinalRgb))) FinalRgb = float3(0.0, 0.0, 0.0);
+        OutTex[DTid.xy] = float4(FinalRgb, 1.0);
     }
     else
     {

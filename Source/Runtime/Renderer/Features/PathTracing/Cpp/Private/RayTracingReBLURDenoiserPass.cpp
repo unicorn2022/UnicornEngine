@@ -46,12 +46,12 @@ namespace
     {
         uint32 ViewBufIdx;
         uint32 SrcSlowIdx;
-        uint32 SrcFastIdx;
         uint32 HistLenIdx;
         uint32 NormalDepthIdx;
         uint32 OutSlowUavIdx;
-        uint32 OutFastUavIdx;
         uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
     };
 
     struct FReBLURBlurPC
@@ -147,6 +147,9 @@ void FRayTracingReBLURDenoiserPass::ResetHistoryResources()
     AccumGuideAlbedo.reset();
     AccumGuideEmissive.reset();
     bAccumGuidesInitialized = false;
+    bAccumGuidesValid = false;
+    LastExecutedFrameIndex = ~0ull;
+    LastAccumFrameCount = 0u;
     CachedSize = { 0, 0 };
     HistoryReadIdx = 0;
     bHasHistory = false;
@@ -230,12 +233,15 @@ FRDGTextureHandle FRayTracingReBLURDenoiserPass::AddToRDG(
 
     const uint32 PrevIdx = HistoryReadIdx;
     const uint32 CurrIdx = 1u - HistoryReadIdx;
-    const bool bUsePrev = bHasHistory && bHistoryInitialized[PrevIdx];
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveUB = UniformBuffers[Slot];
 
     const uint32 EffectiveAccumN = AccumState.bActive ? (AccumState.FrameCount + 1u) : 0u;
     const bool bStaticAccumMode = (EffectiveAccumN >= 2u);
+    const bool bContinuousFrame = (LastExecutedFrameIndex != ~0ull) && (FrameIndex == LastExecutedFrameIndex + 1ull);
+    const bool bAccumReset = bStaticAccumMode && (EffectiveAccumN < LastAccumFrameCount);
+    const bool bUsePrev = bHasHistory && bHistoryInitialized[PrevIdx] && bContinuousFrame && !bAccumReset;
+    const bool bUseAccumGuides = bAccumGuidesValid && bAccumGuidesInitialized && bContinuousFrame && !bAccumReset && (bPrevDemodulateAlbedo == bDemodulateAlbedo);
 
     FReBLURUniformGPU U{};
     U.ViewportW            = W;
@@ -247,7 +253,8 @@ FRDGTextureHandle FRayTracingReBLURDenoiserPass::AddToRDG(
                            | (bDemodulateAlbedo ? 4u : 0u)
                            | ((bStaticAccumMode && AccumState.bFrozen) ? 8u : 0u)
                            | (bEnablePrePass ? 16u : 0u)
-                           | (bEnableHistoryFix ? 32u : 0u);
+                           | (bEnableHistoryFix ? 32u : 0u)
+                           | (bUseAccumGuides ? 64u : 0u);
     U.MaxAccumFrames       = std::clamp(MaxAccumFrames, 2u, 63u);
     U.MaxFastAccumFrames   = std::clamp(MaxFastAccumFrames, 1u, U.MaxAccumFrames);
     U.HistoryFixFrames     = std::clamp(HistoryFixFrames, 0u, 8u);
@@ -263,7 +270,6 @@ FRDGTextureHandle FRayTracingReBLURDenoiserPass::AddToRDG(
         ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage };
     FRDGTextureHandle PrePassTex  = Builder.CreateTexture("ReBLUR_PrePass",     HalfFDesc);
     FRDGTextureHandle FixSlowTex  = Builder.CreateTexture("ReBLUR_FixSlow",     HalfFDesc);
-    FRDGTextureHandle FixFastTex  = Builder.CreateTexture("ReBLUR_FixFast",     HalfFDesc);
     FRDGTextureHandle BlurTmpTex  = Builder.CreateTexture("ReBLUR_MainBlur",    HalfFDesc);
     FRDGTextureHandle EffAlbedo   = Builder.CreateTexture("ReBLUR_EffAlbedo",   HalfFDesc);
     FRDGTextureHandle EffEmissive = Builder.CreateTexture("ReBLUR_EffEmissive", HalfFDesc);
@@ -386,23 +392,19 @@ FRDGTextureHandle FRayTracingReBLURDenoiserPass::AddToRDG(
     // 3. Multi-stride HistoryFix for newly disoccluded pixels
     Builder.AddPass("ReBLUR_HistoryFix",
         { { CurrSlowH, ERHIAccess::SRVCompute },
-          { CurrFastH, ERHIAccess::SRVCompute },
           { CurrLenH,  ERHIAccess::SRVCompute },
           { CurrNDH,   ERHIAccess::SRVCompute } },
-        { { FixSlowTex, ERHIAccess::UAVCompute },
-          { FixFastTex, ERHIAccess::UAVCompute } },
-        [this, ActiveUB, CurrSlowH, CurrFastH, CurrLenH, CurrNDH, FixSlowTex, FixFastTex, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        { { FixSlowTex, ERHIAccess::UAVCompute } },
+        [this, ActiveUB, CurrSlowH, CurrLenH, CurrNDH, FixSlowTex, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(HistoryFixPSO);
         FReBLURHistoryFixPC PC{};
         PC.ViewBufIdx     = ActiveUB->GetBindlessIndex();
         PC.SrcSlowIdx     = Ctx.GetTexture(CurrSlowH)->GetBindlessIndex();
-        PC.SrcFastIdx     = Ctx.GetTexture(CurrFastH)->GetBindlessIndex();
         PC.HistLenIdx     = Ctx.GetTexture(CurrLenH)->GetBindlessIndex();
         PC.NormalDepthIdx = Ctx.GetTexture(CurrNDH)->GetBindlessIndex();
         PC.OutSlowUavIdx  = Ctx.GetTexture(FixSlowTex)->GetBindlessUAVIndex();
-        PC.OutFastUavIdx  = Ctx.GetTexture(FixFastTex)->GetBindlessUAVIndex();
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1u);
     });
@@ -445,5 +447,9 @@ FRDGTextureHandle FRayTracingReBLURDenoiserPass::AddToRDG(
 
     HistoryReadIdx = CurrIdx;
     bHasHistory = true;
+    bAccumGuidesValid = true;
+    bPrevDemodulateAlbedo = bDemodulateAlbedo;
+    LastExecutedFrameIndex = FrameIndex;
+    LastAccumFrameCount = EffectiveAccumN;
     return OutHDR;
 }

@@ -181,27 +181,29 @@ namespace
             InOutSelectedStageId = ActiveSlot->StageId;
         }
 
-        // 1. Stage selector (filtered to active pipeline mode)
-        const FString StagePreview = ActiveSlot->DisplayName.ToString() + " (" + ActiveSlot->StageId + ")";
-        if (ImGui::BeginCombo("当前阶段", StagePreview.c_str()))
+        // 1. Read-only current stage header (selection is driven by clicking a node in the RenderGraph editor)
+        const FString CurrentImpl = Graph.GetStageImpl(ActiveSlot->StageId, "NullRenderPass");
+        const FRenderPass* ActivePass = Pipeline.GetPassByTypeName(ActiveSlot->StageId, CurrentImpl);
         {
-            for (const auto& S : Slots)
-            {
-                const bool bSel = (S.StageId == InOutSelectedStageId);
-                const FString Label = S.DisplayName.ToString() + " (" + S.StageId + ")";
-                if (ImGui::Selectable(Label.c_str(), bSel))
-                {
-                    InOutSelectedStageId = S.StageId;
-                    ActiveSlot = &S;
-                }
-                if (bSel) ImGui::SetItemDefaultFocus();
-            }
-            ImGui::EndCombo();
+            const float Scale = EditorUI::GetEditorUiScale();
+            const ImU32 AccentCol = EditorUI::UiStageColor(ActiveSlot->StageId, CurrentImpl == "NullRenderPass");
+            ImVec2 CardP0 = ImGui::GetCursorScreenPos();
+            const float CardW = ImGui::GetContentRegionAvail().x;
+            const float CardH = 42.0f * Scale;
+            ImDrawList* DL = ImGui::GetWindowDrawList();
+            DL->AddRectFilled(CardP0, ImVec2(CardP0.x + CardW, CardP0.y + CardH), EditorUI::UiHexCol32(0x131722, 235), 5.0f * Scale);
+            DL->AddRect(CardP0, ImVec2(CardP0.x + CardW, CardP0.y + CardH), EditorUI::UiHexCol32(0x283142, 240), 5.0f * Scale, 0, 1.0f);
+            DL->AddRectFilled(CardP0, ImVec2(CardP0.x + 3.5f * Scale, CardP0.y + CardH), AccentCol, 2.0f * Scale, ImDrawFlags_RoundCornersLeft);
+            DL->AddCircleFilled(ImVec2(CardP0.x + 15.0f * Scale, CardP0.y + 14.0f * Scale), 3.8f * Scale, AccentCol);
+            const FString StageTitle = ActiveSlot->DisplayName.ToString() + " (" + ActiveSlot->StageId + ")";
+            DL->AddText(nullptr, ImGui::GetFontSize() * 0.96f, ImVec2(CardP0.x + 25.0f * Scale, CardP0.y + 6.0f * Scale),
+                EditorUI::UiHexCol32(0xF1F5F9), StageTitle.c_str());
+            DL->AddText(nullptr, ImGui::GetFontSize() * 0.80f, ImVec2(CardP0.x + 25.0f * Scale, CardP0.y + 24.0f * Scale),
+                EditorUI::UiHexCol32(0x7C889C), "点击特效图中的阶段节点以切换当前阶段");
+            ImGui::Dummy(ImVec2(CardW, CardH + 4.0f * Scale));
         }
 
         // 2. Active implementation switcher
-        const FString CurrentImpl = Graph.GetStageImpl(ActiveSlot->StageId, "NullRenderPass");
-        const FRenderPass* ActivePass = Pipeline.GetPassByTypeName(ActiveSlot->StageId, CurrentImpl);
         if (ImGui::BeginCombo("当前实现", CurrentImpl.c_str()))
         {
             for (const auto& ImplName : ActiveSlot->AvailablePassTypeNames)
@@ -239,6 +241,28 @@ namespace
         {
             ImGui::Spacing();
             ImGui::TextWrapped("%s", ActivePass->GetDesc().BriefDescription.ToString().c_str());
+
+            const auto& Desc = ActivePass->GetDesc();
+            if (!Desc.bIsNullImplementation && (!Desc.Inputs.empty() || !Desc.Outputs.empty()))
+            {
+                ImGui::Spacing();
+                if (!Desc.Inputs.empty())
+                {
+                    ImGui::TextColored(EditorUI::UiHexRGBA(0x34D399), "输入端口:");
+                    for (const auto& P : Desc.Inputs)
+                    {
+                        ImGui::BulletText("%s (%s)", P.DisplayName.ToString().c_str(), P.Name.c_str());
+                    }
+                }
+                if (!Desc.Outputs.empty())
+                {
+                    ImGui::TextColored(EditorUI::UiHexRGBA(0x60A5FA), "输出端口:");
+                    for (const auto& P : Desc.Outputs)
+                    {
+                        ImGui::BulletText("%s (%s)", P.DisplayName.ToString().c_str(), P.Name.c_str());
+                    }
+                }
+            }
         }
         ImGui::Separator();
 

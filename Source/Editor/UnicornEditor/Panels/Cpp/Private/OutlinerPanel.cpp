@@ -39,6 +39,7 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
         ImGuiTreeNodeFlags_OpenOnArrow |
         ImGuiTreeNodeFlags_OpenOnDoubleClick |
         ImGuiTreeNodeFlags_SpanAvailWidth |
+        ImGuiTreeNodeFlags_AllowOverlap |
         ImGuiTreeNodeFlags_DefaultOpen |
         ImGuiTreeNodeFlags_FramePadding;
     if (!bHasChildren) Flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
@@ -47,7 +48,7 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
     const float RowStartX = ImGui::GetCursorScreenPos().x;
     const float RowAvailW = ImGui::GetContentRegionAvail().x;
     const float RowH = ImGui::GetFrameHeight();
-    const float EyeBtnW = 22.0f * Scale;
+    const float EyeBtnW = 24.0f * Scale;
 
     if (bSelected)
     {
@@ -57,6 +58,7 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
     }
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * Scale, 3.0f * Scale));
+    ImGui::SetNextItemAllowOverlap();
     // Keep ImGuiCol_Text visible so native expand/collapse arrow renders crisply; empty label because we draw custom icon + text.
     const bool bOpen = ImGui::TreeNodeEx("##node", Flags, "");
     ImGui::PopStyleVar();
@@ -65,17 +67,18 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
         ImGui::PopStyleColor(4);
     }
 
-    ImGui::SetItemAllowOverlap();
+    const ImVec2 ItemMin = ImGui::GetItemRectMin();
+    const ImVec2 ItemMax = ImGui::GetItemRectMax();
+    const float MidY = (ItemMin.y + ItemMax.y) * 0.5f;
+    const float EyeMinX = ItemMax.x - EyeBtnW;
+    const bool bMouseInEye = (ImGui::GetIO().MousePos.x >= EyeMinX && ImGui::GetIO().MousePos.x <= ItemMax.x &&
+                              ImGui::GetIO().MousePos.y >= ItemMin.y && ImGui::GetIO().MousePos.y <= ItemMax.y);
 
-    if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
+    if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen() && !bMouseInEye)
     {
         SelectedNodeId = Node->Id;
         bNodeJustClicked = true;
     }
-
-    const ImVec2 ItemMin = ImGui::GetItemRectMin();
-    const ImVec2 ItemMax = ImGui::GetItemRectMax();
-    const float MidY = (ItemMin.y + ItemMax.y) * 0.5f;
     ImDrawList* DL = ImGui::GetWindowDrawList();
 
     // Use RowStartX captured BEFORE TreeNodeEx (never post-TreePush cursor!) so sibling folders align identically.
@@ -193,14 +196,22 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
     }
 
     // Right-aligned eye visibility toggle icon placed AFTER TreeNodeEx drag/drop & context menu bindings
-    const ImVec2 EyePos(RowStartX + RowAvailW - EyeBtnW, ItemMin.y);
+    const float EyeBtnH = std::max(RowH, ItemMax.y - ItemMin.y);
+    const ImVec2 EyePos(EyeMinX, ItemMin.y);
     const ImVec2 SavedCursor = ImGui::GetCursorScreenPos();
     ImGui::SetCursorScreenPos(EyePos);
-    if (ImGui::InvisibleButton("##eye", ImVec2(EyeBtnW, std::max(RowH, ItemMax.y - ItemMin.y))))
+    if (ImGui::InvisibleButton("##eye", ImVec2(EyeBtnW, EyeBtnH)))
     {
         Node->bEnabled = !Node->bEnabled;
     }
     const bool bEyeHovered = ImGui::IsItemHovered();
+    if (bEyeHovered)
+    {
+        DL->AddRectFilled(
+            ImVec2(EyePos.x + 2.0f * Scale, EyePos.y + 2.0f * Scale),
+            ImVec2(EyePos.x + EyeBtnW - 2.0f * Scale, EyePos.y + EyeBtnH - 2.0f * Scale),
+            EditorUI::UiHexCol32(0xFFFFFF, bSelected ? 40 : 24), 4.0f * Scale);
+    }
     const ImU32 EyeCol = bSelected
         ? IM_COL32(255, 255, 255, Node->bEnabled ? 235 : 130)
         : ImGui::GetColorU32(bEyeHovered ? C.Text : (Node->bEnabled ? C.TextMuted : ImVec4(0.32f, 0.36f, 0.44f, 0.7f)));

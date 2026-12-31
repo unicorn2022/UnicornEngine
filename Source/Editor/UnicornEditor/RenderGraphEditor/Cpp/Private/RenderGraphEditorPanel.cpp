@@ -387,8 +387,8 @@ void SRenderGraphEditor::Draw(
     const auto& Slots = FilteredSlots;
     const float DpiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
     const float Scale = DpiScale * Zoom;
-    const float NodeW = 228.0f;
-    const float NodeBaseH = 92.0f;
+    const float NodeW = 232.0f;
+    const float NodeBaseH = 90.0f;
 
     TMap<FString, const FStageRuntimeStats*> StatMap;
     for (const auto& S : Stats) StatMap[S.StageId] = &S;
@@ -423,8 +423,10 @@ void SRenderGraphEditor::Draw(
     {
         float GX = 60.0f, GY = 60.0f;
         GetStageLayoutPos(StageId, GX, GY);
-        const size_t OutCount = (Pass && !Pass->GetDesc().bIsNullImplementation) ? Pass->GetDesc().Outputs.size() : 0;
-        const float H = NodeBaseH + static_cast<float>(std::min<size_t>(OutCount, 6)) * 19.0f;
+        const size_t InCount  = (Pass && !Pass->GetDesc().bIsNullImplementation) ? std::min<size_t>(Pass->GetDesc().Inputs.size(), 8) : 0;
+        const size_t OutCount = (Pass && !Pass->GetDesc().bIsNullImplementation) ? std::min<size_t>(Pass->GetDesc().Outputs.size(), 8) : 0;
+        const size_t PinRows  = std::max(InCount, OutCount);
+        const float H = NodeBaseH + (PinRows > 0 ? (6.0f + static_cast<float>(PinRows) * 18.0f) : 0.0f);
         const ImVec2 Min(CanvasP0.x + PanOffset.X + GX * Scale, CanvasP0.y + PanOffset.Y + GY * Scale);
         const ImVec2 Max(Min.x + NodeW * Scale, Min.y + H * Scale);
         return { Min, Max };
@@ -574,20 +576,58 @@ void SRenderGraphEditor::Draw(
             DL->AddText(nullptr, FontSize * 0.78f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 27.0f * Scale),
                 EditorUI::UiHexCol32(0x6EE7B7), VramLine);
 
-            // Output pins along right edge with glowing stage-colored dots
+            // Input pins (left edge) and Output pins (right edge)
+            const auto& Ins  = Pass->GetDesc().Inputs;
             const auto& Outs = Pass->GetDesc().Outputs;
-            for (size_t i = 0; i < std::min<size_t>(Outs.size(), 6); ++i)
+            const size_t InCount  = std::min<size_t>(Ins.size(), 8);
+            const size_t OutCount = std::min<size_t>(Outs.size(), 8);
+            const size_t PinRows  = std::max(InCount, OutCount);
+            if (PinRows > 0)
+            {
+                const float DivY = N0.y + HeaderH + 44.0f * Scale;
+                DL->AddLine(ImVec2(N0.x + 8.0f * Scale, DivY), ImVec2(N1.x - 8.0f * Scale, DivY),
+                    EditorUI::UiHexCol32(0x262E3D, 210), 1.0f);
+            }
+
+            const float PinFontSz = FontSize * 0.76f;
+            const float HalfColMaxW = (NodeW * 0.44f) * Scale;
+            ImFont* CurFont = ImGui::GetFont();
+            auto DrawPinLabelClipped = [&](const FString& Label, float X, float Y, float MaxW, ImU32 Col, bool bRightAlign)
+            {
+                const ImVec2 Sz = CurFont->CalcTextSizeA(PinFontSz, FLT_MAX, 0.0f, Label.c_str());
+                const float DrawX = bRightAlign ? (X - std::min(Sz.x, MaxW)) : X;
+                const ImVec4 Clip(bRightAlign ? (X - MaxW) : X, Y - 2.0f, bRightAlign ? X : (X + MaxW), Y + PinFontSz + 4.0f);
+                DL->AddText(CurFont, PinFontSz, ImVec2(DrawX, Y), Col, Label.c_str(), nullptr, 0.0f, &Clip);
+            };
+
+            const ImU32 InPinCol = EditorUI::UiHexCol32(0x34D399);
+            const ImU32 InHaloCol = EditorUI::UiHexCol32(0x34D399, 85);
+            for (size_t i = 0; i < InCount; ++i)
+            {
+                const auto& Pin = Ins[i];
+                const float PinY = N0.y + HeaderH + (54.0f + static_cast<float>(i) * 18.0f) * Scale;
+                const ImVec2 PinPos(N0.x, PinY);
+                const float PinR = 4.2f * Scale;
+
+                DL->AddCircleFilled(PinPos, PinR + 1.5f, InHaloCol);
+                DL->AddCircleFilled(PinPos, PinR, InPinCol);
+                DL->AddCircle(PinPos, PinR, EditorUI::UiHexCol32(0x0E1117), 0, 1.2f);
+                DrawPinLabelClipped(Pin.Name, N0.x + 9.0f * Scale, PinY - PinFontSz * 0.50f,
+                    HalfColMaxW, EditorUI::UiHexCol32(0xA7F3D0, 230), false);
+            }
+
+            for (size_t i = 0; i < OutCount; ++i)
             {
                 const auto& Pin = Outs[i];
-                const float PinY = N0.y + HeaderH + (48.0f + static_cast<float>(i) * 19.0f) * Scale;
+                const float PinY = N0.y + HeaderH + (54.0f + static_cast<float>(i) * 18.0f) * Scale;
                 const ImVec2 PinPos(N1.x, PinY);
-                const float PinR = 4.6f * Scale;
+                const float PinR = 4.4f * Scale;
 
                 DL->AddCircleFilled(PinPos, PinR + 1.5f, EditorUI::UiStageColorMuted(Slot.StageId, 95));
                 DL->AddCircleFilled(PinPos, PinR, AccentCol);
                 DL->AddCircle(PinPos, PinR, EditorUI::UiHexCol32(0x0E1117), 0, 1.2f);
-                DL->AddText(nullptr, FontSize * 0.78f, ImVec2(N0.x + 11.0f * Scale, PinY - FontSize * 0.42f),
-                    EditorUI::UiHexCol32(0x94A3B8), Pin.Name.c_str());
+                DrawPinLabelClipped(Pin.Name, N1.x - 9.0f * Scale, PinY - PinFontSz * 0.50f,
+                    HalfColMaxW, EditorUI::UiHexCol32(0xCBD5E1, 240), true);
             }
         }
 

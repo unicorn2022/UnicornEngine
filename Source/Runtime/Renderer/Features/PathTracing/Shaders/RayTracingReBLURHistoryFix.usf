@@ -9,12 +9,12 @@ struct FReBLURHistoryFixPC
 {
     uint ViewBufIdx;
     uint SrcSlowIdx;
-    uint SrcFastIdx;
     uint HistLenIdx;
     uint NormalDepthIdx;
     uint OutSlowUavIdx;
-    uint OutFastUavIdx;
     uint Pad0;
+    uint Pad1;
+    uint Pad2;
 };
 
 [[vk::push_constant]]
@@ -31,15 +31,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     Texture2D SrcSlowTex = BindlessTextures[NonUniformResourceIndex(PC.SrcSlowIdx)];
-    Texture2D SrcFastTex = BindlessTextures[NonUniformResourceIndex(PC.SrcFastIdx)];
     Texture2D HistLenTex = BindlessTextures[NonUniformResourceIndex(PC.HistLenIdx)];
     Texture2D NDTex      = BindlessTextures[NonUniformResourceIndex(PC.NormalDepthIdx)];
     RWTexture2D<float4> OutSlow = BindlessStorageImages[NonUniformResourceIndex(PC.OutSlowUavIdx)];
-    RWTexture2D<float4> OutFast = BindlessStorageImages[NonUniformResourceIndex(PC.OutFastUavIdx)];
 
     int2 Px = int2(DTid.xy);
     float4 CenterSlow = SrcSlowTex.Load(int3(Px, 0));
-    float4 CenterFast = SrcFastTex.Load(int3(Px, 0));
+    if (!all(isfinite(CenterSlow))) CenterSlow = float4(0.0, 0.0, 0.0, 1.0);
     float4 CenterND   = NDTex.Load(int3(Px, 0));
     float  HistLen    = HistLenTex.Load(int3(Px, 0)).x;
 
@@ -47,7 +45,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (U.AccumFrameCount >= 2u || !bEnableFix || CenterND.x <= 1e-4 || HistLen > float(U.HistoryFixFrames))
     {
         OutSlow[DTid.xy] = CenterSlow;
-        OutFast[DTid.xy] = CenterFast;
         return;
     }
 
@@ -58,7 +55,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float PlaneThresh = max(2.5, LinearZ * U.PlaneDistSensitivity);
 
     float4 SlowSum = CenterSlow;
-    float4 FastSum = CenterFast;
     float  WSum    = 1.0;
 
     for (int dy = -2; dy <= 2; ++dy)
@@ -77,13 +73,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float RelZ = abs(TND.x - LinearZ) / PlaneThresh;
             if (RelZ > 3.0) continue;
 
+            float4 TapVal = SrcSlowTex.Load(int3(Tap, 0));
+            if (!all(isfinite(TapVal))) continue;
+
             float W = exp(-RelZ) * pow(NormDot, min(U.NormalPower, 32.0));
-            SlowSum += SrcSlowTex.Load(int3(Tap, 0)) * W;
-            FastSum += SrcFastTex.Load(int3(Tap, 0)) * W;
+            SlowSum += TapVal * W;
             WSum    += W;
         }
     }
 
-    OutSlow[DTid.xy] = SlowSum / max(WSum, 1e-5);
-    OutFast[DTid.xy] = FastSum / max(WSum, 1e-5);
+    float4 OutVal = SlowSum / max(WSum, 1e-5);
+    OutSlow[DTid.xy] = all(isfinite(OutVal)) ? OutVal : CenterSlow;
 }

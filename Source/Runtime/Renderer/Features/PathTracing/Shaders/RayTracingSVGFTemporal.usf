@@ -88,15 +88,19 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    const bool bHasHistory     = (U.Flags & 1u) != 0u;
-    const bool bEnableTemporal = (U.Flags & 2u) != 0u;
-    const bool bDemodulate     = (U.Flags & 4u) != 0u;
-    const bool bAccumFrozen    = (U.Flags & 8u) != 0u;
-    const bool bFireflyGuard   = (U.Flags & 16u) != 0u;
+    const bool bHasHistory       = (U.Flags & 1u) != 0u;
+    const bool bEnableTemporal   = (U.Flags & 2u) != 0u;
+    const bool bDemodulate       = (U.Flags & 4u) != 0u;
+    const bool bAccumFrozen      = (U.Flags & 8u) != 0u;
+    const bool bFireflyGuard     = (U.Flags & 16u) != 0u;
+    const bool bAccumGuidesValid = (U.Flags & 32u) != 0u;
 
     float4 GuideAlbRough = GuideAlbTex.Load(int3(Px, 0));
-    float3 CurrAlb = bDemodulate ? max(GuideAlbRough.rgb, 0.05) : float3(1.0, 1.0, 1.0);
-    float3 CurrEm  = bDemodulate ? max(GuideEmTex.Load(int3(Px, 0)).rgb, 0.0) : float3(0.0, 0.0, 0.0);
+    float4 GuideEmRaw    = GuideEmTex.Load(int3(Px, 0));
+    float3 SafeAlb = all(isfinite(GuideAlbRough.rgb)) ? clamp(GuideAlbRough.rgb, 0.05, 1.0) : float3(1.0, 1.0, 1.0);
+    float3 SafeEm  = all(isfinite(GuideEmRaw.rgb))    ? clamp(GuideEmRaw.rgb, 0.0, 65504.0) : float3(0.0, 0.0, 0.0);
+    float3 CurrAlb = bDemodulate ? SafeAlb : float3(1.0, 1.0, 1.0);
+    float3 CurrEm  = bDemodulate ? SafeEm  : float3(0.0, 0.0, 0.0);
 
     OutND[DTid.xy] = float4(LinearDepth, N.x, N.y, N.z);
 
@@ -163,12 +167,19 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float M1 = RawLum;
         float M2 = RawLum * RawLum;
 
-        if (bAccumFrozen)
+        if (!bAccumGuidesValid)
+        {
+            AccumAlbTex[DTid.xy] = float4(EffAlb, 1.0);
+            AccumEmTex[DTid.xy]  = float4(EffEm,  1.0);
+        }
+        else if (bAccumFrozen)
         {
             if (bDemodulate)
             {
-                EffAlb = max(AccumAlbTex[DTid.xy].rgb, 0.05);
-                EffEm  = max(AccumEmTex[DTid.xy].rgb, 0.0);
+                float3 PrevAlb = AccumAlbTex[DTid.xy].rgb;
+                float3 PrevEm  = AccumEmTex[DTid.xy].rgb;
+                EffAlb = all(isfinite(PrevAlb)) ? clamp(PrevAlb, 0.05, 1.0) : CurrAlb;
+                EffEm  = all(isfinite(PrevEm))  ? clamp(PrevEm, 0.0, 65504.0) : CurrEm;
             }
             if (bHasHistory)
             {
@@ -181,10 +192,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float AlphaN = 1.0 / NFloat;
             if (bDemodulate)
             {
-                float3 PrevAlb = max(AccumAlbTex[DTid.xy].rgb, 0.05);
-                float3 PrevEm  = max(AccumEmTex[DTid.xy].rgb, 0.0);
-                EffAlb = max(PrevAlb + (CurrAlb - PrevAlb) * AlphaN, 0.05);
-                EffEm  = max(PrevEm  + (CurrEm  - PrevEm)  * AlphaN, 0.0);
+                float3 PrevAlb = AccumAlbTex[DTid.xy].rgb;
+                float3 PrevEm  = AccumEmTex[DTid.xy].rgb;
+                PrevAlb = all(isfinite(PrevAlb)) ? clamp(PrevAlb, 0.05, 1.0) : CurrAlb;
+                PrevEm  = all(isfinite(PrevEm))  ? clamp(PrevEm, 0.0, 65504.0) : CurrEm;
+                EffAlb = clamp(PrevAlb + (CurrAlb - PrevAlb) * AlphaN, 0.05, 1.0);
+                EffEm  = clamp(PrevEm  + (CurrEm  - PrevEm)  * AlphaN, 0.0, 65504.0);
                 AccumAlbTex[DTid.xy] = float4(EffAlb, 1.0);
                 AccumEmTex[DTid.xy]  = float4(EffEm,  1.0);
             }

@@ -120,6 +120,9 @@ void FRayTracingSVGFDenoiserPass::ResetHistoryResources()
     AccumGuideAlbedo.reset();
     AccumGuideEmissive.reset();
     bAccumGuidesInitialized = false;
+    bAccumGuidesValid = false;
+    LastExecutedFrameIndex = ~0ull;
+    LastAccumFrameCount = 0u;
     CachedSize = { 0, 0 };
     HistoryReadIdx = 0;
     bHasHistory = false;
@@ -198,13 +201,16 @@ FRDGTextureHandle FRayTracingSVGFDenoiserPass::AddToRDG(
 
     const uint32 PrevIdx = HistoryReadIdx;
     const uint32 CurrIdx = 1u - HistoryReadIdx;
-    const bool bUsePrev = bHasHistory && bHistoryInitialized[PrevIdx];
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveUB = UniformBuffers[Slot];
 
     // Effective unbiased sample count N for this frame (AccumulatedFrames is 0-based before increment)
     const uint32 EffectiveAccumN = AccumState.bActive ? (AccumState.FrameCount + 1u) : 0u;
     const bool bStaticAccumMode = (EffectiveAccumN >= 2u);
+    const bool bContinuousFrame = (LastExecutedFrameIndex != ~0ull) && (FrameIndex == LastExecutedFrameIndex + 1ull);
+    const bool bAccumReset = bStaticAccumMode && (EffectiveAccumN < LastAccumFrameCount);
+    const bool bUsePrev = bHasHistory && bHistoryInitialized[PrevIdx] && bContinuousFrame && !bAccumReset;
+    const bool bUseAccumGuides = bAccumGuidesValid && bAccumGuidesInitialized && bContinuousFrame && !bAccumReset && (bPrevDemodulateAlbedo == bDemodulateAlbedo);
 
     FRTDenoiserUniformGPU U{};
     U.ViewportW       = W;
@@ -214,7 +220,8 @@ FRDGTextureHandle FRayTracingSVGFDenoiserPass::AddToRDG(
                       | (bEnableTemporal ? 2u : 0u)
                       | (bDemodulateAlbedo ? 4u : 0u)
                       | ((bStaticAccumMode && AccumState.bFrozen) ? 8u : 0u)
-                      | (bFireflySuppression ? 16u : 0u);
+                      | (bFireflySuppression ? 16u : 0u)
+                      | (bUseAccumGuides ? 32u : 0u);
     U.PhiColor        = std::clamp(PhiColor, 0.25f, 16.0f);
     U.PhiNormal       = std::clamp(PhiNormal, 8.0f, 512.0f);
     U.PhiDepth        = std::clamp(PhiDepth, 0.25f, 16.0f);
@@ -374,5 +381,9 @@ FRDGTextureHandle FRayTracingSVGFDenoiserPass::AddToRDG(
 
     HistoryReadIdx = CurrIdx;
     bHasHistory = true;
+    bAccumGuidesValid = true;
+    bPrevDemodulateAlbedo = bDemodulateAlbedo;
+    LastExecutedFrameIndex = FrameIndex;
+    LastAccumFrameCount = EffectiveAccumN;
     return OutHDR;
 }

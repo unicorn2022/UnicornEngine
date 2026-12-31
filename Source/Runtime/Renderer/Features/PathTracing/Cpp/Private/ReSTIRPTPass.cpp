@@ -66,6 +66,9 @@ FReSTIRPTPass::FReSTIRPTPass()
     Desc.Category = LOCTEXT("Cat_PathTracing", "纯光追管线");
     Desc.BriefDescription = LOCTEXT("Pass_ReSTIRPT_Brief",
         "基于 GRIS 重连移位映射 (Reconnection Shift Mapping) 与对称 Pairwise MIS 的硬件光追 ReSTIR PT：全分辨率主表面快照 + 多弹射后缀蓄水池时空复用，显著降低低 SPP 下的间接光与小面积光源方差。");
+    Desc.Inputs = {
+        { "GPUScene", LOCTEXT("Pin_RPT_Scene", "TLAS / GPU 场景"), LOCTEXT("Pin_RPT_Scene_D", "硬件光追加速结构与绑定无状态场景"), EPassPinDirection::Input, EPassResourceKind::Buffer, EPixelFormat::Unknown }
+    };
     Desc.Outputs = {
         { "PathTracingHDR", LOCTEXT("Pin_PTHDR", "路径追踪 HDR"), LOCTEXT("Pin_PTHDR_D", "单帧线性 HDR 辐射度输出"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };

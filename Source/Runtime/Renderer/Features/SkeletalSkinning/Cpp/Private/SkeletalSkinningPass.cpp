@@ -130,6 +130,9 @@ FSkeletalSkinningPass::FSkeletalSkinningPass()
     Desc.Category = LOCTEXT("Cat_Skinning", "骨骼蒙皮");
     Desc.BriefDescription = LOCTEXT("Pass_Skinning_Brief",
         "使用 Compute Shader 执行 4-Bone 线性混合蒙皮（LBS），支持待机呼吸、行走摆臂、挥手致意动画，并将蒙皮后几何体写入 GBuffer 完整参与延迟光照、阴影与 GI。");
+    Desc.Inputs = {
+        { "SkeletalMesh", LOCTEXT("Pin_SkelIn", "骨骼网格与姿态"), LOCTEXT("Pin_SkelIn_D", "Rest 顶点与当帧骨骼矩阵"), EPassPinDirection::Input, EPassResourceKind::Buffer, EPixelFormat::Unknown }
+    };
     Desc.Outputs = {
         { "SkinnedVertices", LOCTEXT("Pin_SkinnedVB", "蒙皮顶点缓冲"), LOCTEXT("Pin_SkinnedVB_D", "Compute LBS 输出顶点流"), EPassPinDirection::Output, EPassResourceKind::Buffer, EPixelFormat::Unknown }
     };

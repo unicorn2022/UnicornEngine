@@ -65,10 +65,14 @@ private:
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
 
     FIntPoint CachedSize{ 0, 0 };
+    uint64 LastExecutedFrameIndex = ~0ull;
+    uint32 LastAccumFrameCount = 0u;
     uint32 HistoryReadIdx = 0;
     bool bHasHistory = false;
     bool bHistoryInitialized[2]{ false, false };
     bool bAccumGuidesInitialized = false;
+    bool bAccumGuidesValid = false;
+    bool bPrevDemodulateAlbedo = true;
 };
 
 // Native HLSL implementation of the NRD ReBLUR 4-pass denoiser algorithm
@@ -132,8 +136,12 @@ private:
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
 
     FIntPoint CachedSize{ 0, 0 };
+    uint64 LastExecutedFrameIndex = ~0ull;
+    uint32 LastAccumFrameCount = 0u;
     uint32 HistoryReadIdx = 0;
     bool bHasHistory = false;
     bool bHistoryInitialized[2]{ false, false };
     bool bAccumGuidesInitialized = false;
+    bool bAccumGuidesValid = false;
+    bool bPrevDemodulateAlbedo = true;
 };
