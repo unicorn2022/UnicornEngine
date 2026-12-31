@@ -194,6 +194,7 @@ void UStaticMesh::DecodeTexturesCPU(FSceneImportProgress* Progress)
         if (It != PredecodedTextures.end() && It->second && It->second->bHasAlphaTransparency)
         {
             Mat.bAlphaMasked = true;
+            Mat.bDoubleSided = true;
             Mat.AlphaCutoff = 0.5f;
             ++AutoMaskedCount;
         }
@@ -338,6 +339,7 @@ bool UStaticMesh::StepGPUUpload(FDynamicRHI& RHI, double BudgetMs, FSceneImportP
                     if (!Mat.bAlphaMasked && MakeAlbedoKey(Mat) == Job.Key)
                     {
                         Mat.bAlphaMasked = true;
+                        Mat.bDoubleSided = true;
                         Mat.AlphaCutoff = 0.5f;
                     }
                 }

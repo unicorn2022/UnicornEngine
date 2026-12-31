@@ -184,10 +184,6 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 GML.ConeCutoff = bMatDoubleSided ? 1.0f : ML.ConeCutoff;
                 std::memcpy(GML.ConeAxis, ML.ConeAxis, sizeof(GML.ConeAxis));
                 GML.FirstDrawIndex = BaseDrawIndex + ML.FirstDrawIndex;
-                // M38-3 (SHD-01): Pack bAlphaMasked (bit 16) and bDoubleSided (bit 17) into VertexCount high bits
-                GML.VertexCount = (ML.VertexCount & 0xFFFFu) |
-                                  (bMatMasked ? (1u << 16u) : 0u) |
-                                  (bMatDoubleSided ? (1u << 17u) : 0u);
                 GML.TriangleCount = ML.TriangleCount;
                 GML.MaterialIndex = Range.MaterialBase + LocalMatIdx;
                 GML.FirstUniqueVertex = static_cast<uint32>(MeshletUniqueVerts.size());
@@ -252,7 +248,10 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                         MeshletLocalTris.push_back(L0 | (L1 << 8u) | (L2 << 16u));
                     }
                 }
-                GML.VertexCount = LocalVertCount;
+                // M38-3 (SHD-01): Pack bAlphaMasked (bit 16) and bDoubleSided (bit 17) into VertexCount high bits
+                GML.VertexCount = (LocalVertCount & 0xFFFFu) |
+                                  (bMatMasked ? (1u << 16u) : 0u) |
+                                  (bMatDoubleSided ? (1u << 17u) : 0u);
                 Meshlets.push_back(GML);
             }
             Range.MeshletCount = static_cast<uint32>(Meshlets.size()) - Range.MeshletOffset;
