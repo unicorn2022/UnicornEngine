@@ -67,6 +67,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !ReSTIRPTPass.Initialize(RHI) ||
         !ProgressiveAccumPass.Initialize(RHI) ||
         !RayTracingSVGFDenoiserPass.Initialize(RHI) ||
+        !RayTracingReBLURDenoiserPass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
     {
@@ -112,6 +113,7 @@ void FRenderPipeline::ResetHistoryResources()
     TAAPass.ResetHistoryResources();
     ProgressiveAccumPass.ResetHistoryResources();
     RayTracingSVGFDenoiserPass.ResetHistoryResources();
+    RayTracingReBLURDenoiserPass.ResetHistoryResources();
     ReSTIRPTPass.ResetHistoryResources();
     for (auto& [Id, State] : ViewportStates)
     {
@@ -125,6 +127,7 @@ void FRenderPipeline::Shutdown()
     ResetHistoryResources();
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
+    RayTracingReBLURDenoiserPass.Shutdown();
     RayTracingSVGFDenoiserPass.Shutdown();
     ProgressiveAccumPass.Shutdown();
     ReSTIRPTPass.Shutdown();
@@ -226,7 +229,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
     AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "ReSTIRPTPass",                 { "ReSTIRPTPass", "UnbiasedPathTracerPass", "DirectRayTracingPass" });
     AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
-    AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass" });
+    AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass", "RayTracingReBLURDenoiserPass" });
     AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" });
     AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Shared,        "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
@@ -296,6 +299,8 @@ void FRenderPipeline::RegisterBuiltinPasses()
         { "RayTracingSVGF_Temporal",
           "RayTracingSVGF_Atrous_0", "RayTracingSVGF_Atrous_1", "RayTracingSVGF_Atrous_2",
           "RayTracingSVGF_Atrous_3", "RayTracingSVGF_Atrous_4" });
+    RegisterPassInstance("RayTracingReBLURDenoiserPass", &RayTracingReBLURDenoiserPass,
+        { "ReBLUR_PrePass", "ReBLUR_Temporal", "ReBLUR_HistoryFix", "ReBLUR_MainBlur", "ReBLUR_PostBlur" });
     RegisterPassInstance("ToneMappingPass", &ToneMapPass,
         { "Bloom_Extract",
           "Bloom_Downsample_1", "Bloom_Downsample_2", "Bloom_Downsample_3", "Bloom_Downsample_4",
@@ -687,6 +692,8 @@ void FRenderPipeline::RegisterBuiltinExecutors()
                 Mix(ReSTIRPTPass.bEnableTemporalReuse ? 1ull : 0ull);
                 Mix(ReSTIRPTPass.bEnableSpatialReuse ? 1ull : 0ull);
                 Mix(ReSTIRPTPass.bEnableEmissiveNEE ? 1ull : 0ull);
+                Mix(ReSTIRPTPass.bEnablePSR ? 1ull : 0ull);
+                Mix(static_cast<uint64>(ReSTIRPTPass.PSRRoughnessThreshold * 255.0f));
             }
             else
             {
@@ -696,6 +703,8 @@ void FRenderPipeline::RegisterBuiltinExecutors()
                 Mix(UnbiasedPathTracerPass.RRStartBounce);
                 Mix(UnbiasedPathTracerPass.EmissiveRISCandidates);
                 Mix(UnbiasedPathTracerPass.bEnableEmissiveNEE ? 1ull : 0ull);
+                Mix(UnbiasedPathTracerPass.bEnablePSR ? 1ull : 0ull);
+                Mix(static_cast<uint64>(UnbiasedPathTracerPass.PSRRoughnessThreshold * 255.0f));
             }
             Mix(Ctx.Scene.DirectionalLight.bEnabled ? 1ull : 0ull);
             Mix(static_cast<uint64>(Ctx.Scene.DirectionalLight.Intensity * 1000.0f));
@@ -732,6 +741,11 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         if (Ctx.ImplTypeName == "RayTracingSVGFDenoiserPass" && InputHDR.IsValid() && RawHDR.IsValid() && Guides)
         {
             FinalHDR = RayTracingSVGFDenoiserPass.AddToRDG(
+                Ctx.Builder, InputHDR, RawHDR, *Guides, Ctx.View, AccumState, Ctx.FrameIndex);
+        }
+        else if (Ctx.ImplTypeName == "RayTracingReBLURDenoiserPass" && InputHDR.IsValid() && RawHDR.IsValid() && Guides)
+        {
+            FinalHDR = RayTracingReBLURDenoiserPass.AddToRDG(
                 Ctx.Builder, InputHDR, RawHDR, *Guides, Ctx.View, AccumState, Ctx.FrameIndex);
         }
         Ctx.SetOutputTexture("DenoisedHDR", FinalHDR);

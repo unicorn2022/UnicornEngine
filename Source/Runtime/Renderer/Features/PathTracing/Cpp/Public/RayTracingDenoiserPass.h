@@ -70,3 +70,70 @@ private:
     bool bHistoryInitialized[2]{ false, false };
     bool bAccumGuidesInitialized = false;
 };
+
+// Native HLSL implementation of the NRD ReBLUR 4-pass denoiser algorithm
+// (Stage: RayTracingDenoiser).
+// - Pass 1: YCoCg + Normalized HitDistance packing & rotated Poisson PrePass
+// - Pass 2: Dual-speed Fast/Slow temporal accumulation with Anti-Lag
+// - Pass 3: Multi-stride HistoryFix for newly disoccluded pixels
+// - Pass 4: Hit-distance & roughness adaptive rotated Poisson main/post blur
+// Supports Primary Surface Replacement (PSR) virtual guides and guarantees zero
+// secondary fixed-weight EMA during static progressive accumulation.
+class FRayTracingReBLURDenoiserPass final : public FRenderPass
+{
+public:
+    FRayTracingReBLURDenoiserPass();
+
+    const FRenderPassDesc& GetDesc() const override { return Desc; }
+    FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const override;
+    void ResetHistoryResources() override;
+
+    bool Initialize(class FDynamicRHI& RHI);
+    void Shutdown();
+
+    FRDGTextureHandle AddToRDG(
+        FRDGBuilder& Builder,
+        FRDGTextureHandle InputHDR,
+        FRDGTextureHandle RawHDR,
+        const FPathTracingGuides& Guides,
+        const FSceneView& View,
+        const FPTAccumState& AccumState,
+        uint64 FrameIndex);
+
+    uint32 MaxAccumFrames = 32;
+    uint32 MaxFastAccumFrames = 6;
+    uint32 HistoryFixFrames = 3;
+    float MaxBlurRadius = 18.0f;
+    float AntiLagStrength = 0.65f;
+    float PlaneDistSensitivity = 0.025f;
+    float NormalPower = 32.0f;
+    float HitDistScale = 3.0f;
+    float RoughnessSensitivity = 0.15f;
+    bool bEnableTemporal = true;
+    bool bEnablePrePass = true;
+    bool bEnableHistoryFix = true;
+    bool bDemodulateAlbedo = true;
+
+private:
+    bool EnsureHistoryResources(class FDynamicRHI& RHI, uint32 W, uint32 H);
+
+    FRenderPassDesc Desc;
+    FRHIComputePipelineStateRef PrePassPSO;
+    FRHIComputePipelineStateRef TemporalPSO;
+    FRHIComputePipelineStateRef HistoryFixPSO;
+    FRHIComputePipelineStateRef BlurPSO;
+
+    FRHITextureRef HistorySlow[2];
+    FRHITextureRef HistoryFast[2];
+    FRHITextureRef HistoryLen[2];
+    FRHITextureRef HistoryNormalDepth[2];
+    FRHITextureRef AccumGuideAlbedo;
+    FRHITextureRef AccumGuideEmissive;
+    FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
+
+    FIntPoint CachedSize{ 0, 0 };
+    uint32 HistoryReadIdx = 0;
+    bool bHasHistory = false;
+    bool bHistoryInitialized[2]{ false, false };
+    bool bAccumGuidesInitialized = false;
+};

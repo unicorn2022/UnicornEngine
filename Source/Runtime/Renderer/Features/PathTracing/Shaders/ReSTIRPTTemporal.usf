@@ -70,74 +70,102 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             FReSTIRPTPrimarySurfaceGPU PrevSurf = PrevSurfBuf.Load<FReSTIRPTPrimarySurfaceGPU>(PrevIdx * sizeof(FReSTIRPTPrimarySurfaceGPU));
             float DepthDiff = abs(PrevSurf.LinearDepth - CurrSurf.LinearDepth) / max(CurrSurf.LinearDepth, 10.0);
 
+            float PlaneThresh = max(2.0, 0.025 * min(CurrSurf.LinearDepth, PrevSurf.LinearDepth));
+            float PlaneD1 = abs(dot(PrevSurf.WorldPos - CurrSurf.WorldPos, CurrSurf.Normal));
+            float PlaneD2 = abs(dot(CurrSurf.WorldPos - PrevSurf.WorldPos, PrevSurf.Normal));
+
             if ((PrevSurf.Flags & 1u) != 0u &&
                 DepthDiff < 0.05 &&
                 dot(PrevSurf.Normal, CurrSurf.Normal) > 0.90 &&
-                abs(PrevSurf.Roughness - CurrSurf.Roughness) < 0.15)
+                abs(PrevSurf.Roughness - CurrSurf.Roughness) < 0.15 &&
+                PlaneD1 <= PlaneThresh && PlaneD2 <= PlaneThresh)
             {
                 FReSTIRPTReservoirGPU Hist = PrevResBuf.Load<FReSTIRPTReservoirGPU>(PrevIdx * sizeof(FReSTIRPTReservoirGPU));
                 // Pre-clamp HistM BEFORE accumulating HistWeight
                 uint HistM = min(Hist.M, MaxM - CurrM);
-                if ((Hist.Flags & 1u) != 0u && HistM > 0u && Hist.W > 0.0)
+                if (HistM > 0u)
                 {
                     float3 CurrV = normalize(U.CameraPos - CurrSurf.WorldPos);
                     float3 PrevV = normalize(U.PrevCameraPos - PrevSurf.WorldPos);
 
                     float CurrPHatAtCurr = RPT_ComputeTargetPdf(CurrSurf, CurrV, Curr);
-                    float HistPHatAtPrev = RPT_ComputeTargetPdf(PrevSurf, PrevV, Hist);
 
-                    // Forward shift: Hist -> Curr
-                    float J_fwd = RPT_ComputeReconnectionJacobian(Hist.RcPos, Hist.RcNormal, Hist.Flags, PrevSurf.WorldPos, CurrSurf.WorldPos);
+                    // Forward shift: Hist -> Curr (strictly symmetric domain & visibility)
+                    float J_fwd = 0.0;
+                    float HistPHatAtPrev = 0.0;
                     float HistPHatAtCurr = 0.0;
-                    if (J_fwd >= 0.25 && J_fwd <= 4.0)
+                    if ((Hist.Flags & 1u) != 0u && Hist.W > 0.0)
                     {
-                        float CandP = RPT_ComputeTargetPdf(CurrSurf, CurrV, Hist);
-                        if (CandP > 1e-6 && RPT_CheckReconnectionVisibility(U, CurrSurf.WorldPos, CurrSurf.Normal, Hist.RcPos, Hist.Flags))
+                        HistPHatAtPrev = RPT_ComputeTargetPdf(PrevSurf, PrevV, Hist);
+                        J_fwd = RPT_ComputeReconnectionJacobian(Hist.RcPos, Hist.RcNormal, Hist.Flags, PrevSurf.WorldPos, CurrSurf.WorldPos);
+                        if (J_fwd >= 0.25 && J_fwd <= 4.0)
                         {
-                            HistPHatAtCurr = CandP;
-                        }
-                    }
-
-                    if (HistPHatAtCurr > 1e-6)
-                    {
-                        // Reverse shift: Curr -> Prev (strictly symmetric domain & visibility)
-                        float pPrevForCurr = 0.0;
-                        if ((Curr.Flags & 1u) != 0u && CurrM > 0u && CurrPHatAtCurr > 1e-6)
-                        {
-                            float J_rev = RPT_ComputeReconnectionJacobian(Curr.RcPos, Curr.RcNormal, Curr.Flags, CurrSurf.WorldPos, PrevSurf.WorldPos);
-                            if (J_rev >= 0.25 && J_rev <= 4.0)
+                            float CandP = RPT_ComputeTargetPdf(CurrSurf, CurrV, Hist);
+                            if (CandP > 1e-6 && RPT_CheckReconnectionVisibility(U, CurrSurf.WorldPos, CurrSurf.Normal, Hist.RcPos, Hist.RcNormal, Hist.Flags))
                             {
-                                float CandRev = RPT_ComputeTargetPdf(PrevSurf, PrevV, Curr);
-                                bool bSameSurf = (length(CurrSurf.WorldPos - PrevSurf.WorldPos) < 0.05);
-                                if (CandRev > 1e-6 && (bSameSurf || RPT_CheckReconnectionVisibility(U, PrevSurf.WorldPos, PrevSurf.Normal, Curr.RcPos, Curr.Flags)))
-                                {
-                                    pPrevForCurr = CandRev * J_rev;
-                                }
+                                HistPHatAtCurr = CandP;
                             }
                         }
-
-                        float mCurr = (CurrPHatAtCurr > 1e-6)
-                            ? (float(CurrM) * CurrPHatAtCurr / max(float(CurrM) * CurrPHatAtCurr + float(HistM) * pPrevForCurr, 1e-10))
-                            : 0.0;
-                        float mHist = float(HistM) * HistPHatAtPrev / max(float(CurrM) * HistPHatAtCurr * J_fwd + float(HistM) * HistPHatAtPrev, 1e-10);
-
-                        float wCurr = mCurr * CurrPHatAtCurr * Curr.W;
-                        float wHist = mHist * HistPHatAtCurr * J_fwd * Hist.W;
-
-                        OutR.WeightSum = wCurr + wHist;
-                        OutR.M = CurrM + HistM;
-                        if (wHist > 0.0 && RPT_Rand(Rng) * OutR.WeightSum <= wHist)
-                        {
-                            OutR.RcPos      = Hist.RcPos;
-                            OutR.RcNormal   = Hist.RcNormal;
-                            OutR.RcRadiance = Hist.RcRadiance;
-                            OutR.Flags      = Hist.Flags;
-                        }
-                        OutR.VisiblePos = CurrSurf.WorldPos;
-                        float FinalPHat = RPT_ComputeTargetPdf(CurrSurf, CurrV, OutR);
-                        OutR.W = ((OutR.Flags & 1u) != 0u && FinalPHat > 1e-6) ? (OutR.WeightSum / FinalPHat) : 0.0;
-                        if (!isfinite(OutR.W)) OutR.W = 0.0;
                     }
+
+                    // Reverse shift: Curr -> Prev (strictly symmetric domain & visibility; NO bSameSurf bypass)
+                    float pPrevForCurr = 0.0;
+                    if ((Curr.Flags & 1u) != 0u && CurrM > 0u && CurrPHatAtCurr > 1e-6)
+                    {
+                        float J_rev = RPT_ComputeReconnectionJacobian(Curr.RcPos, Curr.RcNormal, Curr.Flags, CurrSurf.WorldPos, PrevSurf.WorldPos);
+                        if (J_rev >= 0.25 && J_rev <= 4.0)
+                        {
+                            float CandRev = RPT_ComputeTargetPdf(PrevSurf, PrevV, Curr);
+                            if (CandRev > 1e-6 && RPT_CheckReconnectionVisibility(U, PrevSurf.WorldPos, PrevSurf.Normal, Curr.RcPos, Curr.RcNormal, Curr.Flags))
+                            {
+                                pPrevForCurr = CandRev * J_rev;
+                            }
+                        }
+                    }
+
+                    float mCurr = (CurrPHatAtCurr > 1e-6)
+                        ? (float(CurrM) * CurrPHatAtCurr / max(float(CurrM) * CurrPHatAtCurr + float(HistM) * pPrevForCurr, 1e-10))
+                        : 0.0;
+                    float mHist = (HistPHatAtPrev > 1e-6)
+                        ? (float(HistM) * HistPHatAtPrev / max(float(CurrM) * HistPHatAtCurr * J_fwd + float(HistM) * HistPHatAtPrev, 1e-10))
+                        : 0.0;
+
+                    float wCurr = mCurr * CurrPHatAtCurr * Curr.W;
+                    float wHist = mHist * HistPHatAtCurr * J_fwd * Hist.W;
+
+                    FReSTIRPTReservoirGPU Comb;
+                    Comb.RcPos      = float3(0.0, 0.0, 0.0);
+                    Comb.WeightSum  = 0.0;
+                    Comb.RcNormal   = float3(0.0, 0.0, 1.0);
+                    Comb.M          = CurrM + HistM;
+                    Comb.RcRadiance = float3(0.0, 0.0, 0.0);
+                    Comb.W          = 0.0;
+                    Comb.VisiblePos = CurrSurf.WorldPos;
+                    Comb.Flags      = 0u;
+
+                    if (wCurr > 0.0 && isfinite(wCurr))
+                    {
+                        Comb.WeightSum += wCurr;
+                        Comb.RcPos      = Curr.RcPos;
+                        Comb.RcNormal   = Curr.RcNormal;
+                        Comb.RcRadiance = Curr.RcRadiance;
+                        Comb.Flags      = Curr.Flags;
+                    }
+                    if (wHist > 0.0 && isfinite(wHist))
+                    {
+                        Comb.WeightSum += wHist;
+                        if (RPT_Rand(Rng) * Comb.WeightSum <= wHist)
+                        {
+                            Comb.RcPos      = Hist.RcPos;
+                            Comb.RcNormal   = Hist.RcNormal;
+                            Comb.RcRadiance = Hist.RcRadiance;
+                            Comb.Flags      = Hist.Flags;
+                        }
+                    }
+                    float FinalPHat = RPT_ComputeTargetPdf(CurrSurf, CurrV, Comb);
+                    Comb.W = ((Comb.Flags & 1u) != 0u && FinalPHat > 1e-6) ? (Comb.WeightSum / FinalPHat) : 0.0;
+                    if (!isfinite(Comb.W)) Comb.W = 0.0;
+                    OutR = Comb;
                 }
             }
         }

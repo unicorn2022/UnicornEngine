@@ -1,0 +1,146 @@
+// ============================================================================
+// ReBLUR Pass 1: YCoCg + Normalized HitDistance Packing & Rotated Poisson PrePass
+// Native HLSL implementation of the NRD ReBLUR algorithm (supports PSR guides).
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FReBLURPrePassPC
+{
+    uint ViewBufIdx;
+    uint RawHDRIdx;
+    uint GuideAlbedoIdx;
+    uint GuideNormalDepthIdx;
+    uint GuideEmissiveIdx;
+    uint OutPrePassUavIdx;
+    uint Pad0;
+    uint Pad1;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReBLURPrePassPC> PC;
+
+float4 RBL_PackReblur(float3 LinearRgb, float HitDist, float LinearZ, float Roughness, float HitDistScale)
+{
+    float3 C = clamp(LinearRgb, 0.0, 65504.0);
+    float Curve = (1.0 - exp2(-200.0 * Roughness * Roughness)) * sqrt(max(Roughness, 0.0));
+    float Scale = max(HitDistScale, 0.1) * (3.0 + LinearZ * 0.001) * lerp(20.0, 1.0, Curve);
+    float NormHit = (HitDist > 0.0) ? saturate(HitDist / max(Scale * 100.0, 1.0)) : 1.0;
+    return float4(
+        dot(C, float3(0.25, 0.5, 0.25)),
+        (C.r - C.b) * 0.5,
+        dot(C, float3(-0.25, 0.5, -0.25)),
+        NormHit);
+}
+
+float RBL_Hash(uint X)
+{
+    X ^= X >> 16;
+    X *= 0x7feb352du;
+    X ^= X >> 15;
+    X *= 0x846ca68bu;
+    X ^= X >> 16;
+    return float(X & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+static const float2 GReblurPoisson8[8] = {
+    float2(-0.4706, -0.4427),
+    float2( 0.2194, -0.8586),
+    float2( 0.8705, -0.1711),
+    float2( 0.4430,  0.6512),
+    float2(-0.3418,  0.8621),
+    float2(-0.8842,  0.2219),
+    float2(-0.0812,  0.2914),
+    float2( 0.2891, -0.2116)
+};
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    FReBLURUniformGPU U = ViewBuf.Load<FReBLURUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    Texture2D RawTex      = BindlessTextures[NonUniformResourceIndex(PC.RawHDRIdx)];
+    Texture2D GuideAlbTex = BindlessTextures[NonUniformResourceIndex(PC.GuideAlbedoIdx)];
+    Texture2D GuideNDTex  = BindlessTextures[NonUniformResourceIndex(PC.GuideNormalDepthIdx)];
+    Texture2D GuideEmTex  = BindlessTextures[NonUniformResourceIndex(PC.GuideEmissiveIdx)];
+    RWTexture2D<float4> OutPre = BindlessStorageImages[NonUniformResourceIndex(PC.OutPrePassUavIdx)];
+
+    int2 Px = int2(DTid.xy);
+    float4 ND = GuideNDTex.Load(int3(Px, 0));
+    float LinearZ = ND.x;
+    if (LinearZ <= 1e-4)
+    {
+        OutPre[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    bool bDemodulate = (U.Flags & 4u) != 0u;
+    bool bPrePass    = (U.Flags & 16u) != 0u;
+
+    float4 AlbRgh = GuideAlbTex.Load(int3(Px, 0));
+    float4 EmHit  = GuideEmTex.Load(int3(Px, 0));
+    float3 Alb    = bDemodulate ? max(AlbRgh.rgb, 0.05) : float3(1.0, 1.0, 1.0);
+    float3 Em     = bDemodulate ? max(EmHit.rgb, 0.0) : float3(0.0, 0.0, 0.0);
+    float  Rough  = clamp(AlbRgh.a, 0.05, 1.0);
+    float  HitD   = EmHit.a;
+
+    float3 RawRgb = max(RawTex.Load(int3(Px, 0)).rgb, 0.0);
+    if (!all(isfinite(RawRgb))) RawRgb = float3(0.0, 0.0, 0.0);
+    float3 DemodRgb = bDemodulate ? (max(RawRgb - Em, 0.0) / Alb) : RawRgb;
+    float4 CenterPacked = RBL_PackReblur(DemodRgb, HitD, LinearZ, Rough, U.HitDistScale);
+
+    // Static progressive accumulation skips spatial pre-blur so unbiased mean stays sharp.
+    if (U.AccumFrameCount >= 2u || !bPrePass)
+    {
+        OutPre[DTid.xy] = CenterPacked;
+        return;
+    }
+
+    float3 N = (length(ND.yzw) > 1e-4) ? normalize(ND.yzw) : float3(0.0, 0.0, 1.0);
+    int2 MaxPx = int2(int(U.ViewportW) - 1, int(U.ViewportH) - 1);
+    float Angle = RBL_Hash(DTid.x * 1973u + DTid.y * 9277u + U.FrameIndex * 26699u) * 2.0 * PI;
+    float Ca = cos(Angle), Sa = sin(Angle);
+    float PreRadius = lerp(1.5, 4.5, smoothstep(0.08, 0.65, Rough));
+    float PlaneThresh = max(2.0, LinearZ * U.PlaneDistSensitivity);
+
+    float4 Sum = CenterPacked;
+    float WSum = 1.0;
+
+    [unroll]
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        float2 P = GReblurPoisson8[i];
+        float2 Rot = float2(P.x * Ca - P.y * Sa, P.x * Sa + P.y * Ca) * PreRadius;
+        int2 Tap = clamp(Px + int2(round(Rot)), int2(0, 0), MaxPx);
+        float4 TND = GuideNDTex.Load(int3(Tap, 0));
+        if (TND.x <= 1e-4) continue;
+
+        float3 TN = (length(TND.yzw) > 1e-4) ? normalize(TND.yzw) : float3(0.0, 0.0, 1.0);
+        float NormDot = max(dot(N, TN), 0.0);
+        if (NormDot < 0.75) continue;
+
+        float RelZ = abs(TND.x - LinearZ) / PlaneThresh;
+        if (RelZ > 3.0) continue;
+
+        float4 TAlbRgh = GuideAlbTex.Load(int3(Tap, 0));
+        float4 TEmHit  = GuideEmTex.Load(int3(Tap, 0));
+        float3 TAlb    = bDemodulate ? max(TAlbRgh.rgb, 0.05) : float3(1.0, 1.0, 1.0);
+        float3 TEm     = bDemodulate ? max(TEmHit.rgb, 0.0) : float3(0.0, 0.0, 0.0);
+        float3 TRaw    = max(RawTex.Load(int3(Tap, 0)).rgb, 0.0);
+        if (!all(isfinite(TRaw))) continue;
+        float3 TDemod  = bDemodulate ? (max(TRaw - TEm, 0.0) / TAlb) : TRaw;
+        float4 TPack   = RBL_PackReblur(TDemod, TEmHit.a, TND.x, clamp(TAlbRgh.a, 0.05, 1.0), U.HitDistScale);
+
+        float W = exp(-RelZ) * pow(NormDot, min(U.NormalPower, 32.0)) *
+                  exp(-abs(TAlbRgh.a - Rough) / max(U.RoughnessSensitivity, 0.05));
+        Sum  += TPack * W;
+        WSum += W;
+    }
+
+    OutPre[DTid.xy] = Sum / max(WSum, 1e-5);
+}

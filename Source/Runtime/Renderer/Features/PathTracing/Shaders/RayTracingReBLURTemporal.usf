@@ -1,0 +1,237 @@
+// ============================================================================
+// ReBLUR Pass 2: Dual Fast/Slow Temporal Accumulation with Anti-Lag
+// Static accumulation mode (AccumFrameCount >= 2): zero secondary EMA; passes
+// unbiased mean directly with synchronized PSR/primary guide demodulation.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FReBLURTemporalPC
+{
+    uint ViewBufIdx;
+    uint InputHDRIdx;
+    uint PrePassIdx;
+    uint GuideAlbedoIdx;
+    uint GuideNormalDepthIdx;
+    uint GuideEmissiveIdx;
+    uint MotionVecIdx;
+    uint PrevSlowIdx;
+    uint PrevFastIdx;
+    uint PrevHistLenIdx;
+    uint PrevNormalDepthIdx;
+    uint AccumAlbedoUavIdx;
+    uint AccumEmissiveUavIdx;
+    uint OutSlowUavIdx;
+    uint OutFastUavIdx;
+    uint OutHistLenUavIdx;
+    uint OutNormalDepthUavIdx;
+    uint OutEffAlbedoUavIdx;
+    uint OutEffEmissiveUavIdx;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReBLURTemporalPC> PC;
+
+float4 RBL_PackReblur(float3 LinearRgb, float HitDist, float LinearZ, float Roughness, float HitDistScale)
+{
+    float3 C = clamp(LinearRgb, 0.0, 65504.0);
+    float Curve = (1.0 - exp2(-200.0 * Roughness * Roughness)) * sqrt(max(Roughness, 0.0));
+    float Scale = max(HitDistScale, 0.1) * (3.0 + LinearZ * 0.001) * lerp(20.0, 1.0, Curve);
+    float NormHit = (HitDist > 0.0) ? saturate(HitDist / max(Scale * 100.0, 1.0)) : 1.0;
+    return float4(
+        dot(C, float3(0.25, 0.5, 0.25)),
+        (C.r - C.b) * 0.5,
+        dot(C, float3(-0.25, 0.5, -0.25)),
+        NormHit);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    FReBLURUniformGPU U = ViewBuf.Load<FReBLURUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    Texture2D InputHDRTex = BindlessTextures[NonUniformResourceIndex(PC.InputHDRIdx)];
+    Texture2D PrePassTex  = BindlessTextures[NonUniformResourceIndex(PC.PrePassIdx)];
+    Texture2D GuideAlbTex = BindlessTextures[NonUniformResourceIndex(PC.GuideAlbedoIdx)];
+    Texture2D GuideNDTex  = BindlessTextures[NonUniformResourceIndex(PC.GuideNormalDepthIdx)];
+    Texture2D GuideEmTex  = BindlessTextures[NonUniformResourceIndex(PC.GuideEmissiveIdx)];
+    Texture2D MVTex       = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)];
+
+    RWTexture2D<float4> AccumAlbTex = BindlessStorageImages[NonUniformResourceIndex(PC.AccumAlbedoUavIdx)];
+    RWTexture2D<float4> AccumEmTex  = BindlessStorageImages[NonUniformResourceIndex(PC.AccumEmissiveUavIdx)];
+    RWTexture2D<float4> OutSlow     = BindlessStorageImages[NonUniformResourceIndex(PC.OutSlowUavIdx)];
+    RWTexture2D<float4> OutFast     = BindlessStorageImages[NonUniformResourceIndex(PC.OutFastUavIdx)];
+    RWTexture2D<float4> OutHistLen  = BindlessStorageImages[NonUniformResourceIndex(PC.OutHistLenUavIdx)];
+    RWTexture2D<float4> OutND       = BindlessStorageImages[NonUniformResourceIndex(PC.OutNormalDepthUavIdx)];
+    RWTexture2D<float4> OutEffAlb   = BindlessStorageImages[NonUniformResourceIndex(PC.OutEffAlbedoUavIdx)];
+    RWTexture2D<float4> OutEffEm    = BindlessStorageImages[NonUniformResourceIndex(PC.OutEffEmissiveUavIdx)];
+
+    int2 Px = int2(DTid.xy);
+    float3 InputHDR = max(InputHDRTex.Load(int3(Px, 0)).rgb, 0.0);
+    if (!all(isfinite(InputHDR))) InputHDR = float3(0.0, 0.0, 0.0);
+
+    float4 GuideND = GuideNDTex.Load(int3(Px, 0));
+    float LinearZ = GuideND.x;
+    float3 N = (length(GuideND.yzw) > 1e-4) ? normalize(GuideND.yzw) : float3(0.0, 0.0, 1.0);
+
+    if (LinearZ <= 1e-4)
+    {
+        AccumAlbTex[DTid.xy] = float4(1.0, 1.0, 1.0, 1.0);
+        AccumEmTex[DTid.xy]  = float4(0.0, 0.0, 0.0, 0.0);
+        OutSlow[DTid.xy]     = float4(0.0, 0.0, 0.0, 1.0);
+        OutFast[DTid.xy]     = float4(0.0, 0.0, 0.0, 1.0);
+        OutHistLen[DTid.xy]  = float4(0.0, 0.0, 0.0, 0.0);
+        OutND[DTid.xy]       = float4(0.0, 0.0, 0.0, 1.0);
+        OutEffAlb[DTid.xy]   = float4(1.0, 1.0, 1.0, 1.0);
+        OutEffEm[DTid.xy]    = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    bool bHasHistory     = (U.Flags & 1u) != 0u;
+    bool bEnableTemporal = (U.Flags & 2u) != 0u;
+    bool bDemodulate     = (U.Flags & 4u) != 0u;
+    bool bAccumFrozen    = (U.Flags & 8u) != 0u;
+
+    float4 AlbRgh = GuideAlbTex.Load(int3(Px, 0));
+    float4 EmHit  = GuideEmTex.Load(int3(Px, 0));
+    float3 CurrAlb = bDemodulate ? max(AlbRgh.rgb, 0.05) : float3(1.0, 1.0, 1.0);
+    float3 CurrEm  = bDemodulate ? max(EmHit.rgb, 0.0) : float3(0.0, 0.0, 0.0);
+    float  Rough   = clamp(AlbRgh.a, 0.05, 1.0);
+    float  HitD    = EmHit.a;
+
+    OutND[DTid.xy] = float4(LinearZ, N.x, N.y, N.z);
+
+    // Mode A: Static unbiased progressive accumulation (NO secondary temporal EMA)
+    if (U.AccumFrameCount >= 2u)
+    {
+        float3 EffAlb = CurrAlb;
+        float3 EffEm  = CurrEm;
+        if (bAccumFrozen)
+        {
+            if (bDemodulate)
+            {
+                EffAlb = max(AccumAlbTex[DTid.xy].rgb, 0.05);
+                EffEm  = max(AccumEmTex[DTid.xy].rgb, 0.0);
+            }
+        }
+        else if (bDemodulate)
+        {
+            float AlphaN = 1.0 / float(U.AccumFrameCount);
+            float3 PrevAlb = max(AccumAlbTex[DTid.xy].rgb, 0.05);
+            float3 PrevEm  = max(AccumEmTex[DTid.xy].rgb, 0.0);
+            EffAlb = max(PrevAlb + (CurrAlb - PrevAlb) * AlphaN, 0.05);
+            EffEm  = max(PrevEm  + (CurrEm  - PrevEm)  * AlphaN, 0.0);
+            AccumAlbTex[DTid.xy] = float4(EffAlb, 1.0);
+            AccumEmTex[DTid.xy]  = float4(EffEm, 1.0);
+        }
+        float3 MeanDemod = bDemodulate ? (max(InputHDR - EffEm, 0.0) / EffAlb) : InputHDR;
+        if (!all(isfinite(MeanDemod))) MeanDemod = float3(0.0, 0.0, 0.0);
+        float4 Packed = RBL_PackReblur(MeanDemod, HitD, LinearZ, Rough, U.HitDistScale);
+        OutSlow[DTid.xy]    = Packed;
+        OutFast[DTid.xy]    = Packed;
+        OutHistLen[DTid.xy] = float4(float(U.AccumFrameCount), 0.0, 0.0, 0.0);
+        OutEffAlb[DTid.xy]  = float4(EffAlb, 1.0);
+        OutEffEm[DTid.xy]   = float4(EffEm, 1.0);
+        return;
+    }
+
+    // Mode B: Dynamic / real-time ReBLUR dual-speed temporal accumulation
+    if (bDemodulate)
+    {
+        AccumAlbTex[DTid.xy] = float4(CurrAlb, 1.0);
+        AccumEmTex[DTid.xy]  = float4(CurrEm, 1.0);
+    }
+    OutEffAlb[DTid.xy] = float4(CurrAlb, 1.0);
+    OutEffEm[DTid.xy]  = float4(CurrEm, 1.0);
+
+    float4 Curr = PrePassTex.Load(int3(Px, 0));
+    if (!bHasHistory || !bEnableTemporal)
+    {
+        OutSlow[DTid.xy]    = Curr;
+        OutFast[DTid.xy]    = Curr;
+        OutHistLen[DTid.xy] = float4(1.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    Texture2D PrevSlowTex = BindlessTextures[NonUniformResourceIndex(PC.PrevSlowIdx)];
+    Texture2D PrevFastTex = BindlessTextures[NonUniformResourceIndex(PC.PrevFastIdx)];
+    Texture2D PrevLenTex  = BindlessTextures[NonUniformResourceIndex(PC.PrevHistLenIdx)];
+    Texture2D PrevNDTex   = BindlessTextures[NonUniformResourceIndex(PC.PrevNormalDepthIdx)];
+
+    float2 Res = float2(float(U.ViewportW), float(U.ViewportH));
+    float2 MV  = MVTex.Load(int3(Px, 0)).xy;
+    float2 PrevPos = float2(DTid.xy) - MV * Res;
+
+    int2 BasePx = int2(floor(PrevPos));
+    float2 Frac = PrevPos - float2(BasePx);
+    int2 MaxPx  = int2(int(U.ViewportW) - 1, int(U.ViewportH) - 1);
+    float PlaneThresh = max(2.5, LinearZ * U.PlaneDistSensitivity);
+
+    float4 SlowSum = float4(0.0, 0.0, 0.0, 0.0);
+    float4 FastSum = float4(0.0, 0.0, 0.0, 0.0);
+    float  LenSum  = 0.0;
+    float  WSum    = 0.0;
+
+    [unroll]
+    for (int oy = 0; oy < 2; ++oy)
+    {
+        [unroll]
+        for (int ox = 0; ox < 2; ++ox)
+        {
+            int2 TPx = BasePx + int2(ox, oy);
+            if (any(TPx < int2(0, 0)) || any(TPx > MaxPx)) continue;
+
+            float4 PND = PrevNDTex.Load(int3(TPx, 0));
+            if (PND.x <= 1e-4) continue;
+            float RelZ = abs(PND.x - LinearZ) / PlaneThresh;
+            float3 PN = (length(PND.yzw) > 1e-4) ? normalize(PND.yzw) : float3(0.0, 0.0, 1.0);
+            if (RelZ > 2.0 || dot(PN, N) < 0.85) continue;
+
+            float Bw = (ox == 0 ? (1.0 - Frac.x) : Frac.x) * (oy == 0 ? (1.0 - Frac.y) : Frac.y);
+            if (Bw <= 1e-4) continue;
+
+            SlowSum += PrevSlowTex.Load(int3(TPx, 0)) * Bw;
+            FastSum += PrevFastTex.Load(int3(TPx, 0)) * Bw;
+            LenSum  += PrevLenTex.Load(int3(TPx, 0)).x * Bw;
+            WSum    += Bw;
+        }
+    }
+
+    if (WSum <= 1e-4)
+    {
+        OutSlow[DTid.xy]    = Curr;
+        OutFast[DTid.xy]    = Curr;
+        OutHistLen[DTid.xy] = float4(1.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float4 PrevSlow = SlowSum / WSum;
+    float4 PrevFast = FastSum / WSum;
+    float  PrevLen  = LenSum  / WSum;
+
+    // ReBLUR Anti-Lag: smoothly reduce effective history when fast luminance diverges from slow history
+    float SlowY = max(PrevSlow.x, 0.0);
+    float FastY = max(PrevFast.x, 0.0);
+    float Diff  = abs(FastY - SlowY);
+    float Threshold = max(0.05, max(SlowY, FastY) * (1.0 - saturate(U.AntiLagStrength) * 0.75));
+    float LagFactor = saturate(Diff / max(Threshold, 1e-4));
+    float AdjLen = lerp(PrevLen, min(PrevLen, 2.0), LagFactor * saturate(U.AntiLagStrength));
+
+    float MaxSlow = float(max(U.MaxAccumFrames, 1u));
+    float MaxFast = float(max(U.MaxFastAccumFrames, 1u));
+    float NewLen  = min(AdjLen + 1.0, MaxSlow);
+    float FastLen = min(AdjLen + 1.0, MaxFast);
+
+    float AlphaSlow = 1.0 / max(NewLen, 1.0);
+    float AlphaFast = 1.0 / max(FastLen, 1.0);
+
+    OutSlow[DTid.xy]    = lerp(PrevSlow, Curr, AlphaSlow);
+    OutFast[DTid.xy]    = lerp(PrevFast, Curr, AlphaFast);
+    OutHistLen[DTid.xy] = float4(NewLen, 0.0, 0.0, 0.0);
+}

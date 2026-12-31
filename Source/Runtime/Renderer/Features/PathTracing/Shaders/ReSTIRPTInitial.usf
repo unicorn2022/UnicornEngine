@@ -265,6 +265,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float4x4 PrevVPUnjit = UnpackMat4(U.PrevViewProjUnjit);
     float3 SunDir    = normalize(U.DirLightDir);
     bool bEnableSky  = (U.ModeFlags & 4u) != 0u;
+    bool bEnablePSR  = (U.ModeFlags & 8u) != 0u;
+    float PsrThresh  = float((U.ModeFlags >> 8u) & 0xFFu) / 255.0;
     bool bEmissiveNEE = ((U.ModeFlags & 2u) != 0u) && (U.EmissiveTriBufIdx != 0xFFFFFFFFu) && (U.EmissiveTriCount > 0u);
     bool bHasEmLookup = bEmissiveNEE && (U.EmissiveTriLookupBufIdx != 0xFFFFFFFFu);
     uint RisM        = clamp(U.ModeFlags >> 16u, 1u, 64u);
@@ -319,15 +321,101 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     OutDepth[DTid.xy] = float4(PrimaryDepth, 0.0, 0.0, 1.0);
     RPT_ApplyDecals(U, HitPos, HitN, BaseColor, Metallic, Roughness);
     float PrimaryLinearDepth = max(U.NearZ / max(PrimaryDepth, 1e-6), 1e-4);
+
+    // Primary Surface Replacement (PSR): unfold deterministic mirror chain (up to 3 bounces)
+    // so both ReSTIR PT reservoir reuse and ReBLUR/SVGF denoisers operate on the virtual surface.
+    float3 PsrThroughput = float3(1.0, 1.0, 1.0);
+    float3 PsrEmission   = float3(0.0, 0.0, 0.0);
+    float  GuideLinDepth = PrimaryLinearDepth;
+    float3 GuideNormal   = HitN;
+    float  GuideRough    = Roughness;
+    float2 GuideMV       = CurrUV - PrevUV;
+    if (bEnablePSR && MaxBounces >= 2u && Roughness <= PsrThresh && RPT_Luminance(Emissive) <= 1e-4)
+    {
+        float3x3 PsrUnfold = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+        float3 CurPos = HitPos;
+        float3 CurDir = PrimaryDir;
+        float3 CurN   = HitN;
+        float3 CurAlb = BaseColor;
+        float  CurMet = Metallic;
+        float  CurRgh = Roughness;
+        float  CurT   = HitT;
+        float  AccReflLen = 0.0;
+        float3 AccTP = float3(1.0, 1.0, 1.0);
+        float3 AccEm = Emissive;
+
+        for (uint p = 0u; p < 3u; ++p)
+        {
+            float3 F0Mir = lerp(float3(0.04, 0.04, 0.04), CurAlb, CurMet);
+            float NdotV = max(dot(CurN, -CurDir), 1e-4);
+            float3 F = FresnelSchlick(NdotV, F0Mir);
+            AccTP *= F;
+            if (max(AccTP.x, max(AccTP.y, AccTP.z)) < 0.01) break;
+
+            float3x3 HMat = float3x3(
+                1.0 - 2.0 * CurN.x * CurN.x, -2.0 * CurN.x * CurN.y,       -2.0 * CurN.x * CurN.z,
+                -2.0 * CurN.y * CurN.x,       1.0 - 2.0 * CurN.y * CurN.y, -2.0 * CurN.y * CurN.z,
+                -2.0 * CurN.z * CurN.x,      -2.0 * CurN.z * CurN.y,        1.0 - 2.0 * CurN.z * CurN.z);
+            PsrUnfold = mul(PsrUnfold, HMat);
+
+            float3 ReflDir = reflect(CurDir, CurN);
+            float PBias = max(0.25, CurT * 0.0005);
+            float RepT, RepMet, RepRgh;
+            float3 RepPos, RepPrevPos, RepN, RepAlb, RepEm;
+            uint RepGTri;
+            float Cw = ConeWidth, Cs = ConeSpreadAngle;
+            bool bRepHit = RPT_TraceAndLoadHit(
+                U, InfoBuf, RTIdxBuf, VtxBuf, InstBuf, TriMatBuf, MatBuf, RepSamp,
+                CurPos + CurN * PBias, ReflDir, Cw, Cs,
+                RepT, RepPos, RepPrevPos, RepN, RepAlb, RepMet, RepRgh, RepEm, RepGTri);
+            if (!bRepHit) break;
+
+            RPT_ApplyDecals(U, RepPos, RepN, RepAlb, RepMet, RepRgh);
+            AccReflLen += RepT;
+            if (RepRgh <= PsrThresh && RPT_Luminance(RepEm) <= 1e-4 && p < 2u)
+            {
+                AccEm += AccTP * RepEm;
+                CurPos = RepPos; CurDir = ReflDir; CurN = RepN;
+                CurAlb = RepAlb; CurMet = RepMet; CurRgh = RepRgh; CurT = RepT;
+                continue;
+            }
+
+            // Replace primary surface guides and shading anchor with the unfolded virtual surface
+            float VirtualDist = HitT + AccReflLen;
+            float Scale = VirtualDist / max(HitT, 1e-4);
+            float3 VirtualWorldPos = U.CameraPos + PrimaryDir * VirtualDist;
+            float4 PrevVirtClip = mul(PrevVPUnjit, float4(VirtualWorldPos, 1.0));
+            float2 PrevVirtUV = (PrevVirtClip.xy / max(PrevVirtClip.w, 1e-5)) * 0.5 + 0.5;
+
+            GuideLinDepth = PrimaryLinearDepth * Scale;
+            GuideNormal   = normalize(mul(PsrUnfold, RepN));
+            GuideRough    = RepRgh;
+            GuideMV       = CurrUV - PrevVirtUV;
+
+            PsrThroughput = AccTP;
+            PsrEmission   = AccEm;
+            HitT       = RepT;
+            HitPos     = RepPos;
+            PrevHitPos = RepPrevPos;
+            HitN       = RepN;
+            BaseColor  = RepAlb * PsrThroughput;
+            Metallic   = RepMet;
+            Roughness  = RepRgh;
+            Emissive   = RepEm * PsrThroughput + PsrEmission;
+            PrimaryDir = ReflDir;
+            break;
+        }
+    }
+
     float3 F0Primary = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
     float3 DemodAlbPrimary = max(BaseColor * (1.0 - Metallic) + F0Primary, 0.05);
-    OutAlbedoRough[DTid.xy] = float4(DemodAlbPrimary, clamp(Roughness, 0.05, 1.0));
-    OutNormalDepth[DTid.xy] = float4(PrimaryLinearDepth, HitN.x, HitN.y, HitN.z);
-    OutEmissive[DTid.xy]    = float4(max(Emissive, 0.0), 1.0);
-    OutMotionVec[DTid.xy]   = float4(CurrUV - PrevUV, 0.0, 0.0);
+    OutAlbedoRough[DTid.xy] = float4(DemodAlbPrimary, clamp(GuideRough, 0.05, 1.0));
+    OutNormalDepth[DTid.xy] = float4(GuideLinDepth, GuideNormal.x, GuideNormal.y, GuideNormal.z);
+    OutMotionVec[DTid.xy]   = float4(GuideMV, 0.0, 0.0);
+    float FirstIndirectHitDist = 0.0;
 
     float3 V = -PrimaryDir;
-    float RayBias = max(0.25, HitT * 0.0005);
+    float RayBias = max(0.05, HitT * 0.00015);
 
     // Deterministic primary surface direct illumination (emission + sun + point lights)
     float3 DirectRad = Emissive;
@@ -711,6 +799,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
                         if (all(isfinite(SuffixRad)))
                         {
+                            if (s == 0u) FirstIndirectHitDist = clamp(RcT, 0.0, 65000.0);
                             float CandPHat = RPT_Luminance(BSDF1 * SuffixRad);
                             float w = CandPHat / JointPdf1;
                             if (w > 0.0 && isfinite(w))
@@ -733,11 +822,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
+    float FinalPHat = RPT_ComputeTargetPdf(Surf, V, Res);
     Res.M = SPP;
     Res.WeightSum = WeightSum;
-    Res.W = ((Res.Flags & 1u) != 0u && SelPHat > 1e-6) ? (WeightSum / (float(SPP) * SelPHat)) : 0.0;
+    Res.W = ((Res.Flags & 1u) != 0u && FinalPHat > 1e-6) ? (WeightSum / (float(SPP) * FinalPHat)) : 0.0;
     if (!isfinite(Res.W)) Res.W = 0.0;
 
+    OutEmissive[DTid.xy] = float4(max(Emissive, 0.0), FirstIndirectHitDist);
     OutSurfBuf.Store<FReSTIRPTPrimarySurfaceGPU>(PixelIdx * sizeof(FReSTIRPTPrimarySurfaceGPU), Surf);
     OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Res);
 #else

@@ -8,7 +8,7 @@ struct FPathTracingGuides
 {
     FRDGTextureHandle AlbedoRoughness; // Full-res RGBA16F: rgb = DemodAlbedo, a = Roughness
     FRDGTextureHandle NormalDepth;     // Full-res RGBA32F: x = LinearDepth (cm, 0=sky), yzw = WorldNormal
-    FRDGTextureHandle Emissive;        // Full-res RGBA16F: rgb = PrimaryHit Emissive, a = HitFlag (1/0)
+    FRDGTextureHandle Emissive;        // Full-res RGBA16F: rgb = PrimaryHit/PSR Emissive, a = First-bounce Indirect HitDistance (cm, 0=sky/miss)
     FRDGTextureHandle MotionVector;    // Full-res RG16F:   xy = CurrUV - PrevUV (unjittered)
 };
 
@@ -44,6 +44,8 @@ public:
     uint32 EmissiveRISCandidates = 8;
     bool bEnableEmissiveNEE = true;
     bool bEnableSky = true;
+    bool bEnablePSR = true;
+    float PSRRoughnessThreshold = 0.08f;
 
 private:
     FRenderPassDesc Desc;
@@ -106,6 +108,8 @@ public:
     bool bEnableSpatialReuse = true;
     bool bEnableEmissiveNEE = true;
     bool bEnableSky = true;
+    bool bEnablePSR = true;
+    float PSRRoughnessThreshold = 0.08f;
 
 private:
     bool EnsureHistoryResources(class FDynamicRHI& RHI, uint32 W, uint32 H);

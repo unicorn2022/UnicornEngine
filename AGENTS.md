@@ -46,6 +46,15 @@
 
 - 涉及 C++ / Shader / RHI / RDG / GI 改动时，提交前必须附带可复现自动化验收证据：编译通过 + CTest 全绿 + `scripts/tools/check_shader_contracts.py`（全量 `.usf/.ush/.slang`）0 违规 + 开启 `UNICORN_SYNC_VALIDATION=1` 下 `ValidationErrors == 0` + 对应专项定量指标验证（如显存峰值实测、MV 归零、压力测试），严禁“肉眼看着差不多”即标记完成。
 
+## 可视化测试报告规范（强制）
+
+- **每次更新必须在本地新建 HTML 测试报告**：每次完成功能开发、渲染优化或 Bug 修复并通过验证后，必须在 `docs/测试报告/` 目录下新建独立的自包含 `.html` 报告（命名格式：`YYYY-MM-DD-<简明主题>.html`），并在 `docs/测试报告/index.html` 总索引页追加条目。**报告与截图仅本地保留，不纳入 Git 提交与远端推送**（已在 `.gitignore` 中忽略 `docs/测试报告/`）。
+- **报告内容要求（尽可能直观）**：
+  - 优先采用交互式前后滑动对比图、局部放大图或算法横向切换器直观展示效果；
+  - 明确说明本次**做到了什么效果**、**改掉了什么 Bug（含根因）**及**定量对比指标**（如 PSNR/MAE、GPU 耗时、显存占用）；
+  - 附上当次自动化验证门禁结果（Shader 契约检查、CTest、`UNICORN_SYNC_VALIDATION=1` `ValidationErrors`）。
+  - 截图统一存放在 `docs/测试报告/images/YYYY-MM-DD/` 下，使用轻量 PNG/JPG，严禁塞入临时缓存或超大未压缩原图。
+
 ## 超大型场景（网盘 ZIP）管理与自动重打包规范（强制）
 
 - **托管与忽略策略**：`Bistro`、`SanMiguel`、`ZeroDay` 三个超大型测试场景目录及其压缩包（`Content/Scenes/<SceneName>.zip`）均通过网盘分发，已在主仓与 `Content/Scenes` 子模块的 `.gitignore` 中忽略（含 `*.zip`），**严禁纳入 Git 提交**。

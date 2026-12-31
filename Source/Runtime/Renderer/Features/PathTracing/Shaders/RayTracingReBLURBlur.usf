@@ -1,0 +1,170 @@
+// ============================================================================
+// ReBLUR Pass 4: Hit-Distance & Roughness Adaptive Rotated Poisson Blur
+// Runs Main Blur + Post Blur in YCoCg space; final pass unpacks to Linear RGB,
+// remodulates effective (PSR) albedo, and adds back effective (PSR) emissive.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FReBLURBlurPC
+{
+    uint ViewBufIdx;
+    uint SrcIdx;
+    uint HistLenIdx;
+    uint NormalDepthIdx;
+    uint GuideAlbedoIdx;
+    uint EffAlbedoIdx;
+    uint EffEmissiveIdx;
+    uint InputHDRIdx;
+    uint OutUavIdx;
+    uint bIsFinalPass;
+    float RadiusScale;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReBLURBlurPC> PC;
+
+float3 RBL_UnpackReblur(float3 YCoCg)
+{
+    return max(float3(
+        YCoCg.x - YCoCg.z + YCoCg.y,
+        YCoCg.x + YCoCg.z,
+        YCoCg.x - YCoCg.z - YCoCg.y), 0.0);
+}
+
+float RBL_Hash(uint X)
+{
+    X ^= X >> 16;
+    X *= 0x7feb352du;
+    X ^= X >> 15;
+    X *= 0x846ca68bu;
+    X ^= X >> 16;
+    return float(X & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+static const float2 GReblurDisk8[8] = {
+    float2(-0.7071, -0.7071),
+    float2( 0.0000, -1.0000),
+    float2( 0.7071, -0.7071),
+    float2( 1.0000,  0.0000),
+    float2( 0.7071,  0.7071),
+    float2( 0.0000,  1.0000),
+    float2(-0.7071,  0.7071),
+    float2(-1.0000,  0.0000)
+};
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    FReBLURUniformGPU U = ViewBuf.Load<FReBLURUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    Texture2D SrcTex    = BindlessTextures[NonUniformResourceIndex(PC.SrcIdx)];
+    Texture2D LenTex    = BindlessTextures[NonUniformResourceIndex(PC.HistLenIdx)];
+    Texture2D NDTex     = BindlessTextures[NonUniformResourceIndex(PC.NormalDepthIdx)];
+    Texture2D AlbRghTex = BindlessTextures[NonUniformResourceIndex(PC.GuideAlbedoIdx)];
+    Texture2D EffAlbTex = BindlessTextures[NonUniformResourceIndex(PC.EffAlbedoIdx)];
+    Texture2D EffEmTex  = BindlessTextures[NonUniformResourceIndex(PC.EffEmissiveIdx)];
+    Texture2D InHDRTex  = BindlessTextures[NonUniformResourceIndex(PC.InputHDRIdx)];
+    RWTexture2D<float4> OutTex = BindlessStorageImages[NonUniformResourceIndex(PC.OutUavIdx)];
+
+    int2 Px = int2(DTid.xy);
+    float4 CenterND = NDTex.Load(int3(Px, 0));
+    float4 Center   = SrcTex.Load(int3(Px, 0));
+
+    if (CenterND.x <= 1e-4)
+    {
+        OutTex[DTid.xy] = (PC.bIsFinalPass != 0u)
+            ? float4(max(InHDRTex.Load(int3(Px, 0)).rgb, 0.0), 1.0)
+            : Center;
+        return;
+    }
+
+    float3 EffAlb = max(EffAlbTex.Load(int3(Px, 0)).rgb, 0.05);
+    float3 EffEm  = max(EffEmTex.Load(int3(Px, 0)).rgb, 0.0);
+    float  Rough  = clamp(AlbRghTex.Load(int3(Px, 0)).a, 0.05, 1.0);
+    float  LinearZ = CenterND.x;
+    float3 N = (length(CenterND.yzw) > 1e-4) ? normalize(CenterND.yzw) : float3(0.0, 0.0, 1.0);
+    float  HistLen = max(LenTex.Load(int3(Px, 0)).x, 1.0);
+
+    // Hit-distance & roughness adaptive radius (collapses to 0 as static accum N -> inf)
+    float NormHit = saturate(Center.a);
+    float HitScale = lerp(0.18, 1.0, sqrt(NormHit));
+    float RoughScale = lerp(0.20, 1.0, smoothstep(0.05, 0.45, Rough));
+    float HistDecay = (U.AccumFrameCount >= 2u)
+        ? (1.0 / sqrt(float(U.AccumFrameCount)))
+        : lerp(1.0, 0.35, saturate(HistLen / max(float(U.MaxAccumFrames), 1.0)));
+    float Radius = max(U.MaxBlurRadius * PC.RadiusScale * HitScale * RoughScale * HistDecay, 0.0);
+
+    if (Radius < 0.35)
+    {
+        if (PC.bIsFinalPass != 0u)
+        {
+            float3 Lin = RBL_UnpackReblur(Center.xyz);
+            OutTex[DTid.xy] = float4(max(Lin * EffAlb + EffEm, 0.0), 1.0);
+        }
+        else
+        {
+            OutTex[DTid.xy] = Center;
+        }
+        return;
+    }
+
+    int2 MaxPx = int2(int(U.ViewportW) - 1, int(U.ViewportH) - 1);
+    float Angle = RBL_Hash(DTid.x * 3571u + DTid.y * 7919u + U.FrameIndex * 104729u + (PC.bIsFinalPass * 997u)) * 2.0 * PI;
+    float Ca = cos(Angle), Sa = sin(Angle);
+    float PlaneThresh = max(2.0, LinearZ * U.PlaneDistSensitivity);
+    float LumSigma = max(0.08, Center.x * 0.45) * (U.AccumFrameCount >= 2u ? (1.0 / sqrt(float(U.AccumFrameCount))) : 1.0);
+
+    float4 Sum = Center;
+    float  WSum = 1.0;
+
+    [unroll]
+    for (uint i = 0u; i < 8u; ++i)
+    {
+        float Radial = (i & 1u) == 0u ? 1.0 : 0.55;
+        float2 P = GReblurDisk8[i] * Radial;
+        float2 Rot = float2(P.x * Ca - P.y * Sa, P.x * Sa + P.y * Ca) * Radius;
+        int2 Tap = clamp(Px + int2(round(Rot)), int2(0, 0), MaxPx);
+        float4 TND = NDTex.Load(int3(Tap, 0));
+        if (TND.x <= 1e-4) continue;
+
+        float3 TN = (length(TND.yzw) > 1e-4) ? normalize(TND.yzw) : float3(0.0, 0.0, 1.0);
+        float NormDot = max(dot(N, TN), 0.0);
+        if (NormDot < 0.80) continue;
+
+        float RelZ = abs(TND.x - LinearZ) / PlaneThresh;
+        if (RelZ > 3.0) continue;
+
+        float4 TVal = SrcTex.Load(int3(Tap, 0));
+        float TRough = clamp(AlbRghTex.Load(int3(Tap, 0)).a, 0.05, 1.0);
+
+        float WPlane = exp(-RelZ);
+        float WNorm  = pow(NormDot, U.NormalPower);
+        float WRough = exp(-abs(TRough - Rough) / max(U.RoughnessSensitivity, 0.05));
+        float WHit   = exp(-abs(TVal.a - NormHit) * 2.5);
+        float WLum   = exp(-abs(TVal.x - Center.x) / max(LumSigma, 0.02));
+        float W = WPlane * WNorm * WRough * WHit * WLum;
+
+        Sum  += TVal * W;
+        WSum += W;
+    }
+
+    float4 OutVal = Sum / max(WSum, 1e-5);
+    if (!all(isfinite(OutVal))) OutVal = Center;
+
+    if (PC.bIsFinalPass != 0u)
+    {
+        float3 Lin = RBL_UnpackReblur(OutVal.xyz);
+        OutTex[DTid.xy] = float4(max(Lin * EffAlb + EffEm, 0.0), 1.0);
+    }
+    else
+    {
+        OutTex[DTid.xy] = OutVal;
+    }
+}

@@ -250,7 +250,9 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     U.MaxBounces = bDirectOnly ? 1u : std::clamp(MaxBounces, 1u, 16u);
     U.RRStartBounce = std::clamp(RRStartBounce, 1u, 8u);
     const uint32 RisM = std::clamp(EmissiveRISCandidates, 1u, 64u);
-    U.ModeFlags = (bDirectOnly ? 1u : 0u) | (bEnableEmissiveNEE ? 2u : 0u) | (bEnableSky ? 4u : 0u) | (RisM << 16u);
+    const uint32 PsrThreshU8 = static_cast<uint32>(std::clamp(PSRRoughnessThreshold, 0.0f, 1.0f) * 255.0f + 0.5f) & 0xFFu;
+    U.ModeFlags = (bDirectOnly ? 1u : 0u) | (bEnableEmissiveNEE ? 2u : 0u) | (bEnableSky ? 4u : 0u) |
+                  (bEnablePSR ? 8u : 0u) | (PsrThreshU8 << 8u) | (RisM << 16u);
     U.TLASSlot = GPUScene.GetActiveTLASSlot();
     U.LinearRepeatSamplerIdx = LinearRepeatSampler->GetBindlessIndex();
     U.LinearClampSamplerIdx  = LinearClampSampler->GetBindlessIndex();

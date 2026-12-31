@@ -230,6 +230,7 @@ public:
     FDirectRayTracingPass DirectRayTracingPass;
     FProgressiveAccumulationPass ProgressiveAccumPass;
     FRayTracingSVGFDenoiserPass RayTracingSVGFDenoiserPass;
+    FRayTracingReBLURDenoiserPass RayTracingReBLURDenoiserPass;
     FToneMappingPass ToneMapPass;
     FPinInspectPass PinInspectPass;
 

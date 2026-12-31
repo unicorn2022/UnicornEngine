@@ -977,8 +977,12 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     }
     if (!InitParams.PTDenoiserOverride.empty())
     {
-        Pipeline.GetGraphAsset().SetStageImpl("RayTracingDenoiser",
-            (InitParams.PTDenoiserOverride == "off") ? "NullRenderPass" : "RayTracingSVGFDenoiserPass");
+        FString DNImpl = "RayTracingSVGFDenoiserPass";
+        if (InitParams.PTDenoiserOverride == "off")
+            DNImpl = "NullRenderPass";
+        else if (InitParams.PTDenoiserOverride == "reblur")
+            DNImpl = "RayTracingReBLURDenoiserPass";
+        Pipeline.GetGraphAsset().SetStageImpl("RayTracingDenoiser", DNImpl);
     }
     if (InitParams.PTSPP > 0)
     {

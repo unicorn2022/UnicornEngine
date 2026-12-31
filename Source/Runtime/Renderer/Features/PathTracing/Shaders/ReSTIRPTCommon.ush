@@ -343,8 +343,8 @@ bool RPT_TraceShadow(
     float Dist,
     float RayBias)
 {
-    float TMin = max(0.05, RayBias * 0.25);
-    float TMax = (Dist >= 1e5) ? 1e6 : max(Dist - max(0.25, RayBias * 0.75), TMin + 0.05);
+    float TMin = max(0.02, RayBias * 0.25);
+    float TMax = (Dist >= 1e5) ? 1e6 : max(Dist - max(0.05, RayBias * 0.5), TMin + 0.02);
     if (TMax <= TMin) return true;
 
     RayDesc Desc;
@@ -376,6 +376,7 @@ bool RPT_CheckReconnectionVisibility(
     float3 StartPos,
     float3 StartNorm,
     float3 RcPos,
+    float3 RcNormal,
     uint RcFlags)
 {
     ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTInstInfoBufIdx)];
@@ -385,16 +386,23 @@ bool RPT_CheckReconnectionVisibility(
     ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneMaterialBufIdx)];
     SamplerState RepSamp        = BindlessSamplers[NonUniformResourceIndex(U.LinearRepeatSamplerIdx)];
 
-    float RayBias = max(0.25, length(StartPos - U.CameraPos) * 0.0005);
-    float3 Origin = StartPos + StartNorm * RayBias;
     if ((RcFlags & 2u) != 0u)
     {
-        return RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, Origin, normalize(RcPos), 1e6, RayBias);
+        float SkyBias = max(0.05, length(StartPos - U.CameraPos) * 0.0002);
+        return RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, StartPos + StartNorm * SkyBias, normalize(RcPos), 1e6, SkyBias);
     }
-    float3 Delta = RcPos - Origin;
-    float Dist = length(Delta);
-    if (Dist <= max(0.5, RayBias * 1.5)) return true;
-    return RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, Origin, Delta / Dist, Dist, RayBias);
+    // Dual-end adaptive normal offset + strict front-side check (matching SuzuEngine reconnect.rgen)
+    float RawDist   = length(RcPos - StartPos);
+    if (RawDist <= 0.25) return false;
+    float StartBias = min(max(0.05, length(StartPos - U.CameraPos) * 0.0002), RawDist * 0.12);
+    float EndBias   = min(max(0.05, length(RcPos - U.CameraPos) * 0.0002), RawDist * 0.12);
+    float3 Origin   = StartPos + StartNorm * StartBias;
+    float3 EndPos   = RcPos + RcNormal * EndBias;
+    float3 Delta    = EndPos - Origin;
+    float Dist      = length(Delta);
+    if (Dist <= 0.1) return false;
+    if (dot(Delta, StartNorm) <= 0.0 || dot(Delta, RcNormal) >= 0.0) return false;
+    return RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, Origin, Delta / Dist, Dist, StartBias);
 }
 #endif
 
@@ -441,6 +449,11 @@ float RPT_ComputeReconnectionJacobian(
     {
         return 1.0;
     }
+    float3 ShiftDelta = DstPos - SrcPos;
+    if (dot(ShiftDelta, ShiftDelta) < 1e-4)
+    {
+        return 1.0;
+    }
     float3 SrcVec = SrcPos - RcPos;
     float3 DstVec = DstPos - RcPos;
     float SrcDistSq = dot(SrcVec, SrcVec);
@@ -453,13 +466,13 @@ float RPT_ComputeReconnectionJacobian(
     float3 DstDir = DstVec * rsqrt(DstDistSq);
     float RawSrc = dot(RcNormal, SrcDir);
     float RawDst = dot(RcNormal, DstDir);
-    if (RawSrc <= 0.0 || RawDst <= 0.0)
+    if (RawSrc <= 1e-4 || RawDst <= 1e-4)
     {
         return 0.0;
     }
-    float CosSrc = max(RawSrc, 0.05);
-    float CosDst = max(RawDst, 0.05);
-    return (CosDst / CosSrc) * (SrcDistSq / DstDistSq);
+    // Exact un-clamped reconnection Jacobian (ensures strict reciprocity J_q->i == 1 / J_i->q
+    // and prevents artificial energy amplification in concave corners).
+    return (RawDst / RawSrc) * (SrcDistSq / DstDistSq);
 }
 
 #endif

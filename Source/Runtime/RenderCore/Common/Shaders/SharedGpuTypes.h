@@ -944,7 +944,29 @@ struct FRTDenoiserUniformGPU
     float Pad5;                    // 60..63
 };
 
+// 64 bytes native HLSL NRD-ReBLUR algorithm uniform buffer
+struct FReBLURUniformGPU
+{
+    UNICORN_UINT ViewportW;         //  0..3
+    UNICORN_UINT ViewportH;         //  4..7
+    UNICORN_UINT AccumFrameCount;   //  8..11 (0=dynamic, >=2=static unbiased accum N)
+    UNICORN_UINT FrameIndex;        // 12..15
+    UNICORN_UINT Flags;             // 16..19 (bit0=HasHist, bit1=Temporal, bit2=Demod, bit3=Frozen, bit4=PrePass, bit5=HistFix)
+    UNICORN_UINT MaxAccumFrames;    // 20..23
+    UNICORN_UINT MaxFastAccumFrames;// 24..27
+    UNICORN_UINT HistoryFixFrames;  // 28..31
+    float MaxBlurRadius;            // 32..35
+    float AntiLagStrength;          // 36..39
+    float PlaneDistSensitivity;     // 40..43
+    float NormalPower;              // 44..47
+    float HitDistScale;             // 48..51
+    float RoughnessSensitivity;     // 52..55
+    float NearZ;                    // 56..59
+    float Pad0;                     // 60..63
+};
+
 #ifdef __cplusplus
+static_assert(sizeof(FReBLURUniformGPU) == 64, "FReBLURUniformGPU must be 64 bytes");
 static_assert(sizeof(FRTDenoiserUniformGPU) == 64, "FRTDenoiserUniformGPU must be 64 bytes");
 static_assert(sizeof(FReSTIRPTPrimarySurfaceGPU) == 64, "FReSTIRPTPrimarySurfaceGPU must be 64 bytes");
 static_assert(sizeof(FReSTIRPTReservoirGPU) == 64, "FReSTIRPTReservoirGPU must be 64 bytes");

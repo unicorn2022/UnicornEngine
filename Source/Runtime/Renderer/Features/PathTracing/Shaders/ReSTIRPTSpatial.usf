@@ -61,9 +61,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         FReSTIRPTPrimarySurfaceGPU NSurf = SurfBuf.Load<FReSTIRPTPrimarySurfaceGPU>(NIdx * sizeof(FReSTIRPTPrimarySurfaceGPU));
         if ((NSurf.Flags & 1u) == 0u) continue;
 
-        // Strictly symmetric neighbor domain check for Pairwise MIS reciprocity
+        // Strictly symmetric neighbor domain check for Pairwise MIS reciprocity (depth + normal + roughness + plane distance)
         float DepthDiff = abs(NSurf.LinearDepth - CenterSurf.LinearDepth) / max(0.5 * (CenterSurf.LinearDepth + NSurf.LinearDepth), 10.0);
-        if (DepthDiff >= 0.05 || dot(NSurf.Normal, CenterSurf.Normal) <= 0.90 || abs(NSurf.Roughness - CenterSurf.Roughness) >= 0.15)
+        float PlaneThresh = max(2.0, 0.025 * min(CenterSurf.LinearDepth, NSurf.LinearDepth));
+        float PlaneD1 = abs(dot(NSurf.WorldPos - CenterSurf.WorldPos, CenterSurf.Normal));
+        float PlaneD2 = abs(dot(CenterSurf.WorldPos - NSurf.WorldPos, NSurf.Normal));
+        if (DepthDiff >= 0.05 || dot(NSurf.Normal, CenterSurf.Normal) <= 0.90 ||
+            abs(NSurf.Roughness - CenterSurf.Roughness) >= 0.15 ||
+            PlaneD1 > PlaneThresh || PlaneD2 > PlaneThresh)
         {
             continue;
         }
@@ -80,7 +85,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     float3 CenterV = normalize(U.CameraPos - CenterSurf.WorldPos);
-    float Mc   = max(float(min(Center.M, 20u)), 1.0);
+    uint ClampM = max(U.MaxTemporalM, 1u);
+    float Mc   = max(float(min(Center.M, ClampM)), 1.0);
     float InvK = 1.0 / float(ValidK);
     float CenterPHat = RPT_ComputeTargetPdf(CenterSurf, CenterV, Center);
     float CenterMisWeight = 0.0;
@@ -95,7 +101,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         FReSTIRPTPrimarySurfaceGPU NSurf = ValidNSurf[i];
         FReSTIRPTReservoirGPU NR = SrcResBuf.Load<FReSTIRPTReservoirGPU>(ValidNIdx[i] * sizeof(FReSTIRPTReservoirGPU));
         float3 NV = normalize(U.CameraPos - NSurf.WorldPos);
-        float Mi = float(min(NR.M, 20u));
+        float Mi = float(min(NR.M, ClampM));
 
         // Forward shift: Neighbor i -> Center q
         if ((NR.Flags & 1u) != 0u && NR.W > 0.0 && Mi > 0.0)
@@ -105,7 +111,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             if (J_i_to_q >= 0.25 && J_i_to_q <= 4.0)
             {
                 float CandP = RPT_ComputeTargetPdf(CenterSurf, CenterV, NR);
-                if (CandP > 1e-6 && RPT_CheckReconnectionVisibility(U, CenterSurf.WorldPos, CenterSurf.Normal, NR.RcPos, NR.Flags))
+                if (CandP > 1e-6 && RPT_CheckReconnectionVisibility(U, CenterSurf.WorldPos, CenterSurf.Normal, NR.RcPos, NR.RcNormal, NR.Flags))
                 {
                     p_q_xi = CandP;
                 }
@@ -134,7 +140,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             if (J_q_to_i >= 0.25 && J_q_to_i <= 4.0)
             {
                 float CandRev = RPT_ComputeTargetPdf(NSurf, NV, Center);
-                if (CandRev > 1e-6 && RPT_CheckReconnectionVisibility(U, NSurf.WorldPos, NSurf.Normal, Center.RcPos, Center.Flags))
+                if (CandRev > 1e-6 && RPT_CheckReconnectionVisibility(U, NSurf.WorldPos, NSurf.Normal, Center.RcPos, Center.RcNormal, Center.Flags))
                 {
                     p_i_xc = CandRev;
                 }

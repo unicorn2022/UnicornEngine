@@ -340,12 +340,31 @@ namespace
                     RPT.ResetHistoryResources();
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
                     Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                }
+                if (ImGui::Checkbox("启用主表面替换 (PSR)", &RPT.bEnablePSR))
+                {
+                    RPT.ResetHistoryResources();
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                }
+                if (RPT.bEnablePSR)
+                {
+                    if (ImGui::SliderFloat("PSR 粗糙度阈值", &RPT.PSRRoughnessThreshold, 0.01f, 0.35f, "%.2f"))
+                    {
+                        RPT.ResetHistoryResources();
+                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                        Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                        Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                    }
                 }
                 if (ImGui::Button("重置 ReSTIR PT 历史"))
                 {
                     RPT.ResetHistoryResources();
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
                     Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
                 }
                 ImGui::TextDisabled("硬件光追 (RayQuery): %s", RPT.IsHardwareRayQueryAvailable() ? "可用" : "不可用");
             }
@@ -399,6 +418,24 @@ namespace
                 {
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
                 }
+                if (CurrentImpl == "UnbiasedPathTracerPass")
+                {
+                    if (ImGui::Checkbox("启用主表面替换 (PSR)", &Pipeline.UnbiasedPathTracerPass.bEnablePSR))
+                    {
+                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                        Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                        Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                    }
+                    if (Pipeline.UnbiasedPathTracerPass.bEnablePSR)
+                    {
+                        if (ImGui::SliderFloat("PSR 粗糙度阈值", &Pipeline.UnbiasedPathTracerPass.PSRRoughnessThreshold, 0.01f, 0.35f, "%.2f"))
+                        {
+                            Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                            Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                            Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                        }
+                    }
+                }
                 ImGui::TextDisabled("硬件光追 (RayQuery): %s", Pipeline.UnbiasedPathTracerPass.IsHardwareRayQueryAvailable() ? "可用" : "不可用");
             }
         }
@@ -419,33 +456,76 @@ namespace
             {
                 Pipeline.ProgressiveAccumPass.ResetHistoryResources();
                 Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
             }
         }
         else if (StageId == "RayTracingDenoiser")
         {
-            auto& DN = Pipeline.RayTracingSVGFDenoiserPass;
-            ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.98f, 1.0f), "算法: 全分辨率 SVGF (AOV 解调 + 方差小波)");
-            ImGui::TextDisabled("静态累积使用 Var/N 无偏收敛; 动态模式使用 MV 时域重投影");
-            int32 Iters = static_cast<int32>(DN.AtrousIterations);
-            if (ImGui::SliderInt("À-Trous 迭代次数", &Iters, 0, 5))
+            if (CurrentImpl == "RayTracingReBLURDenoiserPass")
             {
-                DN.AtrousIterations = static_cast<uint32>(Iters);
+                auto& RB = Pipeline.RayTracingReBLURDenoiserPass;
+                ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.98f, 1.0f), "算法: ReBLUR (NRD 算法原生 HLSL 四阶段)");
+                ImGui::TextDisabled("YCoCg+HitDist PrePass / Fast-Slow Anti-Lag / HistoryFix / Poisson");
+                int32 MaxAcc = static_cast<int32>(RB.MaxAccumFrames);
+                if (ImGui::SliderInt("慢速历史上限 (Frames)", &MaxAcc, 4, 63))
+                {
+                    RB.MaxAccumFrames = static_cast<uint32>(MaxAcc);
+                }
+                int32 MaxFast = static_cast<int32>(RB.MaxFastAccumFrames);
+                if (ImGui::SliderInt("快速历史上限 (Anti-Lag)", &MaxFast, 1, 16))
+                {
+                    RB.MaxFastAccumFrames = static_cast<uint32>(std::min(MaxFast, MaxAcc));
+                }
+                int32 FixF = static_cast<int32>(RB.HistoryFixFrames);
+                if (ImGui::SliderInt("HistoryFix 帧数", &FixF, 0, 8))
+                {
+                    RB.HistoryFixFrames = static_cast<uint32>(FixF);
+                }
+                ImGui::SliderFloat("最大模糊半径 (px)", &RB.MaxBlurRadius, 2.0f, 36.0f, "%.1f");
+                ImGui::SliderFloat("Anti-Lag 灵敏度", &RB.AntiLagStrength, 0.0f, 1.0f, "%.2f");
+                ImGui::SliderFloat("HitDistance 缩放", &RB.HitDistScale, 0.5f, 12.0f, "%.1f");
+                ImGui::SliderFloat("平面距离敏感度", &RB.PlaneDistSensitivity, 0.005f, 0.15f, "%.3f");
+                ImGui::Checkbox("启用 PrePass 预滤波", &RB.bEnablePrePass);
+                ImGui::Checkbox("启用 HistoryFix 反遮挡修复", &RB.bEnableHistoryFix);
+                if (ImGui::Checkbox("动态模式启用时域累积", &RB.bEnableTemporal))
+                {
+                    RB.ResetHistoryResources();
+                }
+                if (ImGui::Checkbox("启用反照率/自发光解调 (含 PSR)", &RB.bDemodulateAlbedo))
+                {
+                    RB.ResetHistoryResources();
+                }
+                if (ImGui::Button("重置 ReBLUR 历史"))
+                {
+                    RB.ResetHistoryResources();
+                }
             }
-            ImGui::SliderFloat("亮度边缘容差 (PhiColor)", &DN.PhiColor, 0.25f, 16.0f, "%.2f");
-            ImGui::SliderFloat("法线边缘锐度 (PhiNormal)", &DN.PhiNormal, 8.0f, 512.0f, "%.0f");
-            ImGui::SliderFloat("深度梯度容差 (PhiDepth)", &DN.PhiDepth, 0.25f, 16.0f, "%.2f");
-            if (ImGui::Checkbox("动态模式启用时域重投影", &DN.bEnableTemporal))
+            else
             {
-                DN.ResetHistoryResources();
-            }
-            if (ImGui::Checkbox("启用反照率/自发光解调", &DN.bDemodulateAlbedo))
-            {
-                DN.ResetHistoryResources();
-            }
-            ImGui::Checkbox("启用 6σ 萤火虫柔抑制 (动态模式)", &DN.bFireflySuppression);
-            if (ImGui::Button("重置降噪历史"))
-            {
-                DN.ResetHistoryResources();
+                auto& DN = Pipeline.RayTracingSVGFDenoiserPass;
+                ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.98f, 1.0f), "算法: 全分辨率 SVGF (AOV 解调 + 方差小波)");
+                ImGui::TextDisabled("静态累积使用 Var/N 无偏收敛; 动态模式使用 MV 时域重投影");
+                int32 Iters = static_cast<int32>(DN.AtrousIterations);
+                if (ImGui::SliderInt("À-Trous 迭代次数", &Iters, 0, 5))
+                {
+                    DN.AtrousIterations = static_cast<uint32>(Iters);
+                }
+                ImGui::SliderFloat("亮度边缘容差 (PhiColor)", &DN.PhiColor, 0.25f, 16.0f, "%.2f");
+                ImGui::SliderFloat("法线边缘锐度 (PhiNormal)", &DN.PhiNormal, 8.0f, 512.0f, "%.0f");
+                ImGui::SliderFloat("深度梯度容差 (PhiDepth)", &DN.PhiDepth, 0.25f, 16.0f, "%.2f");
+                if (ImGui::Checkbox("动态模式启用时域重投影", &DN.bEnableTemporal))
+                {
+                    DN.ResetHistoryResources();
+                }
+                if (ImGui::Checkbox("启用反照率/自发光解调", &DN.bDemodulateAlbedo))
+                {
+                    DN.ResetHistoryResources();
+                }
+                ImGui::Checkbox("启用 6σ 萤火虫柔抑制 (动态模式)", &DN.bFireflySuppression);
+                if (ImGui::Button("重置降噪历史"))
+                {
+                    DN.ResetHistoryResources();
+                }
             }
         }
         else if (StageId == "Shadow")

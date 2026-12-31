@@ -38,3 +38,6 @@ scripts/tools/__pycache__/
 
 # Archives (large benchmark scenes hosted on netdisk)
 *.zip
+
+# Local visual test reports (generated locally, never pushed to remote)
+docs/测试报告/

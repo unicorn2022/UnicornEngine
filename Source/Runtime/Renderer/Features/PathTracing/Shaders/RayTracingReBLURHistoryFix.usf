@@ -1,0 +1,89 @@
+// ============================================================================
+// ReBLUR Pass 3: Multi-stride HistoryFix for Newly Disoccluded Pixels
+// Reconstructs low-history regions using plane/normal-guided 5x5 aggregation.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FReBLURHistoryFixPC
+{
+    uint ViewBufIdx;
+    uint SrcSlowIdx;
+    uint SrcFastIdx;
+    uint HistLenIdx;
+    uint NormalDepthIdx;
+    uint OutSlowUavIdx;
+    uint OutFastUavIdx;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReBLURHistoryFixPC> PC;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    FReBLURUniformGPU U = ViewBuf.Load<FReBLURUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    Texture2D SrcSlowTex = BindlessTextures[NonUniformResourceIndex(PC.SrcSlowIdx)];
+    Texture2D SrcFastTex = BindlessTextures[NonUniformResourceIndex(PC.SrcFastIdx)];
+    Texture2D HistLenTex = BindlessTextures[NonUniformResourceIndex(PC.HistLenIdx)];
+    Texture2D NDTex      = BindlessTextures[NonUniformResourceIndex(PC.NormalDepthIdx)];
+    RWTexture2D<float4> OutSlow = BindlessStorageImages[NonUniformResourceIndex(PC.OutSlowUavIdx)];
+    RWTexture2D<float4> OutFast = BindlessStorageImages[NonUniformResourceIndex(PC.OutFastUavIdx)];
+
+    int2 Px = int2(DTid.xy);
+    float4 CenterSlow = SrcSlowTex.Load(int3(Px, 0));
+    float4 CenterFast = SrcFastTex.Load(int3(Px, 0));
+    float4 CenterND   = NDTex.Load(int3(Px, 0));
+    float  HistLen    = HistLenTex.Load(int3(Px, 0)).x;
+
+    bool bEnableFix = (U.Flags & 32u) != 0u;
+    if (U.AccumFrameCount >= 2u || !bEnableFix || CenterND.x <= 1e-4 || HistLen > float(U.HistoryFixFrames))
+    {
+        OutSlow[DTid.xy] = CenterSlow;
+        OutFast[DTid.xy] = CenterFast;
+        return;
+    }
+
+    float LinearZ = CenterND.x;
+    float3 N = (length(CenterND.yzw) > 1e-4) ? normalize(CenterND.yzw) : float3(0.0, 0.0, 1.0);
+    int2 MaxPx = int2(int(U.ViewportW) - 1, int(U.ViewportH) - 1);
+    int Stride = max(1, int(floor(8.0 / (1.0 + HistLen) + 0.5)));
+    float PlaneThresh = max(2.5, LinearZ * U.PlaneDistSensitivity);
+
+    float4 SlowSum = CenterSlow;
+    float4 FastSum = CenterFast;
+    float  WSum    = 1.0;
+
+    for (int dy = -2; dy <= 2; ++dy)
+    {
+        for (int dx = -2; dx <= 2; ++dx)
+        {
+            if (dx == 0 && dy == 0) continue;
+            int2 Tap = clamp(Px + int2(dx * Stride, dy * Stride), int2(0, 0), MaxPx);
+            float4 TND = NDTex.Load(int3(Tap, 0));
+            if (TND.x <= 1e-4) continue;
+
+            float3 TN = (length(TND.yzw) > 1e-4) ? normalize(TND.yzw) : float3(0.0, 0.0, 1.0);
+            float NormDot = max(dot(N, TN), 0.0);
+            if (NormDot < 0.80) continue;
+
+            float RelZ = abs(TND.x - LinearZ) / PlaneThresh;
+            if (RelZ > 3.0) continue;
+
+            float W = exp(-RelZ) * pow(NormDot, min(U.NormalPower, 32.0));
+            SlowSum += SrcSlowTex.Load(int3(Tap, 0)) * W;
+            FastSum += SrcFastTex.Load(int3(Tap, 0)) * W;
+            WSum    += W;
+        }
+    }
+
+    OutSlow[DTid.xy] = SlowSum / max(WSum, 1e-5);
+    OutFast[DTid.xy] = FastSum / max(WSum, 1e-5);
+}

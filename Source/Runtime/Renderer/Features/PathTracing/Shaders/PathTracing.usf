@@ -439,6 +439,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float PrimaryLinearDepth = 0.0;
     float3 PrimaryNormal = float3(0.0, 0.0, 1.0);
     float PrimaryRoughness = 1.0;
+    float PrimaryHitDist   = 0.0;
     float2 PrimaryMV = float2(0.0, 0.0);
     float3 DemodAlbSum = float3(0.0, 0.0, 0.0);
     float3 EmissiveSum = float3(0.0, 0.0, 0.0);
@@ -471,6 +472,18 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float3 WorldMid  = ReconstructWorldPos(UV, 0.5, InvVP);
         float3 RayOrigin = U.CameraPos;
         float3 RayDir    = normalize(WorldMid - WorldNear);
+        float3 PrimaryRayDir = RayDir;
+        float2 PrimaryCurrUV = UV;
+        float  PrimaryHitT   = 0.0;
+        bool   bEnablePSR    = (U.ModeFlags & 8u) != 0u;
+        float  PsrThresh     = float((U.ModeFlags >> 8u) & 0xFFu) / 255.0;
+        bool   bInPsrChain   = bEnablePSR && !bDirectOnly;
+        bool   bPsrReplaced  = false;
+        float  PsrReflLen    = 0.0;
+        float3 PsrEmissiveAcc = float3(0.0, 0.0, 0.0);
+        float3x3 PsrUnfold   = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
+        uint   GuideBounceIdx = 0u;
+        float  SampleHitDist  = 0.0;
 
         float3 Radiance = float3(0.0, 0.0, 0.0);
         float3 Throughput = float3(1.0, 1.0, 1.0);
@@ -654,14 +667,59 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             {
                 float4 HitClip = mul(VPUnjit, float4(HitPos, 1.0));
                 float4 PrevClip = mul(PrevVPUnjit, float4(PrevHitPos, 1.0));
+                PrimaryHitT = HitT;
                 PrimaryDepth = saturate(HitClip.z / max(HitClip.w, 1e-5));
                 PrimaryLinearDepth = max(U.NearZ / max(PrimaryDepth, 1e-6), 1e-4);
-                float2 CurrUV = (HitClip.xy / max(HitClip.w, 1e-5)) * 0.5 + 0.5;
+                PrimaryCurrUV = (HitClip.xy / max(HitClip.w, 1e-5)) * 0.5 + 0.5;
                 float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
-                PrimaryMV = CurrUV - PrevUV;
+                PrimaryMV = PrimaryCurrUV - PrevUV;
             }
             PT_ApplyDecals(U, HitPos, HitN, BaseColor, Metallic, Roughness);
-            if (bounce == 0u)
+            // Primary Surface Replacement (PSR): unfold low-roughness mirror chains so
+            // denoisers filter reflected scenes in virtual surface space without smearing.
+            if (s == 0u)
+            {
+                float HitEmLum = PT_Luminance(Emissive);
+                if (bInPsrChain && !bPsrReplaced && bounce < 3u && Roughness <= PsrThresh && HitEmLum <= 1e-4)
+                {
+                    if (bounce > 0u) PsrReflLen += HitT;
+                    PsrEmissiveAcc += Throughput * Emissive;
+                    float3x3 HMat = float3x3(
+                        1.0 - 2.0 * HitN.x * HitN.x, -2.0 * HitN.x * HitN.y,       -2.0 * HitN.x * HitN.z,
+                        -2.0 * HitN.y * HitN.x,       1.0 - 2.0 * HitN.y * HitN.y, -2.0 * HitN.y * HitN.z,
+                        -2.0 * HitN.z * HitN.x,      -2.0 * HitN.z * HitN.y,        1.0 - 2.0 * HitN.z * HitN.z);
+                    PsrUnfold = mul(PsrUnfold, HMat);
+                }
+                else if (bInPsrChain && !bPsrReplaced)
+                {
+                    if (bounce > 0u)
+                    {
+                        float VirtualDist = PrimaryHitT + PsrReflLen + HitT;
+                        float Scale = VirtualDist / max(PrimaryHitT, 1e-4);
+                        float3 VirtualWorldPos = U.CameraPos + PrimaryRayDir * VirtualDist;
+                        float4 PrevVirtClip = mul(PrevVPUnjit, float4(VirtualWorldPos, 1.0));
+                        float2 PrevVirtUV = (PrevVirtClip.xy / max(PrevVirtClip.w, 1e-5)) * 0.5 + 0.5;
+                        float3 F0Rep = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+                        float3 RepDemodAlb = max(Throughput * (BaseColor * (1.0 - Metallic) + F0Rep), 0.05);
+
+                        PrimaryLinearDepth = PrimaryLinearDepth * Scale;
+                        PrimaryNormal      = normalize(mul(PsrUnfold, HitN));
+                        PrimaryRoughness   = Roughness;
+                        PrimaryMV          = PrimaryCurrUV - PrevVirtUV;
+                        DemodAlbSum        = RepDemodAlb;
+                        EmissiveSum        = PsrEmissiveAcc + Throughput * Emissive;
+                        PrimaryHitCount    = 1.0;
+                        GuideBounceIdx     = bounce;
+                        bPsrReplaced       = true;
+                    }
+                    bInPsrChain = false;
+                }
+                else if (bounce == GuideBounceIdx + 1u)
+                {
+                    SampleHitDist = clamp(HitT, 0.0, 65000.0);
+                }
+            }
+            if (bounce == 0u && !bPsrReplaced)
             {
                 float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
                 float3 DemodAlb = max(BaseColor * (1.0 - Metallic) + F0, 0.05);
@@ -879,6 +937,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             RayDir = NextDir;
         }
 
+        if (s == 0u)
+        {
+            PrimaryHitDist = SampleHitDist;
+        }
         if (all(isfinite(Radiance)))
         {
             SampleSum += Radiance;
@@ -895,7 +957,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float3 AvgEm  = EmissiveSum / PrimaryHitCount;
         OutAlbedoRough[DTid.xy] = float4(max(AvgAlb, 0.05), clamp(PrimaryRoughness, 0.05, 1.0));
         OutNormalDepth[DTid.xy] = float4(PrimaryLinearDepth, PrimaryNormal.x, PrimaryNormal.y, PrimaryNormal.z);
-        OutEmissive[DTid.xy]    = float4(max(AvgEm, 0.0), 1.0);
+        OutEmissive[DTid.xy]    = float4(max(AvgEm, 0.0), PrimaryHitDist);
     }
     else
     {
