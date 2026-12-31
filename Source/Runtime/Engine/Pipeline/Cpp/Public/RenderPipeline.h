@@ -225,6 +225,7 @@ public:
     FTAAPass TAAPass;
     FDLSSPass DLSSPass;
     FUnbiasedPathTracerPass UnbiasedPathTracerPass;
+    FReSTIRPTPass ReSTIRPTPass;
     FDirectRayTracingPass DirectRayTracingPass;
     FProgressiveAccumulationPass ProgressiveAccumPass;
     FToneMappingPass ToneMapPass;

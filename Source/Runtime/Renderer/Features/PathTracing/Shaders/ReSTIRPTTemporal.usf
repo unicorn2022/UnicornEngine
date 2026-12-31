@@ -1,0 +1,148 @@
+// ============================================================================
+// ReSTIR PT Pass 2: Temporal Reservoir Reuse (GRIS + Symmetric Pairwise MIS)
+// Pre-clamps HistM BEFORE accumulating HistWeight; hardware RayQuery visibility.
+// ============================================================================
+#include "/Features/PathTracing/ReSTIRPTCommon.ush"
+
+struct FReSTIRPTTemporalPC
+{
+    uint UniformBufIdx;
+    uint CurrSurfBufIdx;
+    uint PrevSurfBufIdx;
+    uint InitResBufIdx;
+    uint PrevResBufIdx;
+    uint OutResBufIdx;
+    uint Pad0;
+    uint Pad1;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReSTIRPTTemporalPC> PC;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FReSTIRPTUniformGPU U = ViewBuf.Load<FReSTIRPTUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    uint PixelIdx = DTid.y * U.ViewportW + DTid.x;
+    ByteAddressBuffer CurrSurfBuf = BindlessBuffers[NonUniformResourceIndex(PC.CurrSurfBufIdx)];
+    ByteAddressBuffer InitResBuf  = BindlessBuffers[NonUniformResourceIndex(PC.InitResBufIdx)];
+    RWByteAddressBuffer OutResBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.OutResBufIdx)];
+
+    FReSTIRPTPrimarySurfaceGPU CurrSurf = CurrSurfBuf.Load<FReSTIRPTPrimarySurfaceGPU>(PixelIdx * sizeof(FReSTIRPTPrimarySurfaceGPU));
+    FReSTIRPTReservoirGPU Curr = InitResBuf.Load<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU));
+
+    const bool bEnableTemporal = (U.ReuseFlags & 1u) != 0u;
+    const bool bHasHistory     = (U.ReuseFlags & 4u) != 0u;
+    if ((CurrSurf.Flags & 1u) == 0u || !bEnableTemporal || !bHasHistory)
+    {
+        OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Curr);
+        return;
+    }
+
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+    ByteAddressBuffer PrevSurfBuf = BindlessBuffers[NonUniformResourceIndex(PC.PrevSurfBufIdx)];
+    ByteAddressBuffer PrevResBuf  = BindlessBuffers[NonUniformResourceIndex(PC.PrevResBufIdx)];
+
+    uint MaxM  = max(U.MaxTemporalM, Curr.M);
+    uint CurrM = min(Curr.M, MaxM);
+    uint Rng   = RPT_Hash(DTid.x * 3571u + DTid.y * 7919u + U.FrameIndex * 104729u + 73u);
+
+    float4x4 PrevVP = UnpackMat4(U.PrevViewProjUnjit);
+    float4 PrevClip = mul(PrevVP, float4(CurrSurf.WorldPos, 1.0));
+    FReSTIRPTReservoirGPU OutR = Curr;
+
+    if (PrevClip.w > 1e-4 && CurrM < MaxM)
+    {
+        float2 PrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+        if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
+        {
+            int2 PrevPx = clamp(
+                int2(round(PrevUV * float2(float(U.ViewportW), float(U.ViewportH)) - 0.5)),
+                int2(0, 0),
+                int2(int(U.ViewportW) - 1, int(U.ViewportH) - 1));
+            uint PrevIdx = uint(PrevPx.y) * U.ViewportW + uint(PrevPx.x);
+            FReSTIRPTPrimarySurfaceGPU PrevSurf = PrevSurfBuf.Load<FReSTIRPTPrimarySurfaceGPU>(PrevIdx * sizeof(FReSTIRPTPrimarySurfaceGPU));
+            float DepthDiff = abs(PrevSurf.LinearDepth - CurrSurf.LinearDepth) / max(CurrSurf.LinearDepth, 10.0);
+
+            if ((PrevSurf.Flags & 1u) != 0u &&
+                DepthDiff < 0.05 &&
+                dot(PrevSurf.Normal, CurrSurf.Normal) > 0.90 &&
+                abs(PrevSurf.Roughness - CurrSurf.Roughness) < 0.15)
+            {
+                FReSTIRPTReservoirGPU Hist = PrevResBuf.Load<FReSTIRPTReservoirGPU>(PrevIdx * sizeof(FReSTIRPTReservoirGPU));
+                // Pre-clamp HistM BEFORE accumulating HistWeight
+                uint HistM = min(Hist.M, MaxM - CurrM);
+                if ((Hist.Flags & 1u) != 0u && HistM > 0u && Hist.W > 0.0)
+                {
+                    float3 CurrV = normalize(U.CameraPos - CurrSurf.WorldPos);
+                    float3 PrevV = normalize(U.PrevCameraPos - PrevSurf.WorldPos);
+
+                    float CurrPHatAtCurr = RPT_ComputeTargetPdf(CurrSurf, CurrV, Curr);
+                    float HistPHatAtPrev = RPT_ComputeTargetPdf(PrevSurf, PrevV, Hist);
+
+                    // Forward shift: Hist -> Curr
+                    float J_fwd = RPT_ComputeReconnectionJacobian(Hist.RcPos, Hist.RcNormal, Hist.Flags, PrevSurf.WorldPos, CurrSurf.WorldPos);
+                    float HistPHatAtCurr = 0.0;
+                    if (J_fwd >= 0.25 && J_fwd <= 4.0)
+                    {
+                        float CandP = RPT_ComputeTargetPdf(CurrSurf, CurrV, Hist);
+                        if (CandP > 1e-6 && RPT_CheckReconnectionVisibility(U, CurrSurf.WorldPos, CurrSurf.Normal, Hist.RcPos, Hist.Flags))
+                        {
+                            HistPHatAtCurr = CandP;
+                        }
+                    }
+
+                    if (HistPHatAtCurr > 1e-6)
+                    {
+                        // Reverse shift: Curr -> Prev (strictly symmetric domain & visibility)
+                        float pPrevForCurr = 0.0;
+                        if ((Curr.Flags & 1u) != 0u && CurrM > 0u && CurrPHatAtCurr > 1e-6)
+                        {
+                            float J_rev = RPT_ComputeReconnectionJacobian(Curr.RcPos, Curr.RcNormal, Curr.Flags, CurrSurf.WorldPos, PrevSurf.WorldPos);
+                            if (J_rev >= 0.25 && J_rev <= 4.0)
+                            {
+                                float CandRev = RPT_ComputeTargetPdf(PrevSurf, PrevV, Curr);
+                                if (CandRev > 1e-6 && RPT_CheckReconnectionVisibility(U, PrevSurf.WorldPos, PrevSurf.Normal, Curr.RcPos, Curr.Flags))
+                                {
+                                    pPrevForCurr = CandRev * J_rev;
+                                }
+                            }
+                        }
+
+                        float mCurr = (CurrPHatAtCurr > 1e-6)
+                            ? (float(CurrM) * CurrPHatAtCurr / max(float(CurrM) * CurrPHatAtCurr + float(HistM) * pPrevForCurr, 1e-10))
+                            : 0.0;
+                        float mHist = float(HistM) * HistPHatAtPrev / max(float(CurrM) * HistPHatAtCurr * J_fwd + float(HistM) * HistPHatAtPrev, 1e-10);
+
+                        float wCurr = mCurr * CurrPHatAtCurr * Curr.W;
+                        float wHist = mHist * HistPHatAtCurr * J_fwd * Hist.W;
+
+                        OutR.WeightSum = wCurr + wHist;
+                        OutR.M = CurrM + HistM;
+                        if (wHist > 0.0 && RPT_Rand(Rng) * OutR.WeightSum <= wHist)
+                        {
+                            OutR.RcPos      = Hist.RcPos;
+                            OutR.RcNormal   = Hist.RcNormal;
+                            OutR.RcRadiance = Hist.RcRadiance;
+                            OutR.Flags      = Hist.Flags;
+                        }
+                        OutR.VisiblePos = CurrSurf.WorldPos;
+                        float FinalPHat = RPT_ComputeTargetPdf(CurrSurf, CurrV, OutR);
+                        OutR.W = ((OutR.Flags & 1u) != 0u && FinalPHat > 1e-6) ? (OutR.WeightSum / FinalPHat) : 0.0;
+                        if (!isfinite(OutR.W)) OutR.W = 0.0;
+                    }
+                }
+            }
+        }
+    }
+    OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), OutR);
+#else
+    OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Curr);
+#endif
+}

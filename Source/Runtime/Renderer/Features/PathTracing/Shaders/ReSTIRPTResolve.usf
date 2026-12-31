@@ -1,0 +1,76 @@
+// ============================================================================
+// ReSTIR PT Pass 4: Final Shading Resolve (Direct + Resampled Path Suffix)
+// ============================================================================
+#include "/Features/PathTracing/ReSTIRPTCommon.ush"
+
+struct FReSTIRPTResolvePC
+{
+    uint UniformBufIdx;
+    uint CurrSurfBufIdx;
+    uint FinalResBufIdx;
+    uint OutHDRUavIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReSTIRPTResolvePC> PC;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FReSTIRPTUniformGPU U = ViewBuf.Load<FReSTIRPTUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    uint PixelIdx = DTid.y * U.ViewportW + DTid.x;
+    ByteAddressBuffer SurfBuf = BindlessBuffers[NonUniformResourceIndex(PC.CurrSurfBufIdx)];
+    ByteAddressBuffer ResBuf  = BindlessBuffers[NonUniformResourceIndex(PC.FinalResBufIdx)];
+    RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
+
+    FReSTIRPTPrimarySurfaceGPU Surf = SurfBuf.Load<FReSTIRPTPrimarySurfaceGPU>(PixelIdx * sizeof(FReSTIRPTPrimarySurfaceGPU));
+    FReSTIRPTReservoirGPU Res       = ResBuf.Load<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU));
+
+    float3 Radiance = Surf.DirectRad;
+    if ((Surf.Flags & 1u) != 0u && (Res.Flags & 1u) != 0u && Res.W > 0.0)
+    {
+        float3 V = normalize(U.CameraPos - Surf.WorldPos);
+        float3 Dir;
+        bool bValidDir = true;
+        if ((Res.Flags & 2u) != 0u)
+        {
+            Dir = normalize(Res.RcPos);
+        }
+        else
+        {
+            float3 ToRc = Res.RcPos - Surf.WorldPos;
+            float DistSq = dot(ToRc, ToRc);
+            if (DistSq > 1e-2)
+            {
+                Dir = ToRc * rsqrt(DistSq);
+            }
+            else
+            {
+                Dir = Surf.Normal;
+                bValidDir = false;
+            }
+        }
+        if (bValidDir)
+        {
+            float SPdf, DPdf;
+            float3 BSDF = RPT_EvalPBR_BSDF_Cos(Surf.Normal, V, Dir, Surf.BaseColor, Surf.Metallic, Surf.Roughness, SPdf, DPdf);
+            float3 Indirect = BSDF * Res.RcRadiance * Res.W;
+            if (all(isfinite(Indirect)))
+            {
+                Radiance += Indirect;
+            }
+        }
+    }
+
+    if (!all(isfinite(Radiance)))
+    {
+        Radiance = float3(0.0, 0.0, 0.0);
+    }
+    OutHDR[DTid.xy] = float4(max(Radiance, 0.0), 1.0);
+}

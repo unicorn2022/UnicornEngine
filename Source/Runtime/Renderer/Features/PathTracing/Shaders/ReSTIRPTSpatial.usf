@@ -1,0 +1,170 @@
+// ============================================================================
+// ReSTIR PT Pass 3: Spatial Reservoir Reuse (Symmetric Pairwise MIS + RayQuery)
+// Strictly symmetric neighbor acceptance, Jacobian domain [0.25, 4.0], and vis.
+// ============================================================================
+#include "/Features/PathTracing/ReSTIRPTCommon.ush"
+
+struct FReSTIRPTSpatialPC
+{
+    uint UniformBufIdx;
+    uint CurrSurfBufIdx;
+    uint SrcResBufIdx;
+    uint DstResBufIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReSTIRPTSpatialPC> PC;
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FReSTIRPTUniformGPU U = ViewBuf.Load<FReSTIRPTUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    uint PixelIdx = DTid.y * U.ViewportW + DTid.x;
+    ByteAddressBuffer SurfBuf   = BindlessBuffers[NonUniformResourceIndex(PC.CurrSurfBufIdx)];
+    ByteAddressBuffer SrcResBuf = BindlessBuffers[NonUniformResourceIndex(PC.SrcResBufIdx)];
+    RWByteAddressBuffer DstResBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.DstResBufIdx)];
+
+    FReSTIRPTPrimarySurfaceGPU CenterSurf = SurfBuf.Load<FReSTIRPTPrimarySurfaceGPU>(PixelIdx * sizeof(FReSTIRPTPrimarySurfaceGPU));
+    FReSTIRPTReservoirGPU Center = SrcResBuf.Load<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU));
+
+    const bool bEnableSpatial = (U.ReuseFlags & 2u) != 0u;
+    if ((CenterSurf.Flags & 1u) == 0u || !bEnableSpatial || U.SpatialNeighbors == 0u || CenterSurf.Roughness < 0.08)
+    {
+        DstResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Center);
+        return;
+    }
+
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+    uint Rng = RPT_Hash(DTid.x * 4999u + DTid.y * 8191u + U.FrameIndex * 31337u + 541u);
+    uint NumNeighbors = min(U.SpatialNeighbors, 8u);
+    float Radius = float(max(U.SpatialRadiusPx, 1u));
+
+    uint ValidNIdx[8];
+    FReSTIRPTPrimarySurfaceGPU ValidNSurf[8];
+    uint ValidK = 0u;
+
+    for (uint n = 0u; n < NumNeighbors; ++n)
+    {
+        float Angle = RPT_Rand(Rng) * 2.0 * PI;
+        float Rad   = sqrt(RPT_Rand(Rng)) * Radius;
+        int2 Offset = int2(round(cos(Angle) * Rad), round(sin(Angle) * Rad));
+        int2 NPx    = clamp(int2(DTid.xy) + Offset, int2(0, 0), int2(int(U.ViewportW) - 1, int(U.ViewportH) - 1));
+        if (NPx.x == int(DTid.x) && NPx.y == int(DTid.y)) continue;
+
+        uint NIdx = uint(NPx.y) * U.ViewportW + uint(NPx.x);
+        FReSTIRPTPrimarySurfaceGPU NSurf = SurfBuf.Load<FReSTIRPTPrimarySurfaceGPU>(NIdx * sizeof(FReSTIRPTPrimarySurfaceGPU));
+        if ((NSurf.Flags & 1u) == 0u) continue;
+
+        // Strictly symmetric neighbor domain check for Pairwise MIS reciprocity
+        float DepthDiff = abs(NSurf.LinearDepth - CenterSurf.LinearDepth) / max(0.5 * (CenterSurf.LinearDepth + NSurf.LinearDepth), 10.0);
+        if (DepthDiff >= 0.05 || dot(NSurf.Normal, CenterSurf.Normal) <= 0.90 || abs(NSurf.Roughness - CenterSurf.Roughness) >= 0.15)
+        {
+            continue;
+        }
+
+        ValidNIdx[ValidK]  = NIdx;
+        ValidNSurf[ValidK] = NSurf;
+        ValidK += 1u;
+    }
+
+    if (ValidK == 0u)
+    {
+        DstResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Center);
+        return;
+    }
+
+    float3 CenterV = normalize(U.CameraPos - CenterSurf.WorldPos);
+    float Mc   = max(float(min(Center.M, 20u)), 1.0);
+    float InvK = 1.0 / float(ValidK);
+    float CenterPHat = RPT_ComputeTargetPdf(CenterSurf, CenterV, Center);
+    float CenterMisWeight = 0.0;
+    float TotalM = float(Center.M);
+    float WeightSum = 0.0;
+
+    FReSTIRPTReservoirGPU OutR = Center;
+    OutR.Flags = 0u;
+
+    for (uint i = 0u; i < ValidK; ++i)
+    {
+        FReSTIRPTPrimarySurfaceGPU NSurf = ValidNSurf[i];
+        FReSTIRPTReservoirGPU NR = SrcResBuf.Load<FReSTIRPTReservoirGPU>(ValidNIdx[i] * sizeof(FReSTIRPTReservoirGPU));
+        float3 NV = normalize(U.CameraPos - NSurf.WorldPos);
+        float Mi = float(min(NR.M, 20u));
+
+        // Forward shift: Neighbor i -> Center q
+        if ((NR.Flags & 1u) != 0u && NR.W > 0.0 && Mi > 0.0)
+        {
+            float J_i_to_q = RPT_ComputeReconnectionJacobian(NR.RcPos, NR.RcNormal, NR.Flags, NSurf.WorldPos, CenterSurf.WorldPos);
+            float p_q_xi = 0.0;
+            if (J_i_to_q >= 0.25 && J_i_to_q <= 4.0)
+            {
+                float CandP = RPT_ComputeTargetPdf(CenterSurf, CenterV, NR);
+                if (CandP > 1e-6 && RPT_CheckReconnectionVisibility(U, CenterSurf.WorldPos, CenterSurf.Normal, NR.RcPos, NR.Flags))
+                {
+                    p_q_xi = CandP;
+                }
+            }
+            float p_i_xi = RPT_ComputeTargetPdf(NSurf, NV, NR);
+            float DenomI = Mi * p_i_xi + (Mc * InvK) * p_q_xi * J_i_to_q;
+            float m_i = (DenomI > 1e-10) ? (InvK * (Mi * p_i_xi) / DenomI) : 0.0;
+            float w_i = m_i * p_q_xi * J_i_to_q * NR.W;
+
+            TotalM += Mi;
+            WeightSum += w_i;
+            if (w_i > 0.0 && RPT_Rand(Rng) * WeightSum <= w_i)
+            {
+                OutR.RcPos      = NR.RcPos;
+                OutR.RcNormal   = NR.RcNormal;
+                OutR.RcRadiance = NR.RcRadiance;
+                OutR.Flags      = NR.Flags;
+            }
+        }
+
+        // Reverse shift: Center q -> Neighbor i (defensive pairwise MIS term)
+        if ((Center.Flags & 1u) != 0u && CenterPHat > 1e-6)
+        {
+            float J_q_to_i = RPT_ComputeReconnectionJacobian(Center.RcPos, Center.RcNormal, Center.Flags, CenterSurf.WorldPos, NSurf.WorldPos);
+            float p_i_xc = 0.0;
+            if (J_q_to_i >= 0.25 && J_q_to_i <= 4.0)
+            {
+                float CandRev = RPT_ComputeTargetPdf(NSurf, NV, Center);
+                if (CandRev > 1e-6 && RPT_CheckReconnectionVisibility(U, NSurf.WorldPos, NSurf.Normal, Center.RcPos, Center.Flags))
+                {
+                    p_i_xc = CandRev;
+                }
+            }
+            float DenomC = (Mc * InvK) * CenterPHat + Mi * p_i_xc * J_q_to_i;
+            CenterMisWeight += (DenomC > 1e-10) ? (InvK * ((Mc * InvK) * CenterPHat) / DenomC) : InvK;
+        }
+    }
+
+    if ((Center.Flags & 1u) != 0u && Center.W > 0.0 && CenterPHat > 1e-6)
+    {
+        float w_c = CenterMisWeight * CenterPHat * Center.W;
+        WeightSum += w_c;
+        if (w_c > 0.0 && RPT_Rand(Rng) * WeightSum <= w_c)
+        {
+            OutR.RcPos      = Center.RcPos;
+            OutR.RcNormal   = Center.RcNormal;
+            OutR.RcRadiance = Center.RcRadiance;
+            OutR.Flags      = Center.Flags;
+        }
+    }
+
+    float FinalPHat = RPT_ComputeTargetPdf(CenterSurf, CenterV, OutR);
+    OutR.M = uint(min(TotalM, 64.0));
+    OutR.WeightSum = WeightSum;
+    OutR.VisiblePos = CenterSurf.WorldPos;
+    OutR.W = ((OutR.Flags & 1u) != 0u && FinalPHat > 1e-6) ? (WeightSum / FinalPHat) : 0.0;
+    if (!isfinite(OutR.W)) OutR.W = 0.0;
+    DstResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), OutR);
+#else
+    DstResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Center);
+#endif
+}

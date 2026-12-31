@@ -64,6 +64,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !TAAPass.Initialize(RHI) ||
         !DLSSPass.Initialize(RHI) ||
         !UnbiasedPathTracerPass.Initialize(RHI) ||
+        !ReSTIRPTPass.Initialize(RHI) ||
         !ProgressiveAccumPass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
@@ -108,6 +109,7 @@ void FRenderPipeline::ResetHistoryResources()
     ReLAXDenoiserPass.ResetHistoryResources();
     TAAPass.ResetHistoryResources();
     ProgressiveAccumPass.ResetHistoryResources();
+    ReSTIRPTPass.ResetHistoryResources();
     for (auto& [Id, State] : ViewportStates)
     {
         State.Reset();
@@ -121,6 +123,7 @@ void FRenderPipeline::Shutdown()
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
     ProgressiveAccumPass.Shutdown();
+    ReSTIRPTPass.Shutdown();
     UnbiasedPathTracerPass.Shutdown();
     DLSSPass.Shutdown();
     TAAPass.Shutdown();
@@ -217,7 +220,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("GlobalIllumination",     LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  EPipelineDomain::Rasterization, "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
     AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass" });
     AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
-    AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "UnbiasedPathTracerPass",       { "UnbiasedPathTracerPass", "DirectRayTracingPass" });
+    AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "UnbiasedPathTracerPass",       { "UnbiasedPathTracerPass", "ReSTIRPTPass", "DirectRayTracingPass" });
     AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
     AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" });
@@ -278,6 +281,8 @@ void FRenderPipeline::RegisterBuiltinPasses()
         { "NVIDIA_DLSS_SR_Evaluate" });
     RegisterPassInstance("UnbiasedPathTracerPass", &UnbiasedPathTracerPass,
         { "PurePathTracingPass", "PurePathTracing_DepthBlit" });
+    RegisterPassInstance("ReSTIRPTPass", &ReSTIRPTPass,
+        { "ReSTIRPT_InitialTrace", "ReSTIRPT_TemporalReuse", "ReSTIRPT_SpatialReuse", "ReSTIRPT_Resolve", "ReSTIRPT_DepthBlit" });
     RegisterPassInstance("DirectRayTracingPass", &DirectRayTracingPass,
         { "PurePathTracingPass", "PurePathTracing_DepthBlit" });
     RegisterPassInstance("ProgressiveAccumulationPass", &ProgressiveAccumPass,
@@ -602,11 +607,21 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             Ctx.GPUScene.AddDynamicSyncToRDG(Ctx.Builder, *GDynamicRHI, Ctx.Scene, SkeletalSkinningPass.GetRTInputs(), Ctx.FrameIndex);
         }
         auto& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
-        const bool bDirectOnly = (Ctx.ImplTypeName == "DirectRayTracingPass");
         const bool bEnableDecals = (Ctx.GetStageImpl("DeferredDecal", "DeferredDecalPass") == "DeferredDecalPass");
-        FRDGTextureHandle PathTracingHDR = UnbiasedPathTracerPass.AddToRDG(
-            Ctx.Builder, Ctx.Scene, Ctx.GPUScene, Ctx.View, Ctx.FrameIndex,
-            bDirectOnly, &GBuffer.SceneDepth, bEnableDecals);
+        FRDGTextureHandle PathTracingHDR;
+        if (Ctx.ImplTypeName == "ReSTIRPTPass")
+        {
+            PathTracingHDR = ReSTIRPTPass.AddToRDG(
+                Ctx.Builder, Ctx.Scene, Ctx.GPUScene, Ctx.View, Ctx.FrameIndex,
+                &GBuffer.SceneDepth, bEnableDecals);
+        }
+        else
+        {
+            const bool bDirectOnly = (Ctx.ImplTypeName == "DirectRayTracingPass");
+            PathTracingHDR = UnbiasedPathTracerPass.AddToRDG(
+                Ctx.Builder, Ctx.Scene, Ctx.GPUScene, Ctx.View, Ctx.FrameIndex,
+                bDirectOnly, &GBuffer.SceneDepth, bEnableDecals);
+        }
         Ctx.SetOutputTexture("PathTracingHDR", PathTracingHDR);
         Ctx.Blackboard.SetTexture("FinalHDR", PathTracingHDR);
         Ctx.Blackboard.PublishPin("PathTracingHDR", PathTracingHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
@@ -627,12 +642,29 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             uint64 Hash = 1469598103934665603ull;
             auto Mix = [&](uint64 V) { Hash ^= V; Hash *= 1099511628211ull; };
             const FString CoreImpl = Ctx.GetStageImpl("RayTracingCore", "UnbiasedPathTracerPass");
-            Mix(CoreImpl == "DirectRayTracingPass" ? 1ull : 2ull);
-            Mix(UnbiasedPathTracerPass.SamplesPerPixel);
-            Mix(UnbiasedPathTracerPass.MaxBounces);
-            Mix(UnbiasedPathTracerPass.RRStartBounce);
-            Mix(UnbiasedPathTracerPass.EmissiveRISCandidates);
-            Mix(UnbiasedPathTracerPass.bEnableEmissiveNEE ? 1ull : 0ull);
+            if (CoreImpl == "ReSTIRPTPass")
+            {
+                Mix(3ull);
+                Mix(ReSTIRPTPass.SamplesPerPixel);
+                Mix(ReSTIRPTPass.MaxBounces);
+                Mix(ReSTIRPTPass.RRStartBounce);
+                Mix(ReSTIRPTPass.EmissiveRISCandidates);
+                Mix(ReSTIRPTPass.MaxTemporalM);
+                Mix(ReSTIRPTPass.SpatialNeighbors);
+                Mix(ReSTIRPTPass.SpatialRadiusPx);
+                Mix(ReSTIRPTPass.bEnableTemporalReuse ? 1ull : 0ull);
+                Mix(ReSTIRPTPass.bEnableSpatialReuse ? 1ull : 0ull);
+                Mix(ReSTIRPTPass.bEnableEmissiveNEE ? 1ull : 0ull);
+            }
+            else
+            {
+                Mix(CoreImpl == "DirectRayTracingPass" ? 1ull : 2ull);
+                Mix(UnbiasedPathTracerPass.SamplesPerPixel);
+                Mix(UnbiasedPathTracerPass.MaxBounces);
+                Mix(UnbiasedPathTracerPass.RRStartBounce);
+                Mix(UnbiasedPathTracerPass.EmissiveRISCandidates);
+                Mix(UnbiasedPathTracerPass.bEnableEmissiveNEE ? 1ull : 0ull);
+            }
             Mix(Ctx.Scene.DirectionalLight.bEnabled ? 1ull : 0ull);
             Mix(static_cast<uint64>(Ctx.Scene.DirectionalLight.Intensity * 1000.0f));
             Mix(static_cast<uint64>(Ctx.Scene.PointLights.size()));

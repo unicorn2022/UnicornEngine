@@ -520,12 +520,15 @@ FViewportPanelResult SViewportPanel::Draw(
         char Overlay[256]{};
         if (Pipeline.GetGraphAsset().GetPipelineMode() == ERenderPipelineMode::RayTracing)
         {
+            const uint32 ActiveSPP = (Pipeline.GetGraphAsset().GetStageImpl("RayTracingCore") == "ReSTIRPTPass")
+                ? Pipeline.ReSTIRPTPass.SamplesPerPixel
+                : Pipeline.UnbiasedPathTracerPass.SamplesPerPixel;
             std::snprintf(Overlay, sizeof(Overlay), "FPS: %.1f | %dx%d | 纯光追: %s + %s (Accum=%u, SPP=%u)",
                 Fps, CurrentRTSize.X, CurrentRTSize.Y,
                 Pipeline.GetGraphAsset().GetStageImpl("RayTracingCore").c_str(),
                 Pipeline.GetGraphAsset().GetStageImpl("RayTracingAccumulation").c_str(),
                 Pipeline.ProgressiveAccumPass.GetAccumulatedFrames(),
-                Pipeline.UnbiasedPathTracerPass.SamplesPerPixel);
+                ActiveSPP);
         }
         else
         {

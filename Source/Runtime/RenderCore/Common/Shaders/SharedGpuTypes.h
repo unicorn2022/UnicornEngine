@@ -846,7 +846,86 @@ struct FMorphDeltaGPU
     UNICORN_UINT Pad0;
 };
 
+// ----------------------------------------------------------------------------
+// ReSTIR PT (GRIS Reconnection Shift Mapping) Structures
+// ----------------------------------------------------------------------------
+
+// 64 bytes per-pixel primary surface snapshot (full-res ping-pong [2])
+struct FReSTIRPTPrimarySurfaceGPU
+{
+    UNICORN_FLOAT3 WorldPos;    //  0..11
+    float LinearDepth;          // 12..15 (0 = sky/miss)
+    UNICORN_FLOAT3 Normal;      // 16..27
+    float Roughness;            // 28..31
+    UNICORN_FLOAT3 BaseColor;   // 32..43
+    float Metallic;             // 44..47
+    UNICORN_FLOAT3 DirectRad;   // 48..59
+    UNICORN_UINT Flags;         // 60..63 (bit0 = bValidSurface)
+};
+
+// 64 bytes per-pixel ReSTIR PT reconnection reservoir
+struct FReSTIRPTReservoirGPU
+{
+    UNICORN_FLOAT3 RcPos;       //  0..11 (reconnection vertex x_rc, or unit sky dir when Flags & 2)
+    float WeightSum;            // 12..15
+    UNICORN_FLOAT3 RcNormal;    // 16..27
+    UNICORN_UINT M;             // 28..31
+    UNICORN_FLOAT3 RcRadiance;  // 32..43 (full suffix outgoing radiance L_rc)
+    float W;                    // 44..47 (unbiased contribution weight UCW)
+    UNICORN_FLOAT3 VisiblePos;  // 48..59 (x_1 world pos where x_rc was sampled)
+    UNICORN_UINT Flags;         // 60..63 (bit0=bValid, bit1=bIsSky, bit2=bIsGlossyOrDelta)
+};
+
+// 384 bytes ReSTIR PT uniform buffer
+struct FReSTIRPTUniformGPU
+{
+    FShaderMat4 InvViewProj;               //   0..63
+    FShaderMat4 ViewProjUnjit;             //  64..127
+    FShaderMat4 PrevViewProjUnjit;         // 128..191
+    UNICORN_FLOAT3 CameraPos;              // 192..203
+    float NearZ;                           // 204..207
+    UNICORN_FLOAT3 PrevCameraPos;          // 208..219
+    float PadCam;                          // 220..223
+    UNICORN_FLOAT3 DirLightDir;            // 224..235
+    float DirLightIntensity;               // 236..239
+    UNICORN_FLOAT3 DirLightColor;          // 240..251
+    UNICORN_UINT PointLightBufIdx;         // 252..255
+    UNICORN_UINT PointLightCount;          // 256..259
+    UNICORN_UINT ViewportW;                // 260..263
+    UNICORN_UINT ViewportH;                // 264..267
+    UNICORN_UINT FrameIndex;               // 268..271
+    UNICORN_UINT SamplesPerPixel;          // 272..275
+    UNICORN_UINT MaxBounces;               // 276..279
+    UNICORN_UINT RRStartBounce;            // 280..283
+    UNICORN_UINT ModeFlags;                // 284..287 (bit1=EmissiveNEE, bit2=EnableSky, high16=RisM)
+    UNICORN_UINT TLASSlot;                 // 288..291
+    UNICORN_UINT LinearRepeatSamplerIdx;   // 292..295
+    UNICORN_UINT LinearClampSamplerIdx;    // 296..299
+    UNICORN_UINT GPUSceneInstanceBufIdx;   // 300..303
+    UNICORN_UINT GPUSceneVertexBufIdx;     // 304..307
+    UNICORN_UINT GPUSceneRTIndexBufIdx;    // 308..311
+    UNICORN_UINT GPUSceneRTTriMatBufIdx;   // 312..315
+    UNICORN_UINT GPUSceneMaterialBufIdx;   // 316..319
+    UNICORN_UINT GPUSceneRTInstInfoBufIdx; // 320..323
+    UNICORN_UINT EmissiveTriBufIdx;        // 324..327
+    UNICORN_UINT EmissiveTriCount;         // 328..331
+    UNICORN_UINT EmissiveTriLookupBufIdx;  // 332..335
+    UNICORN_UINT SkinnedRTInstBufIdx;      // 336..339
+    UNICORN_UINT SkinnedRTInstCount;       // 340..343
+    UNICORN_UINT DecalBufIdx;              // 344..347
+    UNICORN_UINT DecalCount;               // 348..351
+    UNICORN_UINT MaxTemporalM;             // 352..355
+    UNICORN_UINT SpatialNeighbors;         // 356..359
+    UNICORN_UINT SpatialRadiusPx;          // 360..363
+    UNICORN_UINT ReuseFlags;               // 364..367 (bit0=Temporal, bit1=Spatial, bit2=HasHistory)
+    UNICORN_FLOAT3 SkyTint;                // 368..379
+    float TimeSec;                         // 380..383
+};
+
 #ifdef __cplusplus
+static_assert(sizeof(FReSTIRPTPrimarySurfaceGPU) == 64, "FReSTIRPTPrimarySurfaceGPU must be 64 bytes");
+static_assert(sizeof(FReSTIRPTReservoirGPU) == 64, "FReSTIRPTReservoirGPU must be 64 bytes");
+static_assert(sizeof(FReSTIRPTUniformGPU) == 384, "FReSTIRPTUniformGPU must be 384 bytes");
 static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");
 static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 bytes");
 static_assert(sizeof(FGPUMeshletInstance) == 8, "FGPUMeshletInstance must be 8 bytes");

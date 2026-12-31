@@ -1,0 +1,401 @@
+// ============================================================================
+// ReSTIR PT Shared Helpers (GRIS Reconnection Shift Mapping + Unbiased PBR)
+// Strictly matches PathTracing.usf BSDF/NEE/MIS math and zero raw byte offsets.
+// ============================================================================
+#ifndef UNICORN_RESTIR_PT_COMMON_USH
+#define UNICORN_RESTIR_PT_COMMON_USH
+
+#include "/Engine/Common/BRDF.ush"
+#include "/Engine/Common/RayQueryAlphaMask.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+float RPT_Luminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+uint RPT_Hash(uint X)
+{
+    X ^= X >> 16;
+    X *= 0x7feb352du;
+    X ^= X >> 15;
+    X *= 0x846ca68bu;
+    X ^= X >> 16;
+    return X;
+}
+
+float RPT_Rand(inout uint State)
+{
+    State = RPT_Hash(State);
+    return float(State & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+void RPT_BuildONB(float3 N, out float3 T, out float3 B)
+{
+    float3 Up = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    T = normalize(cross(Up, N));
+    B = cross(N, T);
+}
+
+float3 RPT_CosineSampleHemisphere(float2 U, float3 N)
+{
+    float Phi = 2.0 * PI * U.x;
+    float CosT = sqrt(saturate(1.0 - U.y));
+    float SinT = sqrt(saturate(U.y));
+    float3 T, B;
+    RPT_BuildONB(N, T, B);
+    return normalize(T * (cos(Phi) * SinT) + B * (sin(Phi) * SinT) + N * CosT);
+}
+
+float3 RPT_SampleGGXHalfVector(float2 U, float3 N, float Alpha)
+{
+    float A2 = Alpha * Alpha;
+    float Phi = 2.0 * PI * U.x;
+    float CosT = sqrt(saturate((1.0 - U.y) / max(1.0 + (A2 - 1.0) * U.y, 1e-6)));
+    float SinT = sqrt(saturate(1.0 - CosT * CosT));
+    float3 T, B;
+    RPT_BuildONB(N, T, B);
+    return normalize(T * (cos(Phi) * SinT) + B * (sin(Phi) * SinT) + N * CosT);
+}
+
+float RPT_GGXDistribution(float NdotH, float Alpha)
+{
+    float A2 = Alpha * Alpha;
+    float D = NdotH * NdotH * (A2 - 1.0) + 1.0;
+    return A2 / max(PI * D * D, 1e-7);
+}
+
+float3 RPT_EvalPBR_BSDF_Cos(
+    float3 N, float3 V, float3 L,
+    float3 BaseColor, float Metallic, float Roughness,
+    out float OutSpecPdf, out float OutDiffPdf)
+{
+    float NdotL = max(dot(N, L), 0.0);
+    float NdotV = max(dot(N, V), 1e-4);
+    if (NdotL <= 1e-5)
+    {
+        OutSpecPdf = 0.0;
+        OutDiffPdf = 0.0;
+        return float3(0.0, 0.0, 0.0);
+    }
+
+    float R = clamp(Roughness, 0.05, 1.0);
+    float Alpha = R * R;
+    float3 H = normalize(V + L);
+    float NdotH = max(dot(N, H), 0.0);
+    float HdotV = max(dot(H, V), 0.0);
+
+    float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+    float D = RPT_GGXDistribution(NdotH, Alpha);
+    float G = GeometrySmith(NdotV, NdotL, R);
+    float3 F = FresnelSchlick(HdotV, F0);
+
+    float3 EnvSingle = EnvBRDFApprox(float3(1.0, 1.0, 1.0), R, NdotV);
+    float Ems = clamp(EnvSingle.x, 0.05, 1.0);
+    float3 EnergyComp = 1.0 + F0 * (1.0 / Ems - 1.0);
+
+    float3 Spec = ((D * G * F) / max(4.0 * NdotV * NdotL, 1e-4)) * EnergyComp;
+    float3 KD = (1.0 - F) * (1.0 - Metallic);
+    float3 Diff = KD * (BaseColor / PI);
+
+    OutSpecPdf = (D * NdotH) / max(4.0 * HdotV, 1e-5);
+    OutDiffPdf = NdotL / PI;
+    return (Diff + Spec) * NdotL;
+}
+
+float3 RPT_EvalSky(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity, bool bIncludeSunDisk)
+{
+    return EvalPhysicalSky(RayDir, SunDir, SunCol, SunIntensity, bIncludeSunDisk);
+}
+
+bool RPT_SampleEmissiveTriangle(
+    ByteAddressBuffer EmBuf,
+    uint Count,
+    float U,
+    float2 BaryU,
+    out float3 OutPos,
+    out float3 OutNorm,
+    out float3 OutEmissive,
+    out float OutAreaPdf)
+{
+    if (Count == 0u)
+    {
+        OutPos = 0; OutNorm = float3(0, 0, 1); OutEmissive = 0; OutAreaPdf = 0;
+        return false;
+    }
+    uint Lo = 0u;
+    uint Hi = Count - 1u;
+    [loop]
+    for (uint iter = 0u; iter < 18u && Lo < Hi; ++iter)
+    {
+        uint Mid = (Lo + Hi) >> 1u;
+        FGPUEmissiveTriangle MidTri = EmBuf.Load<FGPUEmissiveTriangle>(Mid * sizeof(FGPUEmissiveTriangle));
+        if (U <= MidTri.CumulativeCDF) Hi = Mid;
+        else Lo = Mid + 1u;
+    }
+    FGPUEmissiveTriangle Tri = EmBuf.Load<FGPUEmissiveTriangle>(Lo * sizeof(FGPUEmissiveTriangle));
+    float S = sqrt(saturate(BaryU.x));
+    float B0 = 1.0 - S;
+    float B1 = BaryU.y * S;
+    float B2 = 1.0 - B0 - B1;
+
+    OutPos = Tri.V0 * B0 + Tri.V1 * B1 + Tri.V2 * B2;
+    float3 EdgeCross = cross(Tri.V1 - Tri.V0, Tri.V2 - Tri.V0);
+    float Len = length(EdgeCross);
+    OutNorm = (Len > 1e-6) ? (EdgeCross / Len) : float3(0.0, 0.0, -1.0);
+    OutEmissive = Tri.Emissive;
+    OutAreaPdf = Tri.Power / max(Tri.TotalPower * Tri.Area, 1e-20);
+    return (OutAreaPdf > 1e-20);
+}
+
+float RPT_Hash21(float2 P)
+{
+    P = frac(P * float2(123.34, 456.21));
+    P += dot(P, P + 45.32);
+    return frac(P.x * P.y);
+}
+
+float RPT_Noise2D(float2 P)
+{
+    float2 I = floor(P);
+    float2 F = frac(P);
+    F = F * F * (3.0 - 2.0 * F);
+    return lerp(lerp(RPT_Hash21(I), RPT_Hash21(I + float2(1, 0)), F.x),
+                lerp(RPT_Hash21(I + float2(0, 1)), RPT_Hash21(I + float2(1, 1)), F.x), F.y);
+}
+
+void RPT_ApplyDecals(
+    in FReSTIRPTUniformGPU U,
+    float3 WorldPos,
+    inout float3 N,
+    inout float3 BaseColor,
+    inout float Metallic,
+    inout float Roughness)
+{
+    if (U.DecalBufIdx == 0xFFFFFFFFu || U.DecalCount == 0u)
+    {
+        return;
+    }
+    ByteAddressBuffer DecalBuf = BindlessBuffers[NonUniformResourceIndex(U.DecalBufIdx)];
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(U.LinearClampSamplerIdx)];
+    for (uint i = 0u; i < U.DecalCount; ++i)
+    {
+        FDecalEntryGPU DE = DecalBuf.Load<FDecalEntryGPU>(i * sizeof(FDecalEntryGPU));
+        float4x4 InvDecal = UnpackMat4(DE.InvWorld);
+        float3 LocalPos = mul(InvDecal, float4(WorldPos, 1.0)).xyz;
+        if (abs(LocalPos.x) > 1.0 || abs(LocalPos.y) > 1.0 || abs(LocalPos.z) > 1.0)
+        {
+            continue;
+        }
+        float ZFade = smoothstep(1.0, 0.70, abs(LocalPos.z));
+        float AngleFade = smoothstep(0.15, 0.55, abs(dot(N, normalize(DE.UpStyle.xyz))));
+        float2 P = LocalPos.xy;
+        float2 DecalUV = P * 0.5 + 0.5;
+        float R = length(P);
+        int Style = int(round(DE.UpStyle.w));
+
+        float Pattern = 0.0;
+        float3 DecalCol = DE.ColOpacity.rgb;
+        float TargetRough = DE.RoughMetal.x;
+        float TargetMetal = DE.RoughMetal.y;
+        uint AlbedoTexIdx = DE.TexBlend[0];
+        uint ORMTexIdx    = DE.TexBlend[2];
+        uint BlendMode    = DE.TexBlend[3];
+
+        if (AlbedoTexIdx != 0xFFFFu)
+        {
+            float4 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].SampleLevel(LinSamp, DecalUV, 0.0);
+            DecalCol *= TexCol.rgb;
+            Pattern = TexCol.a;
+        }
+        else if (Style == 0)
+        {
+            float Ring1 = exp(-pow((R - 0.78) * 18.0, 2.0));
+            float Ring2 = exp(-pow((R - 0.52) * 22.0, 2.0));
+            float Diamond = exp(-pow((abs(P.x) + abs(P.y) - 0.42) * 16.0, 2.0));
+            float Core = exp(-R * R * 26.0) * 0.9;
+            Pattern = saturate(Ring1 + Ring2 * 0.85 + Diamond * 0.9 + Core) * smoothstep(1.0, 0.88, R);
+        }
+        else if (Style == 1)
+        {
+            float NVal = RPT_Noise2D(P * 4.5 + 3.1) * 0.35 + RPT_Noise2D(P * 9.0) * 0.15;
+            Pattern = smoothstep(0.95, 0.25, R + (NVal - 0.25) * 0.6);
+            DecalCol = lerp(DecalCol * 0.18, DecalCol * 0.65, smoothstep(0.2, 0.75, R));
+            TargetRough = 0.92;
+            TargetMetal = 0.0;
+        }
+        else if (Style == 2)
+        {
+            float2 Grid = abs(frac(P * 4.0) - 0.5);
+            float Lines = 1.0 - smoothstep(0.02, 0.06, min(Grid.x, Grid.y));
+            float Border = smoothstep(0.88, 0.95, max(abs(P.x), abs(P.y)));
+            Pattern = saturate(Lines * 0.75 + Border);
+        }
+        else
+        {
+            float NVal = RPT_Noise2D(P * 3.0 + 7.4) * 0.65 + RPT_Noise2D(P * 7.2) * 0.35;
+            Pattern = smoothstep(0.92, 0.45, R + (NVal - 0.5) * 0.55);
+            DecalCol = BaseColor * lerp(1.0, 0.48, Pattern);
+            TargetMetal = 0.05;
+        }
+        if (ORMTexIdx != 0xFFFFu)
+        {
+            float4 ORM = BindlessTextures[NonUniformResourceIndex(ORMTexIdx)].SampleLevel(LinSamp, DecalUV, 0.0);
+            TargetRough = clamp(TargetRough * ORM.g, 0.04, 1.0);
+            TargetMetal = clamp(TargetMetal * ORM.b, 0.0, 1.0);
+        }
+        float Alpha = saturate(Pattern * DE.ColOpacity.w * ZFade * AngleFade);
+        if (Alpha > 0.005)
+        {
+            if (BlendMode == 1u)
+            {
+                BaseColor += DecalCol * Alpha;
+            }
+            else if (BlendMode == 2u)
+            {
+                BaseColor *= lerp(float3(1.0, 1.0, 1.0), DecalCol, Alpha);
+            }
+            else
+            {
+                BaseColor = lerp(BaseColor, DecalCol, Alpha);
+                Roughness = lerp(Roughness, TargetRough, Alpha);
+                Metallic  = lerp(Metallic, TargetMetal, Alpha);
+            }
+        }
+    }
+}
+
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+bool RPT_TraceShadow(
+    in FReSTIRPTUniformGPU U,
+    ByteAddressBuffer InfoBuf,
+    ByteAddressBuffer RTIdxBuf,
+    ByteAddressBuffer VtxBuf,
+    ByteAddressBuffer TriMatBuf,
+    ByteAddressBuffer MatBuf,
+    SamplerState RepSamp,
+    float3 Origin,
+    float3 Dir,
+    float Dist,
+    float RayBias)
+{
+    float TMin = max(0.05, RayBias * 0.25);
+    float TMax = (Dist >= 1e5) ? 1e6 : max(Dist - max(0.25, RayBias * 0.75), TMin + 0.05);
+    if (TMax <= TMin) return true;
+
+    RayDesc Desc;
+    Desc.Origin    = Origin;
+    Desc.Direction = Dir;
+    Desc.TMin      = TMin;
+    Desc.TMax      = TMax;
+
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
+    Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
+    while (Q.Proceed())
+    {
+        if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
+                InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp))
+            {
+                Q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+    return Q.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+bool RPT_CheckReconnectionVisibility(
+    in FReSTIRPTUniformGPU U,
+    float3 StartPos,
+    float3 StartNorm,
+    float3 RcPos,
+    uint RcFlags)
+{
+    ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTInstInfoBufIdx)];
+    ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTIndexBufIdx)];
+    ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneVertexBufIdx)];
+    ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTTriMatBufIdx)];
+    ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneMaterialBufIdx)];
+    SamplerState RepSamp        = BindlessSamplers[NonUniformResourceIndex(U.LinearRepeatSamplerIdx)];
+
+    float RayBias = max(0.25, length(StartPos - U.CameraPos) * 0.0005);
+    float3 Origin = StartPos + StartNorm * RayBias;
+    if ((RcFlags & 2u) != 0u)
+    {
+        return RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, Origin, normalize(RcPos), 1e6, RayBias);
+    }
+    float3 Delta = RcPos - Origin;
+    float Dist = length(Delta);
+    if (Dist <= max(0.5, RayBias * 1.5)) return true;
+    return RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, Origin, Delta / Dist, Dist, RayBias);
+}
+#endif
+
+// Unbiased target density p_hat at shading surface x_1 toward reconnection vertex x_rc
+// Strictly rejects back-facing secondary vertices (NO abs() on cosine term).
+float RPT_ComputeTargetPdf(
+    in FReSTIRPTPrimarySurfaceGPU Surf,
+    float3 ViewDir,
+    in FReSTIRPTReservoirGPU Res)
+{
+    if ((Surf.Flags & 1u) == 0u || (Res.Flags & 1u) == 0u)
+    {
+        return 0.0;
+    }
+    float3 Dir;
+    if ((Res.Flags & 2u) != 0u)
+    {
+        Dir = normalize(Res.RcPos);
+    }
+    else
+    {
+        float3 ToRc = Res.RcPos - Surf.WorldPos;
+        float DistSq = dot(ToRc, ToRc);
+        if (DistSq < 1e-2) return 0.0;
+        Dir = ToRc * rsqrt(DistSq);
+        if (dot(Res.RcNormal, -Dir) <= 0.0) return 0.0;
+    }
+
+    float SpecPdf, DiffPdf;
+    float3 BSDF = RPT_EvalPBR_BSDF_Cos(Surf.Normal, ViewDir, Dir, Surf.BaseColor, Surf.Metallic, Surf.Roughness, SpecPdf, DiffPdf);
+    return RPT_Luminance(BSDF * Res.RcRadiance);
+}
+
+// Reconnection shift Jacobian |d(omega_src) / d(omega_dst)| for vertex x_rc
+// Guards < 4 cm singularities and strictly enforces front-side visibility (NO abs()).
+float RPT_ComputeReconnectionJacobian(
+    float3 RcPos,
+    float3 RcNormal,
+    uint RcFlags,
+    float3 SrcPos,
+    float3 DstPos)
+{
+    if ((RcFlags & 2u) != 0u)
+    {
+        return 1.0;
+    }
+    float3 SrcVec = SrcPos - RcPos;
+    float3 DstVec = DstPos - RcPos;
+    float SrcDistSq = dot(SrcVec, SrcVec);
+    float DstDistSq = dot(DstVec, DstVec);
+    if (SrcDistSq < 16.0 || DstDistSq < 16.0)
+    {
+        return 0.0;
+    }
+    float3 SrcDir = SrcVec * rsqrt(SrcDistSq);
+    float3 DstDir = DstVec * rsqrt(DstDistSq);
+    float RawSrc = dot(RcNormal, SrcDir);
+    float RawDst = dot(RcNormal, DstDir);
+    if (RawSrc <= 0.0 || RawDst <= 0.0)
+    {
+        return 0.0;
+    }
+    float CosSrc = max(RawSrc, 0.05);
+    float CosDst = max(RawDst, 0.05);
+    return (CosDst / CosSrc) * (SrcDistSq / DstDistSq);
+}
+
+#endif

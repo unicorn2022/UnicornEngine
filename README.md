@@ -81,7 +81,7 @@ scripts\StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi 
 | `--taa <on\|off\|dlss>` | 覆盖时域抗锯齿/超分实现 |
 | `--dlss-quality <dlaa\|quality\|balanced\|performance\|ultraperformance>` | 设置 DLSS/DLRR 质量档位 |
 | `--pipeline <raster\|pathtrace>` | 切换顶层渲染管线（光栅化管线 / 独立纯光追 Ground Truth 管线） |
-| `--pt-core <unbiased\|direct>` | 选择纯光追核心算法（无偏路径追踪 / 仅直接光照） |
+| `--pt-core <unbiased\|restirpt\|direct>` | 选择纯光追核心算法（无偏路径追踪 / ReSTIR PT 时空路径重采样 / 仅直接光照） |
 | `--pt-accum <progressive\|off>` | 开关纯光追 FP32 渐进式累积 |
 | `--pt-spp <1..16>` / `--pt-bounces <1..16>` | 设置纯光追每帧采样数与最大弹射次数 |
 | `--pt-accum-frames <N>` | 设置纯光追目标累积帧数 |

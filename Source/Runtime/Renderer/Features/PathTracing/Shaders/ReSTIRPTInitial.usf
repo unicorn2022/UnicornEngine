@@ -1,0 +1,696 @@
+// ============================================================================
+// ReSTIR PT Pass 1: Primary Ray Trace + Direct NEE + Initial Multi-Bounce Path
+// Produces full-res primary surface snapshot and reconnection reservoir (x_rc).
+// ============================================================================
+#include "/Features/PathTracing/ReSTIRPTCommon.ush"
+
+struct FReSTIRPTInitialPC
+{
+    uint UniformBufIdx;
+    uint OutSurfBufIdx;
+    uint OutResBufIdx;
+    uint OutDepthUavIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FReSTIRPTInitialPC> PC;
+
+bool RPT_TraceAndLoadHit(
+    in FReSTIRPTUniformGPU U,
+    ByteAddressBuffer InfoBuf,
+    ByteAddressBuffer RTIdxBuf,
+    ByteAddressBuffer VtxBuf,
+    ByteAddressBuffer InstBuf,
+    ByteAddressBuffer TriMatBuf,
+    ByteAddressBuffer MatBuf,
+    SamplerState RepSamp,
+    float3 RayOrigin,
+    float3 RayDir,
+    inout float ConeWidth,
+    inout float ConeSpreadAngle,
+    out float OutHitT,
+    out float3 OutHitPos,
+    out float3 OutHitN,
+    out float3 OutBaseColor,
+    out float OutMetallic,
+    out float OutRoughness,
+    out float3 OutEmissive,
+    out uint OutGlobalTriIdx)
+{
+    OutHitT = 0.0;
+    OutHitPos = float3(0.0, 0.0, 0.0);
+    OutHitN = -RayDir;
+    OutBaseColor = float3(0.75, 0.75, 0.75);
+    OutMetallic = 0.0;
+    OutRoughness = 0.5;
+    OutEmissive = float3(0.0, 0.0, 0.0);
+    OutGlobalTriIdx = 0xFFFFFFFFu;
+
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+    RayDesc Desc;
+    Desc.Origin    = RayOrigin;
+    Desc.Direction = RayDir;
+    Desc.TMin      = 0.05;
+    Desc.TMax      = 1e7;
+
+    RayQuery<RAY_FLAG_NONE> Q;
+    Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_NONE, 0xFFu, Desc);
+    while (Q.Proceed())
+    {
+        if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
+                InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp))
+            {
+                Q.CommitNonOpaqueTriangleHit();
+            }
+        }
+    }
+
+    if (Q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
+    {
+        return false;
+    }
+
+    OutHitT = Q.CommittedRayT();
+    OutHitPos = RayOrigin + RayDir * OutHitT;
+    uint InstIdx = Q.CommittedInstanceID();
+    uint PrimIdx = Q.CommittedPrimitiveIndex();
+    float2 Bary  = Q.CommittedTriangleBarycentrics();
+    float TriArea = 0.0;
+
+    if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
+    {
+        LoadSkinnedRTHitFull(InstIdx, PrimIdx, Bary, RayDir, U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp, OutHitN, OutBaseColor, OutMetallic, OutRoughness, OutEmissive, TriArea);
+    }
+    else
+    {
+        float W0 = 1.0 - Bary.x - Bary.y;
+        FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
+        OutGlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
+
+        FTriangleIndicesGPU Tri = RTIdxBuf.Load<FTriangleIndicesGPU>(OutGlobalTriIdx * sizeof(FTriangleIndicesGPU));
+        FStaticMeshVertexGPU V0 = VtxBuf.Load<FStaticMeshVertexGPU>((Info.BaseVertex + Tri.I0) * sizeof(FStaticMeshVertexGPU));
+        FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>((Info.BaseVertex + Tri.I1) * sizeof(FStaticMeshVertexGPU));
+        FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>((Info.BaseVertex + Tri.I2) * sizeof(FStaticMeshVertexGPU));
+
+        float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
+        float2 HitUV  = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
+
+        FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * sizeof(FGPUSceneInstance));
+        float4x4 WMat = UnpackMat4FromArray(Inst.WorldMatrix);
+        float3 WV0 = mul(WMat, float4(V0.Position, 1.0)).xyz;
+        float3 WV1 = mul(WMat, float4(V1.Position, 1.0)).xyz;
+        float3 WV2 = mul(WMat, float4(V2.Position, 1.0)).xyz;
+        TriArea = 0.5 * length(cross(WV1 - WV0, WV2 - WV0));
+        float TriUVArea = 0.5 * abs((V1.UV.x - V0.UV.x) * (V2.UV.y - V0.UV.y) - (V2.UV.x - V0.UV.x) * (V1.UV.y - V0.UV.y));
+        ConeWidth += ConeSpreadAngle * OutHitT;
+
+        OutHitN = TransformLocalNormalToWorld(LocalN, WMat);
+        if (dot(OutHitN, RayDir) > 0.0) OutHitN = -OutHitN;
+        float HitNdotV = max(abs(dot(OutHitN, RayDir)), 0.1);
+        float ConeLambda = 0.5 * log2(max(TriUVArea, 1e-10) / max(TriArea, 1e-6)) + log2(max(ConeWidth / HitNdotV, 1e-4));
+
+        uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(OutGlobalTriIdx * sizeof(FUIntElemGPU)).Value;
+        FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
+
+        OutBaseColor = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
+        OutMetallic  = Mat.Metallic;
+        OutRoughness = clamp(Mat.Roughness, 0.05, 1.0);
+        uint AlbIdx = Mat.PackTexIndices & 0xFFFFu;
+        uint MRIdx  = Mat.PackTexIndices >> 16u;
+        if (AlbIdx != 0xFFFFu)
+        {
+            uint TW = 1u, TH = 1u;
+            BindlessTextures[NonUniformResourceIndex(AlbIdx)].GetDimensions(TW, TH);
+            float AlbMip = clamp(ConeLambda + 0.5 * log2(float(max(TW * TH, 1u))), 0.0, 10.0);
+            OutBaseColor *= BindlessTextures[NonUniformResourceIndex(AlbIdx)].SampleLevel(RepSamp, HitUV, AlbMip).rgb;
+        }
+        if (MRIdx != 0xFFFFu)
+        {
+            uint TW = 1u, TH = 1u;
+            BindlessTextures[NonUniformResourceIndex(MRIdx)].GetDimensions(TW, TH);
+            float MRMip = clamp(ConeLambda + 0.5 * log2(float(max(TW * TH, 1u))), 0.0, 10.0);
+            float4 MR = BindlessTextures[NonUniformResourceIndex(MRIdx)].SampleLevel(RepSamp, HitUV, MRMip);
+            OutRoughness = clamp(OutRoughness * MR.g, 0.05, 1.0);
+            OutMetallic  = clamp(OutMetallic  * MR.b, 0.0,  1.0);
+        }
+        OutEmissive = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
+        uint EmIdx = Mat.EmissiveTexIdx & 0xFFFFu;
+        if (EmIdx != 0xFFFFu)
+        {
+            uint TW = 1u, TH = 1u;
+            BindlessTextures[NonUniformResourceIndex(EmIdx)].GetDimensions(TW, TH);
+            float EmMip = clamp(ConeLambda + 0.5 * log2(float(max(TW * TH, 1u))), 0.0, 10.0);
+            OutEmissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, HitUV, EmMip).rgb;
+        }
+        uint NormIdx = Mat.EmissiveTexIdx >> 16u;
+        if (NormIdx != 0xFFFFu)
+        {
+            uint TW = 1u, TH = 1u;
+            BindlessTextures[NonUniformResourceIndex(NormIdx)].GetDimensions(TW, TH);
+            float NMip = clamp(ConeLambda + 0.5 * log2(float(max(TW * TH, 1u))), 0.0, 10.0);
+            float3 NMap = BindlessTextures[NonUniformResourceIndex(NormIdx)].SampleLevel(RepSamp, HitUV, NMip).rgb * 2.0 - 1.0;
+            NMap.xy *= Mat.NormalScale;
+            float3 E1 = WV1 - WV0;
+            float3 E2 = WV2 - WV0;
+            float2 D1 = V1.UV - V0.UV;
+            float2 D2 = V2.UV - V0.UV;
+            float Det = D1.x * D2.y - D2.x * D1.y;
+            if (abs(Det) > 1e-8)
+            {
+                float3 T = normalize((E1 * D2.y - E2 * D1.y) / Det);
+                T = normalize(T - OutHitN * dot(OutHitN, T));
+                float3 B = cross(OutHitN, T);
+                OutHitN = normalize(T * NMap.x + B * NMap.y + OutHitN * NMap.z);
+            }
+        }
+        ConeSpreadAngle += OutRoughness * 0.25;
+    }
+    return true;
+#else
+    return false;
+#endif
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FReSTIRPTUniformGPU U = ViewBuf.Load<FReSTIRPTUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    uint PixelIdx = DTid.y * U.ViewportW + DTid.x;
+    RWByteAddressBuffer OutSurfBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.OutSurfBufIdx)];
+    RWByteAddressBuffer OutResBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.OutResBufIdx)];
+    RWTexture2D<float4> OutDepth   = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthUavIdx)];
+
+    FReSTIRPTPrimarySurfaceGPU Surf;
+    Surf.WorldPos = float3(0.0, 0.0, 0.0);
+    Surf.LinearDepth = 0.0;
+    Surf.Normal = float3(0.0, 0.0, 1.0);
+    Surf.Roughness = 1.0;
+    Surf.BaseColor = float3(0.0, 0.0, 0.0);
+    Surf.Metallic = 0.0;
+    Surf.DirectRad = float3(0.0, 0.0, 0.0);
+    Surf.Flags = 0u;
+
+    FReSTIRPTReservoirGPU Res;
+    Res.RcPos = float3(0.0, 0.0, 0.0);
+    Res.WeightSum = 0.0;
+    Res.RcNormal = float3(0.0, 0.0, 1.0);
+    Res.M = 0u;
+    Res.RcRadiance = float3(0.0, 0.0, 0.0);
+    Res.W = 0.0;
+    Res.VisiblePos = float3(0.0, 0.0, 0.0);
+    Res.Flags = 0u;
+
+#if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
+    if (U.GPUSceneInstanceBufIdx == 0xFFFFFFFFu || U.GPUSceneVertexBufIdx == 0xFFFFFFFFu ||
+        U.GPUSceneRTIndexBufIdx == 0xFFFFFFFFu || U.GPUSceneRTTriMatBufIdx == 0xFFFFFFFFu ||
+        U.GPUSceneMaterialBufIdx == 0xFFFFFFFFu || U.GPUSceneRTInstInfoBufIdx == 0xFFFFFFFFu)
+    {
+        OutSurfBuf.Store<FReSTIRPTPrimarySurfaceGPU>(PixelIdx * sizeof(FReSTIRPTPrimarySurfaceGPU), Surf);
+        OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Res);
+        OutDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTInstInfoBufIdx)];
+    ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTIndexBufIdx)];
+    ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneVertexBufIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneInstanceBufIdx)];
+    ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTTriMatBufIdx)];
+    ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneMaterialBufIdx)];
+    SamplerState RepSamp        = BindlessSamplers[NonUniformResourceIndex(U.LinearRepeatSamplerIdx)];
+
+    float4x4 InvVP   = UnpackMat4(U.InvViewProj);
+    float4x4 VPUnjit = UnpackMat4(U.ViewProjUnjit);
+    float3 SunDir    = normalize(U.DirLightDir);
+    bool bEnableSky  = (U.ModeFlags & 4u) != 0u;
+    bool bEmissiveNEE = ((U.ModeFlags & 2u) != 0u) && (U.EmissiveTriBufIdx != 0xFFFFFFFFu) && (U.EmissiveTriCount > 0u);
+    bool bHasEmLookup = bEmissiveNEE && (U.EmissiveTriLookupBufIdx != 0xFFFFFFFFu);
+    uint RisM        = clamp(U.ModeFlags >> 16u, 1u, 64u);
+    uint MaxBounces  = clamp(U.MaxBounces, 1u, 16u);
+    uint SPP         = clamp(U.SamplesPerPixel, 1u, 8u);
+
+    uint Rng = RPT_Hash(DTid.x * 1973u + DTid.y * 9277u + U.FrameIndex * 26699u + 131u);
+
+    // Unjittered pixel center primary ray for exact temporal surface matching
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(U.ViewportW), float(U.ViewportH));
+    float3 NearPt = ReconstructWorldPos(UV, 1.0, InvVP);
+    float3 FarPt  = ReconstructWorldPos(UV, 0.01, InvVP);
+    float3 PrimaryDir = normalize(FarPt - NearPt);
+    float ConeWidth = 0.0;
+    float ConeSpreadAngle = 0.002;
+
+    float HitT;
+    float3 HitPos, HitN, BaseColor, Emissive;
+    float Metallic, Roughness;
+    uint GlobalTriIdx;
+    bool bHit = RPT_TraceAndLoadHit(
+        U, InfoBuf, RTIdxBuf, VtxBuf, InstBuf, TriMatBuf, MatBuf, RepSamp,
+        U.CameraPos, PrimaryDir, ConeWidth, ConeSpreadAngle,
+        HitT, HitPos, HitN, BaseColor, Metallic, Roughness, Emissive, GlobalTriIdx);
+
+    if (!bHit)
+    {
+        if (bEnableSky)
+        {
+            Surf.DirectRad = RPT_EvalSky(PrimaryDir, SunDir, U.DirLightColor, U.DirLightIntensity, true);
+        }
+        OutSurfBuf.Store<FReSTIRPTPrimarySurfaceGPU>(PixelIdx * sizeof(FReSTIRPTPrimarySurfaceGPU), Surf);
+        OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Res);
+        OutDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    float4 HitClip = mul(VPUnjit, float4(HitPos, 1.0));
+    float PrimaryDepth = saturate(HitClip.z / max(HitClip.w, 1e-5));
+    OutDepth[DTid.xy] = float4(PrimaryDepth, 0.0, 0.0, 1.0);
+    RPT_ApplyDecals(U, HitPos, HitN, BaseColor, Metallic, Roughness);
+
+    float3 V = -PrimaryDir;
+    float RayBias = max(0.25, HitT * 0.0005);
+
+    // Deterministic primary surface direct illumination (emission + sun + point lights)
+    float3 DirectRad = Emissive;
+    if (U.DirLightIntensity > 1e-4 && dot(HitN, SunDir) > 1e-4)
+    {
+        if (RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
+            HitPos + HitN * RayBias, SunDir, 1e6, RayBias))
+        {
+            float DummyS, DummyD;
+            float3 BSDF = RPT_EvalPBR_BSDF_Cos(HitN, V, SunDir, BaseColor, Metallic, Roughness, DummyS, DummyD);
+            DirectRad += BSDF * (U.DirLightColor * U.DirLightIntensity);
+        }
+    }
+    if (U.PointLightBufIdx != 0xFFFFFFFFu && U.PointLightCount > 0u)
+    {
+        ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(U.PointLightBufIdx)];
+        uint Capped = min(U.PointLightCount, 64u);
+        for (uint l = 0u; l < Capped; ++l)
+        {
+            FDDGIPointLightGPU L = LightBuf.Load<FDDGIPointLightGPU>(l * sizeof(FDDGIPointLightGPU));
+            float3 ToL = L.Position - HitPos;
+            float D = length(ToL);
+            if (D > 1e-2 && D < L.Radius)
+            {
+                float3 LDir = ToL / D;
+                if (dot(HitN, LDir) > 1e-4 &&
+                    RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
+                        HitPos + HitN * RayBias, LDir, D, RayBias))
+                {
+                    float NormD = D / max(L.Radius, 1.0);
+                    float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
+                    Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.25, 0.1);
+                    float DummyS, DummyD;
+                    float3 BSDF = RPT_EvalPBR_BSDF_Cos(HitN, V, LDir, BaseColor, Metallic, Roughness, DummyS, DummyD);
+                    DirectRad += BSDF * (L.Color * L.Intensity * Atten);
+                }
+            }
+        }
+    }
+
+    Surf.WorldPos    = HitPos;
+    Surf.LinearDepth = max(U.NearZ / max(PrimaryDepth, 1e-6), 1e-4);
+    Surf.Normal      = HitN;
+    Surf.Roughness   = Roughness;
+    Surf.BaseColor   = BaseColor;
+    Surf.Metallic    = Metallic;
+    Surf.DirectRad   = all(isfinite(DirectRad)) ? DirectRad : float3(0.0, 0.0, 0.0);
+    Surf.Flags       = 1u;
+
+    // Initial reservoir candidate generation (Emissive NEE + Multi-bounce BSDF reconnection suffix)
+    float WeightSum = 0.0;
+    float SelPHat   = 0.0;
+    float SpecProb1 = clamp(0.5 * Metallic + 0.25 * (1.0 - Roughness), 0.1, 0.9);
+    float Alpha1    = Roughness * Roughness;
+
+    for (uint s = 0u; s < SPP; ++s)
+    {
+        // Candidate A: Explicit Emissive Triangle NEE at x_1 (Talbot RIS + Balance Heuristic MIS)
+        if (bEmissiveNEE)
+        {
+            ByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(U.EmissiveTriBufIdx)];
+            float NEESum = 0.0;
+            float SelP = 0.0, SelAreaPdf = 0.0, SelDist = 0.0, SelDistSq = 0.0, SelCosL = 0.0;
+            float3 SelPos = 0, SelNorm = float3(0, 0, 1), SelLDir = float3(0, 0, 1), SelEm = 0, SelBSDF = 0;
+            float SelSpecPdf = 0.0, SelDiffPdf = 0.0;
+
+            [loop]
+            for (uint m = 0u; m < RisM; ++m)
+            {
+                float3 CPos, CNorm, CEm;
+                float CAreaPdf;
+                if (RPT_SampleEmissiveTriangle(EmBuf, U.EmissiveTriCount, RPT_Rand(Rng), float2(RPT_Rand(Rng), RPT_Rand(Rng)), CPos, CNorm, CEm, CAreaPdf))
+                {
+                    float3 ToL = CPos - HitPos;
+                    float DistSq = dot(ToL, ToL);
+                    if (DistSq > 1e-2)
+                    {
+                        float Dist = sqrt(DistSq);
+                        float3 LDir = ToL / Dist;
+                        float NdotL = dot(HitN, LDir);
+                        float CosL = abs(dot(CNorm, -LDir));
+                        if (NdotL > 1e-4 && CosL > 1e-4)
+                        {
+                            float SPdf, DPdf;
+                            float3 CandBSDF = RPT_EvalPBR_BSDF_Cos(HitN, V, LDir, BaseColor, Metallic, Roughness, SPdf, DPdf);
+                            float Geom = CosL / max(DistSq, 1.0);
+                            float Phat = RPT_Luminance(CandBSDF * CEm) * Geom;
+                            float Wc = Phat / max(CAreaPdf, 1e-20);
+                            if (Wc > 0.0)
+                            {
+                                NEESum += Wc;
+                                if (RPT_Rand(Rng) * NEESum < Wc)
+                                {
+                                    SelP = Phat; SelAreaPdf = CAreaPdf; SelDist = Dist; SelDistSq = DistSq; SelCosL = CosL;
+                                    SelPos = CPos;
+                                    SelNorm = (dot(CNorm, -LDir) >= 0.0) ? CNorm : -CNorm;
+                                    SelLDir = LDir; SelEm = CEm; SelBSDF = CandBSDF;
+                                    SelSpecPdf = SPdf; SelDiffPdf = DPdf;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (NEESum > 0.0 && SelP > 1e-20)
+            {
+                float3 SOrigin = HitPos + HitN * RayBias;
+                float3 STarget = SelPos + SelNorm * max(0.05, RayBias * 0.25);
+                float3 SDelta  = STarget - SOrigin;
+                float SDist    = length(SDelta);
+                float3 SDir    = (SDist > 1e-4) ? (SDelta / SDist) : SelLDir;
+                if (RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, SOrigin, SDir, SDist, RayBias))
+                {
+                    float InvAreaPdf = NEESum / (float(RisM) * SelP);
+                    float LightPdfBase = SelAreaPdf * max(SelDistSq, 1e-2) / max(SelCosL, 0.05);
+                    float BsdfPdf = SpecProb1 * SelSpecPdf + (1.0 - SpecProb1) * SelDiffPdf;
+                    float MisW = LightPdfBase / max(LightPdfBase + BsdfPdf, 1e-6);
+
+                    float3 CandRcRad = SelEm * MisW;
+                    float Wcand = (SelCosL / max(SelDistSq, 1.0)) * InvAreaPdf;
+                    float CandPHat = RPT_Luminance(SelBSDF * CandRcRad);
+                    float w = CandPHat * Wcand;
+                    if (w > 0.0 && isfinite(w))
+                    {
+                        WeightSum += w;
+                        if (RPT_Rand(Rng) * WeightSum <= w)
+                        {
+                            Res.RcPos      = SelPos;
+                            Res.RcNormal   = SelNorm;
+                            Res.RcRadiance = CandRcRad;
+                            Res.VisiblePos = HitPos;
+                            Res.Flags      = 1u;
+                            SelPHat        = CandPHat;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Candidate B: Multi-bounce BSDF path starting at x_1 -> x_rc (= x_2) -> ... -> x_k
+        if (MaxBounces >= 2u || bEnableSky)
+        {
+            float3 Dir1;
+            if (RPT_Rand(Rng) < SpecProb1)
+            {
+                float3 H1 = RPT_SampleGGXHalfVector(float2(RPT_Rand(Rng), RPT_Rand(Rng)), HitN, Alpha1);
+                Dir1 = reflect(-V, H1);
+            }
+            else
+            {
+                Dir1 = RPT_CosineSampleHemisphere(float2(RPT_Rand(Rng), RPT_Rand(Rng)), HitN);
+            }
+
+            if (dot(HitN, Dir1) > 1e-4)
+            {
+                float SPdf1, DPdf1;
+                float3 BSDF1 = RPT_EvalPBR_BSDF_Cos(HitN, V, Dir1, BaseColor, Metallic, Roughness, SPdf1, DPdf1);
+                float JointPdf1 = SpecProb1 * SPdf1 + (1.0 - SpecProb1) * DPdf1;
+                if (JointPdf1 > 1e-6)
+                {
+                    float CWidth = ConeWidth;
+                    float CSpread = ConeSpreadAngle;
+                    float RcT;
+                    float3 RcPos, RcN, RcAlbedo, RcEm;
+                    float RcMetal, RcRough;
+                    uint RcGlobalTri;
+                    bool bRcHit = RPT_TraceAndLoadHit(
+                        U, InfoBuf, RTIdxBuf, VtxBuf, InstBuf, TriMatBuf, MatBuf, RepSamp,
+                        HitPos + HitN * RayBias, Dir1, CWidth, CSpread,
+                        RcT, RcPos, RcN, RcAlbedo, RcMetal, RcRough, RcEm, RcGlobalTri);
+
+                    if (!bRcHit)
+                    {
+                        if (bEnableSky)
+                        {
+                            float3 SkyRad = RPT_EvalSky(Dir1, SunDir, U.DirLightColor, U.DirLightIntensity, false);
+                            float CandPHat = RPT_Luminance(BSDF1 * SkyRad);
+                            float w = CandPHat / JointPdf1;
+                            if (w > 0.0 && isfinite(w))
+                            {
+                                WeightSum += w;
+                                if (RPT_Rand(Rng) * WeightSum <= w)
+                                {
+                                    Res.RcPos      = Dir1;
+                                    Res.RcNormal   = -Dir1;
+                                    Res.RcRadiance = SkyRad;
+                                    Res.VisiblePos = HitPos;
+                                    Res.Flags      = 1u | 2u; // bValid | bIsSky
+                                    SelPHat        = CandPHat;
+                                }
+                            }
+                        }
+                    }
+                    else if (MaxBounces >= 2u)
+                    {
+                        // Evaluate full unbiased suffix outgoing radiance L_rc starting from x_2
+                        float3 SuffixRad = float3(0.0, 0.0, 0.0);
+                        float3 SuffixTP  = float3(1.0, 1.0, 1.0);
+                        float3 BPos = RcPos;
+                        float3 BN   = RcN;
+                        float3 BAlb = RcAlbedo;
+                        float  BMet = RcMetal;
+                        float  BRgh = RcRough;
+                        float3 BEm  = RcEm;
+                        uint   BGTri = RcGlobalTri;
+                        float  BT    = RcT;
+                        float3 BDir  = Dir1;
+                        float  PrevPdf = JointPdf1;
+
+                        for (uint bounce = 1u; bounce < MaxBounces; ++bounce)
+                        {
+                            RPT_ApplyDecals(U, BPos, BN, BAlb, BMet, BRgh);
+                            float3 BV = -BDir;
+                            float BBias = max(0.25, BT * 0.0005);
+
+                            if (RPT_Luminance(BEm) > 1e-4)
+                            {
+                                float MisW = 1.0;
+                                if (bHasEmLookup && BGTri != 0xFFFFFFFFu)
+                                {
+                                    ByteAddressBuffer EmLookupBuf = BindlessBuffers[NonUniformResourceIndex(U.EmissiveTriLookupBufIdx)];
+                                    uint EmTriIdx = EmLookupBuf.Load<FUIntElemGPU>(BGTri * sizeof(FUIntElemGPU)).Value;
+                                    if (EmTriIdx != 0xFFFFFFFFu && EmTriIdx < U.EmissiveTriCount)
+                                    {
+                                        ByteAddressBuffer EmBufHit = BindlessBuffers[NonUniformResourceIndex(U.EmissiveTriBufIdx)];
+                                        FGPUEmissiveTriangle ETri = EmBufHit.Load<FGPUEmissiveTriangle>(EmTriIdx * sizeof(FGPUEmissiveTriangle));
+                                        float AreaPdf = ETri.Power / max(ETri.TotalPower * ETri.Area, 1e-20);
+                                        if (AreaPdf > 1e-20)
+                                        {
+                                            float CosL = max(abs(dot(BN, BV)), 0.05);
+                                            float LightPdf = AreaPdf * max(BT * BT, 1e-2) / CosL;
+                                            MisW = PrevPdf / max(PrevPdf + LightPdf, 1e-6);
+                                        }
+                                    }
+                                }
+                                SuffixRad += SuffixTP * BEm * MisW;
+                            }
+
+                            // Sun NEE
+                            if (U.DirLightIntensity > 1e-4 && dot(BN, SunDir) > 1e-4)
+                            {
+                                if (RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
+                                    BPos + BN * BBias, SunDir, 1e6, BBias))
+                                {
+                                    float DS, DD;
+                                    float3 BSDF = RPT_EvalPBR_BSDF_Cos(BN, BV, SunDir, BAlb, BMet, BRgh, DS, DD);
+                                    SuffixRad += SuffixTP * BSDF * (U.DirLightColor * U.DirLightIntensity);
+                                }
+                            }
+
+                            // Point lights NEE
+                            if (U.PointLightBufIdx != 0xFFFFFFFFu && U.PointLightCount > 0u)
+                            {
+                                ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(U.PointLightBufIdx)];
+                                uint Capped = min(U.PointLightCount, 64u);
+                                for (uint l = 0u; l < Capped; ++l)
+                                {
+                                    FDDGIPointLightGPU L = LightBuf.Load<FDDGIPointLightGPU>(l * sizeof(FDDGIPointLightGPU));
+                                    float3 ToL = L.Position - BPos;
+                                    float D = length(ToL);
+                                    if (D > 1e-2 && D < L.Radius)
+                                    {
+                                        float3 LDir = ToL / D;
+                                        if (dot(BN, LDir) > 1e-4 &&
+                                            RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
+                                                BPos + BN * BBias, LDir, D, BBias))
+                                        {
+                                            float NormD = D / max(L.Radius, 1.0);
+                                            float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
+                                            Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.25, 0.1);
+                                            float DS, DD;
+                                            float3 BSDF = RPT_EvalPBR_BSDF_Cos(BN, BV, LDir, BAlb, BMet, BRgh, DS, DD);
+                                            SuffixRad += SuffixTP * BSDF * (L.Color * L.Intensity * Atten);
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Emissive Talbot RIS NEE
+                            if (bEmissiveNEE)
+                            {
+                                ByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(U.EmissiveTriBufIdx)];
+                                float LSum = 0.0, LP = 0.0, LArea = 0.0, LDist = 0.0, LDistSq = 0.0, LCos = 0.0;
+                                float3 LPos = 0, LNorm = float3(0, 0, 1), LDir = float3(0, 0, 1), LEm = 0, LBSDF = 0;
+                                float LSPdf = 0.0, LDPdf = 0.0;
+                                uint LocalM = min(RisM, 8u);
+                                for (uint m = 0u; m < LocalM; ++m)
+                                {
+                                    float3 CPos, CNorm, CEm;
+                                    float CArea;
+                                    if (RPT_SampleEmissiveTriangle(EmBuf, U.EmissiveTriCount, RPT_Rand(Rng), float2(RPT_Rand(Rng), RPT_Rand(Rng)), CPos, CNorm, CEm, CArea))
+                                    {
+                                        float3 ToL = CPos - BPos;
+                                        float DistSq = dot(ToL, ToL);
+                                        if (DistSq > 1e-2)
+                                        {
+                                            float Dist = sqrt(DistSq);
+                                            float3 Dir = ToL / Dist;
+                                            float CosL = abs(dot(CNorm, -Dir));
+                                            if (dot(BN, Dir) > 1e-4 && CosL > 1e-4)
+                                            {
+                                                float SP, DP;
+                                                float3 CandB = RPT_EvalPBR_BSDF_Cos(BN, BV, Dir, BAlb, BMet, BRgh, SP, DP);
+                                                float Phat = RPT_Luminance(CandB * CEm) * (CosL / max(DistSq, 1.0));
+                                                float Wc = Phat / max(CArea, 1e-20);
+                                                if (Wc > 0.0)
+                                                {
+                                                    LSum += Wc;
+                                                    if (RPT_Rand(Rng) * LSum < Wc)
+                                                    {
+                                                        LP = Phat; LArea = CArea; LDist = Dist; LDistSq = DistSq; LCos = CosL;
+                                                        LPos = CPos; LNorm = (dot(CNorm, -Dir) >= 0.0) ? CNorm : -CNorm;
+                                                        LDir = Dir; LEm = CEm; LBSDF = CandB; LSPdf = SP; LDPdf = DP;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if (LSum > 0.0 && LP > 1e-20)
+                                {
+                                    float3 SOrg = BPos + BN * BBias;
+                                    float3 STgt = LPos + LNorm * max(0.05, BBias * 0.25);
+                                    float3 SDlt = STgt - SOrg;
+                                    float SD = length(SDlt);
+                                    if (RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
+                                        SOrg, (SD > 1e-4) ? (SDlt / SD) : LDir, SD, BBias))
+                                    {
+                                        float InvA = LSum / (float(LocalM) * LP);
+                                        float LPdf = LArea * max(LDistSq, 1e-2) / max(LCos, 0.05);
+                                        float SProb = clamp(0.5 * BMet + 0.25 * (1.0 - BRgh), 0.1, 0.9);
+                                        float BPdf = SProb * LSPdf + (1.0 - SProb) * LDPdf;
+                                        float MisW = LPdf / max(LPdf + BPdf, 1e-6);
+                                        SuffixRad += SuffixTP * LBSDF * LEm * (LCos / max(LDistSq, 1.0)) * InvA * MisW;
+                                    }
+                                }
+                            }
+
+                            if (bounce + 1u >= MaxBounces) break;
+
+                            float SProb = clamp(0.5 * BMet + 0.25 * (1.0 - BRgh), 0.1, 0.9);
+                            float3 NextDir = (RPT_Rand(Rng) < SProb)
+                                ? reflect(-BV, RPT_SampleGGXHalfVector(float2(RPT_Rand(Rng), RPT_Rand(Rng)), BN, BRgh * BRgh))
+                                : RPT_CosineSampleHemisphere(float2(RPT_Rand(Rng), RPT_Rand(Rng)), BN);
+                            if (dot(BN, NextDir) <= 1e-4) break;
+
+                            float SP, DP;
+                            float3 BSDF = RPT_EvalPBR_BSDF_Cos(BN, BV, NextDir, BAlb, BMet, BRgh, SP, DP);
+                            float JPdf = SProb * SP + (1.0 - SProb) * DP;
+                            if (JPdf <= 1e-6) break;
+                            SuffixTP *= (BSDF / JPdf);
+                            PrevPdf = JPdf;
+
+                            if (bounce >= U.RRStartBounce)
+                            {
+                                float Survive = clamp(max(SuffixTP.x, max(SuffixTP.y, SuffixTP.z)), 0.05, 0.95);
+                                if (RPT_Rand(Rng) > Survive) break;
+                                SuffixTP /= Survive;
+                            }
+
+                            float3 NextPos, NextN, NextAlb, NextEm;
+                            float NextT, NextMet, NextRgh;
+                            uint NextGTri;
+                            bool bNextHit = RPT_TraceAndLoadHit(
+                                U, InfoBuf, RTIdxBuf, VtxBuf, InstBuf, TriMatBuf, MatBuf, RepSamp,
+                                BPos + BN * BBias, NextDir, CWidth, CSpread,
+                                NextT, NextPos, NextN, NextAlb, NextMet, NextRgh, NextEm, NextGTri);
+                            if (!bNextHit)
+                            {
+                                if (bEnableSky)
+                                {
+                                    SuffixRad += SuffixTP * RPT_EvalSky(NextDir, SunDir, U.DirLightColor, U.DirLightIntensity, false);
+                                }
+                                break;
+                            }
+                            BPos = NextPos; BN = NextN; BAlb = NextAlb; BMet = NextMet; BRgh = NextRgh; BEm = NextEm;
+                            BGTri = NextGTri; BT = NextT; BDir = NextDir;
+                        }
+
+                        if (all(isfinite(SuffixRad)))
+                        {
+                            float CandPHat = RPT_Luminance(BSDF1 * SuffixRad);
+                            float w = CandPHat / JointPdf1;
+                            if (w > 0.0 && isfinite(w))
+                            {
+                                WeightSum += w;
+                                if (RPT_Rand(Rng) * WeightSum <= w)
+                                {
+                                    Res.RcPos      = RcPos;
+                                    Res.RcNormal   = RcN;
+                                    Res.RcRadiance = SuffixRad;
+                                    Res.VisiblePos = HitPos;
+                                    Res.Flags      = 1u | ((Roughness < 0.08) ? 4u : 0u);
+                                    SelPHat        = CandPHat;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Res.M = SPP;
+    Res.WeightSum = WeightSum;
+    Res.W = ((Res.Flags & 1u) != 0u && SelPHat > 1e-6) ? (WeightSum / (float(SPP) * SelPHat)) : 0.0;
+    if (!isfinite(Res.W)) Res.W = 0.0;
+
+    OutSurfBuf.Store<FReSTIRPTPrimarySurfaceGPU>(PixelIdx * sizeof(FReSTIRPTPrimarySurfaceGPU), Surf);
+    OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Res);
+#else
+    OutSurfBuf.Store<FReSTIRPTPrimarySurfaceGPU>(PixelIdx * sizeof(FReSTIRPTPrimarySurfaceGPU), Surf);
+    OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Res);
+    OutDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+#endif
+}

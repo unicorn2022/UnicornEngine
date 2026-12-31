@@ -60,6 +60,71 @@ private:
     FRenderPassDesc Desc;
 };
 
+class FReSTIRPTPass final : public FRenderPass
+{
+public:
+    static constexpr uint32 MaxPTPointLights = 64;
+
+    FReSTIRPTPass();
+
+    const FRenderPassDesc& GetDesc() const override { return Desc; }
+    FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const override;
+    void ResetHistoryResources() override;
+
+    bool Initialize(class FDynamicRHI& RHI);
+    void Shutdown();
+
+    bool IsHardwareRayQueryAvailable() const { return bHardwareRayQueryAvailable; }
+
+    FRDGTextureHandle AddToRDG(
+        FRDGBuilder& Builder,
+        const FScene& Scene,
+        const FGPUScene& GPUScene,
+        const FSceneView& View,
+        uint64 FrameIndex,
+        FRDGTextureHandle* OutSceneDepth = nullptr,
+        bool bEnableDecals = false);
+
+    uint32 SamplesPerPixel = 1;
+    uint32 MaxBounces = 8;
+    uint32 RRStartBounce = 3;
+    uint32 EmissiveRISCandidates = 16;
+    uint32 MaxTemporalM = 20;
+    uint32 SpatialNeighbors = 4;
+    uint32 SpatialRadiusPx = 20;
+    bool bEnableTemporalReuse = true;
+    bool bEnableSpatialReuse = true;
+    bool bEnableEmissiveNEE = true;
+    bool bEnableSky = true;
+
+private:
+    bool EnsureHistoryResources(class FDynamicRHI& RHI, uint32 W, uint32 H);
+
+    FRenderPassDesc Desc;
+    bool bHardwareRayQueryAvailable = false;
+    FRHIComputePipelineStateRef InitialPSO;
+    FRHIComputePipelineStateRef TemporalPSO;
+    FRHIComputePipelineStateRef SpatialPSO;
+    FRHIComputePipelineStateRef ResolvePSO;
+    FRHIGraphicsPipelineStateRef DepthBlitPSO;
+    FRHISamplerRef LinearRepeatSampler;
+    FRHISamplerRef LinearClampSampler;
+    FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
+    FRHIBufferRef PointLightBuffers[GMaxFramesInFlight];
+    FRHIBufferRef DecalBuffers[GMaxFramesInFlight];
+
+    FRHIBufferRef SurfaceHistory[2];
+    FRHIBufferRef ReservoirHistory[2];
+    FRHIBufferRef InitReservoirBuf;
+    FRHIBufferRef SpatialReservoirBuf;
+    FIntPoint CachedSize{ 0, 0 };
+    uint32 HistoryReadIdx = 0;
+    bool bHistoryValid[2]{ false, false };
+    FMatrix PrevViewProjUnjit = FMatrix::Identity();
+    FVector PrevCameraPos = FVector::ZeroVector();
+    bool bHasPrevCamera = false;
+};
+
 class FProgressiveAccumulationPass final : public FRenderPass
 {
 public:

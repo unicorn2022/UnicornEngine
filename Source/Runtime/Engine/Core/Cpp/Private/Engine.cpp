@@ -962,8 +962,12 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     }
     if (!InitParams.PTCoreOverride.empty())
     {
-        Pipeline.GetGraphAsset().SetStageImpl("RayTracingCore",
-            (InitParams.PTCoreOverride == "direct") ? "DirectRayTracingPass" : "UnbiasedPathTracerPass");
+        FString CoreImpl = "UnbiasedPathTracerPass";
+        if (InitParams.PTCoreOverride == "direct")
+            CoreImpl = "DirectRayTracingPass";
+        else if (InitParams.PTCoreOverride == "restirpt" || InitParams.PTCoreOverride == "restir")
+            CoreImpl = "ReSTIRPTPass";
+        Pipeline.GetGraphAsset().SetStageImpl("RayTracingCore", CoreImpl);
     }
     if (!InitParams.PTAccumOverride.empty())
     {
@@ -973,10 +977,12 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     if (InitParams.PTSPP > 0)
     {
         Pipeline.UnbiasedPathTracerPass.SamplesPerPixel = std::clamp(InitParams.PTSPP, 1u, 16u);
+        Pipeline.ReSTIRPTPass.SamplesPerPixel = std::clamp(InitParams.PTSPP, 1u, 8u);
     }
     if (InitParams.PTBounces > 0)
     {
         Pipeline.UnbiasedPathTracerPass.MaxBounces = std::clamp(InitParams.PTBounces, 1u, 16u);
+        Pipeline.ReSTIRPTPass.MaxBounces = std::clamp(InitParams.PTBounces, 1u, 16u);
     }
     if (InitParams.PTAccumFrames > 0)
     {

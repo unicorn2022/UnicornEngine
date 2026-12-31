@@ -175,60 +175,130 @@ namespace
         }
         else if (StageId == "RayTracingCore")
         {
-            if (CurrentImpl == "UnbiasedPathTracerPass")
+            if (CurrentImpl == "ReSTIRPTPass")
             {
-                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "算法: 单向蒙特卡洛路径追踪");
-                ImGui::TextDisabled("Unidirectional PT + RIS-NEE + Balance MIS + RR");
+                auto& RPT = Pipeline.ReSTIRPTPass;
+                ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.98f, 1.0f), "算法: ReSTIR PT (时空路径重采样)");
+                ImGui::TextDisabled("GRIS Reconnection Shift + Pairwise MIS");
+                int32 Spp = static_cast<int32>(RPT.SamplesPerPixel);
+                if (ImGui::SliderInt("每像素采样数 (SPP)", &Spp, 1, 8))
+                {
+                    RPT.SamplesPerPixel = static_cast<uint32>(Spp);
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
+                int32 Bounces = static_cast<int32>(RPT.MaxBounces);
+                if (ImGui::SliderInt("最大弹射次数", &Bounces, 1, 16))
+                {
+                    RPT.MaxBounces = static_cast<uint32>(Bounces);
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
+                if (ImGui::Checkbox("启用时域复用 (Temporal)", &RPT.bEnableTemporalReuse))
+                {
+                    RPT.ResetHistoryResources();
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
+                if (RPT.bEnableTemporalReuse)
+                {
+                    int32 MaxM = static_cast<int32>(RPT.MaxTemporalM);
+                    if (ImGui::SliderInt("最大时域置信 M", &MaxM, 1, 64))
+                    {
+                        RPT.MaxTemporalM = static_cast<uint32>(MaxM);
+                    }
+                }
+                if (ImGui::Checkbox("启用空间复用 (Spatial)", &RPT.bEnableSpatialReuse))
+                {
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
+                if (RPT.bEnableSpatialReuse)
+                {
+                    int32 K = static_cast<int32>(RPT.SpatialNeighbors);
+                    if (ImGui::SliderInt("空间邻居数 (K)", &K, 1, 8))
+                    {
+                        RPT.SpatialNeighbors = static_cast<uint32>(K);
+                    }
+                    int32 Rad = static_cast<int32>(RPT.SpatialRadiusPx);
+                    if (ImGui::SliderInt("空间搜索半径 (px)", &Rad, 4, 48))
+                    {
+                        RPT.SpatialRadiusPx = static_cast<uint32>(Rad);
+                    }
+                }
+                if (ImGui::Checkbox("启用自发光 NEE + MIS", &RPT.bEnableEmissiveNEE))
+                {
+                    RPT.ResetHistoryResources();
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
+                if (ImGui::Checkbox("启用物理天空环境光", &RPT.bEnableSky))
+                {
+                    RPT.ResetHistoryResources();
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
+                if (ImGui::Button("重置 ReSTIR PT 历史"))
+                {
+                    RPT.ResetHistoryResources();
+                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                }
+                ImGui::TextDisabled("硬件光追 (RayQuery): %s", RPT.IsHardwareRayQueryAvailable() ? "可用" : "不可用");
             }
             else
             {
-                ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "算法: 直接光线追踪");
-                ImGui::TextDisabled("Direct RT + RIS-NEE + 硬件阴影射线");
-            }
-            int32 Spp = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.SamplesPerPixel);
-            if (ImGui::SliderInt("每像素采样数 (SPP)", &Spp, 1, 16))
-            {
-                Pipeline.UnbiasedPathTracerPass.SamplesPerPixel = static_cast<uint32>(Spp);
-                Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-            }
-            if (CurrentImpl == "UnbiasedPathTracerPass")
-            {
-                int32 Bounces = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.MaxBounces);
-                if (ImGui::SliderInt("最大弹射次数", &Bounces, 1, 16))
+                if (CurrentImpl == "UnbiasedPathTracerPass")
                 {
-                    Pipeline.UnbiasedPathTracerPass.MaxBounces = static_cast<uint32>(Bounces);
+                    ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "算法: 单向蒙特卡洛路径追踪");
+                    ImGui::TextDisabled("Unidirectional PT + RIS-NEE + Balance MIS + RR");
+                }
+                else
+                {
+                    ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "算法: 直接光线追踪");
+                    ImGui::TextDisabled("Direct RT + RIS-NEE + 硬件阴影射线");
+                }
+                int32 Spp = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.SamplesPerPixel);
+                if (ImGui::SliderInt("每像素采样数 (SPP)", &Spp, 1, 16))
+                {
+                    Pipeline.UnbiasedPathTracerPass.SamplesPerPixel = static_cast<uint32>(Spp);
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
                 }
-                int32 RRStart = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.RRStartBounce);
-                if (ImGui::SliderInt("Russian Roulette 起始弹射", &RRStart, 1, 8))
+                if (CurrentImpl == "UnbiasedPathTracerPass")
                 {
-                    Pipeline.UnbiasedPathTracerPass.RRStartBounce = static_cast<uint32>(RRStart);
+                    int32 Bounces = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.MaxBounces);
+                    if (ImGui::SliderInt("最大弹射次数", &Bounces, 1, 16))
+                    {
+                        Pipeline.UnbiasedPathTracerPass.MaxBounces = static_cast<uint32>(Bounces);
+                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    }
+                    int32 RRStart = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.RRStartBounce);
+                    if (ImGui::SliderInt("Russian Roulette 起始弹射", &RRStart, 1, 8))
+                    {
+                        Pipeline.UnbiasedPathTracerPass.RRStartBounce = static_cast<uint32>(RRStart);
+                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    }
+                }
+                if (ImGui::Checkbox("启用自发光 NEE + MIS", &Pipeline.UnbiasedPathTracerPass.bEnableEmissiveNEE))
+                {
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
                 }
-            }
-            if (ImGui::Checkbox("启用自发光 NEE + MIS", &Pipeline.UnbiasedPathTracerPass.bEnableEmissiveNEE))
-            {
-                Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-            }
-            if (Pipeline.UnbiasedPathTracerPass.bEnableEmissiveNEE)
-            {
-                int32 RisM = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.EmissiveRISCandidates);
-                if (ImGui::SliderInt("RIS 自发光候选数 (M)", &RisM, 1, 64))
+                if (Pipeline.UnbiasedPathTracerPass.bEnableEmissiveNEE)
                 {
-                    Pipeline.UnbiasedPathTracerPass.EmissiveRISCandidates = static_cast<uint32>(RisM);
+                    int32 RisM = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.EmissiveRISCandidates);
+                    if (ImGui::SliderInt("RIS 自发光候选数 (M)", &RisM, 1, 64))
+                    {
+                        Pipeline.UnbiasedPathTracerPass.EmissiveRISCandidates = static_cast<uint32>(RisM);
+                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    }
+                }
+                if (ImGui::Checkbox("启用物理天空环境光", &Pipeline.UnbiasedPathTracerPass.bEnableSky))
+                {
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
                 }
+                ImGui::TextDisabled("硬件光追 (RayQuery): %s", Pipeline.UnbiasedPathTracerPass.IsHardwareRayQueryAvailable() ? "可用" : "不可用");
             }
-            if (ImGui::Checkbox("启用物理天空环境光", &Pipeline.UnbiasedPathTracerPass.bEnableSky))
-            {
-                Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-            }
-            ImGui::TextDisabled("硬件光追 (RayQuery): %s", Pipeline.UnbiasedPathTracerPass.IsHardwareRayQueryAvailable() ? "可用" : "不可用");
         }
         else if (StageId == "RayTracingAccumulation")
         {
             const uint32 AccumF = Pipeline.ProgressiveAccumPass.GetAccumulatedFrames();
-            const uint32 TotalSamples = AccumF * Pipeline.UnbiasedPathTracerPass.SamplesPerPixel;
+            const uint32 ActiveSPP = (Pipeline.GetGraphAsset().GetStageImpl("RayTracingCore") == "ReSTIRPTPass")
+                ? Pipeline.ReSTIRPTPass.SamplesPerPixel
+                : Pipeline.UnbiasedPathTracerPass.SamplesPerPixel;
+            const uint32 TotalSamples = AccumF * ActiveSPP;
             ImGui::Text("已累积帧数: %u (总样本: %u SPP)", AccumF, TotalSamples);
             int32 MaxF = static_cast<int32>(Pipeline.ProgressiveAccumPass.MaxAccumFrames);
             if (ImGui::InputInt("最大累积帧 (0=无限)", &MaxF))
