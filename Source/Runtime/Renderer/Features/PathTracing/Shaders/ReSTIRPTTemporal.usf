@@ -108,7 +108,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                             if (J_rev >= 0.25 && J_rev <= 4.0)
                             {
                                 float CandRev = RPT_ComputeTargetPdf(PrevSurf, PrevV, Curr);
-                                if (CandRev > 1e-6 && RPT_CheckReconnectionVisibility(U, PrevSurf.WorldPos, PrevSurf.Normal, Curr.RcPos, Curr.Flags))
+                                bool bSameSurf = (length(CurrSurf.WorldPos - PrevSurf.WorldPos) < 0.05);
+                                if (CandRev > 1e-6 && (bSameSurf || RPT_CheckReconnectionVisibility(U, PrevSurf.WorldPos, PrevSurf.Normal, Curr.RcPos, Curr.Flags)))
                                 {
                                     pPrevForCurr = CandRev * J_rev;
                                 }

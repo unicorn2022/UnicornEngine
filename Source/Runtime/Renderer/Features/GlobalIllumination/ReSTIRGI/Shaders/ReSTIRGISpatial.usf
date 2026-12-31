@@ -240,10 +240,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint Rng = HashU32(DTid.x * 4999u + DTid.y * 8191u + FrameIdx * 31337u + PC.PassSeed * 977u);
 
     // 1. Gather geometrically consistent neighbor candidates
-    const uint NumNeighbors = 6u;
+    const uint NumNeighbors = 4u;
     float Radius = float(PC.SearchRadiusPx);
-    int2 ValidNPx[6];
-    float4 ValidNDN[6];
+    int2 ValidNPx[4];
+    float4 ValidNDN[4];
     uint ValidK = 0u;
 
     for (uint n = 0u; n < NumNeighbors; ++n)

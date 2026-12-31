@@ -181,7 +181,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
                 float2 HitUV  = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
-                FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * sizeof(FGPUSceneInstance));
+                FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Info.SceneInstanceIdx * sizeof(FGPUSceneInstance));
                 float4x4 WMat = UnpackMat4FromArray(Inst.WorldMatrix);
                 HitNorm = TransformLocalNormalToWorld(LocalN, WMat);
                 if (dot(HitNorm, R) > 0.0) HitNorm = -HitNorm;

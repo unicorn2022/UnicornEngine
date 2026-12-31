@@ -271,12 +271,12 @@ struct FRTInstanceInfo
     UNICORN_UINT BaseVertex;
     UNICORN_UINT RTFirstTriangle;
     UNICORN_UINT TriangleCount;
-    UNICORN_UINT MaterialBase;
+    UNICORN_UINT SceneInstanceIdx;
 #ifdef __cplusplus
     FRTInstanceInfo()
-        : BaseVertex(0), RTFirstTriangle(0), TriangleCount(0), MaterialBase(0) {}
-    FRTInstanceInfo(uint32_t InBV, uint32_t InFT, uint32_t InTC, uint32_t InMB)
-        : BaseVertex(InBV), RTFirstTriangle(InFT), TriangleCount(InTC), MaterialBase(InMB) {}
+        : BaseVertex(0), RTFirstTriangle(0), TriangleCount(0), SceneInstanceIdx(0) {}
+    FRTInstanceInfo(uint32_t InBV, uint32_t InFT, uint32_t InTC, uint32_t InSI)
+        : BaseVertex(InBV), RTFirstTriangle(InFT), TriangleCount(InTC), SceneInstanceIdx(InSI) {}
 #endif
 };
 

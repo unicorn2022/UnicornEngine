@@ -294,7 +294,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float4 PDN = PrevDN.Load(int3(PrevPx, 0));
             float DepthDiff = abs(PDN.x - DN.x) / max(DN.x, 10.0);
             float NormDot = dot(PDN.yzw, CurrNorm);
-            if (PDN.x > 1e-4 && DepthDiff < 0.12 && NormDot > 0.85)
+            if (PDN.x > 1e-4 && DepthDiff < 0.12 && NormDot > 0.80)
             {
                 uint PrevIdx = uint(PrevPx.y) * HalfW + uint(PrevPx.x);
                 FReservoir Hist = LoadReservoir(PrevBuf, PrevIdx);
@@ -323,8 +323,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                             {
                                 float PHatCurrAtPrev = ComputeTargetPdf(Curr, HistPos, HistNorm);
                                 float JRev = ComputeJacobianBetween(Curr.SamplePos, Curr.SampleNormal, CurrPos, HistPos);
+                                bool bSameSurf = (length(CurrPos - HistPos) < 0.05);
                                 float pPrev = (PHatCurrAtPrev > 1e-5 && JRev >= (1.0 / 3.0) && JRev <= 3.0 &&
-                                    CheckTemporalVisibility(ViewU, HistPos + HistNorm * HistBias, Curr.SamplePos, HistBias, DepthTex, NearSamp))
+                                    (bSameSurf || CheckTemporalVisibility(ViewU, HistPos + HistNorm * HistBias, Curr.SamplePos, HistBias, DepthTex, NearSamp)))
                                     ? (PHatCurrAtPrev * JRev) : 0.0;
                                 BalanceCurr = (float(CurrM) * CurrPHat / max(float(CurrM) * CurrPHat + float(HistM) * pPrev, 1e-8)) * wCurr;
                             }

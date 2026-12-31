@@ -107,7 +107,7 @@ bool RPT_TraceAndLoadHit(
         float3 LocalN   = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
         float2 HitUV    = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
-        FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * sizeof(FGPUSceneInstance));
+        FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Info.SceneInstanceIdx * sizeof(FGPUSceneInstance));
         float4x4 WMat = UnpackMat4FromArray(Inst.WorldMatrix);
         float4x4 PrevWMat = UnpackMat4FromArray(Inst.PrevWorldMatrix);
         OutPrevHitPos = mul(PrevWMat, float4(LocalPos, 1.0)).xyz;
@@ -164,17 +164,30 @@ bool RPT_TraceAndLoadHit(
             float NMip = clamp(ConeLambda + 0.5 * log2(float(max(TW * TH, 1u))), 0.0, 10.0);
             float3 NMap = BindlessTextures[NonUniformResourceIndex(NormIdx)].SampleLevel(RepSamp, HitUV, NMip).rgb * 2.0 - 1.0;
             NMap.xy *= Mat.NormalScale;
-            float3 E1 = WV1 - WV0;
-            float3 E2 = WV2 - WV0;
-            float2 D1 = V1.UV - V0.UV;
-            float2 D2 = V2.UV - V0.UV;
-            float Det = D1.x * D2.y - D2.x * D1.y;
-            if (abs(Det) > 1e-8)
+            float4 InterpT = V0.Tangent * W0 + V1.Tangent * Bary.x + V2.Tangent * Bary.y;
+            float3 WorldT = mul((float3x3)WMat, InterpT.xyz);
+            WorldT = WorldT - OutHitN * dot(WorldT, OutHitN);
+            if (dot(WorldT, WorldT) > 1e-8)
             {
-                float3 T = normalize((E1 * D2.y - E2 * D1.y) / Det);
-                T = normalize(T - OutHitN * dot(OutHitN, T));
-                float3 B = cross(OutHitN, T);
+                float3 T = normalize(WorldT);
+                float Handedness = (InterpT.w < 0.0) ? -1.0 : 1.0;
+                float3 B = cross(OutHitN, T) * Handedness;
                 OutHitN = normalize(T * NMap.x + B * NMap.y + OutHitN * NMap.z);
+            }
+            else
+            {
+                float3 E1 = WV1 - WV0;
+                float3 E2 = WV2 - WV0;
+                float2 D1 = V1.UV - V0.UV;
+                float2 D2 = V2.UV - V0.UV;
+                float Det = D1.x * D2.y - D2.x * D1.y;
+                if (abs(Det) > 1e-8)
+                {
+                    float3 T = normalize((E1 * D2.y - E2 * D1.y) / Det);
+                    T = normalize(T - OutHitN * dot(OutHitN, T));
+                    float3 B = cross(OutHitN, T);
+                    OutHitN = normalize(T * NMap.x + B * NMap.y + OutHitN * NMap.z);
+                }
             }
         }
         ConeSpreadAngle += OutRoughness * 0.25;
@@ -367,7 +380,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     // Initial reservoir candidate generation (Emissive NEE + Multi-bounce BSDF reconnection suffix)
     float WeightSum = 0.0;
     float SelPHat   = 0.0;
-    float SpecProb1 = clamp(0.5 * Metallic + 0.25 * (1.0 - Roughness), 0.1, 0.9);
+    float SpecProb1 = RPT_ComputeSpecProb(dot(HitN, V), BaseColor, Metallic, Roughness);
     float Alpha1    = Roughness * Roughness;
 
     for (uint s = 0u; s < SPP; ++s)
@@ -461,7 +474,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float3 Dir1;
             if (RPT_Rand(Rng) < SpecProb1)
             {
-                float3 H1 = RPT_SampleGGXHalfVector(float2(RPT_Rand(Rng), RPT_Rand(Rng)), HitN, Alpha1);
+                float3 H1 = RPT_SampleGGXVNDF(float2(RPT_Rand(Rng), RPT_Rand(Rng)), HitN, V, Alpha1);
                 Dir1 = reflect(-V, H1);
             }
             else
@@ -647,7 +660,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                                     {
                                         float InvA = LSum / (float(LocalM) * LP);
                                         float LPdf = LArea * max(LDistSq, 1e-2) / max(LCos, 0.05);
-                                        float SProb = clamp(0.5 * BMet + 0.25 * (1.0 - BRgh), 0.1, 0.9);
+                                        float SProb = RPT_ComputeSpecProb(dot(BN, BV), BAlb, BMet, BRgh);
                                         float BPdf = SProb * LSPdf + (1.0 - SProb) * LDPdf;
                                         float MisW = LPdf / max(LPdf + BPdf, 1e-6);
                                         SuffixRad += SuffixTP * LBSDF * LEm * (LCos / max(LDistSq, 1.0)) * InvA * MisW;
@@ -657,9 +670,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
                             if (bounce + 1u >= MaxBounces) break;
 
-                            float SProb = clamp(0.5 * BMet + 0.25 * (1.0 - BRgh), 0.1, 0.9);
+                            float SProb = RPT_ComputeSpecProb(dot(BN, BV), BAlb, BMet, BRgh);
                             float3 NextDir = (RPT_Rand(Rng) < SProb)
-                                ? reflect(-BV, RPT_SampleGGXHalfVector(float2(RPT_Rand(Rng), RPT_Rand(Rng)), BN, BRgh * BRgh))
+                                ? reflect(-BV, RPT_SampleGGXVNDF(float2(RPT_Rand(Rng), RPT_Rand(Rng)), BN, BV, BRgh * BRgh))
                                 : RPT_CosineSampleHemisphere(float2(RPT_Rand(Rng), RPT_Rand(Rng)), BN);
                             if (dot(BN, NextDir) <= 1e-4) break;
 

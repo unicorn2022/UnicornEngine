@@ -95,6 +95,7 @@ public:
     FRHIBufferRef EmissiveSourceBuffer;
     FRHIBufferRef EmissiveBlockSumsBuffer;
     TArray<FRHIAccelerationStructureRef> ModelBLASList;
+    TArray<FRHIAccelerationStructureRef> ModelMaskedBLASList;
     FRHIAccelerationStructureRef TLAS;
     FRHIAccelerationStructureRef TLASSlots[GMaxFramesInFlight];
     FRHIBufferRef SkinnedRTInstBuffers[GMaxFramesInFlight];
@@ -136,6 +137,14 @@ private:
 
     TArray<FSkinnedBLASSlotEntry> SkinnedBLASSlots[GMaxFramesInFlight];
 
+    struct FRTInstanceBinding
+    {
+        uint32 SceneInstanceIdx = 0;
+        uint32 ModelIdx = 0;
+        bool bMasked = false;
+    };
+
+    TArray<FRTInstanceBinding> CachedRTInstanceBindings;
     TArray<FInstanceMaterialOverrideGPU> CachedOverrides;
     TArray<uint32> DirtyOverrideIndices[GMaxFramesInFlight];
     TArray<FGPUSceneInstance> CachedInstances;

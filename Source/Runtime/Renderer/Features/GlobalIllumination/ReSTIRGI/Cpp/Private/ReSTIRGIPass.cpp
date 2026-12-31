@@ -331,9 +331,9 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     FRHIBufferRef ShadowDataBuf = (ShadowData && ShadowData->ShadowDataBuffer) ? ShadowData->ShadowDataBuffer : nullptr;
 
     FReSTIRViewUniformGPU ViewData{};
-    ViewData.ViewProj.StoreFrom(View.ViewProjMatrix);
-    ViewData.InvViewProj.StoreFrom(View.InvViewProjMatrix);
-    ViewData.PrevViewProj.StoreFrom(View.PrevViewProjMatrix);
+    ViewData.ViewProj.StoreFrom(View.ViewProjMatrixUnjittered);
+    ViewData.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
+    ViewData.PrevViewProj.StoreFrom(View.PrevViewProjMatrixUnjittered);
     ViewData.CameraPos     = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
     ViewData.NearZ         = View.NearZ;
     ViewData.FarZ          = View.FarZ;
@@ -474,7 +474,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     }, /*bNeverCull=*/true);
 
-    // 3. Spatial reuse (2 iterations: 16px -> 8px) reading pure temporal history without mutating CurrResBuf
+    // 3. Spatial reuse (1 pass: 10px) reading pure temporal history without mutating CurrResBuf
     TArray<FRDGTextureUsage> SpatialReads = {
         { CurrDNH,            ERHIAccess::SRVCompute },
         { GBuffer.SceneDepth, ERHIAccess::SRVCompute }
@@ -493,33 +493,13 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.CurrDNIdx         = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
         PC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
         PC.NearestSamplerIdx = NearestClampSampler->GetBindlessIndex();
-        PC.SearchRadiusPx    = 12u;
+        PC.SearchRadiusPx    = 10u;
         PC.PassSeed          = 1u;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     }, /*bNeverCull=*/true);
 
-    Builder.AddPass("ReSTIRGI_SpatialReuse_1", SpatialReads, {},
-        { { TempResH, ERHIAccess::SRVCompute } },
-        { { InitResH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, GBuffer, TempResBuf, InitResBuf, CurrDNH, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
-    {
-        auto& Cmd = Ctx.RHICmdList;
-        Cmd.SetComputePipeline(SpatialPSO);
-        FReSTIRSpatialPC PC{};
-        PC.ViewBufIdx        = ActiveViewBuf->GetBindlessIndex();
-        PC.SrcResBufIdx      = TempResBuf->GetBindlessIndex();
-        PC.DstResBufIdx      = InitResBuf->GetBindlessIndex();
-        PC.CurrDNIdx         = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
-        PC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
-        PC.NearestSamplerIdx = NearestClampSampler->GetBindlessIndex();
-        PC.SearchRadiusPx    = 6u;
-        PC.PassSeed          = 2u;
-        Cmd.SetPushConstants(&PC, sizeof(PC));
-        Cmd.Dispatch(GroupsX, GroupsY, 1);
-    }, /*bNeverCull=*/true);
-
-    // 4. Final resolve + gentle temporal EMA (reads spatially reused InitResH)
+    // 4. Final resolve + gentle temporal EMA (reads spatially reused TempResH)
     TArray<FRDGTextureUsage> ResolveReads = {
         { CurrDNH,              ERHIAccess::SRVCompute },
         { GBuffer.MotionVector, ERHIAccess::SRVCompute }
@@ -530,15 +510,15 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         ResolveReads.push_back({ PrevFinalH, ERHIAccess::SRVCompute });
     }
     Builder.AddPass("ReSTIRGI_Resolve", ResolveReads, { { CurrFinalH, ERHIAccess::UAVCompute } },
-        { { InitResH, ERHIAccess::SRVCompute } }, {},
-        [this, ActiveViewBuf, GBuffer, InitResBuf, CurrDNH, PrevDNH, PrevFinalH, CurrFinalH, bCanUseHist, bRunInternalDenoise, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        { { TempResH, ERHIAccess::SRVCompute } }, {},
+        [this, ActiveViewBuf, GBuffer, TempResBuf, CurrDNH, PrevDNH, PrevFinalH, CurrFinalH, bCanUseHist, bRunInternalDenoise, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(ResolvePSO);
 
         FReSTIRResolvePC PC{};
         PC.ViewBufIdx         = ActiveViewBuf->GetBindlessIndex();
-        PC.ResBufIdx          = InitResBuf->GetBindlessIndex();
+        PC.ResBufIdx          = TempResBuf->GetBindlessIndex();
         PC.CurrDNIdx          = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
         PC.PrevDNIdx          = (bRunInternalDenoise && bCanUseHist) ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : PC.CurrDNIdx;
         PC.MotionVecIdx       = Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex();

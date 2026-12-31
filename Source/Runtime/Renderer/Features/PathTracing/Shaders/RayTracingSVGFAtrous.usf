@@ -110,8 +110,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float EffectiveMinPhi = (U.AccumFrameCount >= 2u)
         ? (U.MinPhiLum / sqrt(float(U.AccumFrameCount)))
         : U.MinPhiLum;
-    // Preserve mirror/glossy reflections from excessive spatial blurring
-    float RoughScale = lerp(0.35, 1.0, smoothstep(0.05, 0.25, CenterRough));
+    // Preserve mirror/glossy wet-puddle reflections from excessive spatial blurring
+    float RoughScale = lerp(0.25, 1.0, smoothstep(0.05, 0.40, CenterRough));
     float PhiLum = max(sqrt(FilteredVar) * U.PhiColor * RoughScale, EffectiveMinPhi);
 
     static const float Kernel[3] = { 1.0, 0.6667, 0.25 };

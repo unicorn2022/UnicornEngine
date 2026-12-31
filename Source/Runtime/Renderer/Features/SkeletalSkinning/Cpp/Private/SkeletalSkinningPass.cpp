@@ -253,8 +253,18 @@ FSkeletalSkinningPass::FAssetRestCache* FSkeletalSkinningPass::GetOrCreateRestCa
                 GM.BaseColor[0] = M.BaseColor[0];
                 GM.BaseColor[1] = M.BaseColor[1];
                 GM.BaseColor[2] = M.BaseColor[2];
-                const uint32 CutoffU16 = static_cast<uint32>(std::clamp(M.AlphaCutoff, 0.0f, 1.0f) * 65535.0f);
-                GM.Flags = (M.bAlphaMasked ? 1u : 0u) | (CutoffU16 << 16u);
+                uint32 MatFlags = 0u;
+                if (M.bAlphaMasked)
+                {
+                    const uint32 CutoffU16 = static_cast<uint32>(std::clamp(M.AlphaCutoff, 0.01f, 0.99f) * 65535.0f);
+                    MatFlags = 1u | (CutoffU16 << 16u);
+                }
+                else if (M.IsTranslucent())
+                {
+                    const uint32 CutoffU16 = static_cast<uint32>(0.35f * 65535.0f);
+                    MatFlags = 1u | (CutoffU16 << 16u);
+                }
+                GM.Flags = MatFlags;
                 GM.Metallic = M.Metallic;
                 GM.Roughness = M.Roughness;
                 GM.ShadingModelId = static_cast<float>(static_cast<uint32>(M.ShadingModel)) / 255.0f;
@@ -604,7 +614,7 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
             RTIn.Roughness = M0.Roughness;
             for (const auto& Mat : Sk.Mesh->RenderData.Materials)
             {
-                if (Mat.bAlphaMasked) { RTIn.bHasAlphaMasked = true; break; }
+                if (Mat.bAlphaMasked || Mat.IsTranslucent()) { RTIn.bHasAlphaMasked = true; break; }
             }
         }
         LastRTInputs.push_back(std::move(RTIn));

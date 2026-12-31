@@ -95,7 +95,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         }
     }
 
-    GraphAsset.EnsureStageEntry("RayTracingCore", "UnbiasedPathTracerPass", 340.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("RayTracingCore", "ReSTIRPTPass", 340.0f, 200.0f);
     GraphAsset.EnsureStageEntry("RayTracingAccumulation", "ProgressiveAccumulationPass", 660.0f, 200.0f);
     GraphAsset.EnsureStageEntry("RayTracingDenoiser", "RayTracingSVGFDenoiserPass", 960.0f, 200.0f);
     bInitialized = true;
@@ -224,7 +224,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("GlobalIllumination",     LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  EPipelineDomain::Rasterization, "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
     AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass" });
     AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
-    AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "UnbiasedPathTracerPass",       { "UnbiasedPathTracerPass", "ReSTIRPTPass", "DirectRayTracingPass" });
+    AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "ReSTIRPTPass",                 { "ReSTIRPTPass", "UnbiasedPathTracerPass", "DirectRayTracingPass" });
     AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
     AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass" });
     AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
@@ -753,7 +753,7 @@ void FRenderPipeline::ResetDefaultGraph()
         { "Translucency",           { "TranslucencyPass",             1620.0f, 290.0f } },
         { "ParticleAndBillboard",   { "ParticleAndBillboardPass",     1620.0f, 440.0f } },
         { "TemporalAA",             { "TAAPass",                      1880.0f, 200.0f } },
-        { "RayTracingCore",         { "UnbiasedPathTracerPass",       340.0f, 200.0f } },
+        { "RayTracingCore",         { "ReSTIRPTPass",                 340.0f, 200.0f } },
         { "RayTracingAccumulation", { "ProgressiveAccumulationPass",  660.0f, 200.0f } },
         { "RayTracingDenoiser",     { "RayTracingSVGFDenoiserPass",   960.0f, 200.0f } },
         { "PostProcess",            { "ToneMappingPass",              2140.0f, 200.0f } }

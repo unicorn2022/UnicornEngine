@@ -153,7 +153,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 int2 TapPx = clamp(Base + int2(dx, dy), int2(0, 0), MaxPx);
                 float4 TapDN = PrevDNTex.Load(int3(TapPx, 0));
                 float DepthDiff = abs(TapDN.x - LinearCm) / max(LinearCm, 10.0);
-                if (TapDN.x > 1e-4 && DepthDiff < 0.035 && dot(TapDN.yzw, N) > 0.90)
+                if (TapDN.x > 1e-4 && DepthDiff < 0.045 && dot(TapDN.yzw, N) > 0.85)
                 {
                     float W = (dx == 0 ? (1.0 - F.x) : F.x) * (dy == 0 ? (1.0 - F.y) : F.y);
                     RadSum += PrevRadTex.Load(int3(TapPx, 0)) * W;
@@ -174,6 +174,18 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         else
         {
             bValidHistory = false;
+        }
+    }
+
+    // Suppress single-frame NEE spikes before entering long temporal history
+    if (bValidHistory)
+    {
+        float HistSigma = sqrt(max(PrevMom.y - PrevMom.x * PrevMom.x, 0.0));
+        float SpikeCap = max(PrevMom.x + 4.0 * max(HistSigma, 0.25), SpatialLumMean * 4.0 + 1.0);
+        if (CurrLum > SpikeCap && CurrLum > 1e-4)
+        {
+            Curr.rgb *= (SpikeCap / CurrLum);
+            CurrLum = SpikeCap;
         }
     }
 

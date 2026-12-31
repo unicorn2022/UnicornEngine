@@ -443,12 +443,15 @@ float3 ShadeRTHit(
                 {
                     float HitLinZ   = NearZ / max(PrevClip.z / PrevClip.w, 1e-6);
                     float SceneLinZ = NearZ / max(SceneD, 1e-6);
-                    float3 SceneN   = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, PrevUV, 0).xy);
-                    float3 ToCam    = normalize(View.CameraPos - HitPos);
+                    float4 PrevGBB = GBBTex.SampleLevel(NearSamp, PrevUV, 0);
+                    float3 SceneN  = DecodeOctNormal(PrevGBB.xy);
+                    float SceneRough = PrevGBB.z;
+                    float3 ToCam   = normalize(View.CameraPos - HitPos);
                     if (dot(SceneN, ToCam) < 0.0) SceneN = -SceneN;
-                    if (abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.03 && dot(HitN, SceneN) > 0.75)
+                    // Skip feeding sharp specular / wet-puddle reflections back into diffuse GI
+                    if (SceneRough >= 0.40 && abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.04 && dot(HitN, SceneN) > 0.75)
                     {
-                        float3 PrevLo = PrevColorTex.SampleLevel(NearSamp, PrevUV, 0).rgb;
+                        float3 PrevLo = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
                         return all(isfinite(PrevLo)) ? PrevLo : float3(0.0, 0.0, 0.0);
                     }
                 }
@@ -548,7 +551,7 @@ float3 ShadeRTHit(
                     float3 BLocalN = normalize(BV0.Normal * BW0 + BV1.Normal * BBary.x + BV2.Normal * BBary.y);
                     float2 BUV     = BV0.UV * BW0 + BV1.UV * BBary.x + BV2.UV * BBary.y;
 
-                    float4x4 BWMat = LoadInstanceWorldMat(InstBuf, BInstIdx);
+                    float4x4 BWMat = LoadInstanceWorldMat(InstBuf, BInfo.SceneInstanceIdx);
                     BNorm = TransformLocalNormalToWorld(BLocalN, BWMat);
                     if (dot(BNorm, BDir) > 0.0) BNorm = -BNorm;
 
@@ -665,9 +668,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     {
         bUsedRT = true;
         const bool bHasEmissive = (View.EmissiveTriBufIdx != 0xFFFFFFFFu && View.EmissiveTriCount > 0u);
-        const uint NumNEE   = bHasEmissive ? 2u : 0u;
-        const uint NEELocalRIS = 8u;
-        const uint NumBRDF  = 4u;
+        const uint NumNEE   = bHasEmissive ? 1u : 0u;
+        const uint NEELocalRIS = 16u;
+        const uint NumBRDF  = 2u;
         const float InvNumNEE  = bHasEmissive ? (1.0 / float(NumNEE)) : 0.0;
         const float InvNumBRDF = 1.0 / float(NumBRDF);
         const float MaxRayT = 1e7;
@@ -826,7 +829,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
                     float2 HitUV  = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
-                    float4x4 WMat = LoadInstanceWorldMat(InstBuf, InstIdx);
+                    float4x4 WMat = LoadInstanceWorldMat(InstBuf, Info.SceneInstanceIdx);
                     float3 WV0 = mul(WMat, float4(V0.Position, 1.0)).xyz;
                     float3 WV1 = mul(WMat, float4(V1.Position, 1.0)).xyz;
                     float3 WV2 = mul(WMat, float4(V2.Position, 1.0)).xyz;

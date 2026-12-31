@@ -39,9 +39,9 @@ public:
         FPathTracingGuides* OutGuides = nullptr);
 
     uint32 SamplesPerPixel = 1;
-    uint32 MaxBounces = 8;
-    uint32 RRStartBounce = 3;
-    uint32 EmissiveRISCandidates = 32;
+    uint32 MaxBounces = 4;
+    uint32 RRStartBounce = 2;
+    uint32 EmissiveRISCandidates = 8;
     bool bEnableEmissiveNEE = true;
     bool bEnableSky = true;
 
@@ -96,12 +96,12 @@ public:
         FPathTracingGuides* OutGuides = nullptr);
 
     uint32 SamplesPerPixel = 1;
-    uint32 MaxBounces = 8;
-    uint32 RRStartBounce = 3;
-    uint32 EmissiveRISCandidates = 16;
+    uint32 MaxBounces = 4;
+    uint32 RRStartBounce = 2;
+    uint32 EmissiveRISCandidates = 8;
     uint32 MaxTemporalM = 20;
-    uint32 SpatialNeighbors = 4;
-    uint32 SpatialRadiusPx = 20;
+    uint32 SpatialNeighbors = 2;
+    uint32 SpatialRadiusPx = 16;
     bool bEnableTemporalReuse = true;
     bool bEnableSpatialReuse = true;
     bool bEnableEmissiveNEE = true;

@@ -35,8 +35,10 @@ namespace
         uint32 MeshletOffset = 0;
         uint32 MeshletCount = 0;
         uint32 MaterialBase = 0;
-        uint32 RTFirstTriangle = 0;
-        uint32 RTTriangleCount = 0;
+        uint32 RTOpaqueFirstTri = 0;
+        uint32 RTOpaqueTriCount = 0;
+        uint32 RTMaskedFirstTri = 0;
+        uint32 RTMaskedTriCount = 0;
         uint32 ModelIndex = 0;
         bool bHasAlphaMasked = false;
     };
@@ -93,8 +95,11 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             Range.MeshletOffset = static_cast<uint32>(Meshlets.size());
             Range.MeshletCount = static_cast<uint32>(LOD0.Meshlets.size());
             Range.MaterialBase = static_cast<uint32>(Materials.size());
-            Range.RTFirstTriangle = static_cast<uint32>(RTOpaqueIndices.size() / 3u);
             Range.ModelIndex = static_cast<uint32>(UniqueModelRanges.size());
+            TArray<uint32> ModelOpaqueIdx;
+            TArray<uint32> ModelOpaqueMat;
+            TArray<uint32> ModelMaskedIdx;
+            TArray<uint32> ModelMaskedMat;
 
             // 1. Append model vertices and flattened meshlet draw indices
             Vertices.insert(Vertices.end(), LOD0.Vertices.begin(), LOD0.Vertices.end());
@@ -197,8 +202,9 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 uint32 LocalVertMap[64]{};
                 uint32 LocalVertCount = 0;
 
-                // Collect opaque/masked triangles for hardware RayQuery BLAS & material lookup
-                if (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].bAlphaMasked)
+                // Collect opaque vs alpha-masked triangles separately for dual-BLAS hardware RayQuery
+                const bool bIsTriMasked = (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].bAlphaMasked);
+                if (bIsTriMasked)
                 {
                     Range.bHasAlphaMasked = true;
                 }
@@ -210,10 +216,20 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                         const uint32 I0 = LOD0.MeshletDrawIndices[BaseIdx + 0u];
                         const uint32 I1 = LOD0.MeshletDrawIndices[BaseIdx + 1u];
                         const uint32 I2 = LOD0.MeshletDrawIndices[BaseIdx + 2u];
-                        RTOpaqueIndices.push_back(I0);
-                        RTOpaqueIndices.push_back(I1);
-                        RTOpaqueIndices.push_back(I2);
-                        RTTriangleMaterials.push_back(GML.MaterialIndex);
+                        if (bIsTriMasked)
+                        {
+                            ModelMaskedIdx.push_back(I0);
+                            ModelMaskedIdx.push_back(I1);
+                            ModelMaskedIdx.push_back(I2);
+                            ModelMaskedMat.push_back(GML.MaterialIndex);
+                        }
+                        else
+                        {
+                            ModelOpaqueIdx.push_back(I0);
+                            ModelOpaqueIdx.push_back(I1);
+                            ModelOpaqueIdx.push_back(I2);
+                            ModelOpaqueMat.push_back(GML.MaterialIndex);
+                        }
 
                         auto FindOrAddLocal = [&](uint32 VIdx) -> uint32
                         {
@@ -240,7 +256,22 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 Meshlets.push_back(GML);
             }
             Range.MeshletCount = static_cast<uint32>(Meshlets.size()) - Range.MeshletOffset;
-            Range.RTTriangleCount = static_cast<uint32>(RTOpaqueIndices.size() / 3u) - Range.RTFirstTriangle;
+
+            Range.RTOpaqueFirstTri = static_cast<uint32>(RTOpaqueIndices.size() / 3u);
+            Range.RTOpaqueTriCount = static_cast<uint32>(ModelOpaqueIdx.size() / 3u);
+            if (!ModelOpaqueIdx.empty())
+            {
+                RTOpaqueIndices.insert(RTOpaqueIndices.end(), ModelOpaqueIdx.begin(), ModelOpaqueIdx.end());
+                RTTriangleMaterials.insert(RTTriangleMaterials.end(), ModelOpaqueMat.begin(), ModelOpaqueMat.end());
+            }
+
+            Range.RTMaskedFirstTri = static_cast<uint32>(RTOpaqueIndices.size() / 3u);
+            Range.RTMaskedTriCount = static_cast<uint32>(ModelMaskedIdx.size() / 3u);
+            if (!ModelMaskedIdx.empty())
+            {
+                RTOpaqueIndices.insert(RTOpaqueIndices.end(), ModelMaskedIdx.begin(), ModelMaskedIdx.end());
+                RTTriangleMaterials.insert(RTTriangleMaterials.end(), ModelMaskedMat.begin(), ModelMaskedMat.end());
+            }
 
             UniqueModelRanges.push_back(Range);
             ModelCache.emplace(Mesh, Range);
@@ -270,7 +301,16 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         Inst.MeshletCount = Range.MeshletCount;
         Inst.MaterialBase = Range.MaterialBase | (Proxy->bCastShadow ? 0u : 0x80000000u);
         Instances.push_back(Inst);
-        RTInstanceInfos.emplace_back(Range.BaseVertex, Range.RTFirstTriangle, Range.RTTriangleCount, Range.MaterialBase);
+        if (Range.RTOpaqueTriCount > 0u)
+        {
+            RTInstanceInfos.emplace_back(Range.BaseVertex, Range.RTOpaqueFirstTri, Range.RTOpaqueTriCount, InstanceID);
+            CachedRTInstanceBindings.push_back({ InstanceID, Range.ModelIndex, false });
+        }
+        if (Range.RTMaskedTriCount > 0u)
+        {
+            RTInstanceInfos.emplace_back(Range.BaseVertex, Range.RTMaskedFirstTri, Range.RTMaskedTriCount, InstanceID);
+            CachedRTInstanceBindings.push_back({ InstanceID, Range.ModelIndex, true });
+        }
         InstanceModelIndices.push_back(Range.ModelIndex);
         InstanceWorldMatrices.push_back(Proxy->LocalToWorld);
         InstanceProxies.push_back(Proxy.get());
@@ -408,22 +448,41 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         if (RHI.GetCapabilities().bRayQuery && RTIndexBuffer && VertexPoolBuffer)
         {
             ModelBLASList.resize(UniqueModelRanges.size());
+            ModelMaskedBLASList.resize(UniqueModelRanges.size());
             CachedModelHasAlphaMasked.resize(UniqueModelRanges.size(), 0u);
             for (size_t m = 0; m < UniqueModelRanges.size(); ++m)
             {
                 const auto& R = UniqueModelRanges[m];
-                CachedModelHasAlphaMasked[m] = R.bHasAlphaMasked ? 1u : 0u;
-                if (R.RTTriangleCount == 0 || R.VertexCount == 0) continue;
-                FRHIBLASGeometryDesc Geom;
-                Geom.VertexBuffer = VertexPoolBuffer;
-                Geom.VertexOffsetBytes = static_cast<uint64>(R.BaseVertex) * sizeof(FStaticMeshVertex);
-                Geom.VertexStride = sizeof(FStaticMeshVertex);
-                Geom.VertexCount = R.VertexCount;
-                Geom.IndexBuffer = RTIndexBuffer;
-                Geom.IndexOffsetBytes = static_cast<uint64>(R.RTFirstTriangle) * 3ull * sizeof(uint32);
-                Geom.TriangleCount = R.RTTriangleCount;
-                Geom.bOpaque = !R.bHasAlphaMasked;
-                ModelBLASList[m] = RHI.BuildBottomLevelAS(Geom, "GPUScene_BLAS_" + std::to_string(m));
+                CachedModelHasAlphaMasked[m] = (R.RTMaskedTriCount > 0u) ? 1u : 0u;
+                if (R.VertexCount == 0) continue;
+
+                if (R.RTOpaqueTriCount > 0u)
+                {
+                    FRHIBLASGeometryDesc OpaqueGeom;
+                    OpaqueGeom.VertexBuffer = VertexPoolBuffer;
+                    OpaqueGeom.VertexOffsetBytes = static_cast<uint64>(R.BaseVertex) * sizeof(FStaticMeshVertex);
+                    OpaqueGeom.VertexStride = sizeof(FStaticMeshVertex);
+                    OpaqueGeom.VertexCount = R.VertexCount;
+                    OpaqueGeom.IndexBuffer = RTIndexBuffer;
+                    OpaqueGeom.IndexOffsetBytes = static_cast<uint64>(R.RTOpaqueFirstTri) * 3ull * sizeof(uint32);
+                    OpaqueGeom.TriangleCount = R.RTOpaqueTriCount;
+                    OpaqueGeom.bOpaque = true;
+                    ModelBLASList[m] = RHI.BuildBottomLevelAS(OpaqueGeom, "GPUScene_OpaqueBLAS_" + std::to_string(m));
+                }
+
+                if (R.RTMaskedTriCount > 0u)
+                {
+                    FRHIBLASGeometryDesc MaskedGeom;
+                    MaskedGeom.VertexBuffer = VertexPoolBuffer;
+                    MaskedGeom.VertexOffsetBytes = static_cast<uint64>(R.BaseVertex) * sizeof(FStaticMeshVertex);
+                    MaskedGeom.VertexStride = sizeof(FStaticMeshVertex);
+                    MaskedGeom.VertexCount = R.VertexCount;
+                    MaskedGeom.IndexBuffer = RTIndexBuffer;
+                    MaskedGeom.IndexOffsetBytes = static_cast<uint64>(R.RTMaskedFirstTri) * 3ull * sizeof(uint32);
+                    MaskedGeom.TriangleCount = R.RTMaskedTriCount;
+                    MaskedGeom.bOpaque = false;
+                    ModelMaskedBLASList[m] = RHI.BuildBottomLevelAS(MaskedGeom, "GPUScene_MaskedBLAS_" + std::to_string(m));
+                }
             }
 
             for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
@@ -437,17 +496,18 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             }
 
             TArray<FRHITLASInstanceDesc> TLASInstances;
-            TLASInstances.reserve(Instances.size());
-            for (size_t i = 0; i < Instances.size(); ++i)
+            TLASInstances.reserve(CachedRTInstanceBindings.size());
+            for (size_t rtIdx = 0; rtIdx < CachedRTInstanceBindings.size(); ++rtIdx)
             {
-                const uint32 ModelIdx = InstanceModelIndices[i];
-                if (ModelIdx < ModelBLASList.size() && ModelBLASList[ModelIdx])
+                const auto& Bind = CachedRTInstanceBindings[rtIdx];
+                const auto& BLASVec = Bind.bMasked ? ModelMaskedBLASList : ModelBLASList;
+                if (Bind.ModelIdx < BLASVec.size() && BLASVec[Bind.ModelIdx])
                 {
                     FRHITLASInstanceDesc Desc;
-                    Desc.BlasDeviceAddress = ModelBLASList[ModelIdx]->GetDeviceAddress();
-                    Desc.CustomInstanceId = static_cast<uint32>(i);
+                    Desc.BlasDeviceAddress = BLASVec[Bind.ModelIdx]->GetDeviceAddress();
+                    Desc.CustomInstanceId = static_cast<uint32>(rtIdx);
                     Desc.Mask = 0xFFu;
-                    Desc.WorldMatrix = InstanceWorldMatrices[i];
+                    Desc.WorldMatrix = InstanceWorldMatrices[Bind.SceneInstanceIdx];
                     TLASInstances.push_back(Desc);
                 }
             }
@@ -489,7 +549,8 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         for (size_t i = 0; i < RTInstanceInfos.size(); ++i)
         {
             const auto& Info = RTInstanceInfos[i];
-            const FMatrix& WMat = InstanceWorldMatrices[i];
+            const uint32 SceneInstIdx = Info.SceneInstanceIdx;
+            const FMatrix& WMat = InstanceWorldMatrices[SceneInstIdx];
             const uint32 Step = std::max<uint32>(1u, Info.TriangleCount / 65536u);
             for (uint32 t = 0; t < Info.TriangleCount; t += Step)
             {
@@ -566,7 +627,8 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         for (size_t i = 0; i < RTInstanceInfos.size(); ++i)
         {
             const auto& Info = RTInstanceInfos[i];
-            const FMatrix& WMat = InstanceWorldMatrices[i];
+            const uint32 SceneInstIdx = Info.SceneInstanceIdx;
+            const FMatrix& WMat = InstanceWorldMatrices[SceneInstIdx];
             for (uint32 t = 0; t < Info.TriangleCount; ++t)
             {
                 const uint32 TriIdx = Info.RTFirstTriangle + t;
@@ -633,7 +695,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
                 FGPUEmissiveSourceTriangle S{};
                 S.LocalV0 = { V0.Position[0], V0.Position[1], V0.Position[2] };
-                S.InstanceID = static_cast<uint32>(i);
+                S.InstanceID = SceneInstIdx;
                 S.LocalV1 = { V1.Position[0], V1.Position[1], V1.Position[2] };
                 S.LocalV2 = { V2.Position[0], V2.Position[1], V2.Position[2] };
                 S.Emissive = { EffEmissive[0], EffEmissive[1], EffEmissive[2] };
@@ -1044,18 +1106,19 @@ void FGPUScene::AddDynamicSyncToRDG(
             if (SlotTLASVersion[Slot] != TLASVersion || bNeedSkinned)
             {
                 TArray<FRHITLASInstanceDesc> TLASInstances;
-                TLASInstances.reserve(CachedInstances.size() + InputsCopy.size());
+                TLASInstances.reserve(CachedRTInstanceBindings.size() + InputsCopy.size());
 
-                for (size_t i = 0; i < CachedInstances.size(); ++i)
+                for (size_t rtIdx = 0; rtIdx < CachedRTInstanceBindings.size(); ++rtIdx)
                 {
-                    const uint32 ModelIdx = CachedInstanceModelIndices[i];
-                    if (ModelIdx < ModelBLASList.size() && ModelBLASList[ModelIdx])
+                    const auto& Bind = CachedRTInstanceBindings[rtIdx];
+                    const auto& BLASVec = Bind.bMasked ? ModelMaskedBLASList : ModelBLASList;
+                    if (Bind.ModelIdx < BLASVec.size() && BLASVec[Bind.ModelIdx])
                     {
                         FRHITLASInstanceDesc Desc;
-                        Desc.BlasDeviceAddress = ModelBLASList[ModelIdx]->GetDeviceAddress();
-                        Desc.CustomInstanceId = static_cast<uint32>(i);
-                        Desc.Mask = (CachedVisibleFlags[i] != 0u) ? 0xFFu : 0x00u;
-                        Desc.WorldMatrix = CachedWorldMatrices[i];
+                        Desc.BlasDeviceAddress = BLASVec[Bind.ModelIdx]->GetDeviceAddress();
+                        Desc.CustomInstanceId = static_cast<uint32>(rtIdx);
+                        Desc.Mask = (CachedVisibleFlags[Bind.SceneInstanceIdx] != 0u) ? 0xFFu : 0x00u;
+                        Desc.WorldMatrix = CachedWorldMatrices[Bind.SceneInstanceIdx];
                         TLASInstances.push_back(Desc);
                     }
                 }
@@ -1193,6 +1256,8 @@ void FGPUScene::Shutdown()
     ActiveSkinnedRTCount = 0;
     TLASVersion = 0;
     ModelBLASList.clear();
+    ModelMaskedBLASList.clear();
+    CachedRTInstanceBindings.clear();
     RTInstanceInfoBuffer.reset();
     RTTriangleEmissiveIndexBuffer.reset();
     RTTriangleMaterialBuffer.reset();
