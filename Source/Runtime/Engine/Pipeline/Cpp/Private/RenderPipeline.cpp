@@ -89,17 +89,17 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
     }
     else if (!GraphAsset.HasStage("TemporalAA"))
     {
-        GraphAsset.EnsureStageEntry("TemporalAA", "TAAPass", 1880.0f, 200.0f);
+        GraphAsset.EnsureStageEntry("TemporalAA", "TAAPass", 2560.0f, 210.0f);
         float PX = 0.0f, PY = 0.0f;
-        if (GraphAsset.GetStagePos("PostProcess", PX, PY) && PX < 2100.0f)
+        if (GraphAsset.GetStagePos("PostProcess", PX, PY) && PX < 2800.0f)
         {
-            GraphAsset.SetStagePos("PostProcess", 2140.0f, PY);
+            GraphAsset.SetStagePos("PostProcess", 2840.0f, PY);
         }
     }
 
-    GraphAsset.EnsureStageEntry("RayTracingCore", "ReSTIRPTPass", 340.0f, 200.0f);
-    GraphAsset.EnsureStageEntry("RayTracingAccumulation", "ProgressiveAccumulationPass", 660.0f, 200.0f);
-    GraphAsset.EnsureStageEntry("RayTracingDenoiser", "RayTracingSVGFDenoiserPass", 960.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("RayTracingCore", "ReSTIRPTPass", 320.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("RayTracingAccumulation", "ProgressiveAccumulationPass", 600.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("RayTracingDenoiser", "RayTracingSVGFDenoiserPass", 880.0f, 200.0f);
     bInitialized = true;
     return true;
 }
@@ -789,22 +789,22 @@ void FRenderPipeline::ResetDefaultGraph()
     GraphAsset.Name = "Default";
     GraphAsset.SetPipelineMode(ERenderPipelineMode::Rasterization);
     GraphAsset.ResetStages({
-        { "SkeletalSkinning",       { "SkeletalSkinningPass",           40.0f,  230.0f } },
-        { "Visibility",             { "GPUDrivenVisibilityPass",       290.0f, 200.0f } },
-        { "DeferredDecal",          { "DeferredDecalPass",            560.0f, 220.0f } },
-        { "Shadow",                 { "CascadedShadowPass",            560.0f,  60.0f } },
-        { "DeferredLighting",       { "ClusteredDeferredLightingPass", 830.0f, 130.0f } },
-        { "GlobalIllumination",     { "ReSTIRGIPass",                  830.0f, 340.0f } },
-        { "GIDenoiser",             { "SVGFDenoiserPass",             1100.0f, 340.0f } },
-        { "LightingComposite",      { "LightingCompositePass",        1370.0f, 190.0f } },
-        { "SkyAndCloud",            { "SkyAndCloudPass",              1620.0f, 140.0f } },
-        { "Translucency",           { "TranslucencyPass",             1620.0f, 290.0f } },
-        { "ParticleAndBillboard",   { "ParticleAndBillboardPass",     1620.0f, 440.0f } },
-        { "TemporalAA",             { "TAAPass",                      1880.0f, 200.0f } },
-        { "RayTracingCore",         { "ReSTIRPTPass",                 340.0f, 200.0f } },
-        { "RayTracingAccumulation", { "ProgressiveAccumulationPass",  660.0f, 200.0f } },
-        { "RayTracingDenoiser",     { "RayTracingSVGFDenoiserPass",   960.0f, 200.0f } },
-        { "PostProcess",            { "ToneMappingPass",              2140.0f, 200.0f } }
+        { "SkeletalSkinning",       { "SkeletalSkinningPass",            40.0f, 220.0f } },
+        { "Shadow",                 { "CascadedShadowPass",             320.0f,  60.0f } },
+        { "Visibility",             { "GPUDrivenVisibilityPass",        320.0f, 280.0f } },
+        { "DeferredDecal",          { "DeferredDecalPass",              600.0f, 280.0f } },
+        { "DeferredLighting",       { "ClusteredDeferredLightingPass",  880.0f, 100.0f } },
+        { "GlobalIllumination",     { "ReSTIRGIPass",                   880.0f, 340.0f } },
+        { "GIDenoiser",             { "SVGFDenoiserPass",              1160.0f, 340.0f } },
+        { "LightingComposite",      { "LightingCompositePass",         1440.0f, 210.0f } },
+        { "SkyAndCloud",            { "SkyAndCloudPass",               1720.0f, 210.0f } },
+        { "Translucency",           { "TranslucencyPass",              2000.0f, 210.0f } },
+        { "ParticleAndBillboard",   { "ParticleAndBillboardPass",      2280.0f, 210.0f } },
+        { "TemporalAA",             { "TAAPass",                       2560.0f, 210.0f } },
+        { "RayTracingCore",         { "ReSTIRPTPass",                   320.0f, 200.0f } },
+        { "RayTracingAccumulation", { "ProgressiveAccumulationPass",    600.0f, 200.0f } },
+        { "RayTracingDenoiser",     { "RayTracingSVGFDenoiserPass",     880.0f, 200.0f } },
+        { "PostProcess",            { "ToneMappingPass",               2840.0f, 210.0f } }
     });
     GraphAsset.SetEdges(FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMode::Rasterization));
 }

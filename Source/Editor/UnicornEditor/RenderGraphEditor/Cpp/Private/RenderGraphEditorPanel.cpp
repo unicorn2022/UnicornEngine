@@ -171,53 +171,41 @@ namespace
         return Out;
     }
 
-    void DrawOrthogonalSegment(ImDrawList* DL, ImVec2 A, ImVec2 B, ImU32 Color, float Thickness, bool bDashed, float DashLen = 6.0f)
+    void DrawCurvedWireWithArrow(ImDrawList* DL, ImVec2 P0, ImVec2 P3, ImU32 Color, float Thickness, bool bDashed, float Scale)
     {
-        if (!bDashed)
-        {
-            DL->AddLine(A, B, Color, Thickness);
-            return;
-        }
-        const float Dx = B.x - A.x;
-        const float Dy = B.y - A.y;
-        const float Len = std::sqrt(Dx * Dx + Dy * Dy);
-        if (Len <= 1.0f) return;
-        const float Step = DashLen * 1.75f;
-        for (float T = 0.0f; T < Len; T += Step)
-        {
-            const float T0 = T / Len;
-            const float T1 = std::min(T + DashLen, Len) / Len;
-            DL->AddLine(ImVec2(A.x + Dx * T0, A.y + Dy * T0), ImVec2(A.x + Dx * T1, A.y + Dy * T1), Color, Thickness);
-        }
-    }
+        const float Span = std::max(46.0f * Scale, std::abs(P3.x - P0.x) * 0.46f);
+        const ImVec2 P1(P0.x + Span, P0.y);
+        const ImVec2 P2(P3.x - Span, P3.y);
 
-    void DrawOrthogonalWire(ImDrawList* DL, ImVec2 P0, ImVec2 P3, float MidX, ImU32 Color, float Thickness, bool bDashed, float StubLen)
-    {
-        if (P3.x >= P0.x + StubLen * 1.2f)
+        if (bDashed)
         {
-            const float ClampedMidX = std::clamp(MidX, P0.x + 6.0f, P3.x - 6.0f);
-            const ImVec2 M0(ClampedMidX, P0.y);
-            const ImVec2 M1(ClampedMidX, P3.y);
-            DrawOrthogonalSegment(DL, P0, M0, Color, Thickness, bDashed);
-            DrawOrthogonalSegment(DL, M0, M1, Color, Thickness, bDashed);
-            DrawOrthogonalSegment(DL, M1, P3, Color, Thickness, bDashed);
+            constexpr int Segments = 28;
+            for (int i = 0; i < Segments; i += 2)
+            {
+                const float T0 = static_cast<float>(i) / Segments;
+                const float T1 = static_cast<float>(i + 1) / Segments;
+                auto Eval = [&](float T) -> ImVec2
+                {
+                    const float U = 1.0f - T;
+                    const float B0 = U * U * U;
+                    const float B1 = 3.0f * U * U * T;
+                    const float B2 = 3.0f * U * T * T;
+                    const float B3 = T * T * T;
+                    return ImVec2(
+                        B0 * P0.x + B1 * P1.x + B2 * P2.x + B3 * P3.x,
+                        B0 * P0.y + B1 * P1.y + B2 * P2.y + B3 * P3.y);
+                };
+                DL->AddLine(Eval(T0), Eval(T1), Color, Thickness);
+            }
         }
         else
         {
-            const ImVec2 S0(P0.x + StubLen, P0.y);
-            const float MidY = (P0.y + P3.y) * 0.5f;
-            const ImVec2 S1(S0.x, MidY);
-            const ImVec2 S2(P3.x - StubLen, MidY);
-            const ImVec2 S3(S2.x, P3.y);
-            DrawOrthogonalSegment(DL, P0, S0, Color, Thickness, bDashed);
-            DrawOrthogonalSegment(DL, S0, S1, Color, Thickness, bDashed);
-            DrawOrthogonalSegment(DL, S1, S2, Color, Thickness, bDashed);
-            DrawOrthogonalSegment(DL, S2, S3, Color, Thickness, bDashed);
-            DrawOrthogonalSegment(DL, S3, P3, Color, Thickness, bDashed);
+            DL->AddBezierCubic(P0, P1, P2, P3, Color, Thickness);
         }
-        // Small crisp horizontal arrowhead pointing into P3
-        const float AH = 4.0f;
-        const float AW = 6.0f;
+
+        const float ArrowScale = std::clamp(Scale, 0.75f, 1.3f);
+        const float AW = 7.0f * ArrowScale;
+        const float AH = 4.0f * ArrowScale;
         DL->AddTriangleFilled(P3, ImVec2(P3.x - AW, P3.y - AH), ImVec2(P3.x - AW, P3.y + AH), Color);
     }
 
@@ -541,15 +529,15 @@ void SRenderGraphEditor::Draw(
             if (It == RayTracingNodePos.end())
             {
                 FVec2 Def{ 40.0f, 120.0f };
-                if (StageId == "SkeletalSkinning")             Def = { 40.0f,  180.0f };
-                else if (StageId == "DeferredDecal")           Def = { 40.0f,  340.0f };
-                else if (StageId == "RayTracingCore")          Def = { 320.0f, 200.0f };
-                else if (StageId == "RayTracingAccumulation")  Def = { 620.0f, 200.0f };
-                else if (StageId == "RayTracingDenoiser")      Def = { 920.0f, 200.0f };
-                else if (StageId == "SkyAndCloud")             Def = { 1220.0f, 100.0f };
-                else if (StageId == "Translucency")            Def = { 1220.0f, 240.0f };
-                else if (StageId == "ParticleAndBillboard")    Def = { 1220.0f, 380.0f };
-                else if (StageId == "PostProcess")             Def = { 1520.0f, 200.0f };
+                if (StageId == "SkeletalSkinning")             Def = { 40.0f,   110.0f };
+                else if (StageId == "DeferredDecal")           Def = { 40.0f,   310.0f };
+                else if (StageId == "RayTracingCore")          Def = { 320.0f,  200.0f };
+                else if (StageId == "RayTracingAccumulation")  Def = { 600.0f,  200.0f };
+                else if (StageId == "RayTracingDenoiser")      Def = { 880.0f,  200.0f };
+                else if (StageId == "SkyAndCloud")             Def = { 1160.0f, 200.0f };
+                else if (StageId == "Translucency")            Def = { 1440.0f, 200.0f };
+                else if (StageId == "ParticleAndBillboard")    Def = { 1720.0f, 200.0f };
+                else if (StageId == "PostProcess")             Def = { 2000.0f, 200.0f };
                 It = RayTracingNodePos.emplace(StageId, Def).first;
             }
             OutX = It->second.X;
@@ -623,8 +611,6 @@ void SRenderGraphEditor::Draw(
         const auto [B0, B1] = GetNodeRect(Edge.ToStage, ToP);
         const ImVec2 P0(A1.x, (A0.y + A1.y) * 0.5f);
         const ImVec2 P3(B0.x, (B0.y + B1.y) * 0.5f);
-        const float LaneOffset = (static_cast<float>(ei % 5) - 2.0f) * 8.0f * Scale;
-        const float MidX = (P0.x + P3.x) * 0.5f + LaneOffset;
 
         const bool bFromNull = !FromP || FromP->GetDesc().bIsNullImplementation;
         const bool bToNull   = !ToP || ToP->GetDesc().bIsNullImplementation;
@@ -633,7 +619,7 @@ void SRenderGraphEditor::Draw(
             ? EditorUI::UiStageColorMuted(Edge.FromStage, (bFromNull || bToNull) ? 65 : 155)
             : SrcTint;
 
-        DrawOrthogonalWire(DL, P0, P3, MidX, LineCol, Edge.bDashed ? 1.6f : 2.1f, Edge.bDashed, 18.0f * Scale);
+        DrawCurvedWireWithArrow(DL, P0, P3, LineCol, Edge.bDashed ? 1.6f : 2.1f, Edge.bDashed, Scale);
     }
 
     // Draw stage nodes
@@ -798,41 +784,11 @@ void SRenderGraphEditor::Draw(
             {
                 SelectedStageId = Slot.StageId;
                 bStageJustClicked = true;
+                bStageFocusDetailsRequested = false; // Do NOT steal focus from context/preview popup!
                 if (IO.KeyCtrl)
                 {
-                    if (Slot.StageId == "PostProcess")
-                    {
-                        InOutInspect.Clear();
-                        StatusToast = "已恢复最终输出画面";
-                        StatusToastTimer = 2.0f;
-                    }
-                    else if (bIsNull)
-                    {
-                        StatusToast = "该阶段已关闭，无可用输出预览";
-                        StatusToastTimer = 2.0f;
-                    }
-                    else if (StagePreviews.size() == 1)
-                    {
-                        const auto& Opt = StagePreviews[0];
-                        if (InOutInspect.IsActive() && InOutInspect.PinName == Opt.PinName)
-                        {
-                            InOutInspect.Clear();
-                            StatusToast = "已恢复最终输出画面";
-                        }
-                        else
-                        {
-                            InOutInspect.PinName = Opt.PinName;
-                            InOutInspect.Mode = Opt.Mode;
-                            InOutInspect.DisplayLabel = Opt.Label;
-                            StatusToast = FString("输出预览: ") + Opt.Label;
-                        }
-                        StatusToastTimer = 2.0f;
-                    }
-                    else if (StagePreviews.size() > 1)
-                    {
-                        PreviewMenuStageId = Slot.StageId;
-                        ImGui::OpenPopup("##StagePreviewMenu");
-                    }
+                    PreviewMenuStageId = Slot.StageId;
+                    ImGui::OpenPopup("##StagePreviewMenu");
                 }
                 else
                 {
@@ -844,6 +800,7 @@ void SRenderGraphEditor::Draw(
             {
                 SelectedStageId = Slot.StageId;
                 bStageJustClicked = true;
+                bStageFocusDetailsRequested = true;
                 DraggingStageId = Slot.StageId;
             }
         }
@@ -957,6 +914,7 @@ void SRenderGraphEditor::Draw(
         if (Slot)
         {
             const FRenderPass* P = Pipeline.GetActivePass(Slot->StageId);
+            const bool bIsNull = !P || P->GetDesc().bIsNullImplementation;
             const auto Opts = GetStagePreviewOptions(Slot->StageId, P);
             const auto PublishedPins = Pipeline.GetPublishedPinNames();
 
@@ -968,20 +926,33 @@ void SRenderGraphEditor::Draw(
                 StatusToast = "已恢复最终输出画面";
                 StatusToastTimer = 2.0f;
             }
-            if (!Opts.empty()) ImGui::Separator();
-            for (const auto& Opt : Opts)
+            if (bIsNull)
             {
-                const bool bAvailable = PublishedPins.empty() ||
-                    std::find(PublishedPins.begin(), PublishedPins.end(), Opt.PinName) != PublishedPins.end();
-                const bool bSel = InOutInspect.IsActive() && InOutInspect.PinName == Opt.PinName;
-                const FString ItemLabel = bAvailable ? FString(Opt.Label) : (FString(Opt.Label) + " [未生成]");
-                if (ImGui::MenuItem(ItemLabel.c_str(), nullptr, bSel, bAvailable))
+                ImGui::Separator();
+                ImGui::MenuItem("(当前阶段已关闭，无可用输出)", nullptr, false, false);
+            }
+            else if (Opts.empty())
+            {
+                ImGui::Separator();
+                ImGui::MenuItem("(最终输出阶段)", nullptr, false, false);
+            }
+            else
+            {
+                ImGui::Separator();
+                for (const auto& Opt : Opts)
                 {
-                    InOutInspect.PinName = Opt.PinName;
-                    InOutInspect.Mode = Opt.Mode;
-                    InOutInspect.DisplayLabel = Opt.Label;
-                    StatusToast = FString("输出预览: ") + Opt.Label;
-                    StatusToastTimer = 2.0f;
+                    const bool bAvailable = PublishedPins.empty() ||
+                        std::find(PublishedPins.begin(), PublishedPins.end(), Opt.PinName) != PublishedPins.end();
+                    const bool bSel = InOutInspect.IsActive() && InOutInspect.PinName == Opt.PinName;
+                    const FString ItemLabel = bAvailable ? FString(Opt.Label) : (FString(Opt.Label) + " [未生成]");
+                    if (ImGui::MenuItem(ItemLabel.c_str(), nullptr, bSel, bAvailable))
+                    {
+                        InOutInspect.PinName = Opt.PinName;
+                        InOutInspect.Mode = Opt.Mode;
+                        InOutInspect.DisplayLabel = Opt.Label;
+                        StatusToast = FString("输出预览: ") + Opt.Label;
+                        StatusToastTimer = 2.0f;
+                    }
                 }
             }
         }
@@ -1051,24 +1022,21 @@ void SRenderGraphEditor::DrawLiveCompiledDAG(
         return { ImVec2(X, Y), ImVec2(X + NodeW * Scale, Y + NodeH * Scale) };
     };
 
-    // Draw orthogonal dependency edges
+    // Draw curved dependency edges with arrowheads
     for (size_t i = 0; i < Count; ++i)
     {
         const auto& Node = Snap.Passes[i];
         const auto [B0, B1] = GetRect(i);
         const ImVec2 P3(B0.x, (B0.y + B1.y) * 0.5f);
-        for (size_t di = 0; di < Node.DependsOnPasses.size(); ++di)
+        for (uint32 Dep : Node.DependsOnPasses)
         {
-            const uint32 Dep = Node.DependsOnPasses[di];
             if (Dep >= Count) continue;
             const auto [A0, A1] = GetRect(Dep);
             const ImVec2 P0(A1.x, (A0.y + A1.y) * 0.5f);
-            const float LaneOffset = (static_cast<float>((i + di) % 5) - 2.0f) * 6.0f * Scale;
-            const float MidX = (P0.x + P3.x) * 0.5f + LaneOffset;
             const ImU32 LineCol = (Node.bCulled || Snap.Passes[Dep].bCulled)
                 ? IM_COL32(105, 112, 122, 100)
                 : IM_COL32(115, 200, 175, 190);
-            DrawOrthogonalWire(DL, P0, P3, MidX, LineCol, 1.8f, Node.bCulled || Snap.Passes[Dep].bCulled, 16.0f * Scale);
+            DrawCurvedWireWithArrow(DL, P0, P3, LineCol, 1.8f, Node.bCulled || Snap.Passes[Dep].bCulled, Scale);
         }
     }
 

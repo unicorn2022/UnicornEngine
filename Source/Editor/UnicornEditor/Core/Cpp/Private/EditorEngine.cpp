@@ -1611,10 +1611,14 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
     PendingViewportSize = VPRes.DesiredSize;
 
     RenderGraphEditor.Draw(Pipeline, CachedStageStats, ViewportRTSize, InspectSelection);
-    if (RenderGraphEditor.ConsumeStageClicked())
+    bool bFocusDetails = false;
+    if (RenderGraphEditor.ConsumeStageClicked(&bFocusDetails))
     {
         InspectorMode = EInspectorMode::RenderStage;
-        bRequestFocusDetails = true;
+        if (bFocusDetails)
+        {
+            bRequestFocusDetails = true;
+        }
     }
 
     if (ActiveWorld)

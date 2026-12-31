@@ -45,10 +45,12 @@ public:
 
     const FString& GetSelectedStageId() const { return SelectedStageId; }
     void SetSelectedStageId(const FString& InStageId) { SelectedStageId = InStageId; }
-    bool ConsumeStageClicked()
+    bool ConsumeStageClicked(bool* OutFocusDetails = nullptr)
     {
         const bool b = bStageJustClicked;
+        if (OutFocusDetails) *OutFocusDetails = bStageFocusDetailsRequested;
         bStageJustClicked = false;
+        bStageFocusDetailsRequested = false;
         return b;
     }
 
@@ -78,6 +80,7 @@ private:
     FString DraggingStageId;
     FString SelectedStageId = "GlobalIllumination";
     bool bStageJustClicked = false;
+    bool bStageFocusDetailsRequested = false;
     FString StatusToast;
     float StatusToastTimer = 0.0f;
 };
