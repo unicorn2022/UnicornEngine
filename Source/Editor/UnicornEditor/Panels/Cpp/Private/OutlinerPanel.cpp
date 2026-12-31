@@ -37,6 +37,7 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
 
     ImGuiTreeNodeFlags Flags =
         ImGuiTreeNodeFlags_OpenOnArrow |
+        ImGuiTreeNodeFlags_OpenOnDoubleClick |
         ImGuiTreeNodeFlags_SpanAvailWidth |
         ImGuiTreeNodeFlags_DefaultOpen |
         ImGuiTreeNodeFlags_FramePadding;
@@ -53,18 +54,23 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
         ImGui::PushStyleColor(ImGuiCol_Header, C.AccentActive);
         ImGui::PushStyleColor(ImGuiCol_HeaderHovered, C.Accent);
         ImGui::PushStyleColor(ImGuiCol_HeaderActive, C.AccentActive);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
     }
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * Scale, 3.0f * Scale));
-    // Reserve space for colored dot + node name; actual label drawn crisply below
-    char HiddenLabel[256]{};
-    std::snprintf(HiddenLabel, sizeof(HiddenLabel), "    %s###node_%llu", Node->Name.c_str(), static_cast<unsigned long long>(Node->Id));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0, 0, 0, 0));
-    const bool bOpen = ImGui::TreeNodeEx("##node", Flags, "%s", HiddenLabel);
-    ImGui::PopStyleColor();
+    // Keep ImGuiCol_Text visible so native expand/collapse arrow renders crisply; empty label because we draw custom icon + text.
+    const bool bOpen = ImGui::TreeNodeEx("##node", Flags, "");
     ImGui::PopStyleVar();
     if (bSelected)
     {
-        ImGui::PopStyleColor(3);
+        ImGui::PopStyleColor(4);
+    }
+
+    ImGui::SetItemAllowOverlap();
+
+    if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
+    {
+        SelectedNodeId = Node->Id;
+        bNodeJustClicked = true;
     }
 
     const ImVec2 ItemMin = ImGui::GetItemRectMin();
@@ -72,8 +78,9 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
     const float MidY = (ItemMin.y + ItemMax.y) * 0.5f;
     ImDrawList* DL = ImGui::GetWindowDrawList();
 
-    // Draw clean colored type dot/square matching Reference 1 Outliner
-    const float DotX = ImGui::GetCursorScreenPos().x + (bHasChildren ? 18.0f : 16.0f) * Scale;
+    // Use RowStartX captured BEFORE TreeNodeEx (never post-TreePush cursor!) so sibling folders align identically.
+    const float ArrowW = ImGui::GetTreeNodeToLabelSpacing();
+    const float DotX = RowStartX + ArrowW + 2.0f * Scale;
     const float DotR = 3.6f * Scale;
     const ImU32 TypeCol = Node->bEnabled ? NodeTypeColor(Node->Type) : EditorUI::UiHexCol32(0x525B6D);
     if (Node->Type == ESceneNodeType::Folder)
@@ -85,38 +92,14 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
         DL->AddRectFilled(ImVec2(DotX - DotR, MidY - DotR), ImVec2(DotX + DotR, MidY + DotR), TypeCol, 2.0f * Scale);
     }
 
-    const float TextX = DotX + 10.0f * Scale;
+    const float TextX = DotX + 11.0f * Scale;
     const float MaxTextW = std::max(20.0f, (RowStartX + RowAvailW - EyeBtnW - 4.0f * Scale) - TextX);
     const ImU32 TextCol = bSelected
         ? IM_COL32(255, 255, 255, 255)
         : ImGui::GetColorU32(Node->bEnabled ? C.Text : C.TextMuted);
     EditorUI::DrawLabelEllipsis(ImVec2(TextX, MidY), MaxTextW, Node->Name, TextCol);
 
-    if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
-    {
-        SelectedNodeId = Node->Id;
-        bNodeJustClicked = true;
-    }
-
-    // Right-aligned eye visibility toggle icon (matching Reference 1)
-    const ImVec2 EyePos(RowStartX + RowAvailW - EyeBtnW, ItemMin.y);
-    const ImVec2 SavedCursor = ImGui::GetCursorScreenPos();
-    ImGui::SetCursorScreenPos(EyePos);
-    if (ImGui::InvisibleButton("##eye", ImVec2(EyeBtnW, std::max(RowH, ItemMax.y - ItemMin.y))))
-    {
-        Node->bEnabled = !Node->bEnabled;
-    }
-    const bool bEyeHovered = ImGui::IsItemHovered();
-    const ImU32 EyeCol = bSelected
-        ? IM_COL32(255, 255, 255, Node->bEnabled ? 235 : 130)
-        : ImGui::GetColorU32(bEyeHovered ? C.Text : (Node->bEnabled ? C.TextMuted : ImVec4(0.32f, 0.36f, 0.44f, 0.7f)));
-    EditorUI::DrawIcon(
-        Node->bEnabled ? EditorUI::EEditorIcon::Eye : EditorUI::EEditorIcon::EyeOff,
-        ImVec2(EyePos.x + EyeBtnW * 0.5f, MidY), EyeCol, 13.0f * Scale);
-    if (bEyeHovered) ImGui::SetTooltip(Node->bEnabled ? "隐藏节点" : "显示节点");
-    ImGui::SetCursorScreenPos(SavedCursor);
-
-    // Drag source for reparenting
+    // Drag source for reparenting (bound to TreeNodeEx item, NOT the eye button!)
     if (Node->Type != ESceneNodeType::Camera && Node->Type != ESceneNodeType::PostProcessAndGI)
     {
         if (ImGui::BeginDragDropSource(ImGuiDragDropFlags_None))
@@ -208,6 +191,24 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
         }
         ImGui::EndPopup();
     }
+
+    // Right-aligned eye visibility toggle icon placed AFTER TreeNodeEx drag/drop & context menu bindings
+    const ImVec2 EyePos(RowStartX + RowAvailW - EyeBtnW, ItemMin.y);
+    const ImVec2 SavedCursor = ImGui::GetCursorScreenPos();
+    ImGui::SetCursorScreenPos(EyePos);
+    if (ImGui::InvisibleButton("##eye", ImVec2(EyeBtnW, std::max(RowH, ItemMax.y - ItemMin.y))))
+    {
+        Node->bEnabled = !Node->bEnabled;
+    }
+    const bool bEyeHovered = ImGui::IsItemHovered();
+    const ImU32 EyeCol = bSelected
+        ? IM_COL32(255, 255, 255, Node->bEnabled ? 235 : 130)
+        : ImGui::GetColorU32(bEyeHovered ? C.Text : (Node->bEnabled ? C.TextMuted : ImVec4(0.32f, 0.36f, 0.44f, 0.7f)));
+    EditorUI::DrawIcon(
+        Node->bEnabled ? EditorUI::EEditorIcon::Eye : EditorUI::EEditorIcon::EyeOff,
+        ImVec2(EyePos.x + EyeBtnW * 0.5f, MidY), EyeCol, 13.0f * Scale);
+    if (bEyeHovered) ImGui::SetTooltip(Node->bEnabled ? "隐藏节点" : "显示节点");
+    ImGui::SetCursorScreenPos(SavedCursor);
 
     if (bHasChildren && bOpen)
     {
