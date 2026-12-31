@@ -151,7 +151,7 @@ struct FGPUMaterialData
         Flags = 0;
         Metallic = 0.0f;
         Roughness = 0.55f;
-        ShadingModelId = 1.0f / 255.0f;
+        ShadingModelId = 0.0f;
         PackTexIndices = 0xFFFFFFFFu;
         EmissiveColor[0] = 0.0f; EmissiveColor[1] = 0.0f; EmissiveColor[2] = 0.0f;
         EmissiveTexIdx = 0xFFFFFFFFu;
@@ -585,7 +585,7 @@ struct FForwardDrawMatricesGPU
 {
     FShaderMat4  CurrMVPUnjit;   //   0..63
     FShaderMat4  PrevMVPUnjit;   //  64..127
-    UNICORN_UINT ExtraParams[4]; // 128..143: [0]=NormalTexIdx, [1]=asuint(NormalScale), [2]=asuint(ShadingModelId), [3]=asuint(ClearCoat)
+    UNICORN_UINT ExtraParams[4]; // 128..143: [0]=NormalTexIdx, [1]=asuint(NormalScale), [2]=asuint(ShadingModelId), [3]=pack16(ClearCoat, ClearCoatRoughness)
 };
 
 // 160 bytes skeletal draw matrices

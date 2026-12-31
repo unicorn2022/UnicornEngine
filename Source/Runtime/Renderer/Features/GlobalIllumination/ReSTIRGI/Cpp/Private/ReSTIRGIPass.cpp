@@ -249,7 +249,6 @@ bool FReSTIRGIPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, uint3
         TexDesc.Height = HalfH;
         TexDesc.Depth = 1;
         TexDesc.MipLevels = 1;
-        TexDesc.Format = EPixelFormat::R16G16B16A16_SFLOAT;
         TexDesc.Usage = HistTexFlags;
 
         TexDesc.Format = EPixelFormat::R32G32B32A32_SFLOAT;

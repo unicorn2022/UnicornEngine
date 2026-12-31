@@ -200,21 +200,25 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
             float NormalScale = 1.0f;
             float ShadingModelId = 0.0f;
             float ClearCoat = 0.0f;
+            float ClearCoatRoughness = 0.1f;
             if (Sec.MaterialIndex < Mats.size())
             {
                 const auto& M = Mats[Sec.MaterialIndex];
                 ShadingModelId = static_cast<float>(static_cast<uint32>(M.ShadingModel)) / 255.0f;
                 ClearCoat = M.ClearCoatFactor;
+                ClearCoatRoughness = M.ClearCoatRoughness;
                 if (Sec.MaterialIndex < Proxy->Mesh->MaterialNormalTextures.size() &&
                     Proxy->Mesh->MaterialNormalTextures[Sec.MaterialIndex])
                 {
                     NormalTexIdx = Proxy->Mesh->MaterialNormalTextures[Sec.MaterialIndex]->GetBindlessIndex() & 0xFFFFu;
                 }
             }
+            const uint32 Coat16  = static_cast<uint32>(std::clamp(ClearCoat, 0.0f, 1.0f) * 65535.0f + 0.5f);
+            const uint32 CoatR16 = static_cast<uint32>(std::clamp(ClearCoatRoughness, 0.0f, 1.0f) * 65535.0f + 0.5f);
             DM.ExtraParams[0] = NormalTexIdx;
             DM.ExtraParams[1] = FloatToU32(NormalScale);
             DM.ExtraParams[2] = FloatToU32(ShadingModelId);
-            DM.ExtraParams[3] = FloatToU32(ClearCoat);
+            DM.ExtraParams[3] = Coat16 | (CoatR16 << 16u);
             DrawMats.push_back(DM);
         }
     }

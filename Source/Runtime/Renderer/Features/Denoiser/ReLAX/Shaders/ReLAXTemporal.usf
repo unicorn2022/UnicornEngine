@@ -33,7 +33,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (DTid.x >= HalfW || DTid.y >= HalfH) return;
 
     float NearZ = DU.NearZ;
-    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
 
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
     SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
@@ -49,7 +48,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint FullW = 1u, FullH = 1u;
     DepthTex.GetDimensions(FullW, FullH);
     uint2 FullPx = min(DTid.xy * 2u, uint2(FullW - 1u, FullH - 1u));
-    UV = (float2(FullPx) + 0.5) / float2(float(FullW), float(FullH));
 
     float Depth = DepthTex.Load(int3(FullPx, 0)).r;
     float3 N = DecodeOctNormal(GBBTex.Load(int3(FullPx, 0)).xy);

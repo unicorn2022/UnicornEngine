@@ -128,7 +128,9 @@ FGBufferOutput MainPS(FVSOutput Input)
 
     uint  NormalTexIdx   = Input.ExtraParams.x;
     float NormalScale    = asfloat(Input.ExtraParams.y);
-    float ShadingModelId = asfloat(Input.ExtraParams.z);
+    uint  ShadingModelID = (uint)round(saturate(asfloat(Input.ExtraParams.z)) * 255.0);
+    float ClearCoat      = float(Input.ExtraParams.w & 0xFFFFu) / 65535.0;
+    float ClearCoatRough = float(Input.ExtraParams.w >> 16u) / 65535.0;
     float3 WorldN = normalize(Input.WorldNormal);
     if (NormalTexIdx != 0xFFFFu)
     {
@@ -143,8 +145,9 @@ FGBufferOutput MainPS(FVSOutput Input)
     float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
 
+    float PackedCoat = PackGBufferShadingModelAndCoat(ShadingModelID, ClearCoat, ClearCoatRough);
     Out.GBufferA = float4(Albedo, Metallic);
-    Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, ShadingModelId);
+    Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, PackedCoat);
     Out.GBufferC = float4(Emissive, 1.0);
     Out.MotionVector = CurrUV - PrevUV;
     return Out;
