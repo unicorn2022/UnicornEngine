@@ -14,6 +14,23 @@ struct FRHINativeVulkanTextureInfo
     uint32 Height    = 0;
 };
 
+struct FRHIMemoryStats
+{
+    bool bHasMemoryBudgetExt = false;
+    uint64 DeviceLocalTotalBytes = 0;
+    uint64 DeviceLocalBudgetBytes = 0;
+    uint64 DeviceLocalUsageBytes = 0;
+    uint64 VmaDeviceBlockBytes = 0;
+    uint64 VmaDeviceAllocBytes = 0;
+    uint64 HostVisibleUsageBytes = 0;
+    uint64 HostVisibleBudgetBytes = 0;
+    uint64 VmaHostAllocBytes = 0;
+    uint64 LiveTextureBytes = 0;
+    uint64 LiveBufferBytes = 0;
+    uint64 LiveAliasedHeapBytes = 0;
+    uint64 LiveASBytes = 0; // Subset of LiveBufferBytes
+};
+
 class FDynamicRHI
 {
 public:
@@ -35,6 +52,7 @@ public:
     virtual FRHITextureRef CreateAliasedTexture2D(const FRHITextureDesc& /*Desc*/, const FRHIMemoryHeapRef& /*Heap*/, uint64 /*OffsetBytes*/) { return nullptr; }
     virtual FRHIBufferRef CreateAliasedBuffer(const FRHIBufferDesc& /*Desc*/, const FRHIMemoryHeapRef& /*Heap*/, uint64 /*OffsetBytes*/) { return nullptr; }
     virtual bool GetGpuMemoryHeapBudget(uint64& /*OutAllocatedBytes*/, uint64& /*OutUsageBytes*/) const { return false; }
+    virtual bool GetMemoryStats(FRHIMemoryStats& /*OutStats*/) const { return false; }
     virtual bool ReadbackTexture2D(const FRHITextureRef& /*Texture*/, TArray<uint8>& /*OutRGBA8*/, ERHIAccess /*CurrentAccess*/ = ERHIAccess::SRVGraphics) { return false; }
     virtual FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) = 0;
     virtual FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) = 0;

@@ -30,11 +30,16 @@ FVulkanAccelerationStructure::~FVulkanAccelerationStructure()
         auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
         VkDevice Dev = Device;
         VkAccelerationStructureKHR AS = Handle;
+        const uint64 ASBytes = StorageBuffer ? StorageBuffer->GetSize() : 0ull;
         FRHIBufferRef KeepStorage = std::move(StorageBuffer);
-        VkRHI->EnqueueDeferredDeletion([Dev, AS, KeepStorage]() mutable {
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Dev, AS, ASBytes, KeepStorage]() mutable {
             if (Dev != VK_NULL_HANDLE && AS != VK_NULL_HANDLE && vkDestroyAccelerationStructureKHR)
             {
                 vkDestroyAccelerationStructureKHR(Dev, AS, nullptr);
+            }
+            if (GDynamicRHI == VkRHI && ASBytes > 0)
+            {
+                VkRHI->LiveASStorageBytes.fetch_sub(ASBytes, std::memory_order_relaxed);
             }
             KeepStorage.reset();
         });
@@ -178,6 +183,10 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildBottomLevelAS(const FRHIBLA
     auto Out = std::make_shared<FVulkanAccelerationStructure>();
     Out->Handle = Handle;
     Out->StorageBuffer = std::move(Storage);
+    if (Out->StorageBuffer)
+    {
+        LiveASStorageBytes.fetch_add(Out->StorageBuffer->GetSize(), std::memory_order_relaxed);
+    }
     Out->DeviceAddress = vkGetAccelerationStructureDeviceAddressKHR(Device, &AddrInfo);
     Out->Device = Device;
     Out->bIsTLAS = false;
@@ -367,6 +376,10 @@ FRHIAccelerationStructureRef FVulkanDynamicRHI::BuildTopLevelAS(TSpan<const FRHI
     auto Out = std::make_shared<FVulkanAccelerationStructure>();
     Out->Handle = Handle;
     Out->StorageBuffer = std::move(Storage);
+    if (Out->StorageBuffer)
+    {
+        LiveASStorageBytes.fetch_add(Out->StorageBuffer->GetSize(), std::memory_order_relaxed);
+    }
     Out->DeviceAddress = vkGetAccelerationStructureDeviceAddressKHR(Device, &AddrInfo);
     Out->Device = Device;
     Out->bIsTLAS = true;

@@ -36,6 +36,9 @@ public:
     // Return false when the game mode procedurally builds or loads its own scene.
     virtual bool ShouldLoadDefaultScene() const { return false; }
 
+    // Return true when the engine should continue handling default free-cam and scene-driven F1~F4 hotkeys.
+    virtual bool WantsDefaultSceneControls() const { return false; }
+
     // Called once on GameThread after VulkanRHI, GPUScene, and RenderPipeline are ready.
     virtual bool OnInitialize(FGameModeContext& Ctx) = 0;
 

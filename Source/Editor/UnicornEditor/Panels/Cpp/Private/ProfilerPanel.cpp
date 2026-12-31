@@ -597,7 +597,9 @@ void SProfilerPanel::Draw(
     uint32 CulledPasses,
     uint64 PeakTransientBytes,
     uint64 ValidationErrors,
-    bool bFocusTimelineTab)
+    bool bFocusTimelineTab,
+    uint64 AliasedSavedBytes,
+    uint64 GPUSceneBytes)
 {
     const FString Title = LOCTEXT("Panel_Profiler", "内存与 GPU 剖析器").ToString() + "###ProfilerPanel";
     if (!ImGui::Begin(Title.c_str()))
@@ -617,11 +619,9 @@ void SProfilerPanel::Draw(
 
         if (ImGui::BeginTabItem("GPU Pass 与显存"))
         {
-            ImGui::Text("%s: %u   |   %s: %u   |   %s: %.2f MB   |   %s: ",
+            ImGui::Text("%s: %u   |   %s: %u   |   %s: ",
                 LOCTEXT("Profiler_ActivePasses", "活跃 RDG Pass").ToString().c_str(), ActivePasses,
                 LOCTEXT("Profiler_CulledPasses", "裁剪 Pass").ToString().c_str(), CulledPasses,
-                LOCTEXT("Profiler_PeakTransient", "瞬态显存峰值").ToString().c_str(),
-                static_cast<double>(PeakTransientBytes) / (1024.0 * 1024.0),
                 LOCTEXT("Profiler_Validation", "Vulkan 验证错误").ToString().c_str());
             ImGui::SameLine();
             ImGui::TextColored(ValidationErrors == 0 ? ImVec4(0.35f, 0.92f, 0.55f, 1.0f) : ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
@@ -629,9 +629,69 @@ void SProfilerPanel::Draw(
 
             const float RealGpuFrameMs = GDynamicRHI ? GDynamicRHI->GetLastFrameGpuTotalMs() : 0.0f;
             float SumPassMs = 0.0f;
-            for (const auto& S : Stats) { if (!S.bIsNull) SumPassMs += S.GpuTimeMs; }
+            uint64 SumStagePersistentBytes = 0;
+            for (const auto& S : Stats)
+            {
+                if (!S.bIsNull)
+                {
+                    SumPassMs += S.GpuTimeMs;
+                    SumStagePersistentBytes += S.Footprint.GpuPersistentBytes;
+                }
+            }
             ImGui::TextDisabled("真实 GPU 帧总跨度 (FrameBegin~End): %.2f ms   |   各阶段跨度累计 (含并行重叠): %.2f ms",
                 RealGpuFrameMs, SumPassMs);
+
+            // Real VRAM breakdown (VK_EXT_memory_budget + VMA + tracked live objects)
+            FRHIMemoryStats MemStats{};
+            if (GDynamicRHI && GDynamicRHI->GetMemoryStats(MemStats))
+            {
+                constexpr double ToMB = 1.0 / (1024.0 * 1024.0);
+                constexpr double ToGB = 1.0 / (1024.0 * 1024.0 * 1024.0);
+                const double UsageGB = static_cast<double>(MemStats.DeviceLocalUsageBytes) * ToGB;
+                const double TotalGB = std::max(0.01, static_cast<double>(MemStats.DeviceLocalTotalBytes) * ToGB);
+                const double BudgetGB = static_cast<double>(MemStats.DeviceLocalBudgetBytes) * ToGB;
+                const float Frac = static_cast<float>(std::clamp(UsageGB / TotalGB, 0.0, 1.0));
+                const uint64 ExternalBytes = (MemStats.DeviceLocalUsageBytes > MemStats.VmaDeviceBlockBytes)
+                    ? (MemStats.DeviceLocalUsageBytes - MemStats.VmaDeviceBlockBytes)
+                    : 0ull;
+
+                ImGui::Spacing();
+                char BarOverlay[128]{};
+                std::snprintf(BarOverlay, sizeof(BarOverlay), "进程专用显存: %.2f / %.2f GB (可用预算 %.2f GB)%s",
+                    UsageGB, TotalGB, BudgetGB,
+                    MemStats.bHasMemoryBudgetExt ? "" : " [无 VK_EXT_memory_budget]");
+                const ImVec4 BarCol = (Frac > 0.85f) ? ImVec4(0.92f, 0.30f, 0.28f, 1.0f)
+                                    : (Frac > 0.65f) ? ImVec4(0.92f, 0.68f, 0.22f, 1.0f)
+                                                     : ImVec4(0.22f, 0.66f, 0.90f, 1.0f);
+                ImGui::PushStyleColor(ImGuiCol_PlotHistogram, BarCol);
+                ImGui::ProgressBar(Frac, ImVec2(-1.0f, 16.0f), BarOverlay);
+                ImGui::PopStyleColor();
+
+                ImGui::Text("VMA 物理块: %.1f MB (对象 %.1f MB)  |  贴图: %.1f MB  |  缓冲: %.1f MB (含光追 AS: %.1f MB)  |  RDG 别名堆: %.1f MB",
+                    static_cast<double>(MemStats.VmaDeviceBlockBytes) * ToMB,
+                    static_cast<double>(MemStats.VmaDeviceAllocBytes) * ToMB,
+                    static_cast<double>(MemStats.LiveTextureBytes) * ToMB,
+                    static_cast<double>(MemStats.LiveBufferBytes) * ToMB,
+                    static_cast<double>(MemStats.LiveASBytes) * ToMB,
+                    static_cast<double>(MemStats.LiveAliasedHeapBytes) * ToMB);
+                ImGui::Text("驱动 / NGX (DLSS·DLRR) / Swapchain: %.1f MB  |  共享系统内存: %.1f MB  |  GPUScene: %.1f MB",
+                    static_cast<double>(ExternalBytes) * ToMB,
+                    static_cast<double>(MemStats.HostVisibleUsageBytes) * ToMB,
+                    static_cast<double>(GPUSceneBytes) * ToMB);
+                ImGui::Text("RDG 瞬态显存峰值: %.2f MB  |  RDG 显存别名节省: %.2f MB  |  各阶段持久化小计: %.2f MB",
+                    static_cast<double>(PeakTransientBytes) * ToMB,
+                    static_cast<double>(AliasedSavedBytes) * ToMB,
+                    static_cast<double>(SumStagePersistentBytes) * ToMB);
+                ImGui::TextDisabled("注：进程专用显存含 VMA、NGX DLSS/DLRR 模型、Swapchain 与驱动；任务管理器总计另含 DWM 与其他进程。");
+            }
+            else
+            {
+                ImGui::Text("%s: %.2f MB  |  RDG 显存别名节省: %.2f MB  |  各阶段持久化小计: %.2f MB",
+                    LOCTEXT("Profiler_PeakTransient", "瞬态显存峰值").ToString().c_str(),
+                    static_cast<double>(PeakTransientBytes) / (1024.0 * 1024.0),
+                    static_cast<double>(AliasedSavedBytes) / (1024.0 * 1024.0),
+                    static_cast<double>(SumStagePersistentBytes) / (1024.0 * 1024.0));
+            }
             ImGui::Separator();
             if (ImGui::BeginTable("##ProfilerTable", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
             {

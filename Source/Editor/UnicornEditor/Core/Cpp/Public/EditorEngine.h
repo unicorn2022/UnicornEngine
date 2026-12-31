@@ -14,6 +14,15 @@ struct VkDescriptorPool_T;
 struct VkDescriptorSet_T;
 struct VkSampler_T;
 
+enum class EEditorRenderResolutionPreset : uint8
+{
+    FitViewport = 0,
+    Res720P,
+    Res1080P,
+    Res2K,
+    Res4K
+};
+
 class UEditorEngine final : public UEngine
 {
 protected:
@@ -78,6 +87,8 @@ private:
     bool bDumpEditorUI = false;
     FIntPoint ViewportRTSize{ 960, 540 };
     FIntPoint PendingViewportSize{ 960, 540 };
+    EEditorRenderResolutionPreset RenderResPreset = EEditorRenderResolutionPreset::FitViewport;
+    bool bRenderResPresetDirty = false;
     bool bViewportRTInitialized = false;
     bool bViewportHovered = false;
     bool bGizmoActive = false;

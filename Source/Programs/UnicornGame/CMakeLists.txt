@@ -4,6 +4,7 @@ target_compile_definitions(UnicornGame PRIVATE WITH_EDITOR=0)
 
 target_link_libraries(UnicornGame PRIVATE
     Unicorn::Engine
+    Unicorn::UI
     Unicorn::Export
 )
 

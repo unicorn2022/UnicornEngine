@@ -130,6 +130,10 @@ bool FVulkanDynamicRHI::Initialize(void* NativeSDLWindow, uint32 Width, uint32 H
     VmaVulkanFunctions VmaFuncs{};
     VmaFuncs.vkGetInstanceProcAddr = vkGetInstanceProcAddr;
     VmaFuncs.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
+    if (bHasMemoryBudgetExt)
+    {
+        VmaFuncs.vkGetPhysicalDeviceMemoryProperties2KHR = vkGetPhysicalDeviceMemoryProperties2;
+    }
 
     VmaAllocatorCreateInfo AllocInfo{};
     AllocInfo.vulkanApiVersion = VK_API_VERSION_1_3;
@@ -137,6 +141,10 @@ bool FVulkanDynamicRHI::Initialize(void* NativeSDLWindow, uint32 Width, uint32 H
     AllocInfo.device = Device;
     AllocInfo.instance = Instance;
     AllocInfo.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT;
+    if (bHasMemoryBudgetExt)
+    {
+        AllocInfo.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
+    }
     AllocInfo.pVulkanFunctions = &VmaFuncs;
 
     if (vmaCreateAllocator(&AllocInfo, &Allocator) != VK_SUCCESS)
@@ -394,6 +402,9 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
         if (std::strcmp(E.extensionName, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) == 0) bHasASExt = true;
         if (std::strcmp(E.extensionName, VK_KHR_RAY_QUERY_EXTENSION_NAME) == 0) bHasRQExt = true;
         if (std::strcmp(E.extensionName, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME) == 0) bHasDeferredHostOps = true;
+#ifdef VK_EXT_memory_budget
+        if (std::strcmp(E.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) bHasMemoryBudgetExt = true;
+#endif
 #ifdef VK_EXT_calibrated_timestamps
         if (std::strcmp(E.extensionName, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME) == 0) bHasEXTCalibratedTimestamps = true;
 #endif
@@ -569,6 +580,12 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     if (bHasEXTCalibratedTimestamps)
     {
         DeviceExtensions.push_back(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME);
+    }
+#endif
+#ifdef VK_EXT_memory_budget
+    if (bHasMemoryBudgetExt)
+    {
+        DeviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     }
 #endif
 

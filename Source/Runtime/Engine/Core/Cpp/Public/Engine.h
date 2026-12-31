@@ -77,6 +77,15 @@ public:
     static FEngineInitParams ParseCommandLine(int Argc, char** Argv, bool bIsEditor = false);
     int32 Run(const FEngineInitParams& Params);
 
+    uint32 GetLastExecutedPasses() const { return LastExecutedPasses; }
+    uint32 GetLastCulledPasses() const { return LastCulledPasses; }
+    uint64 GetLastAliasedSavedBytes() const { return LastAliasedSavedBytes; }
+    uint64 GetTransientPoolPeakBytes() const;
+    float GetSmoothedFps() const { return SmoothedFps; }
+    void SyncBgmWithActiveSequence(bool bUserScrubbed = false) { SyncSceneBGMWithSequence(ActiveWorld.get(), bUserScrubbed); }
+    FSceneBgmStatus GetSceneBgmStatus() const;
+    void RequestExit() { bRunning = false; }
+
 protected:
     virtual bool OnPostInitialize() { return true; }
     virtual void OnPreShutdown() {}
@@ -91,7 +100,6 @@ protected:
 
     static void ApplyWindowIcon(SDL_Window* Window);
     void ResetAllTransientPools();
-    uint64 GetTransientPoolPeakBytes() const;
     uint32 GetTransientTexturePoolEntryCount() const;
     uint32 GetTransientBufferPoolEntryCount() const;
     void UpdateSceneBGM(const UWorld* World);
@@ -101,7 +109,6 @@ protected:
     double GetSceneBgmDurationSeconds() const;
     void SeekSceneBGM(double TimeSec);
     void SyncSceneBGMWithSequence(UWorld* World, bool bUserScrubbed = false);
-    FSceneBgmStatus GetSceneBgmStatus() const;
 
     FEngineInitParams InitParams;
     SDL_Window* Window = nullptr;
@@ -116,6 +123,8 @@ protected:
     uint32 GTIdHash = 0;
     uint32 LastCulledPasses = 0;
     uint32 LastExecutedPasses = 0;
+    uint64 LastAliasedSavedBytes = 0;
+    float SmoothedFps = 60.0f;
     bool bLookingWithMouse = false;
     bool bRunning = true;
     FString ActiveBgmPath;
@@ -128,6 +137,7 @@ class UGameEngine : public UEngine
 {
 public:
     void SetGameMode(TUniquePtr<IGameMode> InGameMode);
+    void UpdateSceneDrivenWindowTitle();
 
 protected:
     bool ShouldLoadDefaultScene() const override;

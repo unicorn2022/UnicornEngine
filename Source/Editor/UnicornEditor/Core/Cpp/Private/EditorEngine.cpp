@@ -1535,6 +1535,37 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             ImGui::TextColored(EditorUI::UiHexRGBA(0x38BDF8), "  |  %s", SceneStatusToast.c_str());
         }
 
+        // Top toolbar render resolution preset selector (5 tiers)
+        {
+            ImGui::Separator();
+            static const char* PresetLabels[] = { "适应视口", "720P", "1080P", "2K", "4K" };
+            static const char* PresetMenuLabels[] = {
+                "适应视口 (自动匹配)",
+                "720P (1280×720)",
+                "1080P (1920×1080)",
+                "2K (2560×1440)",
+                "4K (3840×2160)"
+            };
+            const int CurIdx = static_cast<int>(RenderResPreset);
+            const FString MenuLabel = FString("分辨率: ") + PresetLabels[CurIdx] + "###RenderResMenu";
+            if (ImGui::BeginMenu(MenuLabel.c_str()))
+            {
+                for (int i = 0; i < 5; ++i)
+                {
+                    if (ImGui::MenuItem(PresetMenuLabels[i], nullptr, i == CurIdx))
+                    {
+                        if (i != CurIdx)
+                        {
+                            RenderResPreset = static_cast<EEditorRenderResolutionPreset>(i);
+                            bRenderResPresetDirty = true;
+                            ShowSceneToast(FString("渲染分辨率已切换至: ") + PresetMenuLabels[i]);
+                        }
+                    }
+                }
+                ImGui::EndMenu();
+            }
+        }
+
         // Right-aligned live status readout matching Reference 1 top-right corner
         {
             const float FrameMs = (SmoothedFps > 0.1f) ? (1000.0f / SmoothedFps) : 0.0f;
@@ -1610,7 +1641,17 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         !bImporting, !bLookingWithMouse && !bImporting);
     bViewportHovered = VPRes.bHovered;
     bGizmoActive = VPRes.bGizmoActive;
-    PendingViewportSize = VPRes.DesiredSize;
+    switch (RenderResPreset)
+    {
+    case EEditorRenderResolutionPreset::Res720P:  PendingViewportSize = { 1280, 720 }; break;
+    case EEditorRenderResolutionPreset::Res1080P: PendingViewportSize = { 1920, 1080 }; break;
+    case EEditorRenderResolutionPreset::Res2K:    PendingViewportSize = { 2560, 1440 }; break;
+    case EEditorRenderResolutionPreset::Res4K:    PendingViewportSize = { 3840, 2160 }; break;
+    case EEditorRenderResolutionPreset::FitViewport:
+    default:
+        PendingViewportSize = VPRes.DesiredSize;
+        break;
+    }
 
     RenderGraphEditor.Draw(Pipeline, CachedStageStats, ViewportRTSize, InspectSelection);
     bool bFocusDetails = false;
@@ -1684,7 +1725,8 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         }
     }
     ProfilerPanel.Draw(CachedStageStats, CachedSceneStats, LastExecutedPasses, LastCulledPasses,
-        GetTransientPoolPeakBytes(), VulkanRHI.GetValidationErrorCount(), bRequestFocusProfilerTimeline);
+        GetTransientPoolPeakBytes(), VulkanRHI.GetValidationErrorCount(), bRequestFocusProfilerTimeline,
+        LastAliasedSavedBytes, GPUScene.GetGpuPersistentBytes());
     bRequestFocusProfilerTimeline = false;
 
     if (ActiveImportTask && ActiveImportTask->Progress)
@@ -1787,12 +1829,14 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
 
         bImporting = (ActiveImportTask != nullptr);
 
-        // Debounce offscreen ViewportRT resize while dragging splitters (left mouse button held)
+        // Debounce offscreen ViewportRT resize while dragging splitters (left mouse button held),
+        // but apply fixed resolution preset switches immediately.
         const bool bLeftMouseDown = (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON(SDL_BUTTON_LEFT)) != 0;
         if (!bImporting &&
             (PendingViewportSize.X != ViewportRTSize.X || PendingViewportSize.Y != ViewportRTSize.Y) &&
-            (!bLeftMouseDown || FrameIndex <= 2))
+            (bRenderResPresetDirty || !bLeftMouseDown || FrameIndex <= 2))
         {
+            bRenderResPresetDirty = false;
             RecreateViewportRT(static_cast<uint32>(PendingViewportSize.X), static_cast<uint32>(PendingViewportSize.Y));
         }
 
@@ -1884,6 +1928,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                 Builder.Execute(RHICmdList);
                 LastCulledPasses = Builder.GetCulledPassCount();
                 LastExecutedPasses = Builder.GetExecutedPassCount();
+                LastAliasedSavedBytes = Builder.GetAliasedSavedBytes();
 
                 VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/true);
             });
@@ -2025,6 +2070,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                 BufPool.SweepExpired(120);
                 LastCulledPasses = Builder.GetCulledPassCount();
                 LastExecutedPasses = Builder.GetExecutedPassCount();
+                LastAliasedSavedBytes = Builder.GetAliasedSavedBytes();
             }
 
             // Finish RT active CPU frame span BEFORE SubmitCommandPacket so RHI queue

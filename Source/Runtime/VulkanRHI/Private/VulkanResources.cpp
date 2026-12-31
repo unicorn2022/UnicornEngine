@@ -15,13 +15,18 @@ FVulkanBuffer::~FVulkanBuffer()
         uint32 Slot = BindlessIndex;
         const bool bOwnBuf = bOwnsBuffer;
         const bool bOwnAlloc = bOwnsAllocation;
+        const uint64 AllocSize = VmaAllocSizeBytes;
         FRHIMemoryHeapRef HeldHeap = std::move(AliasedHeap);
-        VkRHI->EnqueueDeferredDeletion([VkRHI, Alloc, B, A, Slot, bOwnBuf, bOwnAlloc, HeldHeap = std::move(HeldHeap)]() mutable {
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Alloc, B, A, Slot, bOwnBuf, bOwnAlloc, AllocSize, HeldHeap = std::move(HeldHeap)]() mutable {
             if (bOwnBuf && B != VK_NULL_HANDLE)
             {
                 if (bOwnAlloc && Alloc)
                 {
                     vmaDestroyBuffer(Alloc, B, A);
+                    if (GDynamicRHI == VkRHI && AllocSize > 0)
+                    {
+                        VkRHI->LiveBufferAllocBytes.fetch_sub(AllocSize, std::memory_order_relaxed);
+                    }
                 }
                 else if (GDynamicRHI == VkRHI && VkRHI->Device != VK_NULL_HANDLE)
                 {
@@ -66,10 +71,15 @@ FVulkanMemoryHeap::~FVulkanMemoryHeap()
         auto* VkRHI = static_cast<FVulkanDynamicRHI*>(GDynamicRHI);
         VmaAllocator VmaAlloc = Allocator;
         VmaAllocation Alloc = Allocation;
-        VkRHI->EnqueueDeferredDeletion([VmaAlloc, Alloc]() {
+        const uint64 AllocSize = VmaAllocSizeBytes;
+        VkRHI->EnqueueDeferredDeletion([VkRHI, VmaAlloc, Alloc, AllocSize]() {
             if (VmaAlloc != VK_NULL_HANDLE && Alloc != VK_NULL_HANDLE)
             {
                 vmaFreeMemory(VmaAlloc, Alloc);
+                if (GDynamicRHI == VkRHI && AllocSize > 0)
+                {
+                    VkRHI->LiveAliasedHeapAllocBytes.fetch_sub(AllocSize, std::memory_order_relaxed);
+                }
             }
         });
     }
@@ -87,11 +97,12 @@ FVulkanTexture::~FVulkanTexture()
         VmaAllocation Alloc = Allocation;
         VmaAllocator VmaAlloc = Allocator;
         bool bFreeAlloc = bOwnsAllocation;
+        const uint64 AllocSize = VmaAllocSizeBytes;
         FRHIMemoryHeapRef HeldHeap = std::move(AliasedHeap);
         uint32 TexSlot = BindlessIndex;
         TArray<uint32> UavSlots = std::move(MipBindlessUAVIndices);
         uint32 FallbackUavSlot = UavSlots.empty() ? BindlessUAVIndex : UINT32_MAX;
-        VkRHI->EnqueueDeferredDeletion([VkRHI, Dev, View, MipViews, Img, Alloc, VmaAlloc, bFreeAlloc, HeldHeap, TexSlot, UavSlots, FallbackUavSlot]() {
+        VkRHI->EnqueueDeferredDeletion([VkRHI, Dev, View, MipViews, Img, Alloc, VmaAlloc, bFreeAlloc, AllocSize, HeldHeap, TexSlot, UavSlots, FallbackUavSlot]() {
             if (Dev != VK_NULL_HANDLE)
             {
                 for (VkImageView MV : MipViews)
@@ -111,6 +122,10 @@ FVulkanTexture::~FVulkanTexture()
                 if (bFreeAlloc && VmaAlloc != VK_NULL_HANDLE)
                 {
                     vmaDestroyImage(VmaAlloc, Img, Alloc);
+                    if (GDynamicRHI == VkRHI && AllocSize > 0)
+                    {
+                        VkRHI->LiveTextureAllocBytes.fetch_sub(AllocSize, std::memory_order_relaxed);
+                    }
                 }
                 else if (Dev != VK_NULL_HANDLE)
                 {
@@ -229,6 +244,8 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
 
     VmaAllocationInfo ResultInfo{};
     check(vmaCreateBuffer(Allocator, &BufInfo, &VmaInfo, &Out->Buffer, &Out->Allocation, &ResultInfo) == VK_SUCCESS);
+    Out->VmaAllocSizeBytes = ResultInfo.size;
+    LiveBufferAllocBytes.fetch_add(ResultInfo.size, std::memory_order_relaxed);
     if (CompletedFrames.load(std::memory_order_relaxed) >= 5)
     {
         SteadyStateBufferCreateCount.fetch_add(1, std::memory_order_relaxed);
@@ -332,7 +349,10 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
     Out->Desc.MipLevels = ActualMips;
     Out->bOwnsImage = true;
 
-    check(vmaCreateImage(Allocator, &ImgInfo, &VmaInfo, &Out->Image, &Out->Allocation, nullptr) == VK_SUCCESS);
+    VmaAllocationInfo ResultInfo{};
+    check(vmaCreateImage(Allocator, &ImgInfo, &VmaInfo, &Out->Image, &Out->Allocation, &ResultInfo) == VK_SUCCESS);
+    Out->VmaAllocSizeBytes = ResultInfo.size;
+    LiveTextureAllocBytes.fetch_add(ResultInfo.size, std::memory_order_relaxed);
 
     VkImageViewCreateInfo ViewInfo{};
     ViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -607,13 +627,16 @@ FRHIMemoryHeapRef FVulkanDynamicRHI::CreateAliasingMemoryHeap(uint64 SizeBytes, 
     Heap->MemoryTypeBits = MemoryTypeBits;
     Heap->DebugName = DebugName;
 
-    const VkResult Res = vmaAllocateMemory(Allocator, &MemReqs, &VmaInfo, &Heap->Allocation, nullptr);
+    VmaAllocationInfo ResultInfo{};
+    const VkResult Res = vmaAllocateMemory(Allocator, &MemReqs, &VmaInfo, &Heap->Allocation, &ResultInfo);
     if (Res != VK_SUCCESS)
     {
         UNICORN_LOG(LogVulkanRHI, Warning, "CreateAliasingMemoryHeap 失败 (%s, %llu B, VkResult=%d)",
             DebugName.c_str(), static_cast<unsigned long long>(SizeBytes), static_cast<int>(Res));
         return nullptr;
     }
+    Heap->VmaAllocSizeBytes = ResultInfo.size;
+    LiveAliasedHeapAllocBytes.fetch_add(ResultInfo.size, std::memory_order_relaxed);
     return Heap;
 }
 
@@ -787,6 +810,80 @@ bool FVulkanDynamicRHI::GetGpuMemoryHeapBudget(uint64& OutAllocatedBytes, uint64
             OutUsageBytes += Budgets[i].usage;
         }
     }
+    return true;
+}
+
+bool FVulkanDynamicRHI::GetMemoryStats(FRHIMemoryStats& OutStats) const
+{
+    OutStats = {};
+    if (Allocator == VK_NULL_HANDLE || PhysicalDevice == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+
+    VkPhysicalDeviceMemoryProperties MemProps{};
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT BudgetProps{};
+    BudgetProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
+    bool bGotExtBudget = false;
+#ifdef VK_EXT_memory_budget
+    if (bHasMemoryBudgetExt && vkGetPhysicalDeviceMemoryProperties2 != nullptr)
+    {
+        VkPhysicalDeviceMemoryProperties2 Props2{};
+        Props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
+        Props2.pNext = &BudgetProps;
+        vkGetPhysicalDeviceMemoryProperties2(PhysicalDevice, &Props2);
+        MemProps = Props2.memoryProperties;
+        bGotExtBudget = true;
+    }
+#endif
+    if (!bGotExtBudget)
+    {
+        vkGetPhysicalDeviceMemoryProperties(PhysicalDevice, &MemProps);
+    }
+
+    VmaBudget Budgets[VK_MAX_MEMORY_HEAPS]{};
+    vmaGetHeapBudgets(Allocator, Budgets);
+
+    OutStats.bHasMemoryBudgetExt = bGotExtBudget;
+    for (uint32 i = 0; i < MemProps.memoryHeapCount; ++i)
+    {
+        const bool bDeviceLocal = (MemProps.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0;
+        if (bDeviceLocal)
+        {
+            OutStats.DeviceLocalTotalBytes += MemProps.memoryHeaps[i].size;
+            OutStats.VmaDeviceBlockBytes += Budgets[i].statistics.blockBytes;
+            OutStats.VmaDeviceAllocBytes += Budgets[i].statistics.allocationBytes;
+            if (bGotExtBudget)
+            {
+                OutStats.DeviceLocalUsageBytes += BudgetProps.heapUsage[i];
+                OutStats.DeviceLocalBudgetBytes += BudgetProps.heapBudget[i];
+            }
+            else
+            {
+                OutStats.DeviceLocalUsageBytes += Budgets[i].usage;
+                OutStats.DeviceLocalBudgetBytes += Budgets[i].budget;
+            }
+        }
+        else
+        {
+            OutStats.VmaHostAllocBytes += Budgets[i].statistics.allocationBytes;
+            if (bGotExtBudget)
+            {
+                OutStats.HostVisibleUsageBytes += BudgetProps.heapUsage[i];
+                OutStats.HostVisibleBudgetBytes += BudgetProps.heapBudget[i];
+            }
+            else
+            {
+                OutStats.HostVisibleUsageBytes += Budgets[i].usage;
+                OutStats.HostVisibleBudgetBytes += Budgets[i].budget;
+            }
+        }
+    }
+
+    OutStats.LiveTextureBytes = LiveTextureAllocBytes.load(std::memory_order_relaxed);
+    OutStats.LiveBufferBytes = LiveBufferAllocBytes.load(std::memory_order_relaxed);
+    OutStats.LiveAliasedHeapBytes = LiveAliasedHeapAllocBytes.load(std::memory_order_relaxed);
+    OutStats.LiveASBytes = LiveASStorageBytes.load(std::memory_order_relaxed);
     return true;
 }
 

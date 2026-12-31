@@ -1,4 +1,5 @@
 #include "Engine.h"
+#include "DefaultRuntimeGameMode.h"
 #include "GameExporter.h"
 #include "Misc/Paths.h"
 
@@ -79,5 +80,6 @@ int main(int Argc, char** Argv)
         return ExportExitCode;
     }
     UGameEngine Engine;
+    Engine.SetGameMode(std::make_unique<FDefaultRuntimeGameMode>());
     return Engine.Run(UEngine::ParseCommandLine(Argc, Argv, /*bIsEditor=*/false));
 }

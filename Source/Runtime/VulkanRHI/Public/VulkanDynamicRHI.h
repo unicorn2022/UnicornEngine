@@ -20,6 +20,7 @@ public:
     FString DebugName;
 
     FRHIMemoryHeapRef AliasedHeap;
+    uint64 VmaAllocSizeBytes = 0;
     bool bOwnsBuffer = true;
     bool bOwnsAllocation = true;
     ~FVulkanBuffer() override;
@@ -39,6 +40,7 @@ public:
     uint64 SizeBytes = 0;
     uint64 Alignment = 65536;
     uint32 MemoryTypeBits = 0;
+    uint64 VmaAllocSizeBytes = 0;
     FString DebugName;
 
     ~FVulkanMemoryHeap() override;
@@ -58,6 +60,7 @@ public:
     VmaAllocation Allocation = VK_NULL_HANDLE;
     VmaAllocator Allocator = VK_NULL_HANDLE;
     FRHIMemoryHeapRef AliasedHeap;
+    uint64 VmaAllocSizeBytes = 0;
     bool bOwnsImage = true;
     bool bOwnsAllocation = true;
     bool bIsSwapchainImage = false;
@@ -160,6 +163,7 @@ public:
     ~FVulkanAccelerationStructure() override;
     const FString& GetDebugName() const override { return DebugName; }
     uint64 GetDeviceAddress() const override { return DeviceAddress; }
+    uint64 GetStorageSizeBytes() const override { return StorageBuffer ? StorageBuffer->GetSize() : 0ull; }
 };
 
 class FVulkanDynamicRHI;
@@ -224,6 +228,7 @@ public:
     FRHITextureRef CreateAliasedTexture2D(const FRHITextureDesc& Desc, const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes) override;
     FRHIBufferRef CreateAliasedBuffer(const FRHIBufferDesc& Desc, const FRHIMemoryHeapRef& Heap, uint64 OffsetBytes) override;
     bool GetGpuMemoryHeapBudget(uint64& OutAllocatedBytes, uint64& OutUsageBytes) const override;
+    bool GetMemoryStats(FRHIMemoryStats& OutStats) const override;
     bool ReadbackTexture2D(const FRHITextureRef& Texture, TArray<uint8>& OutRGBA8, ERHIAccess CurrentAccess = ERHIAccess::SRVGraphics) override;
     FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) override;
     FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) override;
@@ -276,6 +281,10 @@ public:
     VkPipelineCache PipelineCache = VK_NULL_HANDLE;
     uint32 MinASScratchAlignment = 256;
     bool bASUpdateAfterBind = false;
+    std::atomic<uint64> LiveTextureAllocBytes{ 0 };
+    std::atomic<uint64> LiveBufferAllocBytes{ 0 };
+    std::atomic<uint64> LiveAliasedHeapAllocBytes{ 0 };
+    std::atomic<uint64> LiveASStorageBytes{ 0 };
 
     struct FPipelineLayoutKey
     {
@@ -417,6 +426,7 @@ private:
     float LastFrameGpuTotalMs = 0.0f;
     bool bHasEXTCalibratedTimestamps = false;
     bool bUseKHRCalibratedTimestamps = false;
+    bool bHasMemoryBudgetExt = false;
     bool SampleCalibratedTimestamps(uint64& OutGpuTicks, uint64& OutCpuUs) const;
     mutable std::mutex TimestampMutex;
     TMap<FString, float> PassGpuTimesMs;

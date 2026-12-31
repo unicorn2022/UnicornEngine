@@ -429,7 +429,8 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
     UniqueMeshletCount = static_cast<uint32>(Meshlets.size());
     InstanceCount = static_cast<uint32>(Instances.size());
     MeshletInstanceCount = static_cast<uint32>(MeshletInstances.size());
-    GpuPersistentBytes = VBBytes + IBBytes + UVBytes + LTBytes + MLBytes + InstBytes + MLInstBytes + MatBytes;
+    GpuPersistentBytes = VBBytes + IBBytes + UVBytes + LTBytes + MLBytes + InstBytes + MLInstBytes + MatBytes +
+                         OvBytes * static_cast<uint64>(GMaxFramesInFlight);
 
     // Upload RayQuery triangle index / material / instance lookup buffers + BLAS/TLAS
     if (!RTOpaqueIndices.empty() && !RTInstanceInfos.empty())
@@ -503,7 +504,13 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                     EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
                     FString("GPUScene_SkinnedRTInstances_") + std::to_string(s)
                 });
+                if (SkinnedRTInstBuffers[s])
+                {
+                    GpuPersistentBytes += SkinnedRTInstBuffers[s]->GetSize();
+                }
             }
+            for (const auto& B : ModelBLASList) { if (B) GpuPersistentBytes += B->GetStorageSizeBytes(); }
+            for (const auto& B : ModelMaskedBLASList) { if (B) GpuPersistentBytes += B->GetStorageSizeBytes(); }
 
             TArray<FRHITLASInstanceDesc> TLASInstances;
             TLASInstances.reserve(CachedRTInstanceBindings.size());
@@ -526,6 +533,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 TLAS = RHI.BuildTopLevelAS(TLASInstances, "GPUScene_TLAS");
                 if (TLAS)
                 {
+                    GpuPersistentBytes += TLAS->GetStorageSizeBytes();
                     TLASVersion = 1;
                     ActiveTLASSlot = 0;
                     for (uint32 s = 0; s < GMaxFramesInFlight; ++s)

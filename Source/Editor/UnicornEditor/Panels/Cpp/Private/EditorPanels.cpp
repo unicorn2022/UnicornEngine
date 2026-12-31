@@ -488,12 +488,48 @@ FViewportPanelResult SViewportPanel::Draw(
             Res.DesiredSize = CurrentRTSize;
         }
 
-        const ImVec2 ImgPos = ImGui::GetCursorScreenPos();
-        if (ImGuiViewportTexId)
+        const ImVec2 PanelPos = ImGui::GetCursorScreenPos();
+        ImDrawList* BgDL = ImGui::GetWindowDrawList();
+        if (Avail.x > 1.0f && Avail.y > 1.0f)
         {
-            ImGui::Image(reinterpret_cast<ImTextureID>(ImGuiViewportTexId), ImVec2(Avail.x, Avail.y));
+            BgDL->AddRectFilled(PanelPos, ImVec2(PanelPos.x + Avail.x, PanelPos.y + Avail.y), EditorUI::UiHexCol32(0x0B0E14));
         }
+
+        // Preserve render target aspect ratio inside the viewport panel (letterbox/pillarbox when fixed preset differs)
+        ImVec2 DrawPos = PanelPos;
+        ImVec2 DrawSize = Avail;
+        if (Avail.x > 1.0f && Avail.y > 1.0f && CurrentRTSize.X > 0 && CurrentRTSize.Y > 0)
+        {
+            const float AvailAspect = Avail.x / Avail.y;
+            const float RTAspect = static_cast<float>(CurrentRTSize.X) / static_cast<float>(CurrentRTSize.Y);
+            if (std::abs(RTAspect - AvailAspect) > 0.01f)
+            {
+                if (RTAspect > AvailAspect)
+                {
+                    DrawSize.x = Avail.x;
+                    DrawSize.y = Avail.x / RTAspect;
+                    DrawPos.y = PanelPos.y + (Avail.y - DrawSize.y) * 0.5f;
+                }
+                else
+                {
+                    DrawSize.y = Avail.y;
+                    DrawSize.x = Avail.y * RTAspect;
+                    DrawPos.x = PanelPos.x + (Avail.x - DrawSize.x) * 0.5f;
+                }
+            }
+        }
+
+        if (ImGuiViewportTexId && DrawSize.x > 1.0f && DrawSize.y > 1.0f)
+        {
+            ImGui::SetCursorScreenPos(DrawPos);
+            ImGui::Image(reinterpret_cast<ImTextureID>(ImGuiViewportTexId), DrawSize);
+        }
+        // Keep full Avail reserved so child layouts and hover checks cover letterbox bars too
+        ImGui::SetCursorScreenPos(PanelPos);
+        ImGui::Dummy(ImVec2(std::max(1.0f, Avail.x), std::max(1.0f, Avail.y)));
         Res.bHovered = ImGui::IsWindowHovered();
+
+        const ImVec2 ImgPos = DrawPos;
 
         // Hotkeys W/E/R switch Gizmo mode when RMB fly is inactive
         if (bAllowHotkeys && !IO.WantTextInput)
@@ -510,7 +546,7 @@ FViewportPanelResult SViewportPanel::Draw(
             {
                 Res.bGizmoActive = DrawAndInteractGizmo(
                     *World, *SelNode, SceneView,
-                    ImgPos.x, ImgPos.y, Avail.x, Avail.y,
+                    DrawPos.x, DrawPos.y, DrawSize.x, DrawSize.y,
                     Res.bHovered, bAllowGizmo);
             }
         }

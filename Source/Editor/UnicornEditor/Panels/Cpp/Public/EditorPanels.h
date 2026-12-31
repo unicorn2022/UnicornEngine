@@ -117,7 +117,9 @@ public:
         uint32 CulledPasses,
         uint64 PeakTransientBytes,
         uint64 ValidationErrors,
-        bool bFocusTimelineTab = false);
+        bool bFocusTimelineTab = false,
+        uint64 AliasedSavedBytes = 0,
+        uint64 GPUSceneBytes = 0);
 
 private:
     void DrawThreeThreadTimelineTab(const FSceneGeometryStats& SceneStats);

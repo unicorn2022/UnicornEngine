@@ -619,7 +619,7 @@ FEngineInitParams UEngine::ParseCommandLine(int Argc, char** Argv, bool bIsEdito
         if (std::strcmp(Argv[i], "--pie") == 0)
         {
             P.bPIEMode = true;
-            P.WindowTitle = "UnicornEngine [PIE] | 右键+WASD漫游 | 空格:序列 | F1/F2/F3:待机/行走/奔跑 | F4:切换模式 | ESC:退出";
+            P.WindowTitle = "UnicornEngine [PIE] | 右键+WASD漫游 | ESC:菜单";
             continue;
         }
         if (i + 1 >= Argc) break;
@@ -1092,6 +1092,11 @@ int32 UEngine::Run(const FEngineInitParams& Params)
             : (bWasSuspended ? 0.0f : std::min(0.1f, std::chrono::duration<float>(Now - LastFrameTime).count()));
         bWasSuspended = false;
         LastFrameTime = Now;
+        if (DeltaSec > 0.0001f)
+        {
+            const float InstFps = 1.0f / DeltaSec;
+            SmoothedFps = (FrameIndex < 2) ? InstFps : (SmoothedFps * 0.90f + InstFps * 0.10f);
+        }
 
         if (VulkanRHI.GetViewport() && VulkanRHI.GetViewport()->NeedsResize())
         {
@@ -1155,6 +1160,24 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     const uint64 ValErrors = VulkanRHI.GetValidationErrorCount();
     uint64 VmaAllocBytes = 0, VmaUsageBytes = 0;
     VulkanRHI.GetGpuMemoryHeapBudget(VmaAllocBytes, VmaUsageBytes);
+    FRHIMemoryStats MemStats{};
+    VulkanRHI.GetMemoryStats(MemStats);
+
+    UNICORN_LOG(LogTemp, Display,
+        "显存汇总 | ExtBudget=%s | 专用显存=%.2f/%.2f GB (预算 %.2f GB) | VMA块=%.1f MB (对象 %.1f MB) | 贴图=%.1f MB 缓冲=%.1f MB (AS=%.1f MB) 别名堆=%.1f MB | GPUScene=%.1f MB | 共享=%.1f MB | RDG别名节省=%.2f MB",
+        MemStats.bHasMemoryBudgetExt ? "YES" : "NO",
+        static_cast<double>(MemStats.DeviceLocalUsageBytes) / (1024.0 * 1024.0 * 1024.0),
+        static_cast<double>(MemStats.DeviceLocalTotalBytes) / (1024.0 * 1024.0 * 1024.0),
+        static_cast<double>(MemStats.DeviceLocalBudgetBytes) / (1024.0 * 1024.0 * 1024.0),
+        static_cast<double>(MemStats.VmaDeviceBlockBytes) / (1024.0 * 1024.0),
+        static_cast<double>(MemStats.VmaDeviceAllocBytes) / (1024.0 * 1024.0),
+        static_cast<double>(MemStats.LiveTextureBytes) / (1024.0 * 1024.0),
+        static_cast<double>(MemStats.LiveBufferBytes) / (1024.0 * 1024.0),
+        static_cast<double>(MemStats.LiveASBytes) / (1024.0 * 1024.0),
+        static_cast<double>(MemStats.LiveAliasedHeapBytes) / (1024.0 * 1024.0),
+        static_cast<double>(GPUScene.GetGpuPersistentBytes()) / (1024.0 * 1024.0),
+        static_cast<double>(MemStats.HostVisibleUsageBytes) / (1024.0 * 1024.0),
+        static_cast<double>(LastAliasedSavedBytes) / (1024.0 * 1024.0));
 
     UNICORN_LOG(LogTemp, Display,
         "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB (TexPool=%u BufPool=%u) | VMA物理显存=%.2f MB (使用=%.2f MB) | RDG别名=%s | RuntimeImmediateSubmits=%llu | SteadyBufCreates=%llu SteadyASCreates=%llu | RealGpuFrame=%.2f ms | 退出=%.2f ms | ValidationErrors=%llu",
@@ -1259,6 +1282,87 @@ FGameModeContext UGameEngine::BuildGameModeContext()
     return Ctx;
 }
 
+void UGameEngine::UpdateSceneDrivenWindowTitle()
+{
+    if (!Window) return;
+    if (GameMode && !GameMode->WantsDefaultSceneControls() && !InitParams.bPIEMode)
+    {
+        return;
+    }
+    const FString Prefix = InitParams.bPIEMode ? "UnicornEngine [PIE]" : "UnicornEngine";
+    if (!ActiveWorld)
+    {
+        SDL_SetWindowTitle(Window, (Prefix + " | ESC:菜单").c_str());
+        return;
+    }
+
+    if (ActiveWorld->AnimationSequences.size() > 1)
+    {
+        const int32 ActiveIdx = std::clamp(
+            ActiveWorld->ActiveSequenceIndex,
+            0,
+            static_cast<int32>(ActiveWorld->AnimationSequences.size()) - 1);
+        const FString SeqName = ActiveWorld->AnimationSequences[ActiveIdx].Name;
+        const size_t QuickCount = std::min<size_t>(4, ActiveWorld->AnimationSequences.size());
+        FString Title = Prefix + " | 曲目: " + SeqName + " | F1~F" + std::to_string(QuickCount) +
+                        ":切曲 | 空格:播放/暂停 | ESC:菜单";
+        SDL_SetWindowTitle(Window, Title.c_str());
+        return;
+    }
+
+    // Detect if scene has a skeletal character with multiple states or clips
+    FSceneNode* SkelNode = nullptr;
+    TArray<FString> Labels;
+    for (const auto& N : ActiveWorld->Nodes)
+    {
+        if (!N || N->Type != ESceneNodeType::SkeletalMesh) continue;
+        if (N->SkelStateMachine.States.size() >= 2)
+        {
+            SkelNode = N.get();
+            for (const auto& S : N->SkelStateMachine.States)
+            {
+                if (Labels.size() >= 3) break;
+                Labels.push_back(S.Name);
+            }
+            break;
+        }
+        if (N->SkelMesh && N->SkelMesh->RenderData.Skeleton.Clips.size() >= 2)
+        {
+            SkelNode = N.get();
+            for (const auto& A : N->SkelMesh->RenderData.Skeleton.Clips)
+            {
+                if (Labels.size() >= 3) break;
+                Labels.push_back(A.Name);
+            }
+            break;
+        }
+    }
+
+    if (SkelNode && !Labels.empty())
+    {
+        FString Hint;
+        for (size_t i = 0; i < Labels.size(); ++i)
+        {
+            if (i > 0) Hint += " ";
+            Hint += "F" + std::to_string(i + 1) + ":" + Labels[i];
+        }
+        const char* ModeName = (SkelNode->SkelAnimMode == ESkeletalAnimMode::Sequencer) ? "序列" :
+                               (SkelNode->SkelAnimMode == ESkeletalAnimMode::StateMachine) ? "状态机" : "单片段";
+        FString Title = Prefix + " [" + ModeName + "] | " + Hint + " | F4:切换模式 | ESC:菜单";
+        SDL_SetWindowTitle(Window, Title.c_str());
+        return;
+    }
+
+    if (!ActiveWorld->AnimationSequence.Tracks.empty())
+    {
+        SDL_SetWindowTitle(Window, (Prefix + " | 右键+WASD漫游 | 空格:序列 | ESC:菜单").c_str());
+    }
+    else
+    {
+        SDL_SetWindowTitle(Window, (Prefix + " | 右键+WASD漫游 | ESC:菜单").c_str());
+    }
+}
+
 bool UGameEngine::HandleEvent(const SDL_Event& Ev)
 {
     if (GameMode)
@@ -1266,11 +1370,16 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
         FGameModeContext Ctx = BuildGameModeContext();
         if (GameMode->OnEvent(Ctx, Ev))
         {
+            if (!GameMode->WantsDefaultSceneControls() && bLookingWithMouse)
+            {
+                bLookingWithMouse = false;
+                SDL_SetRelativeMouseMode(SDL_FALSE);
+            }
             return true;
         }
     }
     if (UEngine::HandleEvent(Ev)) return true;
-    if (GameMode) return false;
+    if (GameMode && !GameMode->WantsDefaultSceneControls()) return false;
 
     if (Ev.type == SDL_KEYDOWN)
     {
@@ -1328,72 +1437,101 @@ bool UGameEngine::HandleEvent(const SDL_Event& Ev)
             ActiveWorld->bEnablePointLights = !ActiveWorld->bEnablePointLights;
             UNICORN_LOG(LogTemp, Display, "动态点光源已%s", ActiveWorld->bEnablePointLights ? "开启" : "关闭");
         }
-        else if (InitParams.bPIEMode && ActiveWorld)
+        else if (ActiveWorld && Ev.key.repeat == 0 &&
+                 (Ev.key.keysym.sym == SDLK_SPACE ||
+                  Ev.key.keysym.sym == SDLK_F1 || Ev.key.keysym.sym == SDLK_F2 ||
+                  Ev.key.keysym.sym == SDLK_F3 || Ev.key.keysym.sym == SDLK_F4))
         {
-            auto SetAllSkeletalSpeed = [&](float Speed, const char* Label)
+            if (Ev.key.keysym.sym == SDLK_SPACE)
             {
-                for (const auto& N : ActiveWorld->Nodes)
+                if (!ActiveWorld->AnimationSequences.empty() || !ActiveWorld->AnimationSequence.Tracks.empty())
                 {
-                    if (!N || N->Type != ESceneNodeType::SkeletalMesh) continue;
-                    N->SkelAnimMode = ESkeletalAnimMode::StateMachine;
-                    if (N->SkelStateMachine.States.empty() && N->SkelMesh && N->SkelMesh->HasSkeleton())
+                    ActiveWorld->AnimationSequence.bPlaying = !ActiveWorld->AnimationSequence.bPlaying;
+                    SyncSceneBGMWithSequence(ActiveWorld.get(), /*bUserScrubbed=*/false);
+                    UNICORN_LOG(LogTemp, Display, "动画序列已%s", ActiveWorld->AnimationSequence.bPlaying ? "播放" : "暂停");
+                }
+            }
+            else
+            {
+                const int32 FIdx = (Ev.key.keysym.sym == SDLK_F1) ? 0
+                                 : (Ev.key.keysym.sym == SDLK_F2) ? 1
+                                 : (Ev.key.keysym.sym == SDLK_F3) ? 2 : 3;
+                if (ActiveWorld->AnimationSequences.size() > 1)
+                {
+                    if (FIdx < static_cast<int32>(ActiveWorld->AnimationSequences.size()))
                     {
-                        N->SkelStateMachine = FAnimStateMachine::CreateDefaultForSkeleton(N->SkelMesh->RenderData.Skeleton);
+                        ActiveWorld->SetActiveAnimationSequence(FIdx, true);
+                        ActiveWorld->AnimationSequence.bPlaying = true;
+                        SyncSceneBGMWithSequence(ActiveWorld.get(), /*bUserScrubbed=*/true);
+                        UpdateSceneDrivenWindowTitle();
+                        UNICORN_LOG(LogTemp, Display, "已切换场景动画序列 [%d] -> %s",
+                            FIdx, ActiveWorld->AnimationSequences[FIdx].Name.c_str());
                     }
-                    N->SkelStateMachine.SetFloatParam("Speed", Speed);
                 }
-                if (Window)
+                else
                 {
-                    FString Title = FString("UnicornEngine [PIE - 状态机: ") + Label +
-                                    "] | F1待机 F2行走 F3奔跑 F4切回序列 | 空格:序列 | ESC:退出";
-                    SDL_SetWindowTitle(Window, Title.c_str());
-                }
-                UNICORN_LOG(LogTemp, Display, "[PIE] 状态机 Speed=%.0f (%s)", Speed, Label);
-            };
+                    // Check if scene has a skeletal node with multiple states or clips
+                    bool bHasMultiStateSkel = false;
+                    for (const auto& N : ActiveWorld->Nodes)
+                    {
+                        if (!N || N->Type != ESceneNodeType::SkeletalMesh) continue;
+                        const bool bMulti = (N->SkelStateMachine.States.size() >= 2) ||
+                                            (N->SkelMesh && N->SkelMesh->RenderData.Skeleton.Clips.size() >= 2);
+                        if (!bMulti) continue;
+                        bHasMultiStateSkel = true;
 
-            if (Ev.key.keysym.sym == SDLK_SPACE && Ev.key.repeat == 0)
-            {
-                ActiveWorld->AnimationSequence.bPlaying = !ActiveWorld->AnimationSequence.bPlaying;
-                SyncSceneBGMWithSequence(ActiveWorld.get(), /*bUserScrubbed=*/false);
-                UNICORN_LOG(LogTemp, Display, "[PIE] 动画序列已%s", ActiveWorld->AnimationSequence.bPlaying ? "播放" : "暂停");
-            }
-            else if (Ev.key.keysym.sym == SDLK_F1)
-            {
-                SetAllSkeletalSpeed(0.0f, "待机/Survey");
-            }
-            else if (Ev.key.keysym.sym == SDLK_F2)
-            {
-                SetAllSkeletalSpeed(120.0f, "行走/Walk");
-            }
-            else if (Ev.key.keysym.sym == SDLK_F3)
-            {
-                SetAllSkeletalSpeed(300.0f, "奔跑/Run");
-            }
-            else if (Ev.key.keysym.sym == SDLK_F4)
-            {
-                bool bSwitchedToSeq = false;
-                for (const auto& N : ActiveWorld->Nodes)
-                {
-                    if (!N || N->Type != ESceneNodeType::SkeletalMesh) continue;
-                    if (N->SkelAnimMode == ESkeletalAnimMode::StateMachine)
-                    {
-                        N->SkelAnimMode = ESkeletalAnimMode::Sequencer;
-                        bSwitchedToSeq = true;
+                        if (FIdx == 3)
+                        {
+                            if (N->SkelAnimMode == ESkeletalAnimMode::StateMachine)
+                            {
+                                N->SkelAnimMode = ESkeletalAnimMode::Sequencer;
+                                ActiveWorld->AnimationSequence.bPlaying = true;
+                            }
+                            else
+                            {
+                                N->SkelAnimMode = ESkeletalAnimMode::StateMachine;
+                                if (N->SkelStateMachine.States.empty() && N->SkelMesh && N->SkelMesh->HasSkeleton())
+                                {
+                                    N->SkelStateMachine = FAnimStateMachine::CreateDefaultForSkeleton(N->SkelMesh->RenderData.Skeleton);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            if (N->SkelStateMachine.States.empty() && N->SkelMesh && N->SkelMesh->HasSkeleton())
+                            {
+                                N->SkelStateMachine = FAnimStateMachine::CreateDefaultForSkeleton(N->SkelMesh->RenderData.Skeleton);
+                            }
+                            if (FIdx < static_cast<int32>(N->SkelStateMachine.States.size()))
+                            {
+                                N->SkelAnimMode = ESkeletalAnimMode::StateMachine;
+                                bool bHasSpeedParam = false;
+                                for (const auto& P : N->SkelStateMachine.FloatParams)
+                                {
+                                    if (P.Name == "Speed") { bHasSpeedParam = true; break; }
+                                }
+                                if (bHasSpeedParam)
+                                {
+                                    static const float SpeedPresets[3] = { 0.0f, 120.0f, 300.0f };
+                                    N->SkelStateMachine.SetFloatParam("Speed", SpeedPresets[FIdx]);
+                                }
+                                else
+                                {
+                                    N->SkelStateMachine.ForceTransitionTo(FIdx);
+                                }
+                            }
+                            else if (N->SkelMesh && FIdx < static_cast<int32>(N->SkelMesh->RenderData.Skeleton.Clips.size()))
+                            {
+                                N->SkelAnimMode = ESkeletalAnimMode::SingleClip;
+                                N->SkelClipIndex = static_cast<uint32>(FIdx);
+                            }
+                        }
                     }
-                    else
+                    if (bHasMultiStateSkel)
                     {
-                        N->SkelAnimMode = ESkeletalAnimMode::StateMachine;
+                        UpdateSceneDrivenWindowTitle();
                     }
                 }
-                if (bSwitchedToSeq) ActiveWorld->AnimationSequence.bPlaying = true;
-                if (Window)
-                {
-                    FString Title = FString("UnicornEngine [PIE - ") +
-                                    (bSwitchedToSeq ? "序列模式" : "状态机模式") +
-                                    "] | F1待机 F2行走 F3奔跑 F4切换模式 | 空格:序列 | ESC:退出";
-                    SDL_SetWindowTitle(Window, Title.c_str());
-                }
-                UNICORN_LOG(LogTemp, Display, "[PIE] 已切换骨骼驱动模式 -> %s", bSwitchedToSeq ? "Sequencer" : "StateMachine");
             }
         }
     }
@@ -1483,6 +1621,14 @@ bool UGameEngine::OnPostInitialize()
         {
             return false;
         }
+        if (GameMode->WantsDefaultSceneControls())
+        {
+            UpdateSceneDrivenWindowTitle();
+        }
+    }
+    else
+    {
+        UpdateSceneDrivenWindowTitle();
     }
     return true;
 }
@@ -1511,8 +1657,13 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
             bRunning = false;
             return;
         }
+        if (!GameMode->WantsDefaultSceneControls() && bLookingWithMouse)
+        {
+            bLookingWithMouse = false;
+            SDL_SetRelativeMouseMode(SDL_FALSE);
+        }
     }
-    else
+    if (!GameMode || GameMode->WantsDefaultSceneControls())
     {
         if (InitParams.bCameraSweep)
         {
@@ -1604,6 +1755,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         BufPool.SweepExpired(120);
         LastCulledPasses = Builder.GetCulledPassCount();
         LastExecutedPasses = Builder.GetExecutedPassCount();
+        LastAliasedSavedBytes = Builder.GetAliasedSavedBytes();
 
         VulkanRHI.SubmitCommandPacket(RHICmdList.ExtractPacket(), /*bPresent=*/!bUseOffscreenDump);
     });

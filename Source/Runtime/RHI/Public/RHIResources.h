@@ -97,6 +97,7 @@ class FRHIAccelerationStructure : public IRHIResource
 {
 public:
     virtual uint64 GetDeviceAddress() const = 0;
+    virtual uint64 GetStorageSizeBytes() const { return 0; }
 };
 
 class FRHIMemoryHeap : public IRHIResource
