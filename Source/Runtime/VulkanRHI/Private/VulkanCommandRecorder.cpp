@@ -195,11 +195,12 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     auto& Sync = FrameSyncs[Slot];
 
     const uint64 FrameNum = Job.FrameNumber;
+    const EThreadLane ExecLane = bUseRHIThread ? EThreadLane::RHIThread : EThreadLane::RenderThread;
 
     // Wait for GPU to finish previous use of this frame slot
     if (Sync.SubmittedTimelineValue > 0)
     {
-        UNICORN_TIMELINE_SCOPE(FrameNum, EThreadLane::RHIThread, ESpanCategory::SyncWait, "Timeline Fence 等待");
+        UNICORN_TIMELINE_SCOPE(FrameNum, ExecLane, ESpanCategory::SyncWait, "Timeline Fence 等待");
         VkSemaphoreWaitInfo WaitInfo{};
         WaitInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
         WaitInfo.semaphoreCount = 1;
@@ -292,13 +293,14 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         }
     }
 
-    FScopedThreadTimelineSpan RHIFrameSpan(FrameNum, EThreadLane::RHIThread, ESpanCategory::CommandRecordReplay, "RHIThread Frame", 0);
+    FScopedThreadTimelineSpan RHIFrameSpan(FrameNum, ExecLane, ESpanCategory::CommandRecordReplay,
+        bUseRHIThread ? "RHIThread Frame" : "RHI Submit", bUseRHIThread ? 0 : 1);
 
     FlushDeferredDeletions(false);
 
     uint32 ImageIndex = 0;
     {
-        UNICORN_TIMELINE_SCOPE(FrameNum, EThreadLane::RHIThread, ESpanCategory::SubmitPresent, "Acquire / 重置命令池");
+        UNICORN_TIMELINE_SCOPE(FrameNum, ExecLane, ESpanCategory::SubmitPresent, "Acquire / 重置命令池");
         if (Job.bPresent)
         {
             if (!Viewport->AcquireNextImage(Sync.ImageAvailableSemaphore, ImageIndex))
@@ -372,7 +374,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     }
 
     {
-        FScopedThreadTimelineSpan RecordSpan(FrameNum, EThreadLane::RHIThread, ESpanCategory::CommandRecordReplay, "命令翻译回放", 1);
+        FScopedThreadTimelineSpan RecordSpan(FrameNum, ExecLane, ESpanCategory::CommandRecordReplay, "命令翻译回放", 1);
         FTransferStats XferStats{};
         FDrawStats DrawStats{};
         uint32 BarrierCount = 0;
@@ -515,7 +517,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     SubInfo.pSignalSemaphoreInfos = SignalSems;
 
     {
-        UNICORN_TIMELINE_SCOPE(FrameNum, EThreadLane::RHIThread, ESpanCategory::SubmitPresent, "队列提交与呈现");
+        UNICORN_TIMELINE_SCOPE(FrameNum, ExecLane, ESpanCategory::SubmitPresent, "队列提交与呈现");
         std::lock_guard QueueLock(GraphicsQueueMutex);
         const VkResult SubmitRes = vkQueueSubmit2(GraphicsQueue, 1, &SubInfo, VK_NULL_HANDLE);
         if (SubmitRes != VK_SUCCESS)

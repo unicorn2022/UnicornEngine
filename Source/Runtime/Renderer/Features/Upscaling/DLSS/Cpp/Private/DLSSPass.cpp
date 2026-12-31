@@ -72,8 +72,8 @@ FRDGTextureHandle FDLSSPass::AddToRDG(
     const float Sharpness = DlssCtx.GetSharpness();
     const bool bReset = DlssCtx.ConsumeHistoryReset();
     const FVector2D JitterPx(
-        -(RenderView.JitterOffset.X * 0.5f * static_cast<float>(RenW)),
-        -(RenderView.JitterOffset.Y * 0.5f * static_cast<float>(RenH)));
+        (RenderView.JitterOffset.X * 0.5f * static_cast<float>(RenW)),
+        (RenderView.JitterOffset.Y * 0.5f * static_cast<float>(RenH)));
     const FVector2D MVScale(
         -static_cast<float>(RenW),
         -static_cast<float>(RenH));

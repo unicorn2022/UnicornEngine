@@ -790,7 +790,7 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     UNICORN_LOG(LogTemp, Display, "窗口创建完成: DPI 缩放=%.2fx | 物理绘图尺寸=%dx%d",
         GetWindowDpiScale(), DrawW, DrawH);
 
-    if (!VulkanRHI.Initialize(Window, static_cast<uint32>(DrawW), static_cast<uint32>(DrawH), /*bEnableRHIThread=*/true))
+    if (!VulkanRHI.Initialize(Window, static_cast<uint32>(DrawW), static_cast<uint32>(DrawH), /*bEnableRHIThread=*/false))
     {
         UNICORN_LOG(LogTemp, Error, "VulkanRHI 初始化失败");
         SDL_DestroyWindow(Window);
@@ -1180,12 +1180,12 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         static_cast<double>(LastAliasedSavedBytes) / (1024.0 * 1024.0));
 
     UNICORN_LOG(LogTemp, Display,
-        "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立三线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB (TexPool=%u BufPool=%u) | VMA物理显存=%.2f MB (使用=%.2f MB) | RDG别名=%s | RuntimeImmediateSubmits=%llu | SteadyBufCreates=%llu SteadyASCreates=%llu | RealGpuFrame=%.2f ms | 退出=%.2f ms | ValidationErrors=%llu",
+        "管线汇总 | Visibility=%s Lighting=%s GI=%s | GT=%u RT=%u RHI=%u | 独立双线程=%s | 帧=%llu | 唯一模型=%u 唯一Meshlet=%u 场景实例=%u 簇实例=%u 光源=%u | 活跃Pass=%u 裁剪=%u | 瞬态显存峰值=%.2f MB (TexPool=%u BufPool=%u) | VMA物理显存=%.2f MB (使用=%.2f MB) | RDG别名=%s | RuntimeImmediateSubmits=%llu | SteadyBufCreates=%llu SteadyASCreates=%llu | RealGpuFrame=%.2f ms | 退出=%.2f ms | ValidationErrors=%llu",
         Pipeline.GetGraphAsset().GetStageImpl("Visibility").c_str(),
         Pipeline.GetGraphAsset().GetStageImpl("DeferredLighting").c_str(),
         Pipeline.GetGraphAsset().GetStageImpl("GlobalIllumination").c_str(),
         GTIdHash, RTIdHash, RHIIdHash,
-        (GTIdHash != RTIdHash && RTIdHash != RHIIdHash && GTIdHash != RHIIdHash) ? "YES" : "NO",
+        (GTIdHash != RTIdHash) ? "YES" : "NO",
         static_cast<unsigned long long>(VulkanRHI.GetCompletedFramesCount()),
         GPUScene.GetUniqueModelCount(),
         GPUScene.GetUniqueMeshletCount(),

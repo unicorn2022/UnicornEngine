@@ -270,7 +270,7 @@ function(unicorn_copy_runtime_dlls TARGET_NAME)
             COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${UNICORN_VULKAN_SDK}/Bin/dxcompiler.dll"
                 "$<TARGET_FILE_DIR:${TARGET_NAME}>"
-            COMMENT "正在拷贝 SDL2.dll 与 dxcompiler.dll 至输出目录..."
+            COMMENT "Copying SDL2.dll and dxcompiler.dll to output directory..."
         )
         if(UNICORN_DLSS_RUNTIME_DLLS)
             foreach(_DLL ${UNICORN_DLSS_RUNTIME_DLLS})
@@ -279,7 +279,7 @@ function(unicorn_copy_runtime_dlls TARGET_NAME)
                         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                             "${_DLL}"
                             "$<TARGET_FILE_DIR:${TARGET_NAME}>"
-                        COMMENT "正在拷贝 DLSS 运行时库 ${_DLL}..."
+                        COMMENT "Copying DLSS runtime DLL ${_DLL}..."
                     )
                 endif()
             endforeach()
@@ -289,7 +289,7 @@ function(unicorn_copy_runtime_dlls TARGET_NAME)
                 COMMAND ${CMAKE_COMMAND} -E copy_if_different
                     "${UNICORN_WGPU_RUNTIME_DLL}"
                     "$<TARGET_FILE_DIR:${TARGET_NAME}>"
-                COMMENT "正在拷贝 wgpu_native.dll 至输出目录..."
+                COMMENT "Copying wgpu_native.dll to output directory..."
             )
         endif()
     endif()

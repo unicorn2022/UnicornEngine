@@ -88,6 +88,27 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     const TArray<FFrameTimelineSnapshot>& Frames = FrozenFrames;
     const FPipelineSummaryMetrics& Summary = FrozenSummary;
 
+    bool bHasAnyRHI = false;
+    for (const auto& F : Frames)
+    {
+        for (const auto& S : F.Spans)
+        {
+            if (S.Lane == EThreadLane::RHIThread) { bHasAnyRHI = true; break; }
+        }
+        if (bHasAnyRHI) break;
+    }
+    TArray<EThreadLane> VisibleLanes;
+    if (bHasAnyRHI)
+        VisibleLanes = { EThreadLane::GameThread, EThreadLane::RenderThread, EThreadLane::RHIThread, EThreadLane::GPUQueue };
+    else
+        VisibleLanes = { EThreadLane::GameThread, EThreadLane::RenderThread, EThreadLane::GPUQueue };
+    auto LaneToRow = [&](EThreadLane L) -> int
+    {
+        for (size_t i = 0; i < VisibleLanes.size(); ++i)
+            if (VisibleLanes[i] == L) return static_cast<int>(i);
+        return -1;
+    };
+
     // 1. Reference 4 style KPI card rows: Scene Geometry Stats (left) + Pipeline Time-Hiding (right)
     {
         const float Scale = EditorUI::GetEditorUiScale();
@@ -126,7 +147,10 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
         const float RCardW = (RightW - Gap * 3.0f) / 4.0f;
         char SerialVal[32], SerialSub[64], FrameVal[32], FrameSub[48], HiddenVal[32], HiddenSub[48], SpeedVal[32];
         std::snprintf(SerialVal, sizeof(SerialVal), "%.1f", Summary.SerialSumMs);
-        std::snprintf(SerialSub, sizeof(SerialSub), "G%.0f R%.0f H%.0f", Summary.AvgGTMs, Summary.AvgRTMs, Summary.AvgRHIMs);
+        if (bHasAnyRHI)
+            std::snprintf(SerialSub, sizeof(SerialSub), "G%.0f R%.0f H%.0f", Summary.AvgGTMs, Summary.AvgRTMs, Summary.AvgRHIMs);
+        else
+            std::snprintf(SerialSub, sizeof(SerialSub), "G%.1f R%.1f", Summary.AvgGTMs, Summary.AvgRTMs);
         std::snprintf(FrameVal, sizeof(FrameVal), "%.1f", Summary.ActualFrameMs);
         std::snprintf(FrameSub, sizeof(FrameSub), "%.0f FPS", Summary.ActualFrameMs > 0.01f ? (1000.0f / Summary.ActualFrameMs) : 0.0f);
         std::snprintf(HiddenVal, sizeof(HiddenVal), "-%.1f", Summary.HiddenMs);
@@ -152,20 +176,21 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     ImGui::Separator();
 
     // Compute a compact 3-frame wall-clock concurrent window [T0Us, TMaxUs] anchored on the
-    // latest RHI-completed frame while drawing ALL overlapping frames (including concurrent GT/RT).
+    // latest completed frame while drawing ALL overlapping frames (including concurrent GT/RT).
     size_t LastCompleteIdx = Frames.empty() ? 0 : (Frames.size() - 1);
     for (size_t i = Frames.size(); i > 0; --i)
     {
-        bool bHasRHI = false;
+        bool bDone = false;
         for (const auto& S : Frames[i - 1].Spans)
         {
-            if (S.Lane == EThreadLane::RHIThread && S.Depth == 0)
+            if (bHasAnyRHI ? (S.Lane == EThreadLane::RHIThread && S.Depth == 0)
+                           : (S.Lane == EThreadLane::RenderThread && S.Depth == 0))
             {
-                bHasRHI = true;
+                bDone = true;
                 break;
             }
         }
-        if (bHasRHI)
+        if (bDone)
         {
             LastCompleteIdx = i - 1;
             break;
@@ -258,7 +283,7 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     const float PlotX1 = CanvasEnd.x - 10.0f;
     const float PlotW = std::max(100.0f, PlotX1 - PlotX0);
     const float LaneAreaY0 = CanvasPos.y + RulerH + 2.0f;
-    const float LaneH = (CanvasEnd.y - LaneAreaY0 - 4.0f) * 0.25f;
+    const float LaneH = (CanvasEnd.y - LaneAreaY0 - 4.0f) / static_cast<float>(std::max<size_t>(1, VisibleLanes.size()));
 
     auto MsToX = [&](double Ms) -> float
     {
@@ -306,13 +331,13 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     }
 
     // Lane dividers & labels
-    for (int L = 0; L < 4; ++L)
+    for (size_t Li = 0; Li < VisibleLanes.size(); ++Li)
     {
-        const float Ly = LaneAreaY0 + L * LaneH;
-        if (L > 0)
+        const float Ly = LaneAreaY0 + static_cast<float>(Li) * LaneH;
+        if (Li > 0)
             DL->AddLine(ImVec2(CanvasPos.x, Ly), ImVec2(CanvasEnd.x, Ly), IM_COL32(40, 44, 53, 255));
         DL->AddText(ImVec2(CanvasPos.x + 10.0f, Ly + LaneH * 0.5f - 8.0f),
-            IM_COL32(216, 220, 228, 255), FThreadTimelineProfiler::GetLaneName(static_cast<EThreadLane>(L)));
+            IM_COL32(216, 220, 228, 255), FThreadTimelineProfiler::GetLaneName(VisibleLanes[Li]));
     }
 
     // Detect hovered substage before drawing so Ctrl+Hover can highlight matching frame across all lanes
@@ -330,8 +355,9 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
         if (EMs < 0.0 || SMs > WindowSpanMs) return false;
         const float X0 = std::max(PlotX0, MsToX(SMs));
         const float X1 = std::min(PlotX1, std::max(X0 + 2.0f, MsToX(EMs)));
-        const int L = static_cast<int>(Ev.Lane);
-        const float Ly = LaneAreaY0 + L * LaneH;
+        const int L = LaneToRow(Ev.Lane);
+        if (L < 0) return false;
+        const float Ly = LaneAreaY0 + static_cast<float>(L) * LaneH;
         const float BarH = std::max(16.0f, LaneH - 18.0f);
         const float Y0 = Ly + (LaneH - BarH) * 0.5f + 4.0f;
         OutMin = ImVec2(X0, Y0);
@@ -394,9 +420,10 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
         }
         return Out;
     };
+    // Draw parallel overlap highlight band (GT ∩ RT, or GT ∩ RT ∩ RHI when 3-thread is active)
     const auto GTInts = CollectLaneIntervals(EThreadLane::GameThread);
     const auto RTInts = CollectLaneIntervals(EThreadLane::RenderThread);
-    const auto RHIInts = CollectLaneIntervals(EThreadLane::RHIThread);
+    const auto RHIInts = bHasAnyRHI ? CollectLaneIntervals(EThreadLane::RHIThread) : TArray<FInterval>{};
     for (const auto& g : GTInts)
     {
         for (const auto& r : RTInts)
@@ -404,17 +431,30 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
             const double OS = std::max(g.S, r.S);
             const double OE = std::min(g.E, r.E);
             if (OE <= OS) continue;
-            for (const auto& h : RHIInts)
+            if (!bHasAnyRHI)
             {
-                const double OS3 = std::max(OS, h.S);
-                const double OE3 = std::min(OE, h.E);
-                if (OE3 <= OS3) continue;
-                const float BX0 = std::max(PlotX0, MsToX(OS3));
-                const float BX1 = std::min(PlotX1, MsToX(OE3));
+                const float BX0 = std::max(PlotX0, MsToX(OS));
+                const float BX1 = std::min(PlotX1, MsToX(OE));
                 if (BX1 > BX0 + 2.0f)
                 {
                     DL->AddRectFilled(ImVec2(BX0, LaneAreaY0), ImVec2(BX1, CanvasEnd.y - 1.0f),
                         IM_COL32(34, 211, 238, 28));
+                }
+            }
+            else
+            {
+                for (const auto& h : RHIInts)
+                {
+                    const double OS3 = std::max(OS, h.S);
+                    const double OE3 = std::min(OE, h.E);
+                    if (OE3 <= OS3) continue;
+                    const float BX0 = std::max(PlotX0, MsToX(OS3));
+                    const float BX1 = std::min(PlotX1, MsToX(OE3));
+                    if (BX1 > BX0 + 2.0f)
+                    {
+                        DL->AddRectFilled(ImVec2(BX0, LaneAreaY0), ImVec2(BX1, CanvasEnd.y - 1.0f),
+                            IM_COL32(34, 211, 238, 28));
+                    }
                 }
             }
         }
@@ -491,7 +531,7 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
         }
     }
 
-    // Handoff arrows (GT -> RT -> RHI -> GPU) for each frame
+    // Handoff arrows along visible lanes (GT -> RT -> [RHI ->] GPU) for each frame
     if (bShowHandoffArrows)
     {
         for (size_t Fi = 0; Fi < Frames.size(); ++Fi)
@@ -499,10 +539,10 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
             const bool bHi = bLockHighlight && (Frames[Fi].FrameIndex == HoveredFrameIdx);
             const bool bDim = bLockHighlight && !bHi;
             const ImU32 ACol = bHi ? IM_COL32(34, 211, 238, 245) : (bDim ? IM_COL32(148, 163, 184, 55) : IM_COL32(148, 163, 184, 165));
-            for (size_t L = 0; L < 3; ++L)
+            for (size_t Li = 0; Li + 1 < VisibleLanes.size(); ++Li)
             {
-                const auto& Src = FrameAnchors[Fi][L];
-                const auto& Dst = FrameAnchors[Fi][L + 1];
+                const auto& Src = FrameAnchors[Fi][static_cast<size_t>(VisibleLanes[Li])];
+                const auto& Dst = FrameAnchors[Fi][static_cast<size_t>(VisibleLanes[Li + 1])];
                 if (!Src.bValid || !Dst.bValid) continue;
                 DrawDashedLineIm(DL, ImVec2(Src.MaxP.x - 2.0f, Src.MaxP.y), ImVec2(Dst.MinP.x + 2.0f, Dst.MinP.y), ACol, bHi ? 2.0f : 1.0f);
             }
@@ -565,9 +605,8 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     {
         const FFrameTimelineSnapshot& LastF = Frames[LastCompleteIdx];
         ImGui::Separator();
-        for (int L = 0; L < 4; ++L)
+        for (EThreadLane Lane : VisibleLanes)
         {
-            const auto Lane = static_cast<EThreadLane>(L);
             ImGui::TextDisabled("%-12s:", FThreadTimelineProfiler::GetLaneName(Lane));
             bool bAny = false;
             for (const auto& S : LastF.Spans)
@@ -611,7 +650,7 @@ void SProfilerPanel::Draw(
     if (ImGui::BeginTabBar("##ProfilerTabs"))
     {
         const ImGuiTabItemFlags TimelineFlags = bFocusTimelineTab ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
-        if (ImGui::BeginTabItem("三线程流水线", nullptr, TimelineFlags))
+        if (ImGui::BeginTabItem("双线程流水线", nullptr, TimelineFlags))
         {
             DrawThreeThreadTimelineTab(SceneStats);
             ImGui::EndTabItem();

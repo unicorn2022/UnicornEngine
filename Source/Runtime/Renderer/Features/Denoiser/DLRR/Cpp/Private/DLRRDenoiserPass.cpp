@@ -152,8 +152,8 @@ FRDGTextureHandle FDLRRDenoiserPass::AddUnifiedToRDG(
     const EDLSSQualityMode Quality = DlssCtx.GetQualityMode();
     const bool bReset = DlssCtx.ConsumeHistoryReset();
     const FVector2D JitterPx(
-        -(RenderView.JitterOffset.X * 0.5f * static_cast<float>(RenW)),
-        -(RenderView.JitterOffset.Y * 0.5f * static_cast<float>(RenH)));
+        (RenderView.JitterOffset.X * 0.5f * static_cast<float>(RenW)),
+        (RenderView.JitterOffset.Y * 0.5f * static_cast<float>(RenH)));
     const FVector2D MVScale(-static_cast<float>(RenW), -static_cast<float>(RenH));
     const float DeltaMs = std::max(0.1f, (RenderView.TimeSeconds - RenderView.PrevTimeSeconds) * 1000.0f);
 
@@ -260,8 +260,8 @@ FRDGTextureHandle FDLRRDenoiserPass::AddToRDG(
 
     const bool bReset = FNvidiaDLSSContext::Get().ConsumeHistoryReset();
     const FVector2D JitterPx(
-        -(View.JitterOffset.X * 0.5f * static_cast<float>(W)),
-        -(View.JitterOffset.Y * 0.5f * static_cast<float>(H)));
+        (View.JitterOffset.X * 0.5f * static_cast<float>(W)),
+        (View.JitterOffset.Y * 0.5f * static_cast<float>(H)));
     const FVector2D MVScale(-static_cast<float>(W), -static_cast<float>(H));
     const float DeltaMs = std::max(0.1f, (View.TimeSeconds - View.PrevTimeSeconds) * 1000.0f);
 
