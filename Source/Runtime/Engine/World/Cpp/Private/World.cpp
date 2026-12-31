@@ -924,6 +924,8 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec, bool bAdvancePrevTransf
     Scene.SkeletalMeshes.clear();
     Scene.VegetationClusters.clear();
     bool bSetSky = false;
+    FBox WorldSceneBounds;
+    WorldSceneBounds.bIsValid = false;
 
     // Helper checks effective enable state walking ancestors
     auto IsEffectivelyEnabled = [this](const FSceneNode* N) -> bool
@@ -976,6 +978,35 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec, bool bAdvancePrevTransf
                 Proxy->bIsFoliage = N->bIsFoliage;
                 Proxy->FoliageWindStrength = N->FoliageWindStrength;
                 Proxy->FoliageWindSpeed = N->FoliageWindSpeed;
+                if (bActive && Proxy->Mesh && Proxy->Mesh->RenderData.LocalBounds.bIsValid)
+                {
+                    const FBox& LB = Proxy->Mesh->RenderData.LocalBounds;
+                    const FVector Corners[8] = {
+                        { LB.Min.X, LB.Min.Y, LB.Min.Z }, { LB.Max.X, LB.Min.Y, LB.Min.Z },
+                        { LB.Min.X, LB.Max.Y, LB.Min.Z }, { LB.Max.X, LB.Max.Y, LB.Min.Z },
+                        { LB.Min.X, LB.Min.Y, LB.Max.Z }, { LB.Max.X, LB.Min.Y, LB.Max.Z },
+                        { LB.Min.X, LB.Max.Y, LB.Max.Z }, { LB.Max.X, LB.Max.Y, LB.Max.Z }
+                    };
+                    for (int ci = 0; ci < 8; ++ci)
+                    {
+                        const FVector WP = Proxy->LocalToWorld.TransformPosition(Corners[ci]);
+                        if (!WorldSceneBounds.bIsValid)
+                        {
+                            WorldSceneBounds.Min = WP;
+                            WorldSceneBounds.Max = WP;
+                            WorldSceneBounds.bIsValid = true;
+                        }
+                        else
+                        {
+                            WorldSceneBounds.Min.X = std::min(WorldSceneBounds.Min.X, WP.X);
+                            WorldSceneBounds.Min.Y = std::min(WorldSceneBounds.Min.Y, WP.Y);
+                            WorldSceneBounds.Min.Z = std::min(WorldSceneBounds.Min.Z, WP.Z);
+                            WorldSceneBounds.Max.X = std::max(WorldSceneBounds.Max.X, WP.X);
+                            WorldSceneBounds.Max.Y = std::max(WorldSceneBounds.Max.Y, WP.Y);
+                            WorldSceneBounds.Max.Z = std::max(WorldSceneBounds.Max.Z, WP.Z);
+                        }
+                    }
+                }
             }
         }
         else if (N->Type == ESceneNodeType::SkyAtmosphere && bActive && !bSetSky)
@@ -1081,6 +1112,12 @@ void UWorld::UpdateSceneGraphAndSyncScene(float TimeSec, bool bAdvancePrevTransf
             V.Roughness = std::clamp(N->VegRoughness, 0.05f, 1.0f);
             Scene.VegetationClusters.push_back(V);
         }
+    }
+
+    if (WorldSceneBounds.bIsValid)
+    {
+        Scene.SceneBounds = WorldSceneBounds;
+        SceneBounds = WorldSceneBounds;
     }
 }
 

@@ -119,10 +119,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         CurrLum = FireflyCap;
     }
 
+    float2 FullSize = float2(float(FullW), float(FullH));
     float2 MV = MVTex.Load(int3(FullPx, 0)).xy;
-    float2 PrevUV = UV - MV;
+    float2 PrevPos = float2(DTid.xy) - MV * (FullSize * 0.5);
+    float2 HalfSize = float2(float(HalfW), float(HalfH));
+    float MotionPx = length(MV * FullSize);
 
-    bool bValidHistory = (PC.bHasHistory != 0u) && all(PrevUV >= 0.0) && all(PrevUV <= 1.0);
+    bool bValidHistory = (PC.bHasHistory != 0u) && all(PrevPos >= -0.5) && all(PrevPos <= HalfSize - 0.5);
     float4 PrevRad = Curr;
     float2 PrevMom = float2(CurrLum, CurrLum * CurrLum);
     float HistLen = 1.0;
@@ -133,8 +136,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         Texture2D PrevMomTex = BindlessTextures[NonUniformResourceIndex(PC.PrevMomIdx)];
         Texture2D PrevDNTex  = BindlessTextures[NonUniformResourceIndex(PC.PrevDepthNormIdx)];
 
-        float2 HalfSize = float2(float(HalfW), float(HalfH));
-        float2 PrevPos = PrevUV * HalfSize - 0.5;
         int2 Base = int2(floor(PrevPos));
         float2 F = frac(PrevPos);
         int2 MaxPx = int2(int(HalfW) - 1, int(HalfH) - 1);
@@ -167,7 +168,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             PrevRad = RadSum / WSum;
             float4 PM = MomSum / WSum;
             PrevMom = PM.xy;
-            HistLen = min(PM.z + 1.0, 48.0);
+            float MaxHistLen = lerp(32.0, 8.0, saturate(MotionPx * 0.15));
+            HistLen = min(PM.z + 1.0, MaxHistLen);
         }
         else
         {
@@ -175,7 +177,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    float Alpha = bValidHistory ? max(1.0 / HistLen, 0.03) : 1.0;
+    float MinAlpha = lerp(0.04, 0.18, saturate(MotionPx * 0.15));
+    float Alpha = bValidHistory ? max(1.0 / HistLen, MinAlpha) : 1.0;
     float4 OutColor = lerp(PrevRad, Curr, Alpha);
     float M1 = lerp(PrevMom.x, CurrLum, Alpha);
     float M2Out = lerp(PrevMom.y, CurrLum * CurrLum, Alpha);

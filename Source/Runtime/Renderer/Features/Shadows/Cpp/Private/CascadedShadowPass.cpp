@@ -630,18 +630,20 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
 
     const bool bDirShadow = Scene.DirectionalLight.bEnabled && Scene.DirectionalLight.bCastShadow;
     float SceneScale = 1.0f;
+    float SceneRadius = 2000.0f;
     if (Scene.SceneBounds.bIsValid)
     {
-        const float SceneRadius = (Scene.SceneBounds.Max - Scene.SceneBounds.Min).Size() * 0.5f;
-        SceneScale = std::clamp(SceneRadius / 4000.0f, 1.0f, 12.0f);
+        SceneRadius = std::max(100.0f, (Scene.SceneBounds.Max - Scene.SceneBounds.Min).Size() * 0.5f);
+        SceneScale = std::clamp(SceneRadius / 4000.0f, 1.0f, 24.0f);
     }
+    const float MaxCascadeFar = std::max(10000.0f * SceneScale, std::min(View.FarZ, SceneRadius * 2.2f));
     const float Splits[4] = {
         550.0f * SceneScale,
         1500.0f * SceneScale,
-        3800.0f * SceneScale,
-        10000.0f * SceneScale
+        std::max(3800.0f * SceneScale, MaxCascadeFar * 0.42f),
+        MaxCascadeFar
     };
-    const float BackOffset = 3000.0f * SceneScale;
+    const float BackOffset = std::max(3000.0f * SceneScale, SceneRadius);
     FMatrix CascadeVPs[4];
     FVector CascadeEyes[4]{};
     float CascadeTexelWorld[4]{ 1.0f, 2.0f, 4.0f, 8.0f };

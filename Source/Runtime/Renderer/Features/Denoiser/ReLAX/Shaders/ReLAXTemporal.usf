@@ -66,13 +66,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float4 OutColor = Curr;
     if (PC.bHasHistory != 0u)
     {
+        float2 FullSize = float2(float(FullW), float(FullH));
+        float2 HalfSize = float2(float(HalfW), float(HalfH));
         float2 MV = MVTex.Load(int3(FullPx, 0)).xy;
-        float2 PrevUV = UV - MV;
-        if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
+        float2 PrevPos = float2(DTid.xy) - MV * (FullSize * 0.5);
+        if (all(PrevPos >= -0.5) && all(PrevPos <= HalfSize - 0.5))
         {
             Texture2D PrevDNTex  = BindlessTextures[NonUniformResourceIndex(PC.PrevDepthNormIdx)];
             Texture2D PrevRadTex = BindlessTextures[NonUniformResourceIndex(PC.PrevRadIdx)];
-            float2 PrevPos = PrevUV * float2(float(HalfW), float(HalfH)) - 0.5;
             int2 Base = int2(floor(PrevPos));
             float2 F = frac(PrevPos);
             int2 MaxPx = int2(int(HalfW) - 1, int(HalfH) - 1);

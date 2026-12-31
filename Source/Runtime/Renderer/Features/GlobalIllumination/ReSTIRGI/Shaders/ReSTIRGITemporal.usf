@@ -280,13 +280,17 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         Texture2D PrevDN   = BindlessTextures[NonUniformResourceIndex(PC.PrevDNIdx)];
         Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
 
-        float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
-        float2 MV = MVTex.SampleLevel(NearSamp, UV, 0).xy;
-        float2 PrevUV = UV - MV;
+        uint FullW = 1u, FullH = 1u;
+        DepthTex.GetDimensions(FullW, FullH);
+        uint2 FullPx = min(DTid.xy * 2u, uint2(FullW - 1u, FullH - 1u));
+        float2 FullSize = float2(float(FullW), float(FullH));
+        float2 HalfSize = float2(float(HalfW), float(HalfH));
+        float2 MV = MVTex.Load(int3(FullPx, 0)).xy;
+        float2 PrevPos = float2(DTid.xy) - MV * (FullSize * 0.5);
 
-        if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
+        if (all(PrevPos >= -0.5) && all(PrevPos <= HalfSize - 0.5))
         {
-            int2 PrevPx = clamp(int2(PrevUV * float2(float(HalfW), float(HalfH))), int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
+            int2 PrevPx = clamp(int2(round(PrevPos)), int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
             float4 PDN = PrevDN.Load(int3(PrevPx, 0));
             float DepthDiff = abs(PDN.x - DN.x) / max(DN.x, 10.0);
             float NormDot = dot(PDN.yzw, CurrNorm);
