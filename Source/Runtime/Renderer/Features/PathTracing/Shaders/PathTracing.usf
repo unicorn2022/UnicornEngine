@@ -12,7 +12,11 @@ struct FPathTracingPC
     uint UniformBufIdx;
     uint OutHDRUavIdx;
     uint OutDepthUavIdx;
-    uint Pad1;
+    uint OutAlbedoRoughUavIdx;
+    uint OutNormalDepthUavIdx;
+    uint OutEmissiveUavIdx;
+    uint OutMotionVecUavIdx;
+    uint Pad0;
 };
 
 [[vk::push_constant]]
@@ -329,8 +333,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
-    RWTexture2D<float4> OutDepth = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthUavIdx)];
+    RWTexture2D<float4> OutHDR          = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
+    RWTexture2D<float4> OutDepth        = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthUavIdx)];
+    RWTexture2D<float4> OutAlbedoRough  = BindlessStorageImages[NonUniformResourceIndex(PC.OutAlbedoRoughUavIdx)];
+    RWTexture2D<float4> OutNormalDepth  = BindlessStorageImages[NonUniformResourceIndex(PC.OutNormalDepthUavIdx)];
+    RWTexture2D<float4> OutEmissive     = BindlessStorageImages[NonUniformResourceIndex(PC.OutEmissiveUavIdx)];
+    RWTexture2D<float4> OutMotionVec    = BindlessStorageImages[NonUniformResourceIndex(PC.OutMotionVecUavIdx)];
 
 #if defined(UNICORN_ENABLE_RAY_QUERY)
     if (U.GPUSceneInstanceBufIdx == 0xFFFFFFFFu ||
@@ -342,6 +350,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     {
         OutHDR[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
         OutDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        OutAlbedoRough[DTid.xy] = float4(1.0, 1.0, 1.0, 1.0);
+        OutNormalDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        OutEmissive[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        OutMotionVec[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
@@ -355,8 +367,16 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float4x4 InvVP = UnpackMat4(U.InvViewProj);
     float4x4 VPUnjit = UnpackMat4(U.ViewProjUnjit);
+    float4x4 PrevVPUnjit = UnpackMat4(U.PrevViewProjUnjit);
     float2 InvSize = float2(1.0 / max(float(U.ViewportW), 1.0), 1.0 / max(float(U.ViewportH), 1.0));
     float PrimaryDepth = 0.0;
+    float PrimaryLinearDepth = 0.0;
+    float3 PrimaryNormal = float3(0.0, 0.0, 1.0);
+    float PrimaryRoughness = 1.0;
+    float2 PrimaryMV = float2(0.0, 0.0);
+    float3 DemodAlbSum = float3(0.0, 0.0, 0.0);
+    float3 EmissiveSum = float3(0.0, 0.0, 0.0);
+    float PrimaryHitCount = 0.0;
     bool bDirectOnly  = (U.ModeFlags & 1u) != 0u;
     bool bEmissiveNEE = (U.ModeFlags & 2u) != 0u && U.EmissiveTriBufIdx != 0xFFFFFFFFu && U.EmissiveTriCount > 0u;
     bool bEnableSky   = (U.ModeFlags & 4u) != 0u;
@@ -421,6 +441,16 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
             if (Q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
             {
+                if (s == 0u && bounce == 0u)
+                {
+                    float3 FarWorld = RayOrigin + RayDir * 1e5;
+                    float4 CurrClip = mul(VPUnjit, float4(FarWorld, 1.0));
+                    float4 PrevClip = mul(PrevVPUnjit, float4(FarWorld, 1.0));
+                    float2 CurrUV = (CurrClip.xy / max(CurrClip.w, 1e-5)) * 0.5 + 0.5;
+                    float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
+                    PrimaryMV = CurrUV - PrevUV;
+                    PrimaryLinearDepth = 0.0;
+                }
                 if (bEnableSky)
                 {
                     Radiance += Throughput * PT_EvalSky(RayDir, SunDir, U.DirLightColor, U.DirLightIntensity, bounce == 0u);
@@ -430,6 +460,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
             float HitT = Q.CommittedRayT();
             float3 HitPos = RayOrigin + RayDir * HitT;
+            float3 PrevHitPos = HitPos;
             float RayBias = max(0.25, HitT * 0.0005);
             uint InstIdx = Q.CommittedInstanceID();
             uint PrimIdx = Q.CommittedPrimitiveIndex();
@@ -459,11 +490,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 FStaticMeshVertexGPU V1 = VtxBuf.Load<FStaticMeshVertexGPU>((Info.BaseVertex + Tri.I1) * sizeof(FStaticMeshVertexGPU));
                 FStaticMeshVertexGPU V2 = VtxBuf.Load<FStaticMeshVertexGPU>((Info.BaseVertex + Tri.I2) * sizeof(FStaticMeshVertexGPU));
 
-                float3 LocalN = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
-                float2 HitUV  = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
+                float3 LocalPos = V0.Position * W0 + V1.Position * Bary.x + V2.Position * Bary.y;
+                float3 LocalN   = normalize(V0.Normal * W0 + V1.Normal * Bary.x + V2.Normal * Bary.y);
+                float2 HitUV    = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
                 FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstIdx * sizeof(FGPUSceneInstance));
                 float4x4 WMat = UnpackMat4FromArray(Inst.WorldMatrix);
+                float4x4 PrevWMat = UnpackMat4FromArray(Inst.PrevWorldMatrix);
+                PrevHitPos = mul(PrevWMat, float4(LocalPos, 1.0)).xyz;
                 float3 WV0 = mul(WMat, float4(V0.Position, 1.0)).xyz;
                 float3 WV1 = mul(WMat, float4(V1.Position, 1.0)).xyz;
                 float3 WV2 = mul(WMat, float4(V2.Position, 1.0)).xyz;
@@ -536,9 +570,27 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             if (s == 0u && bounce == 0u)
             {
                 float4 HitClip = mul(VPUnjit, float4(HitPos, 1.0));
+                float4 PrevClip = mul(PrevVPUnjit, float4(PrevHitPos, 1.0));
                 PrimaryDepth = saturate(HitClip.z / max(HitClip.w, 1e-5));
+                PrimaryLinearDepth = max(U.NearZ / max(PrimaryDepth, 1e-6), 1e-4);
+                float2 CurrUV = (HitClip.xy / max(HitClip.w, 1e-5)) * 0.5 + 0.5;
+                float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
+                PrimaryMV = CurrUV - PrevUV;
             }
             PT_ApplyDecals(U, HitPos, HitN, BaseColor, Metallic, Roughness);
+            if (bounce == 0u)
+            {
+                float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+                float3 DemodAlb = max(BaseColor * (1.0 - Metallic) + F0, 0.05);
+                DemodAlbSum += DemodAlb;
+                EmissiveSum += Emissive;
+                PrimaryHitCount += 1.0;
+                if (s == 0u)
+                {
+                    PrimaryNormal = HitN;
+                    PrimaryRoughness = Roughness;
+                }
+            }
 
             float3 V = -RayDir;
             float EmLum = PT_Luminance(Emissive);
@@ -753,8 +805,27 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (!all(isfinite(FinalRad))) FinalRad = float3(0.0, 0.0, 0.0);
     OutHDR[DTid.xy] = float4(FinalRad, 1.0);
     OutDepth[DTid.xy] = float4(PrimaryDepth, 0.0, 0.0, 1.0);
+    if (PrimaryHitCount > 0.0)
+    {
+        float3 AvgAlb = DemodAlbSum / PrimaryHitCount;
+        float3 AvgEm  = EmissiveSum / PrimaryHitCount;
+        OutAlbedoRough[DTid.xy] = float4(max(AvgAlb, 0.05), clamp(PrimaryRoughness, 0.05, 1.0));
+        OutNormalDepth[DTid.xy] = float4(PrimaryLinearDepth, PrimaryNormal.x, PrimaryNormal.y, PrimaryNormal.z);
+        OutEmissive[DTid.xy]    = float4(max(AvgEm, 0.0), 1.0);
+    }
+    else
+    {
+        OutAlbedoRough[DTid.xy] = float4(1.0, 1.0, 1.0, 1.0);
+        OutNormalDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        OutEmissive[DTid.xy]    = float4(0.0, 0.0, 0.0, 0.0);
+    }
+    OutMotionVec[DTid.xy] = float4(PrimaryMV, 0.0, 0.0);
 #else
     OutHDR[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
     OutDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    OutAlbedoRough[DTid.xy] = float4(1.0, 1.0, 1.0, 1.0);
+    OutNormalDepth[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+    OutEmissive[DTid.xy]    = float4(0.0, 0.0, 0.0, 0.0);
+    OutMotionVec[DTid.xy]   = float4(0.0, 0.0, 0.0, 0.0);
 #endif
 }

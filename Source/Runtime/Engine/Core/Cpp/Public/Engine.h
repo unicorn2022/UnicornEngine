@@ -41,6 +41,7 @@ struct FEngineInitParams
     FString PipelineModeOverride; // "", "raster", "pathtrace"
     FString PTCoreOverride;       // "", "unbiased", "direct"
     FString PTAccumOverride;      // "", "progressive", "off"
+    FString PTDenoiserOverride;   // "", "svgf", "on", "off"
     uint32 PTSPP = 0;
     uint32 PTBounces = 0;
     uint32 PTAccumFrames = 0;

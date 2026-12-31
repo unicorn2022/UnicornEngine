@@ -6,11 +6,13 @@
     "SkeletalSkinning":       { "Impl": "SkeletalSkinningPass",        "Pos": [40, 200] },
     "RayTracingCore":         { "Impl": "UnbiasedPathTracerPass",      "Pos": [340, 200] },
     "RayTracingAccumulation": { "Impl": "ProgressiveAccumulationPass", "Pos": [660, 200] },
-    "PostProcess":            { "Impl": "ToneMappingPass",             "Pos": [980, 200] }
+    "RayTracingDenoiser":     { "Impl": "RayTracingSVGFDenoiserPass",  "Pos": [960, 200] },
+    "PostProcess":            { "Impl": "ToneMappingPass",             "Pos": [1280, 200] }
   },
   "Edges": [
     { "FromStage": "SkeletalSkinning",       "FromPin": "SkinnedBuffers", "ToStage": "RayTracingCore",         "ToPin": "SkinnedBuffers" },
     { "FromStage": "RayTracingCore",         "FromPin": "PathTracingHDR", "ToStage": "RayTracingAccumulation", "ToPin": "PathTracingHDR" },
-    { "FromStage": "RayTracingAccumulation", "FromPin": "AccumulatedHDR", "ToStage": "PostProcess",            "ToPin": "FinalHDR" }
+    { "FromStage": "RayTracingAccumulation", "FromPin": "AccumulatedHDR", "ToStage": "RayTracingDenoiser",     "ToPin": "InputHDR" },
+    { "FromStage": "RayTracingDenoiser",     "FromPin": "DenoisedHDR",    "ToStage": "PostProcess",            "ToPin": "FinalHDR" }
   ]
 }

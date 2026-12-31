@@ -28,6 +28,7 @@
 #include "ParticleAndBillboardPass.h"
 #include "TAAPass.h"
 #include "PathTracingPass.h"
+#include "RayTracingDenoiserPass.h"
 
 struct FSubPassGpuTiming
 {
@@ -228,6 +229,7 @@ public:
     FReSTIRPTPass ReSTIRPTPass;
     FDirectRayTracingPass DirectRayTracingPass;
     FProgressiveAccumulationPass ProgressiveAccumPass;
+    FRayTracingSVGFDenoiserPass RayTracingSVGFDenoiserPass;
     FToneMappingPass ToneMapPass;
     FPinInspectPass PinInspectPass;
 

@@ -66,6 +66,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !UnbiasedPathTracerPass.Initialize(RHI) ||
         !ReSTIRPTPass.Initialize(RHI) ||
         !ProgressiveAccumPass.Initialize(RHI) ||
+        !RayTracingSVGFDenoiserPass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
     {
@@ -96,6 +97,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
 
     GraphAsset.EnsureStageEntry("RayTracingCore", "UnbiasedPathTracerPass", 340.0f, 200.0f);
     GraphAsset.EnsureStageEntry("RayTracingAccumulation", "ProgressiveAccumulationPass", 660.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("RayTracingDenoiser", "RayTracingSVGFDenoiserPass", 960.0f, 200.0f);
     bInitialized = true;
     return true;
 }
@@ -109,6 +111,7 @@ void FRenderPipeline::ResetHistoryResources()
     ReLAXDenoiserPass.ResetHistoryResources();
     TAAPass.ResetHistoryResources();
     ProgressiveAccumPass.ResetHistoryResources();
+    RayTracingSVGFDenoiserPass.ResetHistoryResources();
     ReSTIRPTPass.ResetHistoryResources();
     for (auto& [Id, State] : ViewportStates)
     {
@@ -122,6 +125,7 @@ void FRenderPipeline::Shutdown()
     ResetHistoryResources();
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
+    RayTracingSVGFDenoiserPass.Shutdown();
     ProgressiveAccumPass.Shutdown();
     ReSTIRPTPass.Shutdown();
     UnbiasedPathTracerPass.Shutdown();
@@ -222,6 +226,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
     AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "UnbiasedPathTracerPass",       { "UnbiasedPathTracerPass", "ReSTIRPTPass", "DirectRayTracingPass" });
     AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
+    AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass" });
     AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" });
     AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Shared,        "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
@@ -287,6 +292,10 @@ void FRenderPipeline::RegisterBuiltinPasses()
         { "PurePathTracingPass", "PurePathTracing_DepthBlit" });
     RegisterPassInstance("ProgressiveAccumulationPass", &ProgressiveAccumPass,
         { "PurePathTracing_Accumulate" });
+    RegisterPassInstance("RayTracingSVGFDenoiserPass", &RayTracingSVGFDenoiserPass,
+        { "RayTracingSVGF_Temporal",
+          "RayTracingSVGF_Atrous_0", "RayTracingSVGF_Atrous_1", "RayTracingSVGF_Atrous_2",
+          "RayTracingSVGF_Atrous_3", "RayTracingSVGF_Atrous_4" });
     RegisterPassInstance("ToneMappingPass", &ToneMapPass,
         { "Bloom_Extract",
           "Bloom_Downsample_1", "Bloom_Downsample_2", "Bloom_Downsample_3", "Bloom_Downsample_4",
@@ -607,24 +616,41 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             Ctx.GPUScene.AddDynamicSyncToRDG(Ctx.Builder, *GDynamicRHI, Ctx.Scene, SkeletalSkinningPass.GetRTInputs(), Ctx.FrameIndex);
         }
         auto& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        FPathTracingGuides Guides;
         const bool bEnableDecals = (Ctx.GetStageImpl("DeferredDecal", "DeferredDecalPass") == "DeferredDecalPass");
         FRDGTextureHandle PathTracingHDR;
         if (Ctx.ImplTypeName == "ReSTIRPTPass")
         {
             PathTracingHDR = ReSTIRPTPass.AddToRDG(
                 Ctx.Builder, Ctx.Scene, Ctx.GPUScene, Ctx.View, Ctx.FrameIndex,
-                &GBuffer.SceneDepth, bEnableDecals);
+                &GBuffer.SceneDepth, bEnableDecals, &Guides);
         }
         else
         {
             const bool bDirectOnly = (Ctx.ImplTypeName == "DirectRayTracingPass");
             PathTracingHDR = UnbiasedPathTracerPass.AddToRDG(
                 Ctx.Builder, Ctx.Scene, Ctx.GPUScene, Ctx.View, Ctx.FrameIndex,
-                bDirectOnly, &GBuffer.SceneDepth, bEnableDecals);
+                bDirectOnly, &GBuffer.SceneDepth, bEnableDecals, &Guides);
         }
+        Ctx.Blackboard.Set<FPathTracingGuides>(Guides);
         Ctx.SetOutputTexture("PathTracingHDR", PathTracingHDR);
         Ctx.Blackboard.SetTexture("FinalHDR", PathTracingHDR);
         Ctx.Blackboard.PublishPin("PathTracingHDR", PathTracingHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        if (Guides.AlbedoRoughness.IsValid())
+        {
+            Ctx.SetOutputTexture("PTGuideAlbedo", Guides.AlbedoRoughness);
+            Ctx.Blackboard.PublishPin("PTGuideAlbedo", Guides.AlbedoRoughness, static_cast<uint32>(EPinInspectMode::Albedo));
+        }
+        if (Guides.NormalDepth.IsValid())
+        {
+            Ctx.SetOutputTexture("PTGuideNormalDepth", Guides.NormalDepth);
+            Ctx.Blackboard.PublishPin("PTGuideNormalDepth", Guides.NormalDepth, static_cast<uint32>(EPinInspectMode::WorldNormal));
+        }
+        if (Guides.MotionVector.IsValid())
+        {
+            Ctx.SetOutputTexture("PTMotionVector", Guides.MotionVector);
+            Ctx.Blackboard.PublishPin("PTMotionVector", Guides.MotionVector, static_cast<uint32>(EPinInspectMode::MotionVector));
+        }
         if (GBuffer.SceneDepth.IsValid())
         {
             Ctx.SetOutputTexture("SceneDepth", GBuffer.SceneDepth);
@@ -636,6 +662,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
     {
         const FRDGTextureHandle PathTracingHDR = Ctx.GetInputTexture("PathTracingHDR", "PathTracingHDR");
         FRDGTextureHandle FinalHDR = PathTracingHDR;
+        FPTAccumState AccumState{};
         if (Ctx.ImplTypeName == "ProgressiveAccumulationPass" && PathTracingHDR.IsValid())
         {
             // Lightweight state hash covering lights, instance count, and PT parameters
@@ -672,10 +699,39 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             Mix(Ctx.GetStageImpl("DeferredDecal", "DeferredDecalPass") == "DeferredDecalPass" ? 1ull : 0ull);
             Mix(static_cast<uint64>(Ctx.Scene.Decals.size()));
             FinalHDR = ProgressiveAccumPass.AddToRDG(Ctx.Builder, PathTracingHDR, Ctx.View, Hash);
+            AccumState.bActive    = true;
+            AccumState.FrameCount = (ProgressiveAccumPass.GetAccumulatedFrames() > 0u)
+                ? (ProgressiveAccumPass.GetAccumulatedFrames() - 1u)
+                : 0u;
+            AccumState.bFrozen    = ProgressiveAccumPass.IsFrozenThisFrame();
         }
+        Ctx.Blackboard.Set<FPTAccumState>(AccumState);
         Ctx.SetOutputTexture("AccumulatedHDR", FinalHDR);
         Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
         Ctx.Blackboard.PublishPin("AccumulatedHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+    });
+
+    RegisterStageExecutor("RayTracingDenoiser", [this](FRenderStageBuildContext& Ctx)
+    {
+        FRDGTextureHandle InputHDR = Ctx.GetInputTexture("InputHDR", "AccumulatedHDR");
+        if (!InputHDR.IsValid())
+        {
+            InputHDR = Ctx.Blackboard.GetTexture("PathTracingHDR");
+        }
+        const FRDGTextureHandle RawHDR = Ctx.Blackboard.GetTexture("PathTracingHDR");
+        const FPathTracingGuides* Guides = Ctx.Blackboard.Find<FPathTracingGuides>();
+        const FPTAccumState* AccumPtr = Ctx.Blackboard.Find<FPTAccumState>();
+        const FPTAccumState AccumState = AccumPtr ? *AccumPtr : FPTAccumState{};
+
+        FRDGTextureHandle FinalHDR = InputHDR;
+        if (Ctx.ImplTypeName == "RayTracingSVGFDenoiserPass" && InputHDR.IsValid() && RawHDR.IsValid() && Guides)
+        {
+            FinalHDR = RayTracingSVGFDenoiserPass.AddToRDG(
+                Ctx.Builder, InputHDR, RawHDR, *Guides, Ctx.View, AccumState, Ctx.FrameIndex);
+        }
+        Ctx.SetOutputTexture("DenoisedHDR", FinalHDR);
+        Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
+        Ctx.Blackboard.PublishPin("DenoisedHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
 }
 
@@ -699,6 +755,7 @@ void FRenderPipeline::ResetDefaultGraph()
         { "TemporalAA",             { "TAAPass",                      1880.0f, 200.0f } },
         { "RayTracingCore",         { "UnbiasedPathTracerPass",       340.0f, 200.0f } },
         { "RayTracingAccumulation", { "ProgressiveAccumulationPass",  660.0f, 200.0f } },
+        { "RayTracingDenoiser",     { "RayTracingSVGFDenoiserPass",   960.0f, 200.0f } },
         { "PostProcess",            { "ToneMappingPass",              2140.0f, 200.0f } }
     });
     GraphAsset.SetEdges(FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMode::Rasterization));

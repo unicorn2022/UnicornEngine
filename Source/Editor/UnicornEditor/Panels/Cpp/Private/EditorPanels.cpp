@@ -523,10 +523,11 @@ FViewportPanelResult SViewportPanel::Draw(
             const uint32 ActiveSPP = (Pipeline.GetGraphAsset().GetStageImpl("RayTracingCore") == "ReSTIRPTPass")
                 ? Pipeline.ReSTIRPTPass.SamplesPerPixel
                 : Pipeline.UnbiasedPathTracerPass.SamplesPerPixel;
-            std::snprintf(Overlay, sizeof(Overlay), "FPS: %.1f | %dx%d | 纯光追: %s + %s (Accum=%u, SPP=%u)",
+            std::snprintf(Overlay, sizeof(Overlay), "FPS: %.1f | %dx%d | 纯光追: %s + %s + %s (Accum=%u, SPP=%u)",
                 Fps, CurrentRTSize.X, CurrentRTSize.Y,
                 Pipeline.GetGraphAsset().GetStageImpl("RayTracingCore").c_str(),
                 Pipeline.GetGraphAsset().GetStageImpl("RayTracingAccumulation").c_str(),
+                Pipeline.GetGraphAsset().GetStageImpl("RayTracingDenoiser").c_str(),
                 Pipeline.ProgressiveAccumPass.GetAccumulatedFrames(),
                 ActiveSPP);
         }

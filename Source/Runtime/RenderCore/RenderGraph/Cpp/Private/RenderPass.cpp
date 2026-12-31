@@ -175,7 +175,8 @@ TArray<FRenderGraphEdge> FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMod
         return {
             { "SkeletalSkinning",       "SkinnedBuffers", "RayTracingCore",         "SkinnedBuffers" },
             { "RayTracingCore",         "PathTracingHDR", "RayTracingAccumulation", "PathTracingHDR" },
-            { "RayTracingAccumulation", "AccumulatedHDR", "PostProcess",            "FinalHDR" }
+            { "RayTracingAccumulation", "AccumulatedHDR", "RayTracingDenoiser",     "InputHDR" },
+            { "RayTracingDenoiser",     "DenoisedHDR",    "PostProcess",            "FinalHDR" }
         };
     }
 

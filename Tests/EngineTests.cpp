@@ -344,8 +344,21 @@ int main()
         PTGraph.SetPipelineMode(ERenderPipelineMode::RayTracing);
         PTGraph.ResetStages({
             { "RayTracingCore", { "UnbiasedPathTracerPass", 340.0f, 200.0f } },
-            { "RayTracingAccumulation", { "ProgressiveAccumulationPass", 660.0f, 200.0f } }
+            { "RayTracingAccumulation", { "ProgressiveAccumulationPass", 660.0f, 200.0f } },
+            { "RayTracingDenoiser", { "RayTracingSVGFDenoiserPass", 960.0f, 200.0f } }
         });
+        const auto RTEdges = FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMode::RayTracing);
+        bool bHasDenoiserEdge = false;
+        for (const auto& E : RTEdges)
+        {
+            if (E.FromStage == "RayTracingDenoiser" && E.ToStage == "PostProcess")
+            {
+                bHasDenoiserEdge = true;
+                break;
+            }
+        }
+        check(bHasDenoiserEdge);
+        PTGraph.SetEdges(RTEdges);
         const FString TestPath = FPaths::CacheDir() + "/Tests/PTGraphRoundtrip.ugraph";
         check(PTGraph.SaveToFile(TestPath));
 
@@ -354,9 +367,22 @@ int main()
         check(Loaded.GetPipelineMode() == ERenderPipelineMode::RayTracing);
         check(Loaded.GetStageImpl("RayTracingCore") == "UnbiasedPathTracerPass");
         check(Loaded.GetStageImpl("RayTracingAccumulation") == "ProgressiveAccumulationPass");
+        check(Loaded.GetStageImpl("RayTracingDenoiser") == "RayTracingSVGFDenoiserPass");
         std::error_code Ec;
         std::filesystem::remove(TestPath, Ec);
-        UNICORN_LOG(LogTemp, Display, "[PASS] M23-1 顶层管线模式隔离与 PathTracing .ugraph 往返序列化测试");
+
+        static_assert(sizeof(FPathTracingUniformGPU) == 368, "FPathTracingUniformGPU must be 368 bytes");
+        static_assert(sizeof(FRTDenoiserUniformGPU) == 64, "FRTDenoiserUniformGPU must be 64 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        const auto PTOut = SCM.CompileShader({ "/Features/PathTracing/PathTracing.usf", "MainCS", EShaderFrequency::Compute });
+        const auto RPTInitOut = SCM.CompileShader({ "/Features/PathTracing/ReSTIRPTInitial.usf", "MainCS", EShaderFrequency::Compute });
+        const auto RTDnTempOut = SCM.CompileShader({ "/Features/PathTracing/RayTracingSVGFTemporal.usf", "MainCS", EShaderFrequency::Compute });
+        const auto RTDnAtOut = SCM.CompileShader({ "/Features/PathTracing/RayTracingSVGFAtrous.usf", "MainCS", EShaderFrequency::Compute });
+        check(PTOut.bSuccess && !PTOut.SpirvBytes.empty());
+        check(RPTInitOut.bSuccess && !RPTInitOut.SpirvBytes.empty());
+        check(RTDnTempOut.bSuccess && !RTDnTempOut.SpirvBytes.empty());
+        check(RTDnAtOut.bSuccess && !RTDnAtOut.SpirvBytes.empty());
+        UNICORN_LOG(LogTemp, Display, "[PASS] M23-1/RT-SVGF 顶层管线模式隔离、PathTracing .ugraph 往返序列化及全分辨率光追 SVGF 着色器编译测试");
     }
 
     // Test GPU-Driven Shadow culling shaders, struct layouts, and frustum plane extraction

@@ -11,7 +11,11 @@ namespace
         uint32 UniformBufIdx;
         uint32 OutHDRUavIdx;
         uint32 OutDepthUavIdx;
-        uint32 Pad1;
+        uint32 OutAlbedoRoughUavIdx;
+        uint32 OutNormalDepthUavIdx;
+        uint32 OutEmissiveUavIdx;
+        uint32 OutMotionVecUavIdx;
+        uint32 Pad0;
     };
 
     struct FDepthBlitPC
@@ -145,7 +149,8 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     uint64 FrameIndex,
     bool bDirectOnly,
     FRDGTextureHandle* OutSceneDepth,
-    bool bEnableDecals)
+    bool bEnableDecals,
+    FPathTracingGuides* OutGuides)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -159,9 +164,28 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     FRDGTextureHandle SceneDepthD32 = Builder.CreateTexture("SceneDepth",
         { W, H, 1, 1, EPixelFormat::D32_SFLOAT,
           ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
+    FRDGTextureHandle GuideAlbedo = Builder.CreateTexture("PTGuideAlbedo",
+        { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+    FRDGTextureHandle GuideNormalDepth = Builder.CreateTexture("PTGuideNormalDepth",
+        { W, H, 1, 1, EPixelFormat::R32G32B32A32_SFLOAT,
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+    FRDGTextureHandle GuideEmissive = Builder.CreateTexture("PTGuideEmissive",
+        { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+    FRDGTextureHandle GuideMotionVec = Builder.CreateTexture("PTMotionVector",
+        { W, H, 1, 1, EPixelFormat::R16G16_SFLOAT,
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
     if (OutSceneDepth)
     {
         *OutSceneDepth = SceneDepthD32;
+    }
+    if (OutGuides)
+    {
+        OutGuides->AlbedoRoughness = GuideAlbedo;
+        OutGuides->NormalDepth     = GuideNormalDepth;
+        OutGuides->Emissive        = GuideEmissive;
+        OutGuides->MotionVector    = GuideMotionVec;
     }
 
     if (!PathTracingPSO || !bHardwareRayQueryAvailable || !GPUScene.HasAccelerationStructure())
@@ -210,6 +234,7 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     FPathTracingUniformGPU U{};
     U.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
     U.ViewProjUnjit.StoreFrom(View.ViewProjMatrixUnjittered);
+    U.PrevViewProjUnjit.StoreFrom(View.PrevViewProjMatrixUnjittered);
     U.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
     U.NearZ = View.NearZ;
     const FVector LDir = (-Scene.DirectionalLight.Direction).GetSafeNormal();
@@ -250,11 +275,16 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
     U.TimeSec                  = View.TimeSeconds;
 
     Builder.AddPass("PurePathTracingPass", {},
-        { { OutHDR, ERHIAccess::UAVCompute }, { LinearDepthTex, ERHIAccess::UAVCompute } },
+        { { OutHDR, ERHIAccess::UAVCompute },
+          { LinearDepthTex, ERHIAccess::UAVCompute },
+          { GuideAlbedo, ERHIAccess::UAVCompute },
+          { GuideNormalDepth, ERHIAccess::UAVCompute },
+          { GuideEmissive, ERHIAccess::UAVCompute },
+          { GuideMotionVec, ERHIAccess::UAVCompute } },
         [this, ActiveUB, ActiveLB, ActiveDB, U,
          PackedLights = std::move(PackedLights),
          PackedDecals = std::move(PackedDecals),
-         OutHDR, LinearDepthTex, W, H](FRDGPassExecuteContext& Ctx)
+         OutHDR, LinearDepthTex, GuideAlbedo, GuideNormalDepth, GuideEmissive, GuideMotionVec, W, H](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveUB, &U, sizeof(U));
@@ -268,9 +298,13 @@ FRDGTextureHandle FUnbiasedPathTracerPass::AddToRDG(
         }
         Cmd.SetComputePipeline(PathTracingPSO);
         FPathTracingPC PC{};
-        PC.UniformBufIdx  = ActiveUB->GetBindlessIndex();
-        PC.OutHDRUavIdx   = Ctx.GetTexture(OutHDR)->GetBindlessUAVIndex();
-        PC.OutDepthUavIdx = Ctx.GetTexture(LinearDepthTex)->GetBindlessUAVIndex();
+        PC.UniformBufIdx        = ActiveUB->GetBindlessIndex();
+        PC.OutHDRUavIdx         = Ctx.GetTexture(OutHDR)->GetBindlessUAVIndex();
+        PC.OutDepthUavIdx       = Ctx.GetTexture(LinearDepthTex)->GetBindlessUAVIndex();
+        PC.OutAlbedoRoughUavIdx = Ctx.GetTexture(GuideAlbedo)->GetBindlessUAVIndex();
+        PC.OutNormalDepthUavIdx = Ctx.GetTexture(GuideNormalDepth)->GetBindlessUAVIndex();
+        PC.OutEmissiveUavIdx    = Ctx.GetTexture(GuideEmissive)->GetBindlessUAVIndex();
+        PC.OutMotionVecUavIdx   = Ctx.GetTexture(GuideMotionVec)->GetBindlessUAVIndex();
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
     });
@@ -370,6 +404,7 @@ void FProgressiveAccumulationPass::ResetHistoryResources()
 {
     AccumulatedFrames = 0;
     LastStateHash = 0;
+    bFrozenThisFrame = false;
 }
 
 void FProgressiveAccumulationPass::Shutdown()
@@ -431,6 +466,7 @@ FRDGTextureHandle FProgressiveAccumulationPass::AddToRDG(
 
     const uint32 FrameCount = AccumulatedFrames;
     const uint32 MaxFrames = MaxAccumFrames;
+    bFrozenThisFrame = (MaxFrames > 0u && FrameCount >= MaxFrames);
 
     FRDGTextureHandle AccumH = Builder.RegisterExternalTexture(
         "PT_AccumRGBA32F", AccumTexture, bAccumInitialized ? ERHIAccess::UAVCompute : ERHIAccess::Unknown);

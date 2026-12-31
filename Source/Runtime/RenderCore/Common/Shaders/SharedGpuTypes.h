@@ -262,6 +262,7 @@ struct FPathTracingUniformGPU
     UNICORN_UINT DecalCount;               // 292..295
     UNICORN_UINT LinearClampSamplerIdx;    // 296..299
     UNICORN_UINT OutDepthUavIdx;           // 300..303
+    FShaderMat4 PrevViewProjUnjit;         // 304..367
 };
 
 // 16 bytes per-TLAS-instance ray tracing lookup info
@@ -477,7 +478,7 @@ static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndi
 static_assert(sizeof(FGPUDrawMeshTasksIndirectCommand) == 12, "FGPUDrawMeshTasksIndirectCommand must be 12 bytes");
 static_assert(sizeof(FCompactedTriMetaGPU) == 8, "FCompactedTriMetaGPU must be 8 bytes");
 static_assert(sizeof(FLightingCompositeUniformGPU) == 288, "FLightingCompositeUniformGPU must be 288 bytes");
-static_assert(sizeof(FPathTracingUniformGPU) == 304, "FPathTracingUniformGPU must be 304 bytes");
+static_assert(sizeof(FPathTracingUniformGPU) == 368, "FPathTracingUniformGPU must be 368 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
 static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");
@@ -922,7 +923,29 @@ struct FReSTIRPTUniformGPU
     float TimeSec;                         // 380..383
 };
 
+// 64 bytes full-resolution Ray Tracing SVGF Denoiser uniform buffer
+struct FRTDenoiserUniformGPU
+{
+    UNICORN_UINT ViewportW;        //  0..3
+    UNICORN_UINT ViewportH;        //  4..7
+    UNICORN_UINT AccumFrameCount;  //  8..11 (0=无累积/动态, >=2=静态无偏累积帧数 N)
+    UNICORN_UINT Flags;            // 12..15 (bit0=bHasHistory, bit1=bEnableTemporal, bit2=bDemodulateAlbedo, bit3=bAccumFrozen, bit4=bFireflySuppress)
+    float PhiColor;                // 16..19
+    float PhiNormal;               // 20..23
+    float PhiDepth;                // 24..27
+    float MinPhiLum;               // 28..31
+    float RoughnessWeight;         // 32..35
+    float MaxHistLen;              // 36..39
+    float Pad0;                    // 40..43
+    float Pad1;                    // 44..47
+    float Pad2;                    // 48..51
+    float Pad3;                    // 52..55
+    float Pad4;                    // 56..59
+    float Pad5;                    // 60..63
+};
+
 #ifdef __cplusplus
+static_assert(sizeof(FRTDenoiserUniformGPU) == 64, "FRTDenoiserUniformGPU must be 64 bytes");
 static_assert(sizeof(FReSTIRPTPrimarySurfaceGPU) == 64, "FReSTIRPTPrimarySurfaceGPU must be 64 bytes");
 static_assert(sizeof(FReSTIRPTReservoirGPU) == 64, "FReSTIRPTReservoirGPU must be 64 bytes");
 static_assert(sizeof(FReSTIRPTUniformGPU) == 384, "FReSTIRPTUniformGPU must be 384 bytes");
@@ -934,7 +957,7 @@ static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndi
 static_assert(sizeof(FGPUDrawMeshTasksIndirectCommand) == 12, "FGPUDrawMeshTasksIndirectCommand must be 12 bytes");
 static_assert(sizeof(FCompactedTriMetaGPU) == 8, "FCompactedTriMetaGPU must be 8 bytes");
 static_assert(sizeof(FLightingCompositeUniformGPU) == 288, "FLightingCompositeUniformGPU must be 288 bytes");
-static_assert(sizeof(FPathTracingUniformGPU) == 304, "FPathTracingUniformGPU must be 304 bytes");
+static_assert(sizeof(FPathTracingUniformGPU) == 368, "FPathTracingUniformGPU must be 368 bytes");
 static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
 static_assert(sizeof(FDDGIVolumeUniformGPU) == 304, "FDDGIVolumeUniformGPU must be 304 bytes");

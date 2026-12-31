@@ -15,6 +15,10 @@ namespace
         uint32 OutSurfBufIdx;
         uint32 OutResBufIdx;
         uint32 OutDepthUavIdx;
+        uint32 OutAlbedoRoughUavIdx;
+        uint32 OutNormalDepthUavIdx;
+        uint32 OutEmissiveUavIdx;
+        uint32 OutMotionVecUavIdx;
     };
 
     struct FReSTIRPTTemporalPC
@@ -233,7 +237,8 @@ FRDGTextureHandle FReSTIRPTPass::AddToRDG(
     const FSceneView& View,
     uint64 FrameIndex,
     FRDGTextureHandle* OutSceneDepth,
-    bool bEnableDecals)
+    bool bEnableDecals,
+    FPathTracingGuides* OutGuides)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -247,9 +252,28 @@ FRDGTextureHandle FReSTIRPTPass::AddToRDG(
     FRDGTextureHandle SceneDepthD32 = Builder.CreateTexture("SceneDepth",
         { W, H, 1, 1, EPixelFormat::D32_SFLOAT,
           ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
+    FRDGTextureHandle GuideAlbedo = Builder.CreateTexture("PTGuideAlbedo",
+        { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+    FRDGTextureHandle GuideNormalDepth = Builder.CreateTexture("PTGuideNormalDepth",
+        { W, H, 1, 1, EPixelFormat::R32G32B32A32_SFLOAT,
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+    FRDGTextureHandle GuideEmissive = Builder.CreateTexture("PTGuideEmissive",
+        { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+    FRDGTextureHandle GuideMotionVec = Builder.CreateTexture("PTMotionVector",
+        { W, H, 1, 1, EPixelFormat::R16G16_SFLOAT,
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
     if (OutSceneDepth)
     {
         *OutSceneDepth = SceneDepthD32;
+    }
+    if (OutGuides)
+    {
+        OutGuides->AlbedoRoughness = GuideAlbedo;
+        OutGuides->NormalDepth     = GuideNormalDepth;
+        OutGuides->Emissive        = GuideEmissive;
+        OutGuides->MotionVector    = GuideMotionVec;
     }
 
     if (!GDynamicRHI || !InitialPSO || !bHardwareRayQueryAvailable || !GPUScene.HasAccelerationStructure() ||
@@ -365,12 +389,17 @@ FRDGTextureHandle FReSTIRPTPass::AddToRDG(
     const uint32 GroupsY = (H + 7u) / 8u;
 
     // 1. Primary hit + Direct NEE + Multi-bounce reconnection candidate sampling
-    Builder.AddPass("ReSTIRPT_InitialTrace", {}, { { LinearDepthTex, ERHIAccess::UAVCompute } },
+    Builder.AddPass("ReSTIRPT_InitialTrace", {},
+        { { LinearDepthTex, ERHIAccess::UAVCompute },
+          { GuideAlbedo, ERHIAccess::UAVCompute },
+          { GuideNormalDepth, ERHIAccess::UAVCompute },
+          { GuideEmissive, ERHIAccess::UAVCompute },
+          { GuideMotionVec, ERHIAccess::UAVCompute } },
         {}, { { CurrSurfH, ERHIAccess::UAVCompute }, { InitResH, ERHIAccess::UAVCompute } },
         [this, ActiveUB, ActiveLB, ActiveDB, U,
          PackedLights = std::move(PackedLights),
          PackedDecals = std::move(PackedDecals),
-         CurrSurfBuf, InitResBuf, LinearDepthTex, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+         CurrSurfBuf, InitResBuf, LinearDepthTex, GuideAlbedo, GuideNormalDepth, GuideEmissive, GuideMotionVec, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveUB, &U, sizeof(U));
@@ -384,10 +413,14 @@ FRDGTextureHandle FReSTIRPTPass::AddToRDG(
         }
         Cmd.SetComputePipeline(InitialPSO);
         FReSTIRPTInitialPC PC{};
-        PC.UniformBufIdx  = ActiveUB->GetBindlessIndex();
-        PC.OutSurfBufIdx  = CurrSurfBuf->GetBindlessIndex();
-        PC.OutResBufIdx   = InitResBuf->GetBindlessIndex();
-        PC.OutDepthUavIdx = Ctx.GetTexture(LinearDepthTex)->GetBindlessUAVIndex();
+        PC.UniformBufIdx        = ActiveUB->GetBindlessIndex();
+        PC.OutSurfBufIdx        = CurrSurfBuf->GetBindlessIndex();
+        PC.OutResBufIdx         = InitResBuf->GetBindlessIndex();
+        PC.OutDepthUavIdx       = Ctx.GetTexture(LinearDepthTex)->GetBindlessUAVIndex();
+        PC.OutAlbedoRoughUavIdx = Ctx.GetTexture(GuideAlbedo)->GetBindlessUAVIndex();
+        PC.OutNormalDepthUavIdx = Ctx.GetTexture(GuideNormalDepth)->GetBindlessUAVIndex();
+        PC.OutEmissiveUavIdx    = Ctx.GetTexture(GuideEmissive)->GetBindlessUAVIndex();
+        PC.OutMotionVecUavIdx   = Ctx.GetTexture(GuideMotionVec)->GetBindlessUAVIndex();
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1u);
     });

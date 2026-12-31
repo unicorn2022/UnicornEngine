@@ -1,0 +1,165 @@
+// ============================================================================
+// Full-Resolution Pure Ray Tracing SVGF Variance-Guided A-Trous Wavelet Pass
+// Performs 3x3 Gaussian variance pre-filter, edge-safe depth gradient, normal,
+// roughness, and decaying luminance edge stopping. On the final iteration,
+// remodulates effective albedo and adds back primary-hit emissive radiance.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FRTDenoiserAtrousPC
+{
+    uint ViewBufIdx;
+    uint SrcIllumIdx;
+    uint MomentsIdx;
+    uint NormalDepthIdx;
+    uint GuideAlbedoRoughIdx;
+    uint EffAlbedoIdx;
+    uint EffEmissiveIdx;
+    uint InputHDRIdx;
+    uint OutUavIdx;
+    uint StepSize;
+    uint bIsFinalPass;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FRTDenoiserAtrousPC> PC;
+
+float RTSVGF_Luminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    FRTDenoiserUniformGPU U = ViewBuf.Load<FRTDenoiserUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    Texture2D SrcTex     = BindlessTextures[NonUniformResourceIndex(PC.SrcIllumIdx)];
+    Texture2D NDTex      = BindlessTextures[NonUniformResourceIndex(PC.NormalDepthIdx)];
+    Texture2D AlbRghTex  = BindlessTextures[NonUniformResourceIndex(PC.GuideAlbedoRoughIdx)];
+    Texture2D EffAlbTex  = BindlessTextures[NonUniformResourceIndex(PC.EffAlbedoIdx)];
+    Texture2D EffEmTex   = BindlessTextures[NonUniformResourceIndex(PC.EffEmissiveIdx)];
+    Texture2D InHDRTex   = BindlessTextures[NonUniformResourceIndex(PC.InputHDRIdx)];
+    RWTexture2D<float4> OutTex = BindlessStorageImages[NonUniformResourceIndex(PC.OutUavIdx)];
+
+    int2 Center = int2(DTid.xy);
+    int2 MaxPx = int2(int(U.ViewportW) - 1, int(U.ViewportH) - 1);
+    float4 CenterND = NDTex.Load(int3(Center, 0));
+    float4 CenterIllumVar = SrcTex.Load(int3(Center, 0));
+
+    // Sky / miss pixel passthrough
+    if (CenterND.x <= 1e-4)
+    {
+        OutTex[DTid.xy] = (PC.bIsFinalPass != 0u)
+            ? float4(max(InHDRTex.Load(int3(Center, 0)).rgb, 0.0), 1.0)
+            : CenterIllumVar;
+        return;
+    }
+
+    float3 EffAlb = max(EffAlbTex.Load(int3(Center, 0)).rgb, 0.05);
+    float3 EffEm  = max(EffEmTex.Load(int3(Center, 0)).rgb, 0.0);
+
+    // StepSize == 0: remodulate only (AtrousIterations == 0)
+    if (PC.StepSize == 0u)
+    {
+        float3 Remod = max(CenterIllumVar.rgb * EffAlb + EffEm, 0.0);
+        OutTex[DTid.xy] = float4(Remod, 1.0);
+        return;
+    }
+
+    float CenterDepth = CenterND.x;
+    float3 CenterN    = CenterND.yzw;
+    float CenterRough = AlbRghTex.Load(int3(Center, 0)).a;
+    float CenterLum   = RTSVGF_Luminance(CenterIllumVar.rgb);
+
+    // 3x3 Gaussian variance pre-filter (SVGF standard)
+    static const float VarKernel[3] = { 0.25, 0.125, 0.0625 };
+    float FilteredVar = 0.0;
+    float VarWSum = 0.0;
+    for (int vy = -1; vy <= 1; ++vy)
+    {
+        for (int vx = -1; vx <= 1; ++vx)
+        {
+            int2 VC = clamp(Center + int2(vx, vy), int2(0, 0), MaxPx);
+            float4 VND = NDTex.Load(int3(VC, 0));
+            if (VND.x <= 1e-4) continue;
+            float KW = VarKernel[abs(vx) + abs(vy)];
+            FilteredVar += max(SrcTex.Load(int3(VC, 0)).a, 0.0) * KW;
+            VarWSum += KW;
+        }
+    }
+    FilteredVar = (VarWSum > 1e-5) ? (FilteredVar / VarWSum) : max(CenterIllumVar.a, 0.0);
+
+    // Edge-safe local depth gradient
+    float Zl = NDTex.Load(int3(max(Center.x - 1, 0), Center.y, 0)).x;
+    float Zr = NDTex.Load(int3(min(Center.x + 1, MaxPx.x), Center.y, 0)).x;
+    float Zu = NDTex.Load(int3(Center.x, max(Center.y - 1, 0), 0)).x;
+    float Zd = NDTex.Load(int3(Center.x, min(Center.y + 1, MaxPx.y), 0)).x;
+    float DzX = min(abs(Zr - CenterDepth), abs(CenterDepth - Zl));
+    float DzY = min(abs(Zd - CenterDepth), abs(CenterDepth - Zu));
+
+    // Decay minimum luminance edge tolerance with accumulated frame count N so
+    // static progressive accumulation converges cleanly to Ground Truth as N -> inf.
+    float EffectiveMinPhi = (U.AccumFrameCount >= 2u)
+        ? (U.MinPhiLum / sqrt(float(U.AccumFrameCount)))
+        : U.MinPhiLum;
+    // Preserve mirror/glossy reflections from excessive spatial blurring
+    float RoughScale = lerp(0.35, 1.0, smoothstep(0.05, 0.25, CenterRough));
+    float PhiLum = max(sqrt(FilteredVar) * U.PhiColor * RoughScale, EffectiveMinPhi);
+
+    static const float Kernel[3] = { 1.0, 0.6667, 0.25 };
+    int Step = int(PC.StepSize);
+
+    float3 ColorSum = float3(0.0, 0.0, 0.0);
+    float VarSum    = 0.0;
+    float WeightSum = 0.0;
+
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 Coord = clamp(Center + int2(dx, dy) * Step, int2(0, 0), MaxPx);
+            float4 SND = NDTex.Load(int3(Coord, 0));
+            if (SND.x <= 1e-4) continue;
+
+            float4 SIllumVar = SrcTex.Load(int3(Coord, 0));
+            float SRough = AlbRghTex.Load(int3(Coord, 0)).a;
+
+            float ExpectedDz = DzX * abs(float(dx * Step)) + DzY * abs(float(dy * Step));
+            float SigmaZ = max(ExpectedDz * U.PhiDepth + 1.0, CenterDepth * 0.015);
+            float WDepth = exp(-abs(SND.x - CenterDepth) / SigmaZ);
+            float NormDot = dot(SND.yzw, CenterN);
+            float WNorm  = (NormDot > 0.80) ? pow(NormDot, U.PhiNormal) : 0.0;
+            float WRough = exp(-abs(SRough - CenterRough) / max(U.RoughnessWeight, 0.02));
+            float WLum   = exp(-abs(RTSVGF_Luminance(SIllumVar.rgb) - CenterLum) / PhiLum);
+            float WKern  = Kernel[abs(dx)] * Kernel[abs(dy)];
+            float W = WKern * WDepth * WNorm * WRough * WLum;
+
+            ColorSum  += SIllumVar.rgb * W;
+            VarSum    += max(SIllumVar.a, 0.0) * W * W;
+            WeightSum += W;
+        }
+    }
+
+    float3 OutColor = (WeightSum > 1e-5) ? (ColorSum / WeightSum) : CenterIllumVar.rgb;
+    float OutVar    = (WeightSum > 1e-5) ? (VarSum / (WeightSum * WeightSum)) : FilteredVar;
+    if (!all(isfinite(OutColor))) OutColor = CenterIllumVar.rgb;
+    if (!isfinite(OutVar)) OutVar = FilteredVar;
+
+    if (PC.bIsFinalPass != 0u)
+    {
+        float3 Remod = max(OutColor * EffAlb + EffEm, 0.0);
+        OutTex[DTid.xy] = float4(Remod, 1.0);
+    }
+    else
+    {
+        OutTex[DTid.xy] = float4(OutColor, OutVar);
+    }
+}

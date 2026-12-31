@@ -83,6 +83,7 @@ scripts\StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi 
 | `--pipeline <raster\|pathtrace>` | 切换顶层渲染管线（光栅化管线 / 独立纯光追 Ground Truth 管线） |
 | `--pt-core <unbiased\|restirpt\|direct>` | 选择纯光追核心算法（无偏路径追踪 / ReSTIR PT 时空路径重采样 / 仅直接光照） |
 | `--pt-accum <progressive\|off>` | 开关纯光追 FP32 渐进式累积 |
+| `--pt-denoiser <svgf\|on\|off>` | 开关纯光追全分辨率 SVGF 降噪阶段 |
 | `--pt-spp <1..16>` / `--pt-bounces <1..16>` | 设置纯光追每帧采样数与最大弹射次数 |
 | `--pt-accum-frames <N>` | 设置纯光追目标累积帧数 |
 | `--no-mesh-shader` | 强制关闭 `VK_EXT_mesh_shader`，验证 Compute 三角形紧缩 + `DrawIndirect` 回退路径 |

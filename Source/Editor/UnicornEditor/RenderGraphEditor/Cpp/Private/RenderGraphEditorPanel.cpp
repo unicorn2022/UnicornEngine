@@ -59,6 +59,7 @@ namespace
         if (StageId == "TemporalAA")          return IM_COL32(84, 154, 198, 255);
         if (StageId == "RayTracingCore")      return IM_COL32(204, 118, 42, 255);
         if (StageId == "RayTracingAccumulation") return IM_COL32(42, 152, 168, 255);
+        if (StageId == "RayTracingDenoiser")  return IM_COL32(64, 152, 168, 255);
         if (StageId == "PostProcess")         return IM_COL32(118, 74, 158, 255);
         return IM_COL32(62, 122, 108, 255);
     }
@@ -83,6 +84,10 @@ namespace
         if (PinName == "TemporalAAHDR")  return EPinInspectMode::HDRACES;
         if (PinName == "PathTracingHDR") return EPinInspectMode::HDRACES;
         if (PinName == "AccumulatedHDR") return EPinInspectMode::HDRACES;
+        if (PinName == "DenoisedHDR")    return EPinInspectMode::HDRACES;
+        if (PinName == "PTGuideAlbedo")  return EPinInspectMode::Albedo;
+        if (PinName == "PTGuideNormalDepth") return EPinInspectMode::WorldNormal;
+        if (PinName == "PTMotionVector") return EPinInspectMode::MotionVector;
         return EPinInspectMode::RawPassthrough;
     }
 
@@ -96,7 +101,9 @@ namespace
                PinName == "CompositeHDR" || PinName == "SkyAndCloudHDR" ||
                PinName == "TranslucentHDR" || PinName == "ParticleHDR" ||
                PinName == "TemporalAAHDR" || PinName == "PathTracingHDR" ||
-               PinName == "AccumulatedHDR";
+               PinName == "AccumulatedHDR" || PinName == "DenoisedHDR" ||
+               PinName == "PTGuideAlbedo" || PinName == "PTGuideNormalDepth" ||
+               PinName == "PTMotionVector";
     }
 
     void DrawDashedRect(ImDrawList* DL, ImVec2 P0, ImVec2 P1, ImU32 Color, float Rounding, float Thickness, float DashLen = 7.0f)
@@ -403,10 +410,11 @@ void SRenderGraphEditor::Draw(
                 else if (StageId == "DeferredDecal")           Def = { 40.0f,  340.0f };
                 else if (StageId == "RayTracingCore")          Def = { 320.0f, 200.0f };
                 else if (StageId == "RayTracingAccumulation")  Def = { 620.0f, 200.0f };
-                else if (StageId == "SkyAndCloud")             Def = { 920.0f, 100.0f };
-                else if (StageId == "Translucency")            Def = { 920.0f, 240.0f };
-                else if (StageId == "ParticleAndBillboard")    Def = { 920.0f, 380.0f };
-                else if (StageId == "PostProcess")             Def = { 1220.0f, 200.0f };
+                else if (StageId == "RayTracingDenoiser")      Def = { 920.0f, 200.0f };
+                else if (StageId == "SkyAndCloud")             Def = { 1220.0f, 100.0f };
+                else if (StageId == "Translucency")            Def = { 1220.0f, 240.0f };
+                else if (StageId == "ParticleAndBillboard")    Def = { 1220.0f, 380.0f };
+                else if (StageId == "PostProcess")             Def = { 1520.0f, 200.0f };
                 It = RayTracingNodePos.emplace(StageId, Def).first;
             }
             OutX = It->second.X;
@@ -453,7 +461,9 @@ void SRenderGraphEditor::Draw(
         { "SkeletalSkinning",       "RayTracingCore",         false },
         { "DeferredDecal",          "RayTracingCore",         true  },
         { "RayTracingCore",         "RayTracingAccumulation", false },
-        { "RayTracingAccumulation", "SkyAndCloud",            false },
+        { "RayTracingAccumulation", "RayTracingDenoiser",     false },
+        { "RayTracingCore",         "RayTracingDenoiser",     true  },
+        { "RayTracingDenoiser",     "SkyAndCloud",            false },
         { "SkyAndCloud",            "Translucency",           false },
         { "Translucency",           "ParticleAndBillboard",   false },
         { "ParticleAndBillboard",   "PostProcess",            false },

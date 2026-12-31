@@ -4,6 +4,14 @@
 #include "Scene.h"
 #include "GPUScene.h"
 
+struct FPathTracingGuides
+{
+    FRDGTextureHandle AlbedoRoughness; // Full-res RGBA16F: rgb = DemodAlbedo, a = Roughness
+    FRDGTextureHandle NormalDepth;     // Full-res RGBA32F: x = LinearDepth (cm, 0=sky), yzw = WorldNormal
+    FRDGTextureHandle Emissive;        // Full-res RGBA16F: rgb = PrimaryHit Emissive, a = HitFlag (1/0)
+    FRDGTextureHandle MotionVector;    // Full-res RG16F:   xy = CurrUV - PrevUV (unjittered)
+};
+
 class FUnbiasedPathTracerPass final : public FRenderPass
 {
 public:
@@ -27,7 +35,8 @@ public:
         uint64 FrameIndex,
         bool bDirectOnly = false,
         FRDGTextureHandle* OutSceneDepth = nullptr,
-        bool bEnableDecals = false);
+        bool bEnableDecals = false,
+        FPathTracingGuides* OutGuides = nullptr);
 
     uint32 SamplesPerPixel = 1;
     uint32 MaxBounces = 8;
@@ -83,7 +92,8 @@ public:
         const FSceneView& View,
         uint64 FrameIndex,
         FRDGTextureHandle* OutSceneDepth = nullptr,
-        bool bEnableDecals = false);
+        bool bEnableDecals = false,
+        FPathTracingGuides* OutGuides = nullptr);
 
     uint32 SamplesPerPixel = 1;
     uint32 MaxBounces = 8;
@@ -144,6 +154,7 @@ public:
         uint64 StateHash);
 
     uint32 GetAccumulatedFrames() const { return AccumulatedFrames; }
+    bool IsFrozenThisFrame() const { return bFrozenThisFrame; }
     uint32 MaxAccumFrames = 0; // 0 = unlimited
 
 private:
@@ -154,6 +165,7 @@ private:
     FRHITextureRef AccumTexture;
     FIntPoint CachedSize{ 0, 0 };
     bool bAccumInitialized = false;
+    bool bFrozenThisFrame = false;
     uint32 AccumulatedFrames = 0;
     uint64 LastStateHash = 0;
     FMatrix LastViewProjUnjit = FMatrix::Identity();

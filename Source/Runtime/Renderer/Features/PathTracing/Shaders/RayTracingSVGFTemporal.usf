@@ -1,0 +1,311 @@
+// ============================================================================
+// Full-Resolution Pure Ray Tracing SVGF Temporal / Variance Estimation Pass
+// - Static progressive accumulation (AccumFrameCount >= 2):
+//   NO secondary temporal EMA. Updates synchronized AccumAlbedo/AccumEmissive
+//   and online M1/M2 moments from single-frame RawHDR, then outputs unbiased
+//   mean demodulated irradiance with VarOfMean = SampleVar / N.
+// - Dynamic / real-time (AccumFrameCount <= 1):
+//   MV temporal reprojection with depth/normal gating, 3x3 spatial variance
+//   bootstrapping on disoccluded pixels, and statistical 6-sigma firefly guard.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FRTDenoiserTemporalPC
+{
+    uint ViewBufIdx;
+    uint InputHDRIdx;
+    uint RawHDRIdx;
+    uint GuideAlbedoIdx;
+    uint GuideNormalDepthIdx;
+    uint GuideEmissiveIdx;
+    uint MotionVecIdx;
+    uint PrevIllumIdx;
+    uint PrevMomentsIdx;
+    uint PrevNormalDepthIdx;
+    uint AccumAlbedoUavIdx;
+    uint AccumEmissiveUavIdx;
+    uint OutIllumUavIdx;
+    uint OutMomentsUavIdx;
+    uint OutNormalDepthUavIdx;
+    uint OutEffAlbedoUavIdx;
+    uint OutEffEmissiveUavIdx;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FRTDenoiserTemporalPC> PC;
+
+float RTSVGF_Luminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(PC.ViewBufIdx)];
+    FRTDenoiserUniformGPU U = ViewBuf.Load<FRTDenoiserUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    Texture2D InputHDRTex     = BindlessTextures[NonUniformResourceIndex(PC.InputHDRIdx)];
+    Texture2D RawHDRTex       = BindlessTextures[NonUniformResourceIndex(PC.RawHDRIdx)];
+    Texture2D GuideAlbTex     = BindlessTextures[NonUniformResourceIndex(PC.GuideAlbedoIdx)];
+    Texture2D GuideNDTex      = BindlessTextures[NonUniformResourceIndex(PC.GuideNormalDepthIdx)];
+    Texture2D GuideEmTex      = BindlessTextures[NonUniformResourceIndex(PC.GuideEmissiveIdx)];
+    Texture2D MVTex           = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)];
+
+    RWTexture2D<float4> AccumAlbTex    = BindlessStorageImages[NonUniformResourceIndex(PC.AccumAlbedoUavIdx)];
+    RWTexture2D<float4> AccumEmTex     = BindlessStorageImages[NonUniformResourceIndex(PC.AccumEmissiveUavIdx)];
+    RWTexture2D<float4> OutIllum       = BindlessStorageImages[NonUniformResourceIndex(PC.OutIllumUavIdx)];
+    RWTexture2D<float4> OutMoments     = BindlessStorageImages[NonUniformResourceIndex(PC.OutMomentsUavIdx)];
+    RWTexture2D<float4> OutND          = BindlessStorageImages[NonUniformResourceIndex(PC.OutNormalDepthUavIdx)];
+    RWTexture2D<float4> OutEffAlb      = BindlessStorageImages[NonUniformResourceIndex(PC.OutEffAlbedoUavIdx)];
+    RWTexture2D<float4> OutEffEm       = BindlessStorageImages[NonUniformResourceIndex(PC.OutEffEmissiveUavIdx)];
+
+    int2 Px = int2(DTid.xy);
+    float3 InputHDR = max(InputHDRTex.Load(int3(Px, 0)).rgb, 0.0);
+    float3 RawHDR   = max(RawHDRTex.Load(int3(Px, 0)).rgb, 0.0);
+    if (!all(isfinite(InputHDR))) InputHDR = float3(0.0, 0.0, 0.0);
+    if (!all(isfinite(RawHDR)))   RawHDR   = float3(0.0, 0.0, 0.0);
+
+    float4 GuideND = GuideNDTex.Load(int3(Px, 0));
+    float LinearDepth = GuideND.x;
+    float3 N = (length(GuideND.yzw) > 1e-4) ? normalize(GuideND.yzw) : float3(0.0, 0.0, 1.0);
+
+    if (LinearDepth <= 1e-4)
+    {
+        AccumAlbTex[DTid.xy] = float4(1.0, 1.0, 1.0, 1.0);
+        AccumEmTex[DTid.xy]  = float4(0.0, 0.0, 0.0, 0.0);
+        OutIllum[DTid.xy]    = float4(InputHDR, 0.0);
+        OutMoments[DTid.xy]  = float4(0.0, 0.0, 0.0, 0.0);
+        OutND[DTid.xy]       = float4(0.0, 0.0, 0.0, 1.0);
+        OutEffAlb[DTid.xy]   = float4(1.0, 1.0, 1.0, 1.0);
+        OutEffEm[DTid.xy]    = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    const bool bHasHistory     = (U.Flags & 1u) != 0u;
+    const bool bEnableTemporal = (U.Flags & 2u) != 0u;
+    const bool bDemodulate     = (U.Flags & 4u) != 0u;
+    const bool bAccumFrozen    = (U.Flags & 8u) != 0u;
+    const bool bFireflyGuard   = (U.Flags & 16u) != 0u;
+
+    float4 GuideAlbRough = GuideAlbTex.Load(int3(Px, 0));
+    float3 CurrAlb = bDemodulate ? max(GuideAlbRough.rgb, 0.05) : float3(1.0, 1.0, 1.0);
+    float3 CurrEm  = bDemodulate ? max(GuideEmTex.Load(int3(Px, 0)).rgb, 0.0) : float3(0.0, 0.0, 0.0);
+
+    OutND[DTid.xy] = float4(LinearDepth, N.x, N.y, N.z);
+
+    // Compute geometry-gated 3x3 spatial mean and variance on demodulated single-frame signal
+    float3 CenterRawDemod = bDemodulate ? max(RawHDR - CurrEm, 0.0) / CurrAlb : RawHDR;
+    float LumSum = 0.0;
+    float LumM2  = 0.0;
+    float TapCount = 0.0;
+    int2 MaxPx = int2(int(U.ViewportW) - 1, int(U.ViewportH) - 1);
+
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 C = clamp(Px + int2(dx, dy), int2(0, 0), MaxPx);
+            bool bAccept = (dx == 0 && dy == 0);
+            if (!bAccept)
+            {
+                float4 SND = GuideNDTex.Load(int3(C, 0));
+                if (SND.x > 1e-4)
+                {
+                    float RelD = abs(SND.x - LinearDepth) / max(LinearDepth, 10.0);
+                    float3 SN = (length(SND.yzw) > 1e-4) ? normalize(SND.yzw) : float3(0.0, 0.0, 1.0);
+                    bAccept = (RelD < 0.05 && dot(SN, N) > 0.85);
+                }
+            }
+            if (bAccept)
+            {
+                float3 SRaw = max(RawHDRTex.Load(int3(C, 0)).rgb, 0.0);
+                float3 SDemod = SRaw;
+                if (bDemodulate)
+                {
+                    float3 SAlb = max(GuideAlbTex.Load(int3(C, 0)).rgb, 0.05);
+                    float3 SEm  = max(GuideEmTex.Load(int3(C, 0)).rgb, 0.0);
+                    SDemod = max(SRaw - SEm, 0.0) / SAlb;
+                }
+                float SLum = RTSVGF_Luminance(SDemod);
+                LumSum += SLum;
+                LumM2  += SLum * SLum;
+                TapCount += 1.0;
+            }
+        }
+    }
+    float SpatialLumMean = LumSum / max(TapCount, 1.0);
+    float SpatialLumVar  = max(LumM2 / max(TapCount, 1.0) - SpatialLumMean * SpatialLumMean, 0.0);
+
+    // ------------------------------------------------------------------------
+    // Mode A: Static unbiased progressive accumulation (AccumFrameCount >= 2)
+    // ------------------------------------------------------------------------
+    if (U.AccumFrameCount >= 2u)
+    {
+        float NFloat = float(U.AccumFrameCount);
+        float3 EffAlb = CurrAlb;
+        float3 EffEm  = CurrEm;
+
+        float4 PrevMom = float4(0.0, 0.0, 0.0, 0.0);
+        if (bHasHistory)
+        {
+            Texture2D PrevMomTex = BindlessTextures[NonUniformResourceIndex(PC.PrevMomentsIdx)];
+            PrevMom = PrevMomTex.Load(int3(Px, 0));
+        }
+
+        float RawLum = RTSVGF_Luminance(CenterRawDemod);
+        float M1 = RawLum;
+        float M2 = RawLum * RawLum;
+
+        if (bAccumFrozen)
+        {
+            if (bDemodulate)
+            {
+                EffAlb = max(AccumAlbTex[DTid.xy].rgb, 0.05);
+                EffEm  = max(AccumEmTex[DTid.xy].rgb, 0.0);
+            }
+            if (bHasHistory)
+            {
+                M1 = PrevMom.x;
+                M2 = PrevMom.y;
+            }
+        }
+        else
+        {
+            float AlphaN = 1.0 / NFloat;
+            if (bDemodulate)
+            {
+                float3 PrevAlb = max(AccumAlbTex[DTid.xy].rgb, 0.05);
+                float3 PrevEm  = max(AccumEmTex[DTid.xy].rgb, 0.0);
+                EffAlb = max(PrevAlb + (CurrAlb - PrevAlb) * AlphaN, 0.05);
+                EffEm  = max(PrevEm  + (CurrEm  - PrevEm)  * AlphaN, 0.0);
+                AccumAlbTex[DTid.xy] = float4(EffAlb, 1.0);
+                AccumEmTex[DTid.xy]  = float4(EffEm,  1.0);
+            }
+            if (bHasHistory && PrevMom.z >= 1.0)
+            {
+                M1 = PrevMom.x + (RawLum - PrevMom.x) * AlphaN;
+                M2 = PrevMom.y + (RawLum * RawLum - PrevMom.y) * AlphaN;
+            }
+        }
+
+        float3 MeanIllum = bDemodulate ? (max(InputHDR - EffEm, 0.0) / EffAlb) : InputHDR;
+        if (!all(isfinite(MeanIllum))) MeanIllum = float3(0.0, 0.0, 0.0);
+
+        float SampleVar = max(M2 - M1 * M1, 0.0);
+        float VarOfMean = SampleVar / NFloat;
+        if (U.AccumFrameCount < 8u)
+        {
+            VarOfMean = max(VarOfMean, SpatialLumVar / NFloat);
+        }
+
+        OutIllum[DTid.xy]   = float4(MeanIllum, VarOfMean);
+        OutMoments[DTid.xy] = float4(M1, M2, NFloat, SampleVar);
+        OutEffAlb[DTid.xy]  = float4(EffAlb, 1.0);
+        OutEffEm[DTid.xy]   = float4(EffEm, 0.0);
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // Mode B: Dynamic / unaccumulated real-time SVGF temporal reprojection
+    // ------------------------------------------------------------------------
+    AccumAlbTex[DTid.xy] = float4(CurrAlb, 1.0);
+    AccumEmTex[DTid.xy]  = float4(CurrEm,  1.0);
+
+    float3 CurrIllum = bDemodulate ? (max(InputHDR - CurrEm, 0.0) / CurrAlb) : InputHDR;
+    if (!all(isfinite(CurrIllum))) CurrIllum = float3(0.0, 0.0, 0.0);
+    float CurrLum = RTSVGF_Luminance(CurrIllum);
+
+    // Statistical 6-sigma outlier firefly guard (only clamps extreme single-sample spikes)
+    if (bFireflyGuard)
+    {
+        float FireflyCap = max(SpatialLumMean + 6.0 * sqrt(SpatialLumVar) + 2.0, SpatialLumMean * 6.0 + 2.0);
+        if (CurrLum > FireflyCap && CurrLum > 1e-4)
+        {
+            CurrIllum *= (FireflyCap / CurrLum);
+            CurrLum = FireflyCap;
+        }
+    }
+
+    float2 SizeF = float2(float(U.ViewportW), float(U.ViewportH));
+    float2 MV = MVTex.Load(int3(Px, 0)).xy;
+    float2 PrevPos = (float2(DTid.xy) + 0.5) - MV * SizeF - 0.5;
+    float MotionPx = length(MV * SizeF);
+
+    bool bValidHistory = bEnableTemporal && bHasHistory &&
+        all(PrevPos >= -0.5) && all(PrevPos <= SizeF - 0.5);
+
+    float3 PrevIllum = CurrIllum;
+    float2 PrevMom   = float2(CurrLum, CurrLum * CurrLum);
+    float HistLen    = 1.0;
+
+    if (bValidHistory)
+    {
+        Texture2D PrevIllumTex = BindlessTextures[NonUniformResourceIndex(PC.PrevIllumIdx)];
+        Texture2D PrevMomTex   = BindlessTextures[NonUniformResourceIndex(PC.PrevMomentsIdx)];
+        Texture2D PrevNDTex    = BindlessTextures[NonUniformResourceIndex(PC.PrevNormalDepthIdx)];
+
+        int2 Base = int2(floor(PrevPos));
+        float2 F = frac(PrevPos);
+
+        float3 IllumSum = float3(0.0, 0.0, 0.0);
+        float4 MomSum   = float4(0.0, 0.0, 0.0, 0.0);
+        float WSum = 0.0;
+
+        [unroll]
+        for (int dy = 0; dy <= 1; ++dy)
+        {
+            [unroll]
+            for (int dx = 0; dx <= 1; ++dx)
+            {
+                int2 TapPx = clamp(Base + int2(dx, dy), int2(0, 0), MaxPx);
+                float4 TapND = PrevNDTex.Load(int3(TapPx, 0));
+                float DepthDiff = abs(TapND.x - LinearDepth) / max(LinearDepth, 10.0);
+                if (TapND.x > 1e-4 && DepthDiff < 0.04 && dot(TapND.yzw, N) > 0.90)
+                {
+                    float W = (dx == 0 ? (1.0 - F.x) : F.x) * (dy == 0 ? (1.0 - F.y) : F.y);
+                    IllumSum += PrevIllumTex.Load(int3(TapPx, 0)).rgb * W;
+                    MomSum   += PrevMomTex.Load(int3(TapPx, 0)) * W;
+                    WSum     += W;
+                }
+            }
+        }
+
+        if (WSum > 1e-3)
+        {
+            PrevIllum = IllumSum / WSum;
+            float4 PM = MomSum / WSum;
+            PrevMom = PM.xy;
+            float MaxHist = lerp(U.MaxHistLen, min(U.MaxHistLen, 8.0), saturate(MotionPx * 0.15));
+            HistLen = min(PM.z + 1.0, MaxHist);
+        }
+        else
+        {
+            bValidHistory = false;
+        }
+    }
+
+    float MinAlpha = lerp(0.03, 0.18, saturate(MotionPx * 0.15));
+    float Alpha = bValidHistory ? max(1.0 / HistLen, MinAlpha) : 1.0;
+    float3 OutColor = lerp(PrevIllum, CurrIllum, Alpha);
+    float M1 = lerp(PrevMom.x, CurrLum, Alpha);
+    float M2 = lerp(PrevMom.y, CurrLum * CurrLum, Alpha);
+    float Var = max(M2 - M1 * M1, 0.0);
+
+    // Bootstrap variance spatially for newly disoccluded pixels so A-Trous cleans them quickly
+    if (HistLen < 4.0)
+    {
+        Var = max(Var, SpatialLumVar + 0.02);
+    }
+
+    OutIllum[DTid.xy]   = float4(OutColor, Var);
+    OutMoments[DTid.xy] = float4(M1, M2, HistLen, Var);
+    OutEffAlb[DTid.xy]  = float4(CurrAlb, 1.0);
+    OutEffEm[DTid.xy]   = float4(CurrEm, 0.0);
+}

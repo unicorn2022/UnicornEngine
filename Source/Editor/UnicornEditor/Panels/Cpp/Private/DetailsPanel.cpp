@@ -185,17 +185,20 @@ namespace
                 {
                     RPT.SamplesPerPixel = static_cast<uint32>(Spp);
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
                 }
                 int32 Bounces = static_cast<int32>(RPT.MaxBounces);
                 if (ImGui::SliderInt("最大弹射次数", &Bounces, 1, 16))
                 {
                     RPT.MaxBounces = static_cast<uint32>(Bounces);
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
                 }
                 if (ImGui::Checkbox("启用时域复用 (Temporal)", &RPT.bEnableTemporalReuse))
                 {
                     RPT.ResetHistoryResources();
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
                 }
                 if (RPT.bEnableTemporalReuse)
                 {
@@ -208,6 +211,7 @@ namespace
                 if (ImGui::Checkbox("启用空间复用 (Spatial)", &RPT.bEnableSpatialReuse))
                 {
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
                 }
                 if (RPT.bEnableSpatialReuse)
                 {
@@ -226,16 +230,19 @@ namespace
                 {
                     RPT.ResetHistoryResources();
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
                 }
                 if (ImGui::Checkbox("启用物理天空环境光", &RPT.bEnableSky))
                 {
                     RPT.ResetHistoryResources();
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
                 }
                 if (ImGui::Button("重置 ReSTIR PT 历史"))
                 {
                     RPT.ResetHistoryResources();
                     Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
                 }
                 ImGui::TextDisabled("硬件光追 (RayQuery): %s", RPT.IsHardwareRayQueryAvailable() ? "可用" : "不可用");
             }
@@ -308,6 +315,34 @@ namespace
             if (ImGui::Button("重置累积缓冲"))
             {
                 Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+            }
+        }
+        else if (StageId == "RayTracingDenoiser")
+        {
+            auto& DN = Pipeline.RayTracingSVGFDenoiserPass;
+            ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.98f, 1.0f), "算法: 全分辨率 SVGF (AOV 解调 + 方差小波)");
+            ImGui::TextDisabled("静态累积使用 Var/N 无偏收敛; 动态模式使用 MV 时域重投影");
+            int32 Iters = static_cast<int32>(DN.AtrousIterations);
+            if (ImGui::SliderInt("À-Trous 迭代次数", &Iters, 0, 5))
+            {
+                DN.AtrousIterations = static_cast<uint32>(Iters);
+            }
+            ImGui::SliderFloat("亮度边缘容差 (PhiColor)", &DN.PhiColor, 0.25f, 16.0f, "%.2f");
+            ImGui::SliderFloat("法线边缘锐度 (PhiNormal)", &DN.PhiNormal, 8.0f, 512.0f, "%.0f");
+            ImGui::SliderFloat("深度梯度容差 (PhiDepth)", &DN.PhiDepth, 0.25f, 16.0f, "%.2f");
+            if (ImGui::Checkbox("动态模式启用时域重投影", &DN.bEnableTemporal))
+            {
+                DN.ResetHistoryResources();
+            }
+            if (ImGui::Checkbox("启用反照率/自发光解调", &DN.bDemodulateAlbedo))
+            {
+                DN.ResetHistoryResources();
+            }
+            ImGui::Checkbox("启用 6σ 萤火虫柔抑制 (动态模式)", &DN.bFireflySuppression);
+            if (ImGui::Button("重置降噪历史"))
+            {
+                DN.ResetHistoryResources();
             }
         }
         else if (StageId == "Shadow")

@@ -638,6 +638,7 @@ FEngineInitParams UEngine::ParseCommandLine(int Argc, char** Argv, bool bIsEdito
         else if (std::strcmp(Argv[i], "--pipeline") == 0) P.PipelineModeOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--pt-core") == 0) P.PTCoreOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--pt-accum") == 0) P.PTAccumOverride = Argv[++i];
+        else if (std::strcmp(Argv[i], "--pt-denoiser") == 0) P.PTDenoiserOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--pt-spp") == 0) P.PTSPP = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 1, 16));
         else if (std::strcmp(Argv[i], "--pt-bounces") == 0) P.PTBounces = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 1, 16));
         else if (std::strcmp(Argv[i], "--pt-accum-frames") == 0) P.PTAccumFrames = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
@@ -973,6 +974,11 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     {
         Pipeline.GetGraphAsset().SetStageImpl("RayTracingAccumulation",
             (InitParams.PTAccumOverride == "off") ? "NullRenderPass" : "ProgressiveAccumulationPass");
+    }
+    if (!InitParams.PTDenoiserOverride.empty())
+    {
+        Pipeline.GetGraphAsset().SetStageImpl("RayTracingDenoiser",
+            (InitParams.PTDenoiserOverride == "off") ? "NullRenderPass" : "RayTracingSVGFDenoiserPass");
     }
     if (InitParams.PTSPP > 0)
     {
