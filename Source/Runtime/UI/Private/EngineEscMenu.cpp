@@ -219,6 +219,31 @@ void FEngineEscMenu::DrawRenderSettingsTab(FGameModeContext& Ctx, const FEngineE
                 Graph.SetStageImpl("GlobalIllumination", GIOpts[i].Impl);
         }
 
+        if (GIImpl == "ReSTIRGIPass")
+        {
+            ImGui::TextUnformatted("GI 追踪分辨率 (ReSTIR GI)");
+            struct FGIResOpt { const char* Label; EReSTIRGIResMode Mode; };
+            const FGIResOpt ResOpts[] = {
+                { "自适应", EReSTIRGIResMode::Auto },
+                { "1/2",    EReSTIRGIResMode::Half },
+                { "1/3",    EReSTIRGIResMode::Third },
+                { "1/4",    EReSTIRGIResMode::Quarter },
+                { "全分辨率", EReSTIRGIResMode::Full }
+            };
+            const EReSTIRGIResMode CurMode = Pipeline->ReSTIRGIPass.ResolutionMode;
+            for (int i = 0; i < 5; ++i)
+            {
+                if (i > 0) ImGui::SameLine();
+                if (ImGui::RadioButton(ResOpts[i].Label, CurMode == ResOpts[i].Mode))
+                {
+                    Pipeline->ReSTIRGIPass.ResolutionMode = ResOpts[i].Mode;
+                    Pipeline->ReSTIRGIPass.ResetHistoryResources();
+                    Pipeline->SVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline->ReLAXDenoiserPass.ResetHistoryResources();
+                }
+            }
+        }
+
         const FString DenImpl = Graph.GetStageImpl("GIDenoiser", "DLRRDenoiserPass");
         ImGui::TextUnformatted("GI 降噪器 (GIDenoiser)");
         const FOpt DenOpts[] = {

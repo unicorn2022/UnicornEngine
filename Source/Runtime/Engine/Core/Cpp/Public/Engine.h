@@ -33,6 +33,7 @@ struct FEngineInitParams
     FString VisibilityOverride; // "", "forward", "gpudriven"
     FString LightingOverride;   // "", "standard", "clustered"
     FString GIOverride;         // "", "off", "ssgi", "ddgi", "hybrid", "restir"
+    FString GIResScaleOverride; // "", "auto", "half", "third", "quarter", "full"
     FString DenoiserOverride;   // "", "off", "svgf", "relax", "bilateral", "dlrr"
     FString TAAOverride;        // "", "on", "off", "dlss"
     FString DLSSQualityOverride;// "", "dlaa", "quality", "balanced", "performance", "ultraperformance"

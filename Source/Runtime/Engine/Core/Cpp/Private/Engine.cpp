@@ -630,6 +630,7 @@ FEngineInitParams UEngine::ParseCommandLine(int Argc, char** Argv, bool bIsEdito
         else if (std::strcmp(Argv[i], "--visibility") == 0) P.VisibilityOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--lighting") == 0) P.LightingOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--gi") == 0) P.GIOverride = Argv[++i];
+        else if (std::strcmp(Argv[i], "--gi-res-scale") == 0) P.GIResScaleOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--denoiser") == 0) P.DenoiserOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--taa") == 0) P.TAAOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--dlss-quality") == 0) P.DLSSQualityOverride = Argv[++i];
@@ -901,6 +902,14 @@ int32 UEngine::Run(const FEngineInitParams& Params)
             Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "ReSTIRGIPass");
         else
             Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", "HybridGIPass");
+    }
+    if (!InitParams.GIResScaleOverride.empty())
+    {
+        if (InitParams.GIResScaleOverride == "half")         Pipeline.ReSTIRGIPass.ResolutionMode = EReSTIRGIResMode::Half;
+        else if (InitParams.GIResScaleOverride == "third")   Pipeline.ReSTIRGIPass.ResolutionMode = EReSTIRGIResMode::Third;
+        else if (InitParams.GIResScaleOverride == "quarter") Pipeline.ReSTIRGIPass.ResolutionMode = EReSTIRGIResMode::Quarter;
+        else if (InitParams.GIResScaleOverride == "full")    Pipeline.ReSTIRGIPass.ResolutionMode = EReSTIRGIResMode::Full;
+        else                                                 Pipeline.ReSTIRGIPass.ResolutionMode = EReSTIRGIResMode::Auto;
     }
     if (!InitParams.DenoiserOverride.empty())
     {

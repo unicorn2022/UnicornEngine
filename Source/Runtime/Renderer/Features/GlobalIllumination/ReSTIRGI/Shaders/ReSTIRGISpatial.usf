@@ -240,10 +240,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint Rng = HashU32(DTid.x * 4999u + DTid.y * 8191u + FrameIdx * 31337u + PC.PassSeed * 977u);
 
     // 1. Gather geometrically consistent neighbor candidates (symmetric plane-to-point distance for grazing angles)
-    const uint NumNeighbors = 6u;
+    uint2 FullSize = uint2(max(View.FullW, 1u), max(View.FullH, 1u));
+    uint2 Scale = uint2(max(1u, FullSize.x / max(HalfW, 1u)), max(1u, FullSize.y / max(HalfH, 1u)));
+    const uint NumNeighbors = 4u;
     float Radius = float(PC.SearchRadiusPx);
-    int2 ValidNPx[6];
-    float4 ValidNDN[6];
+    int2 ValidNPx[4];
+    float4 ValidNDN[4];
     uint ValidK = 0u;
 
     for (uint n = 0u; n < NumNeighbors; ++n)
@@ -256,7 +258,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
         float4 NDN = CurrDN.Load(int3(NPx, 0));
         if (NDN.x <= 1e-4) continue;
-        float2 NUV = (float2(NPx) + 0.5) / float2(float(HalfW), float(HalfH));
+        uint2 NFullPx = min(uint2(NPx) * Scale, FullSize - 1u);
+        float2 NUV = (float2(NFullPx) + 0.5) / float2(FullSize);
         float NDepth = View.NearZ / max(NDN.x, 1e-4);
         float3 NPosGeo = ReconstructWorldPos(NUV, NDepth, InvViewProj);
         float PlaneDist = max(abs(dot(NPosGeo - CurrPos, CurrNorm)), abs(dot(CurrPos - NPosGeo, NDN.yzw)));
@@ -293,7 +296,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         FReservoir NR = LoadReservoir(SrcBuf, NIdx);
         float Mi = float(min(NR.M, 16u));
 
-        float2 NUV = (float2(NPx) + 0.5) / float2(float(HalfW), float(HalfH));
+        uint2 NFullPx = min(uint2(NPx) * Scale, FullSize - 1u);
+        float2 NUV = (float2(NFullPx) + 0.5) / float2(FullSize);
         float NDepth = View.NearZ / max(NDN.x, 1e-4);
         float3 NPos = (NR.Valid != 0u) ? NR.VisiblePos : ReconstructWorldPos(NUV, NDepth, InvViewProj);
         float3 NNorm = NDN.yzw;

@@ -161,8 +161,9 @@ FRDGTextureHandle FReLAXDenoiserPass::AddToRDG(
 {
     if (!RawGIIrradiance.IsValid() || !GDynamicRHI || !TemporalPSO) return RawGIIrradiance;
 
-    const uint32 HalfW = std::max(1u, static_cast<uint32>(std::max(1, View.ViewportSize.X)) / 2u);
-    const uint32 HalfH = std::max(1u, static_cast<uint32>(std::max(1, View.ViewportSize.Y)) / 2u);
+    const FRHITextureDesc RawDesc = Builder.GetTextureDesc(RawGIIrradiance);
+    const uint32 HalfW = (RawDesc.Width  > 0u) ? RawDesc.Width  : std::max(1u, static_cast<uint32>(std::max(1, View.ViewportSize.X)) / 2u);
+    const uint32 HalfH = (RawDesc.Height > 0u) ? RawDesc.Height : std::max(1u, static_cast<uint32>(std::max(1, View.ViewportSize.Y)) / 2u);
     if (!EnsureHistoryResources(*GDynamicRHI, HalfW, HalfH)) return RawGIIrradiance;
 
     const uint32 PrevIdx = HistoryReadIdx;

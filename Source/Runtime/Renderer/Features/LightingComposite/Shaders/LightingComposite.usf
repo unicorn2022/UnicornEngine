@@ -61,9 +61,9 @@ float4 SampleHalfResBilateral(
         return HalfTex.SampleLevel(LinSamp, UV, 0);
     }
 
-    float2 HalfSize = float2(float(TexW), float(TexH));
-    // Match exact even-pixel mapping used by ReSTIRGIInitial / SSGIRayMarch / SVGFTemporal
-    float2 FPos = float2(FullCoord) * 0.5;
+    uint2 Scale = uint2(max(1u, FullW / max(TexW, 1u)), max(1u, FullH / max(TexH, 1u)));
+    // Match exact integer-stride mapping used by ReSTIRGIInitial / SVGFTemporal / ReLAXTemporal
+    float2 FPos = float2(FullCoord) / float2(Scale);
     int2 Base = int2(floor(FPos));
     float2 F = frac(FPos);
     int2 MaxCoord = int2(int(TexW) - 1, int(TexH) - 1);
@@ -83,7 +83,7 @@ float4 SampleHalfResBilateral(
         for (int dx = 0; dx <= 1; ++dx)
         {
             int2 P = clamp(Base + int2(dx, dy), int2(0, 0), MaxCoord);
-            uint2 TapFullPx = min(uint2(P) * 2u, MaxFull);
+            uint2 TapFullPx = min(uint2(P) * Scale, MaxFull);
             float TapDepth = DepthTex.Load(int3(TapFullPx, 0)).r;
             float3 TapN = DecodeOctNormal(GBBTex.Load(int3(TapFullPx, 0)).xy);
             float4 TapVal = HalfTex.Load(int3(P, 0));
@@ -115,7 +115,7 @@ float4 SampleHalfResBilateral(
     }
 
     // 3x3 same-surface fallback for silhouettes / box-floor corners where all 2x2 taps fall on the neighbor surface
-    int2 CenterHalf = clamp(int2(FullCoord / 2u), int2(0, 0), MaxCoord);
+    int2 CenterHalf = clamp(int2(FullCoord / Scale), int2(0, 0), MaxCoord);
     float4 FB_Sum = float4(0.0, 0.0, 0.0, 0.0);
     float FB_WSum = 0.0;
     [unroll]
@@ -125,7 +125,7 @@ float4 SampleHalfResBilateral(
         for (int fx = -1; fx <= 1; ++fx)
         {
             int2 P = clamp(CenterHalf + int2(fx, fy), int2(0, 0), MaxCoord);
-            uint2 TapFullPx = min(uint2(P) * 2u, MaxFull);
+            uint2 TapFullPx = min(uint2(P) * Scale, MaxFull);
             float TapDepth = DepthTex.Load(int3(TapFullPx, 0)).r;
             if (TapDepth <= 1e-6) continue;
             float3 TapN = DecodeOctNormal(GBBTex.Load(int3(TapFullPx, 0)).xy);

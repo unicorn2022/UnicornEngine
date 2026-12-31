@@ -238,6 +238,10 @@ public:
     void Execute(FRHICommandList& RHICmdList);
 
     FRHITextureRef ResolveTexture(FRDGTextureHandle Handle) const;
+    FRHITextureDesc GetTextureDesc(FRDGTextureHandle Handle) const
+    {
+        return (Handle.IsValid() && Handle.Index < Textures.size()) ? Textures[Handle.Index].Desc : FRHITextureDesc{};
+    }
     FRHIBufferRef ResolveBuffer(FRDGBufferHandle Handle) const;
     uint32 GetCulledPassCount() const { return CulledPassCount; }
     uint32 GetExecutedPassCount() const { return ExecutedPassCount; }

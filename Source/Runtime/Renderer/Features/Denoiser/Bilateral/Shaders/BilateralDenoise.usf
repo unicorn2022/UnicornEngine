@@ -42,10 +42,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWTexture2D<float4> OutTex = BindlessStorageImages[NonUniformResourceIndex(PC.OutRadUavIdx)];
 
     int2 Center = int2(DTid.xy);
-    float2 InvHalf = 1.0 / float2(float(HalfW), float(HalfH));
-    float2 CUV = (float2(Center) + 0.5) * InvHalf;
+    uint FullW = 1u, FullH = 1u;
+    DepthTex.GetDimensions(FullW, FullH);
+    uint2 Scale = uint2(max(1u, FullW / max(HalfW, 1u)), max(1u, FullH / max(HalfH, 1u)));
+    uint2 MaxFull = uint2(FullW - 1u, FullH - 1u);
+    uint2 CenterFullPx = min(DTid.xy * Scale, MaxFull);
 
-    float CD = DepthTex.SampleLevel(NearSamp, CUV, 0).r;
+    float CD = DepthTex.Load(int3(CenterFullPx, 0)).r;
     if (CD <= 1e-6)
     {
         OutTex[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
@@ -53,7 +56,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     float CenterLin = NearZ / max(CD, 1e-6);
-    float3 CenterN  = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, CUV, 0).xy);
+    float3 CenterN  = DecodeOctNormal(GBBTex.Load(int3(CenterFullPx, 0)).xy);
     float4 CenterRad = SrcTex.Load(int3(Center, 0));
     float CenterLum  = Luminance(CenterRad.rgb);
 
@@ -66,12 +69,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         for (int dx = -2; dx <= 2; ++dx)
         {
             int2 Coord = clamp(Center + int2(dx, dy) * Step, int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
-            float2 SUV = (float2(Coord) + 0.5) * InvHalf;
-            float SD = DepthTex.SampleLevel(NearSamp, SUV, 0).r;
+            uint2 TapFullPx = min(uint2(Coord) * Scale, MaxFull);
+            float SD = DepthTex.Load(int3(TapFullPx, 0)).r;
             if (SD <= 1e-6) continue;
 
             float SLin = NearZ / max(SD, 1e-6);
-            float3 SN  = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, SUV, 0).xy);
+            float3 SN  = DecodeOctNormal(GBBTex.Load(int3(TapFullPx, 0)).xy);
             float4 SRad = SrcTex.Load(int3(Coord, 0));
 
             float DistSq = float(dx * dx + dy * dy);

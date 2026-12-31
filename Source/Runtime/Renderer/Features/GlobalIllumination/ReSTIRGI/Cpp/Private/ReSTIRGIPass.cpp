@@ -87,7 +87,7 @@ FReSTIRGIPass::FReSTIRGIPass()
     Desc.DisplayName = LOCTEXT("Pass_ReSTIRGI", "全局光照: ReSTIR GI (时空重采样)");
     Desc.Category = LOCTEXT("Cat_GI", "全局光照");
     Desc.BriefDescription = LOCTEXT("Pass_ReSTIRGI_Brief",
-        "半分辨率屏幕空间时空蓄水池重要性重采样全局光照（RIS + 时域复用 + 2 轮带可见性与几何 Jacobian 的空间复用 + 时域稳帧与 3 轮边缘保持滤波），在小面积自发光光源与复杂间接反弹下显著降低方差。");
+        "自适应 1/2~1/4 边长屏幕空间时空蓄水池重要性重采样全局光照（1-SPP 初始 RIS + 时域复用 + 对称 Pairwise MIS 空间复用 + 联合双边上采样），在 2K/4K 与复杂自发光场景下兼顾性能与低方差。");
     Desc.Inputs = {
         { "SceneDepth",        LOCTEXT("Pin_Depth", "场景深度 (D32F)"),         LOCTEXT("Pin_Depth_D", "反向 Z 深度"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
         { "HiZPyramid",        LOCTEXT("Pin_HiZ", "Hi-Z 深度金字塔"),           LOCTEXT("Pin_HiZ_D", "可选粗粒度遮挡加速"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R32_SFLOAT, 0.5f },
@@ -105,10 +105,29 @@ FReSTIRGIPass::FReSTIRGIPass()
     };
 }
 
+uint32 FReSTIRGIPass::ResolveTraceDivisor(uint32 FullW, bool bFullResolution) const
+{
+    switch (ResolutionMode)
+    {
+    case EReSTIRGIResMode::Full:    return 1u;
+    case EReSTIRGIResMode::Half:    return 2u;
+    case EReSTIRGIResMode::Third:   return 3u;
+    case EReSTIRGIResMode::Quarter: return 4u;
+    case EReSTIRGIResMode::Auto:
+    default:
+        if (bFullResolution)
+        {
+            return (FullW >= 2500u) ? 2u : 1u;
+        }
+        return (FullW > 2880u) ? 4u : ((FullW > 1920u) ? 3u : 2u);
+    }
+}
+
 FPassMemoryFootprint FReSTIRGIPass::GetMemoryFootprint(const FIntPoint& ViewportSize) const
 {
-    const uint64 HalfW = static_cast<uint64>(std::max(1, ViewportSize.X / 2));
-    const uint64 HalfH = static_cast<uint64>(std::max(1, ViewportSize.Y / 2));
+    const uint32 Div = ResolveTraceDivisor(static_cast<uint32>(std::max(1, ViewportSize.X)), false);
+    const uint64 HalfW = static_cast<uint64>(std::max(1u, static_cast<uint32>(std::max(1, ViewportSize.X)) / Div));
+    const uint64 HalfH = static_cast<uint64>(std::max(1u, static_cast<uint32>(std::max(1, ViewportSize.Y)) / Div));
     const uint64 HalfPixels = HalfW * HalfH;
     FPassMemoryFootprint FP;
     FP.CpuPersistentBytes = 0;
@@ -283,8 +302,10 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
 {
     const uint32 FullW = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 FullH = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
-    const uint32 HalfW = bFullResolution ? FullW : std::max(1u, FullW / 2u);
-    const uint32 HalfH = bFullResolution ? FullH : std::max(1u, FullH / 2u);
+    const uint32 Div = ResolveTraceDivisor(FullW, bFullResolution);
+    LastTraceDivisor = Div;
+    const uint32 HalfW = std::max(1u, FullW / Div);
+    const uint32 HalfH = std::max(1u, FullH / Div);
 
     const ETextureUsageFlags UavFlags = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
     FRHITextureDesc HalfDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, UavFlags };
@@ -474,15 +495,16 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     }, /*bNeverCull=*/true);
 
-    // 3. Spatial reuse (1 pass: 10px) reading pure temporal history without mutating CurrResBuf
+    // 3. Spatial reuse (1 pass: ~20px full-res equivalent radius) reading pure temporal history without mutating CurrResBuf
     TArray<FRDGTextureUsage> SpatialReads = {
         { CurrDNH,            ERHIAccess::SRVCompute },
         { GBuffer.SceneDepth, ERHIAccess::SRVCompute }
     };
+    const uint32 SpatialRadiusPx = std::clamp(20u / Div, 5u, 12u);
     Builder.AddPass("ReSTIRGI_SpatialReuse_0", SpatialReads, {},
         { { CurrResH, ERHIAccess::SRVCompute } },
         { { TempResH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, GBuffer, CurrResBuf, TempResBuf, CurrDNH, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, GBuffer, CurrResBuf, TempResBuf, CurrDNH, SpatialRadiusPx, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(SpatialPSO);
@@ -493,17 +515,17 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.CurrDNIdx         = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
         PC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
         PC.NearestSamplerIdx = NearestClampSampler->GetBindlessIndex();
-        PC.SearchRadiusPx    = 10u;
+        PC.SearchRadiusPx    = SpatialRadiusPx;
         PC.PassSeed          = 1u;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     }, /*bNeverCull=*/true);
 
-    // 3b. Optional 2nd spatial reuse pass when running full-res for unified NGX DLRR
+    // 3b. Optional 2nd spatial reuse pass when running full-res 1:1 for unified NGX DLRR
     //     (reuses InitResH as ping-pong output so pure temporal history CurrResH stays untouched)
     FRDGBufferHandle FinalResH = TempResH;
     FRHIBufferRef FinalResBuf  = TempResBuf;
-    if (bFullResolution)
+    if (bFullResolution && Div == 1u)
     {
         Builder.AddPass("ReSTIRGI_SpatialReuse_1", SpatialReads, {},
             { { TempResH, ERHIAccess::SRVCompute } },

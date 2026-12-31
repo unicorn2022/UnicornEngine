@@ -8,6 +8,15 @@
 // ReSTIR GI (Spatiotemporal Reservoir Resampling for Diffuse Global Illumination)
 // - Hardware VK_KHR_ray_query path when supported by the GPU
 // - Explicit SS-ReSTIR screen-space fallback otherwise
+enum class EReSTIRGIResMode : uint32
+{
+    Auto    = 0, // <=1080P: 1/2 (1/4 px), 2K: 1/3 (1/9 px), 4K: 1/4 (1/16 px); Unified DLRR: <=1080P 1/1, >=2K 1/2
+    Half    = 1, // 1/2 per axis (1/4 pixels)
+    Third   = 2, // 1/3 per axis (1/9 pixels)
+    Quarter = 3, // 1/4 per axis (1/16 pixels)
+    Full    = 4  // 1:1 full resolution
+};
+
 class FReSTIRGIPass final : public FRenderPass
 {
 public:
@@ -35,10 +44,15 @@ public:
         const FGPUScene* GPUScene = nullptr,
         bool bFullResolution = false);
 
+    uint32 ResolveTraceDivisor(uint32 FullW, bool bFullResolution) const;
+    FIntPoint GetLastTraceSize() const { return CachedHalfSize; }
+    uint32 GetLastTraceDivisor() const { return LastTraceDivisor; }
+
     float RayRadiusCm = 420.0f;
     float ThicknessCm = 55.0f;
     uint32 RaySteps = 20;
     uint32 MaxBounces = 4;
+    EReSTIRGIResMode ResolutionMode = EReSTIRGIResMode::Auto;
     bool IsUsingHardwareRayQuery() const { return bHardwareRayQueryAvailable; }
 
 private:
@@ -64,6 +78,7 @@ private:
     FRHIBufferRef PointLightBuffers[GMaxFramesInFlight];
 
     FIntPoint CachedHalfSize{ 0, 0 };
+    uint32 LastTraceDivisor = 2u;
     uint32 HistoryReadIdx = 0;
     uint32 FrameSlot = 0;
     uint32 FrameCounter = 0;

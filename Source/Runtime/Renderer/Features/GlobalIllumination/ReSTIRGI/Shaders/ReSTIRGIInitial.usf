@@ -226,7 +226,7 @@ float3 EvalEmissiveNEEAtHit(
     }
 
     ByteAddressBuffer EmBuf = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
-    const uint NEECands = 4u;
+    const uint NEECands = 2u;
     float3 BestPos = 0, BestEm = 0;
     float BestNdotL = 0.0, BestTarget = 0.0;
     float WSum = 0.0;
@@ -449,7 +449,7 @@ float3 ShadeRTHit(
                     float3 ToCam   = normalize(View.CameraPos - HitPos);
                     if (dot(SceneN, ToCam) < 0.0) SceneN = -SceneN;
                     // Skip feeding sharp specular / wet-puddle reflections back into diffuse GI
-                    if (SceneRough >= 0.40 && abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.04 && dot(HitN, SceneN) > 0.75)
+                    if (SceneRough >= 0.25 && abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.04 && dot(HitN, SceneN) > 0.75)
                     {
                         float3 PrevLo = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
                         return all(isfinite(PrevLo)) ? PrevLo : float3(0.0, 0.0, 0.0);
@@ -476,7 +476,7 @@ float3 ShadeRTHit(
             View.GPUSceneMaterialBufIdx != 0xFFFFFFFFu &&
             View.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu)
         {
-            uint ExtraBounces = min(MaxBounces - 2u, 2u);
+            uint ExtraBounces = min(MaxBounces - 2u, 1u);
             float3 CurrPos = HitPos;
             float3 CurrN   = HitN;
             float3 Throughput = min(Albedo, float3(0.95, 0.95, 0.95));
@@ -491,98 +491,100 @@ float3 ShadeRTHit(
             ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
             SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
 
-            [loop]
-            for (uint b = 0u; b < ExtraBounces; ++b)
+            float SurviveProb = clamp(max(Throughput.x, max(Throughput.y, Throughput.z)), 0.15, 0.85);
+            if (Rand01(Rng) < SurviveProb)
             {
-                float3 BDir = CosineSampleHemisphere(float2(Rand01(Rng), Rand01(Rng)), CurrN);
-                RayDesc BDesc;
-                BDesc.Origin    = CurrPos + CurrN * 0.25;
-                BDesc.Direction = BDir;
-                BDesc.TMin      = 0.15;
-                BDesc.TMax      = MaxContT;
-
-                RayQuery<RAY_FLAG_NONE> BQ;
-                BQ.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(View.TLASSlot)], RAY_FLAG_NONE, 0xFFu, BDesc);
-                while (BQ.Proceed())
+                Throughput /= SurviveProb;
+                [loop]
+                for (uint b = 0u; b < ExtraBounces; ++b)
                 {
-                    if (BQ.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                    float3 BDir = CosineSampleHemisphere(float2(Rand01(Rng), Rand01(Rng)), CurrN);
+                    RayDesc BDesc;
+                    BDesc.Origin    = CurrPos + CurrN * 0.25;
+                    BDesc.Direction = BDir;
+                    BDesc.TMin      = 0.15;
+                    BDesc.TMax      = MaxContT;
+
+                    RayQuery<RAY_FLAG_NONE> BQ;
+                    BQ.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(View.TLASSlot)], RAY_FLAG_NONE, 0xFFu, BDesc);
+                    while (BQ.Proceed())
                     {
-                        if (EvalRayQueryAlphaMaskCandidateWithSkinned(
-                            BQ.CandidateInstanceID(), BQ.CandidatePrimitiveIndex(), BQ.CandidateTriangleBarycentrics(),
-                            InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
-                            View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp))
+                        if (BQ.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
                         {
-                            BQ.CommitNonOpaqueTriangleHit();
+                            if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                                BQ.CandidateInstanceID(), BQ.CandidatePrimitiveIndex(), BQ.CandidateTriangleBarycentrics(),
+                                InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                                View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp))
+                            {
+                                BQ.CommitNonOpaqueTriangleHit();
+                            }
                         }
                     }
-                }
 
-                if (BQ.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
-                {
-                    Radiance += Throughput * EvalSkyDome(BDir, SunDir, View.DirLightColor, View.DirLightIntensity);
-                    break;
-                }
-
-                float BT = BQ.CommittedRayT();
-                float3 BPos = BDesc.Origin + BDir * BT;
-                uint BInstIdx = BQ.CommittedInstanceID();
-                uint BPrimIdx = BQ.CommittedPrimitiveIndex();
-                float2 BBary  = BQ.CommittedTriangleBarycentrics();
-                float3 BNorm = -BDir;
-                float3 BAlbedo = float3(0.75, 0.75, 0.75);
-                float3 BEm = float3(0.0, 0.0, 0.0);
-                if ((BInstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
-                {
-                    LoadSkinnedRTHit(BInstIdx, BPrimIdx, BBary, BDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp, BNorm, BAlbedo);
-                }
-                else
-                {
-                    float BW0 = 1.0 - BBary.x - BBary.y;
-                    FRTInstanceInfo BInfo = InfoBuf.Load<FRTInstanceInfo>(BInstIdx * sizeof(FRTInstanceInfo));
-                    uint BGlobalTri = BInfo.RTFirstTriangle + BPrimIdx;
-                    FTriangleIndicesGPU BTri = RTIdxBuf.Load<FTriangleIndicesGPU>(BGlobalTri * sizeof(FTriangleIndicesGPU));
-                    uint BI0 = BInfo.BaseVertex + BTri.I0;
-                    uint BI1 = BInfo.BaseVertex + BTri.I1;
-                    uint BI2 = BInfo.BaseVertex + BTri.I2;
-
-                    FStaticMeshVertexGPU BV0 = VtxBuf.Load<FStaticMeshVertexGPU>(BI0 * sizeof(FStaticMeshVertexGPU));
-                    FStaticMeshVertexGPU BV1 = VtxBuf.Load<FStaticMeshVertexGPU>(BI1 * sizeof(FStaticMeshVertexGPU));
-                    FStaticMeshVertexGPU BV2 = VtxBuf.Load<FStaticMeshVertexGPU>(BI2 * sizeof(FStaticMeshVertexGPU));
-                    float3 BLocalN = normalize(BV0.Normal * BW0 + BV1.Normal * BBary.x + BV2.Normal * BBary.y);
-                    float2 BUV     = BV0.UV * BW0 + BV1.UV * BBary.x + BV2.UV * BBary.y;
-
-                    float4x4 BWMat = LoadInstanceWorldMat(InstBuf, BInfo.SceneInstanceIdx);
-                    BNorm = TransformLocalNormalToWorld(BLocalN, BWMat);
-                    if (dot(BNorm, BDir) > 0.0) BNorm = -BNorm;
-
-                    uint BMatIdx = TriMatBuf.Load<FUIntElemGPU>(BGlobalTri * sizeof(FUIntElemGPU)).Value;
-                    FGPUMaterialData BMat = MatBuf.Load<FGPUMaterialData>(BMatIdx * sizeof(FGPUMaterialData));
-                    BAlbedo = float3(BMat.BaseColor[0], BMat.BaseColor[1], BMat.BaseColor[2]);
-                    uint BAlbIdx = BMat.PackTexIndices & 0xFFFFu;
-                    if (BAlbIdx != 0xFFFFu)
+                    if (BQ.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
                     {
-                        BAlbedo *= BindlessTextures[NonUniformResourceIndex(BAlbIdx)].SampleLevel(RepSamp, BUV, 2.0).rgb;
+                        Radiance += Throughput * EvalSkyDome(BDir, SunDir, View.DirLightColor, View.DirLightIntensity);
+                        break;
                     }
-                    BEm = float3(BMat.EmissiveColor[0], BMat.EmissiveColor[1], BMat.EmissiveColor[2]);
-                    uint BEmIdx = BMat.EmissiveTexIdx & 0xFFFFu;
-                    if (BEmIdx != 0xFFFFu)
+
+                    float BT = BQ.CommittedRayT();
+                    float3 BPos = BDesc.Origin + BDir * BT;
+                    uint BInstIdx = BQ.CommittedInstanceID();
+                    uint BPrimIdx = BQ.CommittedPrimitiveIndex();
+                    float2 BBary  = BQ.CommittedTriangleBarycentrics();
+                    float3 BNorm = -BDir;
+                    float3 BAlbedo = float3(0.75, 0.75, 0.75);
+                    float3 BEm = float3(0.0, 0.0, 0.0);
+                    if ((BInstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
                     {
-                        BEm *= BindlessTextures[NonUniformResourceIndex(BEmIdx)].SampleLevel(RepSamp, BUV, 2.0).rgb;
+                        LoadSkinnedRTHit(BInstIdx, BPrimIdx, BBary, BDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp, BNorm, BAlbedo);
                     }
-                }
+                    else
+                    {
+                        float BW0 = 1.0 - BBary.x - BBary.y;
+                        FRTInstanceInfo BInfo = InfoBuf.Load<FRTInstanceInfo>(BInstIdx * sizeof(FRTInstanceInfo));
+                        uint BGlobalTri = BInfo.RTFirstTriangle + BPrimIdx;
+                        FTriangleIndicesGPU BTri = RTIdxBuf.Load<FTriangleIndicesGPU>(BGlobalTri * sizeof(FTriangleIndicesGPU));
+                        uint BI0 = BInfo.BaseVertex + BTri.I0;
+                        uint BI1 = BInfo.BaseVertex + BTri.I1;
+                        uint BI2 = BInfo.BaseVertex + BTri.I2;
 
-                float3 VertexRad = BEm + EvalDirectAndSun(View, BPos, BNorm, BAlbedo);
-                if (Luminance(BEm) <= 1e-3)
-                {
-                    VertexRad += EvalEmissiveNEEAtHit(View, BPos, BNorm, BAlbedo, Rng);
-                }
-                Radiance += Throughput * VertexRad;
+                        FStaticMeshVertexGPU BV0 = VtxBuf.Load<FStaticMeshVertexGPU>(BI0 * sizeof(FStaticMeshVertexGPU));
+                        FStaticMeshVertexGPU BV1 = VtxBuf.Load<FStaticMeshVertexGPU>(BI1 * sizeof(FStaticMeshVertexGPU));
+                        FStaticMeshVertexGPU BV2 = VtxBuf.Load<FStaticMeshVertexGPU>(BI2 * sizeof(FStaticMeshVertexGPU));
+                        float3 BLocalN = normalize(BV0.Normal * BW0 + BV1.Normal * BBary.x + BV2.Normal * BBary.y);
+                        float2 BUV     = BV0.UV * BW0 + BV1.UV * BBary.x + BV2.UV * BBary.y;
 
-                if (Luminance(BEm) > 1e-3) break;
-                Throughput *= min(BAlbedo, float3(0.95, 0.95, 0.95));
-                if (max(Throughput.x, max(Throughput.y, Throughput.z)) < 0.02) break;
-                CurrPos = BPos;
-                CurrN   = BNorm;
+                        float4x4 BWMat = LoadInstanceWorldMat(InstBuf, BInfo.SceneInstanceIdx);
+                        BNorm = TransformLocalNormalToWorld(BLocalN, BWMat);
+                        if (dot(BNorm, BDir) > 0.0) BNorm = -BNorm;
+
+                        uint BMatIdx = TriMatBuf.Load<FUIntElemGPU>(BGlobalTri * sizeof(FUIntElemGPU)).Value;
+                        FGPUMaterialData BMat = MatBuf.Load<FGPUMaterialData>(BMatIdx * sizeof(FGPUMaterialData));
+                        BAlbedo = float3(BMat.BaseColor[0], BMat.BaseColor[1], BMat.BaseColor[2]);
+                        uint BAlbIdx = BMat.PackTexIndices & 0xFFFFu;
+                        if (BAlbIdx != 0xFFFFu)
+                        {
+                            BAlbedo *= BindlessTextures[NonUniformResourceIndex(BAlbIdx)].SampleLevel(RepSamp, BUV, 2.0).rgb;
+                        }
+                        BEm = float3(BMat.EmissiveColor[0], BMat.EmissiveColor[1], BMat.EmissiveColor[2]);
+                        uint BEmIdx = BMat.EmissiveTexIdx & 0xFFFFu;
+                        if (BEmIdx != 0xFFFFu)
+                        {
+                            BEm *= BindlessTextures[NonUniformResourceIndex(BEmIdx)].SampleLevel(RepSamp, BUV, 2.0).rgb;
+                        }
+                    }
+
+                    // Bounce 3+: direct sun/point lights + self-emission (skip redundant emissive NEE CDF search on deep bounce)
+                    float3 VertexRad = BEm + EvalDirectAndSun(View, BPos, BNorm, BAlbedo);
+                    Radiance += Throughput * VertexRad;
+
+                    if (Luminance(BEm) > 1e-3) break;
+                    Throughput *= min(BAlbedo, float3(0.95, 0.95, 0.95));
+                    if (max(Throughput.x, max(Throughput.y, Throughput.z)) < 0.02) break;
+                    CurrPos = BPos;
+                    CurrN   = BNorm;
+                }
             }
         }
     }
@@ -670,8 +672,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         bUsedRT = true;
         const bool bHasEmissive = (View.EmissiveTriBufIdx != 0xFFFFFFFFu && View.EmissiveTriCount > 0u);
         const uint NumNEE   = bHasEmissive ? 1u : 0u;
-        const uint NEELocalRIS = 16u;
-        const uint NumBRDF  = 2u;
+        const uint NEELocalRIS = 8u;
+        const uint NumBRDF  = 1u;
         const float InvNumNEE  = bHasEmissive ? (1.0 / float(NumNEE)) : 0.0;
         const float InvNumBRDF = 1.0 / float(NumBRDF);
         const float MaxRayT = 1e7;

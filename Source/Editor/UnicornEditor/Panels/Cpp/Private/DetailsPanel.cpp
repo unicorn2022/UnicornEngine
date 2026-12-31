@@ -535,6 +535,26 @@ namespace
                 ImGui::TextDisabled("后端: %s",
                     Pipeline.ReSTIRGIPass.IsUsingHardwareRayQuery() ? "VK_KHR_ray_query 硬件光追" : "SS-ReSTIR (屏幕空间回退)");
                 ImGui::TextDisabled("自发光三角形光源: %u (NEE + MIS)", GPUScene.GetEmissiveTriangleCount());
+
+                static const char* kResModes[] = {
+                    "自适应 (<=1080P 1/2 | 2K 1/3 | 4K 1/4)",
+                    "1/2 边长 (1/4 像素)",
+                    "1/3 边长 (1/9 像素)",
+                    "1/4 边长 (1/16 像素)",
+                    "1:1 全分辨率"
+                };
+                int ResModeIdx = static_cast<int>(Pipeline.ReSTIRGIPass.ResolutionMode);
+                if (ImGui::Combo("追踪分辨率", &ResModeIdx, kResModes, IM_ARRAYSIZE(kResModes)))
+                {
+                    Pipeline.ReSTIRGIPass.ResolutionMode = static_cast<EReSTIRGIResMode>(ResModeIdx);
+                    Pipeline.ReSTIRGIPass.ResetHistoryResources();
+                    Pipeline.SVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline.ReLAXDenoiserPass.ResetHistoryResources();
+                }
+                const FIntPoint TraceSize = Pipeline.ReSTIRGIPass.GetLastTraceSize();
+                ImGui::TextDisabled("当前追踪尺寸: %dx%d (1/%u 边长)",
+                    TraceSize.X, TraceSize.Y, Pipeline.ReSTIRGIPass.GetLastTraceDivisor());
+
                 ImGui::SliderFloat("射线半径 (cm)", &Pipeline.ReSTIRGIPass.RayRadiusCm, 60.0f, 1200.0f);
                 ImGui::SliderFloat("厚度阈值 (cm)", &Pipeline.ReSTIRGIPass.ThicknessCm, 10.0f, 200.0f);
                 int Steps = static_cast<int>(Pipeline.ReSTIRGIPass.RaySteps);
