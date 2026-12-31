@@ -241,12 +241,12 @@ void SAnimStateMachinePanel::Draw(UWorld& World, uint64& InOutSelectedNodeId, fl
     const ImVec2 CanvasSize = ImGui::GetContentRegionAvail();
 
     // Background grid
-    DL->AddRectFilled(Origin, ImVec2(Origin.x + CanvasSize.x, Origin.y + CanvasSize.y), IM_COL32(20, 23, 29, 255));
+    DL->AddRectFilled(Origin, ImVec2(Origin.x + CanvasSize.x, Origin.y + CanvasSize.y), IM_COL32(14, 17, 23, 255));
     const float GridStep = 32.0f;
     for (float x = 0.0f; x < CanvasSize.x; x += GridStep)
-        DL->AddLine(ImVec2(Origin.x + x, Origin.y), ImVec2(Origin.x + x, Origin.y + CanvasSize.y), IM_COL32(34, 39, 48, 255));
+        DL->AddLine(ImVec2(Origin.x + x, Origin.y), ImVec2(Origin.x + x, Origin.y + CanvasSize.y), IM_COL32(28, 34, 46, 200));
     for (float y = 0.0f; y < CanvasSize.y; y += GridStep)
-        DL->AddLine(ImVec2(Origin.x, Origin.y + y), ImVec2(Origin.x + CanvasSize.x, Origin.y + y), IM_COL32(34, 39, 48, 255));
+        DL->AddLine(ImVec2(Origin.x, Origin.y + y), ImVec2(Origin.x + CanvasSize.x, Origin.y + y), IM_COL32(28, 34, 46, 200));
 
     constexpr float NodeW = 152.0f;
     constexpr float NodeH = 62.0f;

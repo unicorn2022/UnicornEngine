@@ -31,29 +31,90 @@ void SOutlinerPanel::DrawNodeTree(UWorld& World, uint64 NodeId, const FString& F
 
     ImGui::PushID(static_cast<int>(Node->Id));
     const bool bHasChildren = !Node->ChildIds.empty();
+    const bool bSelected = (SelectedNodeId == Node->Id);
+    const auto& C = EditorUI::GetEditorUiPalette();
+    const float Scale = EditorUI::GetEditorUiScale();
+
     ImGuiTreeNodeFlags Flags =
         ImGuiTreeNodeFlags_OpenOnArrow |
         ImGuiTreeNodeFlags_SpanAvailWidth |
-        ImGuiTreeNodeFlags_DefaultOpen;
+        ImGuiTreeNodeFlags_DefaultOpen |
+        ImGuiTreeNodeFlags_FramePadding;
     if (!bHasChildren) Flags |= ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen;
-    if (SelectedNodeId == Node->Id) Flags |= ImGuiTreeNodeFlags_Selected;
+    if (bSelected) Flags |= ImGuiTreeNodeFlags_Selected;
 
-    // Visibility / enable toggle dot
-    ImGui::Checkbox("##en", &Node->bEnabled);
-    ImGui::SameLine(0.0f, 4.0f);
+    const float RowStartX = ImGui::GetCursorScreenPos().x;
+    const float RowAvailW = ImGui::GetContentRegionAvail().x;
+    const float RowH = ImGui::GetFrameHeight();
+    const float EyeBtnW = 22.0f * Scale;
 
-    const char* Badge = NodeTypeBadge(Node->Type);
-    ImGui::PushStyleColor(ImGuiCol_Text, Node->bEnabled ? NodeTypeColor(Node->Type) : IM_COL32(120, 126, 136, 180));
-    char Label[256]{};
-    std::snprintf(Label, sizeof(Label), "%s %s", Badge, Node->Name.c_str());
-    const bool bOpen = ImGui::TreeNodeEx("##node", Flags, "%s", Label);
+    if (bSelected)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Header, C.AccentActive);
+        ImGui::PushStyleColor(ImGuiCol_HeaderHovered, C.Accent);
+        ImGui::PushStyleColor(ImGuiCol_HeaderActive, C.AccentActive);
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.0f * Scale, 3.0f * Scale));
+    // Reserve space for colored dot + node name; actual label drawn crisply below
+    char HiddenLabel[256]{};
+    std::snprintf(HiddenLabel, sizeof(HiddenLabel), "    %s###node_%llu", Node->Name.c_str(), static_cast<unsigned long long>(Node->Id));
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0, 0, 0, 0));
+    const bool bOpen = ImGui::TreeNodeEx("##node", Flags, "%s", HiddenLabel);
     ImGui::PopStyleColor();
+    ImGui::PopStyleVar();
+    if (bSelected)
+    {
+        ImGui::PopStyleColor(3);
+    }
+
+    const ImVec2 ItemMin = ImGui::GetItemRectMin();
+    const ImVec2 ItemMax = ImGui::GetItemRectMax();
+    const float MidY = (ItemMin.y + ItemMax.y) * 0.5f;
+    ImDrawList* DL = ImGui::GetWindowDrawList();
+
+    // Draw clean colored type dot/square matching Reference 1 Outliner
+    const float DotX = ImGui::GetCursorScreenPos().x + (bHasChildren ? 18.0f : 16.0f) * Scale;
+    const float DotR = 3.6f * Scale;
+    const ImU32 TypeCol = Node->bEnabled ? NodeTypeColor(Node->Type) : EditorUI::UiHexCol32(0x525B6D);
+    if (Node->Type == ESceneNodeType::Folder)
+    {
+        EditorUI::DrawIcon(EditorUI::EEditorIcon::Folder, ImVec2(DotX, MidY), TypeCol, 12.0f * Scale);
+    }
+    else
+    {
+        DL->AddRectFilled(ImVec2(DotX - DotR, MidY - DotR), ImVec2(DotX + DotR, MidY + DotR), TypeCol, 2.0f * Scale);
+    }
+
+    const float TextX = DotX + 10.0f * Scale;
+    const float MaxTextW = std::max(20.0f, (RowStartX + RowAvailW - EyeBtnW - 4.0f * Scale) - TextX);
+    const ImU32 TextCol = bSelected
+        ? IM_COL32(255, 255, 255, 255)
+        : ImGui::GetColorU32(Node->bEnabled ? C.Text : C.TextMuted);
+    EditorUI::DrawLabelEllipsis(ImVec2(TextX, MidY), MaxTextW, Node->Name, TextCol);
 
     if (ImGui::IsItemClicked() && !ImGui::IsItemToggledOpen())
     {
         SelectedNodeId = Node->Id;
         bNodeJustClicked = true;
     }
+
+    // Right-aligned eye visibility toggle icon (matching Reference 1)
+    const ImVec2 EyePos(RowStartX + RowAvailW - EyeBtnW, ItemMin.y);
+    const ImVec2 SavedCursor = ImGui::GetCursorScreenPos();
+    ImGui::SetCursorScreenPos(EyePos);
+    if (ImGui::InvisibleButton("##eye", ImVec2(EyeBtnW, std::max(RowH, ItemMax.y - ItemMin.y))))
+    {
+        Node->bEnabled = !Node->bEnabled;
+    }
+    const bool bEyeHovered = ImGui::IsItemHovered();
+    const ImU32 EyeCol = bSelected
+        ? IM_COL32(255, 255, 255, Node->bEnabled ? 235 : 130)
+        : ImGui::GetColorU32(bEyeHovered ? C.Text : (Node->bEnabled ? C.TextMuted : ImVec4(0.32f, 0.36f, 0.44f, 0.7f)));
+    EditorUI::DrawIcon(
+        Node->bEnabled ? EditorUI::EEditorIcon::Eye : EditorUI::EEditorIcon::EyeOff,
+        ImVec2(EyePos.x + EyeBtnW * 0.5f, MidY), EyeCol, 13.0f * Scale);
+    if (bEyeHovered) ImGui::SetTooltip(Node->bEnabled ? "隐藏节点" : "显示节点");
+    ImGui::SetCursorScreenPos(SavedCursor);
 
     // Drag source for reparenting
     if (Node->Type != ESceneNodeType::Camera && Node->Type != ESceneNodeType::PostProcessAndGI)
@@ -191,8 +252,32 @@ void SOutlinerPanel::Draw(UWorld& World)
         }
     }
 
-    // Top bar: "+ 添加节点" menu + search input
-    if (ImGui::Button(LOCTEXT("Outliner_AddNode", "+ 添加节点").ToString().c_str()))
+    // Top bar: sleek search box + right-aligned "+" icon button (matching Reference 1)
+    const float Scale = EditorUI::GetEditorUiScale();
+    const float AddBtnSz = ImGui::GetFrameHeight();
+    ImGui::SetNextItemWidth(std::max(60.0f, ImGui::GetContentRegionAvail().x - AddBtnSz - 6.0f * Scale));
+    const float SavedRight = ImGui::GetContentRegionAvail().x - AddBtnSz - 6.0f * Scale;
+    ImGui::BeginGroup();
+    {
+        const ImVec2 SP = ImGui::GetCursorScreenPos();
+        const float SH = ImGui::GetFrameHeight();
+        const float SW = std::max(60.0f, SavedRight);
+        ImGui::SetNextItemWidth(SW);
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(SH * 0.92f, ImGui::GetStyle().FramePadding.y));
+        ImGui::InputText("##SearchNodes", SearchBuf, sizeof(SearchBuf), ImGuiInputTextFlags_EscapeClearsAll);
+        ImGui::PopStyleVar();
+        EditorUI::DrawIcon(EditorUI::EEditorIcon::Search, ImVec2(SP.x + SH * 0.46f, SP.y + SH * 0.5f),
+            ImGui::GetColorU32(EditorUI::GetEditorUiPalette().TextMuted), 13.0f * Scale);
+        if (SearchBuf[0] == '\0' && !ImGui::IsItemActive())
+        {
+            EditorUI::DrawLabelEllipsis(ImVec2(SP.x + SH * 0.92f, SP.y + SH * 0.5f), SW - SH,
+                LOCTEXT("Outliner_Search", "搜索场景对象...").ToString(),
+                ImGui::GetColorU32(EditorUI::GetEditorUiPalette().TextMuted));
+        }
+    }
+    ImGui::EndGroup();
+    ImGui::SameLine(0.0f, 6.0f * Scale);
+    if (EditorUI::IconButton("##AddNodeBtn", EditorUI::EEditorIcon::Plus, "添加场景节点", false, AddBtnSz))
     {
         ImGui::OpenPopup("##AddSceneNodePopup");
     }
@@ -287,10 +372,13 @@ void SOutlinerPanel::Draw(UWorld& World)
         ImGui::EndPopup();
     }
 
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x);
-    ImGui::InputTextWithHint("##SearchNodes", LOCTEXT("Outliner_Search", "搜索节点...").ToString().c_str(), SearchBuf, sizeof(SearchBuf));
+    // Remove redundant duplicate search bar below popup
     ImGui::Separator();
+
+    const float StatusBarH = ImGui::GetTextLineHeight() + 10.0f * Scale;
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
+    ImGui::BeginChild("##OutlinerTree", ImVec2(0.0f, -StatusBarH), false);
+    ImGui::PopStyleColor();
 
     const FString FilterLower = ToLowerAscii(SearchBuf);
     const TArray<FSceneNode*> Roots = World.GetRootNodes();
@@ -313,6 +401,19 @@ void SOutlinerPanel::Draw(UWorld& World)
             }
             ImGui::EndDragDropTarget();
         }
+    }
+    ImGui::EndChild();
+
+    // Bottom status bar matching Reference 1
+    ImGui::Separator();
+    const auto& C = EditorUI::GetEditorUiPalette();
+    ImGui::TextColored(C.TextMuted, "已选中: %d 个对象", SelectedNodeId != 0 ? 1 : 0);
+    const char* CoordHint = "左手系 Z-Up (cm)";
+    const float CHW = ImGui::CalcTextSize(CoordHint).x;
+    if (ImGui::GetContentRegionAvail().x > CHW + 10.0f)
+    {
+        ImGui::SameLine(ImGui::GetWindowWidth() - CHW - ImGui::GetStyle().WindowPadding.x);
+        ImGui::TextColored(C.TextMuted, "%s", CoordHint);
     }
 
     if (PendingDeleteNodeId != 0)

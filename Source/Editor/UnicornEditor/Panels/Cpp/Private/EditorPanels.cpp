@@ -515,8 +515,9 @@ FViewportPanelResult SViewportPanel::Draw(
             }
         }
 
-        // Subtle overlay badge (FPS, resolution, active pipeline)
+        // Obsidian pill overlay badge (FPS, resolution, active pipeline) matching Reference 1
         ImDrawList* DL = ImGui::GetWindowDrawList();
+        const float HudScale = EditorUI::GetEditorUiScale();
         char Overlay[256]{};
         if (Pipeline.GetGraphAsset().GetPipelineMode() == ERenderPipelineMode::RayTracing)
         {
@@ -539,11 +540,13 @@ FViewportPanelResult SViewportPanel::Draw(
                 Pipeline.GetGraphAsset().GetStageImpl("DeferredLighting").c_str());
         }
         const ImVec2 TextSize = ImGui::CalcTextSize(Overlay);
-        DL->AddRectFilled(
-            ImVec2(ImgPos.x + 8.0f, ImgPos.y + 8.0f),
-            ImVec2(ImgPos.x + 20.0f + TextSize.x, ImgPos.y + 14.0f + TextSize.y),
-            IM_COL32(16, 18, 24, 185), 4.0f);
-        DL->AddText(ImVec2(ImgPos.x + 14.0f, ImgPos.y + 11.0f), IM_COL32(232, 238, 246, 255), Overlay);
+        const ImVec2 PillMin(ImgPos.x + 10.0f, ImgPos.y + 10.0f);
+        const ImVec2 PillMax(PillMin.x + 28.0f * HudScale + TextSize.x, PillMin.y + 8.0f * HudScale + TextSize.y);
+        DL->AddRectFilled(PillMin, PillMax, EditorUI::UiHexCol32(0x0F1219, 218), 6.0f * HudScale);
+        DL->AddRect(PillMin, PillMax, EditorUI::UiHexCol32(0x2A3244, 220), 6.0f * HudScale, 0, 1.0f);
+        DL->AddCircleFilled(ImVec2(PillMin.x + 11.0f * HudScale, (PillMin.y + PillMax.y) * 0.5f), 3.5f * HudScale,
+            Pipeline.GetGraphAsset().GetPipelineMode() == ERenderPipelineMode::RayTracing ? EditorUI::UiHexCol32(0xF59E0B) : EditorUI::UiHexCol32(0x38BDF8));
+        DL->AddText(ImVec2(PillMin.x + 20.0f * HudScale, PillMin.y + 4.0f * HudScale), EditorUI::UiHexCol32(0xE8EDF5), Overlay);
 
         if (bShowSceneStatsHud)
         {
@@ -583,12 +586,25 @@ FViewportPanelResult SViewportPanel::Draw(
                     static_cast<unsigned long long>(SceneStats.TotalMeshlets));
             }
             const ImVec2 GeoSz = ImGui::CalcTextSize(GeoOverlay);
-            const float GeoY = ImgPos.y + 18.0f + TextSize.y;
-            DL->AddRectFilled(
-                ImVec2(ImgPos.x + 8.0f, GeoY),
-                ImVec2(ImgPos.x + 20.0f + GeoSz.x, GeoY + 6.0f + GeoSz.y),
-                IM_COL32(16, 18, 24, 175), 4.0f);
-            DL->AddText(ImVec2(ImgPos.x + 14.0f, GeoY + 3.0f), IM_COL32(186, 224, 245, 255), GeoOverlay);
+            const ImVec2 GMin(ImgPos.x + 10.0f, PillMax.y + 5.0f);
+            const ImVec2 GMax(GMin.x + 18.0f * HudScale + GeoSz.x, GMin.y + 7.0f * HudScale + GeoSz.y);
+            DL->AddRectFilled(GMin, GMax, EditorUI::UiHexCol32(0x0F1219, 200), 6.0f * HudScale);
+            DL->AddRect(GMin, GMax, EditorUI::UiHexCol32(0x262D3D, 200), 6.0f * HudScale, 0, 1.0f);
+            DL->AddText(ImVec2(GMin.x + 9.0f * HudScale, GMin.y + 3.5f * HudScale), EditorUI::UiHexCol32(0x93C5FD), GeoOverlay);
+        }
+
+        // Bottom-left camera coordinate pill matching Reference 1
+        if (World && Avail.y > 140.0f)
+        {
+            char CamBuf[128]{};
+            std::snprintf(CamBuf, sizeof(CamBuf), "相机: (%.1f, %.1f, %.1f) cm  |  速度: %.0f cm/s",
+                World->Camera.Position.X, World->Camera.Position.Y, World->Camera.Position.Z, World->Camera.MoveSpeed);
+            const ImVec2 CSz = ImGui::CalcTextSize(CamBuf);
+            const ImVec2 CMin(ImgPos.x + 10.0f, ImgPos.y + Avail.y - CSz.y - 16.0f * HudScale);
+            const ImVec2 CMax(CMin.x + 18.0f * HudScale + CSz.x, CMin.y + 7.0f * HudScale + CSz.y);
+            DL->AddRectFilled(CMin, CMax, EditorUI::UiHexCol32(0x0F1219, 210), 6.0f * HudScale);
+            DL->AddRect(CMin, CMax, EditorUI::UiHexCol32(0x2A3244, 210), 6.0f * HudScale, 0, 1.0f);
+            DL->AddText(ImVec2(CMin.x + 9.0f * HudScale, CMin.y + 3.5f * HudScale), EditorUI::UiHexCol32(0xCBD5E1), CamBuf);
         }
 
         // Top-right Gizmo mode selector & standalone camera speed overlay
@@ -625,15 +641,17 @@ FViewportPanelResult SViewportPanel::Draw(
                 TotalBarW += SpeedWidgetW;
             }
 
-            ImGui::SetCursorScreenPos(ImVec2(ImgPos.x + Avail.x - TotalBarW - 10.0f, ImgPos.y + 8.0f));
+            ImGui::SetCursorScreenPos(ImVec2(ImgPos.x + Avail.x - TotalBarW - 10.0f, ImgPos.y + 10.0f));
             if (bShowGizmoBtns)
             {
                 auto DrawModeBtn = [&](const char* Label, EGizmoMode Mode)
                 {
                     const bool bActive = (GizmoMode == Mode);
-                    ImGui::PushStyleColor(ImGuiCol_Button, bActive ? ImVec4(0.18f, 0.52f, 0.85f, 0.92f) : ImVec4(0.12f, 0.14f, 0.18f, 0.82f));
+                    ImGui::PushStyleColor(ImGuiCol_Button, bActive ? EditorUI::UiHexRGBA(0x2563EB, 0.95f) : EditorUI::UiHexRGBA(0x0F1219, 0.85f));
+                    ImGui::PushStyleColor(ImGuiCol_Border, bActive ? EditorUI::UiHexRGBA(0x60A5FA, 0.9f) : EditorUI::UiHexRGBA(0x2A3244, 0.9f));
+                    ImGui::PushStyleColor(ImGuiCol_Text, bActive ? ImVec4(1, 1, 1, 1) : EditorUI::UiHexRGBA(0xCBD5E1));
                     if (ImGui::SmallButton(Label)) GizmoMode = Mode;
-                    ImGui::PopStyleColor();
+                    ImGui::PopStyleColor(3);
                 };
                 DrawModeBtn(WLabel.c_str(), EGizmoMode::Translate);
                 ImGui::SameLine(0.0f, BtnGap);
@@ -647,10 +665,11 @@ FViewportPanelResult SViewportPanel::Draw(
                 if (bShowGizmoBtns) ImGui::SameLine(0.0f, GroupGap);
                 const FString SpeedTip = LOCTEXT("Viewport_CamSpeed_Tip", "鼠标滚轮调节相机移动速度 (最小 50 cm/s，无上限)\n支持拖拽或双击输入").ToString();
                 ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6.0f, 1.0f));
-                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 3.0f);
-                ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.12f, 0.14f, 0.18f, 0.85f));
-                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, ImVec4(0.18f, 0.24f, 0.32f, 0.92f));
-                ImGui::PushStyleColor(ImGuiCol_FrameBgActive, ImVec4(0.18f, 0.52f, 0.85f, 0.92f));
+                ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 4.0f);
+                ImGui::PushStyleColor(ImGuiCol_FrameBg, EditorUI::UiHexRGBA(0x0F1219, 0.86f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, EditorUI::UiHexRGBA(0x181E2B, 0.94f));
+                ImGui::PushStyleColor(ImGuiCol_FrameBgActive, EditorUI::UiHexRGBA(0x2563EB, 0.95f));
+                ImGui::PushStyleColor(ImGuiCol_Border, EditorUI::UiHexRGBA(0x2A3244, 0.9f));
                 ImGui::SetNextItemWidth(SpeedWidgetW);
                 const float DragSpeed = std::max(15.0f, World->Camera.MoveSpeed * 0.02f);
                 ImGui::DragFloat(
@@ -661,7 +680,7 @@ FViewportPanelResult SViewportPanel::Draw(
                     std::numeric_limits<float>::max(),
                     SpeedFmt.c_str(),
                     ImGuiSliderFlags_AlwaysClamp);
-                ImGui::PopStyleColor(3);
+                ImGui::PopStyleColor(4);
                 ImGui::PopStyleVar(2);
                 if (ImGui::IsItemHovered())
                 {
@@ -672,16 +691,18 @@ FViewportPanelResult SViewportPanel::Draw(
 
         if (InOutInspect.IsActive())
         {
-            ImGui::SetCursorScreenPos(ImVec2(ImgPos.x + 10.0f, ImgPos.y + 38.0f));
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.55f, 0.65f, 0.90f));
+            ImGui::SetCursorScreenPos(ImVec2(ImgPos.x + 10.0f, PillMax.y + (bShowSceneStatsHud ? 32.0f : 6.0f)));
+            ImGui::PushStyleColor(ImGuiCol_Button, EditorUI::UiHexRGBA(0x0891B2, 0.92f));
+            ImGui::PushStyleColor(ImGuiCol_Border, EditorUI::UiHexRGBA(0x38BDF8, 0.95f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
             const FString Label = InOutInspect.DisplayLabel.empty() ? InOutInspect.PinName : InOutInspect.DisplayLabel;
-            const FString BtnText = "输出预览: " + Label + "  [" +
+            const FString BtnText = "● 输出预览: " + Label + "  [" +
                 LOCTEXT("Toolbar_ClearInspect", "恢复最终画面").ToString() + "]";
             if (ImGui::Button(BtnText.c_str()))
             {
                 InOutInspect.Clear();
             }
-            ImGui::PopStyleColor();
+            ImGui::PopStyleColor(3);
         }
     }
     ImGui::End();

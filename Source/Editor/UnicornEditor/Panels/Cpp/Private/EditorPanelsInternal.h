@@ -1,6 +1,8 @@
 #pragma once
 
 #include "EditorPanels.h"
+#include "EditorUiStyle.h"
+#include "EditorUiWidgets.h"
 #include "AssetImporter.h"
 #include "DynamicRHI.h"
 #include "Localization/LocalizationManager.h"

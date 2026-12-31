@@ -23,7 +23,7 @@ protected:
     bool ShouldSuspendMainLoop() override;
     void TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 FrameIndex) override;
     EPixelFormat GetPipelineOutputFormat() const override { return EPixelFormat::R8G8B8A8_SRGB; }
-    FRHITextureRef GetDumpFrameTarget() const override { return ViewportRT; }
+    FRHITextureRef GetDumpFrameTarget() const override { return (bDumpEditorUI && EditorCaptureRT) ? EditorCaptureRT : ViewportRT; }
 
 private:
     bool InitImGui();
@@ -73,6 +73,9 @@ private:
     VkDescriptorSet_T* ViewportImGuiDescSet = nullptr;
 
     FRHITextureRef ViewportRT;
+    FRHITextureRef EditorCaptureRT;
+    bool bEditorCaptureRTInitialized = false;
+    bool bDumpEditorUI = false;
     FIntPoint ViewportRTSize{ 960, 540 };
     FIntPoint PendingViewportSize{ 960, 540 };
     bool bViewportRTInitialized = false;

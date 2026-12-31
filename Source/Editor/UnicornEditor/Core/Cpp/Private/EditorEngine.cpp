@@ -1,4 +1,6 @@
 #include "EditorEngine.h"
+#include "EditorUiStyle.h"
+#include "EditorUiWidgets.h"
 #include "HAL/TaskGraph.h"
 #include "AssetImporter.h"
 #include "Localization/LocalizationManager.h"
@@ -197,16 +199,9 @@ namespace
         Snap->DrawData.CmdLists.Data = Snap->RawPtrs.data();
         Snap->DrawData.CmdLists.Size = static_cast<int>(Snap->RawPtrs.size());
         Snap->DrawData.CmdLists.Capacity = static_cast<int>(Snap->RawPtrs.capacity());
+        // Fix B8G8R8A8_SRGB swapchain double-gamma washout uniformly for all ImGui colors & custom IM_COL32
+        EditorUI::ConvertImDrawDataSRGBToLinear(&Snap->DrawData);
         return Snap;
-    }
-
-    ImVec4 SRGBToLinear(ImVec4 C)
-    {
-        auto ToLin = [](float V) -> float
-        {
-            return (V <= 0.04045f) ? (V / 12.92f) : std::pow((V + 0.055f) / 1.055f, 2.4f);
-        };
-        return ImVec4(ToLin(C.x), ToLin(C.y), ToLin(C.z), C.w);
     }
 
     static void CheckVkResult(VkResult Err)
@@ -249,6 +244,10 @@ namespace
 bool UEditorEngine::OnPostInitialize()
 {
     EditorWorld = ActiveWorld;
+    if (const char* DumpUiEnv = std::getenv("UNICORN_DUMP_EDITOR_UI"))
+    {
+        bDumpEditorUI = (std::strcmp(DumpUiEnv, "1") == 0 || std::strcmp(DumpUiEnv, "true") == 0);
+    }
     if (!InitImGui())
     {
         return false;
@@ -276,6 +275,8 @@ void UEditorEngine::OnPreShutdown()
         ExitPIE();
     }
     ReleaseViewportRT();
+    EditorCaptureRT.reset();
+    bEditorCaptureRTInitialized = false;
     ShutdownImGui();
     EditorWorld.reset();
     PIEWorld.reset();
@@ -385,8 +386,15 @@ bool UEditorEngine::InitImGui()
     Builder.BuildRanges(&BuiltRanges);
     FontGlyphRanges.assign(BuiltRanges.Data, BuiltRanges.Data + BuiltRanges.Size);
 
-    // Load Simplified Chinese font at native physical pixel size with priority fallback
-    const float FontPx = std::round(16.0f * DpiScale);
+    // Load Simplified Chinese font roles (Body / Heading / Monospace) with Suzu-style oversampling
+    const float FontPx = std::round(15.5f * DpiScale);
+    const float HeadingPx = std::round(16.5f * DpiScale);
+    const float MonoPx = std::round(14.0f * DpiScale);
+    ImFontConfig BodyCfg{};
+    BodyCfg.OversampleH = 2;
+    BodyCfg.OversampleV = 2;
+    BodyCfg.PixelSnapH = true;
+
     const char* FontCandidates[] = {
 #ifdef _WIN32
         "C:/Windows/Fonts/NotoSansSC-VF.ttf",
@@ -400,26 +408,77 @@ bool UEditorEngine::InitImGui()
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 #endif
     };
-    bool bLoadedChinese = false;
+    const char* HeadingCandidates[] = {
+#ifdef _WIN32
+        "C:/Windows/Fonts/msyhbd.ttc",
+        "C:/Windows/Fonts/seguisb.ttf"
+#else
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+#endif
+    };
+    const char* MonoCandidates[] = {
+#ifdef _WIN32
+        "C:/Windows/Fonts/consola.ttf"
+#else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+#endif
+    };
+
+    ImFont* BodyFont = nullptr;
+    ImFont* HeadingFont = nullptr;
+    ImFont* MonoFont = nullptr;
+    const char* LoadedBodyPath = nullptr;
     for (const char* FontPath : FontCandidates)
     {
         if (std::filesystem::exists(FontPath))
         {
-            ImFont* Font = IO.Fonts->AddFontFromFileTTF(
-                FontPath, FontPx, nullptr, reinterpret_cast<const ImWchar*>(FontGlyphRanges.data()));
-            if (Font)
+            BodyFont = IO.Fonts->AddFontFromFileTTF(
+                FontPath, FontPx, &BodyCfg, reinterpret_cast<const ImWchar*>(FontGlyphRanges.data()));
+            if (BodyFont)
             {
+                LoadedBodyPath = FontPath;
                 UNICORN_LOG(LogTemp, Display, "编辑器已加载中文字体: %s (%.0fpx, DPI=%.2fx)", FontPath, FontPx, DpiScale);
-                bLoadedChinese = true;
                 break;
             }
         }
     }
-    if (!bLoadedChinese)
+    if (!BodyFont)
     {
-        IO.Fonts->AddFontDefault();
+        BodyFont = IO.Fonts->AddFontDefault();
         UNICORN_LOG(LogTemp, Warning, "未找到中文字体，回退至 ImGui 默认字体");
     }
+    else
+    {
+        for (const char* HPath : HeadingCandidates)
+        {
+            if (std::filesystem::exists(HPath))
+            {
+                ImFontConfig HCfg = BodyCfg;
+                HeadingFont = IO.Fonts->AddFontFromFileTTF(
+                    HPath, HeadingPx, &HCfg, reinterpret_cast<const ImWchar*>(FontGlyphRanges.data()));
+                if (HeadingFont) break;
+            }
+        }
+        for (const char* MPath : MonoCandidates)
+        {
+            if (std::filesystem::exists(MPath))
+            {
+                ImFontConfig MCfg = BodyCfg;
+                MonoFont = IO.Fonts->AddFontFromFileTTF(MPath, MonoPx, &MCfg, IO.Fonts->GetGlyphRangesDefault());
+                if (MonoFont && LoadedBodyPath)
+                {
+                    ImFontConfig MergeCfg = BodyCfg;
+                    MergeCfg.MergeMode = true;
+                    IO.Fonts->AddFontFromFileTTF(
+                        LoadedBodyPath, MonoPx, &MergeCfg, reinterpret_cast<const ImWchar*>(FontGlyphRanges.data()));
+                }
+                if (MonoFont) break;
+            }
+        }
+    }
+    IO.FontDefault = BodyFont;
+    EditorUI::SetEditorUiFonts(BodyFont, HeadingFont, MonoFont);
 
     // Create dedicated descriptor pool for ImGui fonts & offscreen viewport texture
     VkDescriptorPoolSize PoolSizes[] = {
@@ -483,6 +542,7 @@ bool UEditorEngine::InitImGui()
     }
 
     bImGuiInitialized = true;
+    EditorUI::UpdateNativeWindowChrome(Window);
     return true;
 }
 
@@ -508,31 +568,7 @@ void UEditorEngine::ShutdownImGui()
 
 void UEditorEngine::ApplyEditorTheme(float DpiScale)
 {
-    ImGui::StyleColorsDark();
-    ImGuiStyle& Style = ImGui::GetStyle();
-    Style.WindowRounding = 4.0f;
-    Style.FrameRounding = 3.0f;
-    Style.GrabRounding = 3.0f;
-    Style.TabRounding = 3.0f;
-    Style.WindowBorderSize = 1.0f;
-    Style.ScaleAllSizes(DpiScale);
-
-    // Convert dark UE5/Falcor sRGB colors to Linear because Swapchain is B8G8R8A8_SRGB
-    ImVec4* C = Style.Colors;
-    C[ImGuiCol_WindowBg]         = ImVec4(0.11f, 0.12f, 0.14f, 1.0f);
-    C[ImGuiCol_TitleBg]          = ImVec4(0.08f, 0.09f, 0.11f, 1.0f);
-    C[ImGuiCol_TitleBgActive]    = ImVec4(0.12f, 0.14f, 0.18f, 1.0f);
-    C[ImGuiCol_MenuBarBg]        = ImVec4(0.09f, 0.10f, 0.12f, 1.0f);
-    C[ImGuiCol_FrameBg]          = ImVec4(0.16f, 0.18f, 0.22f, 1.0f);
-    C[ImGuiCol_Button]           = ImVec4(0.18f, 0.22f, 0.28f, 1.0f);
-    C[ImGuiCol_ButtonHovered]    = ImVec4(0.24f, 0.36f, 0.50f, 1.0f);
-    C[ImGuiCol_Header]           = ImVec4(0.18f, 0.24f, 0.32f, 1.0f);
-    C[ImGuiCol_TabActive]        = ImVec4(0.16f, 0.34f, 0.52f, 1.0f);
-    C[ImGuiCol_TabUnfocusedActive] = ImVec4(0.14f, 0.22f, 0.32f, 1.0f);
-    for (int i = 0; i < ImGuiCol_COUNT; ++i)
-    {
-        C[i] = SRGBToLinear(C[i]);
-    }
+    EditorUI::InitializeEditorUiStyle(DpiScale);
 }
 
 void UEditorEngine::ReleaseViewportRT()
@@ -1387,6 +1423,33 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
                 bRequestFocusProfilerTimeline = true;
                 ImGui::SetWindowFocus((LOCTEXT("Panel_Profiler", "内存与 GPU 剖析器").ToString() + "###ProfilerPanel").c_str());
             }
+            ImGui::Separator();
+            if (ImGui::BeginMenu("界面画风 (Theme)"))
+            {
+                const auto CurTheme = EditorUI::GetEditorUiTheme();
+                auto ThemeItem = [&](const char* Name, EditorUI::EEditorUiTheme T)
+                {
+                    if (ImGui::MenuItem(Name, nullptr, CurTheme == T))
+                    {
+                        EditorUI::SetEditorUiTheme(T);
+                        EditorUI::UpdateNativeWindowChrome(Window);
+                    }
+                };
+                ThemeItem("黑曜石深色 (Obsidian 默认)", EditorUI::EEditorUiTheme::Obsidian);
+                ThemeItem("Castorice 月夜 (Suzu)", EditorUI::EEditorUiTheme::CastoriceMoon);
+                ThemeItem("青灰深空 (Suzu Dark)", EditorUI::EEditorUiTheme::SuzuDark);
+                ThemeItem("高对比度 (High Contrast)", EditorUI::EEditorUiTheme::HighContrast);
+                ImGui::EndMenu();
+            }
+            if (ImGui::BeginMenu("界面密度 (Density)"))
+            {
+                const auto CurDen = EditorUI::GetEditorUiDensity();
+                if (ImGui::MenuItem("标准 (Regular)", nullptr, CurDen == EditorUI::EEditorUiDensity::Regular))
+                    EditorUI::SetEditorUiDensity(EditorUI::EEditorUiDensity::Regular);
+                if (ImGui::MenuItem("紧凑 (Compact)", nullptr, CurDen == EditorUI::EEditorUiDensity::Compact))
+                    EditorUI::SetEditorUiDensity(EditorUI::EEditorUiDensity::Compact);
+                ImGui::EndMenu();
+            }
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("游戏"))
@@ -1423,12 +1486,27 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         ImGui::Separator();
         if (!bInPIE)
         {
-            ImGui::PushStyleColor(ImGuiCol_Button, SRGBToLinear(ImVec4(0.14f, 0.52f, 0.28f, 1.0f)));
-            if (ImGui::SmallButton(LOCTEXT("Toolbar_PlayPIE", "运行 (PIE)").ToString().c_str()))
-                bRequestEnterPIE = true;
-            ImGui::PopStyleColor();
+            const ImVec2 PlayPos = ImGui::GetCursorScreenPos();
+            const float PlayH = ImGui::GetFrameHeight();
+            const FString PlayText = LOCTEXT("Toolbar_PlayPIE", "运行 (PIE)").ToString();
+            ImGui::PushStyleColor(ImGuiCol_Button, EditorUI::UiHexRGBA(0x10B981));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, EditorUI::UiHexRGBA(0x34D399));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, EditorUI::UiHexRGBA(0x059669));
+            ImGui::PushStyleColor(ImGuiCol_Border, EditorUI::UiHexRGBA(0x34D399, 0.45f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(22.0f * EditorUI::GetEditorUiScale(), 2.0f));
+            const bool bPlayClicked = ImGui::SmallButton(PlayText.c_str());
+            ImGui::PopStyleVar();
+            ImGui::PopStyleColor(5);
+            EditorUI::DrawIcon(EditorUI::EEditorIcon::Play, ImVec2(PlayPos.x + 11.0f * EditorUI::GetEditorUiScale(), PlayPos.y + PlayH * 0.44f), IM_COL32(255, 255, 255, 255), 11.5f * EditorUI::GetEditorUiScale());
+            if (bPlayClicked) bRequestEnterPIE = true;
+
             ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button, SRGBToLinear(ImVec4(0.16f, 0.42f, 0.58f, 1.0f)));
+            ImGui::PushStyleColor(ImGuiCol_Button, EditorUI::UiHexRGBA(0x1D4ED8));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, EditorUI::UiHexRGBA(0x2563EB));
+            ImGui::PushStyleColor(ImGuiCol_ButtonActive, EditorUI::UiHexRGBA(0x1E40AF));
+            ImGui::PushStyleColor(ImGuiCol_Border, EditorUI::UiHexRGBA(0x3B82F6, 0.55f));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
             if (ImGui::SmallButton("启动游戏"))
             {
                 PendingGameExeName = "FourTiersGame.exe";
@@ -1436,21 +1514,41 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
                 PendingGameDisplayName = "《四层领域：言灵博弈》";
                 bRequestLaunchGame = true;
             }
-            ImGui::PopStyleColor();
+            ImGui::PopStyleColor(5);
         }
         else
         {
-            ImGui::PushStyleColor(ImGuiCol_Button, SRGBToLinear(ImVec4(0.68f, 0.18f, 0.18f, 1.0f)));
+            ImGui::PushStyleColor(ImGuiCol_Button, EditorUI::UiHexRGBA(0xDC2626));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, EditorUI::UiHexRGBA(0xEF4444));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 1.0f, 1.0f, 1.0f));
             if (ImGui::SmallButton(LOCTEXT("Toolbar_StopPIE", "停止 (PIE)").ToString().c_str()))
                 ExitPIE();
-            ImGui::PopStyleColor();
+            ImGui::PopStyleColor(3);
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.42f, 0.90f, 0.58f, 1.0f), "PIE 独立窗口运行中...");
+            ImGui::TextColored(EditorUI::UiHexRGBA(0x34D399), "PIE 独立窗口运行中...");
         }
         if (SceneStatusToastTimer > 0.0f && !SceneStatusToast.empty())
         {
             ImGui::SameLine();
-            ImGui::TextColored(ImVec4(0.38f, 0.90f, 0.72f, 1.0f), "  |  %s", SceneStatusToast.c_str());
+            ImGui::TextColored(EditorUI::UiHexRGBA(0x38BDF8), "  |  %s", SceneStatusToast.c_str());
+        }
+
+        // Right-aligned live status readout matching Reference 1 top-right corner
+        {
+            const float FrameMs = (SmoothedFps > 0.1f) ? (1000.0f / SmoothedFps) : 0.0f;
+            char StatusBuf[96]{};
+            std::snprintf(StatusBuf, sizeof(StatusBuf), "%.0f FPS  |  %.1f ms  |  %dx%d",
+                SmoothedFps, FrameMs, ViewportRTSize.X, ViewportRTSize.Y);
+            const auto& UiStyle = EditorUI::GetEditorUiStyle();
+            if (UiStyle.Type.Monospace) ImGui::PushFont(UiStyle.Type.Monospace);
+            const float SW = ImGui::CalcTextSize(StatusBuf).x + 12.0f;
+            const float RightEdge = ImGui::GetWindowPos().x + ImGui::GetWindowWidth();
+            if (RightEdge - SW > ImGui::GetCursorScreenPos().x + 40.0f)
+            {
+                ImGui::SameLine(ImGui::GetWindowWidth() - SW);
+                ImGui::TextColored(UiStyle.Colors.TextMuted, "%s", StatusBuf);
+            }
+            if (UiStyle.Type.Monospace) ImGui::PopFont();
         }
         ImGui::EndMenuBar();
     }
@@ -1835,7 +1933,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                     FRHIRenderingInfo Info;
                     Info.RenderArea = SwapSize;
                     Info.ColorAttachments = {
-                        { Ctx.GetTexture(BackBufferHandle), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.04f, 0.045f, 0.06f, 1.0f) }
+                        { Ctx.GetTexture(BackBufferHandle), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.01f, 0.012f, 0.018f, 1.0f) }
                     };
                     Ctx.RHICmdList.BeginRendering(Info);
                     if (DrawSnap)
@@ -1847,6 +1945,53 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                     }
                     Ctx.RHICmdList.EndRendering();
                 });
+
+                if (bDumpEditorUI)
+                {
+                    if (!EditorCaptureRT ||
+                        EditorCaptureRT->GetDesc().Width != static_cast<uint32>(SwapSize.X) ||
+                        EditorCaptureRT->GetDesc().Height != static_cast<uint32>(SwapSize.Y))
+                    {
+                        FRHITextureDesc CD{};
+                        CD.Width = static_cast<uint32>(std::max(64, SwapSize.X));
+                        CD.Height = static_cast<uint32>(std::max(64, SwapSize.Y));
+                        CD.Depth = 1;
+                        CD.MipLevels = 1;
+                        CD.Format = EPixelFormat::R8G8B8A8_SRGB;
+                        CD.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled | ETextureUsageFlags::TransferSrc;
+                        CD.DebugName = "Editor_UICaptureRT";
+                        EditorCaptureRT = VulkanRHI.CreateTexture2D(CD);
+                        bEditorCaptureRTInitialized = false;
+                    }
+                    if (EditorCaptureRT)
+                    {
+                        const FRHITextureRef CapRT = EditorCaptureRT;
+                        const ERHIAccess PrevCapAccess = bEditorCaptureRTInitialized ? ERHIAccess::SRVGraphics : ERHIAccess::Unknown;
+                        bEditorCaptureRTInitialized = true;
+                        FRDGTextureHandle CapHandle = Builder.RegisterExternalTexture("Editor_UICaptureRT", CapRT, PrevCapAccess);
+                        Builder.QueueTextureExtraction(CapHandle, ERHIAccess::SRVGraphics);
+                        Builder.AddPass("EditorImGuiCapture",
+                            { { VPHandle, ERHIAccess::SRVGraphics } },
+                            { { CapHandle, ERHIAccess::RTV } },
+                            [SwapSize, CapHandle, DrawSnap](FRDGPassExecuteContext& Ctx)
+                        {
+                            FRHIRenderingInfo Info;
+                            Info.RenderArea = SwapSize;
+                            Info.ColorAttachments = {
+                                { Ctx.GetTexture(CapHandle), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.01f, 0.012f, 0.018f, 1.0f) }
+                            };
+                            Ctx.RHICmdList.BeginRendering(Info);
+                            if (DrawSnap)
+                            {
+                                Ctx.RHICmdList.ExecuteCustomNative([DrawSnap](void* NativeCmd)
+                                {
+                                    ImGui_ImplVulkan_RenderDrawData(&DrawSnap->DrawData, static_cast<VkCommandBuffer>(NativeCmd));
+                                });
+                            }
+                            Ctx.RHICmdList.EndRendering();
+                        });
+                    }
+                }
             }
 
             {

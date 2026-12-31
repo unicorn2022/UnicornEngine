@@ -23,10 +23,10 @@ namespace
 
         // 0. Top-level Pipeline Mode Switcher (Rasterization vs Standalone Pure RayTracing)
         ERenderPipelineMode ActiveMode = Graph.GetPipelineMode();
-        ImGui::TextUnformatted("渲染管线模式");
+        ImGui::TextColored(EditorUI::GetEditorUiPalette().TextMuted, "渲染管线模式");
         const bool bRaster = (ActiveMode == ERenderPipelineMode::Rasterization);
-        if (bRaster) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.68f, 1.0f));
-        if (ImGui::Button("光栅化管线", ImVec2(ImGui::GetContentRegionAvail().x * 0.48f, 0.0f)))
+        const float HalfPipeW = std::max(60.0f, (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+        if (EditorUI::SegmentButton("光栅化管线", bRaster, HalfPipeW, EditorUI::UiHexCol32(0x2563EB)))
         {
             if (!bRaster)
             {
@@ -37,10 +37,8 @@ namespace
                 InOutSelectedStageId = "Visibility";
             }
         }
-        if (bRaster) ImGui::PopStyleColor();
         ImGui::SameLine();
-        if (!bRaster) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.36f, 0.14f, 1.0f));
-        if (ImGui::Button("纯光追管线", ImVec2(-1.0f, 0.0f)))
+        if (EditorUI::SegmentButton("纯光追管线", !bRaster, HalfPipeW, EditorUI::UiHexCol32(0xEA580C)))
         {
             if (bRaster)
             {
@@ -51,7 +49,6 @@ namespace
                 InOutSelectedStageId = "RayTracingCore";
             }
         }
-        if (!bRaster) ImGui::PopStyleColor();
         if (ActiveMode == ERenderPipelineMode::RayTracing)
         {
             ImGui::TextDisabled("纯光追独立模式（零光栅化，用于 Ground Truth 参考）。");
@@ -848,19 +845,15 @@ void SDetailsPanel::Draw(
     const bool bNodeMode = (InOutMode == EInspectorMode::SceneNode);
     const float AvailW = ImGui::GetContentRegionAvail().x;
     const float HalfBtnW = std::max(60.0f, (AvailW - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
-    ImGui::PushStyleColor(ImGuiCol_Button, bNodeMode ? ImVec4(0.18f, 0.52f, 0.85f, 0.92f) : ImVec4(0.16f, 0.18f, 0.22f, 0.85f));
-    if (ImGui::Button("场景节点", ImVec2(HalfBtnW, 0.0f)))
+    if (EditorUI::SegmentButton("场景节点", bNodeMode, HalfBtnW, EditorUI::UiHexCol32(0x2563EB)))
     {
         InOutMode = EInspectorMode::SceneNode;
     }
-    ImGui::PopStyleColor();
     ImGui::SameLine();
-    ImGui::PushStyleColor(ImGuiCol_Button, !bNodeMode ? ImVec4(0.18f, 0.52f, 0.85f, 0.92f) : ImVec4(0.16f, 0.18f, 0.22f, 0.85f));
-    if (ImGui::Button("渲染阶段", ImVec2(HalfBtnW, 0.0f)))
+    if (EditorUI::SegmentButton("渲染阶段", !bNodeMode, HalfBtnW, EditorUI::UiHexCol32(0x2563EB)))
     {
         InOutMode = EInspectorMode::RenderStage;
     }
-    ImGui::PopStyleColor();
     ImGui::Separator();
 
     ImGui::PushItemWidth(std::max(80.0f, ImGui::GetContentRegionAvail().x * 0.56f));
@@ -917,15 +910,15 @@ void SDetailsPanel::Draw(
     // Every node owns a Transform component (skip for global singletons)
     if (Node->Type != ESceneNodeType::PostProcessAndGI && Node->Type != ESceneNodeType::SkyAtmosphere)
     {
-        if (ImGui::CollapsingHeader(LOCTEXT("Details_Transform", "变换组件 (Transform)").ToString().c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+        if (EditorUI::SectionHeader(LOCTEXT("Details_Transform", "变换").ToString().c_str(), true))
         {
             float Pos[3] = { Node->Transform.Position.X, Node->Transform.Position.Y, Node->Transform.Position.Z };
-            if (ImGui::DragFloat3("位置 (cm)", Pos, 2.5f))
+            if (EditorUI::DragFloat3Axis("位置 (cm)", Pos, 2.5f, 0.0f, 0.0f, "%.1f"))
             {
                 Node->Transform.Position = FVector(Pos[0], Pos[1], Pos[2]);
             }
             float Rot[3] = { Node->Transform.Rotation.Pitch, Node->Transform.Rotation.Yaw, Node->Transform.Rotation.Roll };
-            if (ImGui::DragFloat3("旋转 (°)", Rot, 0.5f, -180.0f, 180.0f))
+            if (EditorUI::DragFloat3Axis("旋转 (°)", Rot, 0.5f, -180.0f, 180.0f, "%.1f"))
             {
                 Node->Transform.Rotation = FRotator(std::clamp(Rot[0], -89.0f, 89.0f), Rot[1], Rot[2]);
             }
@@ -939,7 +932,7 @@ void SDetailsPanel::Draw(
                 Node->Type == ESceneNodeType::Vegetation)
             {
                 float Scl[3] = { Node->Transform.Scale.X, Node->Transform.Scale.Y, Node->Transform.Scale.Z };
-                if (ImGui::DragFloat3("缩放", Scl, 0.02f, 0.01f, 100.0f))
+                if (EditorUI::DragFloat3Axis("缩放", Scl, 0.02f, 0.01f, 100.0f, "%.2f"))
                 {
                     Node->Transform.Scale = FVector(std::max(0.01f, Scl[0]), std::max(0.01f, Scl[1]), std::max(0.01f, Scl[2]));
                 }

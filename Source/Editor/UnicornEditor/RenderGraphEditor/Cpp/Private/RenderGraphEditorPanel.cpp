@@ -1,4 +1,6 @@
 #include "RenderGraphEditorPanel.h"
+#include "EditorUiStyle.h"
+#include "EditorUiWidgets.h"
 #include "DynamicRHI.h"
 #include "Misc/Paths.h"
 #include "Localization/LocalizationManager.h"
@@ -44,24 +46,7 @@ namespace
 
     ImU32 StageHeaderColor(const FString& StageId, bool bIsNull)
     {
-        if (bIsNull) return IM_COL32(68, 72, 80, 160);
-        if (StageId == "SkeletalSkinning")    return IM_COL32(198, 92, 82, 255);
-        if (StageId == "Visibility")          return IM_COL32(42, 108, 168, 255);
-        if (StageId == "DeferredDecal")       return IM_COL32(158, 66, 134, 255);
-        if (StageId == "Shadow")              return IM_COL32(138, 104, 42, 255);
-        if (StageId == "DeferredLighting")    return IM_COL32(168, 92, 48, 255);
-        if (StageId == "GlobalIllumination")  return IM_COL32(44, 146, 128, 255);
-        if (StageId == "GIDenoiser")          return IM_COL32(64, 152, 168, 255);
-        if (StageId == "LightingComposite")   return IM_COL32(72, 134, 88, 255);
-        if (StageId == "SkyAndCloud")         return IM_COL32(58, 128, 198, 255);
-        if (StageId == "Translucency")        return IM_COL32(52, 168, 178, 255);
-        if (StageId == "ParticleAndBillboard")return IM_COL32(192, 118, 52, 255);
-        if (StageId == "TemporalAA")          return IM_COL32(84, 154, 198, 255);
-        if (StageId == "RayTracingCore")      return IM_COL32(204, 118, 42, 255);
-        if (StageId == "RayTracingAccumulation") return IM_COL32(42, 152, 168, 255);
-        if (StageId == "RayTracingDenoiser")  return IM_COL32(64, 152, 168, 255);
-        if (StageId == "PostProcess")         return IM_COL32(118, 74, 158, 255);
-        return IM_COL32(62, 122, 108, 255);
+        return EditorUI::UiStageColor(StageId, bIsNull);
     }
 
     void DrawDashedRect(ImDrawList* DL, ImVec2 P0, ImVec2 P1, ImU32 Color, float Rounding, float Thickness, float DashLen = 7.0f)
@@ -119,64 +104,95 @@ namespace
         const auto& D = Pass->GetDesc();
         const auto FP = Pass->GetMemoryFootprint(ViewportSize);
         const float GpuMs = Stat ? Stat->GpuTimeMs : 0.0f;
+        const auto& UiStyle = EditorUI::GetEditorUiStyle();
+        const float DpiScale = std::max(1.0f, UiStyle.Scale);
+        const ImU32 AccentCol = StageHeaderColor(Slot.StageId, D.bIsNullImplementation);
 
-        const float DpiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
         ImGui::SetNextWindowSizeConstraints(
-            ImVec2(430.0f * DpiScale, 0.0f),
-            ImVec2(620.0f * DpiScale, 680.0f * DpiScale));
+            ImVec2(460.0f * DpiScale, 0.0f),
+            ImVec2(640.0f * DpiScale, 700.0f * DpiScale));
+        ImGui::PushStyleColor(ImGuiCol_PopupBg, EditorUI::UiHexRGBA(0x11151E, 0.97f));
+        ImGui::PushStyleColor(ImGuiCol_Border, ImGui::ColorConvertU32ToFloat4(AccentCol));
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 1.5f);
+        ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 8.0f * DpiScale);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f * DpiScale, 12.0f * DpiScale));
         ImGui::BeginTooltip();
-        ImGui::PushStyleColor(ImGuiCol_Text, D.bIsNullImplementation ? ImVec4(0.75f, 0.78f, 0.82f, 1.0f) : ImVec4(0.38f, 0.88f, 1.0f, 1.0f));
-        ImGui::Text("%s  [%s]", D.DisplayName.ToString().c_str(), Slot.DisplayName.ToString().c_str());
-        ImGui::PopStyleColor();
+
+        // Header: display name + stage badge + right-aligned GPU time
+        if (UiStyle.Type.Heading) ImGui::PushFont(UiStyle.Type.Heading);
+        ImGui::TextColored(EditorUI::UiHexRGBA(0xF1F5F9), "%s", D.DisplayName.ToString().c_str());
+        if (UiStyle.Type.Heading) ImGui::PopFont();
         ImGui::SameLine();
-        ImGui::TextDisabled("| %s: %.2f ms", LOCTEXT("RG_GpuTime", "GPU 耗时").ToString().c_str(), GpuMs);
+        ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(AccentCol), " [%s]", Slot.DisplayName.ToString().c_str());
+        char MsBuf[48]{};
+        std::snprintf(MsBuf, sizeof(MsBuf), "%s: %.2f ms", LOCTEXT("RG_GpuTime", "GPU 耗时").ToString().c_str(), GpuMs);
+        ImGui::SameLine();
+        ImGui::TextColored(EditorUI::UiHexRGBA(0x34D399), "  |  %s", MsBuf);
         ImGui::Separator();
 
-        ImGui::TextColored(ImVec4(0.95f, 0.86f, 0.45f, 1.0f), "%s", LOCTEXT("RG_Brief", "功能简介:").ToString().c_str());
+        ImGui::TextColored(EditorUI::UiHexRGBA(0x94A3B8), "%s", LOCTEXT("RG_Brief", "功能简介").ToString().c_str());
         ImGui::TextWrapped("%s", D.BriefDescription.ToString().c_str());
         ImGui::Spacing();
 
-        if (!D.Inputs.empty())
+        auto DrawPinTable = [&](const char* Title, ImU32 TitleCol, const TArray<FPassPinDesc>& Pins)
         {
-            ImGui::TextColored(ImVec4(0.55f, 0.88f, 0.65f, 1.0f), "%s", LOCTEXT("RG_Inputs", "输入端口:").ToString().c_str());
-            for (const auto& P : D.Inputs)
+            if (Pins.empty()) return;
+            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(TitleCol), "%s", Title);
+            if (ImGui::BeginTable(Title, 2, ImGuiTableFlags_SizingStretchProp))
             {
-                ImGui::BulletText("%s (%s)  [%s | %.1fx]",
-                    P.DisplayName.ToString().c_str(), P.Name.c_str(), FormatToShortName(P.Format), P.ResolutionScale);
+                ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+                ImGui::TableSetupColumn("Spec", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+                for (const auto& P : Pins)
+                {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::Text("• %s (%s)", P.DisplayName.ToString().c_str(), P.Name.c_str());
+                    ImGui::TableSetColumnIndex(1);
+                    if (UiStyle.Type.Monospace) ImGui::PushFont(UiStyle.Type.Monospace);
+                    ImGui::TextColored(EditorUI::UiHexRGBA(0x7DD3FC), "Texture2D | %s | %.1fx", FormatToShortName(P.Format), P.ResolutionScale);
+                    if (UiStyle.Type.Monospace) ImGui::PopFont();
+                }
+                ImGui::EndTable();
             }
             ImGui::Spacing();
-        }
-
-        if (!D.Outputs.empty())
-        {
-            ImGui::TextColored(ImVec4(0.45f, 0.82f, 1.0f, 1.0f), "%s", LOCTEXT("RG_Outputs", "输出端口:").ToString().c_str());
-            for (const auto& P : D.Outputs)
-            {
-                ImGui::BulletText("%s (%s)  [%s | %.1fx]",
-                    P.DisplayName.ToString().c_str(), P.Name.c_str(), FormatToShortName(P.Format), P.ResolutionScale);
-            }
-            ImGui::Spacing();
-        }
+        };
+        DrawPinTable(LOCTEXT("RG_Inputs", "输入端口").ToString().c_str(), EditorUI::UiHexCol32(0x34D399), D.Inputs);
+        DrawPinTable(LOCTEXT("RG_Outputs", "输出端口").ToString().c_str(), EditorUI::UiHexCol32(0x60A5FA), D.Outputs);
 
         if (!D.PrivateResources.empty())
         {
-            ImGui::TextColored(ImVec4(0.95f, 0.68f, 0.42f, 1.0f), "%s", LOCTEXT("RG_PrivateRes", "私有持久化资源:").ToString().c_str());
-            for (const auto& R : D.PrivateResources)
+            ImGui::TextColored(EditorUI::UiHexRGBA(0xFBBF24), "%s", LOCTEXT("RG_PrivateRes", "私有持久化资源").ToString().c_str());
+            if (ImGui::BeginTable("##PrivResTbl", 2, ImGuiTableFlags_SizingStretchProp))
             {
-                ImGui::BulletText("%s  [%s]  RAM:%s | VRAM:%s",
-                    R.DisplayName.ToString().c_str(), R.SpecSummary.c_str(),
-                    FormatBytes(R.CpuMemoryBytes).c_str(), FormatBytes(R.GpuMemoryBytes).c_str());
+                ImGui::TableSetupColumn("Name", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+                ImGui::TableSetupColumn("Mem", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+                for (const auto& R : D.PrivateResources)
+                {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::Text("• %s", R.DisplayName.ToString().c_str());
+                    ImGui::TableSetColumnIndex(1);
+                    if (UiStyle.Type.Monospace) ImGui::PushFont(UiStyle.Type.Monospace);
+                    ImGui::TextColored(EditorUI::UiHexRGBA(0xFDE68A), "RAM %s | VRAM %s",
+                        FormatBytes(R.CpuMemoryBytes).c_str(), FormatBytes(R.GpuMemoryBytes).c_str());
+                    if (UiStyle.Type.Monospace) ImGui::PopFont();
+                }
+                ImGui::EndTable();
             }
             ImGui::Spacing();
         }
 
         ImGui::Separator();
-        ImGui::TextColored(ImVec4(0.90f, 0.92f, 0.96f, 1.0f), "%s (%dx%d)",
-            LOCTEXT("RG_MemSummary", "资源占用汇总:").ToString().c_str(), ViewportSize.X, ViewportSize.Y);
-        ImGui::BulletText("%s: %s", LOCTEXT("RG_CpuMem", "CPU 私有内存").ToString().c_str(), FormatBytes(FP.CpuPersistentBytes).c_str());
-        ImGui::BulletText("%s: %s", LOCTEXT("RG_GpuPersistent", "GPU 私有持久化显存").ToString().c_str(), FormatBytes(FP.GpuPersistentBytes).c_str());
-        ImGui::BulletText("%s: %s", LOCTEXT("RG_GpuTransient", "GPU 临时显存估算").ToString().c_str(), FormatBytes(FP.GpuTransientEstBytes).c_str());
+        if (UiStyle.Type.Monospace) ImGui::PushFont(UiStyle.Type.Monospace);
+        ImGui::TextColored(EditorUI::UiHexRGBA(0x34D399), "CPU: %s", FormatBytes(FP.CpuPersistentBytes).c_str());
+        ImGui::SameLine(0.0f, 18.0f * DpiScale);
+        ImGui::TextColored(EditorUI::UiHexRGBA(0x60A5FA), "GPU 持久化: %s", FormatBytes(FP.GpuPersistentBytes).c_str());
+        ImGui::SameLine(0.0f, 18.0f * DpiScale);
+        ImGui::TextColored(EditorUI::UiHexRGBA(0x38BDF8), "临时估算: %s", FormatBytes(FP.GpuTransientEstBytes).c_str());
+        if (UiStyle.Type.Monospace) ImGui::PopFont();
         ImGui::EndTooltip();
+        ImGui::PopStyleVar(3);
+        ImGui::PopStyleColor(2);
     }
 }
 
@@ -224,8 +240,7 @@ void SRenderGraphEditor::Draw(
     auto& TopGraph = Pipeline.GetGraphAsset();
     const ERenderPipelineMode TopMode = TopGraph.GetPipelineMode();
     const bool bRasterMode = (TopMode == ERenderPipelineMode::Rasterization);
-    if (bRasterMode) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.68f, 1.0f));
-    if (ImGui::Button("光栅化管线"))
+    if (EditorUI::SegmentButton("光栅化管线", bRasterMode, 0.0f, EditorUI::UiHexCol32(0x2563EB)))
     {
         if (!bRasterMode)
         {
@@ -238,10 +253,8 @@ void SRenderGraphEditor::Draw(
             StatusToastTimer = 2.5f;
         }
     }
-    if (bRasterMode) ImGui::PopStyleColor();
     ImGui::SameLine();
-    if (!bRasterMode) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.68f, 0.36f, 0.14f, 1.0f));
-    if (ImGui::Button("纯光追管线"))
+    if (EditorUI::SegmentButton("纯光追管线", !bRasterMode, 0.0f, EditorUI::UiHexCol32(0xEA580C)))
     {
         if (bRasterMode)
         {
@@ -254,25 +267,20 @@ void SRenderGraphEditor::Draw(
             StatusToastTimer = 2.5f;
         }
     }
-    if (!bRasterMode) ImGui::PopStyleColor();
     ImGui::SameLine();
     ImGui::TextDisabled("|");
     ImGui::SameLine();
     const bool bStageActive = (ViewMode == ERenderGraphViewMode::StageView);
-    if (bStageActive) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.45f, 0.68f, 1.0f));
-    if (ImGui::Button(LOCTEXT("RG_ViewStage", "阶段拓扑").ToString().c_str()))
+    if (EditorUI::SegmentButton(LOCTEXT("RG_ViewStage", "阶段拓扑").ToString().c_str(), bStageActive, 0.0f, EditorUI::UiHexCol32(0x2563EB)))
     {
         ViewMode = ERenderGraphViewMode::StageView;
     }
-    if (bStageActive) ImGui::PopStyleColor();
     ImGui::SameLine();
     const bool bDAGActive = (ViewMode == ERenderGraphViewMode::LiveCompiledDAG);
-    if (bDAGActive) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.56f, 0.42f, 1.0f));
-    if (ImGui::Button(LOCTEXT("RG_ViewLiveDAG", "实时 RDG DAG").ToString().c_str()))
+    if (EditorUI::SegmentButton(LOCTEXT("RG_ViewLiveDAG", "实时 RDG DAG").ToString().c_str(), bDAGActive, 0.0f, EditorUI::UiHexCol32(0x16A34A)))
     {
         ViewMode = ERenderGraphViewMode::LiveCompiledDAG;
     }
-    if (bDAGActive) ImGui::PopStyleColor();
     ImGui::SameLine();
     if (ViewMode == ERenderGraphViewMode::StageView)
     {
@@ -299,17 +307,22 @@ void SRenderGraphEditor::Draw(
     const ImVec2 CanvasP1(CanvasP0.x + CanvasSize.x, CanvasP0.y + CanvasSize.y);
 
     ImDrawList* DL = ImGui::GetWindowDrawList();
-    DL->AddRectFilled(CanvasP0, CanvasP1, IM_COL32(22, 24, 29, 255));
+    DL->AddRectFilled(CanvasP0, CanvasP1, EditorUI::UiHexCol32(0x0E1117));
     DL->PushClipRect(CanvasP0, CanvasP1, true);
 
-    // Background grid
-    const float GridStep = 40.0f * Zoom;
-    if (GridStep >= 8.0f)
+    // Subtle obsidian dot-grid canvas matching References 1/2/3
+    const float DotStep = std::max(14.0f, 24.0f * Zoom);
+    const ImU32 DotCol = EditorUI::UiHexCol32(0x232A39, 195);
+    const float OffX = std::fmod(PanOffset.X, DotStep);
+    const float OffY = std::fmod(PanOffset.Y, DotStep);
+    for (float Y = OffY; Y < CanvasSize.y; Y += DotStep)
     {
-        for (float X = std::fmod(PanOffset.X, GridStep); X < CanvasSize.x; X += GridStep)
-            DL->AddLine(ImVec2(CanvasP0.x + X, CanvasP0.y), ImVec2(CanvasP0.x + X, CanvasP1.y), IM_COL32(42, 46, 54, 140));
-        for (float Y = std::fmod(PanOffset.Y, GridStep); Y < CanvasSize.y; Y += GridStep)
-            DL->AddLine(ImVec2(CanvasP0.x, CanvasP0.y + Y), ImVec2(CanvasP1.x, CanvasP0.y + Y), IM_COL32(42, 46, 54, 140));
+        if (Y < 0.0f) continue;
+        for (float X = OffX; X < CanvasSize.x; X += DotStep)
+        {
+            if (X < 0.0f) continue;
+            DL->AddCircleFilled(ImVec2(CanvasP0.x + X, CanvasP0.y + Y), 1.15f, DotCol, 6);
+        }
     }
 
     ImGui::InvisibleButton("##RGCanvas", CanvasSize,
@@ -330,7 +343,32 @@ void SRenderGraphEditor::Draw(
     if (ViewMode == ERenderGraphViewMode::LiveCompiledDAG)
     {
         DrawLiveCompiledDAG(Pipeline, DL, CanvasP0, CanvasSize, bCanvasHovered);
-        DL->PopClipRect();
+        // Subtle bottom-left category legend matching Reference 3
+    if (CanvasSize.x > 460.0f && CanvasSize.y > 180.0f)
+    {
+        struct FLegendItem { const char* Name; uint32 Hex; bool bHollow; };
+        static const FLegendItem GLegend[] = {
+            { "可见性", 0x2563EB, false }, { "阴影/光照", 0xEA580C, false },
+            { "全局光照", 0x16A34A, false }, { "特效/云/透明", 0x7C3AED, false },
+            { "后处理", 0x475569, false }, { "空实现", 0x475569, true }
+        };
+        const float LY = CanvasP1.y - 24.0f;
+        float LX = CanvasP0.x + 14.0f;
+        float TotalW = 16.0f;
+        for (const auto& L : GLegend) TotalW += ImGui::CalcTextSize(L.Name).x * 0.85f + 26.0f;
+        DL->AddRectFilled(ImVec2(CanvasP0.x + 8.0f, LY - 4.0f), ImVec2(CanvasP0.x + TotalW, CanvasP1.y - 6.0f), EditorUI::UiHexCol32(0x0E1117, 232), 5.0f);
+        DL->AddRect(ImVec2(CanvasP0.x + 8.0f, LY - 4.0f), ImVec2(CanvasP0.x + TotalW, CanvasP1.y - 6.0f), EditorUI::UiHexCol32(0x262D3D, 220), 5.0f, 0, 1.0f);
+        for (const auto& L : GLegend)
+        {
+            const ImVec2 DotP(LX + 5.0f, LY + 7.0f);
+            if (L.bHollow) DL->AddCircle(DotP, 3.8f, EditorUI::UiHexCol32(L.Hex), 12, 1.2f);
+            else DL->AddCircleFilled(DotP, 3.8f, EditorUI::UiHexCol32(L.Hex));
+            DL->AddText(nullptr, 12.0f, ImVec2(LX + 13.0f, LY), EditorUI::UiHexCol32(0x94A3B8), L.Name);
+            LX += ImGui::CalcTextSize(L.Name).x * 0.85f + 26.0f;
+        }
+    }
+
+    DL->PopClipRect();
         ImGui::End();
         return;
     }
@@ -449,12 +487,13 @@ void SRenderGraphEditor::Draw(
 
         const bool bFromNull = !FromP || FromP->GetDesc().bIsNullImplementation;
         const bool bToNull   = !ToP || ToP->GetDesc().bIsNullImplementation;
+        const ImU32 SrcTint = EditorUI::UiStageColorMuted(Edge.FromStage, (bFromNull || bToNull) ? 85 : 215);
         const ImU32 LineCol = Edge.bDashed
-            ? IM_COL32(95, 165, 220, (bFromNull || bToNull) ? 75 : 170)
-            : IM_COL32(150, 165, 190, (bFromNull || bToNull) ? 85 : 210);
+            ? EditorUI::UiStageColorMuted(Edge.FromStage, (bFromNull || bToNull) ? 65 : 155)
+            : SrcTint;
 
         if (Edge.bDashed)
-            DrawDashedBezier(DL, P0, P1, P2, P3, LineCol, 1.8f);
+            DrawDashedBezier(DL, P0, P1, P2, P3, LineCol, 1.7f);
         else
             DL->AddBezierCubic(P0, P1, P2, P3, LineCol, 2.2f);
     }
@@ -475,62 +514,80 @@ void SRenderGraphEditor::Draw(
             IO.MousePos.x >= N0.x && IO.MousePos.x <= N1.x &&
             IO.MousePos.y >= N0.y && IO.MousePos.y <= N1.y;
 
-        // Body & header
+        // Soft drop shadow + obsidian card body + gem-tone header matching References 1/2/3
+        const float Rad = 7.0f * Scale;
         const float HeaderH = 26.0f * Scale;
-        const ImU32 BodyCol = bIsNull ? IM_COL32(34, 37, 43, 175) : IM_COL32(40, 44, 52, 245);
-        DL->AddRectFilled(N0, N1, BodyCol, 6.0f * Scale);
-        DL->AddRectFilled(N0, ImVec2(N1.x, N0.y + HeaderH), StageHeaderColor(Slot.StageId, bIsNull), 6.0f * Scale, ImDrawFlags_RoundCornersTop);
+        const ImU32 AccentCol = StageHeaderColor(Slot.StageId, bIsNull);
+        DL->AddRectFilled(ImVec2(N0.x + 2.0f, N0.y + 4.0f), ImVec2(N1.x + 2.0f, N1.y + 4.0f), IM_COL32(0, 0, 0, 95), Rad);
+        const ImU32 BodyCol = bIsNull ? EditorUI::UiHexCol32(0x131720, 175) : EditorUI::UiHexCol32(0x161B24, 248);
+        DL->AddRectFilled(N0, N1, BodyCol, Rad);
+        DL->AddRectFilled(N0, ImVec2(N1.x, N0.y + HeaderH), AccentCol, Rad, ImDrawFlags_RoundCornersTop);
 
         const bool bSelected = (Slot.StageId == SelectedStageId);
         if (bIsNull)
         {
-            DrawDashedRect(DL, N0, N1, bSelected ? IM_COL32(255, 205, 75, 255) : (bNodeHovered ? IM_COL32(180, 190, 205, 220) : IM_COL32(115, 122, 134, 180)), 6.0f * Scale, bSelected ? 2.4f : 1.5f);
+            DrawDashedRect(DL, N0, N1,
+                bSelected ? EditorUI::UiHexCol32(0xF59E0B) : (bNodeHovered ? EditorUI::UiHexCol32(0x64748B) : EditorUI::UiHexCol32(0x384152, 210)),
+                Rad, bSelected ? 2.2f : 1.4f);
         }
         else
         {
             const ImU32 BorderCol = bSelected
-                ? IM_COL32(255, 205, 75, 255)
-                : (bNodeHovered ? IM_COL32(95, 215, 255, 255) : IM_COL32(92, 102, 118, 220));
-            DL->AddRect(N0, N1, BorderCol, 6.0f * Scale, 0, bSelected ? 2.6f : (bNodeHovered ? 2.2f : 1.3f));
+                ? EditorUI::UiHexCol32(0x60A5FA)
+                : (bNodeHovered ? AccentCol : EditorUI::UiHexCol32(0x2A3244, 240));
+            DL->AddRect(N0, N1, BorderCol, Rad, 0, bSelected ? 2.2f : (bNodeHovered ? 1.8f : 1.1f));
         }
 
-        const float FontSize = std::max(11.0f, 14.0f * Scale);
-        const ImU32 TitleCol = bIsNull ? IM_COL32(175, 180, 188, 220) : IM_COL32(242, 245, 250, 255);
-        DL->AddText(nullptr, FontSize, ImVec2(N0.x + 8.0f * Scale, N0.y + 6.0f * Scale), TitleCol, Slot.DisplayName.ToString().c_str());
+        const float FontSize = std::max(11.0f, 13.5f * Scale);
+        const ImU32 TitleCol = bIsNull ? EditorUI::UiHexCol32(0x94A3B8) : IM_COL32(255, 255, 255, 255);
+        DL->AddText(nullptr, FontSize, ImVec2(N0.x + 9.0f * Scale, N0.y + 5.5f * Scale), TitleCol, Slot.DisplayName.ToString().c_str());
+
+        const float GpuMs = Stat ? Stat->GpuTimeMs : 0.0f;
+        char TimeBadge[32]{};
+        std::snprintf(TimeBadge, sizeof(TimeBadge), "%.2f ms", GpuMs);
+        const ImVec2 TbSz = ImGui::CalcTextSize(TimeBadge);
+        DL->AddText(nullptr, FontSize * 0.86f, ImVec2(N1.x - TbSz.x * 0.92f - 8.0f * Scale, N0.y + 6.5f * Scale),
+            bIsNull ? EditorUI::UiHexCol32(0x64748B) : IM_COL32(255, 255, 255, 235), TimeBadge);
 
         if (bIsNull)
         {
-            DL->AddText(nullptr, FontSize * 0.88f, ImVec2(N0.x + 8.0f * Scale, N0.y + HeaderH + 10.0f * Scale),
-                IM_COL32(150, 156, 166, 210), LOCTEXT("RG_DisabledBadge", "[空实现 / 已关闭]").ToString().c_str());
-            DL->AddText(nullptr, FontSize * 0.82f, ImVec2(N0.x + 8.0f * Scale, N0.y + HeaderH + 30.0f * Scale),
-                IM_COL32(128, 134, 144, 200), "0.00 ms | VRAM: 0 B");
+            DL->AddText(nullptr, FontSize * 0.86f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 10.0f * Scale),
+                EditorUI::UiHexCol32(0x748096), LOCTEXT("RG_DisabledBadge", "空实现 / 已关闭").ToString().c_str());
+            DL->AddText(nullptr, FontSize * 0.80f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 30.0f * Scale),
+                EditorUI::UiHexCol32(0x525D70), "VRAM: 0 B · 右键启用");
         }
         else
         {
             const auto FP = Pass->GetMemoryFootprint(ViewportSize);
-            const float GpuMs = Stat ? Stat->GpuTimeMs : 0.0f;
-            char StatLine[128]{};
-            std::snprintf(StatLine, sizeof(StatLine), "%.2f ms | VRAM: %s", GpuMs, FormatBytes(FP.GpuPersistentBytes).c_str());
-            DL->AddText(nullptr, FontSize * 0.84f, ImVec2(N0.x + 8.0f * Scale, N0.y + HeaderH + 7.0f * Scale),
-                IM_COL32(155, 225, 185, 255), StatLine);
+            // Implementation pill badge
+            const char* ImplName = Pass->GetDesc().TypeName.c_str();
+            const ImVec2 ImplSz = ImGui::CalcTextSize(ImplName);
+            const ImVec2 PillP0(N0.x + 8.0f * Scale, N0.y + HeaderH + 6.0f * Scale);
+            const ImVec2 PillP1(std::min(N1.x - 8.0f * Scale, PillP0.x + ImplSz.x * 0.82f + 12.0f * Scale), PillP0.y + 17.0f * Scale);
+            DL->AddRectFilled(PillP0, PillP1, EditorUI::UiHexCol32(0x0E1219, 235), 4.0f * Scale);
+            DL->AddRect(PillP0, PillP1, EditorUI::UiHexCol32(0x283142), 4.0f * Scale, 0, 1.0f);
+            DL->AddText(nullptr, FontSize * 0.78f, ImVec2(PillP0.x + 6.0f * Scale, PillP0.y + 2.5f * Scale),
+                EditorUI::UiHexCol32(0xCBD5E1), ImplName);
 
-            DL->AddText(nullptr, FontSize * 0.80f, ImVec2(N0.x + 8.0f * Scale, N0.y + HeaderH + 25.0f * Scale),
-                IM_COL32(190, 198, 210, 230), Pass->GetDesc().TypeName.c_str());
+            char VramLine[64]{};
+            std::snprintf(VramLine, sizeof(VramLine), "VRAM: %s", FormatBytes(FP.GpuPersistentBytes).c_str());
+            DL->AddText(nullptr, FontSize * 0.78f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 27.0f * Scale),
+                EditorUI::UiHexCol32(0x6EE7B7), VramLine);
 
-            // Draw output pins along right edge (preview is configured in Pipeline Mode inspector)
+            // Output pins along right edge with glowing stage-colored dots
             const auto& Outs = Pass->GetDesc().Outputs;
             for (size_t i = 0; i < std::min<size_t>(Outs.size(), 6); ++i)
             {
                 const auto& Pin = Outs[i];
                 const float PinY = N0.y + HeaderH + (48.0f + static_cast<float>(i) * 19.0f) * Scale;
                 const ImVec2 PinPos(N1.x, PinY);
-                const float PinR = 5.0f * Scale;
+                const float PinR = 4.6f * Scale;
 
-                DL->AddCircleFilled(PinPos, PinR, IM_COL32(128, 142, 162, 220));
-                DL->AddCircle(PinPos, PinR, IM_COL32(20, 24, 30, 255), 0, 1.2f);
-                DL->AddText(nullptr, FontSize * 0.78f, ImVec2(N0.x + 12.0f * Scale, PinY - FontSize * 0.42f),
-                    IM_COL32(180, 190, 204, 230),
-                    Pin.Name.c_str());
+                DL->AddCircleFilled(PinPos, PinR + 1.5f, EditorUI::UiStageColorMuted(Slot.StageId, 95));
+                DL->AddCircleFilled(PinPos, PinR, AccentCol);
+                DL->AddCircle(PinPos, PinR, EditorUI::UiHexCol32(0x0E1117), 0, 1.2f);
+                DL->AddText(nullptr, FontSize * 0.78f, ImVec2(N0.x + 11.0f * Scale, PinY - FontSize * 0.42f),
+                    EditorUI::UiHexCol32(0x94A3B8), Pin.Name.c_str());
             }
         }
 
@@ -582,6 +639,31 @@ void SRenderGraphEditor::Draw(
         else
         {
             DraggingStageId.clear();
+        }
+    }
+
+    // Subtle bottom-left category legend matching Reference 3
+    if (CanvasSize.x > 460.0f && CanvasSize.y > 180.0f)
+    {
+        struct FLegendItem { const char* Name; uint32 Hex; bool bHollow; };
+        static const FLegendItem GLegend[] = {
+            { "可见性", 0x2563EB, false }, { "阴影/光照", 0xEA580C, false },
+            { "全局光照", 0x16A34A, false }, { "特效/云/透明", 0x7C3AED, false },
+            { "后处理", 0x475569, false }, { "空实现", 0x475569, true }
+        };
+        const float LY = CanvasP1.y - 24.0f;
+        float LX = CanvasP0.x + 14.0f;
+        float TotalW = 16.0f;
+        for (const auto& L : GLegend) TotalW += ImGui::CalcTextSize(L.Name).x * 0.85f + 26.0f;
+        DL->AddRectFilled(ImVec2(CanvasP0.x + 8.0f, LY - 4.0f), ImVec2(CanvasP0.x + TotalW, CanvasP1.y - 6.0f), EditorUI::UiHexCol32(0x0E1117, 232), 5.0f);
+        DL->AddRect(ImVec2(CanvasP0.x + 8.0f, LY - 4.0f), ImVec2(CanvasP0.x + TotalW, CanvasP1.y - 6.0f), EditorUI::UiHexCol32(0x262D3D, 220), 5.0f, 0, 1.0f);
+        for (const auto& L : GLegend)
+        {
+            const ImVec2 DotP(LX + 5.0f, LY + 7.0f);
+            if (L.bHollow) DL->AddCircle(DotP, 3.8f, EditorUI::UiHexCol32(L.Hex), 12, 1.2f);
+            else DL->AddCircleFilled(DotP, 3.8f, EditorUI::UiHexCol32(L.Hex));
+            DL->AddText(nullptr, 12.0f, ImVec2(LX + 13.0f, LY), EditorUI::UiHexCol32(0x94A3B8), L.Name);
+            LX += ImGui::CalcTextSize(L.Name).x * 0.85f + 26.0f;
         }
     }
 
@@ -718,8 +800,8 @@ void SRenderGraphEditor::DrawLiveCompiledDAG(
             IO.MousePos.x >= N0.x && IO.MousePos.x <= N1.x &&
             IO.MousePos.y >= N0.y && IO.MousePos.y <= N1.y;
 
-        const ImU32 BodyCol = Node.bCulled ? IM_COL32(34, 36, 40, 165) : IM_COL32(38, 44, 52, 245);
-        const ImU32 HeaderCol = Node.bCulled ? IM_COL32(78, 82, 90, 180) : IM_COL32(42, 136, 116, 255);
+        const ImU32 BodyCol = Node.bCulled ? EditorUI::UiHexCol32(0x131720, 175) : EditorUI::UiHexCol32(0x161B24, 246);
+        const ImU32 HeaderCol = Node.bCulled ? EditorUI::UiHexCol32(0x2A303E, 195) : EditorUI::UiHexCol32(0x0891B2, 255);
         const float HeaderH = 22.0f * Scale;
 
         DL->AddRectFilled(N0, N1, BodyCol, 5.0f * Scale);

@@ -88,51 +88,65 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     const TArray<FFrameTimelineSnapshot>& Frames = FrozenFrames;
     const FPipelineSummaryMetrics& Summary = FrozenSummary;
 
-    // 1. Top KPI row: Scene Geometry Stats (left) + Pipeline Time-Hiding Summary (right), 2 clean lines per column
-    if (ImGui::BeginTable("##PipelineKPITable", 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_BordersInnerV))
+    // 1. Reference 4 style KPI card rows: Scene Geometry Stats (left) + Pipeline Time-Hiding (right)
     {
-        ImGui::TableSetupColumn("Geo", ImGuiTableColumnFlags_WidthStretch, 0.42f);
-        ImGui::TableSetupColumn("Pipe", ImGuiTableColumnFlags_WidthStretch, 0.58f);
-        ImGui::TableNextRow();
+        const float Scale = EditorUI::GetEditorUiScale();
+        const float AvailW = std::max(400.0f, ImGui::GetContentRegionAvail().x);
+        const float CardH = 62.0f * Scale;
+        const float Gap = 6.0f * Scale;
+        const ImVec2 StartP = ImGui::GetCursorScreenPos();
+        ImDrawList* KDL = ImGui::GetWindowDrawList();
 
-        ImGui::TableSetColumnIndex(0);
-        ImGui::TextDisabled("当前场景几何统计 (Scene Geometry Stats)");
-        ImGui::Text("面片: %s (可见 %s) | 顶点: %s (去重 %s)",
-            FormatCountCompact(SceneStats.TotalTriangles).c_str(),
-            FormatCountCompact(SceneStats.VisibleTriangles).c_str(),
-            FormatCountCompact(SceneStats.TotalVertices).c_str(),
-            FormatCountCompact(SceneStats.UniqueMeshVertices).c_str());
+        const float LeftW = std::floor(AvailW * 0.36f);
+        const float RightW = AvailW - LeftW - 14.0f * Scale;
+
+        const float GCardW = (LeftW - Gap * 2.0f) / 3.0f;
+        char TrisSub[48], InstSub[48];
+        std::snprintf(TrisSub, sizeof(TrisSub), "可见: %s", FormatCountCompact(SceneStats.VisibleTriangles).c_str());
         if (SceneStats.bHasGpuCullStats && SceneStats.TotalClusters > 0)
         {
             const float CullPct = (static_cast<float>(SceneStats.CulledClusters) / static_cast<float>(SceneStats.TotalClusters)) * 100.0f;
-            ImGui::Text("实例: %u/%u | Clusters(GPU): %u/%u (剔除 %u, %.1f%%)",
-                SceneStats.VisibleInstances, SceneStats.TotalInstances,
-                SceneStats.VisibleClusters, SceneStats.TotalClusters,
-                SceneStats.CulledClusters, CullPct);
+            std::snprintf(InstSub, sizeof(InstSub), "剔除: %.1f%%", CullPct);
         }
         else
         {
-            ImGui::Text("实例: %u/%u | Meshlets: %s/%s",
-                SceneStats.VisibleInstances, SceneStats.TotalInstances,
-                FormatCountCompact(SceneStats.VisibleMeshlets).c_str(),
-                FormatCountCompact(SceneStats.TotalMeshlets).c_str());
+            std::snprintf(InstSub, sizeof(InstSub), "Meshlets: %s", FormatCountCompact(SceneStats.VisibleMeshlets).c_str());
         }
+        char InstVal[32];
+        std::snprintf(InstVal, sizeof(InstVal), "%u/%u", SceneStats.VisibleInstances, SceneStats.TotalInstances);
 
-        ImGui::TableSetColumnIndex(1);
-        ImGui::TextDisabled("三线程流水线时间掩盖统计 (Pipeline Time-Hiding)");
-        ImGui::Text("全链路串行: %.2f ms (GT %.2f + RT %.2f + RHI %.2f + GPU %.2f) | 帧周期: %.2f ms (%.1f FPS)",
-            Summary.SerialSumMs, Summary.AvgGTMs, Summary.AvgRTMs, Summary.AvgRHIMs, Summary.AvgGPUMs,
-            Summary.ActualFrameMs, Summary.ActualFrameMs > 0.01f ? (1000.0f / Summary.ActualFrameMs) : 0.0f);
-        ImGui::TextColored(ImVec4(0.13f, 0.77f, 0.37f, 1.0f),
-            "掩盖耗时: -%.2f ms (%.1f%%) | 并行加速比: %.2fx",
-            Summary.HiddenMs, Summary.HiddenRatioPct, Summary.Speedup);
-        ImGui::SameLine();
+        EditorUI::DrawKpiCard(KDL, StartP, ImVec2(StartP.x + GCardW, StartP.y + CardH),
+            "面片数", FormatCountCompact(SceneStats.TotalTriangles).c_str(), TrisSub, EditorUI::UiHexCol32(0xE8EDF5));
+        EditorUI::DrawKpiCard(KDL, ImVec2(StartP.x + GCardW + Gap, StartP.y), ImVec2(StartP.x + GCardW * 2.0f + Gap, StartP.y + CardH),
+            "顶点数", FormatCountCompact(SceneStats.TotalVertices).c_str(), FormatCountCompact(SceneStats.UniqueMeshVertices).c_str(), EditorUI::UiHexCol32(0xE8EDF5));
+        EditorUI::DrawKpiCard(KDL, ImVec2(StartP.x + (GCardW + Gap) * 2.0f, StartP.y), ImVec2(StartP.x + LeftW, StartP.y + CardH),
+            "实例数", InstVal, InstSub, EditorUI::UiHexCol32(0xE8EDF5));
+
+        const float RX = StartP.x + LeftW + 14.0f * Scale;
+        const float RCardW = (RightW - Gap * 3.0f) / 4.0f;
+        char SerialVal[32], SerialSub[64], FrameVal[32], FrameSub[48], HiddenVal[32], HiddenSub[48], SpeedVal[32];
+        std::snprintf(SerialVal, sizeof(SerialVal), "%.1f", Summary.SerialSumMs);
+        std::snprintf(SerialSub, sizeof(SerialSub), "G%.0f R%.0f H%.0f", Summary.AvgGTMs, Summary.AvgRTMs, Summary.AvgRHIMs);
+        std::snprintf(FrameVal, sizeof(FrameVal), "%.1f", Summary.ActualFrameMs);
+        std::snprintf(FrameSub, sizeof(FrameSub), "%.0f FPS", Summary.ActualFrameMs > 0.01f ? (1000.0f / Summary.ActualFrameMs) : 0.0f);
+        std::snprintf(HiddenVal, sizeof(HiddenVal), "-%.1f", Summary.HiddenMs);
+        std::snprintf(HiddenSub, sizeof(HiddenSub), "%.0f%%", Summary.HiddenRatioPct);
+        std::snprintf(SpeedVal, sizeof(SpeedVal), "%.2fx", Summary.Speedup);
         const char* BottleneckLabel =
             Summary.BottleneckLane == EThreadLane::GameThread   ? "GT Bound" :
             Summary.BottleneckLane == EThreadLane::RenderThread ? "RT Bound" :
             Summary.BottleneckLane == EThreadLane::RHIThread    ? "RHI Bound" : "GPU Bound";
-        ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "  [%s]", BottleneckLabel);
-        ImGui::EndTable();
+
+        EditorUI::DrawKpiCard(KDL, ImVec2(RX, StartP.y), ImVec2(RX + RCardW, StartP.y + CardH),
+            "串行 (ms)", SerialVal, SerialSub, EditorUI::UiHexCol32(0xE8EDF5));
+        EditorUI::DrawKpiCard(KDL, ImVec2(RX + RCardW + Gap, StartP.y), ImVec2(RX + RCardW * 2.0f + Gap, StartP.y + CardH),
+            "帧周期 (ms)", FrameVal, FrameSub, EditorUI::UiHexCol32(0xE8EDF5));
+        EditorUI::DrawKpiCard(KDL, ImVec2(RX + (RCardW + Gap) * 2.0f, StartP.y), ImVec2(RX + RCardW * 3.0f + Gap * 2.0f, StartP.y + CardH),
+            "掩盖 (ms)", HiddenVal, HiddenSub, EditorUI::UiHexCol32(0x34D399), EditorUI::UiHexCol32(0x10B981, 165), EditorUI::UiHexCol32(0x0D1F1B));
+        EditorUI::DrawKpiCard(KDL, ImVec2(RX + (RCardW + Gap) * 3.0f, StartP.y), ImVec2(RX + RightW, StartP.y + CardH),
+            "加速比", SpeedVal, BottleneckLabel, EditorUI::UiHexCol32(0x38BDF8), EditorUI::UiHexCol32(0x0284C7, 160));
+
+        ImGui::Dummy(ImVec2(AvailW, CardH + 4.0f * Scale));
     }
 
     ImGui::Separator();
@@ -228,8 +242,8 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     const ImVec2 CanvasEnd(CanvasPos.x + CanvasW, CanvasPos.y + CanvasH);
     ImGui::InvisibleButton("##TimelineCanvas", ImVec2(CanvasW, CanvasH));
 
-    DL->AddRectFilled(CanvasPos, CanvasEnd, IM_COL32(24, 26, 31, 255), 4.0f);
-    DL->AddRect(CanvasPos, CanvasEnd, IM_COL32(50, 54, 64, 255), 4.0f);
+    DL->AddRectFilled(CanvasPos, CanvasEnd, EditorUI::UiHexCol32(0x0E1117), 5.0f);
+    DL->AddRect(CanvasPos, CanvasEnd, EditorUI::UiHexCol32(0x262D3D), 5.0f, 0, 1.0f);
 
     if (Frames.empty())
     {
@@ -619,13 +633,17 @@ void SProfilerPanel::Draw(
             ImGui::TextDisabled("真实 GPU 帧总跨度 (FrameBegin~End): %.2f ms   |   各阶段跨度累计 (含并行重叠): %.2f ms",
                 RealGpuFrameMs, SumPassMs);
             ImGui::Separator();
-            if (ImGui::BeginTable("##ProfilerTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
+            if (ImGui::BeginTable("##ProfilerTable", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
             {
-                ImGui::TableSetupColumn(LOCTEXT("Profiler_Stage", "阶段").ToString().c_str());
-                ImGui::TableSetupColumn(LOCTEXT("Profiler_Impl", "当前实现").ToString().c_str());
-                ImGui::TableSetupColumn(LOCTEXT("Profiler_Time", "单阶段跨度 (ms)").ToString().c_str());
-                ImGui::TableSetupColumn(LOCTEXT("Profiler_VRAM", "持久化显存").ToString().c_str());
+                ImGui::TableSetupColumn(LOCTEXT("Profiler_Stage", "阶段").ToString().c_str(), ImGuiTableColumnFlags_WidthStretch, 0.30f);
+                ImGui::TableSetupColumn("耗时占比", ImGuiTableColumnFlags_WidthStretch, 0.34f);
+                ImGui::TableSetupColumn(LOCTEXT("Profiler_Time", "耗时 (ms)").ToString().c_str(), ImGuiTableColumnFlags_WidthFixed, 92.0f);
+                ImGui::TableSetupColumn(LOCTEXT("Profiler_VRAM", "持久化显存").ToString().c_str(), ImGuiTableColumnFlags_WidthFixed, 96.0f);
                 ImGui::TableHeadersRow();
+
+                float MaxStageMs = 0.1f;
+                for (const auto& S : Stats) { if (!S.bIsNull) MaxStageMs = std::max(MaxStageMs, S.GpuTimeMs); }
+                ImDrawList* TDL = ImGui::GetWindowDrawList();
 
                 for (const auto& S : Stats)
                 {
@@ -646,11 +664,21 @@ void SProfilerPanel::Draw(
                     }
                     ImGui::TableSetColumnIndex(1);
                     if (S.bIsNull)
+                    {
                         ImGui::TextDisabled("%s", S.ImplTypeName.c_str());
+                    }
                     else
-                        ImGui::TextUnformatted(S.ImplTypeName.c_str());
+                    {
+                        const ImVec2 BP = ImGui::GetCursorScreenPos();
+                        const float BW = std::max(24.0f, ImGui::GetContentRegionAvail().x - 6.0f);
+                        const float BH = 10.0f;
+                        const float Frac = std::clamp(S.GpuTimeMs / MaxStageMs, 0.02f, 1.0f);
+                        TDL->AddRectFilled(ImVec2(BP.x, BP.y + 3.0f), ImVec2(BP.x + BW, BP.y + 3.0f + BH), EditorUI::UiHexCol32(0x1D222E), 3.0f);
+                        TDL->AddRectFilled(ImVec2(BP.x, BP.y + 3.0f), ImVec2(BP.x + BW * Frac, BP.y + 3.0f + BH), EditorUI::UiStageColor(S.StageId, false), 3.0f);
+                        ImGui::Dummy(ImVec2(BW, BH + 6.0f));
+                    }
                     ImGui::TableSetColumnIndex(2);
-                    ImGui::Text("%.3f", S.GpuTimeMs);
+                    ImGui::Text("%.3f ms", S.GpuTimeMs);
                     ImGui::TableSetColumnIndex(3);
                     ImGui::Text("%.2f MB", static_cast<double>(S.Footprint.GpuPersistentBytes) / (1024.0 * 1024.0));
 
@@ -663,9 +691,9 @@ void SProfilerPanel::Draw(
                             ImGui::TableSetColumnIndex(0);
                             ImGui::TextDisabled("  %s", Sub.PassName.c_str());
                             ImGui::TableSetColumnIndex(1);
-                            ImGui::TextDisabled("子 Pass");
+                            ImGui::TextDisabled("子 Pass (%.1f%%)", Pct);
                             ImGui::TableSetColumnIndex(2);
-                            ImGui::Text("%.3f (%.1f%%)", Sub.GpuTimeMs, Pct);
+                            ImGui::Text("%.3f ms", Sub.GpuTimeMs);
                             ImGui::TableSetColumnIndex(3);
                             ImGui::TextDisabled("-");
                         }
