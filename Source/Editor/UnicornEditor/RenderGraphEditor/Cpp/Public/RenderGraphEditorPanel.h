@@ -8,11 +8,13 @@ struct ImVec2;
 struct FPinInspectSelection
 {
     FString PinName;
+    FString DisplayLabel;
     EPinInspectMode Mode = EPinInspectMode::RawPassthrough;
     bool IsActive() const { return !PinName.empty(); }
     void Clear()
     {
         PinName.clear();
+        DisplayLabel.clear();
         Mode = EPinInspectMode::RawPassthrough;
     }
 };
@@ -24,7 +26,7 @@ enum class ERenderGraphViewMode : uint8
 };
 
 // Falcor-style Chinese Render Graph Editor with dual modes:
-// - Stage View: fixed/extensible stage slots, right-click hot-swap, Ctrl+hover tooltip, pin inspect
+// - Stage View: fixed/extensible stage slots, right-click hot-swap, Ctrl+hover tooltip
 // - Live RDG DAG: real-time compiled RDG pass graph, active/culled status, resource dependency edges
 class SRenderGraphEditor
 {

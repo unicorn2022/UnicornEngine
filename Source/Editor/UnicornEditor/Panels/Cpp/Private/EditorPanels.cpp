@@ -674,7 +674,8 @@ FViewportPanelResult SViewportPanel::Draw(
         {
             ImGui::SetCursorScreenPos(ImVec2(ImgPos.x + 10.0f, ImgPos.y + 38.0f));
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.05f, 0.55f, 0.65f, 0.90f));
-            const FString BtnText = "预览引脚: " + InOutInspect.PinName + "  [" +
+            const FString Label = InOutInspect.DisplayLabel.empty() ? InOutInspect.PinName : InOutInspect.DisplayLabel;
+            const FString BtnText = "输出预览: " + Label + "  [" +
                 LOCTEXT("Toolbar_ClearInspect", "恢复最终画面").ToString() + "]";
             if (ImGui::Button(BtnText.c_str()))
             {

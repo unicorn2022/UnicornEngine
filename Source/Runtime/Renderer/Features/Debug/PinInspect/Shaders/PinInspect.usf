@@ -49,16 +49,16 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
 
     switch (PC.InspectMode)
     {
-    case 1u: // Albedo (GBufferA.rgb)
+    case 1u: // Albedo (GBuffer_AlbedoMetallic.rgb)
         return float4(Val.rgb, 1.0);
-    case 2u: // Metallic (GBufferA.a)
+    case 2u: // Metallic (GBuffer_AlbedoMetallic.a)
         return float4(Val.aaa, 1.0);
-    case 3u: // World Normal (GBufferB.xy octahedral)
+    case 3u: // World Normal (GBuffer_NormalRoughness.xy octahedral)
     {
         float3 N = DecodeOctNormal(Val.xy);
         return float4(N * 0.5 + 0.5, 1.0);
     }
-    case 4u: // Roughness (GBufferB.z)
+    case 4u: // Roughness (GBuffer_NormalRoughness.z)
         return float4(Val.zzz, 1.0);
     case 5u: // Linearized Reversed-Z Depth
     {
@@ -83,6 +83,8 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         float2 mv = Val.xy * 40.0;
         return float4(abs(mv.x), abs(mv.y), saturate(length(mv)), 1.0);
     }
+    case 10u: // Ambient Occlusion (GBuffer_EmissiveAO.a)
+        return float4(Val.aaa, 1.0);
     case 0u: // Raw / Passthrough
     default:
         return float4(Val.rgb, 1.0);

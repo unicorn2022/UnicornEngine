@@ -1527,7 +1527,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             InspectorMode = EInspectorMode::SceneNode;
         }
         FString SelectedStage = RenderGraphEditor.GetSelectedStageId();
-        DetailsPanel.Draw(*ActiveWorld, Pipeline, GPUScene, OutlinerPanel.SelectedNodeId, SelectedStage, InspectorMode, bRequestFocusDetails);
+        DetailsPanel.Draw(*ActiveWorld, Pipeline, GPUScene, OutlinerPanel.SelectedNodeId, SelectedStage, InspectorMode, InspectSelection, bRequestFocusDetails);
         RenderGraphEditor.SetSelectedStageId(SelectedStage);
         bRequestFocusDetails = false;
 

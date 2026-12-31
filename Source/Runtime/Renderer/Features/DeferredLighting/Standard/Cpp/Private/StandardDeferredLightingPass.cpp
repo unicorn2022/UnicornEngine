@@ -30,9 +30,9 @@ FStandardDeferredLightingPass::FStandardDeferredLightingPass()
     Desc.Category = LOCTEXT("Cat_Deferred", "延迟着色");
     Desc.BriefDescription = LOCTEXT("Pass_StdDef_Brief", "全屏方向光 PBR 着色结合局部动态点光源 Additive 叠加，输出高动态范围场景颜色 SceneColorHDR。");
     Desc.Inputs = {
-        { "GBufferA",   LOCTEXT("Pin_GBA", "基础色/金属度 (GBufferA)"), LOCTEXT("Pin_GBA_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
-        { "GBufferB",   LOCTEXT("Pin_GBB", "法线/粗糙度 (GBufferB)"),   LOCTEXT("Pin_GBB_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM },
-        { "GBufferC",   LOCTEXT("Pin_GBC", "自发光/AO (GBufferC)"),   LOCTEXT("Pin_GBC_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
+        { "GBuffer_AlbedoMetallic",  LOCTEXT("Pin_GBuffer_AlbedoMetallic", "基础色/金属度 (AlbedoMetallic)"), LOCTEXT("Pin_GBA_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
+        { "GBuffer_NormalRoughness", LOCTEXT("Pin_GBuffer_NormalRoughness", "法线/粗糙度/清漆 (NormalRoughness)"), LOCTEXT("Pin_GBB_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM },
+        { "GBuffer_EmissiveAO",      LOCTEXT("Pin_GBuffer_EmissiveAO", "自发光/AO (EmissiveAO)"), LOCTEXT("Pin_GBC_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
         { "SceneDepth", LOCTEXT("Pin_Depth", "场景深度 (D32F)"),        LOCTEXT("Pin_Depth_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT }
     };
     Desc.Outputs = {

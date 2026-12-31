@@ -118,5 +118,10 @@
   "RG_ViewLiveDAG": "实时 RDG DAG",
   "RG_NoDAGSnapshot": "暂无已编译的 RDG DAG 快照，请等待渲染帧执行。",
   "RG_CulledBadge": "已裁剪",
-  "Panel_AnimStateMachine": "动画状态机"
+  "Panel_AnimStateMachine": "动画状态机",
+  "Pin_GBuffer_AlbedoMetallic": "基础色/金属度 (AlbedoMetallic)",
+  "Pin_GBuffer_NormalRoughness": "法线/粗糙度/清漆 (NormalRoughness)",
+  "Pin_GBuffer_EmissiveAO": "自发光/AO (EmissiveAO)",
+  "Details_OutputPreview": "输出预览",
+  "Details_FinalOutput": "最终输出 (正常渲染)"
 }

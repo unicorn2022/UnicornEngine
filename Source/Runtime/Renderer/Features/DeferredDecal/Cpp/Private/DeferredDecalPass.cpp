@@ -42,13 +42,13 @@ FDeferredDecalPass::FDeferredDecalPass()
     Desc.DisplayName = LOCTEXT("Pass_DeferredDecal", "延迟贴花: OBB 屏幕空间投影");
     Desc.Category = LOCTEXT("Cat_Decal", "延迟贴花");
     Desc.BriefDescription = LOCTEXT("Pass_DeferredDecal_Brief",
-        "基于 SceneDepth 重建世界坐标，将场景树上最多 64 个 Decal 节点的 OBB 投影至 GBufferA/GBufferB，支持纹章圆环、焦痕、科技网格与潮湿水渍四种材质覆盖。");
+        "基于 SceneDepth 重建世界坐标，将场景树上最多 64 个 Decal 节点的 OBB 投影至 GBuffer_AlbedoMetallic/GBuffer_NormalRoughness，支持纹章圆环、焦痕、科技网格与潮湿水渍四种材质覆盖。");
     Desc.Inputs = {
         { "SceneDepth", LOCTEXT("Pin_Depth", "场景深度"), LOCTEXT("Pin_Depth_D", "Reversed-Z 深度"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT }
     };
     Desc.Outputs = {
-        { "GBufferA", LOCTEXT("Pin_GBA", "基础色/金属度 (GBufferA)"), LOCTEXT("Pin_GBA_D", "原地混合贴花颜色/金属度"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
-        { "GBufferB", LOCTEXT("Pin_GBB", "法线/粗糙度 (GBufferB)"),   LOCTEXT("Pin_GBB_D", "原地混合贴花粗糙度"),     EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM }
+        { "GBuffer_AlbedoMetallic",  LOCTEXT("Pin_GBuffer_AlbedoMetallic", "基础色/金属度 (AlbedoMetallic)"), LOCTEXT("Pin_GBA_D", "原地混合贴花颜色/金属度"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
+        { "GBuffer_NormalRoughness", LOCTEXT("Pin_GBuffer_NormalRoughness", "法线/粗糙度/清漆 (NormalRoughness)"), LOCTEXT("Pin_GBB_D", "原地混合贴花粗糙度"),     EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM }
     };
     Desc.PrivateResources = {
         { "DecalBuffer[2]", LOCTEXT("Res_DecalBuf", "双缓冲贴花列表"), EPassResourceKind::Buffer, "64 × 128B ×2", 0, MaxDecals * sizeof(FGPUDecal) * GMaxFramesInFlight, true }

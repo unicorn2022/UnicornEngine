@@ -61,9 +61,9 @@ FForwardVisibilityPass::FForwardVisibilityPass()
         { "Scene", LOCTEXT("Pin_Scene", "场景数据"), LOCTEXT("Pin_Scene_Desc", "渲染场景代理集合"), EPassPinDirection::Input, EPassResourceKind::Buffer }
     };
     Desc.Outputs = {
-        { "GBufferA",     LOCTEXT("Pin_GBA", "基础色/金属度 (GBufferA)"), LOCTEXT("Pin_GBA_D", "RGB=基础色, A=金属度"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
-        { "GBufferB",     LOCTEXT("Pin_GBB", "法线/粗糙度 (GBufferB)"),   LOCTEXT("Pin_GBB_D", "RG=八面体法线, B=粗糙度, A=高光"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM },
-        { "GBufferC",     LOCTEXT("Pin_GBC", "自发光/AO (GBufferC)"),   LOCTEXT("Pin_GBC_D", "RGB=HDR 自发光, A=AO"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
+        { "GBuffer_AlbedoMetallic",  LOCTEXT("Pin_GBuffer_AlbedoMetallic", "基础色/金属度 (AlbedoMetallic)"), LOCTEXT("Pin_GBA_D", "RGB=基础色, A=金属度"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R8G8B8A8_UNORM },
+        { "GBuffer_NormalRoughness", LOCTEXT("Pin_GBuffer_NormalRoughness", "法线/粗糙度/清漆 (NormalRoughness)"), LOCTEXT("Pin_GBB_D", "RG=八面体法线, B=粗糙度, A=着色模型/清漆"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM },
+        { "GBuffer_EmissiveAO",      LOCTEXT("Pin_GBuffer_EmissiveAO", "自发光/AO (EmissiveAO)"), LOCTEXT("Pin_GBC_D", "RGB=HDR 自发光, A=AO"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
         { "SceneDepth",   LOCTEXT("Pin_Depth", "场景深度 (D32F)"),        LOCTEXT("Pin_Depth_D", "反向 Z 硬件深度缓冲"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
         { "MotionVector", LOCTEXT("Pin_MV", "运动向量"),                  LOCTEXT("Pin_MV_D", "屏幕空间速度场"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16_SFLOAT }
     };
@@ -157,9 +157,9 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
     const ETextureUsageFlags RTFlags = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled;
 
     FGBufferTargets Out;
-    Out.GBufferA     = Builder.CreateTexture("GBufferA",     { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags | ETextureUsageFlags::Storage });
-    Out.GBufferB     = Builder.CreateTexture("GBufferB",     { W, H, 1, 1, EPixelFormat::R16G16B16A16_UNORM, RTFlags | ETextureUsageFlags::Storage });
-    Out.GBufferC     = Builder.CreateTexture("GBufferC",     { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, RTFlags });
+    Out.GBufferA     = Builder.CreateTexture("GBuffer_AlbedoMetallic",  { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags | ETextureUsageFlags::Storage });
+    Out.GBufferB     = Builder.CreateTexture("GBuffer_NormalRoughness", { W, H, 1, 1, EPixelFormat::R16G16B16A16_UNORM, RTFlags | ETextureUsageFlags::Storage });
+    Out.GBufferC     = Builder.CreateTexture("GBuffer_EmissiveAO",      { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, RTFlags });
     Out.MotionVector = Builder.CreateTexture("MotionVector", { W, H, 1, 1, EPixelFormat::R16G16_SFLOAT,      RTFlags });
     Out.SceneDepth   = Builder.CreateTexture("SceneDepth",   { W, H, 1, 1, EPixelFormat::D32_SFLOAT,         ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
 

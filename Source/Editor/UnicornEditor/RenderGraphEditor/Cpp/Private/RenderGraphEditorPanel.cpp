@@ -64,48 +64,6 @@ namespace
         return IM_COL32(62, 122, 108, 255);
     }
 
-    EPinInspectMode PinNameToInspectMode(const FString& PinName)
-    {
-        if (PinName == "GBufferA")      return EPinInspectMode::Albedo;
-        if (PinName == "GBufferB")      return EPinInspectMode::WorldNormal;
-        if (PinName == "SceneDepth")    return EPinInspectMode::SceneDepth;
-        if (PinName == "MotionVector")  return EPinInspectMode::MotionVector;
-        if (PinName == "HiZPyramid")    return EPinInspectMode::HiZPyramid;
-        if (PinName == "ShadowAtlas")    return EPinInspectMode::ShadowAtlas;
-        if (PinName == "SceneColorHDR")  return EPinInspectMode::HDRACES;
-        if (PinName == "SSGIIrradiance") return EPinInspectMode::HDRACES;
-        if (PinName == "DDGIIrradiance") return EPinInspectMode::HDRACES;
-        if (PinName == "GIIrradiance")   return EPinInspectMode::HDRACES;
-        if (PinName == "DDGIAtlas")      return EPinInspectMode::HDRACES;
-        if (PinName == "CompositeHDR")   return EPinInspectMode::HDRACES;
-        if (PinName == "SkyAndCloudHDR") return EPinInspectMode::HDRACES;
-        if (PinName == "TranslucentHDR") return EPinInspectMode::HDRACES;
-        if (PinName == "ParticleHDR")    return EPinInspectMode::HDRACES;
-        if (PinName == "TemporalAAHDR")  return EPinInspectMode::HDRACES;
-        if (PinName == "PathTracingHDR") return EPinInspectMode::HDRACES;
-        if (PinName == "AccumulatedHDR") return EPinInspectMode::HDRACES;
-        if (PinName == "DenoisedHDR")    return EPinInspectMode::HDRACES;
-        if (PinName == "PTGuideAlbedo")  return EPinInspectMode::Albedo;
-        if (PinName == "PTGuideNormalDepth") return EPinInspectMode::WorldNormal;
-        if (PinName == "PTMotionVector") return EPinInspectMode::MotionVector;
-        return EPinInspectMode::RawPassthrough;
-    }
-
-    bool IsInspectablePin(const FString& PinName)
-    {
-        return PinName == "GBufferA" || PinName == "GBufferB" ||
-               PinName == "SceneDepth" || PinName == "HiZPyramid" ||
-               PinName == "MotionVector" || PinName == "ShadowAtlas" || PinName == "SceneColorHDR" ||
-               PinName == "SSGIIrradiance" || PinName == "DDGIIrradiance" ||
-               PinName == "GIIrradiance" || PinName == "DDGIAtlas" ||
-               PinName == "CompositeHDR" || PinName == "SkyAndCloudHDR" ||
-               PinName == "TranslucentHDR" || PinName == "ParticleHDR" ||
-               PinName == "TemporalAAHDR" || PinName == "PathTracingHDR" ||
-               PinName == "AccumulatedHDR" || PinName == "DenoisedHDR" ||
-               PinName == "PTGuideAlbedo" || PinName == "PTGuideNormalDepth" ||
-               PinName == "PTMotionVector";
-    }
-
     void DrawDashedRect(ImDrawList* DL, ImVec2 P0, ImVec2 P1, ImU32 Color, float Rounding, float Thickness, float DashLen = 7.0f)
     {
         auto DrawSeg = [&](ImVec2 A, ImVec2 B)
@@ -318,7 +276,7 @@ void SRenderGraphEditor::Draw(
     ImGui::SameLine();
     if (ViewMode == ERenderGraphViewMode::StageView)
     {
-        ImGui::TextDisabled("  右键节点切换实现 | Ctrl+悬停查看详情 | 点击青色圆点预览输出");
+        ImGui::TextDisabled("  右键节点切换实现 | Ctrl+悬停查看详情");
     }
     else
     {
@@ -389,10 +347,9 @@ void SRenderGraphEditor::Draw(
         }
     }
     const auto& Slots = FilteredSlots;
-    const TArray<FString> PublishedPins = Pipeline.GetPublishedPinNames();
     const float DpiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
     const float Scale = DpiScale * Zoom;
-    const float NodeW = 212.0f;
+    const float NodeW = 228.0f;
     const float NodeBaseH = 92.0f;
 
     TMap<FString, const FStageRuntimeStats*> StatMap;
@@ -560,43 +517,20 @@ void SRenderGraphEditor::Draw(
             DL->AddText(nullptr, FontSize * 0.80f, ImVec2(N0.x + 8.0f * Scale, N0.y + HeaderH + 25.0f * Scale),
                 IM_COL32(190, 198, 210, 230), Pass->GetDesc().TypeName.c_str());
 
-            // Draw inspectable output pins along right edge
+            // Draw output pins along right edge (preview is configured in Pipeline Mode inspector)
             const auto& Outs = Pass->GetDesc().Outputs;
             for (size_t i = 0; i < std::min<size_t>(Outs.size(), 6); ++i)
             {
                 const auto& Pin = Outs[i];
                 const float PinY = N0.y + HeaderH + (48.0f + static_cast<float>(i) * 19.0f) * Scale;
                 const ImVec2 PinPos(N1.x, PinY);
-                const bool bInspectable = IsInspectablePin(Pin.Name) ||
-                    std::find(PublishedPins.begin(), PublishedPins.end(), Pin.Name) != PublishedPins.end();
-                const bool bActivePin = InOutInspect.PinName == Pin.Name;
-                const float PinR = 5.5f * Scale;
+                const float PinR = 5.0f * Scale;
 
-                const float Dx = IO.MousePos.x - PinPos.x;
-                const float Dy = IO.MousePos.y - PinPos.y;
-                const bool bPinHovered = bCanvasHovered && (Dx * Dx + Dy * Dy <= (PinR + 6.0f) * (PinR + 6.0f));
-
-                const ImU32 PinFill = bActivePin
-                    ? IM_COL32(0, 240, 255, 255)
-                    : (bInspectable ? (bPinHovered ? IM_COL32(120, 230, 255, 255) : IM_COL32(60, 185, 225, 255)) : IM_COL32(115, 125, 138, 220));
-                DL->AddCircleFilled(PinPos, PinR, PinFill);
+                DL->AddCircleFilled(PinPos, PinR, IM_COL32(128, 142, 162, 220));
                 DL->AddCircle(PinPos, PinR, IM_COL32(20, 24, 30, 255), 0, 1.2f);
                 DL->AddText(nullptr, FontSize * 0.78f, ImVec2(N0.x + 12.0f * Scale, PinY - FontSize * 0.42f),
-                    bActivePin ? IM_COL32(60, 245, 255, 255) : IM_COL32(180, 190, 204, 230),
+                    IM_COL32(180, 190, 204, 230),
                     Pin.Name.c_str());
-
-                if (bInspectable && bPinHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left))
-                {
-                    if (bActivePin)
-                    {
-                        InOutInspect.Clear();
-                    }
-                    else
-                    {
-                        InOutInspect.PinName = Pin.Name;
-                        InOutInspect.Mode = PinNameToInspectMode(Pin.Name);
-                    }
-                }
             }
         }
 

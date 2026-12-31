@@ -9,7 +9,8 @@ namespace
         UWorld& World,
         FRenderPipeline& Pipeline,
         const FGPUScene& GPUScene,
-        FString& InOutSelectedStageId)
+        FString& InOutSelectedStageId,
+        FPinInspectSelection& InOutInspect)
     {
         auto& Registry = FRenderStageRegistry::Get();
         auto& Graph = Pipeline.GetGraphAsset();
@@ -31,6 +32,7 @@ namespace
             {
                 Graph.SetPipelineMode(ERenderPipelineMode::Rasterization);
                 Pipeline.ResetHistoryResources();
+                InOutInspect.Clear();
                 ActiveMode = ERenderPipelineMode::Rasterization;
                 InOutSelectedStageId = "Visibility";
             }
@@ -44,6 +46,7 @@ namespace
             {
                 Graph.SetPipelineMode(ERenderPipelineMode::RayTracing);
                 Pipeline.ResetHistoryResources();
+                InOutInspect.Clear();
                 ActiveMode = ERenderPipelineMode::RayTracing;
                 InOutSelectedStageId = "RayTracingCore";
             }
@@ -52,6 +55,106 @@ namespace
         if (ActiveMode == ERenderPipelineMode::RayTracing)
         {
             ImGui::TextDisabled("纯光追独立模式（零光栅化，用于 Ground Truth 参考）。");
+        }
+
+        // 0.1 Intermediate Buffer / Output Preview Selector (migrated from Render Graph Editor)
+        struct FPreviewOption
+        {
+            const char* Label;
+            const char* PinName;
+            EPinInspectMode Mode;
+        };
+        static const FPreviewOption GRasterPreviews[] = {
+            { "GBuffer: 基础色 (Albedo)",                "Albedo",             EPinInspectMode::Albedo },
+            { "GBuffer: 金属度 (Metallic)",              "Metallic",           EPinInspectMode::Metallic },
+            { "GBuffer: 世界法线 (WorldNormal)",         "WorldNormal",        EPinInspectMode::WorldNormal },
+            { "GBuffer: 粗糙度 (Roughness)",             "Roughness",          EPinInspectMode::Roughness },
+            { "GBuffer: 自发光 (Emissive)",              "Emissive",           EPinInspectMode::HDRACES },
+            { "GBuffer: 环境遮蔽 (AO)",                  "AmbientOcclusion",   EPinInspectMode::AmbientOcclusion },
+            { "场景深度 (SceneDepth)",                   "SceneDepth",         EPinInspectMode::SceneDepth },
+            { "运动向量 (MotionVector)",                 "MotionVector",       EPinInspectMode::MotionVector },
+            { "Hi-Z 深度金字塔 (HiZPyramid)",            "HiZPyramid",         EPinInspectMode::HiZPyramid },
+            { "级联阴影图集 (ShadowAtlas)",              "ShadowAtlas",        EPinInspectMode::ShadowAtlas },
+            { "直接光照 HDR (SceneColorHDR)",            "SceneColorHDR",      EPinInspectMode::HDRACES },
+            { "全局光照辐照度 (GIIrradiance)",           "GIIrradiance",       EPinInspectMode::HDRACES },
+            { "SSGI / ReSTIR 降噪输出 (SSGIIrradiance)", "SSGIIrradiance",     EPinInspectMode::HDRACES },
+            { "DDGI 辐照度 (DDGIIrradiance)",            "DDGIIrradiance",     EPinInspectMode::HDRACES },
+            { "DDGI 探针图集 (DDGIAtlas)",               "DDGIAtlas",          EPinInspectMode::HDRACES },
+            { "光照合成 HDR (CompositeHDR)",             "CompositeHDR",       EPinInspectMode::HDRACES },
+            { "大气与体积云 HDR (SkyAndCloudHDR)",       "SkyAndCloudHDR",     EPinInspectMode::HDRACES },
+            { "半透明合成 HDR (TranslucentHDR)",         "TranslucentHDR",     EPinInspectMode::HDRACES },
+            { "粒子与公告牌 HDR (ParticleHDR)",          "ParticleHDR",        EPinInspectMode::HDRACES },
+            { "TAA / 超分输出 HDR (TemporalAAHDR)",      "TemporalAAHDR",      EPinInspectMode::HDRACES }
+        };
+        static const FPreviewOption GRayTracingPreviews[] = {
+            { "单帧光追输出 (PathTracingHDR)",           "PathTracingHDR",     EPinInspectMode::HDRACES },
+            { "渐进累积输出 (AccumulatedHDR)",           "AccumulatedHDR",     EPinInspectMode::HDRACES },
+            { "光追降噪输出 (DenoisedHDR)",              "DenoisedHDR",        EPinInspectMode::HDRACES },
+            { "光追引导: 基础色 (PTGuideAlbedo)",        "PTGuideAlbedo",      EPinInspectMode::Albedo },
+            { "光追引导: 世界法线 (PTGuideNormalDepth)", "PTGuideNormalDepth", EPinInspectMode::WorldNormal },
+            { "光追运动向量 (PTMotionVector)",           "PTMotionVector",     EPinInspectMode::MotionVector },
+            { "场景深度 (SceneDepth)",                   "SceneDepth",         EPinInspectMode::SceneDepth },
+            { "大气与体积云 HDR (SkyAndCloudHDR)",       "SkyAndCloudHDR",     EPinInspectMode::HDRACES },
+            { "半透明合成 HDR (TranslucentHDR)",         "TranslucentHDR",     EPinInspectMode::HDRACES },
+            { "粒子与公告牌 HDR (ParticleHDR)",          "ParticleHDR",        EPinInspectMode::HDRACES }
+        };
+
+        const FPreviewOption* PreviewOpts = (ActiveMode == ERenderPipelineMode::RayTracing) ? GRayTracingPreviews : GRasterPreviews;
+        const size_t PreviewCount = (ActiveMode == ERenderPipelineMode::RayTracing)
+            ? (sizeof(GRayTracingPreviews) / sizeof(GRayTracingPreviews[0]))
+            : (sizeof(GRasterPreviews) / sizeof(GRasterPreviews[0]));
+
+        const FString FinalOutLabel = LOCTEXT("Details_FinalOutput", "最终输出 (正常渲染)").ToString();
+        const FString PreviewComboLabel = LOCTEXT("Details_OutputPreview", "输出预览").ToString();
+        FString CurrentPreviewLabel = FinalOutLabel;
+        if (InOutInspect.IsActive())
+        {
+            CurrentPreviewLabel = InOutInspect.DisplayLabel.empty() ? InOutInspect.PinName : InOutInspect.DisplayLabel;
+            for (size_t i = 0; i < PreviewCount; ++i)
+            {
+                if (InOutInspect.PinName == PreviewOpts[i].PinName)
+                {
+                    CurrentPreviewLabel = PreviewOpts[i].Label;
+                    break;
+                }
+            }
+        }
+
+        const TArray<FString> PublishedPins = Pipeline.GetPublishedPinNames();
+        ImGui::Spacing();
+        if (ImGui::BeginCombo(PreviewComboLabel.c_str(), CurrentPreviewLabel.c_str()))
+        {
+            const bool bFinalSel = !InOutInspect.IsActive();
+            if (ImGui::Selectable(FinalOutLabel.c_str(), bFinalSel))
+            {
+                InOutInspect.Clear();
+            }
+            if (bFinalSel) ImGui::SetItemDefaultFocus();
+            ImGui::Separator();
+
+            for (size_t i = 0; i < PreviewCount; ++i)
+            {
+                const auto& Opt = PreviewOpts[i];
+                const bool bAvailable = PublishedPins.empty() ||
+                    std::find(PublishedPins.begin(), PublishedPins.end(), Opt.PinName) != PublishedPins.end();
+                const bool bSel = InOutInspect.IsActive() && InOutInspect.PinName == Opt.PinName;
+                const FString ItemLabel = bAvailable ? FString(Opt.Label) : (FString(Opt.Label) + " [未生成]");
+                if (ImGui::Selectable(ItemLabel.c_str(), bSel, bAvailable ? 0 : ImGuiSelectableFlags_Disabled))
+                {
+                    InOutInspect.PinName = Opt.PinName;
+                    InOutInspect.Mode = Opt.Mode;
+                    InOutInspect.DisplayLabel = Opt.Label;
+                }
+                if (bSel) ImGui::SetItemDefaultFocus();
+            }
+            ImGui::EndCombo();
+        }
+        if (InOutInspect.IsActive())
+        {
+            if (ImGui::SmallButton(LOCTEXT("Toolbar_ClearInspect", "恢复最终画面").ToString().c_str()))
+            {
+                InOutInspect.Clear();
+            }
         }
         ImGui::Separator();
 
@@ -646,6 +749,7 @@ void SDetailsPanel::Draw(
     uint64& InOutSelectedNodeId,
     FString& InOutSelectedStageId,
     EInspectorMode& InOutMode,
+    FPinInspectSelection& InOutInspect,
     bool bRequestFocus)
 {
     if (bRequestFocus)
@@ -683,7 +787,7 @@ void SDetailsPanel::Draw(
 
     if (InOutMode == EInspectorMode::RenderStage)
     {
-        DrawRenderStageInspectorBody(World, Pipeline, GPUScene, InOutSelectedStageId);
+        DrawRenderStageInspectorBody(World, Pipeline, GPUScene, InOutSelectedStageId, InOutInspect);
         ImGui::PopItemWidth();
         ImGui::End();
         return;

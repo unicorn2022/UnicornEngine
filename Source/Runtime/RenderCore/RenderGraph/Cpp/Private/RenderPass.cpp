@@ -182,10 +182,10 @@ TArray<FRenderGraphEdge> FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMod
 
     return {
         { "SkeletalSkinning",     "SkinnedBuffers",  "Visibility",           "SkinnedBuffers" },
-        { "Visibility",           "GBufferA",        "DeferredDecal",        "GBufferA" },
-        { "Visibility",           "GBufferB",        "DeferredDecal",        "GBufferB" },
-        { "Visibility",           "HiZPyramid",      "GlobalIllumination",   "HiZPyramid" },
-        { "DeferredDecal",        "GBufferA",        "DeferredLighting",     "GBufferA" },
+        { "Visibility",           "GBuffer_AlbedoMetallic",  "DeferredDecal",        "GBuffer_AlbedoMetallic" },
+        { "Visibility",           "GBuffer_NormalRoughness", "DeferredDecal",        "GBuffer_NormalRoughness" },
+        { "Visibility",           "HiZPyramid",              "GlobalIllumination",   "HiZPyramid" },
+        { "DeferredDecal",        "GBuffer_AlbedoMetallic",  "DeferredLighting",     "GBuffer_AlbedoMetallic" },
         { "Shadow",               "ShadowAtlas",     "DeferredLighting",     "ShadowAtlas" },
         { "Shadow",               "ShadowAtlas",     "GlobalIllumination",   "ShadowAtlas" },
         { "DeferredLighting",     "SceneColorHDR",   "GlobalIllumination",   "DirectHDR" },
@@ -433,6 +433,14 @@ bool FRenderGraphAsset::LoadFromFile(const FString& FilePath)
                     ExtractJsonStringField(EdgeObj, "ToPin", Edge.ToPin);
                 if (bHasAll && !Edge.FromStage.empty() && !Edge.ToStage.empty())
                 {
+                    auto NormalizeLegacyPinName = [](FString& PinName)
+                    {
+                        if (PinName == "GBufferA") PinName = "GBuffer_AlbedoMetallic";
+                        else if (PinName == "GBufferB") PinName = "GBuffer_NormalRoughness";
+                        else if (PinName == "GBufferC") PinName = "GBuffer_EmissiveAO";
+                    };
+                    NormalizeLegacyPinName(Edge.FromPin);
+                    NormalizeLegacyPinName(Edge.ToPin);
                     Edges.push_back(std::move(Edge));
                 }
                 EPos = ObjEnd + 1;

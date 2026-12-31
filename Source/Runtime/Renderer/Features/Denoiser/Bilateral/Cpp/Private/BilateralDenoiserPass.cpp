@@ -36,7 +36,7 @@ FBilateralDenoiserPass::FBilateralDenoiserPass()
     Desc.Inputs = {
         { "RawGIIrradiance", LOCTEXT("Pin_RawGI", "原始 GI 辐照度"),     LOCTEXT("Pin_RawGI_D", "来自全局光照阶段的半分辨率原始信号"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT, 0.5f },
         { "SceneDepth",      LOCTEXT("Pin_Depth", "场景深度 (D32F)"),     LOCTEXT("Pin_Depth_D", "反向 Z 深度"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
-        { "GBufferB",        LOCTEXT("Pin_GBB", "法线/粗糙度 (GBufferB)"), LOCTEXT("Pin_GBB_D", "八面体法线"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM }
+        { "GBuffer_NormalRoughness", LOCTEXT("Pin_GBuffer_NormalRoughness", "法线/粗糙度/清漆 (NormalRoughness)"), LOCTEXT("Pin_GBB_D", "八面体法线"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM }
     };
     Desc.Outputs = {
         { "DenoisedGIIrradiance", LOCTEXT("Pin_DenoisedGI", "降噪后 GI 辐照度"), LOCTEXT("Pin_DenoisedGI_D", "输出给光照合成阶段"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT, 0.5f }

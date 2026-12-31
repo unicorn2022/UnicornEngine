@@ -333,17 +333,22 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         VegetationPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
 
         Ctx.Blackboard.Set<FGBufferTargets>(GBuffer);
-        Ctx.SetOutputTexture("GBufferA", GBuffer.GBufferA);
-        Ctx.SetOutputTexture("GBufferB", GBuffer.GBufferB);
+        Ctx.SetOutputTexture("GBuffer_AlbedoMetallic", GBuffer.GBufferA);
+        Ctx.SetOutputTexture("GBuffer_NormalRoughness", GBuffer.GBufferB);
+        Ctx.SetOutputTexture("GBuffer_EmissiveAO", GBuffer.GBufferC);
         Ctx.SetOutputTexture("SceneDepth", GBuffer.SceneDepth);
         Ctx.SetOutputTexture("MotionVector", GBuffer.MotionVector);
         Ctx.SetOutputTexture("HiZPyramid", HiZHandle);
 
-        Ctx.Blackboard.PublishPin("GBufferA", GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
+        Ctx.Blackboard.PublishPin("GBuffer_AlbedoMetallic", GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
         Ctx.Blackboard.PublishPin("Albedo", GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
-        Ctx.Blackboard.PublishPin("Metallic", GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Albedo));
-        Ctx.Blackboard.PublishPin("GBufferB", GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
-        Ctx.Blackboard.PublishPin("Roughness", GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
+        Ctx.Blackboard.PublishPin("Metallic", GBuffer.GBufferA, static_cast<uint32>(EPinInspectMode::Metallic));
+        Ctx.Blackboard.PublishPin("GBuffer_NormalRoughness", GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
+        Ctx.Blackboard.PublishPin("WorldNormal", GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::WorldNormal));
+        Ctx.Blackboard.PublishPin("Roughness", GBuffer.GBufferB, static_cast<uint32>(EPinInspectMode::Roughness));
+        Ctx.Blackboard.PublishPin("GBuffer_EmissiveAO", GBuffer.GBufferC, static_cast<uint32>(EPinInspectMode::HDRACES));
+        Ctx.Blackboard.PublishPin("Emissive", GBuffer.GBufferC, static_cast<uint32>(EPinInspectMode::HDRACES));
+        Ctx.Blackboard.PublishPin("AmbientOcclusion", GBuffer.GBufferC, static_cast<uint32>(EPinInspectMode::AmbientOcclusion));
         Ctx.Blackboard.PublishPin("SceneDepth", GBuffer.SceneDepth, static_cast<uint32>(EPinInspectMode::SceneDepth));
         Ctx.Blackboard.PublishPin("MotionVector", GBuffer.MotionVector, static_cast<uint32>(EPinInspectMode::MotionVector));
         if (HiZHandle.IsValid())
@@ -361,8 +366,8 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             {
                 DeferredDecalPass.AddToRDG(Ctx.Builder, *GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
             }
-            Ctx.SetOutputTexture("GBufferA", GBuffer->GBufferA);
-            Ctx.SetOutputTexture("GBufferB", GBuffer->GBufferB);
+            Ctx.SetOutputTexture("GBuffer_AlbedoMetallic", GBuffer->GBufferA);
+            Ctx.SetOutputTexture("GBuffer_NormalRoughness", GBuffer->GBufferB);
         }
     });
 

@@ -103,6 +103,7 @@ public:
         uint64& InOutSelectedNodeId,
         FString& InOutSelectedStageId,
         EInspectorMode& InOutMode,
+        FPinInspectSelection& InOutInspect,
         bool bRequestFocus);
 };
 

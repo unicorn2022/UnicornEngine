@@ -272,9 +272,9 @@ struct FSceneView
 
 struct FGBufferTargets
 {
-    FRDGTextureHandle GBufferA;     // R8G8B8A8_UNORM: RGB=BaseColor, A=Metallic
-    FRDGTextureHandle GBufferB;     // R16G16B16A16_UNORM: RG=OctNormal, B=Roughness, A=Specular
-    FRDGTextureHandle GBufferC;     // R16G16B16A16_SFLOAT: RGB=HDR Emissive, A=AO
+    FRDGTextureHandle GBufferA;     // R8G8B8A8_UNORM: RGB=BaseColor, A=Metallic (RDG: GBuffer_AlbedoMetallic)
+    FRDGTextureHandle GBufferB;     // R16G16B16A16_UNORM: RG=OctNormal, B=Roughness, A=ShadingModel/ClearCoat (RDG: GBuffer_NormalRoughness)
+    FRDGTextureHandle GBufferC;     // R16G16B16A16_SFLOAT: RGB=HDR Emissive, A=AO (RDG: GBuffer_EmissiveAO)
     FRDGTextureHandle SceneDepth;   // D32_SFLOAT (Reversed-Z)
     FRDGTextureHandle MotionVector; // R16G16_SFLOAT: Screen-space velocity
 };

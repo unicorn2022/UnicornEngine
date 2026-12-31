@@ -100,7 +100,7 @@ scripts\StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi 
 - **视口漫游**：按住鼠标 **右键 + `W/A/S/D/Q/E`**（`Shift` 加速）
 - **Gizmo 模式**：`W` 移动 / `E` 旋转 / `R` 缩放（非右键漫游状态下）
 - **动画序列**：`K` 在当前时间点为选中节点插入/更新 Transform 关键帧
-- **特效图编辑器**：**右键**阶段节点切换实现/空实现；**`Ctrl + 悬停`** 查看输入/输出/私有资源与 RAM/VRAM 占用；**点击青色圆点**在主视口预览中间纹理
+- **特效图编辑器**：**右键**阶段节点切换实现/空实现；**`Ctrl + 悬停`** 查看输入/输出/私有资源与 RAM/VRAM 占用（中间输出缓冲预览已移至「属性检视器 → 渲染阶段 → 渲染管线模式 → 输出预览」）
 - **游戏模式快捷切换**：`1~4` 切换 2×2 可见性/光照组合，`5~8` 切换 GI 模式，`L` 开关点光源
 
 ## 文档
@@ -117,7 +117,7 @@ scripts\StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi 
 - ✅ **Milestone 5**：半分辨率 `SSGI + SVGF`、`DDGI Probe Volume`（含 GTX 1650 等无硬光追设备降级）、`HybridGI` 混合与 `LightingComposite` 合成；修复三线程 CPU-GPU 缓冲竞态与跨帧瞬态池重叠闪烁
 - ✅ **编辑器场景图与动画序列**：层级场景大纲、每节点 `FTransformComponent` 与 3D Gizmo、上下文属性检视器、任意光源独立阴影开关、可视化 `SSequencerPanel` 关键帧时间轴（默认点光源全烘焙为无缝循环轨道）
 - ✅ **Milestone 6-1**：`FSkyAndCloudPass`（Rayleigh/Mie 物理大气散射 + 24 步 FBM 体积云光线步进 + 空气透视雾）与 `FParticleAndBillboardPass`（多发射器 Compute 驱动持久化 GPU 粒子 + 独立程序化公告牌节点，支持光晕/光环信标/星芒样式与软粒子淡出）
-- ✅ **Milestone 6-2**：`FDeferredDecalPass`（OBB 屏幕空间投影延迟贴花，支持纹章圆环/焦痕/科技网格/潮湿水渍覆盖 `GBufferA/B`）与 `FTranslucencyPass`（从远到近排序前向 Alpha 混合半透明 PBR，支持 IOR 菲涅尔反射与水晶球/玻璃幕板/能量块），均已接入独立场景图节点、3D Gizmo 与关键帧动画
+- ✅ **Milestone 6-2**：`FDeferredDecalPass`（OBB 屏幕空间投影延迟贴花，支持纹章圆环/焦痕/科技网格/潮湿水渍覆盖 `GBuffer_AlbedoMetallic / GBuffer_NormalRoughness`）与 `FTranslucencyPass`（从远到近排序前向 Alpha 混合半透明 PBR，支持 IOR 菲涅尔反射与水晶球/玻璃幕板/能量块），均已接入独立场景图节点、3D Gizmo 与关键帧动画
 - ✅ **Milestone 6-3**：`FSkeletalSkinningPass`（GPU Compute 4-Bone 线性混合蒙皮，支持待机呼吸/行走摆臂/挥手致意动画）、`FVegetationPass`（双面风场摆动蕨类植被簇与根尖渐变着色）及 `FToneMappingPass` 升级（1/4 分辨率可分离 9-tap HDR Bloom + ACES），至此 **`Default.ugraph` 全部 11/11 固定渲染阶段默认激活**
 - ✅ **场景序列化与仓库解耦**：支持 `.uscene` 场景保存/加载（全部节点、层级、相机、动画序列）、Windows 原生打开/导入/保存对话框、场景私有 `Cache/Assets/`（及预留 `Cache/Shaders/`），并将 Sponza 剥离主库历史、迁入独立 Submodule [UnicornEngineScene](https://github.com/unicorn2022/UnicornEngineScene.git)（`sponza` 分支 + `main` 全量汇总分支）
 - ✅ **Milestone 7**：基于 `FTaskGraph` 的多线程异步场景/模型导入（并行解析、LOD/Meshlet 构建、纹理解码）与可视化进度条、安全取消机制

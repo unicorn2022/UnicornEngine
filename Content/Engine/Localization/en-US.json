@@ -118,5 +118,10 @@
   "RG_ViewLiveDAG": "Live RDG DAG",
   "RG_NoDAGSnapshot": "No compiled RDG DAG snapshot available yet.",
   "RG_CulledBadge": "Culled",
-  "Panel_AnimStateMachine": "Anim State Machine"
+  "Panel_AnimStateMachine": "Anim State Machine",
+  "Pin_GBuffer_AlbedoMetallic": "BaseColor/Metallic (AlbedoMetallic)",
+  "Pin_GBuffer_NormalRoughness": "Normal/Roughness/ClearCoat (NormalRoughness)",
+  "Pin_GBuffer_EmissiveAO": "Emissive/AO (EmissiveAO)",
+  "Details_OutputPreview": "Output Preview",
+  "Details_FinalOutput": "Final Output (Normal)"
 }
