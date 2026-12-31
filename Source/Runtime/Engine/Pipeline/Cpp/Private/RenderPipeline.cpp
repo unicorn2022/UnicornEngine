@@ -89,12 +89,16 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
     }
     else if (!GraphAsset.HasStage("TemporalAA"))
     {
-        GraphAsset.EnsureStageEntry("TemporalAA", "TAAPass", 2560.0f, 210.0f);
+        GraphAsset.EnsureStageEntry("TemporalAA", DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", 2560.0f, 210.0f);
         float PX = 0.0f, PY = 0.0f;
         if (GraphAsset.GetStagePos("PostProcess", PX, PY) && PX < 2800.0f)
         {
             GraphAsset.SetStagePos("PostProcess", 2840.0f, PY);
         }
+    }
+    if (GraphAsset.GetStageImpl("TemporalAA") == "DLSSPass" && !DLSSPass.IsHardwareActive())
+    {
+        GraphAsset.SetStageImpl("TemporalAA", "TAAPass");
     }
 
     GraphAsset.EnsureStageEntry("RayTracingCore", "ReSTIRPTPass", 320.0f, 200.0f);
@@ -235,7 +239,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" });
     AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Shared,        "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
-    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域抗锯齿阶段"),       true,  EPipelineDomain::Rasterization, "TAAPass",                      { "TAAPass", "DLSSPass" });
+    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域抗锯齿阶段"),       true,  EPipelineDomain::Rasterization, DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", { "DLSSPass", "TAAPass" });
     AddStage("PostProcess",            LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  EPipelineDomain::Shared,        "ToneMappingPass",              { "ToneMappingPass" });
 }
 
@@ -800,7 +804,7 @@ void FRenderPipeline::ResetDefaultGraph()
         { "SkyAndCloud",            { "SkyAndCloudPass",               1720.0f, 210.0f } },
         { "Translucency",           { "TranslucencyPass",              2000.0f, 210.0f } },
         { "ParticleAndBillboard",   { "ParticleAndBillboardPass",      2280.0f, 210.0f } },
-        { "TemporalAA",             { "TAAPass",                       2560.0f, 210.0f } },
+        { "TemporalAA",             { DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", 2560.0f, 210.0f } },
         { "RayTracingCore",         { "ReSTIRPTPass",                   320.0f, 200.0f } },
         { "RayTracingAccumulation", { "ProgressiveAccumulationPass",    600.0f, 200.0f } },
         { "RayTracingDenoiser",     { "RayTracingSVGFDenoiserPass",     880.0f, 200.0f } },

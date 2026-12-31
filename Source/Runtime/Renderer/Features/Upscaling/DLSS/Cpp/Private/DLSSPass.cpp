@@ -65,7 +65,7 @@ FRDGTextureHandle FDLSSPass::AddToRDG(
 
     FRDGTextureHandle OutTex = Builder.CreateTexture("DLSS_OutputHDR",
         { OutW, OutH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
-          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+          ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled | ETextureUsageFlags::TransferDst });
 
     auto& DlssCtx = FNvidiaDLSSContext::Get();
     const EDLSSQualityMode Quality = DlssCtx.GetQualityMode();
@@ -82,7 +82,7 @@ FRDGTextureHandle FDLSSPass::AddToRDG(
         { { ColorHDR, ERHIAccess::SRVCompute },
           { GBuffer.SceneDepth, ERHIAccess::SRVCompute },
           { GBuffer.MotionVector, ERHIAccess::SRVCompute } },
-        { { OutTex, ERHIAccess::UAVCompute } },
+        { { OutTex, ERHIAccess::UAVCompute | ERHIAccess::CopyDst } },
         [ColorHDR, GBuffer, OutTex, RenW, RenH, OutW, OutH, JitterPx, MVScale, Sharpness, bReset, Quality](FRDGPassExecuteContext& Ctx)
     {
         FDLSSSuperResEvalDesc Eval{};

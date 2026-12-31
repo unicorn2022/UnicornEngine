@@ -14,7 +14,7 @@
     "SkyAndCloud":          { "Impl": "SkyAndCloudPass",               "Pos": [1720, 210] },
     "Translucency":         { "Impl": "TranslucencyPass",              "Pos": [2000, 210] },
     "ParticleAndBillboard": { "Impl": "ParticleAndBillboardPass",      "Pos": [2280, 210] },
-    "TemporalAA":           { "Impl": "TAAPass",                       "Pos": [2560, 210] },
+    "TemporalAA":           { "Impl": "DLSSPass",                      "Pos": [2560, 210] },
     "PostProcess":          { "Impl": "ToneMappingPass",               "Pos": [2840, 210] }
   },
   "Edges": [

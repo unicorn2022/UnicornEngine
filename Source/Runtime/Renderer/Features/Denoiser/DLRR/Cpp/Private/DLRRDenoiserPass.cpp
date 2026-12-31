@@ -111,7 +111,7 @@ FRDGTextureHandle FDLRRDenoiserPass::AddUnifiedToRDG(
     FRDGTextureHandle NormRough   = Builder.CreateTexture("DLRR_NormalRoughness", { RenW, RenH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
     FRDGTextureHandle LinearDepth = Builder.CreateTexture("DLRR_LinearDepth",     { RenW, RenH, 1, 1, EPixelFormat::R32_SFLOAT, Flags });
     FRDGTextureHandle SpecHitDist = Builder.CreateTexture("DLRR_SpecHitDist",     { RenW, RenH, 1, 1, EPixelFormat::R32_SFLOAT, Flags });
-    FRDGTextureHandle OutTex      = Builder.CreateTexture("DLRR_UnifiedOutputHDR",{ OutW, OutH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
+    FRDGTextureHandle OutTex      = Builder.CreateTexture("DLRR_UnifiedOutputHDR",{ OutW, OutH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags | ETextureUsageFlags::TransferDst });
 
     Builder.AddPass("DLRR_GuidePack",
         { { GBuffer.GBufferA, ERHIAccess::SRVCompute },
@@ -165,7 +165,7 @@ FRDGTextureHandle FDLRRDenoiserPass::AddUnifiedToRDG(
           { LinearDepth, ERHIAccess::SRVCompute },
           { SpecHitDist, ERHIAccess::SRVCompute },
           { GBuffer.MotionVector, ERHIAccess::SRVCompute } },
-        { { OutTex, ERHIAccess::UAVCompute } },
+        { { OutTex, ERHIAccess::UAVCompute | ERHIAccess::CopyDst } },
         [CombinedSceneHDR, DiffAlbedo, SpecAlbedo, NormRough, LinearDepth, SpecHitDist, GBuffer, OutTex, RenW, RenH, OutW, OutH, JitterPx, MVScale, DeltaMs, bReset, Quality, RenderView](FRDGPassExecuteContext& Ctx)
     {
         FDLSSRayReconEvalDesc Eval{};
@@ -219,7 +219,7 @@ FRDGTextureHandle FDLRRDenoiserPass::AddToRDG(
     FRDGTextureHandle LinearDepth = Builder.CreateTexture("DLRR_LinearDepth",     { W, H, 1, 1, EPixelFormat::R32_SFLOAT, Flags });
     FRDGTextureHandle SpecHitDist = Builder.CreateTexture("DLRR_SpecHitDist",     { W, H, 1, 1, EPixelFormat::R32_SFLOAT, Flags });
     FRDGTextureHandle FullNoisyGI = Builder.CreateTexture("DLRR_FullNoisyGI",     { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
-    FRDGTextureHandle OutTex      = Builder.CreateTexture("DLRR_OutputHDR",       { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
+    FRDGTextureHandle OutTex      = Builder.CreateTexture("DLRR_OutputHDR",       { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags | ETextureUsageFlags::TransferDst });
 
     Builder.AddPass("DLRR_GuidePack",
         { { GBuffer.GBufferA, ERHIAccess::SRVCompute },
@@ -273,7 +273,7 @@ FRDGTextureHandle FDLRRDenoiserPass::AddToRDG(
           { LinearDepth, ERHIAccess::SRVCompute },
           { SpecHitDist, ERHIAccess::SRVCompute },
           { GBuffer.MotionVector, ERHIAccess::SRVCompute } },
-        { { OutTex, ERHIAccess::UAVCompute } },
+        { { OutTex, ERHIAccess::UAVCompute | ERHIAccess::CopyDst } },
         [FullNoisyGI, DiffAlbedo, SpecAlbedo, NormRough, LinearDepth, SpecHitDist, GBuffer, OutTex, W, H, JitterPx, MVScale, DeltaMs, bReset, View](FRDGPassExecuteContext& Ctx)
     {
         FDLSSRayReconEvalDesc Eval{};
@@ -367,7 +367,7 @@ FRDGTextureHandle FRayTracingDLRRDenoiserPass::AddToRDG(
     FRDGTextureHandle NormRough   = Builder.CreateTexture("RT_DLRR_NormalRoughness", { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
     FRDGTextureHandle LinearDepth = Builder.CreateTexture("RT_DLRR_LinearDepth",     { W, H, 1, 1, EPixelFormat::R32_SFLOAT, Flags });
     FRDGTextureHandle SpecHitDist = Builder.CreateTexture("RT_DLRR_SpecHitDist",     { W, H, 1, 1, EPixelFormat::R32_SFLOAT, Flags });
-    FRDGTextureHandle OutTex      = Builder.CreateTexture("DenoisedHDR",             { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
+    FRDGTextureHandle OutTex      = Builder.CreateTexture("DenoisedHDR",             { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags | ETextureUsageFlags::TransferDst });
 
     Builder.AddPass("RT_DLRR_GuidePack",
         { { Guides.AlbedoRoughness, ERHIAccess::SRVCompute },
@@ -416,7 +416,7 @@ FRDGTextureHandle FRayTracingDLRRDenoiserPass::AddToRDG(
           { LinearDepth, ERHIAccess::SRVCompute },
           { SpecHitDist, ERHIAccess::SRVCompute },
           { Guides.MotionVector, ERHIAccess::SRVCompute } },
-        { { OutTex, ERHIAccess::UAVCompute } },
+        { { OutTex, ERHIAccess::UAVCompute | ERHIAccess::CopyDst } },
         [InputHDR, DiffAlbedo, SpecAlbedo, NormRough, LinearDepth, SpecHitDist, Guides, OutTex, W, H, MVScale, DeltaMs, bReset, View](FRDGPassExecuteContext& Ctx)
     {
         FDLSSRayReconEvalDesc Eval{};

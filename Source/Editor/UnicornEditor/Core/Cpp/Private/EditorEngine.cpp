@@ -694,9 +694,11 @@ void UEditorEngine::EnterPIE()
     else if (Den == "ReLAXDenoiserPass") CmdArgs += " --denoiser relax";
     else if (Den == "BilateralDenoiserPass") CmdArgs += " --denoiser bilateral";
     else if (Den == "SVGFDenoiserPass") CmdArgs += " --denoiser svgf";
+    else if (Den == "DLRRDenoiserPass") CmdArgs += " --denoiser dlrr";
 
     const FString TAA = GA.GetStageImpl("TemporalAA");
     if (TAA == "NullRenderPass") CmdArgs += " --taa off";
+    else if (TAA == "DLSSPass") CmdArgs += " --taa dlss";
     else if (TAA == "TAAPass") CmdArgs += " --taa on";
 
     std::wstring CmdWide = Utf8ToWide(CmdArgs);
