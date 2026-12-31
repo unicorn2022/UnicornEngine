@@ -59,7 +59,7 @@
           <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>SceneDepth</code>、<code>PrevCompositeHDR</code>、<code>SkyIBL_OctPrefiltered</code>、<code>BindlessTLAS</code></li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SpecularReflection</code>（全/半分辨率间接镜面反射颜色）</li></ul></div>
         </div>
-        <p>在支持硬件光追时使用 <code>VK_KHR_ray_query</code>（含 Alpha-Masked 裁切）追踪真实场景反射，无硬光追时回退至 3D 透视屏幕空间反射，未命中回退至预滤波天空 IBL。</p>
+        <p><b>全分辨率（<code>W × H</code>）运行</b>，<code>Roughness &gt;= 0.65</code> 早退直取预滤波天空 IBL（<code>128×128, 5 Mip</code>）；<code>&lt;0.06</code> 为精确镜面，否则发射 1-SPP 有界 GGX VNDF（<code>Xi.x *= 0.75</code>）。硬件 RayQuery 命中优先验证并复用 <code>PrevHDR</code>（<b>0 额外射线</b>），离屏则仅算自发光 + 1 条太阳阴影射线 + 天空环境（无点光/NEE）。无硬光追回退至 48 步幂次 3D SSR + 4 次二分细化。</p>
         <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SpecularReflection.usf</span></div>
       </div>
 
@@ -69,7 +69,7 @@
           <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SpecularReflection</code>、<code>MotionVector</code>、<code>SceneDepth</code>、<code>GBufferB</code></li><li>上一帧 <code>SpecRefl_History[prev]</code>、<code>SpecRefl_DepthNormHist[prev]</code></li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li>当帧 <code>SpecRefl_History[curr]</code>（RGBA16F）与 <code>SpecRefl_DepthNormHist[curr]</code>（RGBA32F）</li></ul></div>
         </div>
-        <p>在可逆 Karis 色调映射空间基于深度/法线门控 3×3 邻域矩执行方差裁剪与时域融合，稳定 1-SPP 随机 GGX VNDF 镜面反射且不模糊锐利霓虹高光；启用统一 NGX DLRR 时自动跳过避免二次时域混合。</p>
+        <p>在可逆 Karis 色调映射空间基于深度/法线门控 3×3 邻域矩（<code>RelD &lt; 0.045 &amp;&amp; dot &gt; 0.86</code>）与 2×2 双线性重投影（<code>RelD &lt; 0.04 &amp;&amp; dot &gt; 0.88</code>）执行方差裁剪：运动自适应 <code>KSigma = lerp(3.0, 1.35, m)</code>、<code>MaxHistLen = lerp(20, 5, m)</code>、<code>MinAlpha = lerp(0.05, 0.22, m)</code>。启用统一 NGX DLRR 时自动跳过。</p>
         <span class="pseudo-label">核心伪代码</span>
         <pre class="pseudo">curr_k = tonemap_karis(SpecularReflection[px])
 m1, m2 = depth_normal_gated_3x3_moments(px)   // 仅接纳深度/法线相似邻域
@@ -86,7 +86,7 @@ OutRefl[px] = inv_tonemap_karis(out_k)</pre>
           <div class="pass-io-box"><strong>Reads</strong><ul><li><code>DirectHDR</code>、G-Buffer、<code>SceneDepth</code>、<code>SSGIIrradiance</code>、<code>DDGIIrradiance</code>、<code>SpecularReflection</code>、<code>IBL_BRDFLUT</code></li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li><code>CompositeHDR_Curr</code>（RGBA16F，提取为下一帧 <code>PrevCompositeHDR</code>）</li></ul></div>
         </div>
-        <p>使用通用整数步长深度+法线联合双边上采样（<code>SampleHalfResBilateral</code>，自动适配 1/2、1/3、1/4 任意 GI 追踪分辨率并带 3×3 同表面轮廓兜底）后按能量守恒合成。</p>
+        <p>使用通用整数步长两级深度+法线联合双边上采样（<code>SampleHalfResBilateral</code>：2×2 失败时回退 3×3 同表面轮廓，支持 1/2、1/3、1/4 任意步长）。对于 <code>Roughness &gt;= 0.10</code> 的表面额外执行内联 <b>8-tap 旋转泊松双边模糊</b>后乘以 Split-Sum BRDF LUT 合成。</p>
         <span class="pseudo-label">核心合成公式（伪代码）</span>
         <pre class="pseudo">env_brdf = sample(IBL_BRDFLUT, NdotV, roughness)
 spec_indirect = SpecularReflection * (F0 * env_brdf.x + env_brdf.y)
@@ -100,8 +100,11 @@ CompositeHDR = DirectHDR + diffuse_indirect + spec_indirect</pre>
       </div>
     </section>
 
-    <section class="card" id="files">
-      <h2>3. 对应源码文件</h2>
+    <section class="card prose" id="files">
+      <h2>3. 当前可优化点与对应源码文件</h2>
+      <div class="callout tip">
+        <b>高光反射链路优化空间：</b>① 当前 <code>SpecularReflection</code> + <code>SpecReflTemporal</code> + <code>LightingComposite</code> 内联 8-tap 泊松模糊<b>全部在全分辨率运行</b>，且混合粗糙度 tile 存在早退稀疏 lane，可探索对 <code>Roughness &gt; 0.25</code> 降半分辨率追踪；② <code>LightingComposite.usf</code> 同一像素内重复加载 <code>FLightingCompositeUniformGPU</code> 与计算两次 <code>ReconstructWorldPos</code>，可直接复用局部变量。
+      </div>
       <div class="file-list">
         <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Cpp/Public/LightingCompositePass.h</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Cpp/Private/LightingCompositePass.cpp</span>

@@ -36,19 +36,12 @@
       <h2>2. <code>CascadedShadowPass</code> 逐 Pass 详解</h2>
 
       <div class="pass-card compute">
-        <div class="pass-header"><h3>Shadow_ParallelCull</h3><span class="pass-badge compute">Compute · 多视图并行</span></div>
+        <div class="pass-header"><h3>Shadow_ParallelCull</h3><span class="pass-badge compute">Compute [64,1,1] · 双模式</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>FGPUScene</code> 实例/Meshlet 缓冲</li><li><code>ShadowCull_Views[slot]</code>（全部激活 CSM + 点光面）</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VisibleListOrArgs</code>（不透明）与 <code>MaskedListOrArgs</code>（镂空）</li><li><code>MeshTaskArgs</code> / 计数器 &amp; 异步回读缓冲</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>FGPUScene</code> 实例/Meshlet 缓冲</li><li><code>FShadowCullViewGPU</code>（<b>192 B/视图</b>，含 6 个预归一化 Reverse-Z 平面与可选点光球裁剪半径）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VisibleListOrArgs</code>（不透明）与 <code>MaskedListOrArgs</code>（镂空/双面）</li><li><code>MeshTaskArgs</code> / 计数器 &amp; 异步回读缓冲（最多 4 CSM + 48 点光面 = 52 视图）</li></ul></div>
         </div>
-        <p>一次 Dispatch 并行完成全部激活阴影视图（4 级 CSM + 最多 48 个点光面）的包围球视锥剔除，并将不透明与 Alpha-Masked Meshlet 自动分流至独立间接参数队列。</p>
-        <span class="pseudo-label">核心伪代码</span>
-        <pre class="pseudo">for view in active_shadow_views:
-    if sphere_outside_frustum(meshlet.bounds, view.vp): continue
-    if mat.bAlphaMasked:
-        append_masked(view, meshlet_inst)
-    else:
-        append_opaque(view, meshlet_inst)</pre>
+        <p>支持 <code>SharedSequential</code>（单上下文复用）与 <code>PerPassParallel</code>（单次 2D <code>Dispatch(ceil(N/64), NumCullViews, 1)</code>）。按 <code>WorldBoundsSphere.w &lt; 0</code>、<code>bNoCastShadow</code>（<code>MaterialBase</code> bit31）、点光半径与 6 个预归一化平面剔除后，直接按 <code>ML.VertexCount &amp; (3&lt;&lt;16)</code> 分流至 Opaque（纯深度）与 Masked/Double-Sided 两队列（<b>当前无背面法线锥剔除</b>）。</p>
         <div class="file-list">
           <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Private/CascadedShadowPass.cpp</span>
           <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ShadowCull.usf</span>
@@ -87,8 +80,14 @@
     </section>
 
     <section class="card prose" id="sampling">
-      <h2>3. 统一软阴影采样（<code>Shadows.ush</code>）</h2>
+      <h2>3. 统一软阴影采样（<code>Shadows.ush</code>）与可优化点</h2>
       <p>延迟光照、半透明与 DDGI/ReSTIR GI 统一调用 <code>Shadows.ush</code>：依据级联世界纹素尺寸执行自适应法线/坡度偏移防止 Shadow Acne 与 Peter-Panning，并使用 <b>8-Tap Vogel Disk + Interleaved Gradient Noise (IGN)</b> 旋转 PCF 生成自然软阴影边缘。</p>
+      <div class="callout warn">
+        <b>GPU-Driven 阴影当前可优化点 / 问题：</b>
+        ① <code>ShadowDepthGPUDriven.usf::MainMS [64,1,1]</code> 当前<b>无任何逐三角剔除</b>（且 <code>ShadowCullCS</code> 无背面法线锥剔除）；
+        ② <code>ShadowBuildTaskArgsCS [1,1,1]</code> 未做 2D 网格折叠（可见簇超 <code>2,097,120</code> 会触发 Vulkan <code>GroupCountX &gt; 65535</code> 限制）；
+        ③ <code>MaskedListOrArgsBuffer / MaskedCountBuffer / MaskedMeshTaskArgsBuffer</code> 未注册至 RDG 依赖追踪（靠手动屏障），且回读统计仅读取了 <code>VisibleCountBuffer</code>（漏计 Masked 簇数）。
+      </div>
     </section>
 
     <section class="card" id="files">

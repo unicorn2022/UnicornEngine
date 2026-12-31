@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>05 Visibility 可见性阶段 · UnicornEngine</title>
+  <title>05 Visibility 可见性阶段（GPU-Driven 深度剖析）· UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,30 +10,119 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>05 · Visibility 可见性阶段（GPU-Driven / Forward）</h1>
-      <p>默认采用 <b><code>GPUDrivenVisibilityPass</code></b>（Two-Phase Hi-Z 遮挡剔除 + <code>VK_EXT_mesh_shader</code> 主路径 / Compute 三角形紧缩回退 + 紧凑 <code>R32_UINT</code> VisibilityBuffer SRV 恢复 DCC + 解析重心差分 Resolve），并保留可热切换的传统 <code>ForwardVisibilityPass</code>。</p>
-      <div class="badges"><span class="badge blue">Two-Phase Hi-Z</span><span class="badge">Mesh Shader / Compact 回退</span><span class="badge">解析 Bdx/Bdy</span><span class="badge warn">背面 + 法线锥剔除</span></div>
+      <h1>05 · Visibility 可见性阶段（GPU-Driven 深度剖析与优化清单）</h1>
+      <p>默认采用 <b><code>GPUDrivenVisibilityPass</code></b>：Two-Phase Hi-Z 遮挡剔除 + <b><code>VK_EXT_mesh_shader</code> 主路径</b> / <b>Compute 三角形紧缩回退</b> + 紧凑 <code>R32_UINT</code> VisibilityBuffer（SRV 恢复 DCC）+ 解析重心差分 Resolve。本章完整列出精确数据结构字节布局、线程组/Dispatch/Barrier 序列、Shader 算法细节，以及可直接落地的 <b>P0/P1/P2 性能瓶颈与潜在 Bug 清单</b>。</p>
+      <div class="badges"><span class="badge blue">Two-Phase Hi-Z</span><span class="badge">Mesh Shader / Compact 回退</span><span class="badge">Mara&amp;McGuire 球面投影</span><span class="badge warn">含 P0/P1/P2 瓶颈清单</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#principle">1. 流程原理与 Two-Phase Hi-Z</a>
-      <a href="#gpudriven">2. GPUDrivenVisibilityPass 逐 Pass 详解</a>
-      <a href="#forward">3. ForwardVisibilityPass</a>
-      <a href="#gbuffer">4. 统一 G-Buffer 布局</a>
-      <a href="#files">5. 对应源码文件</a>
+      <a href="#structs">1. 核心数据结构与显存布局</a>
+      <a href="#sequence">2. 双路径逐 Pass 精确执行链</a>
+      <a href="#algos">3. 核心 Shader 算法细节</a>
+      <a href="#forward">4. ForwardVisibilityPass 对照</a>
+      <a href="#hotspots">5. 瓶颈、潜在 Bug 与优化路线</a>
+      <a href="#files">6. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="principle">
-      <h2>1. 流程原理：为什么用 Visibility Buffer + Two-Phase Hi-Z？</h2>
-      <p>高密度建筑场景（如 <code>Bistro</code>）单像素往往存在 5~10 层几何重叠。Visibility Buffer 光栅化阶段仅写出 4 字节/像素的 <code>R32_UINT</code>（打包 <code>MeshletInstID</code> 与 <code>LocalPrimID</code>），将昂贵的材质贴图采样与切线空间法线扰动推迟到全屏 Resolve 阶段，<b>彻底消除 Overdraw 着色浪费</b>。</p>
+    <section class="card prose" id="structs">
+      <h2>1. 核心数据结构、位布局与缓冲尺寸</h2>
+      <p>全部 GPU 结构体遵循 <code>-fvk-use-scalar-layout</code>（定义于 <code>SharedGpuTypes.h</code>，<code>GMaxFramesInFlight = 2</code>，<code>GMaxPushConstantSize = 128 B</code>）。</p>
+      <table>
+        <thead><tr><th>结构体</th><th>字节</th><th>精确字段与位打包</th></tr></thead>
+        <tbody>
+          <tr><td><code>FGPUMeshlet</code></td><td><b>64 B</b></td><td><code>BoundsCenter[3]</code>(12B)、<code>BoundsRadius</code>(4B)、<code>ConeApex[3]</code>(12B)、<code>ConeCutoff</code>(4B，双面/镂空强制 <code>1.0</code>)、<code>ConeAxis[3]</code>(12B)、<code>FirstDrawIndex</code>(4B)、<code>VertexCount</code>(4B：<b>bits 0..15</b> 唯一顶点数 ≤64、<b>bit 16</b> <code>bAlphaMasked</code>、<b>bit 17</b> <code>bDoubleSided</code>)、<code>TriangleCount</code>(4B ≤124)、<code>MaterialIndex</code>(4B)、<code>FirstUniqueVertex</code>(4B)</td></tr>
+          <tr><td><code>FGPUSceneInstance</code></td><td><b>160 B</b></td><td><code>WorldMatrix[16]</code>(64B 列主序)、<code>PrevWorldMatrix[16]</code>(64B)、<code>WorldBoundsSphere[4]</code>(16B，<code>w &lt; 0</code> 表示隐藏)、<code>BaseVertex</code>(4B)、<code>MeshletOffset</code>(4B)、<code>MeshletCount</code>(4B)、<code>MaterialBase</code>(4B：<b>bit 31</b> <code>bNoCastShadow</code>)</td></tr>
+          <tr><td><code>FGPUMeshletInstance</code></td><td><b>8 B</b></td><td><code>InstanceID</code>(4B)、<code>GlobalMeshletID</code>(4B)</td></tr>
+          <tr><td><code>FGPUMaterialData</code></td><td><b>64 B</b></td><td><code>BaseColor[3]</code>(12B)、<code>Flags</code>(4B：bit0 <code>bAlphaMasked</code>、bit1 <code>bDoubleSided</code>、bits16..31 <code>AlphaCutoff*65535</code>)、<code>Metallic/Roughness/ShadingModelId</code>(12B)、<code>PackTexIndices</code>(4B：low16 Albedo / high16 MR)、<code>EmissiveColor[3]</code>(12B)、<code>EmissiveTexIdx</code>(4B：low16 Emissive / high16 Normal)、<code>ClearCoat / ClearCoatRoughness / NormalScale / SubsurfaceColorRGB</code>(16B)</td></tr>
+          <tr><td><code>FStaticMeshVertexGPU</code></td><td><b>48 B</b></td><td><code>Position</code>(12B)、<code>Normal</code>(12B)、<code>Tangent</code>(16B，<code>w</code>=手性符号)、<code>UV</code>(8B)</td></tr>
+          <tr><td><code>FInstanceMaterialOverrideGPU</code></td><td><b>48 B</b></td><td><code>HitFlashColorAndStrength</code>(16B)、<code>RimColorAndStrength</code>(16B)、<code>EffectParams</code>(16B：<code>x=Dissolve, y=OcclusionFade, z=FogBias</code>)</td></tr>
+          <tr><td><code>FCameraMatricesGPU</code></td><td><b>496 B</b></td><td><code>ViewProj</code>(jittered)、<code>PrevViewProj</code>、<code>CameraPos</code>、<code>ViewProjUnjit</code>、<code>PrevViewProjUnjit</code>、<code>InvViewProjUnjit</code>、<code>CurrView</code>、<code>PrevView</code>、<code>Curr/Prev ProjP00/P11/NearZ</code></td></tr>
+          <tr><td><code>VisibilityBuffer</code></td><td><b>4 B/px</b></td><td><code>R32_UINT</code>：<code>0</code>=天空；非零时 <b>bits 0..6</b> = <code>LocalPrimID (0..123)</code>，<b>bits 7..31</b> = <code>MeshletInstID + 1</code>（上限 3,355 万簇实例）</td></tr>
+          <tr><td><code>GBufferA/B/C + MV + Depth</code></td><td><b>28 B/px</b></td><td><code>GBufferA</code>(<code>RGBA8</code>: Albedo+Metallic)、<code>GBufferB</code>(<code>RGBA16_UNORM</code>: OctN+Rough+<b>16b PackedCoat</b>[2b ShadingModel+6b Coat+6b CoatR])、<code>GBufferC</code>(<code>RGBA16F</code>: Emissive+1.0)、<code>MV</code>(<code>RG16F</code>)、<code>SceneDepth</code>(<code>D32F</code> Reversed-Z)</td></tr>
+        </tbody>
+      </table>
+
+      <h3>剔除、紧缩与回读缓冲分配（<code>NewCap = max(64, max(N, Cap*2))</code>，<code>NumBlocks = ceil(NewCap/256)</code>）</h3>
+      <table>
+        <thead><tr><th>缓冲名</th><th>尺寸 / 容量</th><th>用途与备注</th></tr></thead>
+        <tbody>
+          <tr><td><code>DrawArgsBuffer</code>（VisibleList）</td><td><code>NewCap × 4 B</code></td><td>升序紧缩后的 <code>uint32 MeshletInstID</code> 列表</td></tr>
+          <tr><td><code>DrawCountBuffer</code></td><td><code>16 B</code></td><td><code>[0] = VisibleCount</code></td></tr>
+          <tr><td><code>CullFlagsBuffer / CullLocalPrefixBuffer</code></td><td>各 <code>NewCap × 4 B</code></td><td><code>Flags ∈ {0=剔除, 1=可见, 2=Hi-Z遮挡}</code> 与块内前缀和</td></tr>
+          <tr><td><code>CullBlockSumsBuffer</code></td><td><code>NumBlocks × 4 B</code></td><td>块总和 → 全局独占偏移</td></tr>
+          <tr><td><code>MeshTaskArgsBuffer</code></td><td><code>12 B</code></td><td>Mesh Shader 路径 <code>FGPUDrawMeshTasksIndirectCommand</code></td></tr>
+          <tr><td><code>CompactedIndexBuffer / MetaBuffer</code></td><td>上限 <b>24 MB + 16 MB</b></td><td>Compute 回退路径紧缩三角（<code>max 2,000,000</code> 三角：<code>12B idx + 8B meta</code>）</td></tr>
+          <tr><td><code>CompactDispatchArgs / DrawArgs</code></td><td><code>12 B / 16 B</code></td><td>回退路径 <code>DispatchIndirect</code> 与 <code>DrawIndirect</code> 参数</td></tr>
+          <tr><td><code>CameraMatrixBuffers[2] / CullReadbackBuffers[2]</code></td><td><code>496 B / 16 B</code> ×2</td><td>双帧隔离相机矩阵与零阻塞 2 帧延迟统计回读</td></tr>
+          <tr><td><code>HiZTextures[2]</code></td><td>半分辨率 <code>R32F</code></td><td>乒乓金字塔，<code>HiZMipCount = min(12, 1 + floor(log2(max(W/2, H/2))))</code></td></tr>
+          <tr><td><code>OccludedListBuffer / CountBuffer</code></td><td><code>NewCap×4 B / 16 B</code></td><td>⚠️ <b>死分配</b>：<code>EnsureCullBuffers</code> 中分配但从未绑定（槽位被 Flags/Prefix 复用）</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section class="card prose" id="sequence">
+      <h2>2. 双路径逐 Pass 精确执行链（<code>N = TotalMeshletInstances, G = ceil(N/256)</code>）</h2>
+      <p>运行时选择条件：<code>bMeshNow = bMeshShader &amp;&amp; !GForceDisableMeshShader &amp;&amp; PSOs/Buffers 就绪</code>（注意 <code>VisRasterPSO / VisibilityRaster.usf</code> 虽被编译但已不再使用）。</p>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>GPUDriven_Phase1_Cull &amp; GPUDriven_Phase1_Readback</h3><span class="pass-badge compute">4× Compute + 3× Barrier</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>InstanceBuffer</code>、<code>PrevHiZTex</code>（⚠️ 未登记为 RDG read）、<code>CameraMatrixBuffer</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>DrawArgsBuffer</code>、<code>DrawCountBuffer</code>、<code>CullFlags / Prefix / BlockSums</code></li><li><code>CullReadbackBuffers[slot]</code>（<code>CopyBuffer</code> 4B）</li></ul></div>
+        </div>
+        <p>先读取上一帧已完成槽位的统计结果并 <code>UpdateBuffer</code> 相机矩阵，再依次执行 4 次 Dispatch（中间插入 <code>UAVCompute → UAVCompute</code> 屏障）：① <code>Phase1CullCS [256,1,1] Dispatch(G,1,1)</code> 写 <code>{0,1,2}</code>；② <code>CullBlockScanCS [256,1,1] Dispatch(G,1,1)</code> 共享内存 Hillis-Steele 块内扫描（<b>16 次屏障/块</b>）；③ <code>CullGlobalScanCS [256,1,1] Dispatch(1,1,1)</code> 单工作组全局扫描并写总可见数；④ <code>CullScatterCS [256,1,1] Dispatch(G,1,1)</code> 无原子升序输出。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Cpp/Private/GPUDrivenVisibilityPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/InstanceCull.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>路径 A（Mesh Shader）：BuildMeshArgs → GPUDriven_Phase1_Raster</h3><span class="pass-badge">Task+Mesh+PS · 默认</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>DrawArgs / DrawCount</code>、<code>Instance / Meshlet / Material / Override</code> 缓冲</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VisibilityBuffer</code>（Clear=0）、<code>SceneDepth</code>（Clear=0.0, <code>Greater</code>, <code>ECullMode::Back</code>）</li></ul></div>
+        </div>
+        <p><code>BuildMeshTaskArgsCS [1,1,1]</code> 将 <code>ceil(Visible/32)</code> 写入 <code>MeshTaskArgs</code>（超过 65535 自动 2D 折叠为 <code>(ceil/64, 64, 1)</code>）。随后在同一次 <code>BeginRendering</code> 内先后绘制两个桶：① <b>Opaque 桶</b>（<code>VisMeshOpaquePSO</code>：<code>MainOpaqueAS [32,1,1]</code> + <code>MainMS [64,1,1]</code> + 无 discard <code>MainOpaquePS</code>，满速 Early-Z）；② <b>Masked/Dither 桶</b>（仅当场景存在镂空/透射覆写时，<code>VisMeshPSO</code>：<code>MainMaskedAS + MainMS + MainPS</code>）。</p>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityMeshShader.usf</span></div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>路径 B（Compute 回退）：ResetCompactArgs → Compact → Raster</h3><span class="pass-badge compute">Compute + DrawIndirect</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>DrawArgs / DrawCount</code>、顶点/索引池、材质/覆写</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>CompactedIndexBuffer</code>（12B/tri）、<code>CompactedMetaBuffer</code>（8B/tri）、<code>CompactedDrawArgsBuffer</code></li></ul></div>
+        </div>
+        <p>双 <code>FillBuffer</code> 清零参数并将 <code>instanceCount=1</code> → <code>BuildCompactDispatchArgsCS [1,1,1]</code> 生成 2D 网格（上限 419 万可见簇）→ <code>CompactTrianglesCS [64,1,1]</code>（1 WG/可见簇，<b>无顶点复用、无背面剔除、逐存活三角全局 <code>InterlockedAdd(0,3)</code></b>）→ 单次非索引 <code>DrawIndirect</code>（若场景含任意 Masked/Dither 则<b>全体退化为带 discard PSO</b>）。</p>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/TriangleCompact.usf</span></div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>BuildHiZ_Phase1 → Phase2_Cull / Readback / Disocclusion → BuildHiZ_Final → RebuildHiZ_PostDynamic</h3><span class="pass-badge compute">Per-Mip × 2~3 遍</span></div>
+        <p><code>HiZMip0CS</code> 与 <code>HiZDownsampleCS</code> 均以 <code>[8,8,1]</code> 按 Mip 串行 Dispatch（最多 12 Mip = 11 次 <code>UAVCompute</code> 屏障），<b>每帧执行 2 遍（含骨骼/植被深度后达 3 遍）</b>；当某层尺寸为奇数时，全层每个线程退化为 6~9 次读取保守取 <code>min</code>。<code>Phase2CullCS</code> 仍扫描全部 <code>N</code> 簇（跳过 <code>Flag!=2</code>），复测 <code>Flag==2</code> 后以 <code>ELoadOp::Load</code> 补画新暴露簇。</p>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/HiZBuild.usf</span></div>
+      </div>
+
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>GPUDriven_VisibilityResolve</h3><span class="pass-badge">Fullscreen VS+PS · 4 MRT</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>VisibilityBuffer</code>（SRV 读取保持 DCC）、顶点/索引/材质/覆写缓冲（⚠️ 未列入 RDG buffer read）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>GBufferA / B / C / MotionVector</code>（均 <code>ELoadOp::Clear</code>）</li></ul></div>
+        </div>
+        <p>天空像素（<code>Packed==0</code>）直接重建远平面无抖动 MV。几何像素用 <code>(x,y,w)</code> 齐次边方程求透视精确重心坐标 <code>B</code> 及邻域偏移 <code>Bdx/Bdy</code>，零 <code>ddx/ddy</code> 输出 <code>dUVdx/y</code>（Clamp 至 ±0.25 喂给 <code>SampleGrad</code>，未截断导数留给切线框架回退）。优先消费顶点切线做 Gram-Schmidt 正交化与手性符号恢复，退化时回退解析余切框架；编码 Oct 法线、<code>ShadingModel + ClearCoat</code> 与无抖动几何 MV。</p>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityResolve.usf</span></div>
+      </div>
+    </section>
+
+    <section class="card prose" id="algos">
+      <h2>3. 核心 Shader 算法细节速查</h2>
       <ul>
-        <li><b>Two-Phase Hi-Z</b>：Phase 1 用<b>上一帧</b> <code>PrevHiZ</code> 粗剔除并光栅化可见簇，将被遮挡簇压入 <code>OccludedList</code>；构建本帧 Hi-Z（Reversed-Z 取 2×2 <code>min</code> 最远深度）后，Phase 2 复测补画新暴露簇，彻底杜绝单趟剔除导致的 Disocclusion 闪烁。</li>
-        <li><b>硬件双路径</b>：优先使用 <code>VK_EXT_mesh_shader</code>（<code>Task + Mesh + PS</code>）；在不支持或开启 <code>--no-mesh-shader</code> 时无缝回退至 Compute 三角形紧缩 + <code>DrawIndexedIndirect</code>。</li>
-        <li><b>M37~M39 关键修复</b>：恢复背面剔除与 Meshlet 法线锥剔除；将 <code>VisibilityBuffer</code> 切换为 <code>SRV</code> 读取以恢复硬件 DCC 带宽压缩；在 <code>VisibilityResolve</code> 中直接消费顶点切线并改用解析重心差分 <code>Bdx/Bdy</code>（禁用发散 <code>ddx/ddy</code>）；正确打包 <code>ShadingModel</code> 与 <code>ClearCoat</code>。</li>
+        <li><b><code>InstanceCull.usf</code> 剔除顺序</b>：① 隐藏判断（<code>WorldBoundsSphere.w &lt; 0</code>）；② 法线锥背面剔除（精确伴随矩阵变换 <code>ConeAxis</code>，<code>dot(normalize(Apex-Cam), Axis) &gt;= Cutoff</code>）；③ <b>6 平面 Reverse-Z 球面测试 + Mara &amp; McGuire (2013) 视图空间球体切线投影</b>（非 8 角点 AABB，跨近平面保守可见）；④ Hi-Z 遮挡测试（Phase 1 用 <code>PrevViewProj</code> 与上一帧球体投影；按包围盒像素跨度选 Mip；<b>最多 3×3 = 9-tap</b> 读取 <code>HiZTex.Load</code> 取 <code>min</code>，跨度 &gt;2 则升级 1 次 Mip）。</li>
+        <li><b><code>VisibilityMeshShader.usf</code></b>：Task Shader 载荷 <b>128 B</b>（32 个 <code>MeshletInstID</code>），用 <code>InterlockedAdd(GFilteredCount, 1)</code> 紧缩（会打乱簇内升序）；Mesh Shader 上限 <b>64 顶 / 124 面</b>，每三角剔除全在近平面后、单面背面（双面则交换 I1/I2）、NDC 视锥外与极小退化 <code>Area2 &lt; 1e-4</code>（<b>缺失像素中心夹缝子像素剔除</b>），但不紧缩顶点、属性 <code>MeshletInstID/MatIdx/InstID</code> 仍按 Per-Vertex 输出。</li>
       </ul>
       <div class="demo-box">
-        <canvas id="cullCanvas" width="840" height="240"></canvas>
+        <canvas id="cullCanvas" width="840" height="220"></canvas>
         <div class="controls">
           <label>遮挡墙高度 <input type="range" id="wallH" min="20" max="150" value="95" /></label>
           <label>视锥张角(°) <input type="range" id="fov" min="30" max="80" value="55" /></label>
@@ -42,127 +131,39 @@
       </div>
     </section>
 
-    <section class="card prose" id="gpudriven">
-      <h2>2. <code>GPUDrivenVisibilityPass</code> 逐 Pass 详解</h2>
-
-      <div class="pass-card compute">
-        <div class="pass-header"><h3>GPUDriven_Phase1_Cull &amp; GPUDriven_Phase1_Readback</h3><span class="pass-badge compute">Compute + Readback</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>FGPUScene</code> 实例/Meshlet/覆写缓冲</li><li>上一帧 <code>PrevHiZ</code>、<code>CameraMatrixBuffer</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VisibleList</code>、<code>OccludedList</code>、计数器</li><li>异步零阻塞 <code>CullReadbackBuffers[slot]</code></li></ul></div>
-        </div>
-        <p>对全部 Meshlet 实例执行视锥、背面法线锥与 <code>PrevHiZ</code>（使用 <code>PrevViewProj</code> 投影）三重保守剔除，并借助前缀和（<code>BlockScan / GlobalScan / Scatter</code>）写出紧凑列表，同步发起零阻塞剔除统计回读。</p>
-        <span class="pseudo-label">核心伪代码</span>
-        <pre class="pseudo">if frustum_culled(sphere, curr_vp) or cone_culled(cone, cam_pos): discard
-if hiz_occluded(sphere, prev_vp, prev_hiz):
-    append(OccludedList, meshlet_inst_id)
-else:
-    append(VisibleList, meshlet_inst_id)</pre>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Cpp/Private/GPUDrivenVisibilityPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/InstanceCull.usf</span>
-        </div>
-      </div>
-
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>GPUDriven_Phase1_BuildMeshArgs / (ResetCompactArgs + Compact) → GPUDriven_Phase1_Raster</h3><span class="pass-badge">MeshShader / Indirect</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>VisibleList</code>、顶点/索引池、材质（Alpha-Mask 裁切）</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VisibilityBuffer</code>（R32_UINT）、<code>SceneDepth</code>（D32F Reversed-Z）</li></ul></div>
-        </div>
-        <p>Mesh Shader 主路径直接生成 <code>MeshTaskArgs</code> 并调度 <code>VisibilityMeshShader.usf</code>；Compute 回退路径则通过 <code>ResetCompactArgs → TriangleCompact.usf → DrawIndexedIndirect</code> 写出紧缩三角形流并光栅化 <code>VisibilityRaster.usf</code>。</p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityMeshShader.usf</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/TriangleCompact.usf</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityRaster.usf</span>
-        </div>
-      </div>
-
-      <div class="pass-card compute">
-        <div class="pass-header"><h3>GPUDriven_BuildHiZ_Phase1 → Phase2_Cull / Readback / Args → Phase2_Disocclusion → BuildHiZ_Final</h3><span class="pass-badge compute">Compute + Graphics</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>Phase 1 <code>SceneDepth</code> → 本帧 <code>HiZPyramid</code></li><li>Phase 1 <code>OccludedList</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>补画后的 <code>VisibilityBuffer</code> / <code>SceneDepth</code></li><li>最终静态 <code>HiZPyramid</code>（最多 8 级 R32F Mip）</li></ul></div>
-        </div>
-        <p>用 Reversed-Z <code>min()</code> 降采样生成本帧 Hi-Z 后，对 <code>OccludedList</code> 复测并补画新暴露簇（同样支持 Mesh Shader 与 Compute 紧缩双路径），再刷新一次 <code>HiZPyramid</code>。</p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/HiZBuild.usf</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/InstanceCull.usf</span>
-        </div>
-      </div>
-
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>GPUDriven_VisibilityResolve</h3><span class="pass-badge">Graphics · Fullscreen</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>VisibilityBuffer</code>（SRV 恢复 DCC）、<code>SceneDepth</code></li><li>只读 Bindless 顶点/索引/材质/覆写缓冲</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>GBuffer_AlbedoMetallic</code>、<code>GBuffer_NormalRoughness</code>、<code>GBuffer_EmissiveAO</code>、<code>MotionVector</code></li></ul></div>
-        </div>
-        <p>对每个有效像素执行齐次裁剪空间重心插值（顶点 <code>w ≤ 0</code> 仍精确）、解析邻域偏导 <code>Bdx/Bdy</code> 供 <code>SampleGrad</code> 选择正确 Mip、消费顶点切线做 TBN 法线贴图扰动、写入无抖动运动向量，并正确打包 <code>ShadingModel</code> 与 <code>ClearCoat</code>。</p>
-        <span class="pseudo-label">核心伪代码</span>
-        <pre class="pseudo">packed = VisibilityBuffer.Load(pixel)        // SRV 读取保持硬件 DCC 压缩
-if packed == 0: write_sky_motion_vector(); return
-(inst, prim) = unpack(packed)
-bary = eval_homogeneous_barycentrics(C0, C1, C2, ndc)
-duv_dx, duv_dy = eval_analytic_derivs(C0, C1, C2, uv, pixel_step)
-mat = sample_material_grad(inst.mat, uv, duv_dx, duv_dy)
-N = apply_normal_map_from_vertex_tangent(interp_N, interp_T, mat)
-write_gbuffer(mat, N, clear_coat, unjittered_mv)</pre>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityResolve.usf</span>
-        </div>
-      </div>
-
-      <div class="pass-card compute">
-        <div class="pass-header"><h3>GPUDriven_RebuildHiZ_PostDynamic</h3><span class="pass-badge compute">Compute · 可选</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>合并骨骼蒙皮与植被深度后的 <code>SceneDepth</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>更新后的 <code>HiZPyramid</code>（供下游 SSGI / ReSTIR GI 步进）</li></ul></div>
-        </div>
-      </div>
-    </section>
-
     <section class="card prose" id="forward">
-      <h2>3. 传统回退：<code>ForwardVisibilityPass</code></h2>
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>ForwardVisibilityPass</h3><span class="pass-badge">Graphics · Direct G-Buffer</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>场景静态网格列表、64B 材质缓冲、Bindless 纹理</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>直接写出全部 4 张 G-Buffer + <code>SceneDepth</code></li></ul></div>
-        </div>
-        <p>逐物体直接光栅化写入 G-Buffer（支持 Alpha-Mask、法线贴图、ClearCoat 与无抖动 Motion Vector），作为 GPU-Driven 的对照与回退基准。</p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/Forward/Cpp/Private/ForwardVisibilityPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/Forward/Shaders/GBufferBasePass.usf</span>
-        </div>
-      </div>
+      <h2>4. 传统对照：<code>ForwardVisibilityPass</code></h2>
+      <p>逐物体直接光栅化写入 4 张 G-Buffer + <code>SceneDepth</code>（支持 Alpha-Mask、法线贴图、ClearCoat 与无抖动 MV），供 GPU-Driven 对比与排障。</p>
     </section>
 
-    <section class="card prose" id="gbuffer">
-      <h2>4. 统一 G-Buffer 语义布局</h2>
+    <section class="card prose" id="hotspots">
+      <h2>5. 当前性能瓶颈、潜在 Bug 与优化路线（代码实证）</h2>
       <table>
-        <thead><tr><th>资源名称</th><th>格式</th><th>通道定义</th></tr></thead>
+        <thead><tr><th>优先级</th><th>瓶颈 / 问题</th><th>代码根因</th><th>优化方向</th></tr></thead>
         <tbody>
-          <tr><td><code>GBuffer_AlbedoMetallic</code></td><td><code>R8G8B8A8_UNORM</code></td><td><code>RGB</code> = BaseColor，<code>A</code> = Metallic</td></tr>
-          <tr><td><code>GBuffer_NormalRoughness</code></td><td><code>R16G16B16A16_UNORM</code></td><td><code>RG</code> = 八面体世界法线，<code>B</code> = Roughness，<code>A</code> = ShadingModel / ClearCoat 编码</td></tr>
-          <tr><td><code>GBuffer_EmissiveAO</code></td><td><code>R16G16B16A16_SFLOAT</code></td><td><code>RGB</code> = HDR Emissive，<code>A</code> = AO</td></tr>
-          <tr><td><code>MotionVector</code></td><td><code>R16G16_SFLOAT</code></td><td><code>RG</code> = 无抖动屏幕空间速度（<code>CurrUV - PrevUV</code>）</td></tr>
-          <tr><td><code>SceneDepth</code></td><td><code>D32_SFLOAT</code></td><td>Reversed-Z 硬件深度缓冲</td></tr>
+          <tr><td><b>P0</b></td><td>Hi-Z 构建 Dispatch 与屏障过多</td><td><code>HiZBuild.usf</code> 逐 Mip 串行 Dispatch（最多 12 次 + 11 屏障），每帧执行 2~3 遍（达 30+ 次），奇数维度全层 6~9 次读取</td><td>接入单 Pass <b>FidelityFX SPD</b>（1 次 Dispatch 产出全部 Mip）</td></tr>
+          <tr><td><b>P0</b></td><td>Phase 2 稀疏全场景重扫</td><td><code>Phase1CullCS</code> 未紧缩 <code>OccludedList</code>，导致 Phase 2 4-Dispatch 始终扫描全部 <code>N</code> 簇（含第 0 帧 0 遮挡），并重算已通过的视锥/法线锥</td><td>Phase 1 直接紧缩 <code>OccludedList</code> + <code>DispatchIndirect</code>，0 遮挡直接跳过 Phase 2 与 Final Hi-Z</td></tr>
+          <tr><td><b>P0</b></td><td>Task Shader 双遍读缓冲 + 乱序</td><td><code>MainOpaqueAS</code> 与 <code>MainMaskedAS</code> 均遍历完整 <code>VisibleList</code> 且 <code>InterlockedAdd</code> 打乱了前缀和辛苦维护的升序</td><td>在 <code>InstanceCull</code> 阶段直接分桶 Opaque / Masked（同 <code>ShadowCullCS</code>），改用 <code>WavePrefixCountBits</code></td></tr>
+          <tr><td><b>P1</b></td><td>前缀和屏障过多 &amp; 单 WG 全局扫描</td><td><code>CullBlockScanCS</code> Hillis-Steele 每块 16 次屏障；<code>CullGlobalScanCS</code> 仅 <code>(1,1,1)</code> 串行扫；视锥 6 平面每簇 GPU 归一化</td><td>改用 <code>WavePrefixSum</code>（1~2 屏障）、CPU 预归一化视锥平面、多 WG 分级扫描</td></tr>
+          <tr><td><b>P1</b></td><td>Mesh Shader 冗余输出与漏剔除</td><td>无顶点紧缩、无子像素像素中心夹缝剔除、统一属性放 Per-Vertex 而非 Per-Primitive、Opaque/Masked 共用 <code>MainMS</code></td><td>分离 Opaque 精简 <code>MainMS</code>、迁移至 Per-Primitive、增加 <code>any(floor(Min+0.5)==floor(Max+0.5))</code> 剔除</td></tr>
+          <tr><td><b>P1</b></td><td>Fallback <code>TriangleCompact</code> 瓶颈与<b>越界 Bug</b></td><td>无顶点复用、无背面剔除、逐三角全局 <code>InterlockedAdd(0,3)</code>、单一 discard PSO 禁用 Early-Z；且<b>先 <code>InterlockedAdd</code> 再判 <code>MaxCompactedTris</code> 会在 &gt;2M 三角时导致越界绘制</b></td><td>补齐背面剔除与 <code>groupshared</code>/Wave 聚合原子；修复越界截断顺序；按 Opaque/Masked 拆分</td></tr>
+          <tr><td><b>P1</b></td><td><code>VisibilityResolve</code> 带宽与瀑布效应</td><td>4 MRT 用 <code>ELoadOp::Clear</code>（22B/px）；无条件读 48B <code>OverrideBuffer</code>；单 PS <code>NonUniformResourceIndex</code> 跨材质瀑布；死 ALU <code>float2 dUV</code></td><td>改 <code>ELoadOp::DontCare</code>、按需绑定 Override、清理死变量；探索材质分桶/Compute Resolve</td></tr>
+          <tr><td><b>P2</b></td><td>RDG 追踪缺口与死资源</td><td><code>Phase1_Cull</code> 漏登记 <code>PrevHiZ</code>；<code>Resolve</code> 漏登记 <code>Instance/Override</code> 缓冲；<code>OccludedList/CountBuffer</code> 与 <code>VisRasterPSO</code> 为死分配</td><td>补齐 RDG read 声明，清理未使用缓冲与 dead shader</td></tr>
         </tbody>
       </table>
     </section>
 
     <section class="card" id="files">
-      <h2>5. 对应源码文件</h2>
+      <h2>6. 对应源码文件</h2>
       <div class="file-list">
         <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Cpp/Private/GPUDrivenVisibilityPass.cpp</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/InstanceCull.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/HiZBuild.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityMeshShader.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/TriangleCompact.usf</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityRaster.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityResolve.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/Forward/Cpp/Private/ForwardVisibilityPass.cpp</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/Forward/Shaders/GBufferBasePass.usf</span>
+        <span class="file-tag">Source/Runtime/RenderCore/Common/Shaders/SharedGpuTypes.h</span>
       </div>
     </section>
 
@@ -172,12 +173,12 @@ write_gbuffer(mat, N, clear_coat, unjittered_mv)</pre>
 <script src="assets/common.js"></script>
 <script>
 (() => {
-  const s = UnicornDoc.setupCanvas("cullCanvas", 840, 240);
+  const s = UnicornDoc.setupCanvas("cullCanvas", 840, 220);
   if (!s) return;
   const { ctx, w, h } = s;
   const wallEl = document.getElementById("wallH"), fovEl = document.getElementById("fov");
   const objs = [];
-  for (let i = 0; i < 18; i++) objs.push({ x: 320 + (i % 6) * 78, y: 36 + Math.floor(i / 6) * 78 + ((i % 2) * 14 - 7), r: 15 });
+  for (let i = 0; i < 18; i++) objs.push({ x: 320 + (i % 6) * 78, y: 34 + Math.floor(i / 6) * 72 + ((i % 2) * 12 - 6), r: 14 });
   function draw() {
     ctx.clearRect(0, 0, w, h);
     const cam = { x: 80, y: h / 2 };
