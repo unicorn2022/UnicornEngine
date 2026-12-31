@@ -38,7 +38,6 @@ public:
         FRDGTextureHandle PrevSceneColorHDR,
         const FSceneView& View,
         uint64 FrameIndex = 0,
-        bool bRunInternalDenoise = false,
         const FScene* Scene = nullptr,
         const FCascadedShadowData* ShadowData = nullptr,
         const FGPUScene* GPUScene = nullptr,
@@ -67,13 +66,11 @@ private:
     FRHIComputePipelineStateRef TemporalPSO;
     FRHIComputePipelineStateRef SpatialPSO;
     FRHIComputePipelineStateRef ResolvePSO;
-    FRHIComputePipelineStateRef DenoisePSO;
 
     FRHIBufferRef ReservoirHistory[2];
     FRHIBufferRef InitReservoirBuf;
     FRHIBufferRef TempReservoirBuf;
     FRHITextureRef DepthNormalHistory[2];
-    FRHITextureRef FinalHistory[2];
     FRHIBufferRef ViewBuffers[GMaxFramesInFlight];
     FRHIBufferRef PointLightBuffers[GMaxFramesInFlight];
 

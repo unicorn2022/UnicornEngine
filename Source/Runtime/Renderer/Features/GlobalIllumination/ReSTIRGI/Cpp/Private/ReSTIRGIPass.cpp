@@ -56,27 +56,7 @@ namespace
         uint32 ViewBufIdx;
         uint32 ResBufIdx;
         uint32 CurrDNIdx;
-        uint32 PrevDNIdx;
-        uint32 MotionVecIdx;
-        uint32 PrevFinalIdx;
-        uint32 LinearSamplerIdx;
-        uint32 NearestSamplerIdx;
-        uint32 OutCurrFinalUavIdx;
-        uint32 bHasHistory;
-        uint32 Pad0;
-        uint32 Pad1;
-    };
-
-    struct FReSTIRAtrousPC
-    {
-        uint32 ViewBufIdx;
-        uint32 SrcTexIdx;
-        uint32 CurrDNIdx;
-        uint32 OutTexUavIdx;
-        uint32 StepSize;
-        uint32 Pad0;
-        uint32 Pad1;
-        uint32 Pad2;
+        uint32 OutIrrUavIdx;
     };
 }
 
@@ -99,9 +79,8 @@ FReSTIRGIPass::FReSTIRGIPass()
         { "ReSTIRGIIrradiance", LOCTEXT("Pin_ReSTIRGI", "ReSTIR GI 间接辐照度"), LOCTEXT("Pin_ReSTIRGI_D", "RGB=间接辐照度, A=置信度"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT, 0.5f }
     };
     Desc.PrivateResources = {
-        { "ReservoirHistory[2]",   LOCTEXT("Res_ReSTIR_Res", "乒乓历史蓄水池"),   EPassResourceKind::Buffer,    "半分辨率 64B/px ×2",  0, 16 * 1024 * 1024, true },
-        { "DepthNormalHistory[2]", LOCTEXT("Res_ReSTIR_DN",  "乒乓历史深度法线"), EPassResourceKind::Texture2D, "半分辨率 RGBA32F ×2", 0, 16 * 1024 * 1024, true },
-        { "FinalHistory[2]",       LOCTEXT("Res_ReSTIR_FH",  "乒乓输出历史缓冲"), EPassResourceKind::Texture2D, "半分辨率 RGBA16F ×2", 0,  8 * 1024 * 1024, true }
+        { "ReservoirHistory[2]",   LOCTEXT("Res_ReSTIR_Res", "乒乓历史蓄水池"),   EPassResourceKind::Buffer,    "追踪分辨率 64B/px ×2",  0, 16 * 1024 * 1024, true },
+        { "DepthNormalHistory[2]", LOCTEXT("Res_ReSTIR_DN",  "乒乓历史深度法线"), EPassResourceKind::Texture2D, "追踪分辨率 RGBA32F ×2", 0, 16 * 1024 * 1024, true }
     };
 }
 
@@ -131,9 +110,10 @@ FPassMemoryFootprint FReSTIRGIPass::GetMemoryFootprint(const FIntPoint& Viewport
     const uint64 HalfPixels = HalfW * HalfH;
     FPassMemoryFootprint FP;
     FP.CpuPersistentBytes = 0;
-    FP.GpuPersistentBytes = HalfPixels * (GReservoirStrideBytes * 4ull + 16ull * 2ull + 8ull * 2ull)
+    // 4 x 64B reservoirs (Init/Temp/History[2]) + DepthNormalHistory[2] (RGBA32F)
+    FP.GpuPersistentBytes = HalfPixels * (GReservoirStrideBytes * 4ull + 16ull * 2ull)
                           + GMaxFramesInFlight * sizeof(FReSTIRViewUniformGPU);
-    FP.GpuTransientEstBytes = HalfPixels * (8ull * 2ull);
+    FP.GpuTransientEstBytes = HalfPixels * 8ull;
     return FP;
 }
 
@@ -174,7 +154,6 @@ bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
     TemporalPSO = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf", "MainCS",    "ReSTIRGI_TemporalPSO", &RTKey);
     SpatialPSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGISpatial.usf",  "MainCS",    "ReSTIRGI_SpatialPSO", &RTKey);
     ResolvePSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIDenoise.usf",  "ResolveCS", "ReSTIRGI_ResolvePSO");
-    DenoisePSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIAtrous.usf",   "MainCS",    "ReSTIRGI_AtrousPSO");
 
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
@@ -194,7 +173,7 @@ bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
     }
 
     return LinearClampSampler && LinearRepeatSampler && NearestClampSampler &&
-           InitialPSO && TemporalPSO && SpatialPSO && ResolvePSO && DenoisePSO &&
+           InitialPSO && TemporalPSO && SpatialPSO && ResolvePSO &&
            ViewBuffers[0] && PointLightBuffers[0];
 }
 
@@ -204,7 +183,6 @@ void FReSTIRGIPass::ResetHistoryResources()
     {
         ReservoirHistory[i].reset();
         DepthNormalHistory[i].reset();
-        FinalHistory[i].reset();
         bHistoryInitialized[i] = false;
     }
     InitReservoirBuf.reset();
@@ -226,7 +204,6 @@ void FReSTIRGIPass::Shutdown()
     TemporalPSO.reset();
     SpatialPSO.reset();
     ResolvePSO.reset();
-    DenoisePSO.reset();
     LinearRepeatSampler.reset();
     LinearClampSampler.reset();
     NearestClampSampler.reset();
@@ -236,7 +213,7 @@ bool FReSTIRGIPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, uint3
 {
     if (CachedHalfSize.X == static_cast<int32>(HalfW) &&
         CachedHalfSize.Y == static_cast<int32>(HalfH) &&
-        ReservoirHistory[0] && InitReservoirBuf && TempReservoirBuf && DepthNormalHistory[0] && FinalHistory[0])
+        ReservoirHistory[0] && InitReservoirBuf && TempReservoirBuf && DepthNormalHistory[0])
     {
         return true;
     }
@@ -274,17 +251,13 @@ bool FReSTIRGIPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, uint3
         TexDesc.DebugName = "ReSTIRGI_DepthNormHist_" + std::to_string(i);
         DepthNormalHistory[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
 
-        TexDesc.Format = EPixelFormat::R16G16B16A16_SFLOAT;
-        TexDesc.DebugName = "ReSTIRGI_FinalHist_" + std::to_string(i);
-        FinalHistory[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
-
         bHistoryInitialized[i] = false;
     }
 
     CachedHalfSize = { static_cast<int32>(HalfW), static_cast<int32>(HalfH) };
     HistoryReadIdx = 0;
     bHasHistory = false;
-    return ReservoirHistory[0] && InitReservoirBuf && TempReservoirBuf && DepthNormalHistory[0] && FinalHistory[0];
+    return ReservoirHistory[0] && InitReservoirBuf && TempReservoirBuf && DepthNormalHistory[0];
 }
 
 FRDGTextureHandle FReSTIRGIPass::AddToRDG(
@@ -294,7 +267,6 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     FRDGTextureHandle PrevSceneColorHDR,
     const FSceneView& View,
     uint64 FrameIndex,
-    bool bRunInternalDenoise,
     const FScene* Scene,
     const FCascadedShadowData* ShadowData,
     const FGPUScene* GPUScene,
@@ -309,8 +281,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
 
     const ETextureUsageFlags UavFlags = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
     FRHITextureDesc HalfDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, UavFlags };
-    FRDGTextureHandle OutputTex  = Builder.CreateTexture("ReSTIRGIIrradiance", HalfDesc);
-    FRDGTextureHandle DenoiseTmp = Builder.CreateTexture("ReSTIRGI_DenoiseTmp", HalfDesc);
+    FRDGTextureHandle OutputTex = Builder.CreateTexture("ReSTIRGIIrradiance", HalfDesc);
 
     if (!GDynamicRHI || !InitialPSO || !EnsureHistoryResources(*GDynamicRHI, HalfW, HalfH))
     {
@@ -399,18 +370,13 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
 
     FRDGTextureHandle CurrDNH = Builder.RegisterExternalTexture(
         "ReSTIRGI_CurrDN", DepthNormalHistory[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
-    FRDGTextureHandle CurrFinalH = Builder.RegisterExternalTexture(
-        "ReSTIRGI_CurrFinal", FinalHistory[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
     Builder.QueueTextureExtraction(CurrDNH, ERHIAccess::SRVCompute);
-    Builder.QueueTextureExtraction(CurrFinalH, ERHIAccess::SRVCompute);
     bHistoryInitialized[CurrIdx] = true;
 
     FRDGTextureHandle PrevDNH;
-    FRDGTextureHandle PrevFinalH;
     if (bCanUseHist)
     {
-        PrevDNH    = Builder.RegisterExternalTexture("ReSTIRGI_PrevDN",    DepthNormalHistory[PrevIdx], ERHIAccess::SRVCompute);
-        PrevFinalH = Builder.RegisterExternalTexture("ReSTIRGI_PrevFinal", FinalHistory[PrevIdx],       ERHIAccess::SRVCompute);
+        PrevDNH = Builder.RegisterExternalTexture("ReSTIRGI_PrevDN", DepthNormalHistory[PrevIdx], ERHIAccess::SRVCompute);
     }
 
     const uint32 GroupsX = (HalfW + 7u) / 8u;
@@ -550,34 +516,22 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         FinalResBuf = InitResBuf;
     }
 
-    // 4. Final resolve + gentle temporal EMA (reads spatially reused FinalResH)
+    // 4. Final resolve directly into RDG transient OutputTex (denoising is handled by standalone GIDenoiser / DLRR)
     TArray<FRDGTextureUsage> ResolveReads = {
-        { CurrDNH,              ERHIAccess::SRVCompute },
-        { GBuffer.MotionVector, ERHIAccess::SRVCompute }
+        { CurrDNH, ERHIAccess::SRVCompute }
     };
-    if (bRunInternalDenoise && bCanUseHist)
-    {
-        ResolveReads.push_back({ PrevDNH, ERHIAccess::SRVCompute });
-        ResolveReads.push_back({ PrevFinalH, ERHIAccess::SRVCompute });
-    }
-    Builder.AddPass("ReSTIRGI_Resolve", ResolveReads, { { CurrFinalH, ERHIAccess::UAVCompute } },
+    Builder.AddPass("ReSTIRGI_Resolve", ResolveReads, { { OutputTex, ERHIAccess::UAVCompute } },
         { { FinalResH, ERHIAccess::SRVCompute } }, {},
-        [this, ActiveViewBuf, GBuffer, FinalResBuf, CurrDNH, PrevDNH, PrevFinalH, CurrFinalH, bCanUseHist, bRunInternalDenoise, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, FinalResBuf, CurrDNH, OutputTex, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(ResolvePSO);
 
         FReSTIRResolvePC PC{};
-        PC.ViewBufIdx         = ActiveViewBuf->GetBindlessIndex();
-        PC.ResBufIdx          = FinalResBuf->GetBindlessIndex();
-        PC.CurrDNIdx          = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
-        PC.PrevDNIdx          = (bRunInternalDenoise && bCanUseHist) ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : PC.CurrDNIdx;
-        PC.MotionVecIdx       = Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex();
-        PC.PrevFinalIdx       = (bRunInternalDenoise && bCanUseHist) ? Ctx.GetTexture(PrevFinalH)->GetBindlessIndex() : PC.CurrDNIdx;
-        PC.LinearSamplerIdx   = LinearClampSampler->GetBindlessIndex();
-        PC.NearestSamplerIdx  = NearestClampSampler->GetBindlessIndex();
-        PC.OutCurrFinalUavIdx = Ctx.GetTexture(CurrFinalH)->GetBindlessUAVIndex();
-        PC.bHasHistory        = (bRunInternalDenoise && bCanUseHist) ? 1u : 0u;
+        PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
+        PC.ResBufIdx    = FinalResBuf->GetBindlessIndex();
+        PC.CurrDNIdx    = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
+        PC.OutIrrUavIdx = Ctx.GetTexture(OutputTex)->GetBindlessUAVIndex();
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
@@ -585,34 +539,5 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
 
     HistoryReadIdx = CurrIdx;
     bHasHistory = true;
-
-    if (!bRunInternalDenoise)
-    {
-        return CurrFinalH;
-    }
-
-    // 5. 3-pass edge-avoiding A-Trous spatial denoise (step = 1, 2, 4)
-    auto AddAtrous = [&](const char* Name, FRDGTextureHandle Src, FRDGTextureHandle Dst, uint32 Step)
-    {
-        Builder.AddPass(Name,
-            { { Src, ERHIAccess::SRVCompute }, { CurrDNH, ERHIAccess::SRVCompute } },
-            { { Dst, ERHIAccess::UAVCompute } },
-            [this, ActiveViewBuf, Src, Dst, CurrDNH, Step, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
-        {
-            auto& Cmd = Ctx.RHICmdList;
-            Cmd.SetComputePipeline(DenoisePSO);
-            FReSTIRAtrousPC PC{};
-            PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
-            PC.SrcTexIdx    = Ctx.GetTexture(Src)->GetBindlessIndex();
-            PC.CurrDNIdx    = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
-            PC.OutTexUavIdx = Ctx.GetTexture(Dst)->GetBindlessUAVIndex();
-            PC.StepSize     = Step;
-            Cmd.SetPushConstants(&PC, sizeof(PC));
-            Cmd.Dispatch(GroupsX, GroupsY, 1);
-        });
-    };
-    AddAtrous("ReSTIRGI_Atrous_0", CurrFinalH, DenoiseTmp, 1u);
-    AddAtrous("ReSTIRGI_Atrous_1", DenoiseTmp, OutputTex,  2u);
-    AddAtrous("ReSTIRGI_Atrous_2", OutputTex,  DenoiseTmp, 4u);
-    return DenoiseTmp;
+    return OutputTex;
 }

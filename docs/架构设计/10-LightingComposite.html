@@ -69,7 +69,7 @@
           <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SpecularReflection</code>、<code>MotionVector</code>、<code>SceneDepth</code>、<code>GBufferB</code></li><li>上一帧 <code>SpecRefl_History[prev]</code>、<code>SpecRefl_DepthNormHist[prev]</code></li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li>当帧 <code>SpecRefl_History[curr]</code>（RGBA16F）与 <code>SpecRefl_DepthNormHist[curr]</code>（RGBA32F）</li></ul></div>
         </div>
-        <p>在可逆 Karis 色调映射空间基于深度/法线门控 3×3 邻域矩（<code>RelD &lt; 0.045 &amp;&amp; dot &gt; 0.86</code>）与 2×2 双线性重投影（<code>RelD &lt; 0.04 &amp;&amp; dot &gt; 0.88</code>）执行方差裁剪：运动自适应 <code>KSigma = lerp(3.0, 1.35, m)</code>、<code>MaxHistLen = lerp(20, 5, m)</code>、<code>MinAlpha = lerp(0.05, 0.22, m)</code>。启用统一 NGX DLRR 时自动跳过。</p>
+        <p>在可逆 Karis 色调映射空间基于深度/法线门控 3×3 邻域矩（<code>RelD &lt; 0.045 &amp;&amp; dot &gt; 0.86</code>）与 2×2 双线性重投影（<code>RelD &lt; 0.04 &amp;&amp; dot &gt; 0.88</code>）执行方差裁剪：运动自适应 <code>KSigma = lerp(3.0, 1.35, m)</code>、<code>MaxHistLen = lerp(20, 5, m)</code>、<code>MinAlpha = lerp(0.05, 0.22, m)</code>。当 <code>TemporalAA = DLRRDenoiserPass</code> 激活时自动跳过。</p>
         <span class="pseudo-label">核心伪代码</span>
         <pre class="pseudo">curr_k = tonemap_karis(SpecularReflection[px])
 m1, m2 = depth_normal_gated_3x3_moments(px)   // 仅接纳深度/法线相似邻域

@@ -25,10 +25,10 @@
     </nav>
 
     <section class="card prose" id="taa">
-      <h2>1. <code>TemporalAA</code> 阶段：<code>DLSSPass</code>（默认）与 <code>TAAPass</code></h2>
+      <h2>1. <code>TemporalAA</code> 阶段：<code>DLSS-SR</code>（默认）、<code>DLSS-RR (DLRR 统一重建)</code> 与 <code>TAA</code></h2>
 
       <div class="pass-card ngx">
-        <div class="pass-header"><h3>NVIDIA_DLSS_SR_Evaluate（或统一 DLRR 的 NVIDIA_DLRR_UnifiedEvaluate）</h3><span class="pass-badge ngx">NVIDIA NGX · 默认</span></div>
+        <div class="pass-header"><h3>NVIDIA_DLSS_SR_Evaluate</h3><span class="pass-badge ngx">NVIDIA NGX · 默认</span></div>
         <div class="pass-io">
           <div class="pass-io-box"><strong>Reads</strong><ul><li><code>ParticleHDR</code>（渲染分辨率）、<code>SceneDepth</code>、<code>MotionVector</code></li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li><code>TemporalAAHDR</code>（目标显示分辨率 <code>DisplaySize</code>，含 <code>TransferDst</code> 同步屏障）</li></ul></div>
@@ -36,6 +36,20 @@
         <p>调用 <code>NVIDIA NGX SDK v310.5.3</code>（<code>NGX_VULKAN_EVALUATE_DLSS_EXT</code>），默认 <b><code>DLAA (1.0×)</code></b> 并配置 <b>NVIDIA DLSS 4 Transformer 渲染预设</b>（<code>DLAA / Quality / Balanced → Preset K</code>，<code>Performance → Preset M</code>，<code>UltraPerformance → Preset L</code>），支持负 MipLodBias、动态 Halton 周期与正号像素抖动偏移修复；在非 RTX / 无 NGX 环境自动无缝回退至 <code>TAAPass</code>。</p>
         <div class="file-list">
           <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSContext.cpp</span>
+        </div>
+      </div>
+
+      <div class="pass-card ngx">
+        <div class="pass-header"><h3>DLRR_GuidePack &amp; NVIDIA_DLRR_UnifiedEvaluate</h3><span class="pass-badge ngx">NVIDIA NGX · 降噪+超分二合一</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>ParticleHDR</code>（含未降噪 GI 与高光反射）、<code>GBufferA/B</code>、<code>SceneDepth</code>、<code>MotionVector</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>物理引导纹理（<code>DiffuseAlbedo / SpecularAlbedo / NormalRoughness / LinearDepth / SpecHitDist</code>）</li><li><code>DLRR_UnifiedOutputHDR</code>（目标显示分辨率 <code>DisplaySize</code>）</li></ul></div>
+        </div>
+        <p>正式归属 <code>TemporalAA</code> 阶段。调用 <code>NGX_VULKAN_EVALUATE_DLSSD_EXT</code> 单次完成 GI/反射神经降噪 + 抗锯齿/超分，并经 <code>FRenderPipeline::ApplyStageImplWithCoupling()</code> <b>自动置空独立 <code>GIDenoiser</code> 与跳过 <code>SpecReflTemporalPass</code></b>。非 RTX 设备自动回退至 <code>SVGF + DLSS-SR/TAA</code>。<i>注：已清理未使用的 <code>FDLRRDenoiserPass::AddToRDG</code> 与 <code>ModeFlags &amp; 2</code> 死分支。</i></p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Cpp/Private/DLRRDenoiserPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Shaders/DLRRGuidePack.usf</span>
           <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSContext.cpp</span>
         </div>
       </div>
@@ -110,7 +124,7 @@
       <ul>
         <li><b>模块化面板拆分（M28）</b>：将原单文件拆分为 <code>OutlinerPanel.cpp</code>、<code>DetailsPanel.cpp</code>、<code>ProfilerPanel.cpp</code>、<code>SceneImportModal.cpp</code>、<code>SequencerPanel.cpp</code>、<code>AnimStateMachinePanel.cpp</code> 与 <code>RenderGraphEditorPanel.cpp</code>。</li>
         <li><b>Suzu UI 黑曜石视觉体系与分辨率预设</b>：统一的 <code>EditorUiStyle.{h,cpp}</code> 与 <code>EditorUiWidgets.{h,cpp}</code>，支持高分屏 DPI 缩放与中英实时切换；顶部工具栏新增<b>五档渲染分辨率预设（适应视口 / 720P / 1080P / 2K / 4K）</b>，属性检视器同步暴露 <code>ReSTIR GI</code> 追踪分辨率模式与当前追踪尺寸 readout。</li>
-        <li><b>特效图编辑器升级</b>：横平竖直正交布线与按并行拓扑自动分列；右键切换实现/置空，<b><code>Ctrl + 右键</code> 统一弹出输出预览菜单</b>，<code>Ctrl + 悬停</code> 查看资源与 RAM/VRAM；右侧属性检视器<b>仅显示当前激活算法参数</b>。</li>
+        <li><b>特效图编辑器升级</b>：横平竖直正交布线与按并行拓扑自动分列；右键切换实现/置空并触发 <code>ApplyStageImplWithCoupling()</code> 自动联动（切至 <code>DLRR</code> 时 <code>GIDenoiser</code> 节点显示「已由 DLRR 统一重建接管 / RawGI 直通合成」并绘制虚线直通边），<b><code>Ctrl + 右键</code> 统一弹出输出预览菜单</b>，<code>Ctrl + 悬停</code> 查看资源与 RAM/VRAM；右侧属性检视器<b>仅显示当前激活算法参数</b>。</li>
         <li><b>独立进程 PIE</b>：序列化临时场景至 <code>cache/PIE/PIE_Session.uscene</code>（复用同一份 <code>.uasset</code> 缓存）并拉起独立 <code>UnicornGame.exe --pie</code>。</li>
       </ul>
     </section>

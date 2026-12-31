@@ -572,6 +572,7 @@ void SRenderGraphEditor::Draw(
         { "DeferredLighting",   "LightingComposite",    false },
         { "GlobalIllumination", "GIDenoiser",           false },
         { "GIDenoiser",         "LightingComposite",    false },
+        { "GlobalIllumination", "LightingComposite",    true  },
         { "LightingComposite",  "SkyAndCloud",          false },
         { "SkyAndCloud",        "Translucency",         false },
         { "Translucency",       "ParticleAndBillboard", false },
@@ -675,10 +676,22 @@ void SRenderGraphEditor::Draw(
 
         if (bIsNull)
         {
-            DL->AddText(nullptr, FontSize * 0.86f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 10.0f * Scale),
-                EditorUI::UiHexCol32(0x748096), LOCTEXT("RG_DisabledBadge", "空实现 / 已关闭").ToString().c_str());
-            DL->AddText(nullptr, FontSize * 0.80f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 30.0f * Scale),
-                EditorUI::UiHexCol32(0x525D70), "VRAM: 0 B · 右键启用");
+            const bool bTakenByDLRR = (Slot.StageId == "GIDenoiser") &&
+                                      (Graph.GetStageImpl("TemporalAA") == "DLRRDenoiserPass");
+            if (bTakenByDLRR)
+            {
+                DL->AddText(nullptr, FontSize * 0.86f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 10.0f * Scale),
+                    EditorUI::UiHexCol32(0x38BDF8), "已由 DLRR 统一重建接管");
+                DL->AddText(nullptr, FontSize * 0.78f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 30.0f * Scale),
+                    EditorUI::UiHexCol32(0x94A3B8), "RawGI 直通合成 · 零开销跳过");
+            }
+            else
+            {
+                DL->AddText(nullptr, FontSize * 0.86f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 10.0f * Scale),
+                    EditorUI::UiHexCol32(0x748096), LOCTEXT("RG_DisabledBadge", "空实现 / 已关闭").ToString().c_str());
+                DL->AddText(nullptr, FontSize * 0.80f, ImVec2(N0.x + 9.0f * Scale, N0.y + HeaderH + 30.0f * Scale),
+                    EditorUI::UiHexCol32(0x525D70), "VRAM: 0 B · 右键启用");
+            }
         }
         else
         {
@@ -876,14 +889,10 @@ void SRenderGraphEditor::Draw(
                 const bool bSelected = (CurrentImpl == ImplName);
                 if (ImGui::MenuItem(Label.c_str(), nullptr, bSelected))
                 {
-                    Graph.SetStageImpl(Slot->StageId, ImplName);
-                    Pipeline.ResetHistoryResources();
-                    if (Slot->StageId == "GIDenoiser" || Slot->StageId == "TemporalAA" || Slot->StageId == "RayTracingDenoiser")
-                    {
-                        FNvidiaDLSSContext::Get().RequestHistoryReset();
-                    }
+                    const FString Hint = Pipeline.ApplyStageImplWithCoupling(Slot->StageId, ImplName);
                     StatusToast = "已切换: " + Slot->DisplayName.ToString() + " -> " + ImplName;
-                    StatusToastTimer = 2.5f;
+                    if (!Hint.empty()) StatusToast += " | " + Hint;
+                    StatusToastTimer = Hint.empty() ? 2.5f : 4.0f;
                 }
             }
 
@@ -893,14 +902,10 @@ void SRenderGraphEditor::Draw(
                 const bool bSelected = (CurrentImpl == "NullRenderPass");
                 if (ImGui::MenuItem(LOCTEXT("Stage_NullPass", "空实现 (关闭 / 零开销直通)").ToString().c_str(), nullptr, bSelected))
                 {
-                    Graph.SetStageImpl(Slot->StageId, "NullRenderPass");
-                    Pipeline.ResetHistoryResources();
-                    if (Slot->StageId == "GIDenoiser" || Slot->StageId == "TemporalAA" || Slot->StageId == "RayTracingDenoiser")
-                    {
-                        FNvidiaDLSSContext::Get().RequestHistoryReset();
-                    }
+                    const FString Hint = Pipeline.ApplyStageImplWithCoupling(Slot->StageId, "NullRenderPass");
                     StatusToast = "已关闭阶段: " + Slot->DisplayName.ToString();
-                    StatusToastTimer = 2.5f;
+                    if (!Hint.empty()) StatusToast += " | " + Hint;
+                    StatusToastTimer = Hint.empty() ? 2.5f : 4.0f;
                 }
             }
         }

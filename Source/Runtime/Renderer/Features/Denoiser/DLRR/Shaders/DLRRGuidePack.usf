@@ -19,10 +19,10 @@ struct FDLRRGuidePackPC
     uint OutNormalRoughIdx;
     uint OutLinearDepthIdx;
     uint OutSpecHitDistIdx;
-    uint OutColorIdx;      // Raster: full-res upsampled NoisyGI (unused in Mode 1)
-    uint NoisyGITexIdx;    // Raster: input NoisyGI (possibly half-res)
+    uint Pad0;
+    uint Pad1;
     float NearZ;
-    uint ModeFlags;        // Bit 0: 0=Raster, 1=Pure-RT | Bit 1: Upsample NoisyGI into OutColorIdx
+    uint ModeFlags;        // Bit 0: 0=Raster, 1=Pure-RT
     float4x4 InvViewProj;
     float3 CameraPos;
     uint PackedSize;       // Low 16 = Width, High 16 = Height
@@ -118,22 +118,4 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     OutNR[DTid.xy]   = float4(N, Roughness);
     OutLinZ[DTid.xy] = float4(LinZ, 0.0, 0.0, 0.0);
     OutHitD[DTid.xy] = float4(clamp(LinZ * 0.25, 0.1, 100.0), 0.0, 0.0, 0.0);
-
-    if ((PC.ModeFlags & 2u) != 0u)
-    {
-        Texture2D NoisyTex = BindlessTextures[NonUniformResourceIndex(PC.NoisyGITexIdx)];
-        RWTexture2D<float4> OutColor = BindlessStorageImages[NonUniformResourceIndex(PC.OutColorIdx)];
-        uint NW = 1u, NH = 1u;
-        NoisyTex.GetDimensions(NW, NH);
-        float2 SrcF = UV * float2(NW, NH) - 0.5;
-        int2 Base = int2(floor(SrcF));
-        float2 Frac = SrcF - float2(Base);
-        int2 MaxP = int2(int(NW) - 1, int(NH) - 1);
-        float4 C00 = NoisyTex.Load(int3(clamp(Base + int2(0, 0), int2(0, 0), MaxP), 0));
-        float4 C10 = NoisyTex.Load(int3(clamp(Base + int2(1, 0), int2(0, 0), MaxP), 0));
-        float4 C01 = NoisyTex.Load(int3(clamp(Base + int2(0, 1), int2(0, 0), MaxP), 0));
-        float4 C11 = NoisyTex.Load(int3(clamp(Base + int2(1, 1), int2(0, 0), MaxP), 0));
-        float4 C = lerp(lerp(C00, C10, Frac.x), lerp(C01, C11, Frac.x), Frac.y);
-        OutColor[DTid.xy] = all(isfinite(C.rgb)) ? float4(max(C.rgb, 0.0), 1.0) : float4(0.0, 0.0, 0.0, 1.0);
-    }
 }

@@ -17,8 +17,6 @@ public:
 
     bool IsHardwareActive() const { return FNvidiaDLSSContext::Get().IsSuperResAvailable(); }
 
-    FIntPoint GetRenderSize(const FIntPoint& DisplaySize) const;
-
     // Evaluates NVIDIA NGX DLSS-SR / DLAA when available; otherwise returns invalid handle so caller falls back to TAAPass.
     FRDGTextureHandle AddToRDG(
         FRDGBuilder& Builder,

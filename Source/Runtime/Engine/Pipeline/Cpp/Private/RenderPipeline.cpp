@@ -96,7 +96,43 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
             GraphAsset.SetStagePos("PostProcess", 2840.0f, PY);
         }
     }
-    if (GraphAsset.GetStageImpl("TemporalAA") == "DLSSPass" && !DLSSPass.IsHardwareActive())
+    // Backward-compatible migration: move legacy GIDenoiser=DLRRDenoiserPass to TemporalAA=DLRRDenoiserPass
+    if (GraphAsset.GetStageImpl("GIDenoiser") == "DLRRDenoiserPass")
+    {
+        if (DLRRPass.IsHardwareActive())
+        {
+            GraphAsset.SetStageImpl("TemporalAA", "DLRRDenoiserPass");
+            GraphAsset.SetStageImpl("GIDenoiser", "NullRenderPass");
+        }
+        else
+        {
+            GraphAsset.SetStageImpl("GIDenoiser", "SVGFDenoiserPass");
+        }
+    }
+    if (GraphAsset.GetStageImpl("TemporalAA") == "DLRRDenoiserPass")
+    {
+        if (DLRRPass.IsHardwareActive())
+        {
+            const FString CurGI = GraphAsset.GetStageImpl("GIDenoiser");
+            if (CurGI != "NullRenderPass")
+            {
+                if (!CurGI.empty() && CurGI != "DLRRDenoiserPass")
+                {
+                    LastTraditionalGIDenoiser = CurGI;
+                }
+                GraphAsset.SetStageImpl("GIDenoiser", "NullRenderPass");
+            }
+        }
+        else
+        {
+            GraphAsset.SetStageImpl("TemporalAA", DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass");
+            if (GraphAsset.GetStageImpl("GIDenoiser") == "NullRenderPass")
+            {
+                GraphAsset.SetStageImpl("GIDenoiser", LastTraditionalGIDenoiser);
+            }
+        }
+    }
+    else if (GraphAsset.GetStageImpl("TemporalAA") == "DLSSPass" && !DLSSPass.IsHardwareActive())
     {
         GraphAsset.SetStageImpl("TemporalAA", "TAAPass");
     }
@@ -111,7 +147,6 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
 void FRenderPipeline::ResetHistoryResources()
 {
     SkeletalSkinningPass.ResetHistoryResources();
-    SSGIPass.ResetHistoryResources();
     ReSTIRGIPass.ResetHistoryResources();
     SVGFDenoiserPass.ResetHistoryResources();
     ReLAXDenoiserPass.ResetHistoryResources();
@@ -232,15 +267,15 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("Shadow",                 LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  EPipelineDomain::Rasterization, "CascadedShadowPass",           { "CascadedShadowPass" });
     AddStage("DeferredLighting",       LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, EPipelineDomain::Rasterization, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
     AddStage("GlobalIllumination",     LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  EPipelineDomain::Rasterization, "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
-    AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass" });
-    AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "SpecularReflectionPass", "SpecReflTemporalPass", "LightingCompositePass" });
+    AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass" });
+    AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
     AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "ReSTIRPTPass",                 { "ReSTIRPTPass", "UnbiasedPathTracerPass", "DirectRayTracingPass" });
     AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
     AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass", "RayTracingReBLURDenoiserPass", "RayTracingDLRRDenoiserPass" });
     AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" });
     AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Shared,        "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
-    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域抗锯齿阶段"),       true,  EPipelineDomain::Rasterization, DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", { "DLSSPass", "TAAPass" });
+    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域重建与超分阶段"),   true,  EPipelineDomain::Rasterization, DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", { "DLSSPass", "DLRRDenoiserPass", "TAAPass" });
     AddStage("PostProcess",            LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  EPipelineDomain::Shared,        "ToneMappingPass",              { "ToneMappingPass" });
 }
 
@@ -268,15 +303,15 @@ void FRenderPipeline::RegisterBuiltinPasses()
     RegisterPassInstance("ClusteredDeferredLightingPass", &ClusteredDeferredPass,
         { "Clustered_BuildAABB", "Clustered_LightCull", "Clustered_DeferredLighting" });
     RegisterPassInstance("SSGIPass", &SSGIPass,
-        { "SSGI_RayMarch", "SSGI_TemporalFilter", "SSGI_SpatialDenoise_0", "SSGI_SpatialDenoise_1", "SSGI_SpatialDenoise_2" });
+        { "SSGI_RayMarch" });
     RegisterPassInstance("DDGIPass", &DDGIPass,
         { "DDGI_RayTrace", "DDGI_UpdateIrradiance", "DDGI_UpdateVisibility", "DDGI_Evaluate" });
     RegisterPassInstance("HybridGIPass", &HybridGIPass,
-        { "SSGI_RayMarch", "SSGI_TemporalFilter", "SSGI_SpatialDenoise_0", "SSGI_SpatialDenoise_1", "SSGI_SpatialDenoise_2",
+        { "SSGI_RayMarch",
           "DDGI_RayTrace", "DDGI_UpdateIrradiance", "DDGI_UpdateVisibility", "DDGI_Evaluate" });
     RegisterPassInstance("ReSTIRGIPass", &ReSTIRGIPass,
         { "ReSTIRGI_InitialSample", "ReSTIRGI_TemporalReuse", "ReSTIRGI_SpatialReuse_0", "ReSTIRGI_SpatialReuse_1",
-          "ReSTIRGI_Resolve", "ReSTIRGI_Atrous_0", "ReSTIRGI_Atrous_1", "ReSTIRGI_Atrous_2" });
+          "ReSTIRGI_Resolve" });
     RegisterPassInstance("SVGFDenoiserPass", &SVGFDenoiserPass,
         { "SVGF_Temporal", "SVGF_Atrous_0", "SVGF_Atrous_1", "SVGF_Atrous_2", "SVGF_Atrous_3" });
     RegisterPassInstance("ReLAXDenoiserPass", &ReLAXDenoiserPass,
@@ -284,9 +319,10 @@ void FRenderPipeline::RegisterBuiltinPasses()
     RegisterPassInstance("BilateralDenoiserPass", &BilateralDenoiserPass,
         { "Bilateral_Pass0", "Bilateral_Pass1" });
     RegisterPassInstance("DLRRDenoiserPass", &DLRRPass,
-        { "DLRR_GuidePack", "NVIDIA_DLRR_Evaluate", "NVIDIA_DLRR_UnifiedEvaluate" });
+        { "DLRR_GuidePack", "NVIDIA_DLRR_UnifiedEvaluate" });
     RegisterPassInstance("LightingCompositePass", &LightingCompositePass,
-        { "LightingCompositePass" });
+        { "IBL_IntegrateBRDFLUT", "IBL_GenerateSkyMip0", "IBL_PrefilterSkyGGX",
+          "SpecularReflectionPass", "SpecReflTemporalPass", "LightingCompositePass" });
     RegisterPassInstance("SkyAndCloudPass", &SkyAndCloudPass,
         { "SkyAndCloudPass" });
     RegisterPassInstance("TranslucencyPass", &TranslucencyPass,
@@ -481,13 +517,13 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         if (GIModeState.bUseSSGI)
         {
             FRDGTextureHandle SSGIFeedback = (GIMaxBounces <= 1u) ? DirectHDR : PrevCompositeHDR;
-            RawGIHandle = SSGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, SSGIFeedback, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false);
+            RawGIHandle = SSGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, SSGIFeedback, Ctx.View, Ctx.FrameIndex);
         }
         else if (GIModeState.bUseReSTIR)
         {
-            const bool bUseUnifiedDLRR = (Ctx.GetStageImpl("GIDenoiser", "SVGFDenoiserPass") == "DLRRDenoiserPass") &&
+            const bool bUseUnifiedDLRR = (Ctx.GetStageImpl("TemporalAA", "DLSSPass") == "DLRRDenoiserPass") &&
                                          DLRRPass.IsHardwareActive();
-            RawGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, /*bRunInternalDenoise=*/false, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene, bUseUnifiedDLRR);
+            RawGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene, bUseUnifiedDLRR);
         }
         Ctx.SetOutputTexture("RawGI", RawGIHandle);
 
@@ -509,9 +545,16 @@ void FRenderPipeline::RegisterBuiltinExecutors()
     {
         const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
         FRDGTextureHandle SSGIHandle = Ctx.GetInputTexture("RawGI", "RawGI");
+        const FString TAAImpl = Ctx.GetStageImpl("TemporalAA", "DLSSPass");
+        const bool bUnifiedDLRR = (TAAImpl == "DLRRDenoiserPass") && DLRRPass.IsHardwareActive();
         if (SSGIHandle.IsValid())
         {
-            if (Ctx.ImplTypeName == "SVGFDenoiserPass")
+            if (bUnifiedDLRR)
+            {
+                // Unified DLSS-RR at TemporalAA consumes combined linear HDR directly so albedo KD
+                // is modulated ONCE in LightingComposite; pass RawGI straight through with zero cost.
+            }
+            else if (Ctx.ImplTypeName == "SVGFDenoiserPass")
             {
                 SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
             }
@@ -523,15 +566,10 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             {
                 SSGIHandle = BilateralDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
             }
-            else if (Ctx.ImplTypeName == "DLRRDenoiserPass")
+            else if (Ctx.ImplTypeName == "NullRenderPass" && TAAImpl == "DLRRDenoiserPass" && !DLRRPass.IsHardwareActive())
             {
-                if (!DLRRPass.IsHardwareActive())
-                {
-                    // Automatic fallback when NGX SDK or RTX hardware is unavailable
-                    SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
-                }
-                // When NGX DLRR is active, pass raw diffuse irradiance to LightingComposite so albedo KD
-                // is modulated ONCE into combined scene HDR, then run DLUnified once at the TemporalAA stage.
+                // Non-RTX fallback when unified DLRR was requested but hardware is unavailable
+                SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
             }
             Ctx.SetOutputTexture("SSGIIrradiance", SSGIHandle);
             Ctx.Blackboard.PublishPin("SSGIIrradiance", SSGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
@@ -561,7 +599,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             const float SkyIBLScale = (Ctx.Scene.DirectionalLight.Intensity > 1e-4f)
                 ? std::min(Ctx.Scene.DirectionalLight.Intensity / 2.0f, 1.0f)
                 : 0.0f;
-            const bool bUnifiedDLRR = (Ctx.GetStageImpl("GIDenoiser", "SVGFDenoiserPass") == "DLRRDenoiserPass") &&
+            const bool bUnifiedDLRR = (Ctx.GetStageImpl("TemporalAA", "DLSSPass") == "DLRRDenoiserPass") &&
                                       DLRRPass.IsHardwareActive();
             LightingCompositePass.AddToRDG(Ctx.Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, CurrCompositeHDR, Ctx.View, GIModeState.GIMode, GIIntensity, SkyIBLScale, PrevCompositeHDR, &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex, !bUnifiedDLRR);
             FinalHDR = CurrCompositeHDR;
@@ -617,18 +655,30 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         FRDGTextureHandle FinalHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
         const FIntPoint* DisplaySizePtr = Ctx.Blackboard.Find<FIntPoint>();
         const FIntPoint DisplaySize = DisplaySizePtr ? *DisplaySizePtr : Ctx.View.ViewportSize;
-        const bool bUnifiedDLRR = (Ctx.GetStageImpl("GIDenoiser", "SVGFDenoiserPass") == "DLRRDenoiserPass") &&
-                                  DLRRPass.IsHardwareActive();
 
-        if (bUnifiedDLRR)
+        if (Ctx.ImplTypeName == "DLRRDenoiserPass")
         {
-            // Single unified NGX DLUnified pass: denoises combined linear HDR + upscales RenderSize -> DisplaySize
-            FRDGTextureHandle UnifiedHDR = DLRRPass.AddUnifiedToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, DisplaySize);
-            if (!UnifiedHDR.IsValid())
+            if (DLRRPass.IsHardwareActive())
             {
-                UnifiedHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex, &DisplaySize);
+                // Single unified NGX DLUnified pass: denoises combined linear HDR + upscales RenderSize -> DisplaySize
+                FRDGTextureHandle UnifiedHDR = DLRRPass.AddUnifiedToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, DisplaySize);
+                if (!UnifiedHDR.IsValid())
+                {
+                    UnifiedHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex, &DisplaySize);
+                }
+                FinalHDR = UnifiedHDR;
             }
-            FinalHDR = UnifiedHDR;
+            else
+            {
+                FRDGTextureHandle FallbackHDR = DLSSPass.IsHardwareActive()
+                    ? DLSSPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, DisplaySize)
+                    : FRDGTextureHandle{};
+                if (!FallbackHDR.IsValid())
+                {
+                    FallbackHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex, &DisplaySize);
+                }
+                FinalHDR = FallbackHDR;
+            }
         }
         else if (Ctx.ImplTypeName == "DLSSPass")
         {
@@ -843,6 +893,56 @@ const FRenderPass* FRenderPipeline::GetActivePass(const FString& StageId) const
     return GetPassByTypeName(StageId, Impl);
 }
 
+FString FRenderPipeline::ApplyStageImplWithCoupling(const FString& StageId, const FString& NewImpl)
+{
+    const FString PrevTAA = GraphAsset.GetStageImpl("TemporalAA", "DLSSPass");
+    const FString PrevGI  = GraphAsset.GetStageImpl("GIDenoiser", "SVGFDenoiserPass");
+    if (PrevGI == "SVGFDenoiserPass" || PrevGI == "ReLAXDenoiserPass" || PrevGI == "BilateralDenoiserPass")
+    {
+        LastTraditionalGIDenoiser = PrevGI;
+    }
+
+    GraphAsset.SetStageImpl(StageId, NewImpl);
+    FString Hint;
+
+    if (StageId == "TemporalAA" && NewImpl == "DLRRDenoiserPass")
+    {
+        if (GraphAsset.GetStageImpl("GIDenoiser") != "NullRenderPass")
+        {
+            GraphAsset.SetStageImpl("GIDenoiser", "NullRenderPass");
+            Hint = "已自动置空独立 GI 降噪（由 DLRR 统一重建）";
+        }
+    }
+    else if (StageId == "TemporalAA" && PrevTAA == "DLRRDenoiserPass" && NewImpl != "DLRRDenoiserPass")
+    {
+        if (GraphAsset.GetStageImpl("GIDenoiser") == "NullRenderPass")
+        {
+            const FString RestoreGI = (!LastTraditionalGIDenoiser.empty() && LastTraditionalGIDenoiser != "NullRenderPass")
+                ? LastTraditionalGIDenoiser
+                : FString("SVGFDenoiserPass");
+            GraphAsset.SetStageImpl("GIDenoiser", RestoreGI);
+            Hint = "已自动恢复 GI 降噪 (" + RestoreGI + ")";
+        }
+    }
+    else if (StageId == "GIDenoiser" && NewImpl != "NullRenderPass" && NewImpl != "DLRRDenoiserPass")
+    {
+        LastTraditionalGIDenoiser = NewImpl;
+        if (PrevTAA == "DLRRDenoiserPass")
+        {
+            const FString FallbackTAA = DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass";
+            GraphAsset.SetStageImpl("TemporalAA", FallbackTAA);
+            Hint = "已自动将 TemporalAA 切回 " + FallbackTAA;
+        }
+    }
+
+    ResetHistoryResources();
+    if (StageId == "GIDenoiser" || StageId == "TemporalAA" || StageId == "RayTracingDenoiser")
+    {
+        FNvidiaDLSSContext::Get().RequestHistoryReset();
+    }
+    return Hint;
+}
+
 void FRenderPipeline::BuildFrame(
     FRDGBuilder& Builder,
     const FScene& Scene,
@@ -908,9 +1008,8 @@ void FRenderPipeline::BuildFrameForViewport(
     RenderView.RenderSize = View.ViewportSize;
     RenderView.DisplaySize = View.ViewportSize;
     const auto ItTAA = StageImpls.find("TemporalAA");
-    const auto ItDN  = StageImpls.find("GIDenoiser");
     const bool bUseUnifiedDLRR = (ActiveMode == ERenderPipelineMode::Rasterization) &&
-                                 (ItDN != StageImpls.end() && ItDN->second == "DLRRDenoiserPass") &&
+                                 (ItTAA != StageImpls.end() && ItTAA->second == "DLRRDenoiserPass") &&
                                  DLRRPass.IsHardwareActive();
     const bool bUseDLSSSR = !bUseUnifiedDLRR &&
                             (ActiveMode == ERenderPipelineMode::Rasterization) &&

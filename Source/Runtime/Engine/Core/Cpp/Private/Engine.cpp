@@ -911,6 +911,7 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         else if (InitParams.GIResScaleOverride == "full")    Pipeline.ReSTIRGIPass.ResolutionMode = EReSTIRGIResMode::Full;
         else                                                 Pipeline.ReSTIRGIPass.ResolutionMode = EReSTIRGIResMode::Auto;
     }
+    bool bLegacyDenoiserDLRR = false;
     if (!InitParams.DenoiserOverride.empty())
     {
         if (InitParams.DenoiserOverride == "off")
@@ -920,18 +921,25 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         else if (InitParams.DenoiserOverride == "bilateral")
             Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "BilateralDenoiserPass");
         else if (InitParams.DenoiserOverride == "dlrr")
-            Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "DLRRDenoiserPass");
+            bLegacyDenoiserDLRR = true;
         else
             Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", "SVGFDenoiserPass");
     }
     if (!InitParams.TAAOverride.empty())
     {
         if (InitParams.TAAOverride == "off")
-            Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", "NullRenderPass");
+            Pipeline.ApplyStageImplWithCoupling("TemporalAA", "NullRenderPass");
         else if (InitParams.TAAOverride == "dlss")
-            Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", "DLSSPass");
+            Pipeline.ApplyStageImplWithCoupling("TemporalAA", "DLSSPass");
+        else if (InitParams.TAAOverride == "dlrr")
+            Pipeline.ApplyStageImplWithCoupling("TemporalAA", "DLRRDenoiserPass");
         else
-            Pipeline.GetGraphAsset().SetStageImpl("TemporalAA", "TAAPass");
+            Pipeline.ApplyStageImplWithCoupling("TemporalAA", "TAAPass");
+    }
+    if (bLegacyDenoiserDLRR)
+    {
+        // Preserve legacy CLI semantics (--denoiser dlrr [--taa dlss]) by promoting to unified TemporalAA=DLRRDenoiserPass
+        Pipeline.ApplyStageImplWithCoupling("TemporalAA", "DLRRDenoiserPass");
     }
     if (!InitParams.DLSSQualityOverride.empty())
     {
@@ -1708,7 +1716,8 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     const auto TAAIt = FrameStageImpls.find("TemporalAA");
     const bool bEnableJitter = (FramePipelineMode == ERenderPipelineMode::Rasterization) &&
                                (TAAIt == FrameStageImpls.end() || TAAIt->second.empty() ||
-                                TAAIt->second == "TAAPass" || TAAIt->second == "DLSSPass");
+                                TAAIt->second == "TAAPass" || TAAIt->second == "DLSSPass" ||
+                                TAAIt->second == "DLRRDenoiserPass");
     const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec, bEnableJitter);
     FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
     FrameScene.SceneBounds = ActiveWorld->SceneBounds;

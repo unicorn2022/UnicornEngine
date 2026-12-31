@@ -244,43 +244,52 @@ void FEngineEscMenu::DrawRenderSettingsTab(FGameModeContext& Ctx, const FEngineE
             }
         }
 
-        const FString DenImpl = Graph.GetStageImpl("GIDenoiser", "DLRRDenoiserPass");
+        const FString TAAImpl = Graph.GetStageImpl("TemporalAA", "DLSSPass");
+        const FString DenImpl = Graph.GetStageImpl("GIDenoiser", "SVGFDenoiserPass");
         ImGui::TextUnformatted("GI 降噪器 (GIDenoiser)");
+        if (TAAImpl == "DLRRDenoiserPass")
+        {
+            ImGui::SameLine();
+            ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f), "(已由 DLSS-RR 统一神经重建接管)");
+        }
         const FOpt DenOpts[] = {
-            { "DLRR",       "DLRRDenoiserPass" },
             { "SVGF",       "SVGFDenoiserPass" },
             { "ReLAX",      "ReLAXDenoiserPass" },
             { "Bilateral",  "BilateralDenoiserPass" },
             { "关闭##Den",  "NullRenderPass" }
         };
-        for (int i = 0; i < 5; ++i)
+        for (int i = 0; i < 4; ++i)
         {
             if (i > 0) ImGui::SameLine();
             if (ImGui::RadioButton(DenOpts[i].Label, DenImpl == DenOpts[i].Impl))
-                Graph.SetStageImpl("GIDenoiser", DenOpts[i].Impl);
+                Pipeline->ApplyStageImplWithCoupling("GIDenoiser", DenOpts[i].Impl);
         }
 
-        const FString TAAImpl = Graph.GetStageImpl("TemporalAA", "DLSSPass");
         const bool bDLSSAvail = Pipeline->DLSSPass.IsHardwareActive();
-        ImGui::TextUnformatted("抗锯齿与超分 (TemporalAA)");
-        if (ImGui::RadioButton("DLSS", TAAImpl == "DLSSPass"))
-            Graph.SetStageImpl("TemporalAA", "DLSSPass");
+        const bool bDLRRAvail = Pipeline->DLRRPass.IsHardwareActive();
+        ImGui::TextUnformatted("时域重建与超分 (TemporalAA)");
+        if (ImGui::RadioButton("DLSS-SR", TAAImpl == "DLSSPass"))
+            Pipeline->ApplyStageImplWithCoupling("TemporalAA", "DLSSPass");
+        ImGui::SameLine();
+        if (ImGui::RadioButton("DLSS-RR (DLRR)", TAAImpl == "DLRRDenoiserPass"))
+            Pipeline->ApplyStageImplWithCoupling("TemporalAA", "DLRRDenoiserPass");
         ImGui::SameLine();
         if (ImGui::RadioButton("TAA", TAAImpl == "TAAPass"))
-            Graph.SetStageImpl("TemporalAA", "TAAPass");
+            Pipeline->ApplyStageImplWithCoupling("TemporalAA", "TAAPass");
         ImGui::SameLine();
         if (ImGui::RadioButton("关闭##TAA", TAAImpl == "NullRenderPass"))
-            Graph.SetStageImpl("TemporalAA", "NullRenderPass");
+            Pipeline->ApplyStageImplWithCoupling("TemporalAA", "NullRenderPass");
         ImGui::SameLine();
-        ImGui::TextDisabled(bDLSSAvail ? "(DLSS 硬件可用)" : "(硬件不支持，自动回退 TAA)");
+        ImGui::TextDisabled((bDLSSAvail || bDLRRAvail) ? "(NGX 硬件可用)" : "(硬件不支持，自动回退 TAA)");
 
-        if (TAAImpl == "DLSSPass" && bDLSSAvail)
+        if ((TAAImpl == "DLSSPass" && bDLSSAvail) || (TAAImpl == "DLRRDenoiserPass" && bDLRRAvail))
         {
             auto& DLSS = FNvidiaDLSSContext::Get();
             int QIdx = static_cast<int>(DLSS.GetQualityMode());
             const char* QItems[] = { "DLAA (1.00x)", "质量 (0.67x)", "平衡 (0.58x)", "性能 (0.50x)", "超性能 (0.33x)" };
             ImGui::SetNextItemWidth(220.0f);
-            if (ImGui::Combo("DLSS 质量档位", &QIdx, QItems, 5))
+            const char* Label = (TAAImpl == "DLRRDenoiserPass") ? "DLSS-RR (DLRR) 质量档位" : "DLSS-SR 质量档位";
+            if (ImGui::Combo(Label, &QIdx, QItems, 5))
             {
                 DLSS.SetQualityMode(static_cast<EDLSSQualityMode>(QIdx));
                 DLSS.RequestHistoryReset();

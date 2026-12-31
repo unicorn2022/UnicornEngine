@@ -156,6 +156,10 @@ public:
     const FRenderPass* GetActivePass(const FString& StageId) const;
     const FRenderPass* GetPassByTypeName(const FString& StageId, const FString& TypeName) const;
 
+    // Applies a stage implementation change and enforces mutual coupling between TemporalAA=DLRRDenoiserPass and GIDenoiser.
+    // Returns an optional user-facing status hint describing any automatic companion stage change.
+    FString ApplyStageImplWithCoupling(const FString& StageId, const FString& NewImpl);
+
     void SetExposure(float InExposure) { ToneMapPass.Exposure = InExposure; }
     float GetExposure() const { return ToneMapPass.Exposure; }
     void SetGIIntensity(float InIntensity) { GIIntensity = std::clamp(InIntensity, 0.0f, 3.0f); }
@@ -256,4 +260,5 @@ private:
     TArray<FString> LatestPublishedPinNames;
 
     bool bInitialized = false;
+    FString LastTraditionalGIDenoiser = "SVGFDenoiserPass";
 };

@@ -156,7 +156,7 @@ DEFAULT_CASES = [
         "sponza_dlss_dlrr_pipeline",
         0,
         "Content/Scenes/Sponza/Sponza.uscene",
-        ["--gi", "restir", "--denoiser", "dlrr", "--taa", "dlss", "--dlss-quality", "quality"],
+        ["--gi", "restir", "--taa", "dlrr", "--dlss-quality", "quality"],
         compare_golden=False,
         frames=12,
         max_seam_1px=3.0,

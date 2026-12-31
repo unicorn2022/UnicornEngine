@@ -146,6 +146,7 @@ bool FSVGFDenoiserPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, u
     FRHITextureDesc TexDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage };
     for (uint32 i = 0; i < 2; ++i)
     {
+        TexDesc.Format = EPixelFormat::R16G16B16A16_SFLOAT;
         TexDesc.DebugName = "SVGF_RadHist_" + std::to_string(i);
         HistoryRadiance[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
         TexDesc.DebugName = "SVGF_MomHist_" + std::to_string(i);

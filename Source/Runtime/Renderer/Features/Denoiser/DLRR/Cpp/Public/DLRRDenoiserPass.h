@@ -18,24 +18,15 @@ public:
 
     bool IsHardwareActive() const { return FNvidiaDLSSContext::Get().IsRayReconAvailable() && GuidePackPSO != nullptr; }
 
-    // Packs physical G-Buffer guides and evaluates NVIDIA NGX DLSS Ray Reconstruction (DLRR).
-    // Returns invalid handle if NGX DLRR is unavailable so caller falls back to SVGFDenoiserPass.
-    FIntPoint GetRenderSize(const FIntPoint& DisplaySize) const;
-
     // Evaluates unified full-frame NVIDIA NGX Ray Reconstruction (DLUnified) on combined linear HDR scene color
     // (Direct + modulated Diffuse GI + Specular) and upscales RenderView.ViewportSize -> DisplaySize in a single pass.
+    // Stage: TemporalAA (mutually exclusive with standalone GIDenoiser).
     FRDGTextureHandle AddUnifiedToRDG(
         FRDGBuilder& Builder,
         FRDGTextureHandle CombinedSceneHDR,
         const FGBufferTargets& GBuffer,
         const FSceneView& RenderView,
         const FIntPoint& DisplaySize);
-
-    FRDGTextureHandle AddToRDG(
-        FRDGBuilder& Builder,
-        FRDGTextureHandle NoisyGI,
-        const FGBufferTargets& GBuffer,
-        const FSceneView& View);
 
 private:
     FRenderPassDesc Desc;

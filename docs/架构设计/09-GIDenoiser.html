@@ -10,20 +10,31 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>09 · GIDenoiser 独立 GI 降噪阶段</h1>
-      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，通过 <code>Builder.GetTextureDesc(RawGIIrradiance)</code> <b>动态匹配上游 GI 实际追踪尺寸（1/2、1/3、1/4 或 1:1）</b>并按整数步长 <code>Scale = Full / Trace</code> 采样全分辨率深度/法线引导，将随机 GI 辐照度还原为干净稳定的间接漫反射。支持右键热切换 <b><code>SVGF</code>（默认）</b>、<b><code>ReLAX</code></b>、<b><code>Bilateral</code></b> 与<b>真实 NVIDIA NGX 硬件 <code>DLRR</code></b>（非 RTX 自动回退 SVGF）。</p>
-      <div class="badges"><span class="badge blue">SVGF (默认)</span><span class="badge">ReLAX</span><span class="badge">Bilateral</span><span class="badge">NGX DLRR 硬件光线重建</span></div>
+      <h1>09 · GIDenoiser 前置去调制 GI 降噪阶段</h1>
+      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，通过 <code>Builder.GetTextureDesc(RawGIIrradiance)</code> <b>动态匹配上游 GI 实际追踪尺寸（1/2、1/3、1/4 或 1:1）</b>并按整数步长 <code>Scale = Full / Trace</code> 采样全分辨率深度/法线引导，在<b>未乘 Albedo 的纯间接辐照度空间</b>执行边缘保持滤波。支持 <b><code>SVGF</code>（默认）</b>、<b><code>ReLAX</code></b> 与 <b><code>Bilateral</code></b> 三种前置降噪器；<b>统一神经重建 <code>NVIDIA DLSS-RR (DLRR)</code> 已归属 <a href="16-PostProcess-Engine-Editor.html#taa">16 · TemporalAA 阶段</a></b>，启用时本阶段自动置空零开销直通。</p>
+      <div class="badges"><span class="badge blue">SVGF (默认)</span><span class="badge">ReLAX</span><span class="badge">Bilateral</span><span class="badge purple">与 DLRR 自动互斥联动</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#passes">1. 四种降噪实现逐 Pass 详解</a>
-      <a href="#unified-dlrr">2. 统一 DLRR (DLUnified) 协作机制</a>
-      <a href="#files">3. 对应源码文件</a>
+      <a href="#why">1. 为何 TAA / DLSS-SR 仍需独立 GI 降噪？</a>
+      <a href="#passes">2. 三种前置降噪实现逐 Pass 详解</a>
+      <a href="#coupling">3. 与 TemporalAA = DLRR 的自动互斥联动规则</a>
+      <a href="#files">4. 对应源码文件</a>
     </nav>
 
+    <section class="card prose" id="why">
+      <h2>1. 为何传统 TAA / DLSS-SR 仍需独立 GI 降噪？</h2>
+      <ul>
+        <li><b>去调制空间 vs 调制后颜色空间</b>：本阶段在未乘 <code>BaseColor</code> 的纯间接辐照度上做大半径 À-Trous 滤波，抹平 1-SPP 蒙特卡洛噪点而不模糊砖缝、文字等贴图；<code>TAA / DLSS-SR</code> 面对的是已乘 Albedo 的 <code>SceneColorHDR</code>，无法替代大半径降噪。</li>
+        <li><b>邻域裁剪不适配高频蒙特卡洛噪声</b>：TAA 的 <code>3×3</code> 邻域盒在强噪点下剧烈跳动，导致颗粒沸腾或拖影。</li>
+        <li><b>低分辨率降噪再双边上采样更省带宽</b>：在 GI 追踪分辨率（1/2~1/4 边长）完成滤波再由 <code>LightingComposite</code> 联合双边上采样至全屏，远比满屏噪声丢给 TAA 干净高效。</li>
+        <li><b>唯一例外：<code>DLSS-RR (DLRR)</code></b>：NVIDIA 神经光线重建同时消费反照率、法线粗糙度、线性深度与未降噪 HDR，单次推理完成「GI/反射降噪 + 抗锯齿/超分」，因此归属 <a href="16-PostProcess-Engine-Editor.html#taa">TemporalAA 阶段</a>。</li>
+      </ul>
+    </section>
+
     <section class="card prose" id="passes">
-      <h2>1. 四种降噪实现逐 Pass 详解</h2>
+      <h2>2. 三种前置降噪实现逐 Pass 详解</h2>
 
       <div class="pass-card compute">
         <div class="pass-header"><h3>SVGF_Temporal &amp; SVGF_Atrous_0..3</h3><span class="pass-badge compute">Compute · 默认</span></div>
@@ -31,10 +42,7 @@
           <div class="pass-io-box"><strong>Reads</strong><ul><li><code>RawGI</code>、G-Buffer、<code>SceneDepth</code>、<code>MotionVector</code></li><li>上一帧历史辐射度与亮度矩 <code>(μ₁, μ₂)</code></li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SSGIIrradiance</code>（与上游 <code>RawGI</code> 同尺寸的降噪后间接辐照度）</li></ul></div>
         </div>
-        <p>时域重投影（2×2 双线性，门控 <code>RelZ &lt; 0.045 &amp;&amp; dot &gt; 0.85</code>）+ 深度/法线门控 3×3 邻域矩 + 运动自适应 <code>MaxHistLen = lerp(32, 8)</code> 与 <code>MinAlpha = lerp(0.04, 0.18)</code> + <b>6σ 柔夹取 / 8σ 尖峰限制</b> + <code>HistLen &lt; 4</code> 方差自举；随后执行 4 轮（<code>Step = 1, 2, 4, 8</code>）深度/法线/方差引导 À-Trous 滤波（<code>PhiLum = max(sqrt(Var) * 2.5, 0.08)</code>）。</p>
-        <div class="callout warn">
-          <b>代码实查潜在显存 Bug（<code>SVGFDenoiserPass.cpp:140–150</code>）：</b><code>EnsureHistoryResources</code> 在循环 <code>i = 0</code> 末尾将 <code>TexDesc.Format</code> 改为 <code>R32G32B32A32_SFLOAT</code> 后未在 <code>i = 1</code> 重置回 <code>RGBA16F</code>，导致 <code>SVGF_RadHist_1</code> 与 <code>SVGF_MomHist_1</code> 误分配双倍显存（<code>RGBA32F</code>）。
-        </div>
+        <p>时域重投影（2×2 双线性，门控 <code>RelZ &lt; 0.045 &amp;&amp; dot &gt; 0.85</code>）+ 深度/法线门控 3×3 邻域矩 + 运动自适应 <code>MaxHistLen = lerp(32, 8)</code> 与 <code>MinAlpha = lerp(0.04, 0.18)</code> + <b>6σ 柔夹取 / 8σ 尖峰限制</b> + <code>HistLen &lt; 4</code> 方差自举；随后执行 4 轮（<code>Step = 1, 2, 4, 8</code>）深度/法线/方差引导 À-Trous 滤波（<code>PhiLum = max(sqrt(Var) * 2.5, 0.08)</code>）。<i>注：已修复 <code>SVGFDenoiserPass.cpp</code> 循环内 <code>TexDesc.Format</code> 未重置导致 <code>i=1</code> 历史贴图误分配为 <code>RGBA32F</code> 的双倍显存 Bug。</i></p>
         <span class="pseudo-label">À-Trous 核心权重（伪代码）</span>
         <pre class="pseudo">phi_lum = max(4.0 * sqrt(max(mu2 - mu1^2, 0)), 0.08)
 for (dx, dy) in 3x3:
@@ -73,35 +81,29 @@ for (dx, dy) in 3x3:
           <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/Bilateral/Shaders/BilateralDenoise.usf</span>
         </div>
       </div>
-
-      <div class="pass-card ngx">
-        <div class="pass-header"><h3>DLRR_GuidePack &amp; NVIDIA_DLRR_UnifiedEvaluate / NVIDIA_DLRR_Evaluate</h3><span class="pass-badge ngx">Compute · NVIDIA NGX</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>GBufferA / B</code>、<code>SceneDepth</code>、<code>MotionVector</code>、<code>CombinedSceneHDR</code>（或 <code>RawGI</code>）</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>引导纹理（<code>DiffuseAlbedo / SpecularAlbedo / NormalRoughness / LinearDepth / SpecHitDist</code>）</li><li><code>DLRR_UnifiedOutputHDR</code>（或 <code>DLRR_OutputHDR</code>）</li></ul></div>
-        </div>
-        <p>真实接入 <code>NVIDIA NGX SDK v310.5.3</code>（<code>NGX_VULKAN_EVALUATE_DLSSD_EXT</code>，已修复正号像素抖动偏移 <code>JitterPx</code>）。若当前设备不支持 RTX/NGX，自动无缝回退至 <code>SVGFDenoiserPass</code>。</p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Cpp/Private/DLRRDenoiserPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Shaders/DLRRGuidePack.usf</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSContext.cpp</span>
-        </div>
-      </div>
     </section>
 
-    <section class="card prose" id="unified-dlrr">
-      <h2>2. 光栅化统一 DLRR（<code>DLUnified</code>）协作机制</h2>
-      <p>当 <code>GIDenoiser</code> 设为 <code>DLRRDenoiserPass</code> 且硬件可用时，为了避免漫反射反照率 <code>KD</code> 被重复调制或二次降噪：<code>GIDenoiser</code> 将原始漫反射辐照度直接透传至 <code>LightingComposite</code>，在那里<b>仅调制一次反照率</b>合成至线性 HDR；随后在 <code>TemporalAA</code> 阶段调用<b>单次 <code>NVIDIA_DLRR_UnifiedEvaluate</code></b>，同时完成联合降噪与 <code>RenderSize → DisplaySize</code> 神经超分。</p>
+    <section class="card prose" id="coupling">
+      <h2>3. 与 <code>TemporalAA = DLRRDenoiserPass</code> 的自动互斥联动规则</h2>
+      <p>统一由 <code>FRenderPipeline::ApplyStageImplWithCoupling()</code> 强制维护（特效图右键菜单、ESC 菜单与 CLI 参数均走同一入口）：</p>
+      <table>
+        <thead><tr><th>用户操作</th><th>自动联动结果</th><th>运行期效果</th></tr></thead>
+        <tbody>
+          <tr><td>将 <code>TemporalAA</code> 切为 <code>DLRRDenoiserPass</code></td><td>记忆原传统 <code>GIDenoiser</code> 并将 <code>GIDenoiser</code> 置为 <code>NullRenderPass</code></td><td>特效图显示「已由 DLRR 统一重建接管」，<code>RawGI</code> 直通 <code>LightingComposite</code> 仅调制一次反照率</td></tr>
+          <tr><td>将 <code>TemporalAA</code> 切回 <code>DLSSPass / TAAPass / Null</code></td><td>若 <code>GIDenoiser</code> 为空，自动恢复记忆的前置降噪器（默认 <code>SVGF</code>）</td><td>无缝回到标准两段式（低分辨率去调制 GI 降噪 → 合成 → TAA/DLSS-SR）</td></tr>
+          <tr><td>在 <code>DLRR</code> 激活时手动启用 <code>SVGF / ReLAX / Bilateral</code></td><td>自动将 <code>TemporalAA</code> 切回 <code>DLSSPass</code>（不支持则 <code>TAAPass</code>）</td><td>避免重复降噪与双重拖影</td></tr>
+          <tr><td>旧版 <code>.ugraph</code> / <code>--denoiser dlrr</code></td><td>初始化阶段自动迁移为 <code>TemporalAA = DLRRDenoiserPass</code> + <code>GIDenoiser = Null</code></td><td>100% 向后兼容；非 RTX 设备自动回退 <code>SVGF + DLSS/TAA</code></td></tr>
+        </tbody>
+      </table>
     </section>
 
     <section class="card" id="files">
-      <h2>3. 对应源码文件</h2>
+      <h2>4. 对应源码文件</h2>
       <div class="file-list">
         <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/SVGF/Cpp/Private/SVGFDenoiserPass.cpp</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/ReLAX/Cpp/Private/ReLAXDenoiserPass.cpp</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/Bilateral/Cpp/Private/BilateralDenoiserPass.cpp</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Cpp/Private/DLRRDenoiserPass.cpp</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSContext.cpp</span>
+        <span class="file-tag">Source/Runtime/Engine/Pipeline/Cpp/Private/RenderPipeline.cpp</span>
       </div>
     </section>
 

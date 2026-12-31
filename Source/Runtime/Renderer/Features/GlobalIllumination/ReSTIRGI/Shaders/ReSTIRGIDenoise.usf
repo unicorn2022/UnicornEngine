@@ -1,5 +1,5 @@
 // ============================================================================
-// ReSTIR GI Pass 4: Final Resolve + Temporal EMA & Edge-Avoiding A-Trous Denoise
+// ReSTIR GI Pass 4: Final Resolve (Denoising handled by GIDenoiser / DLRR)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
@@ -9,27 +9,7 @@ struct FReSTIRResolvePC
     uint ViewBufIdx;
     uint ResBufIdx;
     uint CurrDNIdx;
-    uint PrevDNIdx;
-    uint MotionVecIdx;
-    uint PrevFinalIdx;
-    uint LinearSamplerIdx;
-    uint NearestSamplerIdx;
-    uint OutCurrFinalUavIdx;
-    uint bHasHistory;
-    uint Pad0;
-    uint Pad1;
-};
-
-struct FReSTIRDenoisePC
-{
-    uint ViewBufIdx;
-    uint SrcTexIdx;
-    uint CurrDNIdx;
-    uint OutTexUavIdx;
-    uint StepSize;
-    uint Pad0;
-    uint Pad1;
-    uint Pad2;
+    uint OutIrrUavIdx;
 };
 
 [[vk::push_constant]]
@@ -121,7 +101,7 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 G
 
     Texture2D CurrDN = BindlessTextures[NonUniformResourceIndex(ResolvePC.CurrDNIdx)];
     ByteAddressBuffer ResBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ResBufIdx)];
-    RWTexture2D<float4> OutFinal = BindlessStorageImages[NonUniformResourceIndex(ResolvePC.OutCurrFinalUavIdx)];
+    RWTexture2D<float4> OutFinal = BindlessStorageImages[NonUniformResourceIndex(ResolvePC.OutIrrUavIdx)];
 
     // M26-2: Cooperative 10x10 load with 1px halo eliminates 8x8 workgroup block seams
     int2 TileOrigin = int2(Gid.xy) * 8 - int2(1, 1);
@@ -160,94 +140,5 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 G
 
     float3 CurrIrr = SResolveIrr[GTid.y + 1u][GTid.x + 1u];
     float ValidConf = SResolveValid[GTid.y + 1u][GTid.x + 1u];
-
-    float M1 = 0.0;
-    float M2 = 0.0;
-    float Count = 0.0;
-    [unroll]
-    for (int dy = -1; dy <= 1; ++dy)
-    {
-        [unroll]
-        for (int dx = -1; dx <= 1; ++dx)
-        {
-            int nx = int(GTid.x) + 1 + dx;
-            int ny = int(GTid.y) + 1 + dy;
-            if (SResolveValid[ny][nx] > 0.5)
-            {
-                float L = Luminance(SResolveIrr[ny][nx]);
-                M1 += L;
-                M2 += L * L;
-                Count += 1.0;
-            }
-        }
-    }
-    // Only apply local outlier clamp when running standalone internal denoise (without downstream SVGF/DLRR)
-    if (ResolvePC.bHasHistory != 0u && Count >= 3.0)
-    {
-        float Mean = M1 / Count;
-        float Variance = max(M2 / Count - Mean * Mean, 0.0);
-        float Sigma = sqrt(Variance);
-        float Limit = max(Mean + 8.0 * max(Sigma, 0.5), 32.0);
-        float CurrLum = Luminance(CurrIrr);
-        if (CurrLum > Limit)
-        {
-            CurrIrr *= (Limit / CurrLum);
-        }
-    }
-
-    float3 FinalIrr = CurrIrr;
-    float FinalConf = ValidConf;
-
-    if (ResolvePC.bHasHistory != 0u)
-    {
-        SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(ResolvePC.NearestSamplerIdx)];
-        SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(ResolvePC.LinearSamplerIdx)];
-        Texture2D MVTex       = BindlessTextures[NonUniformResourceIndex(ResolvePC.MotionVecIdx)];
-        Texture2D PrevDN      = BindlessTextures[NonUniformResourceIndex(ResolvePC.PrevDNIdx)];
-        Texture2D PrevFinal   = BindlessTextures[NonUniformResourceIndex(ResolvePC.PrevFinalIdx)];
-
-        uint FullW = 1u, FullH = 1u;
-        MVTex.GetDimensions(FullW, FullH);
-        uint2 Scale = uint2(max(1u, FullW / max(HalfW, 1u)), max(1u, FullH / max(HalfH, 1u)));
-        uint2 FullPx = min(DTid.xy * Scale, uint2(FullW - 1u, FullH - 1u));
-        float2 HalfSize = float2(float(HalfW), float(HalfH));
-        float2 MV = MVTex.Load(int3(FullPx, 0)).xy;
-        float2 PrevPos = float2(DTid.xy) - MV * HalfSize;
-
-        if (all(PrevPos >= -0.5) && all(PrevPos <= HalfSize - 0.5))
-        {
-            int2 Base = int2(floor(PrevPos));
-            float2 F = frac(PrevPos);
-            int2 MaxPx = int2(int(HalfW) - 1, int(HalfH) - 1);
-
-            float4 HistSum = float4(0.0, 0.0, 0.0, 0.0);
-            float WSum = 0.0;
-            [unroll]
-            for (int dy = 0; dy <= 1; ++dy)
-            {
-                [unroll]
-                for (int dx = 0; dx <= 1; ++dx)
-                {
-                    int2 TapPx = clamp(Base + int2(dx, dy), int2(0, 0), MaxPx);
-                    float4 TapDN = PrevDN.Load(int3(TapPx, 0));
-                    float DepthDiff = abs(TapDN.x - DN.x) / max(DN.x, 10.0);
-                    if (TapDN.x > 1e-4 && DepthDiff < 0.035 && dot(TapDN.yzw, DN.yzw) > 0.90)
-                    {
-                        float W = (dx == 0 ? (1.0 - F.x) : F.x) * (dy == 0 ? (1.0 - F.y) : F.y);
-                        HistSum += PrevFinal.Load(int3(TapPx, 0)) * W;
-                        WSum += W;
-                    }
-                }
-            }
-            if (WSum > 1e-3)
-            {
-                float4 Hist = HistSum / WSum;
-                float Alpha = 0.12;
-                FinalIrr = lerp(Hist.rgb, CurrIrr, Alpha);
-                FinalConf = lerp(Hist.a, ValidConf, Alpha);
-            }
-        }
-    }
-
-    OutFinal[DTid.xy] = float4(FinalIrr, FinalConf);
+    OutFinal[DTid.xy] = float4(CurrIrr, ValidConf);
 }

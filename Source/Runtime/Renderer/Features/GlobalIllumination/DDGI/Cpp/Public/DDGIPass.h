@@ -58,9 +58,8 @@ private:
     FRHIComputePipelineStateRef EvaluatePSO;
 
     FRHITextureRef IrradianceAtlas[2]; // R16G16B16A16_SFLOAT (640x320)
-    FRHITextureRef VisibilityAtlas[2]; // R16G16_SFLOAT (1152x576)
-    FRHIBufferRef ProbeDataBuffer;     // 2048 x 16B
-    FRHIBufferRef RayRadianceBuffer;   // 2048 x 64 x 16B
+    FRHITextureRef VisibilityAtlas[2]; // R32G32_SFLOAT (1152x576)
+    FRHIBufferRef RayRadianceBuffer;   // 2048 x 128 x 16B
     FRHIBufferRef VolumeUniformBuffers[GMaxFramesInFlight];
     FRHIBufferRef PointLightBuffers[GMaxFramesInFlight];
 

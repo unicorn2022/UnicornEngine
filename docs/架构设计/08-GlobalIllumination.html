@@ -34,7 +34,7 @@
           <tr><td><code>Half / Third / Quarter / Full</code></td><td><code>2 / 3 / 4 / 1</code></td><td><code>1/4 / 1/9 / 1/16 / 1/1</code></td><td>可在编辑器属性检视器实时切换</td></tr>
         </tbody>
       </table>
-      <p><b>持久化显存 = <code>304 B/追踪像素</code></b>：4 份 <code>64 B</code> 蓄水池（<code>Init / Temp / History[2]</code> = 256 B）+ <code>DepthNormalHistory[2]</code>（<code>RGBA32F</code> = 32 B）+ <code>FinalHistory[2]</code>（<code>RGBA16F</code> = 16 B）。960×540 下约 <b>150 MiB</b>；1080p 1:1 统一 DLRR 下约 <b>602 MiB</b>。另有 <code>FReSTIRViewUniformGPU</code>（352 B ×2）与 <code>PointLightBuffers</code>（64×32 B ×2）。</p>
+      <p><b>持久化显存 = <code>288 B/追踪像素</code></b>：4 份 <code>64 B</code> 蓄水池（<code>Init / Temp / History[2]</code> = 256 B）+ <code>DepthNormalHistory[2]</code>（<code>RGBA32F</code> = 32 B）。960×540 下约 <b>142 MiB</b>；1080p 1:1（<code>TemporalAA = DLRRDenoiserPass</code>）下约 <b>571 MiB</b>。另有 <code>FReSTIRViewUniformGPU</code>（352 B ×2）与 <code>PointLightBuffers</code>（64×32 B ×2）。<i>注：已清理永不启用的内部 <code>FinalHistory[2]</code> 与 <code>ReSTIRGIAtrous.usf</code>。</i></p>
       <p><b>64 B <code>FReSTIRReservoirGPU</code> 字段</b>：<code>0..11 SamplePos</code>(float3) | <code>12..15 WeightSum</code> | <code>16..27 SampleNormal</code> | <code>28..31 M</code> | <code>32..43 SampleRadiance</code> | <code>44..47 W</code> | <code>48..59 VisiblePos</code> | <code>60..63 Valid</code>。</p>
 
       <h3>1.2 逐 Pass 精确执行链（全部 Compute <code>[8,8,1]</code>）</h3>
@@ -83,11 +83,10 @@
       </div>
 
       <div class="pass-card compute">
-        <div class="pass-header"><h3>ReSTIRGI_Resolve（及可选内部 À-Trous）</h3><span class="pass-badge compute">Compute [8,8,1] · groupshared 10×10</span></div>
-        <p>协作加载 <code>10×10</code> 共享内存瓦片并输出 <code>RawGI = SampleRadiance * (NdotL * W / PI)</code>。<b>当独立 <code>GIDenoiser</code> 激活时（默认）零内部 EMA 与零 Clamp</b>，避免双重拖尾。</p>
+        <div class="pass-header"><h3>ReSTIRGI_Resolve</h3><span class="pass-badge compute">Compute [8,8,1] · groupshared 10×10</span></div>
+        <p>协作加载 <code>10×10</code> 共享内存瓦片并直接输出至 RDG 瞬态 <code>ReSTIRGIIrradiance</code>（<code>SampleRadiance * (NdotL * W / PI)</code>）。已移除死代码内部 À-Trous 与内部 EMA/Clamp，降噪统一交由 <code>GIDenoiser</code> 或 <code>TemporalAA = DLRRDenoiserPass</code> 处理。</p>
         <div class="file-list">
           <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIDenoise.usf</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIAtrous.usf</span>
         </div>
       </div>
     </section>
@@ -101,7 +100,7 @@
           <tr><td>射线数 / 探针</td><td><b>128 条/帧</b>（<code>262,144</code> 主射线/帧）</td><td>Spherical Fibonacci + 逐帧确定性正交旋转</td></tr>
           <tr><td>Irradiance 图集 [2]</td><td><code>640 × 320 RGBA16F</code>（<code>1.64 MB × 2</code>）</td><td><code>10×10</code> 块 = <code>8×8</code> 内部 + 1px 镜像边框；<code>.a = ProbeValidity</code></td></tr>
           <tr><td>Visibility 图集 [2]</td><td><code>1152 × 576 RG32F</code>（<code>5.31 MB × 2</code>）</td><td><code>18×18</code> 块 = <code>16×16</code> 内部 + 1px 镜像边框</td></tr>
-          <tr><td><code>RayRadianceBuffer</code></td><td><code>4.0 MiB</code>（<code>2048×128×16B</code>）</td><td>⚠️ 未登记为 RDG 缓冲依赖，手动过渡屏障</td></tr>
+          <tr><td><code>RayRadianceBuffer</code></td><td><code>4.0 MiB</code>（<code>2048×128×16B</code>）</td><td>⚠️ 未登记为 RDG 缓冲依赖，手动过渡屏障（已清理未使用的 <code>ProbeDataBuffer</code>）</td></tr>
         </tbody>
       </table>
       <ul>
@@ -121,7 +120,7 @@
 
     <section class="card prose" id="ssgi">
       <h2>3. <code>SSGIPass</code> 与 <code>HybridGIPass</code></h2>
-      <p><b><code>SSGI_RayMarch [8,8,1]</code></b>：固定半分辨率，每像素 <b>8 条</b>余弦半球射线 × <b>16 步</b>（4..32）二次方世界步进；第 4 步后若存在 Hi-Z 则采样 Mip 1 粗跳过，否则逐步骤查全分辨率深度 Mip 0。<b><code>HybridGIPass</code></b> 串联近场 SSGI 与远场 DDGI。</p>
+      <p><b><code>SSGI_RayMarch [8,8,1]</code></b>：固定半分辨率，每像素 <b>8 条</b>余弦半球射线 × <b>16 步</b>（4..32）二次方世界步进；第 4 步后若存在 Hi-Z 则采样 Mip 1 粗跳过，否则逐步骤查全分辨率深度 Mip 0。已移除永不启用的内部 <code>SSGITemporal / SSGISpatialDenoise</code> 与 6 张持久化历史贴图，并统一使用 352B <code>FReSTIRViewUniformGPU</code>（修复此前 256B 缓冲 96B 越界读取），原始辐照度直接交由 <code>GIDenoiser</code> 处理。<b><code>HybridGIPass</code></b> 串联近场 SSGI 与远场 DDGI。</p>
       <div class="file-list">
         <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/SSGI/Cpp/Private/SSGIPass.cpp</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/SSGI/Shaders/SSGIRayMarch.usf</span>
@@ -146,8 +145,7 @@
           <tr><td><b>P0</b></td><td><code>SpatialReuse</code> 可见性射线爆炸</td><td>4 邻居 × 正反向 = <b>8 射线/追踪像素</b>，开销远高于 Initial（1080p 1:1 双轮约 3,300 万射线/帧）。建议按高权重候选延迟/概率性检测反向可见性，或降低邻居数并缓存重建后的 <code>WorldPos</code>。</td></tr>
           <tr><td><b>P0</b></td><td>命中着色内 O(64) 点光逐盏光追</td><td><code>ReSTIRGIInitial::EvalDirectAndSun</code> 在 bounce 1 与 bounce 2 均线性遍历最多 64 盏点光并发射线。建议接入 Clustered 光源索引或统一 RIS 单阴影射线。</td></tr>
           <tr><td><b>P1</b></td><td>RayQuery 缺乏 SER / 射线排序 &amp; Alpha-Mask 回调重</td><td>混合分支在同 8×8 wave 严重发散；每次非不透明候选均做 6~8 次 SSBO 加载 + 贴图采样；自发光阴影射线用 <code>RAY_FLAG_NONE</code> 而非缩短 <code>TMax</code> + <code>ACCEPT_FIRST_HIT</code>。</td></tr>
-          <tr><td><b>P1</b></td><td>DDGI 全量更新、手动屏障与固定 CSM 深度</td><td>建议分帧轮转更新探针、将 <code>RayRadianceBuffer</code> 纳入 <code>FRDGBufferHandle</code>、动态传探针到相机距离取代固定 <code>400cm</code>、清理未使用的 <code>ProbeDataBuffer</code>（32 KB）。</td></tr>
-          <tr><td><b>Bug</b></td><td><code>SSGIRayMarch.usf:44</code> 越界读取</td><td>在分配为 <b>256 B</b> 的 <code>FSSGIViewUniformGPU</code> 缓冲上调用了 <code>Load&lt;FReSTIRViewUniformGPU&gt;(0u)</code>（<b>352 B</b>），存在 96 B 越界读取。</td></tr>
+          <tr><td><b>P1</b></td><td>DDGI 全量更新、手动屏障与固定 CSM 深度</td><td>建议分帧轮转更新探针、将 <code>RayRadianceBuffer</code> 纳入 <code>FRDGBufferHandle</code>、动态传探针到相机距离取代固定 <code>400cm</code>。<i>注：未使用的 <code>ProbeDataBuffer</code>（32 KB）与 <code>SSGIRayMarch</code> 96B 越界读取均已修复清理。</i></td></tr>
         </tbody>
       </table>
     </section>

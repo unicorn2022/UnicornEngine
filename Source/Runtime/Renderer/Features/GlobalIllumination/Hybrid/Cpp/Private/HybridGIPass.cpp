@@ -23,8 +23,8 @@ FHybridGIPass::FHybridGIPass()
         { "DDGIAtlas",      LOCTEXT("Pin_DDGIAtlas", "DDGI 探针图集"),  LOCTEXT("Pin_DDGIAtlas_D", "640×320 八面体辐照度图集"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };
     Desc.PrivateResources = {
-        { "SSGI_History", LOCTEXT("Res_HGI_SSGI", "SSGI 乒乓历史与噪声 LUT"), EPassResourceKind::Texture2D, "半分辨率 RGBA16F ×6 + 128²", 0, 24 * 1024 * 1024, true },
-        { "DDGI_Atlases", LOCTEXT("Res_HGI_DDGI", "DDGI 双缓冲探针图集"),     EPassResourceKind::Texture2D, "640×320 / 1152×576 ×2",      0, 8 * 1024 * 1024, true }
+        { "SSGI_BlueNoiseLUT", LOCTEXT("Res_HGI_SSGI", "SSGI 时空噪声 LUT"), EPassResourceKind::Texture2D, "128×128 RGBA8", 0, 64 * 1024, true },
+        { "DDGI_Atlases",      LOCTEXT("Res_HGI_DDGI", "DDGI 双缓冲探针图集"), EPassResourceKind::Texture2D, "640×320 / 1152×576 ×2", 0, 8 * 1024 * 1024, true }
     };
 }
 

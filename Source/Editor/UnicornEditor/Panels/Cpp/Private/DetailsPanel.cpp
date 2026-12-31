@@ -576,10 +576,7 @@ namespace
                 {
                     Pipeline.SSGIPass.RaySteps = static_cast<uint32>(Steps);
                 }
-                if (ImGui::SmallButton("重置 SSGI 历史"))
-                {
-                    Pipeline.SSGIPass.ResetHistoryResources();
-                }
+                ImGui::TextDisabled("历史缓冲由独立 GIDenoiser 阶段管理。");
             }
             else if (CurrentImpl == "DDGIPass")
             {
@@ -615,30 +612,20 @@ namespace
         }
         else if (StageId == "GIDenoiser")
         {
-            if (CurrentImpl == "DLRRDenoiserPass")
+            const bool bTakenByDLRR = (CurrentImpl == "NullRenderPass") &&
+                                      (Pipeline.GetGraphAsset().GetStageImpl("TemporalAA") == "DLRRDenoiserPass");
+            if (bTakenByDLRR)
             {
-                auto& DLSS = FNvidiaDLSSContext::Get();
-                const char* QualItems[] = { "DLAA (1.0x)", "Quality (0.67x)", "Balanced (0.58x)", "Performance (0.50x)", "UltraPerformance (0.33x)" };
-                int QualIdx = static_cast<int>(DLSS.GetQualityMode());
-                if (ImGui::Combo("DLRR 质量档位", &QualIdx, QualItems, 5))
-                {
-                    DLSS.SetQualityMode(static_cast<EDLSSQualityMode>(QualIdx));
-                    DLSS.RequestHistoryReset();
-                }
-                bool bAutoExp = DLSS.GetAutoExposure();
-                if (ImGui::Checkbox("自动曝光 (AutoExposure)", &bAutoExp))
-                    DLSS.SetAutoExposure(bAutoExp);
-                if (ImGui::SmallButton("重置 DLRR 历史"))
-                    DLSS.RequestHistoryReset();
-
-                if (DLSS.IsRayReconAvailable())
-                    ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "硬件状态: NGX DLRR Active (Tensor Core 光线重建)");
-                else
-                    ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "硬件状态: 当前设备不支持 NGX DLRR，自动回退至 SVGF");
+                ImGui::TextColored(ImVec4(0.22f, 0.74f, 0.97f, 1.0f),
+                    "当前已由 TemporalAA 阶段的 NVIDIA DLSS-RR (DLRR) 统一完成 GI/反射神经重建，独立 GI 降噪自动跳过。");
+            }
+            else if (CurrentImpl == "NullRenderPass")
+            {
+                ImGui::TextDisabled("当前阶段已关闭（RawGI 直通 LightingComposite）。");
             }
             else
             {
-                ImGui::TextDisabled("当前传统降噪器: %s", CurrentImpl.c_str());
+                ImGui::TextDisabled("当前前置去调制 GI 降噪器: %s", CurrentImpl.c_str());
                 if (ImGui::SmallButton("重置降噪历史"))
                 {
                     Pipeline.ResetHistoryResources();
@@ -696,6 +683,29 @@ namespace
             {
                 ImGui::SliderFloat("TAA 历史权重", &Pipeline.TAAPass.HistoryWeight, 0.0f, 0.98f);
                 ImGui::SliderFloat("TAA RCAS 锐化", &Pipeline.TAAPass.Sharpness, 0.0f, 1.0f);
+            }
+            else if (CurrentImpl == "DLRRDenoiserPass")
+            {
+                auto& DLSS = FNvidiaDLSSContext::Get();
+                const char* QualItems[] = { "DLAA (1.0x)", "Quality (0.67x)", "Balanced (0.58x)", "Performance (0.50x)", "UltraPerformance (0.33x)" };
+                int QualIdx = static_cast<int>(DLSS.GetQualityMode());
+                if (ImGui::Combo("DLSS-RR (DLRR) 质量档位", &QualIdx, QualItems, 5))
+                {
+                    DLSS.SetQualityMode(static_cast<EDLSSQualityMode>(QualIdx));
+                    DLSS.RequestHistoryReset();
+                }
+                bool bAutoExp = DLSS.GetAutoExposure();
+                if (ImGui::Checkbox("自动曝光 (AutoExposure)", &bAutoExp))
+                    DLSS.SetAutoExposure(bAutoExp);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("重置 DLRR 历史"))
+                    DLSS.RequestHistoryReset();
+
+                ImGui::TextDisabled("统一神经重建已启用：自动跳过独立 GI 降噪与高光反射时域滤波，单次完成降噪 + 抗锯齿/超分。");
+                if (DLSS.IsRayReconAvailable())
+                    ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "硬件状态: NGX DLRR Active (Tensor Core 光线重建)");
+                else
+                    ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "硬件状态: 当前设备不支持 NGX DLRR，自动回退至 SVGF + DLSS/TAA");
             }
             else if (CurrentImpl == "DLSSPass")
             {

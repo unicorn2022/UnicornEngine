@@ -36,16 +36,6 @@ FPassMemoryFootprint FDLSSPass::GetMemoryFootprint(const FIntPoint& ViewportSize
     return FP;
 }
 
-FIntPoint FDLSSPass::GetRenderSize(const FIntPoint& DisplaySize) const
-{
-    if (!IsHardwareActive())
-    {
-        return DisplaySize;
-    }
-    auto& Ctx = FNvidiaDLSSContext::Get();
-    return Ctx.GetOptimalSettings(DisplaySize, Ctx.GetQualityMode()).RenderSize;
-}
-
 FRDGTextureHandle FDLSSPass::AddToRDG(
     FRDGBuilder& Builder,
     FRDGTextureHandle ColorHDR,

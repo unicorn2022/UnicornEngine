@@ -19,7 +19,7 @@
         <span class="badge">NGX DLSS-SR / DLRR</span>
         <span class="badge">真 VMA 显存别名</span>
         <span class="badge">HLSL/DXC + Slang</span>
-        <span class="badge warn">74 Shaders · 0 违规</span>
+        <span class="badge warn">71 Shaders · 0 违规</span>
         <span class="badge purple">左手 Z-Up · 1u = 1cm</span>
       </div>
     </div>
@@ -50,13 +50,13 @@
           <tr><td>共享</td><td><code>DeferredDecal</code></td><td><code>DeferredDecalPass</code>（默认）</td><td><code>DeferredDecalPass</code>（纯光追模式下改为着色器内直接评估）</td><td><a href="11-DeferredDecal.html">11</a></td></tr>
           <tr><td>光栅化</td><td><code>Shadow</code></td><td><code>CascadedShadowPass</code>（默认）</td><td><code>Shadow_ParallelCull</code>、<code>Shadow_CSM_Clear</code>、<code>Shadow_CSM_Cascade0..3</code>、<code>Shadow_PointLight_0..7</code></td><td><a href="06-Shadows.html">06</a></td></tr>
           <tr><td>光栅化</td><td><code>DeferredLighting</code></td><td><code>ClusteredDeferredLightingPass</code>（默认）<br><code>StandardDeferredLightingPass</code></td><td><code>Clustered_BuildAABB</code>、<code>Clustered_LightCull</code>、<code>Clustered_DeferredLighting</code>；或 <code>StandardDeferredLightingPass</code></td><td><a href="07-DeferredLighting.html">07</a></td></tr>
-          <tr><td>光栅化</td><td><code>GlobalIllumination</code></td><td><code>ReSTIRGIPass</code>（默认）<br><code>HybridGIPass</code> / <code>SSGIPass</code> / <code>DDGIPass</code></td><td><code>ReSTIRGI_InitialSample</code>、<code>ReSTIRGI_TemporalReuse</code>、<code>ReSTIRGI_SpatialReuse_0/1</code>、<code>ReSTIRGI_Resolve</code>、可选 <code>ReSTIRGI_Atrous_0..2</code>；<code>DDGI_RayTrace</code>、<code>DDGI_UpdateIrradiance</code>、<code>DDGI_UpdateVisibility</code>、<code>DDGI_Evaluate</code>；<code>SSGI_RayMarch</code>、可选 <code>SSGI_TemporalFilter</code>、<code>SSGI_SpatialDenoise_0..2</code></td><td><a href="08-GlobalIllumination.html">08</a></td></tr>
-          <tr><td>光栅化</td><td><code>GIDenoiser</code></td><td><code>SVGFDenoiserPass</code>（默认）<br><code>ReLAXDenoiserPass</code> / <code>BilateralDenoiserPass</code> / <code>DLRRDenoiserPass</code></td><td><code>SVGF_Temporal</code>、<code>SVGF_Atrous_0..3</code>；<code>ReLAX_Temporal</code>、<code>ReLAX_Atrous_0..2</code>；<code>Bilateral_Pass0/1</code>；<code>DLRR_GuidePack</code>、<code>NVIDIA_DLRR_Evaluate</code> / <code>NVIDIA_DLRR_UnifiedEvaluate</code></td><td><a href="09-GIDenoiser.html">09</a></td></tr>
-          <tr><td>光栅化</td><td><code>LightingComposite</code></td><td><code>LightingCompositePass</code>（默认）</td><td><code>IBL_IntegrateBRDFLUT</code>、<code>IBL_GenerateSkyMip0</code>、<code>IBL_PrefilterSkyGGX</code>、<code>SpecularReflectionPass</code>、<code>SpecReflTemporalPass</code>、<code>LightingCompositePass</code></td><td><a href="10-LightingComposite.html">10</a></td></tr>
+          <tr><td>光栅化</td><td><code>GlobalIllumination</code></td><td><code>ReSTIRGIPass</code>（默认）<br><code>HybridGIPass</code> / <code>SSGIPass</code> / <code>DDGIPass</code></td><td><code>ReSTIRGI_InitialSample</code>、<code>ReSTIRGI_TemporalReuse</code>、<code>ReSTIRGI_SpatialReuse_0/1</code>、<code>ReSTIRGI_Resolve</code>；<code>DDGI_RayTrace</code>、<code>DDGI_UpdateIrradiance</code>、<code>DDGI_UpdateVisibility</code>、<code>DDGI_Evaluate</code>；<code>SSGI_RayMarch</code></td><td><a href="08-GlobalIllumination.html">08</a></td></tr>
+          <tr><td>光栅化</td><td><code>GIDenoiser</code></td><td><code>SVGFDenoiserPass</code>（默认）<br><code>ReLAXDenoiserPass</code> / <code>BilateralDenoiserPass</code></td><td><code>SVGF_Temporal</code>、<code>SVGF_Atrous_0..3</code>；<code>ReLAX_Temporal</code>、<code>ReLAX_Atrous_0..2</code>；<code>Bilateral_Pass0/1</code>（统一 DLRR 已归属 <code>TemporalAA</code> 并自动置空本阶段）</td><td><a href="09-GIDenoiser.html">09</a></td></tr>
+          <tr><td>光栅化</td><td><code>LightingComposite</code></td><td><code>LightingCompositePass</code>（默认）</td><td><code>IBL_IntegrateBRDFLUT</code>、<code>IBL_GenerateSkyMip0</code>、<code>IBL_PrefilterSkyGGX</code>、<code>SpecularReflectionPass</code>、<code>SpecReflTemporalPass</code>（<code>TemporalAA=DLRR</code> 时跳过）、<code>LightingCompositePass</code></td><td><a href="10-LightingComposite.html">10</a></td></tr>
           <tr><td>共享</td><td><code>SkyAndCloud</code></td><td><code>SkyAndCloudPass</code>（默认）</td><td><code>SkyAndCloudPass</code></td><td><a href="12-SkyAndCloud.html">12</a></td></tr>
           <tr><td>共享</td><td><code>Translucency</code></td><td><code>TranslucencyPass</code>（默认）</td><td><code>TranslucencyPass</code></td><td><a href="13-Translucency.html">13</a></td></tr>
           <tr><td>共享</td><td><code>ParticleAndBillboard</code></td><td><code>ParticleAndBillboardPass</code>（默认）</td><td><code>Particle_Simulate</code>、<code>Particle_RenderBillboards</code>、<code>Billboard_Render</code></td><td><a href="14-ParticleAndBillboard.html">14</a></td></tr>
-          <tr><td>光栅化</td><td><code>TemporalAA</code></td><td><code>DLSSPass</code>（默认，不支持回退 TAA）<br><code>TAAPass</code></td><td><code>NVIDIA_DLSS_SR_Evaluate</code>（或统一 DLRR 模式下的 <code>NVIDIA_DLRR_UnifiedEvaluate</code>）；<code>TAA_Resolve</code>、<code>TAA_RCAS</code></td><td><a href="16-PostProcess-Engine-Editor.html">16</a></td></tr>
+          <tr><td>光栅化</td><td><code>TemporalAA</code></td><td><code>DLSSPass</code>（默认，不支持回退 TAA）<br><code>DLRRDenoiserPass</code> / <code>TAAPass</code></td><td><code>NVIDIA_DLSS_SR_Evaluate</code>；<code>DLRR_GuidePack</code>、<code>NVIDIA_DLRR_UnifiedEvaluate</code>（自动置空独立 <code>GIDenoiser</code>）；<code>TAA_Resolve</code>、<code>TAA_RCAS</code></td><td><a href="16-PostProcess-Engine-Editor.html#taa">16</a></td></tr>
           <tr><td>纯光追</td><td><code>RayTracingCore</code></td><td><code>ReSTIRPTPass</code>（默认）<br><code>UnbiasedPathTracerPass</code> / <code>DirectRayTracingPass</code></td><td><code>ReSTIRPT_InitialTrace</code>、<code>ReSTIRPT_TemporalReuse</code>、<code>ReSTIRPT_SpatialReuse</code>、<code>ReSTIRPT_Resolve</code>、<code>ReSTIRPT_DepthBlit</code>；或 <code>PurePathTracingPass</code>、<code>PurePathTracing_DepthBlit</code></td><td><a href="18-PathTracing.html">18</a></td></tr>
           <tr><td>纯光追</td><td><code>RayTracingAccumulation</code></td><td><code>ProgressiveAccumulationPass</code>（默认）</td><td><code>PurePathTracing_Accumulate</code></td><td><a href="18-PathTracing.html">18</a></td></tr>
           <tr><td>纯光追</td><td><code>RayTracingDenoiser</code></td><td><code>RayTracingSVGFDenoiserPass</code>（默认）<br><code>RayTracingReBLURDenoiserPass</code> / <code>RayTracingDLRRDenoiserPass</code></td><td><code>RayTracingSVGF_Temporal</code>、<code>RayTracingSVGF_Atrous_0..4</code>；<code>ReBLUR_PrePass</code>、<code>ReBLUR_Temporal</code>、<code>ReBLUR_HistoryFix</code>、<code>ReBLUR_MainBlur</code>、<code>ReBLUR_PostBlur</code>；<code>RT_DLRR_GuidePack</code>、<code>NVIDIA_RT_DLRR_Evaluate</code></td><td><a href="18-PathTracing.html">18</a></td></tr>
@@ -71,10 +71,10 @@
       <div class="grid-2">
         <a class="mini-card" href="01-Core.html"><h4>01 · Core 核心基础</h4><p>左手 Z-Up 数学库、Reversed-Z、Halton(2,3) 抖动、<code>FTaskGraph</code>、<code>FDeterministicRng</code>、<code>FThreadTimelineProfiler</code> 与打包路径分层。</p></a>
         <a class="mini-card" href="02-RHI-VulkanRHI.html"><h4>02 · RHI &amp; VulkanRHI 1.3</h4><p>Dynamic Rendering、Sync2（零 <code>ALL_COMMANDS_BIT</code>）、Staging Ring、Bindless Set 0/1、SPIR-V 反射布局、真 VMA 别名、双 BLAS + Refit 与 <code>WebGPURHI</code> 现状。</p></a>
-        <a class="mini-card" href="03-RenderCore.html"><h4>03 · RenderCore 双/三线程与 RDG v2</h4><p>双线程默认流水线（可选 RHIThread）、Chunked FIFO Arena、Kahn 拓扑排序、Subresource 屏障合批、<code>GraphVersion = 2</code> 有向边与 74 个契约化 Shader。</p></a>
+        <a class="mini-card" href="03-RenderCore.html"><h4>03 · RenderCore 双/三线程与 RDG v2</h4><p>双线程默认流水线（可选 RHIThread）、Chunked FIFO Arena、Kahn 拓扑排序、Subresource 屏障合批、<code>GraphVersion = 2</code> 有向边与 71 个契约化 Shader。</p></a>
         <a class="mini-card" href="04-AssetCore.html"><h4>04 · AssetCore 资产与 GPUScene</h4><p>10 阶段异步导入、<code>FParallelObjImporter</code>、<code>meshoptimizer</code>、DDS、<code>.uasset v9</code>、<code>FProceduralMeshBuilder</code> 与 <code>GPUScene_DynamicSync</code>。</p></a>
         <a class="mini-card" href="18-PathTracing.html"><h4>18 · 独立纯光追管线</h4><p>零光栅化 <code>PathTracing.ugraph</code>：<code>ReSTIR PT</code>（GRIS + PSR）、单向 PT、FP32 渐进累积、全分辨率 SVGF / ReBLUR / DLRR。</p></a>
-        <a class="mini-card" href="17-Export-Profiler-QA.html"><h4>17 · 剖析 · 跨平台导出 · 门禁</h4><p>自适应 3/4 泳道硬件校准时间轴、<code>VK_EXT_memory_budget</code> 真实显存统计、Windows <code>.exe</code> ✅ 与 Android/Web/Linux/WebGPU 诚实状态矩阵、74 Shader 契约门禁与视觉回归套件。</p></a>
+        <a class="mini-card" href="17-Export-Profiler-QA.html"><h4>17 · 剖析 · 跨平台导出 · 门禁</h4><p>自适应 3/4 泳道硬件校准时间轴、<code>VK_EXT_memory_budget</code> 真实显存统计、Windows <code>.exe</code> ✅ 与 Android/Web/Linux/WebGPU 诚实状态矩阵、71 Shader 契约门禁与视觉回归套件。</p></a>
       </div>
       <div class="callout tip">
         <b>开发里程碑已独立归档：</b>完整 M1 ~ M40+ 演进记录与状态矩阵已迁移至 <a href="../开发计划/00-里程碑总览.md">docs/开发计划/00-里程碑总览.md</a>。
@@ -120,12 +120,12 @@ Tests/ &amp; scripts/tools/        # CoreTests / RDGTests / AssetTests / EngineT
     { id: "shd",  name: "阴影",     sub: "CSM+DynPt", x: 214, y: 52,  ww: 84, hh: 46, col: "#8a682a", opt: true, href: "06-Shadows.html" },
     { id: "lit",  name: "延迟光照", sub: "Cluster/Std", x: 314, y: 82, ww: 88, hh: 46, col: "#a85c30", opt: false, href: "07-DeferredLighting.html" },
     { id: "gi",   name: "全局光照", sub: "ReSTIR/DDGI", x: 314, y: 196, ww: 92, hh: 46, col: "#2c9280", opt: true, href: "08-GlobalIllumination.html" },
-    { id: "den",  name: "GI 降噪",  sub: "SVGF/DLRR", x: 422, y: 196, ww: 88, hh: 46, col: "#4098a8", opt: true, href: "09-GIDenoiser.html" },
+    { id: "den",  name: "GI 降噪",  sub: "SVGF/ReLAX/Bilat", x: 422, y: 196, ww: 88, hh: 46, col: "#4098a8", opt: true, href: "09-GIDenoiser.html" },
     { id: "comp", name: "光照合成", sub: "IBL+Refl", x: 526, y: 126, ww: 84, hh: 46, col: "#488658", opt: true, href: "10-LightingComposite.html" },
     { id: "sky",  name: "大气体积云", sub: "Rayleigh/FBM", x: 626, y: 46, ww: 90, hh: 46, col: "#3a80c6", opt: true, href: "12-SkyAndCloud.html" },
     { id: "tran", name: "半透明",   sub: "Beer-Lambert", x: 626, y: 126, ww: 90, hh: 46, col: "#34a8b2", opt: true, href: "13-Translucency.html" },
     { id: "part", name: "粒子公告牌", sub: "GPU Particle", x: 626, y: 206, ww: 90, hh: 46, col: "#c07634", opt: true, href: "14-ParticleAndBillboard.html" },
-    { id: "taa",  name: "DLSS / TAA", sub: "NGX / RCAS", x: 736, y: 126, ww: 92, hh: 46, col: "#3b82f6", opt: true, href: "16-PostProcess-Engine-Editor.html#taa" },
+    { id: "taa",  name: "时域重建", sub: "DLSS/DLRR/TAA", x: 736, y: 126, ww: 92, hh: 46, col: "#3b82f6", opt: true, href: "16-PostProcess-Engine-Editor.html#taa" },
     { id: "pp",   name: "后处理链", sub: "Bloom+ACES", x: 848, y: 126, ww: 96, hh: 46, col: "#764a9e", opt: true, href: "16-PostProcess-Engine-Editor.html" }
   ];
   const rasterEdges = [

@@ -150,8 +150,6 @@ bool FDDGIPass::Initialize(FDynamicRHI& RHI)
         bAtlasInitialized[i] = false;
     }
 
-    ProbeDataBuffer = RHI.CreateBuffer(
-        { TotalProbes * 16ull, 16, EBufferUsageFlags::StorageBuffer, "DDGI_ProbeData" });
     RayRadianceBuffer = RHI.CreateBuffer(
         { TotalProbes * RaysPerProbe * 16ull, 16, EBufferUsageFlags::StorageBuffer, "DDGI_RayRadiance" });
 
@@ -170,7 +168,7 @@ bool FDDGIPass::Initialize(FDynamicRHI& RHI)
     return LinearClampSampler && LinearRepeatSampler && NearestClampSampler &&
            RayTracePSO && UpdateIrradiancePSO && UpdateVisibilityPSO && EvaluatePSO &&
            IrradianceAtlas[0] && IrradianceAtlas[1] && VisibilityAtlas[0] && VisibilityAtlas[1] &&
-           ProbeDataBuffer && RayRadianceBuffer && VolumeUniformBuffers[0] && PointLightBuffers[0];
+           RayRadianceBuffer && VolumeUniformBuffers[0] && PointLightBuffers[0];
 }
 
 void FDDGIPass::Shutdown()
@@ -181,7 +179,6 @@ void FDDGIPass::Shutdown()
         PointLightBuffers[i].reset();
     }
     RayRadianceBuffer.reset();
-    ProbeDataBuffer.reset();
     for (uint32 i = 0; i < 2; ++i)
     {
         IrradianceAtlas[i].reset();
