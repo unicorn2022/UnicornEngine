@@ -22,6 +22,7 @@ public:
 
     bool Initialize(class FDynamicRHI& RHI);
     void Shutdown();
+    void ResetHistoryResources() override;
 
     void AddToRDG(
         FRDGBuilder& Builder,
@@ -37,9 +38,12 @@ public:
         FRDGTextureHandle PrevCompositeHDR = {},
         const FScene* Scene = nullptr,
         const class FGPUScene* GPUScene = nullptr,
-        uint64 FrameIndex = 0);
+        uint64 FrameIndex = 0,
+        bool bEnableSpecTemporal = true);
 
 private:
+    void EnsureSpecHistoryResources(class FDynamicRHI& RHI, uint32 W, uint32 H);
+
     static constexpr uint32 SkyIBLSize = 128;
     static constexpr uint32 SkyIBLMipCount = 5;
     static constexpr uint32 BRDFLUTSize = 128;
@@ -50,12 +54,18 @@ private:
     FRHISamplerRef NearestClampSampler;
     FRHIComputePipelineStateRef CompositePSO;
     FRHIComputePipelineStateRef SpecReflPSO;
+    FRHIComputePipelineStateRef SpecReflTemporalPSO;
     FRHIComputePipelineStateRef SkyMip0PSO;
     FRHIComputePipelineStateRef SkyGGXPSO;
     FRHIComputePipelineStateRef BRDFLUTPSO;
     FRHITextureRef SkyEnvMip0Tex;
     FRHITextureRef PrefilteredSkyTex;
     FRHITextureRef BRDFLUTTex;
+    FRHITextureRef SpecReflHistory[2];
+    FRHITextureRef SpecReflDepthNormHistory[2];
+    bool bSpecHistoryValid[2]{ false, false };
+    uint32 SpecHistoryIdx = 0;
+    FIntPoint CachedSpecSize{ 0, 0 };
     bool bHardwareRayQueryAvailable = false;
     bool bBRDFLUTInitialized = false;
     bool bSkyIBLInitialized = false;

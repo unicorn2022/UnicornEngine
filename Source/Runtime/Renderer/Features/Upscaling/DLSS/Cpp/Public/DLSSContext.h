@@ -106,7 +106,7 @@ private:
     bool bInitialized = false;
     bool bDLSSSuperResAvailable = false;
     bool bDLSSRayReconAvailable = false;
-    EDLSSQualityMode QualityMode = EDLSSQualityMode::Quality;
+    EDLSSQualityMode QualityMode = EDLSSQualityMode::DLAA;
     float Sharpness = 0.0f;
     bool bAutoExposure = true;
     bool bPendingReset = false;

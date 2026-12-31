@@ -67,6 +67,27 @@ namespace
         float SkyIBLScale;
         uint32 Pad0;
     };
+
+    struct FSpecReflTemporalPC
+    {
+        uint32 CurrReflIdx;
+        uint32 PrevReflIdx;
+        uint32 MotionVecIdx;
+        uint32 DepthIdx;
+        uint32 GBufferBIdx;
+        uint32 PrevDepthNormIdx;
+        uint32 OutReflUavIdx;
+        uint32 OutDepthNormUavIdx;
+        uint32 LinearSamplerIdx;
+        uint32 ViewportWidth;
+        uint32 ViewportHeight;
+        uint32 bHasHistory;
+        float NearZ;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
+    };
+    static_assert(sizeof(FSpecReflTemporalPC) == 64, "FSpecReflTemporalPC must be 64 bytes");
 }
 
 FLightingCompositePass::FLightingCompositePass()
@@ -98,7 +119,8 @@ FPassMemoryFootprint FLightingCompositePass::GetMemoryFootprint(const FIntPoint&
     const uint64 Pixels = static_cast<uint64>(ViewportSize.X) * static_cast<uint64>(ViewportSize.Y);
     FPassMemoryFootprint FP;
     FP.CpuPersistentBytes = 0;
-    FP.GpuPersistentBytes = Pixels * 8ull * 2ull; // Double-buffered CompositeHistory
+    // Double-buffered CompositeHistory (RGBA16F x2) + SpecReflHistory (RGBA16F x2) + SpecReflDepthNormHistory (RGBA32F x2)
+    FP.GpuPersistentBytes = Pixels * (8ull * 2ull + 8ull * 2ull + 16ull * 2ull);
     FP.GpuTransientEstBytes = 0;
     return FP;
 }
@@ -136,6 +158,12 @@ bool FLightingCompositePass::Initialize(FDynamicRHI& RHI)
     {
         SpecReflPSO = RHI.CreateComputePipelineState(
             RHI.CreateShader(EShaderFrequency::Compute, SpecOut.SpirvBytes, "MainCS", "SpecularReflection_CS"), "SpecularReflection_PSO");
+    }
+    const auto SpecTempOut = SCM.CompileShader({ "/Features/LightingComposite/SpecReflTemporal.usf", "MainCS", EShaderFrequency::Compute });
+    if (SpecTempOut.bSuccess)
+    {
+        SpecReflTemporalPSO = RHI.CreateComputePipelineState(
+            RHI.CreateShader(EShaderFrequency::Compute, SpecTempOut.SpirvBytes, "MainCS", "SpecReflTemporal_CS"), "SpecReflTemporal_PSO");
     }
     if (Sky0Out.bSuccess && SkyGGXOut.bSuccess && LutOut.bSuccess)
     {
@@ -192,8 +220,52 @@ bool FLightingCompositePass::Initialize(FDynamicRHI& RHI)
     return LinearClampSampler && NearestClampSampler && CompositePSO && UniformBuffers[0];
 }
 
+void FLightingCompositePass::ResetHistoryResources()
+{
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        SpecReflHistory[i].reset();
+        SpecReflDepthNormHistory[i].reset();
+        bSpecHistoryValid[i] = false;
+    }
+    SpecHistoryIdx = 0;
+    CachedSpecSize = { 0, 0 };
+}
+
+void FLightingCompositePass::EnsureSpecHistoryResources(FDynamicRHI& RHI, uint32 W, uint32 H)
+{
+    if (SpecReflHistory[0] && SpecReflHistory[1] &&
+        SpecReflDepthNormHistory[0] && SpecReflDepthNormHistory[1] &&
+        CachedSpecSize.X == static_cast<int32>(W) &&
+        CachedSpecSize.Y == static_cast<int32>(H))
+    {
+        return;
+    }
+    ResetHistoryResources();
+
+    FRHITextureDesc ReflD;
+    ReflD.Width = W; ReflD.Height = H; ReflD.Depth = 1; ReflD.MipLevels = 1;
+    ReflD.Format = EPixelFormat::R16G16B16A16_SFLOAT;
+    ReflD.Usage = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
+
+    FRHITextureDesc DND = ReflD;
+    DND.Format = EPixelFormat::R32G32B32A32_SFLOAT;
+
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        ReflD.DebugName = FString("SpecRefl_History_") + std::to_string(i);
+        SpecReflHistory[i] = RHI.CreateTexture2D(ReflD);
+        DND.DebugName = FString("SpecRefl_DepthNormHist_") + std::to_string(i);
+        SpecReflDepthNormHistory[i] = RHI.CreateTexture2D(DND);
+        bSpecHistoryValid[i] = false;
+    }
+    CachedSpecSize = { static_cast<int32>(W), static_cast<int32>(H) };
+    SpecHistoryIdx = 0;
+}
+
 void FLightingCompositePass::Shutdown()
 {
+    ResetHistoryResources();
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         UniformBuffers[i].reset();
@@ -204,6 +276,7 @@ void FLightingCompositePass::Shutdown()
     BRDFLUTPSO.reset();
     SkyGGXPSO.reset();
     SkyMip0PSO.reset();
+    SpecReflTemporalPSO.reset();
     SpecReflPSO.reset();
     CompositePSO.reset();
     NearestClampSampler.reset();
@@ -227,7 +300,8 @@ void FLightingCompositePass::AddToRDG(
     FRDGTextureHandle PrevCompositeHDR,
     const FScene* Scene,
     const FGPUScene* GPUScene,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    bool bEnableSpecTemporal)
 {
     if (!CompositePSO || !OutputCompositeHDR.IsValid())
     {
@@ -410,6 +484,76 @@ void FLightingCompositePass::AddToRDG(
             Cmd.SetPushConstants(&SPC, sizeof(SPC));
             Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
         });
+
+        // 2b. Temporal accumulation on 1-SPP stochastic GGX reflections (bypassed when unified DLRR runs)
+        if (bEnableSpecTemporal && SpecReflTemporalPSO && GDynamicRHI && GBuffer.MotionVector.IsValid())
+        {
+            EnsureSpecHistoryResources(*GDynamicRHI, W, H);
+            const uint32 PrevIdx = SpecHistoryIdx;
+            const uint32 CurrIdx = 1u - SpecHistoryIdx;
+            const bool bHasPrevHist = bSpecHistoryValid[PrevIdx] && SpecReflHistory[PrevIdx] && SpecReflDepthNormHistory[PrevIdx];
+            if (SpecReflHistory[CurrIdx] && SpecReflDepthNormHistory[CurrIdx])
+            {
+                FRDGTextureHandle PrevReflH;
+                FRDGTextureHandle PrevDNH;
+                if (bHasPrevHist)
+                {
+                    PrevReflH = Builder.RegisterExternalTexture("SpecReflHist_Prev", SpecReflHistory[PrevIdx], ERHIAccess::SRVCompute);
+                    PrevDNH   = Builder.RegisterExternalTexture("SpecReflDNHist_Prev", SpecReflDepthNormHistory[PrevIdx], ERHIAccess::SRVCompute);
+                }
+                FRDGTextureHandle CurrReflH = Builder.RegisterExternalTexture(
+                    "SpecReflHist_Curr", SpecReflHistory[CurrIdx],
+                    bSpecHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+                FRDGTextureHandle CurrDNH = Builder.RegisterExternalTexture(
+                    "SpecReflDNHist_Curr", SpecReflDepthNormHistory[CurrIdx],
+                    bSpecHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+                Builder.QueueTextureExtraction(CurrReflH, ERHIAccess::SRVCompute);
+                Builder.QueueTextureExtraction(CurrDNH, ERHIAccess::SRVCompute);
+                bSpecHistoryValid[CurrIdx] = true;
+                SpecHistoryIdx = CurrIdx;
+
+                TArray<FRDGTextureUsage> TReads = {
+                    { SpecReflH,            ERHIAccess::SRVCompute },
+                    { GBuffer.MotionVector, ERHIAccess::SRVCompute },
+                    { GBuffer.SceneDepth,   ERHIAccess::SRVCompute },
+                    { GBuffer.GBufferB,     ERHIAccess::SRVCompute }
+                };
+                if (bHasPrevHist)
+                {
+                    TReads.push_back({ PrevReflH, ERHIAccess::SRVCompute });
+                    TReads.push_back({ PrevDNH,   ERHIAccess::SRVCompute });
+                }
+
+                const float NearZVal = View.NearZ;
+                Builder.AddPass("SpecReflTemporalPass", TReads,
+                    { { CurrReflH, ERHIAccess::UAVCompute }, { CurrDNH, ERHIAccess::UAVCompute } },
+                    [this, SpecReflH, PrevReflH, PrevDNH, CurrReflH, CurrDNH, GBuffer, W, H, bHasPrevHist, NearZVal](FRDGPassExecuteContext& Ctx)
+                {
+                    auto& Cmd = Ctx.RHICmdList;
+                    const uint32 RawIdx = Ctx.GetTexture(SpecReflH)->GetBindlessIndex();
+                    FSpecReflTemporalPC TPC{};
+                    TPC.CurrReflIdx       = RawIdx;
+                    TPC.PrevReflIdx       = bHasPrevHist ? Ctx.GetTexture(PrevReflH)->GetBindlessIndex() : RawIdx;
+                    TPC.MotionVecIdx      = Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex();
+                    TPC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+                    TPC.GBufferBIdx       = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
+                    TPC.PrevDepthNormIdx  = bHasPrevHist ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : RawIdx;
+                    TPC.OutReflUavIdx     = Ctx.GetTexture(CurrReflH)->GetBindlessUAVIndex();
+                    TPC.OutDepthNormUavIdx = Ctx.GetTexture(CurrDNH)->GetBindlessUAVIndex();
+                    TPC.LinearSamplerIdx  = LinearClampSampler->GetBindlessIndex();
+                    TPC.ViewportWidth     = W;
+                    TPC.ViewportHeight    = H;
+                    TPC.bHasHistory       = bHasPrevHist ? 1u : 0u;
+                    TPC.NearZ             = NearZVal;
+
+                    Cmd.SetComputePipeline(SpecReflTemporalPSO);
+                    Cmd.SetPushConstants(&TPC, sizeof(TPC));
+                    Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
+                });
+
+                SpecReflH = CurrReflH;
+            }
+        }
     }
 
     TArray<FRDGTextureUsage> Reads = {

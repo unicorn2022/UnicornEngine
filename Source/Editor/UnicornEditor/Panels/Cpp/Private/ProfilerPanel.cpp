@@ -664,7 +664,7 @@ void SProfilerPanel::Draw(
                                     : (Frac > 0.65f) ? ImVec4(0.92f, 0.68f, 0.22f, 1.0f)
                                                      : ImVec4(0.22f, 0.66f, 0.90f, 1.0f);
                 ImGui::PushStyleColor(ImGuiCol_PlotHistogram, BarCol);
-                ImGui::ProgressBar(Frac, ImVec2(-1.0f, 16.0f), BarOverlay);
+                ImGui::ProgressBar(Frac, ImVec2(-1.0f, ImGui::GetFrameHeight()), BarOverlay);
                 ImGui::PopStyleColor();
 
                 ImGui::Text("VMA 物理块: %.1f MB (对象 %.1f MB)  |  贴图: %.1f MB  |  缓冲: %.1f MB (含光追 AS: %.1f MB)  |  RDG 别名堆: %.1f MB",

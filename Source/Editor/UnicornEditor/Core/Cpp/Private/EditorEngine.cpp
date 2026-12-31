@@ -1529,12 +1529,6 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             ImGui::SameLine();
             ImGui::TextColored(EditorUI::UiHexRGBA(0x34D399), "PIE 独立窗口运行中...");
         }
-        if (SceneStatusToastTimer > 0.0f && !SceneStatusToast.empty())
-        {
-            ImGui::SameLine();
-            ImGui::TextColored(EditorUI::UiHexRGBA(0x38BDF8), "  |  %s", SceneStatusToast.c_str());
-        }
-
         // Top toolbar render resolution preset selector (5 tiers)
         {
             ImGui::Separator();
@@ -1564,6 +1558,12 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
                 }
                 ImGui::EndMenu();
             }
+        }
+
+        if (SceneStatusToastTimer > 0.0f && !SceneStatusToast.empty())
+        {
+            ImGui::SameLine();
+            ImGui::TextColored(EditorUI::UiHexRGBA(0x38BDF8), "  |  %s", SceneStatusToast.c_str());
         }
 
         // Right-aligned live status readout matching Reference 1 top-right corner

@@ -1,0 +1,199 @@
+// ============================================================================
+// Glossy Specular Reflection Temporal Accumulation & Variance Clipping
+// Stabilizes 1-SPP stochastic GGX VNDF reflections in reversible Karis space
+// without blurring sharp neon reflections. Bypassed when unified DLRR runs.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FSpecReflTemporalPC
+{
+    uint  CurrReflIdx;
+    uint  PrevReflIdx;
+    uint  MotionVecIdx;
+    uint  DepthIdx;
+    uint  GBufferBIdx;
+    uint  PrevDepthNormIdx;
+    uint  OutReflUavIdx;
+    uint  OutDepthNormUavIdx;
+    uint  LinearSamplerIdx;
+    uint  ViewportWidth;
+    uint  ViewportHeight;
+    uint  bHasHistory;
+    float NearZ;
+    uint  Pad0;
+    uint  Pad1;
+    uint  Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FSpecReflTemporalPC> PC;
+
+float SpecTempLuminance(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+float3 SpecTempTonemapKaris(float3 C)
+{
+    C = max(C, 0.0);
+    return C / (1.0 + SpecTempLuminance(C));
+}
+
+float3 SpecTempInvTonemapKaris(float3 C)
+{
+    C = max(C, 0.0);
+    return C / max(1.0 - SpecTempLuminance(C), 1e-4);
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.ViewportWidth || DTid.y >= PC.ViewportHeight)
+    {
+        return;
+    }
+
+    Texture2D CurrReflTex = BindlessTextures[NonUniformResourceIndex(PC.CurrReflIdx)];
+    Texture2D MVTex       = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)];
+    Texture2D DepthTex    = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
+    Texture2D GBBTex      = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)];
+
+    RWTexture2D<float4> OutRefl      = BindlessStorageImages[NonUniformResourceIndex(PC.OutReflUavIdx)];
+    RWTexture2D<float4> OutDepthNorm = BindlessStorageImages[NonUniformResourceIndex(PC.OutDepthNormUavIdx)];
+
+    float Depth = DepthTex.Load(int3(DTid.xy, 0)).r;
+    float4 GBB  = GBBTex.Load(int3(DTid.xy, 0));
+    float3 N    = DecodeOctNormal(GBB.xy);
+    float LinearCm = (Depth > 1e-6) ? min(PC.NearZ / max(Depth, 1e-6), 1e7) : 0.0;
+    OutDepthNorm[DTid.xy] = float4(LinearCm, N.x, N.y, N.z);
+
+    if (Depth <= 1e-6)
+    {
+        OutRefl[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float3 CurrRGB = max(CurrReflTex.Load(int3(DTid.xy, 0)).rgb, 0.0);
+    if (!all(isfinite(CurrRGB)))
+    {
+        CurrRGB = float3(0.0, 0.0, 0.0);
+    }
+    float3 CurrK = SpecTempTonemapKaris(CurrRGB);
+
+    int2 MaxPx = int2(int(PC.ViewportWidth) - 1, int(PC.ViewportHeight) - 1);
+    float2 FullSize = float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
+
+    // Depth/normal-gated 3x3 neighborhood moments in reversible Karis tonemap space
+    float3 M1 = float3(0.0, 0.0, 0.0);
+    float3 M2 = float3(0.0, 0.0, 0.0);
+    float Count = 0.0;
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 C = clamp(int2(DTid.xy) + int2(dx, dy), int2(0, 0), MaxPx);
+            bool bAccept = (dx == 0 && dy == 0);
+            if (!bAccept)
+            {
+                float SD = DepthTex.Load(int3(C, 0)).r;
+                if (SD > 1e-6)
+                {
+                    float SLinCm = min(PC.NearZ / max(SD, 1e-6), 1e7);
+                    float3 SN = DecodeOctNormal(GBBTex.Load(int3(C, 0)).xy);
+                    float RelD = abs(SLinCm - LinearCm) / max(LinearCm, 10.0);
+                    bAccept = (RelD < 0.045 && dot(SN, N) > 0.86);
+                }
+            }
+            if (bAccept)
+            {
+                float3 TapRGB = max(CurrReflTex.Load(int3(C, 0)).rgb, 0.0);
+                if (all(isfinite(TapRGB)))
+                {
+                    float3 K = SpecTempTonemapKaris(TapRGB);
+                    M1 += K;
+                    M2 += K * K;
+                    Count += 1.0;
+                }
+            }
+        }
+    }
+    float3 Mean = M1 / max(Count, 1.0);
+    float3 Var  = max(M2 / max(Count, 1.0) - Mean * Mean, 0.0);
+    float3 Sigma = sqrt(Var);
+
+    float2 MV = MVTex.Load(int3(DTid.xy, 0)).xy;
+    float2 PrevPos = float2(DTid.xy) - MV * FullSize;
+    float MotionPx = length(MV * FullSize);
+
+    bool bValidHist = (PC.bHasHistory != 0u) && all(PrevPos >= -0.5) && all(PrevPos <= FullSize - 0.5);
+    float3 PrevK = CurrK;
+    float HistLen = 1.0;
+
+    if (bValidHist)
+    {
+        Texture2D PrevReflTex = BindlessTextures[NonUniformResourceIndex(PC.PrevReflIdx)];
+        Texture2D PrevDNTex   = BindlessTextures[NonUniformResourceIndex(PC.PrevDepthNormIdx)];
+
+        int2 Base = int2(floor(PrevPos));
+        float2 F = frac(PrevPos);
+
+        float3 RGBSum = float3(0.0, 0.0, 0.0);
+        float LenSum = 0.0;
+        float WSum = 0.0;
+
+        [unroll]
+        for (int dy = 0; dy <= 1; ++dy)
+        {
+            [unroll]
+            for (int dx = 0; dx <= 1; ++dx)
+            {
+                int2 TapPx = clamp(Base + int2(dx, dy), int2(0, 0), MaxPx);
+                float4 TapDN = PrevDNTex.Load(int3(TapPx, 0));
+                float DepthDiff = abs(TapDN.x - LinearCm) / max(LinearCm, 10.0);
+                if (TapDN.x > 1e-4 && DepthDiff < 0.04 && dot(TapDN.yzw, N) > 0.88)
+                {
+                    float W = (dx == 0 ? (1.0 - F.x) : F.x) * (dy == 0 ? (1.0 - F.y) : F.y);
+                    float4 TapH = PrevReflTex.Load(int3(TapPx, 0));
+                    if (all(isfinite(TapH)))
+                    {
+                        RGBSum += max(TapH.rgb, 0.0) * W;
+                        LenSum += max(TapH.a, 0.0) * W;
+                        WSum += W;
+                    }
+                }
+            }
+        }
+
+        if (WSum > 1e-3)
+        {
+            float3 PrevRGB = RGBSum / WSum;
+            PrevK = SpecTempTonemapKaris(PrevRGB);
+            float PrevHistLen = LenSum / WSum;
+
+            float KSigma = lerp(3.0, 1.35, saturate(MotionPx * 0.25));
+            float3 BoxMin = max(Mean - KSigma * Sigma, 0.0);
+            float3 BoxMax = Mean + KSigma * Sigma;
+            PrevK = clamp(PrevK, BoxMin, BoxMax);
+
+            float MaxHistLen = lerp(20.0, 5.0, saturate(MotionPx * 0.25));
+            HistLen = min(PrevHistLen + 1.0, MaxHistLen);
+        }
+        else
+        {
+            bValidHist = false;
+        }
+    }
+
+    float MinAlpha = lerp(0.05, 0.22, saturate(MotionPx * 0.25));
+    float Alpha = bValidHist ? max(1.0 / HistLen, MinAlpha) : 1.0;
+    float3 OutK = lerp(PrevK, CurrK, Alpha);
+    float3 OutRGB = SpecTempInvTonemapKaris(OutK);
+    if (!all(isfinite(OutRGB)))
+    {
+        OutRGB = CurrRGB;
+    }
+
+    OutRefl[DTid.xy] = float4(max(OutRGB, 0.0), HistLen);
+}

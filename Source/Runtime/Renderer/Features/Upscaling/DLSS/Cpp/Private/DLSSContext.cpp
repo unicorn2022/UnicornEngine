@@ -31,7 +31,7 @@ namespace
     NVSDK_NGX_Parameter* GSrParams       = nullptr;
     FIntPoint            GSrRenderSize{ 0, 0 };
     FIntPoint            GSrOutputSize{ 0, 0 };
-    EDLSSQualityMode     GSrQuality      = EDLSSQualityMode::Quality;
+    EDLSSQualityMode     GSrQuality      = EDLSSQualityMode::DLAA;
     bool                 GSrAutoExp      = true;
 
     NVSDK_NGX_Handle*    GRrFeature      = nullptr;
@@ -378,6 +378,13 @@ bool FNvidiaDLSSContext::EvaluateSuperResolution(void* VkCmdBuf, const FDLSSSupe
             UNICORN_LOG(LogTemp, Error, "DLSS-SR AllocateParameters 失败: 0x%08x", static_cast<unsigned>(PRes));
             return false;
         }
+
+        // Configure NVIDIA NGX DLSS 4 Transformer render presets for crisp image quality
+        GSrParams->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA,             NVSDK_NGX_DLSS_Hint_Render_Preset_K);
+        GSrParams->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,          NVSDK_NGX_DLSS_Hint_Render_Preset_K);
+        GSrParams->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced,         NVSDK_NGX_DLSS_Hint_Render_Preset_K);
+        GSrParams->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,      NVSDK_NGX_DLSS_Hint_Render_Preset_M);
+        GSrParams->Set(NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance, NVSDK_NGX_DLSS_Hint_Render_Preset_L);
 
         NVSDK_NGX_DLSS_Create_Params Create{};
         Create.Feature.InWidth        = static_cast<unsigned int>(Desc.RenderSize.X);

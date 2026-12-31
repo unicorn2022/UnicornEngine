@@ -115,6 +115,7 @@ void FRenderPipeline::ResetHistoryResources()
     ReSTIRGIPass.ResetHistoryResources();
     SVGFDenoiserPass.ResetHistoryResources();
     ReLAXDenoiserPass.ResetHistoryResources();
+    LightingCompositePass.ResetHistoryResources();
     TAAPass.ResetHistoryResources();
     ProgressiveAccumPass.ResetHistoryResources();
     RayTracingSVGFDenoiserPass.ResetHistoryResources();
@@ -232,7 +233,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("DeferredLighting",       LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, EPipelineDomain::Rasterization, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
     AddStage("GlobalIllumination",     LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  EPipelineDomain::Rasterization, "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
     AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass", "DLRRDenoiserPass" });
-    AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
+    AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "SpecularReflectionPass", "SpecReflTemporalPass", "LightingCompositePass" });
     AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "ReSTIRPTPass",                 { "ReSTIRPTPass", "UnbiasedPathTracerPass", "DirectRayTracingPass" });
     AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
     AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass", "RayTracingReBLURDenoiserPass", "RayTracingDLRRDenoiserPass" });
@@ -560,7 +561,9 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             const float SkyIBLScale = (Ctx.Scene.DirectionalLight.Intensity > 1e-4f)
                 ? std::min(Ctx.Scene.DirectionalLight.Intensity / 2.0f, 1.0f)
                 : 0.0f;
-            LightingCompositePass.AddToRDG(Ctx.Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, CurrCompositeHDR, Ctx.View, GIModeState.GIMode, GIIntensity, SkyIBLScale, PrevCompositeHDR, &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex);
+            const bool bUnifiedDLRR = (Ctx.GetStageImpl("GIDenoiser", "SVGFDenoiserPass") == "DLRRDenoiserPass") &&
+                                      DLRRPass.IsHardwareActive();
+            LightingCompositePass.AddToRDG(Ctx.Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, CurrCompositeHDR, Ctx.View, GIModeState.GIMode, GIIntensity, SkyIBLScale, PrevCompositeHDR, &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex, !bUnifiedDLRR);
             FinalHDR = CurrCompositeHDR;
         }
         Ctx.SetOutputTexture("CompositeHDR", FinalHDR);

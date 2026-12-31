@@ -86,5 +86,6 @@ private:
     void* DisplayFont = nullptr;    // ImFont* (serif display font)
     void* NumeralFont = nullptr;    // ImFont* (serif numeral/Roman font, ASCII only)
     TArray<uint16> FontGlyphRanges;
+    TArray<uint16> FullCjkGlyphRanges;
     TArray<FLoadedUITexture> LoadedTextures;
 };

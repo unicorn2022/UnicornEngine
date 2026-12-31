@@ -162,9 +162,18 @@ void FUIOverlayPass::LoadChineseFonts(float DpiScale)
     Builder.AddText("遐蝶黄金裔死亡侍女哀悼之镰冥息灼域死龙吐息昔涟翁法罗斯记忆之诗岁影晶箭岁时凝滞千冶刃星核猎手无尽剑刃倏忽恩赐地狱变银狼以太骇客系统宕机以太覆写全息骇入阿哈欢愉星神假面戏师欢愉剧场愚者之镜的玩笑知更鸟晴歌天环歌姬同谐协奏展翼天环协奏缚音真珠石心十人深海明珠珠光护盾深海永冻牢寰宇群星绯英仙舟剑客绯樱孤刃绯樱一闪绯刃镇岳冥龙王终焉死龙星穹群像");
     Builder.AddText("决斗终结胜者历经回合再来一局更换角色击落至层");
     Builder.AddText("星核与云骁仙舟联盟风堇昏光庭院天空半神虹光缚影晴空无尘结界镜流罗浮剑首寒月转魄月影剑心寒月孤锋霜月隐锋飞霄天击将军大捷巡猎洞察风域斧刃追击丹恒饮月持明龙尊苍龙傲睨瞬华龙枪裁决显形持续");
+    Builder.AddText("洛天依流光协奏演唱会舞台骨骼驱动序列曲目霜雪千年广寒宫桃源恋歌花月成双千里邀月牵丝戏");
     ImVector<ImWchar> BuiltRanges;
     Builder.BuildRanges(&BuiltRanges);
     FontGlyphRanges.assign(BuiltRanges.Data, BuiltRanges.Data + BuiltRanges.Size);
+
+    // Full CJK range for body & small fonts so dynamic scene/song/UI names never show '?'
+    ImFontGlyphRangesBuilder FullBuilder;
+    FullBuilder.AddRanges(IO.Fonts->GetGlyphRangesChineseFull());
+    FullBuilder.AddText("°，×±·—“”•…←↑→↓◆◇●○★☆▲▼■□、。！？：；（）；【】《》「」『』");
+    ImVector<ImWchar> FullBuiltRanges;
+    FullBuilder.BuildRanges(&FullBuiltRanges);
+    FullCjkGlyphRanges.assign(FullBuiltRanges.Data, FullBuiltRanges.Data + FullBuiltRanges.Size);
 
     const float Scale = std::clamp(DpiScale, 0.75f, 3.0f);
     const float BodyPx = std::round(17.0f * Scale);
@@ -197,11 +206,12 @@ void FUIOverlayPass::LoadChineseFonts(float DpiScale)
 
     if (SelectedFont)
     {
-        const ImWchar* Ranges = reinterpret_cast<const ImWchar*>(FontGlyphRanges.data());
-        BodyFont = IO.Fonts->AddFontFromFileTTF(SelectedFont, BodyPx, nullptr, Ranges);
-        TitleFont = IO.Fonts->AddFontFromFileTTF(SelectedFont, TitlePx, nullptr, Ranges);
-        SmallFont = IO.Fonts->AddFontFromFileTTF(SelectedFont, SmallPx, nullptr, Ranges);
-        UNICORN_LOG(LogTemp, Display, "UIOverlayPass 已加载中文字体: %s (Body=%.0fpx, Title=%.0fpx, DPI=%.2fx)",
+        const ImWchar* FullRanges = reinterpret_cast<const ImWchar*>(FullCjkGlyphRanges.data());
+        const ImWchar* TitleRanges = reinterpret_cast<const ImWchar*>(FontGlyphRanges.data());
+        BodyFont = IO.Fonts->AddFontFromFileTTF(SelectedFont, BodyPx, nullptr, FullRanges);
+        TitleFont = IO.Fonts->AddFontFromFileTTF(SelectedFont, TitlePx, nullptr, TitleRanges);
+        SmallFont = IO.Fonts->AddFontFromFileTTF(SelectedFont, SmallPx, nullptr, FullRanges);
+        UNICORN_LOG(LogTemp, Display, "UIOverlayPass 已加载中文字体: %s (Body=%.0fpx, Title=%.0fpx, DPI=%.2fx, FullCJK)",
             SelectedFont, BodyPx, TitlePx, Scale);
     }
 

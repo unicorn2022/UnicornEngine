@@ -421,7 +421,7 @@ void FEngineEscMenu::DrawGameSettingsTab(FGameModeContext& Ctx, const FEngineEsc
         ImGui::Text("当前序列：%s", Seq.Name.empty() ? "未命名序列" : Seq.Name.c_str());
         char TimeBuf[64]{};
         std::snprintf(TimeBuf, sizeof(TimeBuf), "%.1f / %.1f s", Seq.CurrentTime, Seq.Duration);
-        ImGui::ProgressBar(std::clamp(Seq.CurrentTime / Dur, 0.0f, 1.0f), ImVec2(-1.0f, 14.0f), TimeBuf);
+        ImGui::ProgressBar(std::clamp(Seq.CurrentTime / Dur, 0.0f, 1.0f), ImVec2(-1.0f, ImGui::GetFrameHeight()), TimeBuf);
 
         if (ImGui::Button(Seq.bPlaying ? "暂停 (Space)" : "播放 (Space)", ImVec2(140.0f, 0.0f)))
         {
@@ -620,7 +620,7 @@ void FEngineEscMenu::DrawResourcesTab(FGameModeContext& Ctx, const FIntPoint& Vi
         char Overlay[128]{};
         std::snprintf(Overlay, sizeof(Overlay), "进程专用显存: %.2f / %.2f GB (预算 %.2f GB)%s",
             UsageGB, TotalGB, BudgetGB, Mem.bHasMemoryBudgetExt ? "" : " [VMA估算]");
-        ImGui::ProgressBar(Frac, ImVec2(-1.0f, 18.0f), Overlay);
+        ImGui::ProgressBar(Frac, ImVec2(-1.0f, ImGui::GetFrameHeight()), Overlay);
         ImGui::Text("VMA 物理块: %.1f MB (对象 %.1f MB)",
             static_cast<double>(Mem.VmaDeviceBlockBytes) * ToMB,
             static_cast<double>(Mem.VmaDeviceAllocBytes) * ToMB);
