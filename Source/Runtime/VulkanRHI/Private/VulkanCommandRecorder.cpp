@@ -134,6 +134,7 @@ void FVulkanDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet
                 FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
                 return;
             }
+            Job.AssignedTimelineValue = NextTimelineValue.fetch_add(1, std::memory_order_acq_rel);
             InFlightJobs.fetch_add(1, std::memory_order_acq_rel);
             JobQueue.push(std::move(Job));
         }
@@ -143,6 +144,7 @@ void FVulkanDynamicRHI::SubmitCommandPacket(TUniquePtr<FRHICommandPacket> Packet
     {
         const uint32 IdHash = static_cast<uint32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
         RHIThreadIdHash.store(IdHash, std::memory_order_release);
+        Job.AssignedTimelineValue = NextTimelineValue.fetch_add(1, std::memory_order_acq_rel);
         ExecuteJob_RHIThread(Job);
     }
 }
@@ -159,10 +161,32 @@ void FVulkanDynamicRHI::FlushRHIThread()
     });
 }
 
+void FVulkanDynamicRHI::SignalSkippedJobTimeline(uint64 SignalVal)
+{
+    if (SignalVal == 0 || Device == VK_NULL_HANDLE || TimelineSemaphore == VK_NULL_HANDLE || GraphicsQueue == VK_NULL_HANDLE)
+    {
+        return;
+    }
+    VkSemaphoreSubmitInfo Sig{};
+    Sig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    Sig.semaphore = TimelineSemaphore;
+    Sig.value = SignalVal;
+    Sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+
+    VkSubmitInfo2 Sub{};
+    Sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    Sub.signalSemaphoreInfoCount = 1;
+    Sub.pSignalSemaphoreInfos = &Sig;
+
+    std::lock_guard QLock(GraphicsQueueMutex);
+    vkQueueSubmit2(GraphicsQueue, 1, &Sub, VK_NULL_HANDLE);
+}
+
 void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
 {
     if (!Viewport || Viewport->Swapchain == VK_NULL_HANDLE)
     {
+        SignalSkippedJobTimeline(Job.AssignedTimelineValue);
         FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
         return;
     }
@@ -279,6 +303,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         {
             if (!Viewport->AcquireNextImage(Sync.ImageAvailableSemaphore, ImageIndex))
             {
+                SignalSkippedJobTimeline(Job.AssignedTimelineValue);
                 FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
                 return;
             }
@@ -289,6 +314,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         {
             UNICORN_LOG(LogVulkanRHI, Error, "vkResetCommandPool 失败: VkResult=%d (Frame=%llu, Slot=%u)",
                 static_cast<int>(ResetRes), static_cast<unsigned long long>(FrameNum), Slot);
+            SignalSkippedJobTimeline(Job.AssignedTimelineValue);
             FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
             return;
         }
@@ -301,6 +327,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         {
             UNICORN_LOG(LogVulkanRHI, Error, "vkBeginCommandBuffer 失败: VkResult=%d (Frame=%llu, Slot=%u)",
                 static_cast<int>(BeginRes), static_cast<unsigned long long>(FrameNum), Slot);
+            SignalSkippedJobTimeline(Job.AssignedTimelineValue);
             FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
             return;
         }
@@ -434,6 +461,7 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         {
             UNICORN_LOG(LogVulkanRHI, Error, "vkEndCommandBuffer 失败: VkResult=%d (Frame=%llu, Slot=%u)",
                 static_cast<int>(EndRes), static_cast<unsigned long long>(FrameNum), Slot);
+            SignalSkippedJobTimeline(Job.AssignedTimelineValue);
             FRHICommandPacketPool::Get().Release(std::move(Job.Packet));
             return;
         }
@@ -449,7 +477,9 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
         RecordSpan.Finish();
     }
 
-    const uint64 SignalVal = NextTimelineValue.fetch_add(1, std::memory_order_acq_rel);
+    const uint64 SignalVal = (Job.AssignedTimelineValue > 0)
+        ? Job.AssignedTimelineValue
+        : NextTimelineValue.fetch_add(1, std::memory_order_acq_rel);
     Sync.SubmittedTimelineValue = SignalVal;
     Sync.FrameNumber = FrameNum;
     Sync.bHasCalibration = SampleCalibratedTimestamps(Sync.CalibGpuTick, Sync.CalibCpuUs);
@@ -613,7 +643,9 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                     if (!Tex) continue;
                 }
                 const bool bDepth = VulkanInternal::IsDepthFormat(Tex->Desc.Format);
-                const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(TB.Before, bDepth, Capabilities.bMeshShader);
+                const VulkanInternal::FBarrierState Src = (TB.bAliasingBarrier && TB.Before == ERHIAccess::Unknown)
+                    ? VulkanInternal::ToAliasingFallbackBarrierState(Capabilities.bMeshShader)
+                    : VulkanInternal::ToBarrierState(TB.Before, bDepth, Capabilities.bMeshShader);
                 const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(TB.After, bDepth, Capabilities.bMeshShader);
 
                 VkImageMemoryBarrier2 B{};
@@ -645,7 +677,9 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                 const auto& BB = BufEntries[i];
                 if (!BB.Buffer) continue;
                 auto* Buf = static_cast<FVulkanBuffer*>(BB.Buffer);
-                const VulkanInternal::FBarrierState Src = VulkanInternal::ToBarrierState(BB.Before, false, Capabilities.bMeshShader);
+                const VulkanInternal::FBarrierState Src = (BB.bAliasingBarrier && BB.Before == ERHIAccess::Unknown)
+                    ? VulkanInternal::ToAliasingFallbackBarrierState(Capabilities.bMeshShader)
+                    : VulkanInternal::ToBarrierState(BB.Before, false, Capabilities.bMeshShader);
                 const VulkanInternal::FBarrierState Dst = VulkanInternal::ToBarrierState(BB.After, false, Capabilities.bMeshShader);
 
                 VkBufferMemoryBarrier2 B{};
@@ -965,23 +999,11 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             std::memcpy(static_cast<uint8*>(Sync.StagingMappedPtr) + StagingOffset, C + 1, static_cast<size_t>(C->SizeBytes));
             vmaFlushAllocation(Allocator, Sync.StagingAllocation, StagingOffset, C->SizeBytes);
 
-            // M37-1 (RHI-04): Replace ALL_COMMANDS_BIT with exact shader/indirect/transfer stages
-            const VkPipelineStageFlags2 NonAllStages =
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-                VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
-                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT |
-                VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT |
-                VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT |
-                VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-            const VkAccessFlags2 NonAllReadWrite =
-                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
-                VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
-                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT |
-                VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT |
-                VK_ACCESS_2_INDEX_READ_BIT |
-                VK_ACCESS_2_TRANSFER_READ_BIT |
-                VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            // Scope Pre/Post transfer barriers strictly to destination buffer's actual usage flags
+            const VulkanInternal::FBarrierState UsageBarrier =
+                VulkanInternal::BufferUsageToBarrierState(Dst->Usage, Capabilities.bMeshShader);
+            const VkPipelineStageFlags2 NonAllStages = UsageBarrier.Stage;
+            const VkAccessFlags2 NonAllReadWrite = UsageBarrier.Access;
 
             VkBufferMemoryBarrier2 PreBarrier{};
             PreBarrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;

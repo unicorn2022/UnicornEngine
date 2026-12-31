@@ -65,26 +65,38 @@ float3 SampleDDGIIrradianceVolume(
         float Dist         = length(ToProbe);
         float3 DirToProbe  = ToProbe / max(Dist, 1e-4);
 
-        // Smooth backface wrap weight
-        float Backface = (dot(DirToProbe, N) + 1.0) * 0.5;
-        Weight *= (Backface * Backface) + 0.05;
+        float2 IrrUV = DDGIProbeAtlasUV(ProbeIdx, N, DDGI_IRR_TILE, 8.0, DDGI_IRR_W, DDGI_IRR_H);
+        float4 ProbeSample = IrrTex.SampleLevel(LinSamp, IrrUV, 0);
+        if (ProbeSample.a <= 0.05)
+        {
+            continue; // Probe classified as embedded inside solid geometry
+        }
 
-        // Chebyshev variance visibility test to prevent light leaking
+        // Smooth backface wrap weight without permanent leak floor behind surfaces
+        float Backface = max(0.0001, (dot(DirToProbe, N) + 1.0) * 0.5);
+        float VisWeight = (Backface * Backface) + 0.0002;
+
+        // Chebyshev variance visibility test with RTXGI crushThreshold to eliminate thin-wall leaks
         float2 VisUV   = DDGIProbeAtlasUV(ProbeIdx, -DirToProbe, DDGI_VIS_TILE, 16.0, DDGI_VIS_W, DDGI_VIS_H);
         float2 Moments = VisTex.SampleLevel(LinSamp, VisUV, 0).rg;
         if (Dist > Moments.x)
         {
-            float Variance = max(abs(Moments.y - Moments.x * Moments.x), 1e-2);
+            float Variance = max(abs(Moments.y - Moments.x * Moments.x), 1e-3);
             float Diff     = Dist - Moments.x;
             float Cheb     = Variance / (Variance + Diff * Diff);
-            Weight *= max(Cheb * Cheb * Cheb, 0.02);
+            VisWeight *= max(Cheb * Cheb * Cheb, 0.0);
         }
 
-        Weight = max(Weight, 1e-5);
-        float2 IrrUV    = DDGIProbeAtlasUV(ProbeIdx, N, DDGI_IRR_TILE, 8.0, DDGI_IRR_W, DDGI_IRR_H);
-        float3 ProbeIrr = IrrTex.SampleLevel(LinSamp, IrrUV, 0).rgb;
+        const float CrushThreshold = 0.2;
+        if (VisWeight < CrushThreshold)
+        {
+            VisWeight *= (VisWeight * VisWeight) / (CrushThreshold * CrushThreshold);
+        }
 
-        SumIrr    += ProbeIrr * Weight;
+        Weight *= VisWeight * ProbeSample.a;
+        Weight = max(Weight, 1e-7);
+
+        SumIrr    += ProbeSample.rgb * Weight;
         SumWeight += Weight;
     }
 

@@ -22,6 +22,10 @@ private:
     FRenderPassDesc Desc;
     FRHIGraphicsPipelineStateRef BasePassPSO;
     FRHIGraphicsPipelineStateRef DoubleSidedPSO;
+    FRHISamplerRef GetMaterialLinearSampler(float MipLodBias);
+
     FRHISamplerRef LinearRepeatSampler;
+    static constexpr uint32 MaxMipBiasSteps = 13;
+    FRHISamplerRef BiasedLinearRepeatSamplers[MaxMipBiasSteps];
     FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];
 };

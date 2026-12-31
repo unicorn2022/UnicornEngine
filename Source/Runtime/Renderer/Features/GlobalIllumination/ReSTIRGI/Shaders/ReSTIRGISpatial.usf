@@ -369,7 +369,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     // Pairwise MIS weights already normalize across center + K neighbors: W = w_sum / p_hat
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
     OutR.M = uint(min(TotalM, 48.0));
-    OutR.W = (OutR.Valid != 0u && FinalPHat > 1e-5) ? min(WeightSum / FinalPHat, 128.0) : 0.0;
+    float RawUCW = (OutR.Valid != 0u && FinalPHat > 1e-5) ? (WeightSum / FinalPHat) : 0.0;
+    OutR.W = isfinite(RawUCW) ? min(RawUCW, 2048.0) : 0.0;
     OutR.WeightSum = WeightSum;
     OutR.VisiblePos = CurrPos;
     StoreReservoir(DstBuf, PixelIdx, OutR);

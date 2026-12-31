@@ -224,6 +224,7 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
     auto Out = std::make_shared<FVulkanBuffer>();
     Out->Allocator = Allocator;
     Out->SizeBytes = Desc.SizeBytes;
+    Out->Usage = Desc.Usage;
     Out->DebugName = Desc.DebugName;
 
     VmaAllocationInfo ResultInfo{};
@@ -731,6 +732,7 @@ FRHIBufferRef FVulkanDynamicRHI::CreateAliasedBuffer(const FRHIBufferDesc& Desc,
     auto Out = std::make_shared<FVulkanBuffer>();
     Out->Allocator = Allocator;
     Out->SizeBytes = Desc.SizeBytes;
+    Out->Usage = Desc.Usage;
     Out->DebugName = Desc.DebugName;
     Out->bOwnsBuffer = true;
     Out->bOwnsAllocation = false;
@@ -880,6 +882,7 @@ FRHISamplerRef FVulkanDynamicRHI::CreateSampler(const FRHISamplerDesc& Desc)
     Info.addressModeW = M;
     Info.anisotropyEnable = Desc.MaxAnisotropy > 1.0f ? VK_TRUE : VK_FALSE;
     Info.maxAnisotropy = std::clamp(Desc.MaxAnisotropy, 1.0f, 16.0f);
+    Info.mipLodBias = std::clamp(Desc.MipLodBias, -14.0f, 14.0f);
     Info.maxLod = VK_LOD_CLAMP_NONE;
 
     auto Out = std::make_shared<FVulkanSampler>();

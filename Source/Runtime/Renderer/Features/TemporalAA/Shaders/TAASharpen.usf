@@ -49,11 +49,28 @@ void SharpenCS(uint3 DTid : SV_DispatchThreadID)
     Texture2D InTex = BindlessTextures[NonUniformResourceIndex(SharpenPC.InputHDRIdx)];
     RWTexture2D<float4> OutTex = BindlessStorageImages[NonUniformResourceIndex(SharpenPC.OutHDRUavIdx)];
 
-    float3 C = TonemapKaris(InTex.Load(int3(Coord, 0)).rgb);
-    float3 N = TonemapKaris(InTex.Load(int3(clamp(Coord + int2( 0, -1), int2(0, 0), MaxCoord), 0)).rgb);
-    float3 S = TonemapKaris(InTex.Load(int3(clamp(Coord + int2( 0,  1), int2(0, 0), MaxCoord), 0)).rgb);
-    float3 W = TonemapKaris(InTex.Load(int3(clamp(Coord + int2(-1,  0), int2(0, 0), MaxCoord), 0)).rgb);
-    float3 E = TonemapKaris(InTex.Load(int3(clamp(Coord + int2( 1,  0), int2(0, 0), MaxCoord), 0)).rgb);
+    float3 C, N, S, W, E;
+    if (SharpenPC.Pad1 != 0u)
+    {
+        SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(SharpenPC.Pad0)];
+        uint InW = 1u, InH = 1u;
+        InTex.GetDimensions(InW, InH);
+        float2 Texel = 1.0 / float2(max(float(InW), 1.0), max(float(InH), 1.0));
+        float2 UV = (float2(DTid.xy) + 0.5) / float2(float(SharpenPC.ViewportWidth), float(SharpenPC.ViewportHeight));
+        C = TonemapKaris(InTex.SampleLevel(LinSamp, UV, 0).rgb);
+        N = TonemapKaris(InTex.SampleLevel(LinSamp, UV + float2( 0.0, -Texel.y), 0).rgb);
+        S = TonemapKaris(InTex.SampleLevel(LinSamp, UV + float2( 0.0,  Texel.y), 0).rgb);
+        W = TonemapKaris(InTex.SampleLevel(LinSamp, UV + float2(-Texel.x,  0.0), 0).rgb);
+        E = TonemapKaris(InTex.SampleLevel(LinSamp, UV + float2( Texel.x,  0.0), 0).rgb);
+    }
+    else
+    {
+        C = TonemapKaris(InTex.Load(int3(Coord, 0)).rgb);
+        N = TonemapKaris(InTex.Load(int3(clamp(Coord + int2( 0, -1), int2(0, 0), MaxCoord), 0)).rgb);
+        S = TonemapKaris(InTex.Load(int3(clamp(Coord + int2( 0,  1), int2(0, 0), MaxCoord), 0)).rgb);
+        W = TonemapKaris(InTex.Load(int3(clamp(Coord + int2(-1,  0), int2(0, 0), MaxCoord), 0)).rgb);
+        E = TonemapKaris(InTex.Load(int3(clamp(Coord + int2( 1,  0), int2(0, 0), MaxCoord), 0)).rgb);
+    }
 
     float3 MinCol = min(C, min(min(N, S), min(W, E)));
     float3 MaxCol = max(C, max(max(N, S), max(W, E)));

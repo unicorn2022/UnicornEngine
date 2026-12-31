@@ -27,7 +27,8 @@ static const uint INTERIOR = 8u;
 
 groupshared float3 SRayDir[128];
 groupshared float3 SRayRad[128];
-groupshared float3 SInterior[8][8];
+groupshared float  SRayDist[128];
+groupshared float4 SInterior[8][8];
 
 float3 SphericalFibonacci(uint Idx, uint Total)
 {
@@ -63,7 +64,8 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint GI : SV_
         float3 LocalDir = SphericalFibonacci(r, RayCount);
         SRayDir[r] = normalize(Basis0 * LocalDir.x + Basis1 * LocalDir.y + Basis2 * LocalDir.z);
         FDDGIRayPayloadGPU RP = RayBuf.Load<FDDGIRayPayloadGPU>((ProbeIdx * RayCount + r) * sizeof(FDDGIRayPayloadGPU));
-        SRayRad[r] = float3(RP.RadianceR, RP.RadianceG, RP.RadianceB);
+        SRayRad[r]  = float3(RP.RadianceR, RP.RadianceG, RP.RadianceB);
+        SRayDist[r] = RP.HitDist;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -78,53 +80,68 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint GI : SV_
     float3 TexelDir = DecodeOctNormal(OctUV);
 
     float3 Accum = float3(0.0, 0.0, 0.0);
-    float WeightSum = 0.0;
+    uint BackfaceCount = 0u;
+    uint ValidRayCount = 0u;
     for (uint i = 0u; i < RayCount; ++i)
     {
+        if (SRayDist[i] < 0.0)
+        {
+            BackfaceCount += 1u;
+            continue;
+        }
+        ValidRayCount += 1u;
         float W = max(dot(SRayDir[i], TexelDir), 0.0);
         if (W > 1e-4)
         {
             Accum += SRayRad[i] * W;
-            WeightSum += W;
         }
     }
 
-    float3 NewIrr = (WeightSum > 1e-4) ? (Accum / WeightSum) : float3(0.0, 0.0, 0.0);
+    // Solid-angle Monte Carlo estimator for cosine-weighted average radiance E(n)/PI over 4*PI sphere:
+    // (1/PI) * (4*PI / N_valid) * sum(L_i * max(n.w_i, 0)) = (4.0 / N_valid) * Accum
+    float ProbeValidity = (RayCount > 0u && BackfaceCount * 4u > RayCount) ? 0.0 : 1.0;
+    float3 NewIrr = (ValidRayCount > 0u && ProbeValidity > 0.0)
+        ? (Accum * (4.0 / float(ValidRayCount)))
+        : float3(0.0, 0.0, 0.0);
+
     RWTexture2D<float4> OutAtlas = BindlessStorageImages[NonUniformResourceIndex(PC.OutAtlasUavIdx)];
+    float4 NewSample = float4(NewIrr, ProbeValidity);
     if (bHasPrev != 0u)
     {
         Texture2D PrevAtlas = BindlessTextures[NonUniformResourceIndex(PC.PrevAtlasIdx)];
-        float3 PrevIrr = PrevAtlas.Load(int3(OutCoord, 0)).rgb;
-        NewIrr = lerp(NewIrr, PrevIrr, Hysteresis);
+        float4 PrevSample = PrevAtlas.Load(int3(OutCoord, 0));
+        NewSample.rgb = (ProbeValidity > 0.0 && PrevSample.a > 0.5)
+            ? lerp(NewIrr, PrevSample.rgb, Hysteresis)
+            : NewIrr;
     }
 
-    SInterior[InteriorCoord.y][InteriorCoord.x] = NewIrr;
-    OutAtlas[OutCoord] = float4(NewIrr, 1.0);
+    SInterior[InteriorCoord.y][InteriorCoord.x] = NewSample;
+    OutAtlas[OutCoord] = NewSample;
     GroupMemoryBarrierWithGroupSync();
 
-    // Mirror 1px borders and corners directly from groupshared interior texels (zero redundant convolution)
+    // Mirror 1px borders and corners directly from groupshared interior texels (preserving alpha ProbeValidity)
     if (InteriorCoord.y == 0u)
     {
-        OutAtlas[TileOrigin + uint2(TILE_SIZE - 2u - InteriorCoord.x, 0u)] = float4(SInterior[0][InteriorCoord.x], 1.0);
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 2u - InteriorCoord.x, 0u)] = SInterior[0][InteriorCoord.x];
     }
     if (InteriorCoord.y == INTERIOR - 1u)
     {
-        OutAtlas[TileOrigin + uint2(TILE_SIZE - 2u - InteriorCoord.x, TILE_SIZE - 1u)] = float4(SInterior[INTERIOR - 1u][InteriorCoord.x], 1.0);
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 2u - InteriorCoord.x, TILE_SIZE - 1u)] = SInterior[INTERIOR - 1u][InteriorCoord.x];
     }
     if (InteriorCoord.x == 0u)
     {
-        OutAtlas[TileOrigin + uint2(0u, TILE_SIZE - 2u - InteriorCoord.y)] = float4(SInterior[InteriorCoord.y][0], 1.0);
+        OutAtlas[TileOrigin + uint2(0u, TILE_SIZE - 2u - InteriorCoord.y)] = SInterior[InteriorCoord.y][0];
     }
     if (InteriorCoord.x == INTERIOR - 1u)
     {
-        OutAtlas[TileOrigin + uint2(TILE_SIZE - 1u, TILE_SIZE - 2u - InteriorCoord.y)] = float4(SInterior[InteriorCoord.y][INTERIOR - 1u], 1.0);
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 1u, TILE_SIZE - 2u - InteriorCoord.y)] = SInterior[InteriorCoord.y][INTERIOR - 1u];
     }
 
     if (GI == 0u)
     {
-        OutAtlas[TileOrigin + uint2(0u, 0u)] = float4(SInterior[INTERIOR - 1u][INTERIOR - 1u], 1.0);
-        OutAtlas[TileOrigin + uint2(TILE_SIZE - 1u, 0u)] = float4(SInterior[INTERIOR - 1u][0], 1.0);
-        OutAtlas[TileOrigin + uint2(0u, TILE_SIZE - 1u)] = float4(SInterior[0][INTERIOR - 1u], 1.0);
-        OutAtlas[TileOrigin + uint2(TILE_SIZE - 1u, TILE_SIZE - 1u)] = float4(SInterior[0][0], 1.0);
+        OutAtlas[TileOrigin + uint2(0u, 0u)] = SInterior[INTERIOR - 1u][INTERIOR - 1u];
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 1u, 0u)] = SInterior[INTERIOR - 1u][0];
+        OutAtlas[TileOrigin + uint2(0u, TILE_SIZE - 1u)] = SInterior[0][INTERIOR - 1u];
+        OutAtlas[TileOrigin + uint2(TILE_SIZE - 1u, TILE_SIZE - 1u)] = SInterior[0][0];
     }
 }

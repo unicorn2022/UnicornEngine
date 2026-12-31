@@ -11,7 +11,7 @@ namespace VulkanInternal
         VkImageLayout Layout = VK_IMAGE_LAYOUT_UNDEFINED;
     };
 
-    inline FBarrierState ToBarrierState(ERHIAccess Access, bool bIsDepth, bool bMeshShaderEnabled = true)
+    inline FBarrierState ToSingleBarrierState(ERHIAccess Access, bool bIsDepth, bool bMeshShaderEnabled = true)
     {
         switch (Access)
         {
@@ -77,6 +77,114 @@ namespace VulkanInternal
                      0,
                      VK_IMAGE_LAYOUT_UNDEFINED };
         }
+    }
+
+    inline FBarrierState ToBarrierState(ERHIAccess Access, bool bIsDepth, bool bMeshShaderEnabled = true)
+    {
+        const uint32 Mask = static_cast<uint32>(Access);
+        if ((Mask & (Mask - 1u)) == 0u)
+        {
+            return ToSingleBarrierState(Access, bIsDepth, bMeshShaderEnabled);
+        }
+
+        FBarrierState Combined{};
+        Combined.Stage = 0;
+        Combined.Access = 0;
+        Combined.Layout = VK_IMAGE_LAYOUT_UNDEFINED;
+        bool bHasLayout = false;
+
+        for (uint32 Bit = 1u; Bit <= static_cast<uint32>(ERHIAccess::SwapchainAcquire); Bit <<= 1u)
+        {
+            if ((Mask & Bit) == 0u) continue;
+            const FBarrierState Part = ToSingleBarrierState(static_cast<ERHIAccess>(Bit), bIsDepth, bMeshShaderEnabled);
+            Combined.Stage |= Part.Stage;
+            Combined.Access |= Part.Access;
+            if (Part.Layout != VK_IMAGE_LAYOUT_UNDEFINED)
+            {
+                if (!bHasLayout)
+                {
+                    Combined.Layout = Part.Layout;
+                    bHasLayout = true;
+                }
+                else if (Combined.Layout != Part.Layout)
+                {
+                    Combined.Layout = VK_IMAGE_LAYOUT_GENERAL;
+                }
+            }
+        }
+        if (Combined.Stage == 0)
+        {
+            Combined.Stage = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        }
+        return Combined;
+    }
+
+    inline FBarrierState ToAliasingFallbackBarrierState(bool bMeshShaderEnabled = true)
+    {
+        VkPipelineStageFlags2 Stages =
+            VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+            VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT |
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        if (bMeshShaderEnabled)
+        {
+            Stages |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+        }
+        return {
+            Stages,
+            VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+            VK_IMAGE_LAYOUT_UNDEFINED
+        };
+    }
+
+    inline FBarrierState BufferUsageToBarrierState(EBufferUsageFlags Usage, bool bMeshShaderEnabled = true)
+    {
+        VkPipelineStageFlags2 Stages = 0;
+        VkAccessFlags2 Access = 0;
+        if (EnumHasAnyFlags(Usage, EBufferUsageFlags::VertexBuffer))
+        {
+            Stages |= VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT;
+            Access |= VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT;
+        }
+        if (EnumHasAnyFlags(Usage, EBufferUsageFlags::IndexBuffer))
+        {
+            Stages |= VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+            Access |= VK_ACCESS_2_INDEX_READ_BIT;
+        }
+        if (EnumHasAnyFlags(Usage, EBufferUsageFlags::IndirectBuffer))
+        {
+            Stages |= VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT;
+            Access |= VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT;
+        }
+        if (EnumHasAnyFlags(Usage, EBufferUsageFlags::UniformBuffer))
+        {
+            Stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+            Access |= VK_ACCESS_2_UNIFORM_READ_BIT;
+        }
+        if (EnumHasAnyFlags(Usage, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress))
+        {
+            Stages |= VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT;
+            if (bMeshShaderEnabled)
+            {
+                Stages |= VK_PIPELINE_STAGE_2_TASK_SHADER_BIT_EXT | VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT;
+            }
+            Access |= VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+        }
+        if (EnumHasAnyFlags(Usage, EBufferUsageFlags::AccelerationStructureInput))
+        {
+            Stages |= VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+            Access |= VK_ACCESS_2_SHADER_READ_BIT | VK_ACCESS_2_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        }
+        if (EnumHasAnyFlags(Usage, EBufferUsageFlags::TransferSrc | EBufferUsageFlags::TransferDst))
+        {
+            Stages |= VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            Access |= VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        }
+        if (Stages == 0)
+        {
+            Stages = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            Access = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        }
+        return { Stages, Access, VK_IMAGE_LAYOUT_UNDEFINED };
     }
 
     inline VkCompareOp ToVkCompareOp(ECompareOp Op)

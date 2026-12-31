@@ -16,6 +16,7 @@ public:
     uint64 DeviceAddress = 0;
     void* MappedPtr = nullptr;
     uint32 BindlessIndex = UINT32_MAX;
+    EBufferUsageFlags Usage = EBufferUsageFlags::None;
     FString DebugName;
 
     FRHIMemoryHeapRef AliasedHeap;
@@ -450,7 +451,9 @@ private:
         bool bPresent = false;
         uint64 FrameNumber = 0;
         uint64 FallbackASBatchId = 0;
+        uint64 AssignedTimelineValue = 0;
     };
+    void SignalSkippedJobTimeline(uint64 SignalVal);
 
     bool CreateInstance(void* SDLWindow);
     bool PickPhysicalDevice(VkSurfaceKHR TestSurface);

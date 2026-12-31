@@ -35,7 +35,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 Radiance = Surf.DirectRad;
     if ((Surf.Flags & 1u) != 0u && (Res.Flags & 1u) != 0u && Res.W > 0.0)
     {
-        float3 V = normalize(U.CameraPos - Surf.WorldPos);
+        float3 V = RPT_GetSurfaceViewDir(Surf, U.CameraPos);
         float3 Dir;
         bool bValidDir = true;
         if ((Res.Flags & 2u) != 0u)
@@ -60,7 +60,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         {
             float SPdf, DPdf;
             float3 BSDF = RPT_EvalPBR_BSDF_Cos(Surf.Normal, V, Dir, Surf.BaseColor, Surf.Metallic, Surf.Roughness, SPdf, DPdf);
-            float3 Indirect = BSDF * Res.RcRadiance * Res.W;
+            float3 Indirect = BSDF * Res.RcRadiance * Res.W * Surf.PsrThroughput;
             if (all(isfinite(Indirect)))
             {
                 Radiance += Indirect;

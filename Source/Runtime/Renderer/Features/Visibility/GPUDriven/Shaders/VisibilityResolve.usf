@@ -187,6 +187,12 @@ FGBufferOutput MainPS(FVSOutput Input)
     float2 dUVdy = clamp(RawDUVdy, -0.25, 0.25);
     SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
 
+    // Flip geometric normal on back-facing double-sided triangles (matching flipped raster winding)
+    bool bDoubleSided = ((ML.VertexCount & (1u << 17u)) != 0u) || ((Mat.Flags & 2u) != 0u);
+    float SignedClipDet = dot(H0, E0);
+    float FaceSign = (bDoubleSided && SignedClipDet < 0.0) ? -1.0 : 1.0;
+    WorldN *= FaceSign;
+
     // Tangent-space normal mapping preferring vertex tangent + handedness W (mirrored UV safe)
     float3 WorldPos = mul(WorldMat, float4(LocalPos, 1.0)).xyz;
     if (NormalTexIdx != 0xFFFFu)

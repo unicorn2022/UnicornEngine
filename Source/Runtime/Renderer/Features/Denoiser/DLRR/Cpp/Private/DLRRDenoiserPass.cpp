@@ -76,6 +76,126 @@ FPassMemoryFootprint FDLRRDenoiserPass::GetMemoryFootprint(const FIntPoint& View
     return FP;
 }
 
+FIntPoint FDLRRDenoiserPass::GetRenderSize(const FIntPoint& DisplaySize) const
+{
+    if (!IsHardwareActive())
+    {
+        return DisplaySize;
+    }
+    auto& Ctx = FNvidiaDLSSContext::Get();
+    return Ctx.GetOptimalRayReconSettings(DisplaySize, Ctx.GetQualityMode()).RenderSize;
+}
+
+FRDGTextureHandle FDLRRDenoiserPass::AddUnifiedToRDG(
+    FRDGBuilder& Builder,
+    FRDGTextureHandle CombinedSceneHDR,
+    const FGBufferTargets& GBuffer,
+    const FSceneView& RenderView,
+    const FIntPoint& DisplaySize)
+{
+    if (!IsHardwareActive() || !CombinedSceneHDR.IsValid() ||
+        !GBuffer.GBufferA.IsValid() || !GBuffer.GBufferB.IsValid() ||
+        !GBuffer.SceneDepth.IsValid() || !GBuffer.MotionVector.IsValid())
+    {
+        return FRDGTextureHandle{};
+    }
+
+    const uint32 RenW = static_cast<uint32>(std::max(1, RenderView.ViewportSize.X));
+    const uint32 RenH = static_cast<uint32>(std::max(1, RenderView.ViewportSize.Y));
+    const uint32 OutW = static_cast<uint32>(std::max(1, DisplaySize.X));
+    const uint32 OutH = static_cast<uint32>(std::max(1, DisplaySize.Y));
+    const ETextureUsageFlags Flags = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
+
+    FRDGTextureHandle DiffAlbedo  = Builder.CreateTexture("DLRR_DiffuseAlbedo",   { RenW, RenH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
+    FRDGTextureHandle SpecAlbedo  = Builder.CreateTexture("DLRR_SpecularAlbedo",  { RenW, RenH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
+    FRDGTextureHandle NormRough   = Builder.CreateTexture("DLRR_NormalRoughness", { RenW, RenH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
+    FRDGTextureHandle LinearDepth = Builder.CreateTexture("DLRR_LinearDepth",     { RenW, RenH, 1, 1, EPixelFormat::R32_SFLOAT, Flags });
+    FRDGTextureHandle SpecHitDist = Builder.CreateTexture("DLRR_SpecHitDist",     { RenW, RenH, 1, 1, EPixelFormat::R32_SFLOAT, Flags });
+    FRDGTextureHandle OutTex      = Builder.CreateTexture("DLRR_UnifiedOutputHDR",{ OutW, OutH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, Flags });
+
+    Builder.AddPass("DLRR_GuidePack",
+        { { GBuffer.GBufferA, ERHIAccess::SRVCompute },
+          { GBuffer.GBufferB, ERHIAccess::SRVCompute },
+          { GBuffer.SceneDepth, ERHIAccess::SRVCompute } },
+        { { DiffAlbedo, ERHIAccess::UAVCompute },
+          { SpecAlbedo, ERHIAccess::UAVCompute },
+          { NormRough, ERHIAccess::UAVCompute },
+          { LinearDepth, ERHIAccess::UAVCompute },
+          { SpecHitDist, ERHIAccess::UAVCompute } },
+        [this, GBuffer, DiffAlbedo, SpecAlbedo, NormRough, LinearDepth, SpecHitDist, RenW, RenH, RenderView](FRDGPassExecuteContext& Ctx)
+    {
+        FDLRRGuidePackPC PC{};
+        PC.TexAIdx           = Ctx.GetTexture(GBuffer.GBufferA)->GetBindlessIndex();
+        PC.TexBIdx           = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
+        PC.TexCIdx           = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+        PC.OutDiffAlbedoIdx  = Ctx.GetTexture(DiffAlbedo)->GetBindlessUAVIndex();
+        PC.OutSpecAlbedoIdx  = Ctx.GetTexture(SpecAlbedo)->GetBindlessUAVIndex();
+        PC.OutNormalRoughIdx = Ctx.GetTexture(NormRough)->GetBindlessUAVIndex();
+        PC.OutLinearDepthIdx = Ctx.GetTexture(LinearDepth)->GetBindlessUAVIndex();
+        PC.OutSpecHitDistIdx = Ctx.GetTexture(SpecHitDist)->GetBindlessUAVIndex();
+        PC.OutColorIdx       = 0xFFFFFFFFu;
+        PC.NoisyGITexIdx     = 0xFFFFFFFFu;
+        PC.NearZ             = RenderView.NearZ;
+        PC.ModeFlags         = 0u; // Pure G-Buffer guide pack without demodulated diffuse upsample
+        std::memcpy(PC.InvViewProj, RenderView.InvViewProjMatrix.Data(), sizeof(PC.InvViewProj));
+        PC.CameraPos[0] = RenderView.CameraPosition.X;
+        PC.CameraPos[1] = RenderView.CameraPosition.Y;
+        PC.CameraPos[2] = RenderView.CameraPosition.Z;
+        PC.PackedSize   = (RenW & 0xFFFFu) | ((RenH & 0xFFFFu) << 16u);
+
+        Ctx.RHICmdList.SetComputePipeline(GuidePackPSO);
+        Ctx.RHICmdList.SetPushConstants(&PC, sizeof(PC));
+        Ctx.RHICmdList.Dispatch((RenW + 7u) / 8u, (RenH + 7u) / 8u, 1u);
+    });
+
+    auto& DlssCtx = FNvidiaDLSSContext::Get();
+    const EDLSSQualityMode Quality = DlssCtx.GetQualityMode();
+    const bool bReset = DlssCtx.ConsumeHistoryReset();
+    const FVector2D JitterPx(
+        -(RenderView.JitterOffset.X * 0.5f * static_cast<float>(RenW)),
+        -(RenderView.JitterOffset.Y * 0.5f * static_cast<float>(RenH)));
+    const FVector2D MVScale(-static_cast<float>(RenW), -static_cast<float>(RenH));
+    const float DeltaMs = std::max(0.1f, (RenderView.TimeSeconds - RenderView.PrevTimeSeconds) * 1000.0f);
+
+    Builder.AddPass("NVIDIA_DLRR_UnifiedEvaluate",
+        { { CombinedSceneHDR, ERHIAccess::SRVCompute },
+          { DiffAlbedo, ERHIAccess::SRVCompute },
+          { SpecAlbedo, ERHIAccess::SRVCompute },
+          { NormRough, ERHIAccess::SRVCompute },
+          { LinearDepth, ERHIAccess::SRVCompute },
+          { SpecHitDist, ERHIAccess::SRVCompute },
+          { GBuffer.MotionVector, ERHIAccess::SRVCompute } },
+        { { OutTex, ERHIAccess::UAVCompute } },
+        [CombinedSceneHDR, DiffAlbedo, SpecAlbedo, NormRough, LinearDepth, SpecHitDist, GBuffer, OutTex, RenW, RenH, OutW, OutH, JitterPx, MVScale, DeltaMs, bReset, Quality, RenderView](FRDGPassExecuteContext& Ctx)
+    {
+        FDLSSRayReconEvalDesc Eval{};
+        Eval.ColorInput       = Ctx.GetTexture(CombinedSceneHDR);
+        Eval.ColorOutput      = Ctx.GetTexture(OutTex);
+        Eval.DiffuseAlbedo    = Ctx.GetTexture(DiffAlbedo);
+        Eval.SpecularAlbedo   = Ctx.GetTexture(SpecAlbedo);
+        Eval.NormalRoughness  = Ctx.GetTexture(NormRough);
+        Eval.LinearDepth      = Ctx.GetTexture(LinearDepth);
+        Eval.SpecHitDist      = Ctx.GetTexture(SpecHitDist);
+        Eval.MotionVectors    = Ctx.GetTexture(GBuffer.MotionVector);
+        Eval.RenderSize       = { static_cast<int32>(RenW), static_cast<int32>(RenH) };
+        Eval.OutputSize       = { static_cast<int32>(OutW), static_cast<int32>(OutH) };
+        Eval.JitterOffsetPx   = JitterPx;
+        Eval.MVScale          = MVScale;
+        Eval.WorldToView      = RenderView.ViewMatrix;
+        Eval.ViewToClip       = RenderView.ProjMatrix;
+        Eval.FrameTimeDeltaMs = DeltaMs;
+        Eval.bReset           = bReset;
+        Eval.Quality          = Quality;
+
+        Ctx.RHICmdList.ExecuteCustomNative([Eval](void* VkCmd)
+        {
+            FNvidiaDLSSContext::Get().EvaluateRayReconstruction(VkCmd, Eval);
+        });
+    });
+
+    return OutTex;
+}
+
 FRDGTextureHandle FDLRRDenoiserPass::AddToRDG(
     FRDGBuilder& Builder,
     FRDGTextureHandle NoisyGI,

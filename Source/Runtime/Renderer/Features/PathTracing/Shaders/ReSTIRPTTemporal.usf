@@ -54,12 +54,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint Rng   = RPT_Hash(DTid.x * 3571u + DTid.y * 7919u + U.FrameIndex * 104729u + 73u);
 
     float4x4 PrevVP = UnpackMat4(U.PrevViewProjUnjit);
-    float4 PrevClip = mul(PrevVP, float4(CurrSurf.WorldPos, 1.0));
+    float2 PackedPrevUV = float2(0.0, 0.0);
+    bool bHasPSRPrevUV = RPT_TryUnpackPSRPrevUV(CurrSurf.Flags, PackedPrevUV);
+    float4 PrevClip = bHasPSRPrevUV ? float4(0.0, 0.0, 0.5, 1.0) : mul(PrevVP, float4(CurrSurf.WorldPos, 1.0));
     FReSTIRPTReservoirGPU OutR = Curr;
 
     if (PrevClip.w > 1e-4 && CurrM < MaxM)
     {
-        float2 PrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+        float2 PrevUV = bHasPSRPrevUV ? PackedPrevUV : ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5);
         if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
         {
             int2 PrevPx = clamp(
@@ -85,8 +87,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 uint HistM = min(Hist.M, MaxM - CurrM);
                 if (HistM > 0u)
                 {
-                    float3 CurrV = normalize(U.CameraPos - CurrSurf.WorldPos);
-                    float3 PrevV = normalize(U.PrevCameraPos - PrevSurf.WorldPos);
+                    float3 CurrV = RPT_GetSurfaceViewDir(CurrSurf, U.CameraPos);
+                    float3 PrevV = RPT_GetSurfaceViewDir(PrevSurf, U.PrevCameraPos);
 
                     float CurrPHatAtCurr = RPT_ComputeTargetPdf(CurrSurf, CurrV, Curr);
 

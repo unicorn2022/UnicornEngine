@@ -433,7 +433,49 @@ float RPT_ComputeTargetPdf(
 
     float SpecPdf, DiffPdf;
     float3 BSDF = RPT_EvalPBR_BSDF_Cos(Surf.Normal, ViewDir, Dir, Surf.BaseColor, Surf.Metallic, Surf.Roughness, SpecPdf, DiffPdf);
-    return RPT_Luminance(BSDF * Res.RcRadiance);
+    return RPT_Luminance(BSDF * Res.RcRadiance * Surf.PsrThroughput);
+}
+
+uint RPT_PackOctDir32(float3 Dir)
+{
+    float2 Oct = saturate(EncodeOctNormal(normalize(Dir)));
+    uint QX = uint(round(Oct.x * 65535.0)) & 0xFFFFu;
+    uint QY = uint(round(Oct.y * 65535.0)) & 0xFFFFu;
+    return QX | (QY << 16u);
+}
+
+float3 RPT_GetSurfaceViewDir(in FReSTIRPTPrimarySurfaceGPU Surf, float3 CameraPos)
+{
+    if (Surf.PackedViewOct != 0u)
+    {
+        float2 Oct = float2(
+            float(Surf.PackedViewOct & 0xFFFFu) / 65535.0,
+            float((Surf.PackedViewOct >> 16u) & 0xFFFFu) / 65535.0);
+        return DecodeOctNormal(Oct);
+    }
+    return normalize(CameraPos - Surf.WorldPos);
+}
+
+uint RPT_PackSurfaceFlags(bool bValid, bool bIsPSR, float2 PrevUV)
+{
+    if (!bValid) return 0u;
+    uint F = 1u;
+    if (bIsPSR && all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
+    {
+        uint UX = uint(round(saturate(PrevUV.x) * 32767.0)) & 0x7FFFu;
+        uint UY = uint(round(saturate(PrevUV.y) * 32767.0)) & 0x7FFFu;
+        F |= 2u | (UX << 2u) | (UY << 17u);
+    }
+    return F;
+}
+
+bool RPT_TryUnpackPSRPrevUV(uint Flags, out float2 OutPrevUV)
+{
+    OutPrevUV = float2(0.0, 0.0);
+    if ((Flags & 2u) == 0u) return false;
+    OutPrevUV.x = float((Flags >> 2u) & 0x7FFFu) / 32767.0;
+    OutPrevUV.y = float((Flags >> 17u) & 0x7FFFu) / 32767.0;
+    return true;
 }
 
 // Reconnection shift Jacobian |d(omega_src) / d(omega_dst)| for vertex x_rc

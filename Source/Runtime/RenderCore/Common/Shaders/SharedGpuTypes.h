@@ -851,17 +851,19 @@ struct FMorphDeltaGPU
 // ReSTIR PT (GRIS Reconnection Shift Mapping) Structures
 // ----------------------------------------------------------------------------
 
-// 64 bytes per-pixel primary surface snapshot (full-res ping-pong [2])
+// 80 bytes per-pixel primary surface snapshot (full-res ping-pong [2])
 struct FReSTIRPTPrimarySurfaceGPU
 {
-    UNICORN_FLOAT3 WorldPos;    //  0..11
-    float LinearDepth;          // 12..15 (0 = sky/miss)
-    UNICORN_FLOAT3 Normal;      // 16..27
-    float Roughness;            // 28..31
-    UNICORN_FLOAT3 BaseColor;   // 32..43
-    float Metallic;             // 44..47
-    UNICORN_FLOAT3 DirectRad;   // 48..59
-    UNICORN_UINT Flags;         // 60..63 (bit0 = bValidSurface)
+    UNICORN_FLOAT3 WorldPos;      //  0..11
+    float LinearDepth;            // 12..15 (0 = sky/miss)
+    UNICORN_FLOAT3 Normal;        // 16..27
+    float Roughness;              // 28..31
+    UNICORN_FLOAT3 BaseColor;     // 32..43 (uncorrupted physical albedo)
+    float Metallic;               // 44..47
+    UNICORN_FLOAT3 DirectRad;     // 48..59
+    UNICORN_UINT Flags;           // 60..63 (bit0=bValidSurface, bit1=bHasPackedPrevUV, bits2..31=PrevUV)
+    UNICORN_FLOAT3 PsrThroughput; // 64..75 (1.0 primary, or mirror Fresnel chain throughput)
+    UNICORN_UINT PackedViewOct;   // 76..79 (16+16-bit octahedral incident view vector V)
 };
 
 // 64 bytes per-pixel ReSTIR PT reconnection reservoir
@@ -968,7 +970,7 @@ struct FReBLURUniformGPU
 #ifdef __cplusplus
 static_assert(sizeof(FReBLURUniformGPU) == 64, "FReBLURUniformGPU must be 64 bytes");
 static_assert(sizeof(FRTDenoiserUniformGPU) == 64, "FRTDenoiserUniformGPU must be 64 bytes");
-static_assert(sizeof(FReSTIRPTPrimarySurfaceGPU) == 64, "FReSTIRPTPrimarySurfaceGPU must be 64 bytes");
+static_assert(sizeof(FReSTIRPTPrimarySurfaceGPU) == 80, "FReSTIRPTPrimarySurfaceGPU must be 80 bytes");
 static_assert(sizeof(FReSTIRPTReservoirGPU) == 64, "FReSTIRPTReservoirGPU must be 64 bytes");
 static_assert(sizeof(FReSTIRPTUniformGPU) == 384, "FReSTIRPTUniformGPU must be 384 bytes");
 static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");

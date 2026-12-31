@@ -41,6 +41,12 @@ public:
         uint64 FrameIndex = 0,
         const FScene* SceneForSync = nullptr);
 
+    void RebuildHiZAfterDynamicDepth(
+        FRDGBuilder& Builder,
+        FRDGTextureHandle SceneDepth,
+        FRDGTextureHandle HiZHandle,
+        const FIntPoint& ViewportSize);
+
 private:
     bool EnsureHiZResources(FDynamicRHI& RHI, uint32 ViewportW, uint32 ViewportH);
     void EnsureCullBuffers(FDynamicRHI& RHI, uint32 RequiredInstances);
@@ -55,15 +61,21 @@ private:
     FRHIComputePipelineStateRef HiZMip0PSO;
     FRHIComputePipelineStateRef HiZDownsamplePSO;
     FRHIGraphicsPipelineStateRef VisRasterPSO;
+    FRHIGraphicsPipelineStateRef VisMeshOpaquePSO;
     FRHIGraphicsPipelineStateRef VisMeshPSO;
+    FRHIGraphicsPipelineStateRef CompactVisRasterOpaquePSO;
     FRHIGraphicsPipelineStateRef CompactVisRasterPSO;
     FRHIGraphicsPipelineStateRef VisResolvePSO;
     FRHIComputePipelineStateRef BuildMeshTaskArgsPSO;
     FRHIComputePipelineStateRef BuildCompactDispatchArgsPSO;
     FRHIComputePipelineStateRef CompactTrianglesPSO;
+    FRHISamplerRef GetMaterialLinearSampler(float MipLodBias);
+
     bool bUseMeshShaderPath = false;
     FRHISamplerRef NearestClampSampler;
     FRHISamplerRef LinearRepeatSampler;
+    static constexpr uint32 MaxMipBiasSteps = 13; // 0.0 down to -3.0 in 0.25 LOD steps
+    FRHISamplerRef BiasedLinearRepeatSamplers[MaxMipBiasSteps];
 
     // Ping-pong persistent Hi-Z pyramids (R32_SFLOAT, half-res base mip, up to 8 mips)
     FRHITextureRef HiZTextures[2];

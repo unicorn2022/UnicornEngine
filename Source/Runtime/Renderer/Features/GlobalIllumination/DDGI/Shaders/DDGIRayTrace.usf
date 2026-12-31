@@ -176,6 +176,7 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
             {
                 LoadSkinnedRTHit(InstIdx, PrimIdx, Bary, RayDir, Vol.SkinnedRTInstBufIdx, Vol.SkinnedRTInstCount, RepSamp, HitN, Albedo);
+                Radiance = ShadeSurfaceHit(Vol, HitPos, HitN, -RayDir, Albedo, Emissive);
             }
             else
             {
@@ -196,28 +197,41 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 
                 float4x4 WMat = LoadInstanceWorldMat(InstBuf, Info.SceneInstanceIdx);
                 HitN = TransformLocalNormalToWorld(LocalN, WMat);
-                if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
 
                 uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
                 FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
+                bool bDoubleSided = (Mat.Flags & 2u) != 0u;
+                bool bBackfaceHit = (!Q.CommittedTriangleFrontFace() || dot(HitN, RayDir) > 0.0) && !bDoubleSided;
 
-                Albedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
-                uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
-                if (AlbedoIdx != 0xFFFFu)
+                if (bBackfaceHit)
                 {
-                    float3 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
-                    Albedo *= TexCol;
+                    // Majercik 2019 / RTXGI: record negative shortened distance on single-sided backfaces
+                    // and emit zero radiance instead of illuminating the interior of solid walls!
+                    HitDist  = -HitDist * 0.2;
+                    Radiance = float3(0.0, 0.0, 0.0);
                 }
-
-                Emissive = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
-                uint EmIdx = Mat.EmissiveTexIdx & 0xFFFFu;
-                if (EmIdx != 0xFFFFu)
+                else
                 {
-                    Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
+                    if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
+
+                    Albedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
+                    uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+                    if (AlbedoIdx != 0xFFFFu)
+                    {
+                        float3 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
+                        Albedo *= TexCol;
+                    }
+
+                    Emissive = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
+                    uint EmIdx = Mat.EmissiveTexIdx & 0xFFFFu;
+                    if (EmIdx != 0xFFFFu)
+                    {
+                        Emissive *= BindlessTextures[NonUniformResourceIndex(EmIdx)].SampleLevel(RepSamp, UV, 2.0).rgb;
+                    }
+
+                    Radiance = ShadeSurfaceHit(Vol, HitPos, HitN, -RayDir, Albedo, Emissive);
                 }
             }
-
-            Radiance = ShadeSurfaceHit(Vol, HitPos, HitN, -RayDir, Albedo, Emissive);
         }
         else
         {
@@ -277,6 +291,6 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     OutRay.RadianceR = Radiance.x;
     OutRay.RadianceG = Radiance.y;
     OutRay.RadianceB = Radiance.z;
-    OutRay.HitDist   = min(HitDist, MaxProbeDist);
+    OutRay.HitDist   = clamp(HitDist, -MaxProbeDist, MaxProbeDist);
     RayBuf.Store<FDDGIRayPayloadGPU>((ProbeIdx * Vol.RaysPerProbe + RayIdx) * sizeof(FDDGIRayPayloadGPU), OutRay);
 }

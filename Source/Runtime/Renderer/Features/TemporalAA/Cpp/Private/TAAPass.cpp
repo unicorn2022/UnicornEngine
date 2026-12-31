@@ -158,7 +158,8 @@ FRDGTextureHandle FTAAPass::AddToRDG(
     FRDGTextureHandle InputHDR,
     const FGBufferTargets& GBuffer,
     const FSceneView& View,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    const FIntPoint* OptionalDisplaySize)
 {
     if (!GDynamicRHI || !ResolvePSO || !SharpenPSO || !InputHDR.IsValid())
     {
@@ -235,33 +236,38 @@ FRDGTextureHandle FTAAPass::AddToRDG(
         Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
     });
 
+    const uint32 OutW = OptionalDisplaySize ? static_cast<uint32>(std::max(1, OptionalDisplaySize->X)) : W;
+    const uint32 OutH = OptionalDisplaySize ? static_cast<uint32>(std::max(1, OptionalDisplaySize->Y)) : H;
+    const bool bNeedUpscale = (OutW != W || OutH != H);
     const float ClampedSharpness = std::clamp(Sharpness, 0.0f, 1.0f);
-    if (ClampedSharpness <= 0.001f)
+    if (ClampedSharpness <= 0.001f && !bNeedUpscale)
     {
         return CurrHistH;
     }
 
     FRDGTextureHandle OutHDR = Builder.CreateTexture(
         "TemporalAAHDR",
-        { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+        { OutW, OutH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
 
     Builder.AddPass("TAA_RCAS",
         { { CurrHistH, ERHIAccess::SRVCompute } },
         { { OutHDR, ERHIAccess::UAVCompute } },
-        [this, CurrHistH, OutHDR, W, H, ClampedSharpness](FRDGPassExecuteContext& Ctx)
+        [this, CurrHistH, OutHDR, OutW, OutH, bNeedUpscale, ClampedSharpness](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         FTAASharpenPC PC{};
         PC.InputHDRIdx    = Ctx.GetTexture(CurrHistH)->GetBindlessIndex();
         PC.OutHDRUavIdx   = Ctx.GetTexture(OutHDR)->GetBindlessUAVIndex();
-        PC.ViewportWidth  = W;
-        PC.ViewportHeight = H;
+        PC.ViewportWidth  = OutW;
+        PC.ViewportHeight = OutH;
         PC.Sharpness      = ClampedSharpness;
-        PC.Pad[0] = PC.Pad[1] = PC.Pad[2] = 0u;
+        PC.Pad[0]         = LinearClampSampler ? LinearClampSampler->GetBindlessIndex() : 0u;
+        PC.Pad[1]         = bNeedUpscale ? 1u : 0u;
+        PC.Pad[2]         = 0u;
 
         Cmd.SetComputePipeline(SharpenPSO);
         Cmd.SetPushConstants(&PC, sizeof(PC));
-        Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
+        Cmd.Dispatch((OutW + 7u) / 8u, (OutH + 7u) / 8u, 1u);
     });
 
     return OutHDR;

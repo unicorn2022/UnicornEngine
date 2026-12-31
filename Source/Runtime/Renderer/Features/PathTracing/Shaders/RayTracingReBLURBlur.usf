@@ -128,6 +128,17 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float PlaneThresh = max(2.0, LinearZ * U.PlaneDistSensitivity);
     float LumSigma = max(0.08, Center.x * 0.45) * (U.AccumFrameCount >= 2u ? (1.0 / sqrt(float(U.AccumFrameCount))) : 1.0);
 
+    // Estimate local screen-space foreshortening axis from linear depth gradients for anisotropic glossy kernel shaping
+    float ZX = NDTex.Load(int3(min(Px + int2(1, 0), MaxPx), 0)).x;
+    float ZY = NDTex.Load(int3(min(Px + int2(0, 1), MaxPx), 0)).x;
+    float dZdx = (ZX > 1e-4) ? ((ZX - LinearZ) / max(LinearZ, 10.0)) : 0.0;
+    float dZdy = (ZY > 1e-4) ? ((ZY - LinearZ) / max(LinearZ, 10.0)) : 0.0;
+    float2 ZGrad = float2(dZdx, dZdy);
+    float GradLen = length(ZGrad);
+    float2 MajorAxis = (GradLen > 1e-4) ? (ZGrad / GradLen) : float2(1.0, 0.0);
+    float2 MinorAxis = float2(-MajorAxis.y, MajorAxis.x);
+    float AnisoSquash = lerp(clamp(1.0 / (1.0 + GradLen * 32.0), 0.30, 1.0), 1.0, smoothstep(0.12, 0.65, Rough));
+
     float4 Sum = Center;
     float  WSum = 1.0;
 
@@ -136,7 +147,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     {
         float Radial = (i & 1u) == 0u ? 1.0 : 0.55;
         float2 P = GReblurDisk8[i] * Radial;
-        float2 Rot = float2(P.x * Ca - P.y * Sa, P.x * Sa + P.y * Ca) * Radius;
+        float2 DiskRot = float2(P.x * Ca - P.y * Sa, P.x * Sa + P.y * Ca) * Radius;
+        float2 Rot = MajorAxis * (dot(DiskRot, MajorAxis) * AnisoSquash) + MinorAxis * dot(DiskRot, MinorAxis);
         int2 Tap = clamp(Px + int2(round(Rot)), int2(0, 0), MaxPx);
         float4 TND = NDTex.Load(int3(Tap, 0));
         if (TND.x <= 1e-4) continue;

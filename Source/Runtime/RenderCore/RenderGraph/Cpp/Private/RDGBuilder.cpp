@@ -365,11 +365,12 @@ FRHIBufferRef FRDGBufferPool::AcquireAliasedBuffer(const FRHIMemoryHeapRef& Heap
 // ============================================================================
 bool FRDGBuilder::IsWriteAccess(ERHIAccess Access)
 {
-    return Access == ERHIAccess::RTV ||
-           Access == ERHIAccess::DSVWrite ||
-           Access == ERHIAccess::UAVGraphics ||
-           Access == ERHIAccess::UAVCompute ||
-           Access == ERHIAccess::CopyDst;
+    return EnumHasAnyFlags(Access,
+        ERHIAccess::RTV |
+        ERHIAccess::DSVWrite |
+        ERHIAccess::UAVGraphics |
+        ERHIAccess::UAVCompute |
+        ERHIAccess::CopyDst);
 }
 
 bool FRDGBuilder::NeedsBarrier(ERHIAccess Before, ERHIAccess After)
@@ -504,19 +505,107 @@ void FRDGBuilder::AddPass(
         }
     };
 
-    // Texture dependencies: RAW (read after write), WAW (write after write), WAR (write after read)
+    auto EnsureSubresourceTracking = [](FTextureRecord& T)
+    {
+        if (T.bHasSubresourceDeps) return;
+        T.bHasSubresourceDeps = true;
+        const uint32 Mips = std::max(1u, T.Desc.MipLevels);
+        const uint32 Layers = std::max(1u, T.Desc.ArrayLayers);
+        T.SubresourceDeps.reserve(static_cast<size_t>(Mips) * Layers);
+        for (uint32 l = 0; l < Layers; ++l)
+        {
+            for (uint32 m = 0; m < Mips; ++m)
+            {
+                FSubresourceDepTrack Track;
+                Track.Key = { m, l };
+                Track.LastWriterPass = T.LastWriterPass;
+                Track.LastReaderPasses = T.LastReaderPasses;
+                T.SubresourceDeps.push_back(std::move(Track));
+            }
+        }
+    };
+
+    auto ForEachSubresourceDep = [&](FTextureRecord& T, const FRDGTextureSubresourceRange& Range, auto&& Fn)
+    {
+        const uint32 TotalMips = std::max(1u, T.Desc.MipLevels);
+        const uint32 TotalLayers = std::max(1u, T.Desc.ArrayLayers);
+        const uint32 BaseMip = std::min(Range.BaseMipLevel, TotalMips - 1u);
+        const uint32 MipCount = (Range.MipLevelCount == UINT32_MAX)
+            ? (TotalMips - BaseMip)
+            : std::min(Range.MipLevelCount, TotalMips - BaseMip);
+        const uint32 BaseLayer = std::min(Range.BaseArrayLayer, TotalLayers - 1u);
+        const uint32 LayerCount = (Range.ArrayLayerCount == UINT32_MAX)
+            ? (TotalLayers - BaseLayer)
+            : std::min(Range.ArrayLayerCount, TotalLayers - BaseLayer);
+
+        for (uint32 l = 0; l < LayerCount; ++l)
+        {
+            for (uint32 m = 0; m < MipCount; ++m)
+            {
+                const FSubresourceKey Key{ BaseMip + m, BaseLayer + l };
+                FSubresourceDepTrack* Found = nullptr;
+                for (auto& Entry : T.SubresourceDeps)
+                {
+                    if (Entry.Key == Key) { Found = &Entry; break; }
+                }
+                if (!Found)
+                {
+                    T.SubresourceDeps.push_back({ Key, -1, {} });
+                    Found = &T.SubresourceDeps.back();
+                }
+                Fn(*Found);
+            }
+        }
+    };
+
+    // Promote textures with explicit subresource ranges into per-subresource hazard tracking
+    for (const auto& R : TexReads)
+    {
+        if (R.Texture.IsValid() && !R.SubresourceRange.IsWholeResource())
+        {
+            EnsureSubresourceTracking(Textures[R.Texture.Index]);
+        }
+    }
+    for (const auto& W : TexWrites)
+    {
+        if (W.Texture.IsValid() && !W.SubresourceRange.IsWholeResource())
+        {
+            EnsureSubresourceTracking(Textures[W.Texture.Index]);
+        }
+    }
+
+    // Texture dependencies: subresource-accurate RAW, WAW, WAR
     for (const auto& R : TexReads)
     {
         if (!R.Texture.IsValid()) continue;
         auto& T = Textures[R.Texture.Index];
-        if (T.LastWriterPass >= 0) AddDepUnique(static_cast<uint32>(T.LastWriterPass));
+        if (T.bHasSubresourceDeps)
+        {
+            ForEachSubresourceDep(T, R.SubresourceRange, [&](FSubresourceDepTrack& S) {
+                if (S.LastWriterPass >= 0) AddDepUnique(static_cast<uint32>(S.LastWriterPass));
+            });
+        }
+        else if (T.LastWriterPass >= 0)
+        {
+            AddDepUnique(static_cast<uint32>(T.LastWriterPass));
+        }
     }
     for (const auto& W : TexWrites)
     {
         if (!W.Texture.IsValid()) continue;
         auto& T = Textures[W.Texture.Index];
-        if (T.LastWriterPass >= 0) AddDepUnique(static_cast<uint32>(T.LastWriterPass));
-        for (uint32 Reader : T.LastReaderPasses) AddDepUnique(Reader);
+        if (T.bHasSubresourceDeps)
+        {
+            ForEachSubresourceDep(T, W.SubresourceRange, [&](FSubresourceDepTrack& S) {
+                if (S.LastWriterPass >= 0) AddDepUnique(static_cast<uint32>(S.LastWriterPass));
+                for (uint32 Reader : S.LastReaderPasses) AddDepUnique(Reader);
+            });
+        }
+        else
+        {
+            if (T.LastWriterPass >= 0) AddDepUnique(static_cast<uint32>(T.LastWriterPass));
+            for (uint32 Reader : T.LastReaderPasses) AddDepUnique(Reader);
+        }
     }
 
     // Buffer dependencies: RAW, WAW, WAR
@@ -539,7 +628,16 @@ void FRDGBuilder::AddPass(
     {
         if (!R.Texture.IsValid()) continue;
         auto& T = Textures[R.Texture.Index];
-        if (std::find(T.LastReaderPasses.begin(), T.LastReaderPasses.end(), PassIdx) == T.LastReaderPasses.end())
+        if (T.bHasSubresourceDeps)
+        {
+            ForEachSubresourceDep(T, R.SubresourceRange, [&](FSubresourceDepTrack& S) {
+                if (std::find(S.LastReaderPasses.begin(), S.LastReaderPasses.end(), PassIdx) == S.LastReaderPasses.end())
+                {
+                    S.LastReaderPasses.push_back(PassIdx);
+                }
+            });
+        }
+        else if (std::find(T.LastReaderPasses.begin(), T.LastReaderPasses.end(), PassIdx) == T.LastReaderPasses.end())
         {
             T.LastReaderPasses.push_back(PassIdx);
         }
@@ -548,8 +646,18 @@ void FRDGBuilder::AddPass(
     {
         if (!W.Texture.IsValid()) continue;
         auto& T = Textures[W.Texture.Index];
-        T.LastWriterPass = static_cast<int32>(PassIdx);
-        T.LastReaderPasses.clear();
+        if (T.bHasSubresourceDeps)
+        {
+            ForEachSubresourceDep(T, W.SubresourceRange, [&](FSubresourceDepTrack& S) {
+                S.LastWriterPass = static_cast<int32>(PassIdx);
+                S.LastReaderPasses.clear();
+            });
+        }
+        else
+        {
+            T.LastWriterPass = static_cast<int32>(PassIdx);
+            T.LastReaderPasses.clear();
+        }
     }
     for (const auto& R : BufReads)
     {
@@ -679,17 +787,23 @@ void FRDGBuilder::Compile()
             }
         }
     }
-    // Fallback append any remaining live passes in case of a synthetic dependency cycle
+    // Report explicit error if a dependency cycle exists among live passes
+    bHasDependencyCycle = false;
     if (ExecutionOrder.size() < NumPasses - CulledPassCount)
     {
+        bHasDependencyCycle = true;
+        FString CyclicNames;
         for (uint32 i = 0; i < NumPasses; ++i)
         {
             if (!Passes[i].bCulled &&
                 std::find(ExecutionOrder.begin(), ExecutionOrder.end(), i) == ExecutionOrder.end())
             {
+                if (!CyclicNames.empty()) CyclicNames += ", ";
+                CyclicNames += Passes[i].Name;
                 ExecutionOrder.push_back(i);
             }
         }
+        UNICORN_LOG(LogRDG, Error, "FRDGBuilder::Compile 检测到活跃 Pass 依赖环路: [%s]", CyclicNames.c_str());
     }
 
     // Reset lifetimes and compute [FirstPass, LastPass] in topological execution index space
@@ -735,8 +849,12 @@ void FRDGBuilder::Compile()
         }
     }
 
-    // Real VMA physical memory aliasing allocator (aligned strip-packing over non-overlapping lifetimes)
+    // Logical physical-memory aliasing strip-packing (deferring GPU heap/resource creation to Execute())
     AliasedSavedBytes = 0;
+    CompiledTexAliasBuckets.clear();
+    CompiledBufAliasBuckets.clear();
+    CompiledTexAliasedPeakBytes = 0;
+    CompiledBufAliasedPeakBytes = 0;
     if (bEnableAliasing)
     {
         auto AlignUp = [](uint64 Val, uint64 Align) -> uint64
@@ -856,13 +974,13 @@ void FRDGBuilder::Compile()
                     if (!bOverlap) break;
                     Candidate = NextCandidate;
                 }
-                // Record real preceding access from evicted overlapping ranges (avoids ALL_COMMANDS_BIT)
+                // Bitwise-OR preceding accesses across ALL evicted overlapping ranges
                 ERHIAccess EvictedAccess = ERHIAccess::Unknown;
                 for (const auto& P : Placed)
                 {
                     if (P.Last < Iv.First && Candidate < P.End && Candidate + Iv.Size > P.Begin && P.FinalAccess != ERHIAccess::Unknown)
                     {
-                        EvictedAccess = P.FinalAccess;
+                        EvictedAccess = EvictedAccess | P.FinalAccess;
                     }
                 }
                 Offsets[k] = Candidate;
@@ -874,33 +992,21 @@ void FRDGBuilder::Compile()
             B.PeakBytes = AlignUp(BucketPeak, B.MaxAlignment);
             TotalAliased += B.PeakBytes;
 
-            if (GDynamicRHI && ActivePool && B.PeakBytes > 0)
+            if (B.PeakBytes > 0 && !B.Items.empty())
             {
-                FRHIMemoryHeapRef Heap = ActivePool->AcquireAliasingHeap(B.MemTypeBits, B.PeakBytes, B.MaxAlignment);
-                if (Heap)
+                FCompiledTexAliasBucket Plan;
+                Plan.MemTypeBits = B.MemTypeBits;
+                Plan.MaxAlignment = B.MaxAlignment;
+                Plan.PeakBytes = B.PeakBytes;
+                Plan.Items.reserve(B.Items.size());
+                for (size_t k = 0; k < B.Items.size(); ++k)
                 {
-                    for (size_t k = 0; k < B.Items.size(); ++k)
-                    {
-                        auto& T = Textures[B.Items[k].TexIdx];
-                        FRHITextureRef AliasedTex = ActivePool->AcquireAliasedTexture(Heap, Offsets[k], T.Desc);
-                        if (AliasedTex)
-                        {
-                            T.PhysicalTexture = AliasedTex;
-                            T.bAliased = true;
-                            T.bPendingAliasingBarrier = true;
-                            T.AliasPrevAccess = PrevAccesses[k];
-                            T.AliasOffsetBytes = Offsets[k];
-                            T.CurrentAccess = ERHIAccess::Unknown;
-                        }
-                    }
+                    Plan.Items.push_back({ B.Items[k].TexIdx, Offsets[k], PrevAccesses[k] });
                 }
+                CompiledTexAliasBuckets.push_back(std::move(Plan));
             }
         }
-
-        if (ActivePool && TotalAliased > 0)
-        {
-            ActivePool->SetAliasedHeapPeakBytes(TotalAliased);
-        }
+        CompiledTexAliasedPeakBytes = TotalAliased;
         if (TotalUnaliased > TotalAliased)
         {
             AliasedSavedBytes += (TotalUnaliased - TotalAliased);
@@ -978,6 +1084,21 @@ void FRDGBuilder::Compile()
             TArray<FPlacedItem> Placed;
             uint64 BucketPeak = 0;
             TArray<uint64> Offsets(BB.Items.size(), 0);
+            TArray<ERHIAccess> PrevAccesses(BB.Items.size(), ERHIAccess::Unknown);
+
+            auto GetBufFinalAccess = [&](uint32 BufIdx) -> ERHIAccess
+            {
+                for (int32 oi = static_cast<int32>(ExecutionOrder.size()) - 1; oi >= 0; --oi)
+                {
+                    const auto& P = Passes[ExecutionOrder[static_cast<size_t>(oi)]];
+                    ERHIAccess Combined = ERHIAccess::Unknown;
+                    for (const auto& W : P.BufferWrites) { if (W.Buffer.Index == BufIdx) Combined = Combined | W.Access; }
+                    for (const auto& R : P.BufferReads)  { if (R.Buffer.Index == BufIdx) Combined = Combined | R.Access; }
+                    if (Combined != ERHIAccess::Unknown) return Combined;
+                }
+                return ERHIAccess::Unknown;
+            };
+
             for (size_t k = 0; k < BB.Items.size(); ++k)
             {
                 const auto& Iv = BB.Items[k];
@@ -999,38 +1120,37 @@ void FRDGBuilder::Compile()
                     if (!bOverlap) break;
                     Candidate = NextCandidate;
                 }
+                ERHIAccess EvictedAccess = ERHIAccess::Unknown;
+                for (const auto& P : Placed)
+                {
+                    if (P.Last < Iv.First && Candidate < P.End && Candidate + Iv.Size > P.Begin && P.FinalAccess != ERHIAccess::Unknown)
+                    {
+                        EvictedAccess = EvictedAccess | P.FinalAccess;
+                    }
+                }
                 Offsets[k] = Candidate;
-                Placed.push_back({ Candidate, Candidate + Iv.Size, Iv.Last });
+                PrevAccesses[k] = EvictedAccess;
+                Placed.push_back({ Candidate, Candidate + Iv.Size, Iv.Last, GetBufFinalAccess(Iv.BufIdx) });
                 BucketPeak = std::max(BucketPeak, Candidate + Iv.Size);
             }
             BB.PeakBytes = AlignUp(BucketPeak, BB.MaxAlignment);
             TotalBufAliased += BB.PeakBytes;
 
-            if (GDynamicRHI && ActiveBufferPool && BB.PeakBytes > 0)
+            if (BB.PeakBytes > 0 && !BB.Items.empty())
             {
-                FRHIMemoryHeapRef Heap = ActiveBufferPool->AcquireAliasingHeap(BB.MemTypeBits, BB.PeakBytes, BB.MaxAlignment);
-                if (Heap)
+                FCompiledBufAliasBucket Plan;
+                Plan.MemTypeBits = BB.MemTypeBits;
+                Plan.MaxAlignment = BB.MaxAlignment;
+                Plan.PeakBytes = BB.PeakBytes;
+                Plan.Items.reserve(BB.Items.size());
+                for (size_t k = 0; k < BB.Items.size(); ++k)
                 {
-                    for (size_t k = 0; k < BB.Items.size(); ++k)
-                    {
-                        auto& B = Buffers[BB.Items[k].BufIdx];
-                        FRHIBufferRef AliasedBuf = ActiveBufferPool->AcquireAliasedBuffer(Heap, Offsets[k], B.Desc);
-                        if (AliasedBuf)
-                        {
-                            B.PhysicalBuffer = AliasedBuf;
-                            B.bAliased = true;
-                            B.bPendingAliasingBarrier = true;
-                            B.AliasOffsetBytes = Offsets[k];
-                            B.CurrentAccess = ERHIAccess::Unknown;
-                        }
-                    }
+                    Plan.Items.push_back({ BB.Items[k].BufIdx, Offsets[k], PrevAccesses[k] });
                 }
+                CompiledBufAliasBuckets.push_back(std::move(Plan));
             }
         }
-        if (ActiveBufferPool && TotalBufAliased > 0)
-        {
-            ActiveBufferPool->SetAliasedHeapPeakBytes(TotalBufAliased);
-        }
+        CompiledBufAliasedPeakBytes = TotalBufAliased;
         if (TotalBufUnaliased > TotalBufAliased)
         {
             AliasedSavedBytes += (TotalBufUnaliased - TotalBufAliased);
@@ -1050,6 +1170,65 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
     ExecutedPassCount = 0;
     EmittedBarrierCount = 0;
     AcquiredThisFrame.clear();
+
+    // Materialize physical VMA aliasing heaps and aliased resources strictly at Execute() time
+    if (bEnableAliasing && GDynamicRHI)
+    {
+        if (ActivePool && !CompiledTexAliasBuckets.empty())
+        {
+            for (const auto& Plan : CompiledTexAliasBuckets)
+            {
+                FRHIMemoryHeapRef Heap = ActivePool->AcquireAliasingHeap(Plan.MemTypeBits, Plan.PeakBytes, Plan.MaxAlignment);
+                if (!Heap) continue;
+                for (const auto& Item : Plan.Items)
+                {
+                    auto& T = Textures[Item.TexIdx];
+                    if (T.PhysicalTexture) continue;
+                    FRHITextureRef AliasedTex = ActivePool->AcquireAliasedTexture(Heap, Item.OffsetBytes, T.Desc);
+                    if (AliasedTex)
+                    {
+                        T.PhysicalTexture = AliasedTex;
+                        T.bAliased = true;
+                        T.bPendingAliasingBarrier = true;
+                        T.AliasPrevAccess = Item.PrevAccess;
+                        T.AliasOffsetBytes = Item.OffsetBytes;
+                        T.CurrentAccess = ERHIAccess::Unknown;
+                    }
+                }
+            }
+            if (CompiledTexAliasedPeakBytes > 0)
+            {
+                ActivePool->SetAliasedHeapPeakBytes(CompiledTexAliasedPeakBytes);
+            }
+        }
+        if (ActiveBufferPool && !CompiledBufAliasBuckets.empty())
+        {
+            for (const auto& Plan : CompiledBufAliasBuckets)
+            {
+                FRHIMemoryHeapRef Heap = ActiveBufferPool->AcquireAliasingHeap(Plan.MemTypeBits, Plan.PeakBytes, Plan.MaxAlignment);
+                if (!Heap) continue;
+                for (const auto& Item : Plan.Items)
+                {
+                    auto& B = Buffers[Item.BufIdx];
+                    if (B.PhysicalBuffer) continue;
+                    FRHIBufferRef AliasedBuf = ActiveBufferPool->AcquireAliasedBuffer(Heap, Item.OffsetBytes, B.Desc);
+                    if (AliasedBuf)
+                    {
+                        B.PhysicalBuffer = AliasedBuf;
+                        B.bAliased = true;
+                        B.bPendingAliasingBarrier = true;
+                        B.AliasPrevAccess = Item.PrevAccess;
+                        B.AliasOffsetBytes = Item.OffsetBytes;
+                        B.CurrentAccess = ERHIAccess::Unknown;
+                    }
+                }
+            }
+            if (CompiledBufAliasedPeakBytes > 0)
+            {
+                ActiveBufferPool->SetAliasedHeapPeakBytes(CompiledBufAliasedPeakBytes);
+            }
+        }
+    }
 
     for (uint32 OrderIdx = 0; OrderIdx < ExecutionOrder.size(); ++OrderIdx)
     {
@@ -1157,19 +1336,67 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             if (!U.Buffer.IsValid()) return;
             if (std::find(SeenBuf.begin(), SeenBuf.end(), U.Buffer.Index) != SeenBuf.end()) return;
             auto& Buf = Buffers[U.Buffer.Index];
-            if (Buf.PhysicalBuffer && NeedsBarrier(Buf.CurrentAccess, U.Access))
+            if (Buf.PhysicalBuffer && (NeedsBarrier(Buf.CurrentAccess, U.Access) || Buf.bPendingAliasingBarrier))
             {
-                Batch.BufferBarriers.push_back({ Buf.PhysicalBuffer, Buf.CurrentAccess, U.Access });
+                Batch.BufferBarriers.push_back({
+                    Buf.PhysicalBuffer,
+                    Buf.bPendingAliasingBarrier ? Buf.AliasPrevAccess : Buf.CurrentAccess,
+                    U.Access,
+                    Buf.bPendingAliasingBarrier
+                });
+                Buf.bPendingAliasingBarrier = false;
                 Buf.CurrentAccess = U.Access;
                 SeenBuf.push_back(U.Buffer.Index);
                 ++EmittedBarrierCount;
             }
+            else
+            {
+                SeenBuf.push_back(U.Buffer.Index);
+            }
         };
 
-        for (const auto& W : Pass.Writes)       QueueTexTransition(W);
-        for (const auto& R : Pass.Reads)        QueueTexTransition(R);
-        for (const auto& W : Pass.BufferWrites) QueueBufTransition(W);
-        for (const auto& R : Pass.BufferReads)  QueueBufTransition(R);
+        // Coalesce same-pass whole-resource texture usages and buffer usages so read+write masks merge
+        TArray<FRDGTextureUsage> MergedTexUsages;
+        MergedTexUsages.reserve(Pass.Writes.size() + Pass.Reads.size());
+        auto AppendMergedTex = [&](const FRDGTextureUsage& U)
+        {
+            if (!U.Texture.IsValid()) return;
+            if (U.SubresourceRange.IsWholeResource() && !Textures[U.Texture.Index].bUseSubresourceStates)
+            {
+                for (auto& Existing : MergedTexUsages)
+                {
+                    if (Existing.Texture == U.Texture && Existing.SubresourceRange.IsWholeResource())
+                    {
+                        Existing.Access = Existing.Access | U.Access;
+                        return;
+                    }
+                }
+            }
+            MergedTexUsages.push_back(U);
+        };
+        for (const auto& W : Pass.Writes) AppendMergedTex(W);
+        for (const auto& R : Pass.Reads)  AppendMergedTex(R);
+
+        TArray<FRDGBufferUsage> MergedBufUsages;
+        MergedBufUsages.reserve(Pass.BufferWrites.size() + Pass.BufferReads.size());
+        auto AppendMergedBuf = [&](const FRDGBufferUsage& U)
+        {
+            if (!U.Buffer.IsValid()) return;
+            for (auto& Existing : MergedBufUsages)
+            {
+                if (Existing.Buffer == U.Buffer)
+                {
+                    Existing.Access = Existing.Access | U.Access;
+                    return;
+                }
+            }
+            MergedBufUsages.push_back(U);
+        };
+        for (const auto& W : Pass.BufferWrites) AppendMergedBuf(W);
+        for (const auto& R : Pass.BufferReads)  AppendMergedBuf(R);
+
+        for (const auto& U : MergedTexUsages) QueueTexTransition(U);
+        for (const auto& U : MergedBufUsages) QueueBufTransition(U);
 
         if (!Batch.IsEmpty())
         {

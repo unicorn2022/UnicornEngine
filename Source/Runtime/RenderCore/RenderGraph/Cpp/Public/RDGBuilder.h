@@ -259,6 +259,43 @@ private:
         bool operator==(const FSubresourceKey& Other) const = default;
     };
 
+    struct FSubresourceDepTrack
+    {
+        FSubresourceKey Key;
+        int32 LastWriterPass = -1;
+        TArray<uint32> LastReaderPasses;
+    };
+
+    struct FCompiledTexAliasItem
+    {
+        uint32 TexIdx = 0;
+        uint64 OffsetBytes = 0;
+        ERHIAccess PrevAccess = ERHIAccess::Unknown;
+    };
+
+    struct FCompiledTexAliasBucket
+    {
+        uint32 MemTypeBits = 0;
+        uint64 MaxAlignment = 65536;
+        uint64 PeakBytes = 0;
+        TArray<FCompiledTexAliasItem> Items;
+    };
+
+    struct FCompiledBufAliasItem
+    {
+        uint32 BufIdx = 0;
+        uint64 OffsetBytes = 0;
+        ERHIAccess PrevAccess = ERHIAccess::Unknown;
+    };
+
+    struct FCompiledBufAliasBucket
+    {
+        uint32 MemTypeBits = 0;
+        uint64 MaxAlignment = 65536;
+        uint64 PeakBytes = 0;
+        TArray<FCompiledBufAliasItem> Items;
+    };
+
     struct FTextureRecord
     {
         FString Name;
@@ -269,6 +306,8 @@ private:
         ERHIAccess ExtractFinalAccess = ERHIAccess::Unknown;
         bool bUseSubresourceStates = false;
         TArray<std::pair<FSubresourceKey, ERHIAccess>> SubresourceStates;
+        bool bHasSubresourceDeps = false;
+        TArray<FSubresourceDepTrack> SubresourceDeps;
         bool bExternal = false;
         bool bExtract = false;
         bool bAliased = false;
@@ -325,8 +364,13 @@ private:
     FRDGBufferPool OwnedBufferPool;
     FRDGBufferPool* ActiveBufferPool = nullptr;
     TArray<uint32> ExecutionOrder;
+    TArray<FCompiledTexAliasBucket> CompiledTexAliasBuckets;
+    TArray<FCompiledBufAliasBucket> CompiledBufAliasBuckets;
+    uint64 CompiledTexAliasedPeakBytes = 0;
+    uint64 CompiledBufAliasedPeakBytes = 0;
     bool bEnableTimestamps = true;
     bool bCompiled = false;
+    bool bHasDependencyCycle = false;
     uint32 CulledPassCount = 0;
     uint32 ExecutedPassCount = 0;
     uint32 EmittedBarrierCount = 0;

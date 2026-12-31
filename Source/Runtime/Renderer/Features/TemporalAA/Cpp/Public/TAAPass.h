@@ -20,7 +20,8 @@ public:
         FRDGTextureHandle InputHDR,
         const FGBufferTargets& GBuffer,
         const FSceneView& View,
-        uint64 FrameIndex = 0);
+        uint64 FrameIndex = 0,
+        const FIntPoint* OptionalDisplaySize = nullptr);
 
     float HistoryWeight = 0.90f; // Temporal blend weight for valid history
     float Sharpness     = 0.25f; // RCAS sharpening strength (0 = off)

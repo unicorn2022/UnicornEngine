@@ -42,6 +42,7 @@ struct FRHIBufferBarrier
     FRHIBufferRef Buffer;
     ERHIAccess Before = ERHIAccess::Unknown;
     ERHIAccess After = ERHIAccess::Unknown;
+    bool bAliasingBarrier = false;
 };
 
 struct FRHIBarrierBatch
@@ -188,6 +189,7 @@ struct FRHICmdTransitionBuffer
     FRHIBuffer* Buffer = nullptr;
     ERHIAccess Before = ERHIAccess::Unknown;
     ERHIAccess After = ERHIAccess::Unknown;
+    bool bAliasingBarrier = false;
 };
 
 struct FRHICmdMemoryBarrier
@@ -213,6 +215,7 @@ struct FRHICmdBufBarrierEntry
     FRHIBuffer* Buffer = nullptr;
     ERHIAccess Before = ERHIAccess::Unknown;
     ERHIAccess After = ERHIAccess::Unknown;
+    bool bAliasingBarrier = false;
 };
 
 struct FRHICmdBarrierBatch

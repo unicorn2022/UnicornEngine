@@ -246,7 +246,10 @@ void FRenderPipeline::RegisterBuiltinPasses()
     RegisterPassInstance("ForwardVisibilityPass", &ForwardVisPass,
         { "ForwardVisibilityPass" });
     RegisterPassInstance("GPUDrivenVisibilityPass", &GPUDrivenVisPass,
-        { "GPUDriven_Phase1_CullAndRaster", "GPUDriven_BuildHiZ_Phase1", "GPUDriven_Phase2_Disocclusion", "GPUDriven_BuildHiZ_Final", "GPUDriven_VisibilityResolve" });
+        { "GPUDriven_Phase1_CullAndRaster", "GPUDriven_Phase1_Cull", "GPUDriven_Phase1_Raster",
+          "GPUDriven_BuildHiZ_Phase1", "GPUDriven_Phase2_Disocclusion", "GPUDriven_Phase2_Cull",
+          "GPUDriven_Phase2_Raster", "GPUDriven_BuildHiZ_Final", "GPUDriven_RebuildHiZ_PostDynamic",
+          "GPUDriven_VisibilityResolve" });
     RegisterPassInstance("DeferredDecalPass", &DeferredDecalPass,
         { "DeferredDecalPass" });
     RegisterPassInstance("CascadedShadowPass", &CascadedShadowPass,
@@ -276,7 +279,7 @@ void FRenderPipeline::RegisterBuiltinPasses()
     RegisterPassInstance("BilateralDenoiserPass", &BilateralDenoiserPass,
         { "Bilateral_Pass0", "Bilateral_Pass1" });
     RegisterPassInstance("DLRRDenoiserPass", &DLRRPass,
-        { "DLRR_GuidePack", "NVIDIA_DLRR_Evaluate" });
+        { "DLRR_GuidePack", "NVIDIA_DLRR_Evaluate", "NVIDIA_DLRR_UnifiedEvaluate" });
     RegisterPassInstance("LightingCompositePass", &LightingCompositePass,
         { "LightingCompositePass" });
     RegisterPassInstance("SkyAndCloudPass", &SkyAndCloudPass,
@@ -335,11 +338,18 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             ? GPUDrivenVisPass.AddToRDG(Ctx.Builder, Ctx.GPUScene, Ctx.View, &HiZHandle, Ctx.FrameIndex, &Ctx.Scene)
             : ForwardVisPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
 
-        if (Ctx.GetStageImpl("SkeletalSkinning", "SkeletalSkinningPass") == "SkeletalSkinningPass")
+        const bool bDrewSkeletal = (Ctx.GetStageImpl("SkeletalSkinning", "SkeletalSkinningPass") == "SkeletalSkinningPass") &&
+                                   !Ctx.Scene.SkeletalMeshes.empty();
+        if (bDrewSkeletal)
         {
             SkeletalSkinningPass.AddGBufferDrawToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
         }
         VegetationPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+
+        if (bUseGPUDriven && HiZHandle.IsValid() && (bDrewSkeletal || !Ctx.Scene.VegetationClusters.empty()))
+        {
+            GPUDrivenVisPass.RebuildHiZAfterDynamicDepth(Ctx.Builder, GBuffer.SceneDepth, HiZHandle, Ctx.View.ViewportSize);
+        }
 
         Ctx.Blackboard.Set<FGBufferTargets>(GBuffer);
         Ctx.SetOutputTexture("GBuffer_AlbedoMetallic", GBuffer.GBufferA);
@@ -508,16 +518,13 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             }
             else if (Ctx.ImplTypeName == "DLRRDenoiserPass")
             {
-                FRDGTextureHandle DLRROut = DLRRPass.AddToRDG(Ctx.Builder, SSGIHandle, GBuffer, Ctx.View);
-                if (DLRROut.IsValid())
-                {
-                    SSGIHandle = DLRROut;
-                }
-                else
+                if (!DLRRPass.IsHardwareActive())
                 {
                     // Automatic fallback when NGX SDK or RTX hardware is unavailable
                     SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
                 }
+                // When NGX DLRR is active, pass raw diffuse irradiance to LightingComposite so albedo KD
+                // is modulated ONCE into combined scene HDR, then run DLUnified once at the TemporalAA stage.
             }
             Ctx.SetOutputTexture("SSGIIrradiance", SSGIHandle);
             Ctx.Blackboard.PublishPin("SSGIIrradiance", SSGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
@@ -599,21 +606,34 @@ void FRenderPipeline::RegisterBuiltinExecutors()
     {
         const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
         FRDGTextureHandle FinalHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
-        if (Ctx.ImplTypeName == "DLSSPass")
+        const FIntPoint* DisplaySizePtr = Ctx.Blackboard.Find<FIntPoint>();
+        const FIntPoint DisplaySize = DisplaySizePtr ? *DisplaySizePtr : Ctx.View.ViewportSize;
+        const bool bUnifiedDLRR = (Ctx.GetStageImpl("GIDenoiser", "SVGFDenoiserPass") == "DLRRDenoiserPass") &&
+                                  DLRRPass.IsHardwareActive();
+
+        if (bUnifiedDLRR)
         {
-            const FIntPoint* DisplaySizePtr = Ctx.Blackboard.Find<FIntPoint>();
-            const FIntPoint DisplaySize = DisplaySizePtr ? *DisplaySizePtr : Ctx.View.ViewportSize;
+            // Single unified NGX DLUnified pass: denoises combined linear HDR + upscales RenderSize -> DisplaySize
+            FRDGTextureHandle UnifiedHDR = DLRRPass.AddUnifiedToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, DisplaySize);
+            if (!UnifiedHDR.IsValid())
+            {
+                UnifiedHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex, &DisplaySize);
+            }
+            FinalHDR = UnifiedHDR;
+        }
+        else if (Ctx.ImplTypeName == "DLSSPass")
+        {
             FRDGTextureHandle DLSSHDR = DLSSPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, DisplaySize);
             if (!DLSSHDR.IsValid())
             {
-                // Automatic fallback to TAAPass when NGX SDK or RTX hardware is unavailable
-                DLSSHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex);
+                // Automatic fallback to TAAPass (with spatial upscale to DisplaySize if dual-res was active)
+                DLSSHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex, &DisplaySize);
             }
             FinalHDR = DLSSHDR;
         }
         else if (Ctx.ImplTypeName == "TAAPass")
         {
-            FRDGTextureHandle TAAHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex);
+            FRDGTextureHandle TAAHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex, &DisplaySize);
             FinalHDR = TAAHDR;
         }
         Ctx.SetOutputTexture("TemporalAAHDR", FinalHDR);
@@ -874,22 +894,59 @@ void FRenderPipeline::BuildFrameForViewport(
 
     const TArray<FString> OrderedStageIds = GraphAsset.ComputeTopologicalStageOrder(ActiveStageIds);
 
-    // Dual-resolution support when hardware DLSS-SR is active in Rasterization mode
+    // Dual-resolution + negative MipLodBias + scaled Halton phase count for hardware DLSS-SR / unified DLRR
     FSceneView RenderView = View;
+    RenderView.RenderSize = View.ViewportSize;
+    RenderView.DisplaySize = View.ViewportSize;
     const auto ItTAA = StageImpls.find("TemporalAA");
-    const bool bUseDLSSSR = (ActiveMode == ERenderPipelineMode::Rasterization) &&
+    const auto ItDN  = StageImpls.find("GIDenoiser");
+    const bool bUseUnifiedDLRR = (ActiveMode == ERenderPipelineMode::Rasterization) &&
+                                 (ItDN != StageImpls.end() && ItDN->second == "DLRRDenoiserPass") &&
+                                 DLRRPass.IsHardwareActive();
+    const bool bUseDLSSSR = !bUseUnifiedDLRR &&
+                            (ActiveMode == ERenderPipelineMode::Rasterization) &&
                             (ItTAA != StageImpls.end() && ItTAA->second == "DLSSPass") &&
                             DLSSPass.IsHardwareActive();
-    if (bUseDLSSSR)
+    if (bUseUnifiedDLRR || bUseDLSSSR)
     {
-        const FIntPoint RenSize = DLSSPass.GetRenderSize(View.ViewportSize);
-        if (RenSize.X > 0 && RenSize.Y > 0 &&
-            (RenSize.X != View.ViewportSize.X || RenSize.Y != View.ViewportSize.Y))
+        auto& Ngx = FNvidiaDLSSContext::Get();
+        const FDLSSOptimalSettings Opt = bUseUnifiedDLRR
+            ? Ngx.GetOptimalRayReconSettings(View.ViewportSize, Ngx.GetQualityMode())
+            : Ngx.GetOptimalSettings(View.ViewportSize, Ngx.GetQualityMode());
+        const FIntPoint RenSize = Opt.RenderSize;
+        RenderView.RenderSize = RenSize;
+        RenderView.DisplaySize = View.ViewportSize;
+        RenderView.MipLodBias = Opt.MipLodBias;
+        RenderView.HaltonPhaseCount = std::max(8u, Opt.HaltonPhaseCount);
+
+        if (RenSize.X > 0 && RenSize.Y > 0)
         {
-            const float ScaleX = static_cast<float>(View.ViewportSize.X) / static_cast<float>(RenSize.X);
-            const float ScaleY = static_cast<float>(View.ViewportSize.Y) / static_cast<float>(RenSize.Y);
+            auto EvalHalton = [](uint32 Index, uint32 Base) -> float
+            {
+                float Result = 0.0f;
+                float F = 1.0f / static_cast<float>(Base);
+                uint32 I = Index;
+                while (I > 0u)
+                {
+                    Result += F * static_cast<float>(I % Base);
+                    I /= Base;
+                    F /= static_cast<float>(Base);
+                }
+                return Result;
+            };
+
             const FVector2D OldJitter = RenderView.JitterOffset;
-            const FVector2D NewJitter(OldJitter.X * ScaleX, OldJitter.Y * ScaleY);
+            const bool bJitterActive = (std::abs(OldJitter.X) > 1e-8f || std::abs(OldJitter.Y) > 1e-8f);
+            FVector2D NewJitter = OldJitter;
+            if (bJitterActive)
+            {
+                const uint32 SampleIdx = (RenderView.JitterFrameIndex % RenderView.HaltonPhaseCount) + 1u;
+                const float Hx = EvalHalton(SampleIdx, 2u) - 0.5f;
+                const float Hy = EvalHalton(SampleIdx, 3u) - 0.5f;
+                NewJitter = FVector2D(
+                    (2.0f * Hx) / static_cast<float>(RenSize.X),
+                    (2.0f * Hy) / static_cast<float>(RenSize.Y));
+            }
             RenderView.ViewportSize = RenSize;
             RenderView.JitterOffset = NewJitter;
             RenderView.ProjMatrix.M[2][0] += (NewJitter.X - OldJitter.X);

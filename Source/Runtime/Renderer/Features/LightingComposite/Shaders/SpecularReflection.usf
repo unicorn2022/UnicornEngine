@@ -35,6 +35,35 @@ float ReflLuminance(float3 C)
     return dot(C, float3(0.2126, 0.7152, 0.0722));
 }
 
+float2 ReflSampleR2Jitter(uint2 Px, uint FrameIdx)
+{
+    float Ign = frac(52.9829189 * frac(dot(float2(Px) + float(FrameIdx & 63u) * float2(5.588238, 3.141592), float2(0.06711056, 0.00583715))));
+    float U1 = frac(Ign + float(FrameIdx) * 0.7548776662);
+    float U2 = frac(Ign * 1.6180339887 + float(FrameIdx) * 0.5698402910);
+    return float2(U1, U2);
+}
+
+float3 ReflSampleGGXVNDF(float2 Xi, float3 N, float3 V, float Alpha)
+{
+    float3 Up = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    float3 T = normalize(cross(Up, N));
+    float3 B = cross(N, T);
+    float3 VLocal = float3(dot(V, T), dot(V, B), max(dot(V, N), 1e-4));
+    float3 Vh = normalize(float3(Alpha * VLocal.x, Alpha * VLocal.y, VLocal.z));
+    float Lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    float3 T1 = (Lensq > 1e-8) ? float3(-Vh.y, Vh.x, 0.0) * rsqrt(Lensq) : float3(1.0, 0.0, 0.0);
+    float3 T2 = cross(Vh, T1);
+    float Rad = sqrt(saturate(Xi.x));
+    float Phi = 2.0 * PI * Xi.y;
+    float T1c = Rad * cos(Phi);
+    float T2c = Rad * sin(Phi);
+    float S = 0.5 * (1.0 + Vh.z);
+    T2c = (1.0 - S) * sqrt(max(1.0 - T1c * T1c, 0.0)) + S * T2c;
+    float3 Nh = T1c * T1 + T2c * T2 + sqrt(max(1.0 - T1c * T1c - T2c * T2c, 0.0)) * Vh;
+    float3 HLocal = normalize(float3(Alpha * Nh.x, Alpha * Nh.y, max(Nh.z, 0.0)));
+    return normalize(T * HLocal.x + B * HLocal.y + N * HLocal.z);
+}
+
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -74,7 +103,21 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     {
         N = -N;
     }
-    float3 R = reflect(-V, N);
+    float3 MirrorR = reflect(-V, N);
+    float3 R = MirrorR;
+    if (Roughness >= 0.06)
+    {
+        // Bounded 75% VNDF lobe bias reduces fireflies at 1 SPP while capturing true GGX glossy elongation
+        float2 Xi = ReflSampleR2Jitter(DTid.xy, U.FrameIndex);
+        Xi.x *= 0.75;
+        float Alpha = Roughness * Roughness;
+        float3 H = ReflSampleGGXVNDF(Xi, N, V, Alpha);
+        float3 CandR = reflect(-V, H);
+        if (dot(N, CandR) > 1e-3)
+        {
+            R = CandR;
+        }
+    }
 
     SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
@@ -206,18 +249,23 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             bool bGotPrevHDR = false;
             if (PC.bHasPrevHDR != 0u && ReflLuminance(HitEmissive) <= 1e-3)
             {
-                float4 PrevClip = mul(PrevVPMat, float4(HitPos, 1.0));
-                if (PrevClip.w > 1e-4)
+                // Validate screen visibility against CURRENT-frame Depth/GBuffer at CurrHitUV,
+                // then fetch previous-frame shaded radiance at reprojected PrevUV.
+                float4 CurrClip = mul(ViewProjMat, float4(HitPos, 1.0));
+                float4 PrevClip = mul(PrevVPMat,   float4(HitPos, 1.0));
+                if (CurrClip.w > 1e-4 && PrevClip.w > 1e-4)
                 {
-                    float2 PrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
-                    if (all(PrevUV >= 0.002) && all(PrevUV <= 0.998))
+                    float2 CurrHitUV = (CurrClip.xy / CurrClip.w) * 0.5 + 0.5;
+                    float2 PrevUV    = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+                    if (all(CurrHitUV >= 0.002) && all(CurrHitUV <= 0.998) &&
+                        all(PrevUV >= 0.002) && all(PrevUV <= 0.998))
                     {
-                        float SceneD = DepthTex.SampleLevel(NearSamp, PrevUV, 0).r;
+                        float SceneD = DepthTex.SampleLevel(NearSamp, CurrHitUV, 0).r;
                         if (SceneD > 1e-6)
                         {
-                            float HitLinZ   = U.NearZ / max(PrevClip.z / PrevClip.w, 1e-6);
+                            float HitLinZ   = U.NearZ / max(CurrClip.z / CurrClip.w, 1e-6);
                             float SceneLinZ = U.NearZ / max(SceneD, 1e-6);
-                            float3 SceneN   = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, PrevUV, 0).xy);
+                            float3 SceneN   = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, CurrHitUV, 0).xy);
                             float3 HitToCam = normalize(U.CameraPos - HitPos);
                             if (dot(SceneN, HitToCam) < 0.0) SceneN = -SceneN;
                             if (abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.04 && dot(HitNorm, SceneN) > 0.65)

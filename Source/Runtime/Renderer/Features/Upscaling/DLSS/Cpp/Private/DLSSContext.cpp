@@ -204,6 +204,11 @@ bool FNvidiaDLSSContext::Initialize(FDynamicRHI& RHI)
 void FNvidiaDLSSContext::ReleaseFeatureHandles()
 {
 #if defined(UNICORN_ENABLE_DLSS) && UNICORN_ENABLE_DLSS
+    if (GDynamicRHI && (GSrFeature || GSrParams || GRrFeature || GRrParams))
+    {
+        GDynamicRHI->FlushRHIThread();
+        GDynamicRHI->WaitIdle();
+    }
     std::lock_guard Lock(GNgxMutex);
     ScheduleReleaseFeature(GSrFeature, GSrParams, true);
     GSrFeature = nullptr;

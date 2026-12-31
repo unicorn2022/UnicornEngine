@@ -85,7 +85,8 @@ FPassMemoryFootprint FForwardVisibilityPass::GetMemoryFootprint(const FIntPoint&
 
 bool FForwardVisibilityPass::Initialize(FDynamicRHI& RHI)
 {
-    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f });
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f, 0.0f });
+    BiasedLinearRepeatSamplers[0] = LinearRepeatSampler;
 
     auto& SCM = FShaderCompilerManager::Get();
     FShaderCompileRequest VSReq{ "/Features/Visibility/Forward/GBufferBasePass.usf", "MainVS", EShaderFrequency::Vertex };
@@ -147,6 +148,7 @@ void FForwardVisibilityPass::Shutdown()
     }
     DoubleSidedPSO.reset();
     BasePassPSO.reset();
+    for (uint32 i = 0; i < MaxMipBiasSteps; ++i) { BiasedLinearRepeatSamplers[i].reset(); }
     LinearRepeatSampler.reset();
 }
 
@@ -315,7 +317,8 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                 const uint32 M16 = static_cast<uint32>(std::clamp(Metallic, 0.0f, 1.0f) * 65535.0f + 0.5f);
                 const uint32 R16 = static_cast<uint32>(std::clamp(Roughness, 0.0f, 1.0f) * 65535.0f + 0.5f);
                 PC.PackMR = M16 | (R16 << 16u);
-                const uint32 SampIdx = LinearRepeatSampler ? (LinearRepeatSampler->GetBindlessIndex() & 0xFFFFu) : 0u;
+                const FRHISamplerRef ActiveSamp = GetMaterialLinearSampler(View.MipLodBias);
+                const uint32 SampIdx = ActiveSamp ? (ActiveSamp->GetBindlessIndex() & 0xFFFFu) : 0u;
                 const uint32 Cutoff15 = static_cast<uint32>(std::clamp(Cutoff, 0.0f, 1.0f) * 32767.0f) & 0x7FFFu;
                 PC.PackTexIndices = AlbedoIdx | (MRIdx << 16u);
                 PC.PackEmissiveRG = static_cast<uint32>(FloatToHalf(EmR)) | (static_cast<uint32>(FloatToHalf(EmG)) << 16u);
@@ -333,4 +336,25 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
     });
 
     return Out;
+}
+
+FRHISamplerRef FForwardVisibilityPass::GetMaterialLinearSampler(float MipLodBias)
+{
+    if (MipLodBias >= -0.05f || !GDynamicRHI)
+    {
+        return LinearRepeatSampler;
+    }
+    const float Clamped = std::clamp(-MipLodBias, 0.0f, 3.0f);
+    const uint32 Step = std::min(MaxMipBiasSteps - 1u, static_cast<uint32>(std::round(Clamped * 4.0f)));
+    if (Step == 0u)
+    {
+        return LinearRepeatSampler;
+    }
+    if (!BiasedLinearRepeatSamplers[Step])
+    {
+        const float QuantizedBias = -0.25f * static_cast<float>(Step);
+        BiasedLinearRepeatSamplers[Step] = GDynamicRHI->CreateSampler(
+            { ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 8.0f, QuantizedBias });
+    }
+    return BiasedLinearRepeatSamplers[Step] ? BiasedLinearRepeatSamplers[Step] : LinearRepeatSampler;
 }

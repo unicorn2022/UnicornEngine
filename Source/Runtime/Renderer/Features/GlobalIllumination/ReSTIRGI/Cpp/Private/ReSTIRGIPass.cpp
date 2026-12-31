@@ -503,7 +503,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         { CurrDNH,              ERHIAccess::SRVCompute },
         { GBuffer.MotionVector, ERHIAccess::SRVCompute }
     };
-    if (bCanUseHist)
+    if (bRunInternalDenoise && bCanUseHist)
     {
         ResolveReads.push_back({ PrevDNH, ERHIAccess::SRVCompute });
         ResolveReads.push_back({ PrevFinalH, ERHIAccess::SRVCompute });

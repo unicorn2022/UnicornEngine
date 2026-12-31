@@ -50,6 +50,9 @@ public:
     }
     bool HasVoxelGrid() const { return VoxelGridBuffer != nullptr && bHasVoxelGridData; }
     bool HasEmissiveTriangles() const { return EmissiveTriangleBuffer != nullptr && EmissiveTriangleCount > 0; }
+    bool HasAlphaMaskedMaterials() const { return bHasAlphaMaskedMaterials; }
+    bool HasActiveDitherOverrides() const { return bHasActiveDitherOverrides; }
+    bool HasMaskedOrDitheredVisibility() const { return bHasAlphaMaskedMaterials || bHasActiveDitherOverrides; }
     uint32 GetEmissiveTriangleCount() const { return EmissiveTriangleCount; }
     uint32 GetActiveTLASSlot() const { return ActiveTLASSlot; }
     uint32 GetActiveSkinnedRTCount() const { return ActiveSkinnedRTCount; }
@@ -106,6 +109,8 @@ public:
     FVector VoxelBoundsMin = FVector(-1000.0f, -1000.0f, 0.0f);
     FVector VoxelBoundsMax = FVector(1000.0f, 1000.0f, 600.0f);
     bool bHasVoxelGridData = false;
+    bool bHasAlphaMaskedMaterials = false;
+    bool bHasActiveDitherOverrides = false;
 
 private:
     bool EnsureDynamicEmissivePipelines(FDynamicRHI& RHI);

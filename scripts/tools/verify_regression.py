@@ -109,8 +109,8 @@ DEFAULT_CASES = [
         ["--gi", "restir", "--taa", "on"],
         compare_golden=False,
         frames=24,
-        max_seam_1px=8.0,
-        max_seam_2px=12.0,
+        max_seam_1px=3.5,
+        max_seam_2px=5.5,
     ),
     RegressionCase(
         "cornell_ssgi_smoke",
@@ -119,8 +119,8 @@ DEFAULT_CASES = [
         ["--gi", "ssgi", "--taa", "on"],
         compare_golden=False,
         frames=24,
-        max_seam_1px=8.0,
-        max_seam_2px=12.0,
+        max_seam_1px=3.5,
+        max_seam_2px=5.5,
     ),
     RegressionCase(
         "cornell_ddgi_smoke",
@@ -129,8 +129,38 @@ DEFAULT_CASES = [
         ["--gi", "ddgi", "--taa", "on"],
         compare_golden=False,
         frames=24,
-        max_seam_1px=8.0,
-        max_seam_2px=12.0,
+        max_seam_1px=3.5,
+        max_seam_2px=5.5,
+    ),
+    RegressionCase(
+        "cornell_pathtrace_reblur",
+        0,
+        "Content/Scenes/CornellBox/CornellBox.uscene",
+        ["--pipeline", "pathtrace", "--pt-core", "unbiased", "--pt-denoiser", "reblur", "--pt-spp", "2", "--pt-bounces", "4"],
+        compare_golden=False,
+        frames=16,
+        max_seam_1px=3.5,
+        max_seam_2px=5.5,
+    ),
+    RegressionCase(
+        "cornell_restirpt_reblur",
+        0,
+        "Content/Scenes/CornellBox/CornellBox.uscene",
+        ["--pipeline", "pathtrace", "--pt-core", "restirpt", "--pt-accum", "off", "--pt-denoiser", "reblur", "--pt-spp", "1", "--pt-bounces", "4"],
+        compare_golden=False,
+        frames=16,
+        max_seam_1px=3.5,
+        max_seam_2px=5.5,
+    ),
+    RegressionCase(
+        "sponza_dlss_dlrr_pipeline",
+        0,
+        "Content/Scenes/Sponza/Sponza.uscene",
+        ["--gi", "restir", "--denoiser", "dlrr", "--taa", "dlss", "--dlss-quality", "quality"],
+        compare_golden=False,
+        frames=12,
+        max_seam_1px=3.0,
+        max_seam_2px=4.5,
     ),
 ]
 
@@ -343,8 +373,9 @@ def main() -> int:
                 case_ok = False
                 notes.extend(health.reasons)
 
-        if case_ok and case.compare_golden and not args.update_golden:
-            golden_png = golden_dir / f"{case.name}.png"
+        golden_png = golden_dir / f"{case.name}.png"
+        should_compare_golden = case.compare_golden or golden_png.exists()
+        if case_ok and should_compare_golden and not args.update_golden:
             if not golden_png.exists():
                 case_ok = False
                 notes.append("missing golden")

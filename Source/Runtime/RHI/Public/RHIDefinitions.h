@@ -239,6 +239,7 @@ struct FRHISamplerDesc
     ESamplerFilter Filter = ESamplerFilter::Linear;
     ESamplerAddressMode AddressMode = ESamplerAddressMode::Repeat;
     float MaxAnisotropy = 4.0f;
+    float MipLodBias = 0.0f;
 };
 
 struct FRHIDeviceCapabilities

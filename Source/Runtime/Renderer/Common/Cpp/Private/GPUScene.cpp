@@ -394,7 +394,18 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
           "GPUScene_Materials" },
         Materials.data());
 
+    bHasAlphaMaskedMaterials = false;
+    for (const auto& Mat : Materials)
+    {
+        if ((Mat.Flags & 1u) != 0u)
+        {
+            bHasAlphaMaskedMaterials = true;
+            break;
+        }
+    }
+
     // M30-3: Always allocate per-instance material override buffers (even without RT) with OcclusionFade=1.0 default
+    bHasActiveDitherOverrides = false;
     CachedOverrides.assign(std::max<size_t>(1, CachedInstances.size()), FInstanceMaterialOverrideGPU{});
     for (auto& Ov : CachedOverrides)
     {
@@ -981,6 +992,17 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
             }
             DirtyOverrideIndices[ActiveSlot].clear();
         }
+        bool bAnyDither = false;
+        for (const auto& OvEntry : CachedOverrides)
+        {
+            const float EffectiveOpacity = OvEntry.EffectParams[1] * (1.0f - OvEntry.EffectParams[0]);
+            if (EffectiveOpacity < 0.995f)
+            {
+                bAnyDither = true;
+                break;
+            }
+        }
+        bHasActiveDitherOverrides = bAnyDither;
     }
     if (OutTLASDirty) *OutTLASDirty = bTLASDirty;
     if (OutEmissiveDirty) *OutEmissiveDirty = bEmissiveDirty;

@@ -583,6 +583,29 @@ int main()
             SlangOut.Reflection.PushConstantSizeBytes, SlangOut.Reflection.DescriptorSetMask);
     }
 
+    // 15. Test Subresource-Accurate Dependencies, Deferred Aliasing Allocation & Merged Same-Pass Barriers
+    {
+        FRDGBuilder Builder(/*Pool=*/nullptr, /*bEnableTimestamps=*/false);
+        FRHITextureDesc MipDesc{ 128, 128, 1, 4, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled, "MipPyramid" };
+        FRDGTextureHandle Pyr = Builder.CreateTexture("Pyr", MipDesc);
+        Builder.QueueTextureExtraction(Pyr, ERHIAccess::SRVCompute);
+
+        FRDGTextureSubresourceRange Mip0{ 0, 1, 0, 1 };
+        FRDGTextureSubresourceRange Mip1{ 1, 1, 0, 1 };
+
+        Builder.AddPass("WriteMip0", {}, { { Pyr, ERHIAccess::UAVCompute, Mip0 } }, [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("WriteMip1_Independent", {}, { { Pyr, ERHIAccess::UAVCompute, Mip1 } }, [](FRDGPassExecuteContext&) {});
+        Builder.AddPass("ReadMip0_WriteMip1", { { Pyr, ERHIAccess::SRVCompute, Mip0 } }, { { Pyr, ERHIAccess::UAVCompute, Mip1 } }, [](FRDGPassExecuteContext&) {});
+
+        Builder.Compile();
+        // WriteMip1_Independent touches only Mip1, so it must NOT falsely depend on WriteMip0
+        check(!Builder.DoesPassDependOn("WriteMip1_Independent", "WriteMip0"));
+        check(Builder.DoesPassDependOn("ReadMip0_WriteMip1", "WriteMip0"));
+        check(Builder.DoesPassDependOn("ReadMip0_WriteMip1", "WriteMip1_Independent"));
+        check(FRDGBuilder::IsWriteAccess(ERHIAccess::SRVCompute | ERHIAccess::UAVCompute));
+        UNICORN_LOG(LogRDG, Display, "[PASS] RDG 子资源级精确依赖追踪与同 Pass 复合访问掩码测试");
+    }
+
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");
     return 0;
 }

@@ -193,17 +193,38 @@ bool TestSphereVisible(
         {
             return true;
         }
-        float MipLevel = clamp(ceil(log2(MaxDim)), 0.0, float(HiZMipCount - 1u));
-
+        uint MipIdx = uint(clamp(ceil(log2(MaxDim)), 0.0, float(HiZMipCount - 1u)));
         Texture2D HiZTex = BindlessTextures[NonUniformResourceIndex(PC.HiZTexIdx)];
-        SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
-        float D0 = HiZTex.SampleLevel(Samp, float2(MinUV.x, MinUV.y), MipLevel).r;
-        float D1 = HiZTex.SampleLevel(Samp, float2(MaxUV.x, MinUV.y), MipLevel).r;
-        float D2 = HiZTex.SampleLevel(Samp, float2(MinUV.x, MaxUV.y), MipLevel).r;
-        float D3 = HiZTex.SampleLevel(Samp, float2(MaxUV.x, MaxUV.y), MipLevel).r;
-        float FarthestHiZ = min(min(D0, D1), min(D2, D3));
 
-        if (HMaxClipZ + 0.002 < FarthestHiZ)
+        uint MipW = 1u, MipH = 1u, TotalLevels = 1u;
+        HiZTex.GetDimensions(MipIdx, MipW, MipH, TotalLevels);
+        int2 MinTex = clamp(int2(floor(MinUV * float2(MipW, MipH))), int2(0, 0), int2(int(MipW) - 1, int(MipH) - 1));
+        int2 MaxTex = clamp(int2(floor(MaxUV * float2(MipW, MipH))), int2(0, 0), int2(int(MipW) - 1, int(MipH) - 1));
+
+        // Floor-rounded NPOT mip chains can span 3 texels at MipIdx; step up one mip if needed
+        if ((MaxTex.x - MinTex.x > 2 || MaxTex.y - MinTex.y > 2) && (MipIdx + 1u < HiZMipCount))
+        {
+            MipIdx += 1u;
+            HiZTex.GetDimensions(MipIdx, MipW, MipH, TotalLevels);
+            MinTex = clamp(int2(floor(MinUV * float2(MipW, MipH))), int2(0, 0), int2(int(MipW) - 1, int(MipH) - 1));
+            MaxTex = clamp(int2(floor(MaxUV * float2(MipW, MipH))), int2(0, 0), int2(int(MipW) - 1, int(MipH) - 1));
+        }
+        if (MaxTex.x - MinTex.x > 2 || MaxTex.y - MinTex.y > 2)
+        {
+            return true;
+        }
+
+        float FarthestHiZ = 1.0;
+        for (int ty = MinTex.y; ty <= MaxTex.y; ++ty)
+        {
+            for (int tx = MinTex.x; tx <= MaxTex.x; ++tx)
+            {
+                FarthestHiZ = min(FarthestHiZ, HiZTex.Load(int3(tx, ty, int(MipIdx))).r);
+            }
+        }
+
+        // Scale-invariant relative tolerance for hyperbolic Reversed-Z (NearZ / ViewZ)
+        if (HMaxClipZ * 1.0005 + 1e-7 < FarthestHiZ)
         {
             bOutOccludedByHiZ = true;
             return false;

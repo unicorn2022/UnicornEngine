@@ -113,6 +113,7 @@ void FRHICommandList::SubmitBarrierBatch(const FRHIBarrierBatch& Batch)
         BufEntries[i].Buffer = CurrentPacket->KeepAlive(Batch.BufferBarriers[i].Buffer);
         BufEntries[i].Before = Batch.BufferBarriers[i].Before;
         BufEntries[i].After = Batch.BufferBarriers[i].After;
+        BufEntries[i].bAliasingBarrier = Batch.BufferBarriers[i].bAliasingBarrier;
     }
 }
 

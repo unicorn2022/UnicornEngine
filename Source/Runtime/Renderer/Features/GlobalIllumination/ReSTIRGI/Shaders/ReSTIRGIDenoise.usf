@@ -181,12 +181,13 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 G
             }
         }
     }
-    if (Count >= 3.0)
+    // Only apply local outlier clamp when running standalone internal denoise (without downstream SVGF/DLRR)
+    if (ResolvePC.bHasHistory != 0u && Count >= 3.0)
     {
         float Mean = M1 / Count;
         float Variance = max(M2 / Count - Mean * Mean, 0.0);
         float Sigma = sqrt(Variance);
-        float Limit = max(Mean + 6.0 * max(Sigma, 0.5), 16.0);
+        float Limit = max(Mean + 8.0 * max(Sigma, 0.5), 32.0);
         float CurrLum = Luminance(CurrIrr);
         if (CurrLum > Limit)
         {

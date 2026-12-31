@@ -109,13 +109,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float SpatialLumMean = Luminance(Mean.rgb);
     float SpatialLumVar  = max(Luminance(Var3x3.rgb), 0.0);
 
+    float SpatialLumSigma = sqrt(SpatialLumVar);
     float CurrLum = Luminance(Curr.rgb);
-    float FireflyCap = max(SpatialLumMean * 4.0 + 1.0, 4.0);
-    if (CurrLum > FireflyCap)
-    {
-        Curr.rgb *= (FireflyCap / CurrLum);
-        CurrLum = FireflyCap;
-    }
 
     float2 FullSize = float2(float(FullW), float(FullH));
     float2 MV = MVTex.Load(int3(FullPx, 0)).xy;
@@ -175,11 +170,27 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    // Suppress single-frame NEE spikes before entering long temporal history
+    // Variance-guided history neighborhood clamping (prevents stale ghosting under dynamic lights)
+    // paired with single non-stacked 8-sigma firefly guard instead of 4x stacked energy clamps
     if (bValidHistory)
     {
         float HistSigma = sqrt(max(PrevMom.y - PrevMom.x * PrevMom.x, 0.0));
-        float SpikeCap = max(PrevMom.x + 4.0 * max(HistSigma, 0.25), SpatialLumMean * 4.0 + 1.0);
+        float CombinedSigma = max(max(HistSigma, SpatialLumSigma), 0.25);
+
+        float PrevLum = Luminance(PrevRad.rgb);
+        float HistMaxLum = SpatialLumMean + 6.0 * SpatialLumSigma + 1.0;
+        float HistMinLum = max(SpatialLumMean - 6.0 * SpatialLumSigma - 0.5, 0.0);
+        if (PrevLum > HistMaxLum && PrevLum > 1e-4)
+        {
+            PrevRad.rgb *= lerp(1.0, HistMaxLum / PrevLum, 0.65);
+            HistLen = min(HistLen, 8.0);
+        }
+        else if (PrevLum < HistMinLum && SpatialLumMean > 1e-3)
+        {
+            HistLen = min(HistLen, 8.0);
+        }
+
+        float SpikeCap = max(max(PrevMom.x, SpatialLumMean) + 8.0 * CombinedSigma, 16.0);
         if (CurrLum > SpikeCap && CurrLum > 1e-4)
         {
             Curr.rgb *= (SpikeCap / CurrLum);

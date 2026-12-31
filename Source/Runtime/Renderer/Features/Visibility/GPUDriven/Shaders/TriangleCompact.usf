@@ -42,10 +42,26 @@ void BuildMeshTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
     ByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
     RWByteAddressBuffer TaskArgs  = BindlessRWBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
     uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
+    uint TotalGroups = (TotalVisible + 31u) / 32u;
     FGPUDrawMeshTasksIndirectCommand Cmd;
-    Cmd.GroupCountX = (TotalVisible + 31u) / 32u;
-    Cmd.GroupCountY = 1u;
-    Cmd.GroupCountZ = 1u;
+    if (TotalGroups == 0u)
+    {
+        Cmd.GroupCountX = 0u;
+        Cmd.GroupCountY = 1u;
+        Cmd.GroupCountZ = 1u;
+    }
+    else if (TotalGroups <= 65535u)
+    {
+        Cmd.GroupCountX = TotalGroups;
+        Cmd.GroupCountY = 1u;
+        Cmd.GroupCountZ = 1u;
+    }
+    else
+    {
+        Cmd.GroupCountX = (TotalGroups + 63u) / 64u;
+        Cmd.GroupCountY = 64u;
+        Cmd.GroupCountZ = 1u;
+    }
     TaskArgs.Store<FGPUDrawMeshTasksIndirectCommand>(0u, Cmd);
 }
 
@@ -248,5 +264,12 @@ uint CompactVisRasterPS(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID) : 
         }
     }
 
+    return Meta.PackedVisID;
+}
+
+uint CompactVisRasterOpaquePS(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
+{
+    ByteAddressBuffer MetaBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    FCompactedTriMetaGPU Meta = MetaBuf.Load<FCompactedTriMetaGPU>(PrimID * sizeof(FCompactedTriMetaGPU));
     return Meta.PackedVisID;
 }

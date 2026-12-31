@@ -178,52 +178,76 @@ float SamplePointLightShadow(uint ShadowDataBufIdx, int ShadowSlot, float3 World
 
     float3 D = WorldPos - LightPos;
     float Dist = length(D);
+    if (Dist <= 1e-3)
+    {
+        return 1.0;
+    }
+    float3 Dir = D / Dist;
     float3 A = abs(D);
-    uint FaceIdx = 0u;
-    if (A.x >= A.y && A.x >= A.z)      FaceIdx = (D.x >= 0.0) ? 0u : 1u;
-    else if (A.y >= A.z)               FaceIdx = (D.y >= 0.0) ? 2u : 3u;
-    else                               FaceIdx = (D.z >= 0.0) ? 4u : 5u;
+    uint BaseFaceIdx = 0u;
+    if (A.x >= A.y && A.x >= A.z)      BaseFaceIdx = (D.x >= 0.0) ? 0u : 1u;
+    else if (A.y >= A.z)               BaseFaceIdx = (D.y >= 0.0) ? 2u : 3u;
+    else                               BaseFaceIdx = (D.z >= 0.0) ? 4u : 5u;
 
-    uint FlatIdx = uint(ShadowSlot) * 6u + FaceIdx;
-    FPointShadowFaceGPU Face = ShadowBuf.Load<FPointShadowFaceGPU>(sizeof(FCSMShadowHeaderGPU) + FlatIdx * sizeof(FPointShadowFaceGPU));
-    float TileSizePx = max(Face.AtlasRect.w, 64.0);
-    float AdaptiveBias = max(1.2, (Dist * 2.0 / TileSizePx) * 1.4);
+    uint BaseFlatIdx = uint(ShadowSlot) * 6u + BaseFaceIdx;
+    FPointShadowFaceGPU CachedFace = ShadowBuf.Load<FPointShadowFaceGPU>(
+        sizeof(FCSMShadowHeaderGPU) + BaseFlatIdx * sizeof(FPointShadowFaceGPU));
+    uint CachedFaceIdx = BaseFaceIdx;
 
-    float4x4 FaceVP = UnpackMat4(Face.FaceViewProj);
+    float TileSizePx = max(CachedFace.AtlasRect.w, 64.0);
+    float WorldTexel = (Dist * 2.0) / TileSizePx;
+    float AdaptiveBias = max(1.2, WorldTexel * 1.4);
     float3 BiasedPos = WorldPos + WorldNormal * AdaptiveBias;
-    float4 Clip = mul(FaceVP, float4(BiasedPos, 1.0));
-    if (Clip.w <= 1e-4)
-    {
-        return 1.0;
-    }
-    float3 NDC = Clip.xyz / Clip.w;
-    float2 FaceUV = NDC.xy * 0.5 + 0.5;
-    if (any(FaceUV < 0.0) || any(FaceUV > 1.0) || NDC.z < 0.0 || NDC.z > 1.0)
-    {
-        return 1.0;
-    }
+
+    // Build 3D tangent disk perpendicular to light ray so PCF taps cross cube edges seamlessly
+    float3 UpRef = (abs(Dir.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+    float3 T1 = normalize(cross(UpRef, Dir));
+    float3 T2 = cross(Dir, T1);
 
     Texture2D LocalAtlas = BindlessTextures[NonUniformResourceIndex(H.LocalShadowAtlasTexIdx)];
     SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(H.ShadowSamplerIdx)];
 
-    float2 TileOffset = Face.AtlasRect.xy;
-    float TileScale = Face.AtlasRect.z;
-    float EdgePad = 1.5 / LocalRes;
-    float2 TileMin = TileOffset + float2(EdgePad, EdgePad);
-    float2 TileMax = TileOffset + float2(TileScale - EdgePad, TileScale - EdgePad);
-    float2 BaseUV = clamp(TileOffset + FaceUV * TileScale, TileMin, TileMax);
-
+    float EdgePad = 1.0 / LocalRes;
     float DepthBias = 0.0008;
-    float2 Texel = float2(1.0 / LocalRes, 1.0 / LocalRes);
-    float FilterRadius = 1.65;
+    float WorldFilterRadius = 1.65 * WorldTexel;
     float Phi = InterleavedGradientNoiseWorld(WorldPos) * 6.2831853;
 
     float Sum = 0.0;
     [unroll]
     for (int i = 0; i < 8; ++i)
     {
-        float2 Off = VogelDiskSample(i, 8, Phi) * FilterRadius * Texel;
-        Sum += SampleBilinearShadowTap(LocalAtlas, Samp, BaseUV + Off, TileMin, TileMax, LocalRes, NDC.z, DepthBias);
+        float2 Disk = VogelDiskSample(i, 8, Phi);
+        float3 TapPos = BiasedPos + (T1 * Disk.x + T2 * Disk.y) * WorldFilterRadius;
+        float3 TapD = TapPos - LightPos;
+        float3 TapA = abs(TapD);
+        uint TapFaceIdx = 0u;
+        if (TapA.x >= TapA.y && TapA.x >= TapA.z)      TapFaceIdx = (TapD.x >= 0.0) ? 0u : 1u;
+        else if (TapA.y >= TapA.z)                     TapFaceIdx = (TapD.y >= 0.0) ? 2u : 3u;
+        else                                           TapFaceIdx = (TapD.z >= 0.0) ? 4u : 5u;
+
+        if (TapFaceIdx != CachedFaceIdx)
+        {
+            uint TapFlatIdx = uint(ShadowSlot) * 6u + TapFaceIdx;
+            CachedFace = ShadowBuf.Load<FPointShadowFaceGPU>(
+                sizeof(FCSMShadowHeaderGPU) + TapFlatIdx * sizeof(FPointShadowFaceGPU));
+            CachedFaceIdx = TapFaceIdx;
+        }
+
+        float4x4 TapVP = UnpackMat4(CachedFace.FaceViewProj);
+        float4 Clip = mul(TapVP, float4(TapPos, 1.0));
+        if (Clip.w <= 1e-4)
+        {
+            Sum += 1.0;
+            continue;
+        }
+        float3 NDC = Clip.xyz / Clip.w;
+        float2 FaceUV = saturate(NDC.xy * 0.5 + 0.5);
+        float2 TileOffset = CachedFace.AtlasRect.xy;
+        float TileScale = CachedFace.AtlasRect.z;
+        float2 TileMin = TileOffset + float2(EdgePad, EdgePad);
+        float2 TileMax = TileOffset + float2(TileScale - EdgePad, TileScale - EdgePad);
+        float2 TapUV = clamp(TileOffset + FaceUV * TileScale, TileMin, TileMax);
+        Sum += SampleBilinearShadowTap(LocalAtlas, Samp, TapUV, TileMin, TileMax, LocalRes, saturate(NDC.z), DepthBias);
     }
     return Sum * 0.125;
 }

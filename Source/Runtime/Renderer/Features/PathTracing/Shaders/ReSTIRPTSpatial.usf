@@ -34,7 +34,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     FReSTIRPTReservoirGPU Center = SrcResBuf.Load<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU));
 
     const bool bEnableSpatial = (U.ReuseFlags & 2u) != 0u;
-    if ((CenterSurf.Flags & 1u) == 0u || !bEnableSpatial || U.SpatialNeighbors == 0u || CenterSurf.Roughness < 0.08)
+    if ((CenterSurf.Flags & 1u) == 0u || !bEnableSpatial || U.SpatialNeighbors == 0u || CenterSurf.Roughness < 0.03)
     {
         DstResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Center);
         return;
@@ -84,7 +84,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    float3 CenterV = normalize(U.CameraPos - CenterSurf.WorldPos);
+    float3 CenterV = RPT_GetSurfaceViewDir(CenterSurf, U.CameraPos);
     uint ClampM = max(U.MaxTemporalM, 1u);
     float Mc   = max(float(min(Center.M, ClampM)), 1.0);
     float InvK = 1.0 / float(ValidK);
@@ -100,7 +100,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     {
         FReSTIRPTPrimarySurfaceGPU NSurf = ValidNSurf[i];
         FReSTIRPTReservoirGPU NR = SrcResBuf.Load<FReSTIRPTReservoirGPU>(ValidNIdx[i] * sizeof(FReSTIRPTReservoirGPU));
-        float3 NV = normalize(U.CameraPos - NSurf.WorldPos);
+        float3 NV = RPT_GetSurfaceViewDir(NSurf, U.CameraPos);
         float Mi = float(min(NR.M, ClampM));
 
         // Forward shift: Neighbor i -> Center q

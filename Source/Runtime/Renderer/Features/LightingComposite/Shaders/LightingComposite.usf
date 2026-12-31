@@ -233,33 +233,38 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float2 EnvBRDF = BindlessTextures[NonUniformResourceIndex(PC.BRDFLUTIdx)].SampleLevel(LinSamp, float2(NdotV, Roughness), 0).rg;
         Texture2D SpecReflTex = BindlessTextures[NonUniformResourceIndex(PC.SpecReflIdx)];
         float3 SpecReflRadiance = SpecReflTex.Load(int3(DTid.xy, 0)).rgb;
-        if (Roughness >= 0.12)
+        if (Roughness >= 0.08)
         {
-            int Step = (Roughness < 0.35) ? 1 : 2;
+            static const float2 SpecDisk8[8] = {
+                float2(-0.7071, -0.7071), float2( 0.0000, -0.5500),
+                float2( 0.7071, -0.7071), float2( 0.5500,  0.0000),
+                float2( 0.7071,  0.7071), float2( 0.0000,  0.5500),
+                float2(-0.7071,  0.7071), float2(-0.5500,  0.0000)
+            };
+            float BlurRad = clamp((Roughness - 0.06) * 8.0, 0.75, 4.5);
+            float Angle = frac(52.9829189 * frac(dot(float2(DTid.xy) + float(U.FrameIndex & 31u) * 3.17, float2(0.06711056, 0.00583715)))) * (2.0 * PI);
+            float Ca = cos(Angle), Sa = sin(Angle);
             float3 SumR = SpecReflRadiance;
             float WSumR = 1.0;
             float FullInvZ = 1.0 / max(Depth, 1e-6);
             int2 MaxPx = int2(int(PC.ViewportWidth) - 1, int(PC.ViewportHeight) - 1);
             [unroll]
-            for (int dy = -1; dy <= 1; ++dy)
+            for (uint t = 0u; t < 8u; ++t)
             {
-                [unroll]
-                for (int dx = -1; dx <= 1; ++dx)
+                float2 Dk = SpecDisk8[t];
+                float2 Rot = float2(Dk.x * Ca - Dk.y * Sa, Dk.x * Sa + Dk.y * Ca) * BlurRad;
+                int2 P = clamp(int2(round(float2(DTid.xy) + Rot)), int2(0, 0), MaxPx);
+                float TapD = DepthTex.Load(int3(P, 0)).r;
+                if (TapD <= 1e-6) continue;
+                float3 TapN = DecodeOctNormal(GBBTex.Load(int3(P, 0)).xy);
+                float TapInvZ = 1.0 / max(TapD, 1e-6);
+                float RelD = abs(TapInvZ - FullInvZ) / max(FullInvZ, 1e-4);
+                float NDot = dot(TapN, N);
+                if (RelD < 0.035 && NDot > 0.86)
                 {
-                    if (dx == 0 && dy == 0) continue;
-                    int2 P = clamp(int2(DTid.xy) + int2(dx, dy) * Step, int2(0, 0), MaxPx);
-                    float TapD = DepthTex.Load(int3(P, 0)).r;
-                    if (TapD <= 1e-6) continue;
-                    float3 TapN = DecodeOctNormal(GBBTex.Load(int3(P, 0)).xy);
-                    float TapInvZ = 1.0 / max(TapD, 1e-6);
-                    float RelD = abs(TapInvZ - FullInvZ) / max(FullInvZ, 1e-4);
-                    float NDot = dot(TapN, N);
-                    if (RelD < 0.03 && NDot > 0.88)
-                    {
-                        float W = exp(-float(dx * dx + dy * dy) * 0.5) * exp(-RelD * 30.0) * pow(NDot, 16.0);
-                        SumR += SpecReflTex.Load(int3(P, 0)).rgb * W;
-                        WSumR += W;
-                    }
+                    float W = exp(-dot(Dk, Dk) * 0.65) * exp(-RelD * 28.0) * pow(NDot, 16.0);
+                    SumR += SpecReflTex.Load(int3(P, 0)).rgb * W;
+                    WSumR += W;
                 }
             }
             SpecReflRadiance = SumR / max(WSumR, 1e-5);

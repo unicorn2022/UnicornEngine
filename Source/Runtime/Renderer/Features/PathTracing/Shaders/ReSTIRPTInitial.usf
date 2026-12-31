@@ -226,6 +226,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     Surf.Metallic = 0.0;
     Surf.DirectRad = float3(0.0, 0.0, 0.0);
     Surf.Flags = 0u;
+    Surf.PsrThroughput = float3(1.0, 1.0, 1.0);
+    Surf.PackedViewOct = 0u;
 
     FReSTIRPTReservoirGPU Res;
     Res.RcPos = float3(0.0, 0.0, 0.0);
@@ -329,7 +331,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float  GuideLinDepth = PrimaryLinearDepth;
     float3 GuideNormal   = HitN;
     float  GuideRough    = Roughness;
+    float2 GuidePrevUV   = PrevUV;
     float2 GuideMV       = CurrUV - PrevUV;
+    bool   bDidPSR       = false;
     if (bEnablePSR && MaxBounces >= 2u && Roughness <= PsrThresh && RPT_Luminance(Emissive) <= 1e-4)
     {
         float3x3 PsrUnfold = float3x3(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0);
@@ -390,7 +394,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             GuideLinDepth = PrimaryLinearDepth * Scale;
             GuideNormal   = normalize(mul(PsrUnfold, RepN));
             GuideRough    = RepRgh;
+            GuidePrevUV   = PrevVirtUV;
             GuideMV       = CurrUV - PrevVirtUV;
+            bDidPSR       = (PrevVirtClip.w > 1e-4);
 
             PsrThroughput = AccTP;
             PsrEmission   = AccEm;
@@ -398,17 +404,18 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             HitPos     = RepPos;
             PrevHitPos = RepPrevPos;
             HitN       = RepN;
-            BaseColor  = RepAlb * PsrThroughput;
+            // Preserve uncorrupted physical BaseColor & Metallic so dielectric/metallic F0 is exact!
+            BaseColor  = RepAlb;
             Metallic   = RepMet;
             Roughness  = RepRgh;
-            Emissive   = RepEm * PsrThroughput + PsrEmission;
+            Emissive   = RepEm;
             PrimaryDir = ReflDir;
             break;
         }
     }
 
     float3 F0Primary = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
-    float3 DemodAlbPrimary = max(BaseColor * (1.0 - Metallic) + F0Primary, 0.05);
+    float3 DemodAlbPrimary = max((BaseColor * (1.0 - Metallic) + F0Primary) * PsrThroughput, 0.05);
     OutAlbedoRough[DTid.xy] = float4(DemodAlbPrimary, clamp(GuideRough, 0.05, 1.0));
     OutNormalDepth[DTid.xy] = float4(GuideLinDepth, GuideNormal.x, GuideNormal.y, GuideNormal.z);
     OutMotionVec[DTid.xy]   = float4(GuideMV, 0.0, 0.0);
@@ -456,14 +463,17 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    Surf.WorldPos    = HitPos;
-    Surf.LinearDepth = max(U.NearZ / max(PrimaryDepth, 1e-6), 1e-4);
-    Surf.Normal      = HitN;
-    Surf.Roughness   = Roughness;
-    Surf.BaseColor   = BaseColor;
-    Surf.Metallic    = Metallic;
-    Surf.DirectRad   = all(isfinite(DirectRad)) ? DirectRad : float3(0.0, 0.0, 0.0);
-    Surf.Flags       = 1u;
+    float3 EffectiveDirect = DirectRad * PsrThroughput + PsrEmission;
+    Surf.WorldPos      = HitPos;
+    Surf.LinearDepth   = max(GuideLinDepth, 1e-4);
+    Surf.Normal        = HitN;
+    Surf.Roughness     = Roughness;
+    Surf.BaseColor     = BaseColor;
+    Surf.Metallic      = Metallic;
+    Surf.DirectRad     = all(isfinite(EffectiveDirect)) ? EffectiveDirect : float3(0.0, 0.0, 0.0);
+    Surf.Flags         = RPT_PackSurfaceFlags(true, bDidPSR, GuidePrevUV);
+    Surf.PsrThroughput = PsrThroughput;
+    Surf.PackedViewOct = RPT_PackOctDir32(V);
 
     // Initial reservoir candidate generation (Emissive NEE + Multi-bounce BSDF reconnection suffix)
     float WeightSum = 0.0;
@@ -537,7 +547,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
                     float3 CandRcRad = SelEm * MisW;
                     float Wcand = (SelCosL / max(SelDistSq, 1.0)) * InvAreaPdf;
-                    float CandPHat = RPT_Luminance(SelBSDF * CandRcRad);
+                    float CandPHat = RPT_Luminance(SelBSDF * CandRcRad * PsrThroughput);
                     float w = CandPHat * Wcand;
                     if (w > 0.0 && isfinite(w))
                     {
@@ -594,7 +604,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                         if (bEnableSky)
                         {
                             float3 SkyRad = RPT_EvalSky(Dir1, SunDir, U.DirLightColor, U.DirLightIntensity, false);
-                            float CandPHat = RPT_Luminance(BSDF1 * SkyRad);
+                            float CandPHat = RPT_Luminance(BSDF1 * SkyRad * PsrThroughput);
                             float w = CandPHat / JointPdf1;
                             if (w > 0.0 && isfinite(w))
                             {
@@ -800,7 +810,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                         if (all(isfinite(SuffixRad)))
                         {
                             if (s == 0u) FirstIndirectHitDist = clamp(RcT, 0.0, 65000.0);
-                            float CandPHat = RPT_Luminance(BSDF1 * SuffixRad);
+                            float CandPHat = RPT_Luminance(BSDF1 * SuffixRad * PsrThroughput);
                             float w = CandPHat / JointPdf1;
                             if (w > 0.0 && isfinite(w))
                             {
@@ -828,7 +838,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     Res.W = ((Res.Flags & 1u) != 0u && FinalPHat > 1e-6) ? (WeightSum / (float(SPP) * FinalPHat)) : 0.0;
     if (!isfinite(Res.W)) Res.W = 0.0;
 
-    OutEmissive[DTid.xy] = float4(max(Emissive, 0.0), FirstIndirectHitDist);
+    OutEmissive[DTid.xy] = float4(max(Emissive * PsrThroughput + PsrEmission, 0.0), FirstIndirectHitDist);
     OutSurfBuf.Store<FReSTIRPTPrimarySurfaceGPU>(PixelIdx * sizeof(FReSTIRPTPrimarySurfaceGPU), Surf);
     OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Res);
 #else
