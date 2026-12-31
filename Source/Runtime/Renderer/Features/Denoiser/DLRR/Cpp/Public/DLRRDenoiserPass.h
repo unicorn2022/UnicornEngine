@@ -3,6 +3,7 @@
 #include "RenderPass.h"
 #include "Scene.h"
 #include "DLSSContext.h"
+#include "PathTracingPass.h"
 
 class FDLRRDenoiserPass final : public FRenderPass
 {
@@ -15,17 +16,41 @@ public:
     const FRenderPassDesc& GetDesc() const override { return Desc; }
     FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const override;
 
-    // NOTE: NGX runtime probe reports availability via FNvidiaDLSSContext::IsRayReconAvailable().
-    // Keep IsHardwareActive() false until NVSDK_NGX_VULKAN_EvaluateFeature is wired so callers
-    // safely fall back to SVGFDenoiserPass instead of reading an uninitialized output texture.
-    bool IsHardwareActive() const { return false; }
+    bool IsHardwareActive() const { return FNvidiaDLSSContext::Get().IsRayReconAvailable() && GuidePackPSO != nullptr; }
 
-    // Packs physical G-Buffer guides (DiffuseAlbedo, SpecularAlbedo, NormalRoughness) for DLRR
-    // and evaluates DLSS Ray Reconstruction when active; otherwise returns invalid handle for fallback.
+    // Packs physical G-Buffer guides and evaluates NVIDIA NGX DLSS Ray Reconstruction (DLRR).
+    // Returns invalid handle if NGX DLRR is unavailable so caller falls back to SVGFDenoiserPass.
     FRDGTextureHandle AddToRDG(
         FRDGBuilder& Builder,
         FRDGTextureHandle NoisyGI,
         const FGBufferTargets& GBuffer,
+        const FSceneView& View);
+
+private:
+    FRenderPassDesc Desc;
+    FRHIComputePipelineStateRef GuidePackPSO;
+};
+
+// Pure Ray Tracing Stage wrapper for NVIDIA NGX DLSS Ray Reconstruction (DLRR)
+// (Stage: RayTracingDenoiser). Reuses the shared DLRRGuidePack shader (Mode 1)
+// and FNvidiaDLSSContext::EvaluateRayReconstruction().
+class FRayTracingDLRRDenoiserPass final : public FRenderPass
+{
+public:
+    FRayTracingDLRRDenoiserPass();
+
+    bool Initialize(FDynamicRHI& RHI);
+    void Shutdown();
+
+    const FRenderPassDesc& GetDesc() const override { return Desc; }
+    FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const override;
+
+    bool IsHardwareActive() const { return FNvidiaDLSSContext::Get().IsRayReconAvailable() && GuidePackPSO != nullptr; }
+
+    FRDGTextureHandle AddToRDG(
+        FRDGBuilder& Builder,
+        FRDGTextureHandle InputHDR,
+        const FPathTracingGuides& Guides,
         const FSceneView& View);
 
 private:

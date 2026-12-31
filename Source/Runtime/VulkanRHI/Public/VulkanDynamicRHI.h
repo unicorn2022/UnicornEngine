@@ -334,6 +334,22 @@ public:
         OutImageView = VkTex->ImageView;
         return true;
     }
+    bool GetNativeVulkanTextureInfo(const FRHITextureRef& Texture, FRHINativeVulkanTextureInfo& OutInfo) const override
+    {
+        OutInfo = {};
+        auto* VkTex = static_cast<FVulkanTexture*>(Texture.get());
+        if (!VkTex || VkTex->Image == VK_NULL_HANDLE || VkTex->ImageView == VK_NULL_HANDLE) return false;
+        OutInfo.Image     = VkTex->Image;
+        OutInfo.ImageView = VkTex->ImageView;
+        OutInfo.VkFormat  = static_cast<uint32>(ToVkFormat(VkTex->Desc.Format));
+        OutInfo.Width     = VkTex->Desc.Width;
+        OutInfo.Height    = VkTex->Desc.Height;
+        return true;
+    }
+    void EnqueueNativeDeferredDeletion(std::function<void()> Fn) override
+    {
+        if (Fn) EnqueueDeferredDeletion(std::move(Fn));
+    }
 
     static VkFormat ToVkFormat(EPixelFormat Format);
     static EPixelFormat FromVkFormat(VkFormat Format);

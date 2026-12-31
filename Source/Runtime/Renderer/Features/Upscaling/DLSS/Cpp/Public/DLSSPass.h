@@ -15,17 +15,17 @@ public:
     const FRenderPassDesc& GetDesc() const override { return Desc; }
     FPassMemoryFootprint GetMemoryFootprint(const FIntPoint& ViewportSize) const override;
 
-    // NOTE: NGX runtime probe reports availability via FNvidiaDLSSContext::IsSuperResAvailable().
-    // Keep IsHardwareActive() false until NVSDK_NGX_VULKAN_EvaluateFeature is wired so callers
-    // safely fall back to TAAPass instead of reading an uninitialized output texture.
-    bool IsHardwareActive() const { return false; }
+    bool IsHardwareActive() const { return FNvidiaDLSSContext::Get().IsSuperResAvailable(); }
 
-    // Evaluates DLSS-SR / DLAA if NGX runtime is available; otherwise returns nullptr so caller falls back to TAAPass.
+    FIntPoint GetRenderSize(const FIntPoint& DisplaySize) const;
+
+    // Evaluates NVIDIA NGX DLSS-SR / DLAA when available; otherwise returns invalid handle so caller falls back to TAAPass.
     FRDGTextureHandle AddToRDG(
         FRDGBuilder& Builder,
         FRDGTextureHandle ColorHDR,
         const FGBufferTargets& GBuffer,
-        const FSceneView& View);
+        const FSceneView& RenderView,
+        const FIntPoint& DisplaySize);
 
 private:
     FRenderPassDesc Desc;

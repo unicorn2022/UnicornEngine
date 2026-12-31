@@ -726,9 +726,9 @@ namespace
                     DLSS.RequestHistoryReset();
 
                 if (DLSS.IsRayReconAvailable())
-                    ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "硬件状态: DLRR Active");
+                    ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "硬件状态: NGX DLRR Active (Tensor Core 光线重建)");
                 else
-                    ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "硬件状态: [Stub / Fallback] 未链接 NGX SDK，当前回退至 SVGF");
+                    ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "硬件状态: 当前设备不支持 NGX DLRR，自动回退至 SVGF");
             }
             else
             {
@@ -825,7 +825,7 @@ namespace
                 else
                 {
                     ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f),
-                        "硬件状态: [Stub / Fallback] 未链接 NGX SDK，当前回退至 TAA");
+                        "硬件状态: 当前设备不支持 NGX DLSS，自动回退至 TAA");
                 }
             }
         }

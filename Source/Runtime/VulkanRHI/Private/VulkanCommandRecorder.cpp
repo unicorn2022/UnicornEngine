@@ -1119,6 +1119,9 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
                     vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, SharedPipelineLayout, 1, 1, &PerFrameASDescriptorSets[AsSlot], 0, nullptr);
                     vkCmdBindDescriptorSets(Cmd, VK_PIPELINE_BIND_POINT_COMPUTE, SharedPipelineLayout, 1, 1, &PerFrameASDescriptorSets[AsSlot], 0, nullptr);
                 }
+                BoundPipelineLayout = SharedPipelineLayout;
+                BoundGfxDescLayout = SharedPipelineLayout;
+                BoundCmpDescLayout = SharedPipelineLayout;
             }
             break;
         }

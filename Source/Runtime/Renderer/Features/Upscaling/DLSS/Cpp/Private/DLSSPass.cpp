@@ -4,15 +4,17 @@ FDLSSPass::FDLSSPass()
 {
     Desc.TypeName = "DLSSPass";
     Desc.StageId = "TemporalAA";
-    Desc.DisplayName = LOCTEXT("Pass_DLSS", "NVIDIA DLSS-SR [Stub / 未实现 - 回退 TAA]");
+    Desc.DisplayName = LOCTEXT("Pass_DLSS", "NVIDIA DLSS-SR / DLAA (NGX 硬件超分)");
     Desc.Category = LOCTEXT("Cat_PostProcess", "后处理");
     Desc.BriefDescription = LOCTEXT("Pass_DLSS_Brief",
-        "[Stub / 未实现] 已探测 NGX 运行时可用性，但尚未接入 NVSDK_NGX_VULKAN_CreateFeature / EvaluateFeature 与双分辨率管线；运行时自动回退至 TAAPass。");
+        "基于 NVIDIA NGX SDK 的硬件 DLSS-SR 时域超分辨率与 DLAA 抗锯齿：支持双分辨率渲染（Quality / Balanced / Performance / UltraPerformance）与原生 1:1 DLAA；非 RTX 设备自动回退至 TAAPass。");
     Desc.Inputs = {
-        { "ColorHDR", LOCTEXT("Pin_HDR", "高动态光照颜色 (HDR)"), LOCTEXT("Pin_HDR_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
+        { "ColorHDR",     LOCTEXT("Pin_HDR", "高动态光照颜色 (HDR)"), LOCTEXT("Pin_HDR_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
+        { "SceneDepth",   LOCTEXT("Pin_DLSS_Z", "场景深度"),          LOCTEXT("Pin_DLSS_Z_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
+        { "MotionVector", LOCTEXT("Pin_DLSS_MV", "运动矢量"),         LOCTEXT("Pin_DLSS_MV_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16_SFLOAT }
     };
     Desc.Outputs = {
-        { "UpscaledHDR", LOCTEXT("Pin_UpscaledHDR", "超分后 HDR"), LOCTEXT("Pin_UpscaledHDR_D", ""), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
+        { "UpscaledHDR",  LOCTEXT("Pin_UpscaledHDR", "超分后 HDR"),   LOCTEXT("Pin_UpscaledHDR_D", ""), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };
 }
 
@@ -34,32 +36,72 @@ FPassMemoryFootprint FDLSSPass::GetMemoryFootprint(const FIntPoint& ViewportSize
     return FP;
 }
 
+FIntPoint FDLSSPass::GetRenderSize(const FIntPoint& DisplaySize) const
+{
+    if (!IsHardwareActive())
+    {
+        return DisplaySize;
+    }
+    auto& Ctx = FNvidiaDLSSContext::Get();
+    return Ctx.GetOptimalSettings(DisplaySize, Ctx.GetQualityMode()).RenderSize;
+}
+
 FRDGTextureHandle FDLSSPass::AddToRDG(
     FRDGBuilder& Builder,
     FRDGTextureHandle ColorHDR,
     const FGBufferTargets& GBuffer,
-    const FSceneView& View)
+    const FSceneView& RenderView,
+    const FIntPoint& DisplaySize)
 {
-    if (!IsHardwareActive())
+    if (!IsHardwareActive() || !ColorHDR.IsValid() || !GBuffer.SceneDepth.IsValid() || !GBuffer.MotionVector.IsValid())
     {
-        return FRDGTextureHandle{}; // Signal RenderPipeline to fall back cleanly to TAAPass
+        return FRDGTextureHandle{};
     }
 
-    const uint32 OutW = static_cast<uint32>(std::max(1, View.ViewportSize.X));
-    const uint32 OutH = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
+    const uint32 OutW = static_cast<uint32>(std::max(1, DisplaySize.X));
+    const uint32 OutH = static_cast<uint32>(std::max(1, DisplaySize.Y));
+    const uint32 RenW = static_cast<uint32>(std::max(1, RenderView.ViewportSize.X));
+    const uint32 RenH = static_cast<uint32>(std::max(1, RenderView.ViewportSize.Y));
+
     FRDGTextureHandle OutTex = Builder.CreateTexture("DLSS_OutputHDR",
         { OutW, OutH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
           ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+
+    auto& DlssCtx = FNvidiaDLSSContext::Get();
+    const EDLSSQualityMode Quality = DlssCtx.GetQualityMode();
+    const float Sharpness = DlssCtx.GetSharpness();
+    const bool bReset = DlssCtx.ConsumeHistoryReset();
+    const FVector2D JitterPx(
+        -(RenderView.JitterOffset.X * 0.5f * static_cast<float>(RenW)),
+        -(RenderView.JitterOffset.Y * 0.5f * static_cast<float>(RenH)));
+    const FVector2D MVScale(
+        -static_cast<float>(RenW),
+        -static_cast<float>(RenH));
 
     Builder.AddPass("NVIDIA_DLSS_SR_Evaluate",
         { { ColorHDR, ERHIAccess::SRVCompute },
           { GBuffer.SceneDepth, ERHIAccess::SRVCompute },
           { GBuffer.MotionVector, ERHIAccess::SRVCompute } },
         { { OutTex, ERHIAccess::UAVCompute } },
-        [](FRDGPassExecuteContext& Ctx)
+        [ColorHDR, GBuffer, OutTex, RenW, RenH, OutW, OutH, JitterPx, MVScale, Sharpness, bReset, Quality](FRDGPassExecuteContext& Ctx)
     {
-        // Executed via EnqueueCustomNative -> NVSDK_NGX_VULKAN_EvaluateFeature when SDK runtime is present.
-        (void)Ctx;
+        FDLSSSuperResEvalDesc Eval{};
+        Eval.ColorInput     = Ctx.GetTexture(ColorHDR);
+        Eval.ColorOutput    = Ctx.GetTexture(OutTex);
+        Eval.Depth          = Ctx.GetTexture(GBuffer.SceneDepth);
+        Eval.MotionVectors  = Ctx.GetTexture(GBuffer.MotionVector);
+        Eval.RenderSize     = { static_cast<int32>(RenW), static_cast<int32>(RenH) };
+        Eval.OutputSize     = { static_cast<int32>(OutW), static_cast<int32>(OutH) };
+        Eval.JitterOffsetPx = JitterPx;
+        Eval.MVScale        = MVScale;
+        Eval.Sharpness      = Sharpness;
+        Eval.bReset         = bReset;
+        Eval.Quality        = Quality;
+
+        Ctx.RHICmdList.ExecuteCustomNative([Eval](void* VkCmd)
+        {
+            FNvidiaDLSSContext::Get().EvaluateSuperResolution(VkCmd, Eval);
+        });
     });
 
     return OutTex;

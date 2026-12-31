@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "DynamicRHI.h"
 #include "Math/UnicornMath.h"
 
 enum class EDLSSQualityMode : uint8
@@ -21,9 +22,45 @@ struct FDLSSOptimalSettings
     uint32    HaltonPhaseCount = 8;
 };
 
+struct FDLSSSuperResEvalDesc
+{
+    FRHITextureRef   ColorInput;
+    FRHITextureRef   ColorOutput;
+    FRHITextureRef   Depth;
+    FRHITextureRef   MotionVectors;
+    FIntPoint        RenderSize{ 1280, 720 };
+    FIntPoint        OutputSize{ 1280, 720 };
+    FVector2D        JitterOffsetPx{ 0.0f, 0.0f };
+    FVector2D        MVScale{ 1.0f, 1.0f };
+    float            Sharpness = 0.0f;
+    bool             bReset    = false;
+    EDLSSQualityMode Quality   = EDLSSQualityMode::Quality;
+};
+
+struct FDLSSRayReconEvalDesc
+{
+    FRHITextureRef   ColorInput;
+    FRHITextureRef   ColorOutput;
+    FRHITextureRef   DiffuseAlbedo;
+    FRHITextureRef   SpecularAlbedo;
+    FRHITextureRef   NormalRoughness; // xyz = world normal, w = linear roughness
+    FRHITextureRef   LinearDepth;     // R32_SFLOAT linear positive depth
+    FRHITextureRef   SpecHitDist;     // R32_SFLOAT specular hit distance
+    FRHITextureRef   MotionVectors;
+    FIntPoint        RenderSize{ 1280, 720 };
+    FIntPoint        OutputSize{ 1280, 720 };
+    FVector2D        JitterOffsetPx{ 0.0f, 0.0f };
+    FVector2D        MVScale{ 1.0f, 1.0f };
+    FMatrix          WorldToView = FMatrix::Identity();
+    FMatrix          ViewToClip  = FMatrix::Identity();
+    float            FrameTimeDeltaMs = 16.67f;
+    bool             bReset           = false;
+    EDLSSQualityMode Quality          = EDLSSQualityMode::DLAA;
+};
+
 // Unified NVIDIA NGX SDK context supporting both DLSS-SR (Super Resolution / DLAA)
-// and DLSS-RR / DLRR (Ray Reconstruction). Compiles as a zero-dependency Stub when
-// UNICORN_ENABLE_DLSS=0 or when running on non-RTX / Android / Web platforms.
+// and DLSS-RR / DLRR (Ray Reconstruction). Falls back cleanly when UNICORN_ENABLE_DLSS=0
+// or when running on non-RTX / Android / Web platforms.
 class FNvidiaDLSSContext
 {
 public:
@@ -54,6 +91,12 @@ public:
     }
 
     FDLSSOptimalSettings GetOptimalSettings(const FIntPoint& DisplaySize, EDLSSQualityMode Mode) const;
+    FDLSSOptimalSettings GetOptimalRayReconSettings(const FIntPoint& DisplaySize, EDLSSQualityMode Mode) const;
+
+    bool EvaluateSuperResolution(void* VkCmdBuf, const FDLSSSuperResEvalDesc& Desc);
+    bool EvaluateRayReconstruction(void* VkCmdBuf, const FDLSSRayReconEvalDesc& Desc);
+    void ReleaseFeatureHandles();
+
     static const char* GetQualityModeName(EDLSSQualityMode Mode);
     static float GetQualityScaleFactor(EDLSSQualityMode Mode);
 

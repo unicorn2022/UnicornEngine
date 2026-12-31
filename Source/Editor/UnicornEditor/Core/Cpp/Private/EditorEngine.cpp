@@ -1802,7 +1802,8 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
             UpdateCameraInput(*ActiveWorld, DeltaSec, bLookingWithMouse);
             ActiveWorld->SyncCameraToNode();
             ActiveWorld->Tick(DeltaSec, TimeSec);
-            const bool bEnableJitter = (Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass") == "TAAPass");
+            const FString ActiveTAA = Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass");
+            const bool bEnableJitter = (ActiveTAA == "TAAPass" || ActiveTAA == "DLSSPass");
             SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec, bEnableJitter);
             CachedSceneStats = ActiveWorld->Scene.ComputeGeometryStats(&SceneView);
             const FGPUCullStats GpuCull = Pipeline.GetGPUCullStats();

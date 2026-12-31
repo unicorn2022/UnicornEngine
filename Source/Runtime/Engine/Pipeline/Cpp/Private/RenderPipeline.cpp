@@ -68,6 +68,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !ProgressiveAccumPass.Initialize(RHI) ||
         !RayTracingSVGFDenoiserPass.Initialize(RHI) ||
         !RayTracingReBLURDenoiserPass.Initialize(RHI) ||
+        !RayTracingDLRRDenoiserPass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
     {
@@ -127,6 +128,7 @@ void FRenderPipeline::Shutdown()
     ResetHistoryResources();
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
+    RayTracingDLRRDenoiserPass.Shutdown();
     RayTracingReBLURDenoiserPass.Shutdown();
     RayTracingSVGFDenoiserPass.Shutdown();
     ProgressiveAccumPass.Shutdown();
@@ -229,7 +231,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
     AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "ReSTIRPTPass",                 { "ReSTIRPTPass", "UnbiasedPathTracerPass", "DirectRayTracingPass" });
     AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
-    AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass", "RayTracingReBLURDenoiserPass" });
+    AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass", "RayTracingReBLURDenoiserPass", "RayTracingDLRRDenoiserPass" });
     AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" });
     AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Shared,        "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
@@ -301,6 +303,8 @@ void FRenderPipeline::RegisterBuiltinPasses()
           "RayTracingSVGF_Atrous_3", "RayTracingSVGF_Atrous_4" });
     RegisterPassInstance("RayTracingReBLURDenoiserPass", &RayTracingReBLURDenoiserPass,
         { "ReBLUR_PrePass", "ReBLUR_Temporal", "ReBLUR_HistoryFix", "ReBLUR_MainBlur", "ReBLUR_PostBlur" });
+    RegisterPassInstance("RayTracingDLRRDenoiserPass", &RayTracingDLRRDenoiserPass,
+        { "RT_DLRR_GuidePack", "NVIDIA_RT_DLRR_Evaluate" });
     RegisterPassInstance("ToneMappingPass", &ToneMapPass,
         { "Bloom_Extract",
           "Bloom_Downsample_1", "Bloom_Downsample_2", "Bloom_Downsample_3", "Bloom_Downsample_4",
@@ -597,7 +601,9 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         FRDGTextureHandle FinalHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
         if (Ctx.ImplTypeName == "DLSSPass")
         {
-            FRDGTextureHandle DLSSHDR = DLSSPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View);
+            const FIntPoint* DisplaySizePtr = Ctx.Blackboard.Find<FIntPoint>();
+            const FIntPoint DisplaySize = DisplaySizePtr ? *DisplaySizePtr : Ctx.View.ViewportSize;
+            FRDGTextureHandle DLSSHDR = DLSSPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, DisplaySize);
             if (!DLSSHDR.IsValid())
             {
                 // Automatic fallback to TAAPass when NGX SDK or RTX hardware is unavailable
@@ -607,12 +613,8 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         }
         else if (Ctx.ImplTypeName == "TAAPass")
         {
-            // Bypass TAAPass automatically if hardware DLRR is actively handling reconstruction
-            if (!DLRRPass.IsHardwareActive() || GraphAsset.GetStageImpl("GIDenoiser") != "DLRRDenoiserPass")
-            {
-                FRDGTextureHandle TAAHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex);
-                FinalHDR = TAAHDR;
-            }
+            FRDGTextureHandle TAAHDR = TAAPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer, Ctx.View, Ctx.FrameIndex);
+            FinalHDR = TAAHDR;
         }
         Ctx.SetOutputTexture("TemporalAAHDR", FinalHDR);
         Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
@@ -748,6 +750,11 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             FinalHDR = RayTracingReBLURDenoiserPass.AddToRDG(
                 Ctx.Builder, InputHDR, RawHDR, *Guides, Ctx.View, AccumState, Ctx.FrameIndex);
         }
+        else if (Ctx.ImplTypeName == "RayTracingDLRRDenoiserPass" && InputHDR.IsValid() && Guides)
+        {
+            FinalHDR = RayTracingDLRRDenoiserPass.AddToRDG(
+                Ctx.Builder, InputHDR, *Guides, Ctx.View);
+        }
         Ctx.SetOutputTexture("DenoisedHDR", FinalHDR);
         Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
         Ctx.Blackboard.PublishPin("DenoisedHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
@@ -866,6 +873,33 @@ void FRenderPipeline::BuildFrameForViewport(
     }
 
     const TArray<FString> OrderedStageIds = GraphAsset.ComputeTopologicalStageOrder(ActiveStageIds);
+
+    // Dual-resolution support when hardware DLSS-SR is active in Rasterization mode
+    FSceneView RenderView = View;
+    const auto ItTAA = StageImpls.find("TemporalAA");
+    const bool bUseDLSSSR = (ActiveMode == ERenderPipelineMode::Rasterization) &&
+                            (ItTAA != StageImpls.end() && ItTAA->second == "DLSSPass") &&
+                            DLSSPass.IsHardwareActive();
+    if (bUseDLSSSR)
+    {
+        const FIntPoint RenSize = DLSSPass.GetRenderSize(View.ViewportSize);
+        if (RenSize.X > 0 && RenSize.Y > 0 &&
+            (RenSize.X != View.ViewportSize.X || RenSize.Y != View.ViewportSize.Y))
+        {
+            const float ScaleX = static_cast<float>(View.ViewportSize.X) / static_cast<float>(RenSize.X);
+            const float ScaleY = static_cast<float>(View.ViewportSize.Y) / static_cast<float>(RenSize.Y);
+            const FVector2D OldJitter = RenderView.JitterOffset;
+            const FVector2D NewJitter(OldJitter.X * ScaleX, OldJitter.Y * ScaleY);
+            RenderView.ViewportSize = RenSize;
+            RenderView.JitterOffset = NewJitter;
+            RenderView.ProjMatrix.M[2][0] += (NewJitter.X - OldJitter.X);
+            RenderView.ProjMatrix.M[2][1] += (NewJitter.Y - OldJitter.Y);
+            RenderView.ViewProjMatrix = RenderView.ProjMatrix * RenderView.ViewMatrix;
+            RenderView.InvViewProjMatrix = RenderView.ViewProjMatrix.Inverted();
+        }
+    }
+    Blackboard.Set<FIntPoint>(View.ViewportSize);
+
     for (const FString& StageId : OrderedStageIds)
     {
         auto ItSlot = SlotLookup.find(StageId);
@@ -884,7 +918,7 @@ void FRenderPipeline::BuildFrameForViewport(
             Blackboard,
             Scene,
             GPUScene,
-            View,
+            RenderView,
             VPState,
             StageImpls,
             EdgesSnapshot,

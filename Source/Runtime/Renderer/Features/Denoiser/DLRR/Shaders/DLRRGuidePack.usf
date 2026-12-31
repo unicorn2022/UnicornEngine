@@ -1,24 +1,31 @@
 // ============================================================================
 // NVIDIA DLRR (DLSS-RR) Physical Guide Buffer Pack Compute Shader
-// Unpacks G-Buffer into DiffuseAlbedo, SpecularAlbedo (EnvBRDFApprox), and
-// World-Space Normal + Roughness for neural ray reconstruction.
+// Mode 0 (Raster): Unpacks G-Buffer into DiffuseAlbedo, SpecularAlbedo
+//   (EnvBRDFApprox), World-Space Normal + Linear Roughness, LinearDepth (R32F),
+//   and SpecularHitDistance (R32F).
+// Mode 1 (Pure-RT): Converts FPathTracingGuides (AlbedoRoughness, NormalDepth,
+//   Emissive.a hit distance) into the exact same NGX DLRR guide contract.
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/Engine/Common/BRDF.ush"
 
 struct FDLRRGuidePackPC
 {
-    uint GBufferATexIdx;
-    uint GBufferBTexIdx;
-    uint DepthTexIdx;
+    uint TexAIdx;          // Raster: GBufferA | PT: GuideAlbedoRoughness
+    uint TexBIdx;          // Raster: GBufferB | PT: GuideNormalDepth
+    uint TexCIdx;          // Raster: SceneDepth | PT: GuideEmissive (a = FirstIndirectHitDist)
     uint OutDiffAlbedoIdx;
     uint OutSpecAlbedoIdx;
     uint OutNormalRoughIdx;
-    uint Width;
-    uint Height;
+    uint OutLinearDepthIdx;
+    uint OutSpecHitDistIdx;
+    uint OutColorIdx;      // Raster: full-res upsampled NoisyGI (unused in Mode 1)
+    uint NoisyGITexIdx;    // Raster: input NoisyGI (possibly half-res)
+    float NearZ;
+    uint ModeFlags;        // Bit 0: 0=Raster, 1=Pure-RT | Bit 1: Upsample NoisyGI into OutColorIdx
     float4x4 InvViewProj;
     float3 CameraPos;
-    float Pad0;
+    uint PackedSize;       // Low 16 = Width, High 16 = Height
 };
 
 [[vk::push_constant]]
@@ -27,40 +34,106 @@ ConstantBuffer<FDLRRGuidePackPC> PC;
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
-    if (DTid.x >= PC.Width || DTid.y >= PC.Height)
+    uint Width  = PC.PackedSize & 0xFFFFu;
+    uint Height = PC.PackedSize >> 16u;
+    if (DTid.x >= Width || DTid.y >= Height)
     {
         return;
     }
 
-    Texture2D GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferATexIdx)];
-    Texture2D GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBTexIdx)];
-    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthTexIdx)];
+    Texture2D TexA = BindlessTextures[NonUniformResourceIndex(PC.TexAIdx)];
+    Texture2D TexB = BindlessTextures[NonUniformResourceIndex(PC.TexBIdx)];
+    Texture2D TexC = BindlessTextures[NonUniformResourceIndex(PC.TexCIdx)];
 
-    RWTexture2D<float4> OutDiff = BindlessStorageImages[NonUniformResourceIndex(PC.OutDiffAlbedoIdx)];
-    RWTexture2D<float4> OutSpec = BindlessStorageImages[NonUniformResourceIndex(PC.OutSpecAlbedoIdx)];
-    RWTexture2D<float4> OutNR   = BindlessStorageImages[NonUniformResourceIndex(PC.OutNormalRoughIdx)];
+    RWTexture2D<float4> OutDiff  = BindlessStorageImages[NonUniformResourceIndex(PC.OutDiffAlbedoIdx)];
+    RWTexture2D<float4> OutSpec  = BindlessStorageImages[NonUniformResourceIndex(PC.OutSpecAlbedoIdx)];
+    RWTexture2D<float4> OutNR    = BindlessStorageImages[NonUniformResourceIndex(PC.OutNormalRoughIdx)];
+    RWTexture2D<float4> OutLinZ  = BindlessStorageImages[NonUniformResourceIndex(PC.OutLinearDepthIdx)];
+    RWTexture2D<float4> OutHitD  = BindlessStorageImages[NonUniformResourceIndex(PC.OutSpecHitDistIdx)];
 
-    float4 A = GBA.Load(int3(DTid.xy, 0));
-    float4 B = GBB.Load(int3(DTid.xy, 0));
-    float D  = DepthTex.Load(int3(DTid.xy, 0)).r;
+    if ((PC.ModeFlags & 1u) != 0u)
+    {
+        // Pure Ray Tracing FPathTracingGuides mode
+        float4 AlbRgh = TexA.Load(int3(DTid.xy, 0));
+        float4 ND     = TexB.Load(int3(DTid.xy, 0));
+        float4 EmHit  = TexC.Load(int3(DTid.xy, 0));
+
+        float LinZ = ND.x;
+        if (!isfinite(LinZ) || LinZ <= 1e-4)
+        {
+            OutDiff[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+            OutSpec[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+            OutNR[DTid.xy]   = float4(0.0, 0.0, 1.0, 1.0);
+            OutLinZ[DTid.xy] = float4(1e5, 0.0, 0.0, 0.0);
+            OutHitD[DTid.xy] = float4(1e5, 0.0, 0.0, 0.0);
+            return;
+        }
+
+        float3 N = (length(ND.yzw) > 1e-4) ? normalize(ND.yzw) : float3(0.0, 0.0, 1.0);
+        float Roughness = isfinite(AlbRgh.a) ? clamp(AlbRgh.a, 0.04, 1.0) : 1.0;
+        float3 DiffAlbedo = all(isfinite(AlbRgh.rgb)) ? clamp(AlbRgh.rgb, 0.0, 1.0) : float3(0.5, 0.5, 0.5);
+        float3 SpecAlbedo = EnvBRDFApprox(float3(0.04, 0.04, 0.04), Roughness, 0.5);
+        float HitDist = (isfinite(EmHit.a) && EmHit.a > 0.0) ? EmHit.a : max(LinZ * 0.5, 1.0);
+
+        OutDiff[DTid.xy] = float4(DiffAlbedo, 1.0);
+        OutSpec[DTid.xy] = float4(SpecAlbedo, 1.0);
+        OutNR[DTid.xy]   = float4(N, Roughness);
+        OutLinZ[DTid.xy] = float4(LinZ, 0.0, 0.0, 0.0);
+        OutHitD[DTid.xy] = float4(HitDist, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    // Raster G-Buffer mode
+    float4 A = TexA.Load(int3(DTid.xy, 0));
+    float4 B = TexB.Load(int3(DTid.xy, 0));
+    float D  = TexC.Load(int3(DTid.xy, 0)).r;
+
+    if (D <= 1e-6)
+    {
+        OutDiff[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        OutSpec[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        OutNR[DTid.xy]   = float4(0.0, 0.0, 1.0, 1.0);
+        OutLinZ[DTid.xy] = float4(1e5, 0.0, 0.0, 0.0);
+        OutHitD[DTid.xy] = float4(1e5, 0.0, 0.0, 0.0);
+        return;
+    }
 
     float3 BaseColor = A.rgb;
     float Metallic   = saturate(A.a);
     float3 N         = DecodeOctNormal(B.rg);
-    float Roughness  = max(B.b, 0.04);
+    float Roughness  = clamp(B.b, 0.04, 1.0);
 
-    float2 UV = (float2(DTid.xy) + 0.5) / float2(PC.Width, PC.Height);
-    float2 NDC = float2(UV.x * 2.0 - 1.0, 1.0 - UV.y * 2.0);
-    float4 WorldH = mul(PC.InvViewProj, float4(NDC, D, 1.0));
-    float3 WorldPos = WorldH.xyz / max(WorldH.w, 1e-6);
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(Width, Height);
+    float3 WorldPos = ReconstructWorldPos(UV, D, PC.InvViewProj);
     float3 V = normalize(PC.CameraPos - WorldPos);
     float NdotV = saturate(dot(N, V));
 
     float3 DiffAlbedo = BaseColor * (1.0 - Metallic);
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
     float3 SpecAlbedo = EnvBRDFApprox(F0, Roughness, max(NdotV, 1e-4));
+    float LinZ = PC.NearZ / max(D, 1e-6);
 
     OutDiff[DTid.xy] = float4(DiffAlbedo, 1.0);
     OutSpec[DTid.xy] = float4(SpecAlbedo, 1.0);
     OutNR[DTid.xy]   = float4(N, Roughness);
+    OutLinZ[DTid.xy] = float4(LinZ, 0.0, 0.0, 0.0);
+    OutHitD[DTid.xy] = float4(clamp(LinZ * 0.25, 0.1, 100.0), 0.0, 0.0, 0.0);
+
+    if ((PC.ModeFlags & 2u) != 0u)
+    {
+        Texture2D NoisyTex = BindlessTextures[NonUniformResourceIndex(PC.NoisyGITexIdx)];
+        RWTexture2D<float4> OutColor = BindlessStorageImages[NonUniformResourceIndex(PC.OutColorIdx)];
+        uint NW = 1u, NH = 1u;
+        NoisyTex.GetDimensions(NW, NH);
+        float2 SrcF = UV * float2(NW, NH) - 0.5;
+        int2 Base = int2(floor(SrcF));
+        float2 Frac = SrcF - float2(Base);
+        int2 MaxP = int2(int(NW) - 1, int(NH) - 1);
+        float4 C00 = NoisyTex.Load(int3(clamp(Base + int2(0, 0), int2(0, 0), MaxP), 0));
+        float4 C10 = NoisyTex.Load(int3(clamp(Base + int2(1, 0), int2(0, 0), MaxP), 0));
+        float4 C01 = NoisyTex.Load(int3(clamp(Base + int2(0, 1), int2(0, 0), MaxP), 0));
+        float4 C11 = NoisyTex.Load(int3(clamp(Base + int2(1, 1), int2(0, 0), MaxP), 0));
+        float4 C = lerp(lerp(C00, C10, Frac.x), lerp(C01, C11, Frac.x), Frac.y);
+        OutColor[DTid.xy] = all(isfinite(C.rgb)) ? float4(max(C.rgb, 0.0), 1.0) : float4(0.0, 0.0, 0.0, 1.0);
+    }
 }

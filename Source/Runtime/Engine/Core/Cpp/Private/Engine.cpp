@@ -982,6 +982,8 @@ int32 UEngine::Run(const FEngineInitParams& Params)
             DNImpl = "NullRenderPass";
         else if (InitParams.PTDenoiserOverride == "reblur")
             DNImpl = "RayTracingReBLURDenoiserPass";
+        else if (InitParams.PTDenoiserOverride == "dlrr")
+            DNImpl = "RayTracingDLRRDenoiserPass";
         Pipeline.GetGraphAsset().SetStageImpl("RayTracingDenoiser", DNImpl);
     }
     if (InitParams.PTSPP > 0)
@@ -1545,7 +1547,8 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     TMap<FString, FString> FrameStageImpls = Pipeline.GetGraphAsset().SnapshotStageImpls();
     const auto TAAIt = FrameStageImpls.find("TemporalAA");
     const bool bEnableJitter = (FramePipelineMode == ERenderPipelineMode::Rasterization) &&
-                               (TAAIt == FrameStageImpls.end() || TAAIt->second.empty() || TAAIt->second == "TAAPass");
+                               (TAAIt == FrameStageImpls.end() || TAAIt->second.empty() ||
+                                TAAIt->second == "TAAPass" || TAAIt->second == "DLSSPass");
     const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec, bEnableJitter);
     FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
     FrameScene.SceneBounds = ActiveWorld->SceneBounds;

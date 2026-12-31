@@ -211,6 +211,19 @@ bool FVulkanDynamicRHI::CreateInstance(void* SDLWindow)
                     if (std::strcmp(Cur, Req) == 0) { bDup = true; break; }
                 if (bFound && !bDup) Extensions.push_back(Req);
             }
+            const char* ExtraInstExts[] = {
+                VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME
+            };
+            for (const char* Req : ExtraInstExts)
+            {
+                bool bFound = false;
+                for (const auto& E : AvailExts)
+                    if (std::strcmp(E.extensionName, Req) == 0) { bFound = true; break; }
+                bool bDup = false;
+                for (const char* Cur : Extensions)
+                    if (std::strcmp(Cur, Req) == 0) { bDup = true; break; }
+                if (bFound && !bDup) Extensions.push_back(Req);
+            }
         }
     }
 #endif
@@ -575,6 +588,21 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
                 if (!Req) continue;
                 // Vulkan 1.2 core bufferDeviceAddress is already enabled; VUID-VkDeviceCreateInfo-pNext-04748 forbids VK_EXT_buffer_device_address alongside it.
                 if (std::strcmp(Req, VK_EXT_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME) == 0) continue;
+                bool bFound = false;
+                for (const auto& E : AvailExts)
+                    if (std::strcmp(E.extensionName, Req) == 0) { bFound = true; break; }
+                bool bDup = false;
+                for (const char* Cur : DeviceExtensions)
+                    if (std::strcmp(Cur, Req) == 0) { bDup = true; break; }
+                if (bFound && !bDup) DeviceExtensions.push_back(Req);
+            }
+            const char* ExtraDevExts[] = {
+                "VK_NVX_binary_import",
+                "VK_NVX_image_view_handle",
+                VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME
+            };
+            for (const char* Req : ExtraDevExts)
+            {
                 bool bFound = false;
                 for (const auto& E : AvailExts)
                     if (std::strcmp(E.extensionName, Req) == 0) { bFound = true; break; }

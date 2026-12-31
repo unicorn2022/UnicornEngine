@@ -5,6 +5,15 @@
 
 DECLARE_LOG_CATEGORY_EXTERN(LogRHI, Log);
 
+struct FRHINativeVulkanTextureInfo
+{
+    void*  Image     = nullptr;
+    void*  ImageView = nullptr;
+    uint32 VkFormat  = 0;
+    uint32 Width     = 0;
+    uint32 Height    = 0;
+};
+
 class FDynamicRHI
 {
 public:
@@ -60,6 +69,8 @@ public:
     virtual bool GetNativeVulkanHandles(void*& /*OutInstance*/, void*& /*OutPhysicalDevice*/, void*& /*OutDevice*/, void*& /*OutGetInstProcAddr*/, void*& /*OutGetDevProcAddr*/) const { return false; }
     virtual bool GetNativeVulkanQueue(void*& /*OutGraphicsQueue*/, uint32& /*OutGraphicsQueueFamily*/) const { return false; }
     virtual bool GetNativeVulkanTextureView(const FRHITextureRef& /*Texture*/, void*& /*OutImageView*/) const { return false; }
+    virtual bool GetNativeVulkanTextureInfo(const FRHITextureRef& /*Texture*/, FRHINativeVulkanTextureInfo& /*OutInfo*/) const { return false; }
+    virtual void EnqueueNativeDeferredDeletion(std::function<void()> Fn) { if (Fn) Fn(); }
 };
 
 extern FDynamicRHI* GDynamicRHI;
