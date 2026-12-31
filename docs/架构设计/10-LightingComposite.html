@@ -11,14 +11,14 @@
   <main class="main">
     <div class="hero">
       <h1>10 · LightingComposite 光照合成、动态天空 IBL 与镜面反射</h1>
-      <p>将直接光 <code>SceneColorHDR</code>、降噪后的漫反射 GI（<code>SSGIIrradiance / DDGIIrradiance</code>）、<b>M39-2 动态八面体天空预滤波 IBL + Split-Sum BRDF LUT</b> 与<b>独立镜面反射（<code>RayQuery</code> / 3D SSR）</b>按物理菲涅尔能量守恒合成至双缓冲 <code>CompositeHDR</code>。</p>
+      <p>将直接光 <code>SceneColorHDR</code>、降噪后的漫反射 GI（经通用整数步长联合双边上采样）、<b>M39-2 动态八面体天空预滤波 IBL + Split-Sum BRDF LUT</b> 与<b>独立镜面反射（<code>RayQuery</code> / 3D SSR + <code>SpecReflTemporalPass</code> 时域稳帧）</b>按物理菲涅尔能量守恒合成至双缓冲 <code>CompositeHDR</code>。</p>
       <div class="badges"><span class="badge blue">EnvBRDFApprox 守恒</span><span class="badge">动态天空预滤波 IBL</span><span class="badge">RayQuery / 3D SSR 反射</span><span class="badge">双缓冲反馈闭环</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
       <a href="#principle">1. 能量守恒与合成原理</a>
-      <a href="#passes">2. 5 个子 Pass 详解</a>
+      <a href="#passes">2. 6 个子 Pass 详解</a>
       <a href="#files">3. 对应源码文件</a>
     </nav>
 
@@ -31,7 +31,7 @@
     </section>
 
     <section class="card prose" id="passes">
-      <h2>2. <code>LightingCompositePass</code> 内部 5 个 Pass 详解</h2>
+      <h2>2. <code>LightingCompositePass</code> 内部 6 个 Pass 详解</h2>
 
       <div class="pass-card compute">
         <div class="pass-header"><h3>IBL_IntegrateBRDFLUT</h3><span class="pass-badge compute">Compute · 仅首次初始化</span></div>
@@ -64,11 +64,29 @@
       </div>
 
       <div class="pass-card compute">
+        <div class="pass-header"><h3>SpecReflTemporalPass</h3><span class="pass-badge compute">Compute · Karis 时域稳帧</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SpecularReflection</code>、<code>MotionVector</code>、<code>SceneDepth</code>、<code>GBufferB</code></li><li>上一帧 <code>SpecRefl_History[prev]</code>、<code>SpecRefl_DepthNormHist[prev]</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>当帧 <code>SpecRefl_History[curr]</code>（RGBA16F）与 <code>SpecRefl_DepthNormHist[curr]</code>（RGBA32F）</li></ul></div>
+        </div>
+        <p>在可逆 Karis 色调映射空间基于深度/法线门控 3×3 邻域矩执行方差裁剪与时域融合，稳定 1-SPP 随机 GGX VNDF 镜面反射且不模糊锐利霓虹高光；启用统一 NGX DLRR 时自动跳过避免二次时域混合。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">curr_k = tonemap_karis(SpecularReflection[px])
+m1, m2 = depth_normal_gated_3x3_moments(px)   // 仅接纳深度/法线相似邻域
+if has_history and reproject_valid(px, mv):
+    hist_k = clip_aabb(tonemap_karis(PrevRefl[prev_px]), m1, m2)
+    out_k = lerp(curr_k, hist_k, alpha)
+OutRefl[px] = inv_tonemap_karis(out_k)</pre>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SpecReflTemporal.usf</span></div>
+      </div>
+
+      <div class="pass-card compute">
         <div class="pass-header"><h3>LightingCompositePass</h3><span class="pass-badge compute">Compute</span></div>
         <div class="pass-io">
           <div class="pass-io-box"><strong>Reads</strong><ul><li><code>DirectHDR</code>、G-Buffer、<code>SceneDepth</code>、<code>SSGIIrradiance</code>、<code>DDGIIrradiance</code>、<code>SpecularReflection</code>、<code>IBL_BRDFLUT</code></li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li><code>CompositeHDR_Curr</code>（RGBA16F，提取为下一帧 <code>PrevCompositeHDR</code>）</li></ul></div>
         </div>
+        <p>使用通用整数步长深度+法线联合双边上采样（<code>SampleHalfResBilateral</code>，自动适配 1/2、1/3、1/4 任意 GI 追踪分辨率并带 3×3 同表面轮廓兜底）后按能量守恒合成。</p>
         <span class="pseudo-label">核心合成公式（伪代码）</span>
         <pre class="pseudo">env_brdf = sample(IBL_BRDFLUT, NdotV, roughness)
 spec_indirect = SpecularReflection * (F0 * env_brdf.x + env_brdf.y)
@@ -89,6 +107,7 @@ CompositeHDR = DirectHDR + diffuse_indirect + spec_indirect</pre>
         <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Cpp/Private/LightingCompositePass.cpp</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SkyIBLPrefilter.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SpecularReflection.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SpecReflTemporal.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/LightingComposite.usf</span>
       </div>
     </section>

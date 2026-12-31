@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>17 三线程剖析 · 跨平台导出 · 工程质量门禁 · UnicornEngine</title>
+  <title>17 多线程剖析 · 跨平台导出 · 工程质量门禁 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,29 +10,30 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>17 · 三线程剖析器、跨平台导出与自动化质量门禁</h1>
-      <p>汇总引擎工程可观测性与交付基础设施：<b><code>FThreadTimelineProfiler</code> 四泳道硬件校准时间轴（含独立 <code>FrameBegin/End</code> GPU 跨度）</b>、<b><code>Source/Export/</code> 跨平台打包与诚实状态矩阵</b>、以及 <b>73 个 Shader 契约检查、CTest 4/4 与视觉回归门禁</b>。</p>
+      <h1>17 · 多线程剖析器、跨平台导出与自动化质量门禁</h1>
+      <p>汇总引擎工程可观测性与交付基础设施：<b><code>FThreadTimelineProfiler</code> 自适应 3/4 泳道硬件校准时间轴（默认双线程，可选独立 <code>RHIThread</code>；含独立 <code>FrameBegin/End</code> GPU 跨度）</b>、<b><code>VK_EXT_memory_budget</code> 真实显存分类监控</b>、<b><code>Source/Export/</code> 跨平台打包与诚实状态矩阵</b>、以及 <b>74 个 Shader 契约检查、CTest 4/4 与视觉回归门禁</b>。</p>
       <div class="badges">
         <span class="badge blue">Calibrated Timestamps</span>
         <span class="badge">Windows .exe ✅</span>
         <span class="badge">NGX DLSS/DLRR ✅</span>
         <span class="badge danger">Android/Web/Linux/WebGPU 🚧</span>
-        <span class="badge warn">73 Shaders · 0 违规</span>
+        <span class="badge warn">74 Shaders · 0 违规</span>
       </div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#profiler">1. 三线程剖析与硬件时钟校准</a>
+      <a href="#profiler">1. 多线程剖析与显存预算监控</a>
       <a href="#export">2. 跨平台导出与诚实状态矩阵</a>
       <a href="#qa">3. 自动化质量门禁体系</a>
       <a href="#files">4. 对应源码与脚本</a>
     </nav>
 
     <section class="card prose" id="profiler">
-      <h2>1. 三线程时间轴剖析器与真实 GPU 测量</h2>
+      <h2>1. 自适应 3/4 泳道剖析器、真实 GPU 与显存监控</h2>
       <ul>
-        <li><b>四泳道可视化</b>：<code>GameThread</code>、<code>RenderThread</code>、<code>RHIThread</code> 与 <code>GPUQueue</code>（256 帧环形缓冲，每帧 64 Span）。</li>
+        <li><b>自适应 3/4 泳道可视化</b>：默认双线程模式显示 <code>GameThread</code>、<code>RenderThread</code>（含内联 RHI 提交）与 <code>GPUQueue</code> 3 条泳道；启用 <code>bEnableRHIThread</code> 后自动展开第 4 条 <code>RHIThread</code> 泳道（256 帧环形缓冲，每帧 64 Span）。</li>
+        <li><b>真实显存预算分类</b>：基于 <code>VK_EXT_memory_budget</code> 与 <code>FVulkanDynamicRHI::GetMemoryStats()</code> 实时展示进程专用显存占用/预算、VMA 物理块/对象与 Texture / Buffer / AliasedHeap / AS 分类统计（与 ESC 菜单「当前资源」页共享同一数据源）。</li>
         <li><b>全局 <code>FrameBegin / FrameEnd</code> 时间戳</b>：在帧首尾单独记录 GPU 跨度，避免把可重叠 Pass 的 <code>TOP_OF_PIPE ~ BOTTOM_OF_PIPE</code> 耗时错误相加。</li>
         <li><b>硬件时钟校准</b>：接入 <code>VK_KHR/EXT_calibrated_timestamps</code> 将 GPU Tick 换算至 CPU 微秒域；若设备不支持，UI 明确标注“上一已完成帧相对耗时分布”，绝不伪造实时耗时。</li>
       </ul>
@@ -40,6 +41,7 @@
         <canvas id="profilerCanvas" width="840" height="240"></canvas>
         <div class="controls">
           <label>GPU 负载(ms) <input type="range" id="gpuLoad" min="3" max="16" value="7" /></label>
+          <button type="button" id="threadModeBtn">模式: 默认双线程 (3 泳道)</button>
           <button type="button" id="calibBtn" class="active">硬件时钟校准: 已启用</button>
           <span class="stat-pill" id="profStat"></span>
         </div>
@@ -99,7 +101,7 @@
         <tbody>
           <tr>
             <td><code>scripts/tools/check_shader_contracts.py</code></td>
-            <td>全仓 <b>73 个</b> <code>.usf / .ush / .slang</code>（64 + 8 + 1）</td>
+            <td>全仓 <b>74 个</b> <code>.usf / .ush / .slang</code>（65 + 8 + 1）</td>
             <td>禁止裸字节偏移/步长魔数与绕过辅助函数，强制 0 违规。</td>
           </tr>
           <tr>
@@ -144,28 +146,41 @@
   const { ctx, w, h } = s;
   const gpuEl = document.getElementById("gpuLoad");
   const calibBtn = document.getElementById("calibBtn");
+  const threadBtn = document.getElementById("threadModeBtn");
   let calibrated = true;
+  let useRHIThread = false;
   calibBtn.onclick = () => {
     calibrated = !calibrated;
     calibBtn.classList.toggle("active", calibrated);
     calibBtn.textContent = calibrated ? "硬件时钟校准: 已启用" : "硬件时钟校准: 未启用 (相对分布)";
     draw();
   };
+  threadBtn.onclick = () => {
+    useRHIThread = !useRHIThread;
+    threadBtn.classList.toggle("active", useRHIThread);
+    threadBtn.textContent = useRHIThread ? "模式: 独立 RHIThread (4 泳道)" : "模式: 默认双线程 (3 泳道)";
+    draw();
+  };
   function draw() {
     ctx.clearRect(0, 0, w, h);
     const gpuMs = +gpuEl.value;
-    const gtMs = 4.2, rtMs = 5.6, rhiMs = 3.8;
+    const gtMs = 4.2, rtMs = useRHIThread ? 5.6 : 7.4, rhiMs = useRHIThread ? 3.8 : 0.0;
     const serial = gtMs + rtMs + rhiMs + gpuMs;
     const actual = Math.max(gtMs, rtMs, rhiMs, gpuMs);
     const hiddenPct = Math.max(0, (1 - actual / serial) * 100);
     const sc = 28;
-    const lanes = [
+    const gpuSegs = calibrated
+      ? [[useRHIThread ? 6.4 : 5.6, gpuMs * 0.28, "#84cc16", "Cull"], [(useRHIThread ? 6.4 : 5.6) + gpuMs * 0.28, gpuMs * 0.50, "#f59e0b", "Light/GI"], [(useRHIThread ? 6.4 : 5.6) + gpuMs * 0.78, gpuMs * 0.22, "#a855f7", "PP"]]
+      : [[0.0, gpuMs * 0.28, "#64748b", "Prev Cull"], [gpuMs * 0.28, gpuMs * 0.50, "#64748b", "Prev GI"], [gpuMs * 0.78, gpuMs * 0.22, "#64748b", "Prev PP"]];
+    const lanes = useRHIThread ? [
       { label: "GameThread",   y: 30,  segs: [[0, 2.0, "#14b8a6", "Logic"], [2.0, 1.2, "#06b6d4", "Snap"], [3.2, 1.0, "#ec4899", "UI"]] },
       { label: "RenderThread", y: 78,  segs: [[2.4, 1.6, "#8b5cf6", "RDG"], [4.0, 2.2, "#3b82f6", "Record"], [6.2, 1.8, "#f59e0b", "GI"]] },
       { label: "RHIThread",    y: 126, segs: [[4.8, 1.0, "#f97316", "Stage"], [5.8, 1.8, "#3b82f6", "Replay"], [7.6, 1.0, "#eab308", "Submit"]] },
-      { label: "GPUQueue",     y: 174, segs: calibrated
-        ? [[6.4, gpuMs * 0.28, "#84cc16", "Cull"], [6.4 + gpuMs * 0.28, gpuMs * 0.50, "#f59e0b", "Light/GI"], [6.4 + gpuMs * 0.78, gpuMs * 0.22, "#a855f7", "PP"]]
-        : [[0.0, gpuMs * 0.28, "#64748b", "Prev Cull"], [gpuMs * 0.28, gpuMs * 0.50, "#64748b", "Prev GI"], [gpuMs * 0.78, gpuMs * 0.22, "#64748b", "Prev PP"]] }
+      { label: "GPUQueue",     y: 174, segs: gpuSegs }
+    ] : [
+      { label: "GameThread",   y: 42,  segs: [[0, 2.0, "#14b8a6", "Logic"], [2.0, 1.2, "#06b6d4", "Snap"], [3.2, 1.0, "#ec4899", "UI"]] },
+      { label: "RenderThread", y: 98,  segs: [[2.4, 1.8, "#8b5cf6", "RDG"], [4.2, 2.2, "#3b82f6", "GI/Record"], [6.4, 1.6, "#eab308", "RHI Submit"]] },
+      { label: "GPUQueue",     y: 154, segs: gpuSegs }
     ];
     for (const lane of lanes) {
       ctx.fillStyle = "#e6edf7"; ctx.font = "600 12px Consolas, monospace";

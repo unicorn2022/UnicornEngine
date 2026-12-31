@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>03 RenderCore 三线程与 RDG v2 · UnicornEngine</title>
+  <title>03 RenderCore 双/三线程与 RDG v2 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,14 +10,14 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>03 · RenderCore：三线程模型、RDG v2 与 Shader 系统</h1>
-      <p>负责 <code>GameThread / RenderThread / RHIThread</code> 无锁批提交与不可变帧快照隔离、<code>FRDGBuilder</code> 渲染依赖图编译（Kahn 拓扑、死 Pass 裁剪、Subresource 屏障合批、TTL 池与 VMA 别名）、<b><code>GraphVersion = 2</code> 有向边特效图</b>、以及覆盖全仓 <b>73 个 Shader</b> 的双语言编译与静态契约体系。</p>
-      <div class="badges"><span class="badge blue">三线程并行</span><span class="badge">RDG v2 有向边</span><span class="badge">SharedGpuTypes.h</span><span class="badge warn">73 Shaders · 0 违规</span></div>
+      <h1>03 · RenderCore：双/三线程模型、RDG v2 与 Shader 系统</h1>
+      <p>负责默认<b>双线程流水线</b>（<code>GameThread</code> + <code>RenderThread</code> 内联 RHI 提交，保留可选独立 <code>RHIThread</code> 三线程模式）与不可变帧快照隔离、<code>FRDGBuilder</code> 渲染依赖图编译（Kahn 拓扑、死 Pass 裁剪、Subresource 屏障合批、TTL 池与 VMA 别名）、<b><code>GraphVersion = 2</code> 有向边特效图</b>、以及覆盖全仓 <b>74 个 Shader</b> 的双语言编译与静态契约体系。</p>
+      <div class="badges"><span class="badge blue">双线程默认 / 可选三线程</span><span class="badge">RDG v2 有向边</span><span class="badge">SharedGpuTypes.h</span><span class="badge warn">74 Shaders · 0 违规</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#threads">1. 三线程重叠流水线与帧快照</a>
+      <a href="#threads">1. 双/三线程重叠流水线与帧快照</a>
       <a href="#rdg">2. FRDGBuilder 编译流程</a>
       <a href="#graphv2">3. GraphVersion = 2 有向边特效图</a>
       <a href="#shader">4. 双语言 Shader 系统与契约门禁</a>
@@ -25,11 +25,11 @@
     </nav>
 
     <section class="card prose" id="threads">
-      <h2>1. 三线程重叠流水线与帧快照隔离</h2>
+      <h2>1. 双/三线程重叠流水线与帧快照隔离</h2>
       <ul>
         <li><b><code>GameThread</code></b>：执行场景逻辑、动画序列/状态机求值与 UI 交互，每帧打包不可变的 <code>FSceneFrameSnapshot</code> 与阶段实现/有向边快照通过 <code>ENQUEUE_RENDER_COMMAND</code> 提交给渲染线程，<b>严禁跨线程裸读写 <code>FRenderGraphAsset</code> 或场景容器</b>。</li>
-        <li><b><code>RenderThread</code></b>：基于双缓冲 Chunked FIFO <code>FRenderCommandArena</code> 与 <code>FenceRing</code> 无锁批量消费命令，构建并编译 <code>FRDGBuilder</code>，向 <code>RHIThread</code> 提交线性命令包。</li>
-        <li><b><code>RHIThread</code></b>：调用 Vulkan 后端录制真实 <code>VkCommandBuffer</code>、管理 Staging Ring 上传与 Timeline Semaphore 提交呈现。</li>
+        <li><b><code>RenderThread</code>（默认内联 RHI 提交）</b>：基于双缓冲 Chunked FIFO <code>FRenderCommandArena</code> 与 <code>FenceRing</code> 无锁批量消费命令，构建并编译 <code>FRDGBuilder</code>；当前 <code>Engine.cpp</code> 默认以 <code>bEnableRHIThread = false</code> 运行，由 <code>RenderThread</code> 直接调用 Vulkan 后端录制真实 <code>VkCommandBuffer</code>、管理 Staging Ring 上传与 Timeline Semaphore 提交呈现，显著降低帧提交延迟与多余线程切换开销。</li>
+        <li><b>可选 <code>RHIThread</code>（三线程模式）</b>：当开启 <code>bEnableRHIThread = true</code> 时，RHI 命令录制与提交剥离至独立线程并行回放，时间轴剖析器自动展开第 4 条泳道。</li>
       </ul>
     </section>
 
@@ -67,7 +67,7 @@ for pass in ordered:
       <h2>4. 双语言 Shader 系统与静态契约门禁</h2>
       <ul>
         <li><b>DXC + Slang 双前端</b>：支持 <code>.usf / .ush</code>（HLSL SM6.6+）与一等 <code>.slang</code>（如 <code>ToneMappingACES.slang</code>）统一编译为 SPIR-V；M40-2 接入进程内编译 API 并支持虚拟 <code>#include</code> 展开。</li>
-        <li><b>同源契约 <code>SharedGpuTypes.h</code></b>：全部 C++/HLSL/Slang 共享 GPU 结构体均在单一头文件定义，由 <code>scripts/tools/check_shader_contracts.py</code> 扫描全仓 <b>73 个着色器（64 <code>.usf</code> + 8 <code>.ush</code> + 1 <code>.slang</code>）</b>，强制 0 裸字节偏移违规。</li>
+        <li><b>同源契约 <code>SharedGpuTypes.h</code></b>：全部 C++/HLSL/Slang 共享 GPU 结构体均在单一头文件定义，由 <code>scripts/tools/check_shader_contracts.py</code> 扫描全仓 <b>74 个着色器（65 <code>.usf</code> + 8 <code>.ush</code> + 1 <code>.slang</code>）</b>，强制 0 裸字节偏移违规。</li>
         <li><b>三级缓存与离线导出</b>：支持引擎级 <code>cache/Shaders/</code> 持久化缓存与 M18 打包离线预编译 <code>Shaders/Compiled/*.spv</code>。</li>
       </ul>
     </section>

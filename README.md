@@ -12,15 +12,15 @@
 
 ## 核心特性
 
-- **三线程渲染架构与硬件剖析**：`GameThread` / `RenderThread`（Chunked FIFO 命令 Arena + 无锁批提交 + 不可变帧快照）/ `RHIThread` 流水线并行 + 帧槽位背压、零阻塞 GPU-Driven Cluster 剔除统计、`VK_KHR/EXT_calibrated_timestamps` 与全局 `FrameBegin/End` 时间轴剖析面板
+- **双线程默认流水线与硬件剖析**：默认 `GameThread` + `RenderThread`（内联 RHI 录制与提交，保留可选独立 `RHIThread` 三线程模式）+ Chunked FIFO 命令 Arena 与不可变帧快照、零阻塞 GPU-Driven Cluster 剔除统计、`VK_EXT_memory_budget` 真实显存分类统计、`VK_KHR/EXT_calibrated_timestamps` 与自适应 3/4 泳道时间轴剖析面板
 - **Vulkan 1.3+ 现代化 RHI**：Dynamic Rendering、Synchronization2（已清零 `ALL_COMMANDS_BIT` 停顿）、Timeline Semaphores、Bindless `Set 0`（只读/读写缓冲拆分 + GPU 完成回收）、Per-Frame AS `Set 1`、SPIR-V 反射紧凑 `VkPipelineLayout` + `SpecializationInfo`、Linear Staging Ring、真 `vmaCreateAliasingImage2` 显存别名、Opaque/Masked 双 BLAS + `ALLOW_UPDATE` AS Refit；`WebGPURHI` 当前为 `[Device/Resource + Clear/Copy Replay Only — 完整 SPIR-V→WGSL 绘制/计算管线回放待实现]`
-- **双语言 Shader 系统与契约化**：`HLSL`（`.usf`/`.ush` + DXC 主力）与 `Slang`（`.slang` 一等扩展，如 `ToneMappingACES.slang`）双兼容，全仓 **73 个着色器（64 `.usf` + 8 `.ush` + 1 `.slang`）**经 `scripts/tools/check_shader_contracts.py` 静态检查 0 裸字节偏移违规，支持进程内编译 API 与离线预编译 `Shaders/Compiled/*.spv`
+- **双语言 Shader 系统与契约化**：`HLSL`（`.usf`/`.ush` + DXC 主力）与 `Slang`（`.slang` 一等扩展，如 `ToneMappingACES.slang`）双兼容，全仓 **74 个着色器（65 `.usf` + 8 `.ush` + 1 `.slang`）**经 `scripts/tools/check_shader_contracts.py` 静态检查 0 裸字节偏移违规，支持进程内编译 API 与离线预编译 `Shaders/Compiled/*.spv`
 - **双顶层渲染管线（`GraphVersion = 2` 有向边特效图）**：
-  - **光栅化管线（`Default.ugraph` · 13 阶段）**：骨骼蒙皮 & 稀疏 MorphTarget → Visibility（`GPU-Driven Two-Pass Hi-Z` `Task+Mesh+PS`/Compute 紧缩回退，或 `Forward`）→ 延迟贴花 → 阴影（4 级 CSM + 最多 8 盏 360° 点光阴影，Opaque 纯深度/Masked 分流）→ 延迟光照（`Clustered 16×9×24` / `Standard`，含 ClearCoat 双层能量守恒）→ 全局光照（默认 `ReSTIR GI` / `Hybrid` / `SSGI` / `DDGI`）→ GI 降噪（`SVGF` / `ReLAX` / `Bilateral` / `DLRR`）→ 光照合成（含动态天空预滤波 IBL、Split-Sum LUT 与独立 RayQuery/3D SSR 镜面反射）→ 大气与体积云 → 半透明 → GPU 粒子与公告牌 → 抗锯齿/超分（默认 `DLSSPass` / `TAAPass`）→ 后处理（5 级 Karis Bloom + Slang ACES）
+  - **光栅化管线（`Default.ugraph` · 13 阶段）**：骨骼蒙皮 & 稀疏 MorphTarget → Visibility（`GPU-Driven Two-Pass Hi-Z` `Task+Mesh+PS`/Compute 紧缩回退，或 `Forward`）→ 延迟贴花 → 阴影（4 级 CSM + 最多 8 盏 360° 点光阴影，Opaque 纯深度/Masked 分流）→ 延迟光照（`Clustered 16×9×24` / `Standard`，含 ClearCoat 双层能量守恒）→ 全局光照（默认 `ReSTIR GI` 自适应 1/2~1/4 追踪分辨率 / `Hybrid` / `SSGI` / `DDGI`）→ GI 降噪（动态匹配追踪尺寸：`SVGF` / `ReLAX` / `Bilateral` / `DLRR`）→ 光照合成（含动态天空预滤波 IBL、Split-Sum LUT、独立 RayQuery/3D SSR 镜面反射、`SpecReflTemporalPass` 高光反射时域稳帧与通用步长联合双边上采样）→ 大气与体积云 → 半透明 → GPU 粒子与公告牌 → 抗锯齿/超分（默认 `DLSSPass` / `TAAPass`）→ 后处理（5 级 Karis Bloom + Slang ACES）
   - **纯光追管线（`PathTracing.ugraph` · 5 阶段）**：骨骼蒙皮 → 光追核心（默认 `ReSTIR PT` / `Unbiased PT` / `Direct RT`，含 PSR 与 Ray Cone 纹理过滤）→ FP32 渐进式累积 → 光追降噪（全分辨率 `RayTracingSVGF` / 四阶段原生 HLSL `RayTracingReBLUR` / `RayTracingDLRR`）→ 后处理（Bloom + ACES）
-- **NVIDIA NGX DLSS-SR / DLRR 硬件接入**：已真实链接 `NVIDIA NGX SDK v310.5.3` 并实现 `EvaluateSuperResolution` / `EvaluateRayReconstruction`（支持 `DLAA / Quality / Balanced / Performance / UltraPerformance` 五档及光栅化统一 `DLUnified` 重建）；默认首选 `DLSSPass`，在非 RTX 或无 NGX 环境下自动无缝回退至 `TAAPass` / `SVGFDenoiserPass`
-- **通用游戏运行时与双仓解耦**：主仓提供 `IGameMode` 宿主、输入映射与战术轨道相机、`FGeometricPhysicsScene`、`miniaudio` 3D 音频、通用 `ENet` 传输、`FUIOverlayPass` / `FEngineSplashScreen` / `FEngineEscMenu` 与 `FProceduralMeshBuilder`；具体玩法与服务端代码位于独立可选子模块 `Content/Games/`（无子模块时主仓仍可独立编译运行）
-- **Suzu UI 黑曜石编辑器与有向边特效图**：全中文 ImGui Docking 编辑器（Per-Monitor V2 高分屏缩放 + 中英切换）、场景大纲与 3D Gizmo、`SSequencerPanel` 与 `SAnimStateMachinePanel`、横平竖直正交布线与按并行拓扑分列的特效图编辑器（右键切实现、`Ctrl + 右键` 输出预览菜单、检视器仅显示当前算法参数）
+- **NVIDIA NGX DLSS-SR / DLRR 硬件接入**：已真实链接 `NVIDIA NGX SDK v310.5.3` 并实现 `EvaluateSuperResolution` / `EvaluateRayReconstruction`（默认 **`DLAA`（1.0×）**，支持五档质量模式并配置 **DLSS 4 Transformer Preset K/M/L**，含光栅化统一 `DLUnified` 重建）；默认首选 `DLSSPass`，在非 RTX 或无 NGX 环境下自动无缝回退至 `TAAPass` / `SVGFDenoiserPass`
+- **通用游戏运行时与双仓解耦**：主仓提供 `IGameMode` 宿主、统一四列表 **`FEngineEscMenu`**（渲染配置 / 游戏配置 / 当前资源 / 退出游戏）、场景驱动快捷键、全 CJK 字体、输入映射与战术轨道相机、`FGeometricPhysicsScene`、`miniaudio` 3D 音频、通用 `ENet` 传输、`FUIOverlayPass` / `FEngineSplashScreen` 与 `FProceduralMeshBuilder`；具体玩法与服务端代码位于独立可选子模块 `Content/Games/`（无子模块时主仓仍可独立编译运行）
+- **Suzu UI 黑曜石编辑器与有向边特效图**：全中文 ImGui Docking 编辑器（Per-Monitor V2 高分屏缩放 + 中英切换）、顶部工具栏**五档渲染分辨率预设（适应视口 / 720P / 1080P / 2K / 4K）**、场景大纲与 3D Gizmo、`SSequencerPanel` 与 `SAnimStateMachinePanel`、横平竖直正交布线与按并行拓扑分列的特效图编辑器（右键切实现、`Ctrl + 右键` 输出预览菜单、检视器仅显示当前算法参数）
 - **跨平台游戏导出与打包（M18）**：**Windows `.exe` 独立发布包**已实机验收（脱离源码与 `VULKAN_SDK` 直接运行）；Android 导出当前为 `[仅 Gradle/NDK 工程模板，未产出 libUnicornGame.so 与 .apk]`；Web 导出当前为 `[静态网格 WebGPU 预览页导出，非引擎 WASM 运行时]`；Linux 构建脚本与 CI 已就绪（待 Linux 实机/CI Runner 验收）
 
 ## 克隆与场景库（Submodule）
@@ -116,7 +116,7 @@ scripts\StartUnicornEditor.bat --scene Content\Scenes\Sponza\Sponza.uscene --gi 
 
 ## 项目进度概览
 
-当前代码基线为 `HEAD fb54cbd`，核心渲染引擎已完成 **M1 ~ M40** 绝大多数里程碑及近期专项演进（含 `ReSTIR PT`、原生 HLSL `ReBLUR`、Opaque/Masked 双 BLAS、NGX `DLSS-SR / DLRR` 硬件接入、有向边特效图 v2 与 Suzu UI 黑曜石编辑器重绘）；仅以下事项仍处于进行中或待验收状态：
+当前代码基线为 `HEAD 9cbd9fc`，核心渲染引擎已完成 **M1 ~ M40** 绝大多数里程碑及近期专项演进（含双线程默认流水线、`SpecReflTemporalPass` 高光反射时域稳帧、DLSS 默认 `DLAA` Preset K/M/L 与抖动符号修复、`ReSTIR GI` 自适应 1/2~1/4 追踪分辨率与双边上采样、统一四列表 `FEngineEscMenu`、`VK_EXT_memory_budget` 真实显存统计、编辑器五档分辨率预设、`ReSTIR PT`、原生 HLSL `ReBLUR`、Opaque/Masked 双 BLAS、有向边特效图 v2 与 Suzu UI 黑曜石编辑器重绘）；仅以下事项仍处于进行中或待验收状态：
 - 🚧 **M22-2 / M22-4**：Android NDK 真 `.apk` 编译、Emscripten 引擎本体 Web 编译；
 - 🚧 **M22-3**：`WebGPURHI` 完整 SPIR-V→WGSL 绘制/计算管线回放（当前为清屏/拷贝基础回放）；
 - 🚧 **M24**：Linux 跨平台实机/CI Runner 验收。

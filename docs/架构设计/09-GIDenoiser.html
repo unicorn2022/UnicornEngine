@@ -11,7 +11,7 @@
   <main class="main">
     <div class="hero">
       <h1>09 · GIDenoiser 独立 GI 降噪阶段</h1>
-      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，专职将半分辨率随机 GI 辐照度还原为干净稳定的间接漫反射。支持右键热切换 <b><code>SVGF</code>（默认）</b>、<b><code>ReLAX</code></b>、<b><code>Bilateral</code></b> 与<b>真实 NVIDIA NGX 硬件 <code>DLRR</code></b>（非 RTX 自动回退 SVGF）。</p>
+      <p>位于 <code>GlobalIllumination</code> 与 <code>LightingComposite</code> 之间，通过 <code>Builder.GetTextureDesc(RawGIIrradiance)</code> <b>动态匹配上游 GI 实际追踪尺寸（1/2、1/3、1/4 或 1:1）</b>并按整数步长 <code>Scale = Full / Trace</code> 采样全分辨率深度/法线引导，将随机 GI 辐照度还原为干净稳定的间接漫反射。支持右键热切换 <b><code>SVGF</code>（默认）</b>、<b><code>ReLAX</code></b>、<b><code>Bilateral</code></b> 与<b>真实 NVIDIA NGX 硬件 <code>DLRR</code></b>（非 RTX 自动回退 SVGF）。</p>
       <div class="badges"><span class="badge blue">SVGF (默认)</span><span class="badge">ReLAX</span><span class="badge">Bilateral</span><span class="badge">NGX DLRR 硬件光线重建</span></div>
     </div>
 
@@ -29,7 +29,7 @@
         <div class="pass-header"><h3>SVGF_Temporal &amp; SVGF_Atrous_0..3</h3><span class="pass-badge compute">Compute · 默认</span></div>
         <div class="pass-io">
           <div class="pass-io-box"><strong>Reads</strong><ul><li><code>RawGI</code>、G-Buffer、<code>SceneDepth</code>、<code>MotionVector</code></li><li>上一帧历史辐射度与亮度矩 <code>(μ₁, μ₂)</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SSGIIrradiance</code>（降噪后半分辨率间接辐照度）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SSGIIrradiance</code>（与上游 <code>RawGI</code> 同尺寸的降噪后间接辐照度）</li></ul></div>
         </div>
         <p>时域重投影 + Disocclusion 剔除 + <code>3.5σ</code> 邻域方差裁剪 + 亮度一/二阶矩估计方差；随后执行 4 轮（<code>Step = 1, 2, 4, 8</code>）深度/法线/自适应方差引导 À-Trous 带孔小波滤波。</p>
         <span class="pseudo-label">À-Trous 核心权重（伪代码）</span>
@@ -77,7 +77,7 @@ for (dx, dy) in 3x3:
           <div class="pass-io-box"><strong>Reads</strong><ul><li><code>GBufferA / B</code>、<code>SceneDepth</code>、<code>MotionVector</code>、<code>CombinedSceneHDR</code>（或 <code>RawGI</code>）</li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li>引导纹理（<code>DiffuseAlbedo / SpecularAlbedo / NormalRoughness / LinearDepth / SpecHitDist</code>）</li><li><code>DLRR_UnifiedOutputHDR</code>（或 <code>DLRR_OutputHDR</code>）</li></ul></div>
         </div>
-        <p>真实接入 <code>NVIDIA NGX SDK v310.5.3</code>（<code>NGX_VULKAN_EVALUATE_DLSSD_EXT</code>）。若当前设备不支持 RTX/NGX，自动无缝回退至 <code>SVGFDenoiserPass</code>。</p>
+        <p>真实接入 <code>NVIDIA NGX SDK v310.5.3</code>（<code>NGX_VULKAN_EVALUATE_DLSSD_EXT</code>，已修复正号像素抖动偏移 <code>JitterPx</code>）。若当前设备不支持 RTX/NGX，自动无缝回退至 <code>SVGFDenoiserPass</code>。</p>
         <div class="file-list">
           <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Cpp/Private/DLRRDenoiserPass.cpp</span>
           <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Shaders/DLRRGuidePack.usf</span>

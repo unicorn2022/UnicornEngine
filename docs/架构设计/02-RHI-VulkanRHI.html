@@ -56,7 +56,8 @@
       <ul>
         <li><b>禁止录制期直接 <code>memcpy</code> 在用缓冲</b>：帧循环内的动态 <code>UpdateBuffer</code> 均通过按 <code>GMaxFramesInFlight</code> 隔离的 Linear Staging Ring Buffer + <code>vkCmdCopyBuffer</code>（或 ≤64KB 且 4B 对齐的 <code>vkCmdUpdateBuffer</code>）并附带精确 <code>TRANSFER_BIT</code> 屏障按 GPU 时间线生效。</li>
         <li><b>真 <code>vmaCreateAliasingImage2</code> 物理显存别名</b>：RDG 瞬态显存池基于 Pass 生命周期区间分配重叠物理内存块（<code>--rdg-aliasing on|off</code>），在 <code>VulkanResources.cpp</code> 中真实创建别名图像并由 RDG 插入精确的别名布局转换屏障。</li>
-        <li><b>Chunked FIFO 命令流</b>：<code>FRHICommandList</code> 使用分页 Linear Arena 录制紧凑命令包，由 <code>RHIThread</code> 零堆分配顺序回放。</li>
+        <li><b>Chunked FIFO 命令流与线程归属</b>：<code>FRHICommandList</code> 使用分页 Linear Arena 录制紧凑命令包；默认双线程模式下由 <code>RenderThread</code> 内联录制并提交至 Vulkan 队列（降低帧延迟与跨线程同步开销），启用 <code>bEnableRHIThread</code> 时切换为独立 <code>RHIThread</code> 顺序回放，时间轴剖析泳道按 <code>bUseRHIThread</code> 动态归属。</li>
+        <li><b><code>VK_EXT_memory_budget</code> 真实显存分类统计</b>：<code>FVulkanDynamicRHI::GetMemoryStats(FRHIMemoryStats&amp;)</code> 接入进程专用显存占用与预算（无扩展时诚实回退标注 <code>[VMA估算]</code>），并按类型原子追踪 <code>LiveTextureBytes</code> / <code>LiveBufferBytes</code> / <code>LiveAliasedHeapBytes</code> / <code>LiveASBytes</code> 与 VMA 物理块/对象开销，直接喂给编辑器剖析面板与 ESC 菜单「当前资源」页。</li>
       </ul>
     </section>
 
@@ -95,7 +96,7 @@
       </div>
     </section>
 
-    <div class="page-nav"><a href="01-Core.html">← 01 Core 核心基础</a><a href="03-RenderCore.html">03 RenderCore 三线程与 RDG v2 →</a></div>
+    <div class="page-nav"><a href="01-Core.html">← 01 Core 核心基础</a><a href="03-RenderCore.html">03 RenderCore 双/三线程与 RDG v2 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>

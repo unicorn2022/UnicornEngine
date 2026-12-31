@@ -6,7 +6,7 @@
     { group: "底层与核心运行时", items: [
       { href: "01-Core.html", num: "01", title: "Core 核心基础" },
       { href: "02-RHI-VulkanRHI.html", num: "02", title: "RHI & VulkanRHI 1.3" },
-      { href: "03-RenderCore.html", num: "03", title: "RenderCore 三线程与 RDG v2" },
+      { href: "03-RenderCore.html", num: "03", title: "RenderCore 双/三线程与 RDG v2" },
       { href: "04-AssetCore.html", num: "04", title: "AssetCore 资产与 GPUScene" }
     ]},
     { group: "光栅化管线 13 阶段", items: [
@@ -27,7 +27,7 @@
       { href: "18-PathTracing.html", num: "18", title: "纯光追管线 (ReSTIR PT / ReBLUR)" }
     ]},
     { group: "剖析、导出与工程门禁", items: [
-      { href: "17-Export-Profiler-QA.html", num: "17", title: "三线程剖析 · 跨平台导出 · 门禁" }
+      { href: "17-Export-Profiler-QA.html", num: "17", title: "多线程剖析 · 跨平台导出 · 门禁" }
     ]}
   ];
 

@@ -11,7 +11,7 @@
   <main class="main">
     <div class="hero">
       <h1>01 · Core 核心基础模块</h1>
-      <p>为全引擎提供零图形 API 依赖的数学底座、并发任务图、确定性随机数、四泳道时间轴剖析器、跨平台路径分层（含独立打包运行根目录与 <code>Content/Games</code>）与中英双语本地化系统。</p>
+      <p>为全引擎提供零图形 API 依赖的数学底座、并发任务图、确定性随机数、自适应 3/4 泳道时间轴剖析器、跨平台路径分层（含独立打包运行根目录与 <code>Content/Games</code>）与中英双语本地化系统。</p>
       <div class="badges"><span class="badge blue">左手 Z-Up · 1u = 1cm</span><span class="badge">Reversed-Z</span><span class="badge">FTaskGraph</span><span class="badge warn">QPC / CLOCK_MONOTONIC_RAW</span></div>
     </div>
 
@@ -19,7 +19,7 @@
       <span class="toc-label">本章目录</span>
       <a href="#math">1. 坐标系、Reversed-Z 与抖动</a>
       <a href="#taskgraph">2. FTaskGraph 并发任务图</a>
-      <a href="#rng-profiler">3. 确定性 RNG 与四泳道剖析器</a>
+      <a href="#rng-profiler">3. 确定性 RNG 与时间轴剖析器</a>
       <a href="#paths-loc">4. 路径分层与本地化</a>
       <a href="#files">5. 对应源码文件</a>
     </nav>
@@ -53,7 +53,7 @@ unjittered_vp = base_proj * view                     // 专供 Motion Vector 与
       <h2>3. <code>FDeterministicRng</code> 与 <code>FThreadTimelineProfiler</code></h2>
       <ul>
         <li><b><code>FDeterministicRng</code></b>：从上层玩法下沉至 Core 的零依赖确定性随机数生成器，供跨端状态机、回放校验与测试用例稳定复现。</li>
-        <li><b><code>FThreadTimelineProfiler</code></b>：维护 256 帧环形缓冲、每帧 64 个 Span 与 12 类 <code>ESpanCategory</code>，记录 <code>GameThread</code>、<code>RenderThread</code>、<code>RHIThread</code> 与 <code>GPUQueue</code> 四条泳道。Windows 使用 QPC，Linux 使用 <code>CLOCK_MONOTONIC_RAW</code>；GPU 泳道严格区分“已校准硬件时间戳”与“上一已完成帧相对耗时分布”，绝不伪造实时耗时。</li>
+        <li><b><code>FThreadTimelineProfiler</code></b>：维护 256 帧环形缓冲、每帧 64 个 Span 与 12 类 <code>ESpanCategory</code>，按运行模式自适应显示 3/4 泳道（默认双线程：<code>GameThread</code>、<code>RenderThread</code>、<code>GPUQueue</code>；启用独立 RHIThread 时显示第 4 条 <code>RHIThread</code> 泳道）。Windows 使用 QPC，Linux 使用 <code>CLOCK_MONOTONIC_RAW</code>；GPU 泳道严格区分“已校准硬件时间戳”与“上一已完成帧相对耗时分布”，绝不伪造实时耗时。</li>
       </ul>
     </section>
 

@@ -25,13 +25,13 @@
 
     <section class="card prose" id="restir">
       <h2>1. <code>ReSTIRGIPass</code>（默认路线）</h2>
-      <p>在半分辨率执行流式蓄水池时空重采样（64B/像素 <code>FReSTIRReservoirGPU</code>）。关键物理纠偏：<b>① 前置 <code>HistM</code> 限幅再累加权重</b>；<b>② 恢复真实时域遮挡校验</b>；<b>③ 移除雅可比 <code>abs()</code> 防止薄墙背面穿透漏光</b>；<b>④ 对称化正反向 Pairwise MIS 有效域</b>；<b>⑤ 支持 <code>RayQueryAlphaMask.ush</code> Alpha-Masked 裁切</b>。</p>
+      <p>支持<b>自适应 1/2~1/4 追踪分辨率（<code>EReSTIRGIResMode</code>）</b>执行流式蓄水池时空重采样（64B/像素 <code>FReSTIRReservoirGPU</code>）。<code>Auto</code>（默认）按视口宽度自适应：<code>≤1080P → 1/2 边长 (1/4 px)</code>、<code>2K → 1/3 边长 (1/9 px)</code>、<code>4K → 1/4 边长 (1/16 px)</code>；统一 DLRR 模式下 <code>≤1080P → 1:1</code>、<code>≥2K → 1/2</code>。也可在检视器手动切换 <code>Half / Third / Quarter / Full</code>。关键物理纠偏：<b>① 前置 <code>HistM</code> 限幅再累加权重</b>；<b>② 恢复真实时域遮挡校验</b>；<b>③ 移除雅可比 <code>abs()</code> 防止薄墙背面穿透漏光</b>；<b>④ 对称化正反向 Pairwise MIS 有效域</b>；<b>⑤ 支持 <code>RayQueryAlphaMask.ush</code> Alpha-Masked 裁切</b>。</p>
 
       <div class="pass-card rayquery">
         <div class="pass-header"><h3>ReSTIRGI_InitialSample</h3><span class="pass-badge rayquery">Compute · RayQuery / 屏幕回退</span></div>
         <div class="pass-io">
           <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>HiZPyramid</code>、<code>PrevCompositeHDR</code>、<code>ShadowAtlas</code></li><li><code>BindlessTLAS</code>、<code>EmissiveTriangleBuffer</code>（CDF）</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>初始蓄水池 <code>InitReservoir</code>、半分辨率深度法线引导 <code>CurrDN</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>初始蓄水池 <code>InitReservoir</code>、追踪分辨率深度法线引导 <code>CurrDN</code></li></ul></div>
         </div>
         <p>结合 <code>EmissiveTriangleBuffer</code> 功率加权 16 步二分查找显式 NEE+MIS 与 BRDF 方向光追（或无硬光追屏幕步进），统一目标密度并初始化蓄水池。</p>
         <div class="file-list">
@@ -63,7 +63,7 @@
           <div class="pass-io-box"><strong>Reads</strong><ul><li>当前蓄水池、<code>CurrDN</code>、<code>BindlessTLAS</code></li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li>2 轮空域复用后的最终蓄水池</li></ul></div>
         </div>
-        <p>对称化空间邻域深度/法线判据，执行严格对称的正反向 Pairwise MIS 与可见性验证，抑制闪烁并提升小面积灯源收敛速度。</p>
+        <p>对称化空间邻域深度/法线判据，执行严格对称的正反向 Pairwise MIS 与可见性验证。<code>SpatialReuse_0</code> 采用自适应搜索半径 <code>clamp(20 / Div, 5, 12)</code>（保持全分辨率约 20px 等效感受野）；<code>SpatialReuse_1</code> 仅在统一 NGX DLRR 且 <code>Div == 1</code>（1:1 全分辨率）时启用，复用 <code>InitResH</code> 作为乒乓缓冲而不污染纯时域历史 <code>CurrResH</code>。</p>
         <div class="file-list">
           <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGISpatial.usf</span>
         </div>
@@ -73,7 +73,7 @@
         <div class="pass-header"><h3>ReSTIRGI_Resolve（及可选 ReSTIRGI_Atrous_0..2）</h3><span class="pass-badge compute">Compute</span></div>
         <div class="pass-io">
           <div class="pass-io-box"><strong>Reads</strong><ul><li>最终蓄水池、<code>CurrDN</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>RawGI</code>（半分辨率 RGBA16F，交由独立 <code>GIDenoiser</code> 阶段处理）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>RawGI</code>（追踪分辨率 RGBA16F，交由独立 <code>GIDenoiser</code> 阶段处理）</li></ul></div>
         </div>
         <p>独立 <code>GIDenoiser</code> 激活时（默认），跳过内部二次 À-Trous 与固定 EMA 混合，直接输出无二次拖尾的 <code>RawGI</code>。</p>
         <div class="file-list">
