@@ -11,219 +11,152 @@
   <main class="main">
     <div class="hero">
       <h1>08 · GlobalIllumination 全局光照阶段</h1>
-      <p>实时求解漫反射间接弹射（Diffuse Bounce）是现代渲染管线的皇冠难题。<code>Default.ugraph</code> <b>默认启用 <code>ReSTIRGIPass</code></b>（硬件 <code>VK_KHR_ray_query</code> + <b>自发光三角形功率加权 NEE+MIS</b> + Pairwise MIS + 多反弹反馈），并可热切换 <b><code>DDGIPass</code>（<code>DDGICommon.ush</code> 统一 <code>1/π</code> 能量单位）</b>、<code>SSGIPass</code> 与 <code>HybridGIPass</code>。</p>
-      <div class="badges"><span class="badge blue">ReSTIR GI (默认)</span><span class="badge">Emissive NEE + MIS</span><span class="badge">RayQuery DDGI (M14)</span><span class="badge warn">32×16×32 Voxel 回退</span></div>
+      <p>默认启用 <b><code>ReSTIRGIPass</code></b>（硬件 <code>VK_KHR_ray_query</code> + 自发光三角形 CDF NEE+MIS + 对称 Pairwise MIS，M36~M39 移除雅可比 <code>abs()</code> 背面穿透与时域遮挡短路），并支持热切换 <code>DDGIPass</code>、<code>SSGIPass</code> 与 <code>HybridGIPass</code>。</p>
+      <div class="badges"><span class="badge blue">ReSTIR GI (默认)</span><span class="badge">DDGI RayQuery/体素回退</span><span class="badge">SSGI / Hybrid</span><span class="badge">Alpha-Mask 光追裁切</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#compare">1. 4 条 GI 路线权衡矩阵</a>
-      <a href="#ssgi">2. SSGI 余弦加权屏幕步进</a>
-      <a href="#ddgi">3. DDGI 硬件光追与 Chebyshev 防漏光</a>
-      <a href="#restir">4. ReSTIR GI：RIS / 蓄水池 / Jacobian</a>
-      <a href="#code">5. 源码剖析与内存布局</a>
-      <a href="#tree">6. 目录结构</a>
+      <a href="#restir">1. ReSTIRGIPass（默认）逐 Pass 详解</a>
+      <a href="#ddgi">2. DDGIPass 逐 Pass 详解</a>
+      <a href="#ssgi">3. SSGIPass 与 HybridGIPass</a>
+      <a href="#files">4. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="compare">
-      <h2>1. 间接光积分难题与 4 条路线交互演示</h2>
-      <p>直接光只计算从光源直达表面的 1 次路径，而真实室内暗部绝大多数亮度来自<b>光线打在墙面/地板后再次漫反射弹射过来的间接光（Indirect Diffuse）</b>。它在数学上需要对整个上半球方向做蒙特卡洛积分 <span class="math-inline"><span class="math-op">∫</span><sub>Ω</sub> <var>L</var><sub>i</sub>(ω) <span class="math-frac"><span class="num">cos θ</span><span class="den">π</span></span> dω</span>，单帧只打 1~4 条射线会产生剧烈噪点。下面 4 种算法用不同策略攻克这一难题：</p>
+    <section class="card prose" id="restir">
+      <h2>1. <code>ReSTIRGIPass</code>（默认路线）</h2>
+      <p>在半分辨率执行流式蓄水池时空重采样（64B/像素 <code>FReSTIRReservoirGPU</code>）。关键物理纠偏：<b>① 前置 <code>HistM</code> 限幅再累加权重</b>；<b>② 恢复真实时域遮挡校验</b>；<b>③ 移除雅可比 <code>abs()</code> 防止薄墙背面穿透漏光</b>；<b>④ 对称化正反向 Pairwise MIS 有效域</b>；<b>⑤ 支持 <code>RayQueryAlphaMask.ush</code> Alpha-Masked 裁切</b>。</p>
 
-      <div class="demo-box">
-        <canvas id="giCanvas" width="840" height="280"></canvas>
-        <div class="controls">
-          <button type="button" class="gi-btn active" data-gi="ddgi">DDGI (RayQuery + Voxel)</button>
-          <button type="button" class="gi-btn" data-gi="restir">ReSTIR GI (时空重采样)</button>
-          <button type="button" class="gi-btn" data-gi="ssgi">SSGI (屏幕空间步进)</button>
-          <button type="button" class="gi-btn" data-gi="hybrid">Hybrid (SSGI+DDGI)</button>
-          <span class="stat-pill" id="giStat"></span>
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>ReSTIRGI_InitialSample</h3><span class="pass-badge rayquery">Compute · RayQuery / 屏幕回退</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>HiZPyramid</code>、<code>PrevCompositeHDR</code>、<code>ShadowAtlas</code></li><li><code>BindlessTLAS</code>、<code>EmissiveTriangleBuffer</code>（CDF）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>初始蓄水池 <code>InitReservoir</code>、半分辨率深度法线引导 <code>CurrDN</code></li></ul></div>
+        </div>
+        <p>结合 <code>EmissiveTriangleBuffer</code> 功率加权 16 步二分查找显式 NEE+MIS 与 BRDF 方向光追（或无硬光追屏幕步进），统一目标密度并初始化蓄水池。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Cpp/Private/ReSTIRGIPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIInitial.usf</span>
         </div>
       </div>
 
-      <table>
-        <thead><tr><th>路线</th><th>可见性范围</th><th>核心优势</th><th>主要局限</th></tr></thead>
-        <tbody>
-          <tr><td><code>SSGI</code></td><td>仅屏幕内</td><td>近景接触反弹极锐利，不需光追硬件</td><td>屏幕外/背面墙体信息丢失，原始噪点高</td></tr>
-          <tr><td><code>DDGI</code> (M12/M14)</td><td><b>全场景 3D</b></td><td>无噪点、时间极稳、<code>DDGICommon.ush</code> 统一 <code>1/π</code> 多弹射采样</td><td>探针网格离散化，极细小接触阴影不如 SSGI</td></tr>
-          <tr><td><code>ReSTIR GI</code>（默认）</td><td><b>硬件光追</b> / 屏幕</td><td>自发光三角形 CDF 功率加权 NEE+MIS、Pairwise MIS、多反弹（<code>GIMaxBounces 1..8</code>）</td><td>依赖历史反馈与半分辨率双边上采样边缘控制</td></tr>
-          <tr><td><code>Hybrid</code></td><td>近屏 + 全场景</td><td>近场取 SSGI 高频细节，远场/屏幕外由 DDGI 兜底</td><td>显存与计算量为两者之和</td></tr>
-        </tbody>
-      </table>
-    </section>
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>ReSTIRGI_TemporalReuse</h3><span class="pass-badge rayquery">Compute · RayQuery</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>InitReservoir</code>、上一帧历史蓄水池、<code>MotionVector</code>、<code>PrevDN</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>时域融合蓄水池</li></ul></div>
+        </div>
+        <p>重投影历史样本后校验遮挡可见性（移除历史 <code>if(false)</code> 短路），在累加 <code>HistWeight</code> 之前前置限幅 <code>HistM</code>。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">if surface_valid and ray_visible(curr_pos, prev_sample_pos):
+    hist_m = min(prev_res.M, MAX_TEMPORAL_M)   // 前置限幅
+    jacobian = eval_signed_jacobian(curr, prev) // 无 abs() 防止背面穿透
+    combine_reservoir(curr_res, prev_res, hist_m, jacobian)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGITemporal.usf</span>
+        </div>
+      </div>
 
-    <section class="card prose" id="ssgi">
-      <h2>2. SSGI：余弦加权半球重要性采样</h2>
-      <p>如果我们在上半球均匀随机发射射线（概率密度 <span class="math-inline"><var>p</var>(ω) = <span class="math-frac"><span class="num">1</span><span class="den">2π</span></span></span>），靠近地平线（<span class="math-inline">cos θ ≈ 0</span>）的射线贡献几乎为零，大量样本被白白浪费。改用<b>余弦加权半球采样（Cosine-Weighted Hemisphere Sampling）</b>后：</p>
-      <div class="math-block">
-        <div class="math-title">重要性采样如何直接消去 cos θ 因子</div>
-        p(ω) = cos θ / π   ⇒   E[ L_i(ω) · (cos θ / π) / p(ω) ]  =  E[ L_i(ω) ]
-        <div class="math-note">
-          分子分母的 <code>cos θ / π</code> 完美抵消！每条射线只需返回命中点的辐射度 <code>L_i</code>，极大降低方差。命中判定沿射线在屏幕深度缓冲上步进，只有当射线穿过表面且穿透深度小于 <code>Thickness</code> 时才采信命中并读取上一帧 <code>CompositeHDR</code> 辐射度。
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>ReSTIRGI_SpatialReuse_0 &amp; ReSTIRGI_SpatialReuse_1</h3><span class="pass-badge rayquery">Compute · Pairwise MIS</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>当前蓄水池、<code>CurrDN</code>、<code>BindlessTLAS</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>2 轮空域复用后的最终蓄水池</li></ul></div>
+        </div>
+        <p>对称化空间邻域深度/法线判据，执行严格对称的正反向 Pairwise MIS 与可见性验证，抑制闪烁并提升小面积灯源收敛速度。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGISpatial.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>ReSTIRGI_Resolve（及可选 ReSTIRGI_Atrous_0..2）</h3><span class="pass-badge compute">Compute</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>最终蓄水池、<code>CurrDN</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>RawGI</code>（半分辨率 RGBA16F，交由独立 <code>GIDenoiser</code> 阶段处理）</li></ul></div>
+        </div>
+        <p>独立 <code>GIDenoiser</code> 激活时（默认），跳过内部二次 À-Trous 与固定 EMA 混合，直接输出无二次拖尾的 <code>RawGI</code>。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIDenoise.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIAtrous.usf</span>
         </div>
       </div>
     </section>
 
     <section class="card prose" id="ddgi">
-      <h2>3. M12 DDGI：硬件 <code>VK_KHR_ray_query</code>、八面体边框与 Chebyshev 防漏光</h2>
-      <p><b>DDGI（Dynamic Diffuse Global Illumination）</b>在场景包围盒内布置 <b><code>16×8×16 = 2,048</code> 个漫反射探针</b>。每帧每个探针沿黄金角 <b>Spherical Fibonacci</b> 球面斐波那契均匀方向发射 64 条射线（并叠加每帧随机 3D 旋转矩阵，让 64 条射线在多帧内覆盖整颗球面）：</p>
-      <ul>
-        <li><b>Path A（硬件光追 <code>VK_KHR_ray_query</code>）</b>：调用 <code>RayQuery&lt;RAY_FLAG_FORCE_OPAQUE&gt;::TraceRayInline(BindlessTLAS, ...)</code> 直接求交真实三角网格。命中后读取 <code>FRTInstanceInfo</code> 与 <code>RTIndexBuffer</code> 做重心插值，拿到真实法线与 UV，再采样 <code>BindlessTextures</code> 的真实 Albedo/Emissive，并调用 <code>ShadeSurfaceHit</code>（含 CSM 阴影 + 动态点光 + 上一帧探针多弹射反馈）。</li>
-        <li><b>Path B（无光追回退 <code>32×16×32</code> 表面体素缓存）</b>：沿射线步进 <code>FGPUScene</code> 上传期生成的体素缓冲，同样获得真实材质颜色而非写死常量。</li>
-      </ul>
+      <h2>2. <code>DDGIPass</code>（动态漫反射探针体积）</h2>
+      <p>布置 <code>16×8×16 = 2,048</code> 个探针：硬件光追路径调用 <code>VK_KHR_ray_query</code>（含 Alpha-Masked 裁切），无硬光追自动回退至 <code>32×16×32</code> 表面体素缓存。使用 <code>DDGICommon.ush</code> 统一八面体 UV（<code>1.0 + Oct * Interior</code>）与 <code>1/π</code> 能量单位，并根除探针孔洞与下沉黑区。</p>
 
-      <h3>八面体图集（Octahedral Mapping）与 1px 镜像边框</h3>
-      <p>每个探针把球面辐照度压缩进 <code>8×8</code> 纹素图块（四周各加 1px 边界组成 <code>10×10</code> Tile，全图集 <code>640×320</code>）；同时把命中距离均值与平方均值压缩进 <code>16×16</code>（带 1px 边界为 <code>18×18</code> Tile，全图集 <code>1152×576</code>）。因为硬件双线性采样在 Tile 边缘会读到边界像素，<code>DDGIUpdateIrradiance/Visibility</code> 在更新完内部后<b>按八面体展开拓扑做反对称镜像拷贝填充 1px 边框</b>，否则球面赤道接缝处会出现明显黑线。</p>
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>DDGI_RayTrace</h3><span class="pass-badge rayquery">Compute · RayQuery / Voxel</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>BindlessTLAS</code> / 体素缓存、<code>ShadowAtlas</code>、上一帧探针图集</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>探针射线辐射度与命中距离缓冲</li></ul></div>
+        </div>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Cpp/Private/DDGIPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIRayTrace.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGICommon.ush</span>
+        </div>
+      </div>
 
-      <p><b>M14 <code>DDGICommon.ush</code> 统一采样封装</b>：抽取共享的 <code>SampleDDGIIrradianceVolume(...)</code> 供 <code>DDGIEvaluate.usf</code>（屏幕收集）与 <code>DDGIRayTrace.usf</code>（多反弹命中点二次收集）共同调用，修复多反弹采样错位并统一 <code>1/π</code> 物理能量单位。</p>
-      <h3>切比雪夫方差不等式（Chebyshev Inequality）防穿墙漏光</h3>
-      <p>当一个室内暗处像素做三线性插值读取周围 8 个探针时，其中某个探针可能位于<b>墙壁的另一侧（阳光明媚的室外）</b>！如果直接插值，室外阳光就会“穿墙漏进来”。DDGI 利用切比雪夫单侧不等式给出软可见性权重：</p>
-      <div class="math-block">
-        <div class="math-title">Chebyshev Variance Visibility Weight</div>
-        探针沿方向 ω 记录命中距离一阶矩 μ = E[r] 与二阶矩 M₂ = E[r²]<br>
-        方差 σ² = max(M₂ - μ², 0)<br><br>
-        若着色点到探针距离 d ≤ μ  ⇒  探针直接可见，Weight = 1.0<br>
-        若 d &gt; μ（着色点在障碍物后方）⇒  P(r ≥ d) ≤ σ² / (σ² + (d - μ)²)
-        <div class="math-note">
-          再乘以平滑背面权重 <code>((dot(N, DirToProbe) + 1) · 0.5)²</code> 并做阈值压暗，位于墙外的探针权重会瞬间跌至接近 0，彻底杜绝漏光且过渡丝滑无锯齿。
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>DDGI_UpdateIrradiance &amp; DDGI_UpdateVisibility</h3><span class="pass-badge compute">Compute · groupshared</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>探针射线结果与上一帧八面体图集</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>Irradiance（8×8+1px 边框）与 Visibility 矩（16×16+1px 边框）图集</li></ul></div>
+        </div>
+        <p>利用 <code>groupshared</code> 避免边框线程冗余卷积，并按八面体拓扑镜像填充 1px 接缝边框。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIUpdateIrradiance.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIUpdateVisibility.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>DDGI_Evaluate</h3><span class="pass-badge compute">Compute</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>SceneDepth</code>、Irradiance &amp; Visibility 图集</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>DDGIIrradiance</code>（全分辨率漫反射间接辐照度）</li></ul></div>
+        </div>
+        <p>基于 Chebyshev 切比雪夫单侧方差权重与法线权重三线性采样周围 8 个探针，防止穿墙漏光。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIEvaluate.usf</span>
         </div>
       </div>
     </section>
 
-    <section class="card prose" id="restir">
-      <h2>4. ReSTIR GI（默认路线）：RayQuery + 自发光三角形 NEE+MIS + Pairwise MIS</h2>
-      <p>当场景里存在小面积极亮灯管（如康奈尔盒顶灯）或大尺度多自发光灯源（如 Bistro 街灯）时，纯余弦采样极难命中光源且方差巨大。<code>ReSTIRGIPass</code> 通过 5 个协同子 Pass 解决这一问题：</p>
-
-      <ol class="algo-steps">
-        <li><b>双路径初始采样（<code>ReSTIRGIInitial.usf</code>）</b>：在支持硬件光追的设备上通过 <code>USE_RAY_QUERY=1</code> 追踪 <code>BindlessTLAS</code> 获取真实三角网格与材质，否则回退屏幕空间步进。</li>
-        <li><b>自发光三角形功率加权 NEE + MIS</b>：基于 <code>FGPUScene</code> 构建的 64B <code>FGPUEmissiveTriangle</code> 数组与单调归一化 <code>CumulativeCDF</code>，在 <code>SampleEmissiveTriangle</code> 中执行 16 步二分查找，直接对高功率自发光面采样并打阴影射线验证可见性，再与 BRDF 采样做 MIS 权重平衡。</li>
-        <li><b>流式蓄水池（64B <code>FReSTIRReservoirGPU</code>）与时空复用</b>：<code>ReSTIRGITemporal</code> 合并上一帧历史样本；<code>ReSTIRGISpatial</code>（2 轮）执行 <b>Pairwise MIS</b> 与几何 Jacobian 修正，并支持多反弹屏幕空间反馈（<code>GIMaxBounces ∈ [1, 8]</code>，默认 4）。</li>
-        <li><b>半分辨率边缘防锯齿/防渗色</b>：<code>ReSTIRGIDenoise / Atrous</code> 配合深度/法线引导双边上采样，消除半分辨率 GI 在细轮廓边缘的锯齿与渗色。</li>
-      </ol>
+    <section class="card prose" id="ssgi">
+      <h2>3. <code>SSGIPass</code> 与 <code>HybridGIPass</code></h2>
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>SSGI_RayMarch（及可选 SSGI_TemporalFilter / SSGI_SpatialDenoise_0..2）</h3><span class="pass-badge compute">Compute · Half-Res</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>HiZPyramid</code>、<code>DirectHDR</code> / <code>PrevCompositeHDR</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>RawGI</code>（半分辨率余弦加权半球步进结果）</li></ul></div>
+        </div>
+        <p><b><code>HybridGIPass</code></b> 组合调度 <code>SSGIPass</code>（提供近场接触反弹细节）与 <code>DDGIPass</code>（为屏幕外/远场兜底防漏光）。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/SSGI/Cpp/Private/SSGIPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/SSGI/Shaders/SSGIRayMarch.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/Hybrid/Cpp/Private/HybridGIPass.cpp</span>
+        </div>
+      </div>
     </section>
 
-    <section class="card prose" id="code">
-      <h2>5. 源码剖析：零裸偏移类型化加载与自发光 CDF 二分采样</h2>
-      <div class="code-caption">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIRayTrace.usf &amp; ReSTIRGIInitial.usf</div>
-      <pre class="code">// 1. DDGI 硬件光追（严格使用 sizeof() 与 SharedGpuTypes.h 类型化加载）
-FDDGIVolumeUniformGPU Vol = VolBuf.Load&lt;FDDGIVolumeUniformGPU&gt;(0u);
-#ifdef UNICORN_ENABLE_RAY_QUERY
-RayQuery&lt;RAY_FLAG_FORCE_OPAQUE&gt; Q;
-Q.TraceRayInline(BindlessTLAS, RAY_FLAG_FORCE_OPAQUE, 0xFFu, Desc);
-while (Q.Proceed()) {}
-if (Q.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
-    FRTInstanceInfo Info = InfoBuf.Load&lt;FRTInstanceInfo&gt;(InstIdx * sizeof(FRTInstanceInfo));
-    FGPUMaterialData Mat = MatBuf.Load&lt;FGPUMaterialData&gt;(MatIdx * sizeof(FGPUMaterialData));
-    // 重心插值法线/UV → 采样 BindlessTextures → ShadeSurfaceHit(CSM + PointLights + DDGICommon 多弹射)
-}
-#endif
-
-// 2. ReSTIR GI 自发光三角形功率加权二分采样（16 步查找，最高支持 65,536 个自发光三角形）
-for (uint iter = 0u; iter &lt; 16u &amp;&amp; Lo &lt; Hi; ++iter) {
-    uint Mid = (Lo + Hi) &gt;&gt; 1u;
-    FGPUEmissiveTriangle MidTri = EmBuf.Load&lt;FGPUEmissiveTriangle&gt;(Mid * sizeof(FGPUEmissiveTriangle));
-    if (U &lt;= MidTri.CumulativeCDF) Hi = Mid;
-    else Lo = Mid + 1u;
-}
-FGPUEmissiveTriangle Tri = EmBuf.Load&lt;FGPUEmissiveTriangle&gt;(Lo * sizeof(FGPUEmissiveTriangle));
-OutAreaPdf = Tri.Power / max(Tri.TotalPower * Tri.Area, 1e-20);</pre>
-      <p><b>ReSTIR GI 蓄水池布局（严格 64 字节/像素）</b>：</p>
-      <table>
-        <thead><tr><th>字节偏移</th><th>字段</th><th>用途</th></tr></thead>
-        <tbody>
-          <tr><td><code>0..11</code></td><td><code>float3 SamplePos</code></td><td>命中点世界坐标（cm）</td></tr>
-          <tr><td><code>12..15</code></td><td><code>float WeightSum</code></td><td>RIS 累计权重 <code>w_sum</code></td></tr>
-          <tr><td><code>16..27</code></td><td><code>float3 SampleNormal</code></td><td>命中点法线（用于计算几何 Jacobian）</td></tr>
-          <tr><td><code>28..31</code></td><td><code>uint M</code></td><td>累计有效候选数（时域上限 20，空域上限 48）</td></tr>
-          <tr><td><code>32..43</code></td><td><code>float3 SampleRadiance</code></td><td>来自上一帧 <code>CompositeHDR</code> 的出射辐射度</td></tr>
-          <tr><td><code>44..47</code></td><td><code>float W</code></td><td>无偏贡献权重 <code>w_sum / (M · p_hat)</code></td></tr>
-          <tr><td><code>48..63</code></td><td><code>float3 VisiblePos + uint Valid</code></td><td>原始着色点坐标与有效标志位</td></tr>
-        </tbody>
-      </table>
-    </section>
-
-    <section class="card" id="tree">
-      <h2>6. 代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/Features/GlobalIllumination/
-├── SSGI/       # SSGIPass + SSGIRayMarch.usf (半分辨率余弦半球步进)
-├── DDGI/       # DDGIPass + DDGICommon.ush / DDGIRayTrace (双变体 RayQuery=1/0) / Update / Evaluate
-├── Hybrid/     # HybridGIPass (近场 SSGI + 远场 DDGI 组合调度)
-└── ReSTIRGI/   # ReSTIRGIPass + Initial / Temporal / Spatial(×2) / Resolve / Atrous</pre>
+    <section class="card" id="files">
+      <h2>4. 对应源码文件</h2>
+      <div class="file-list">
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Cpp/Private/ReSTIRGIPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Cpp/Private/DDGIPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/SSGI/Cpp/Private/SSGIPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/Hybrid/Cpp/Private/HybridGIPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/RayQueryAlphaMask.ush</span>
+      </div>
     </section>
 
     <div class="page-nav"><a href="07-DeferredLighting.html">← 07 DeferredLighting</a><a href="09-GIDenoiser.html">09 GIDenoiser →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("giCanvas", 840, 280);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  let mode = "ddgi";
-  const info = {
-    ddgi: "M12 DDGI: 2,048 个探针用 VK_KHR_ray_query 命中真实红/绿墙与自发光顶灯（无硬光追自动退回 32×16×32 体素缓存）",
-    restir: "ReSTIR GI: 4 候选 RIS + 时域/2轮空域复用 → 样本自动聚焦顶部强光源与红绿墙面，显著降低方差",
-    ssgi: "SSGI: 每像素余弦半球屏幕空间步进，命中顶灯概率低，原始噪点较大（需 GIDenoiser 降噪）",
-    hybrid: "Hybrid: 近场使用 SSGI 屏幕反弹细节，远场/屏幕外用 RayQuery DDGI 兜底防止漏光"
-  };
-  function drawBox() {
-    const bx = 220, by = 24, bw = 400, bh = 232;
-    ctx.fillStyle = "#141a24"; ctx.fillRect(bx, by, bw, bh);
-    ctx.fillStyle = "#a32828"; ctx.fillRect(bx, by, 14, bh);
-    ctx.fillStyle = "#228b3b"; ctx.fillRect(bx + bw - 14, by, 14, bh);
-    ctx.fillStyle = "#cbd5e1"; ctx.fillRect(bx + 14, by, bw - 28, 10);
-    ctx.fillRect(bx + 14, by + bh - 10, bw - 28, 10);
-    ctx.fillStyle = "#fff2a6"; ctx.fillRect(bx + bw/2 - 44, by + 2, 88, 10);
-    ctx.fillStyle = "#94a3b8"; ctx.fillRect(bx + 110, by + 100, 62, 146);
-    ctx.fillStyle = "#cbd5e1"; ctx.fillRect(bx + 225, by + 168, 68, 78);
-    return { bx, by, bw, bh, ox: bx + 200, oy: by + 244 };
-  }
-  function draw() {
-    ctx.clearRect(0, 0, w, h);
-    const { bx, by, bw, bh, ox, oy } = drawBox();
-    if (mode === "ddgi" || mode === "hybrid") {
-      for (let gy = 0; gy < 4; gy++) for (let gx = 0; gx < 6; gx++) {
-        const px = bx + 48 + gx * 60, py = by + 40 + gy * 52;
-        if (mode === "ddgi" && gx === 0 && gy === 2) {
-          ctx.strokeStyle = "#f87171"; ctx.lineWidth = 1.6;
-          ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(bx + 14, py + 10); ctx.stroke();
-        }
-        if (mode === "ddgi" && gx === 5 && gy === 2) {
-          ctx.strokeStyle = "#4ade80"; ctx.lineWidth = 1.6;
-          ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(bx + bw - 14, py + 6); ctx.stroke();
-        }
-        ctx.fillStyle = "#3dd5b0"; ctx.beginPath(); ctx.arc(px, py, 5, 0, Math.PI * 2); ctx.fill();
-        ctx.strokeStyle = "rgba(61,213,176,0.28)"; ctx.beginPath(); ctx.arc(px, py, 14, 0, Math.PI * 2); ctx.stroke();
-      }
-    }
-    if (mode === "ssgi" || mode === "hybrid") {
-      const rays = [[-130,-95],[-60,-155],[30,-170],[120,-105]];
-      rays.forEach(([dx,dy]) => {
-        ctx.strokeStyle = "#4fa8ff"; ctx.lineWidth = 1.8; ctx.setLineDash([4,3]);
-        ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(ox+dx, oy+dy); ctx.stroke(); ctx.setLineDash([]);
-      });
-    }
-    if (mode === "restir") {
-      const targets = [[bx+bw/2-20, by+12, "#fff2a6", 3],[bx+bw/2+15, by+12, "#fff2a6", 3],[bx+14, by+120, "#f87171", 2],[bx+bw-14, by+140, "#4ade80", 2]];
-      targets.forEach(([tx,ty,c,lw]) => {
-        ctx.strokeStyle = c; ctx.lineWidth = lw;
-        ctx.beginPath(); ctx.moveTo(ox, oy); ctx.lineTo(tx, ty); ctx.stroke();
-        ctx.fillStyle = c; ctx.beginPath(); ctx.arc(tx, ty, 5, 0, Math.PI * 2); ctx.fill();
-      });
-      ctx.strokeStyle = "#a78bfa"; ctx.lineWidth = 1.6;
-      ctx.beginPath(); ctx.arc(ox, oy - 6, 26, 0, Math.PI * 2); ctx.stroke();
-    }
-    ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(ox, oy - 2, 5, 0, Math.PI * 2); ctx.fill();
-    document.getElementById("giStat").textContent = info[mode];
-  }
-  document.querySelectorAll(".gi-btn").forEach(btn => {
-    btn.onclick = () => {
-      document.querySelectorAll(".gi-btn").forEach(b => b.classList.remove("active"));
-      btn.classList.add("active"); mode = btn.dataset.gi; draw();
-    };
-  });
-  draw();
-})();
-</script>
 </body>
 </html>

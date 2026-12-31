@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>02 RHI &amp; VulkanRHI · UnicornEngine</title>
+  <title>02 RHI 与 VulkanRHI 1.3 后端 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,273 +10,94 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>02 · RHI 与 VulkanRHI 1.3 后端</h1>
-      <p>抽象后端无关的 <code>FDynamicRHI</code> 与 <b>Linear Arena 零堆分配命令流</b>（<code>FRHICommandList</code>）。Vulkan 1.3 后端采用 <b>Dynamic Rendering</b>、<b>Synchronization2</b>、<b>Timeline Semaphores</b>、<b>Bindless Set 0（含 BindlessTLAS）</b>、<b>真 VMA 物理显存别名</b>、<b>硬件校准时间戳</b>与 <b>BLAS/TLAS</b>；<code>WebGPURHI</code> 当前为 <b>[Stub / 能力声明占位]</b>。</p>
-      <div class="badges"><span class="badge blue">Vulkan 1.3</span><span class="badge">真 VMA 显存别名</span><span class="badge">校准 GPU 时间戳</span><span class="badge purple">RayQuery BLAS/TLAS</span><span class="badge danger">WebGPURHI [Stub]</span></div>
+      <h1>02 · RHI 与 VulkanRHI 1.3 现代化后端</h1>
+      <p>提供后端无关的 <code>FDynamicRHI</code> 与零堆分配 Linear Arena <code>FRHICommandList</code> 抽象；主力 <code>VulkanRHI</code> 全面基于 Vulkan 1.3（Dynamic Rendering、Sync2、Timeline Semaphores、Bindless Set 0/1、SPIR-V 反射紧凑管线布局、Linear Staging Ring、真 VMA 显存别名与 Opaque/Masked 双 BLAS + Refit）。</p>
+      <div class="badges"><span class="badge blue">Vulkan 1.3+ · Sync2</span><span class="badge">Set 0/1 Bindless</span><span class="badge">SPIR-V 反射布局</span><span class="badge warn">WebGPURHI 清屏/拷贝回放</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#dyn-render">1. Dynamic Rendering 与 Sync2</a>
-      <a href="#timeline">2. Timeline Semaphore 与 WSI 隔离</a>
-      <a href="#bindless">3. Bindless Set 0 延迟回收</a>
-      <a href="#arena">4. Linear Arena 命令流</a>
-      <a href="#raytracing">5. 硬件光追 BLAS/TLAS</a>
-      <a href="#aliasing-ts">6. VMA 显存别名、校准时间戳与 WebGPURHI 现状</a>
-      <a href="#tree">7. 目录结构</a>
+      <a href="#sync">1. Dynamic Rendering、Sync2 与帧节流</a>
+      <a href="#bindless">2. Bindless Set 0/1 与紧凑管线布局</a>
+      <a href="#memory">3. Staging Ring 与真 VMA 显存别名</a>
+      <a href="#rt">4. 光追加速结构（双 BLAS + Refit）</a>
+      <a href="#webgpu">5. WebGPURHI 诚实状态说明</a>
+      <a href="#files">6. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="dyn-render">
-      <h2>1. Vulkan 1.3 Dynamic Rendering 与 Synchronization2 屏障模型</h2>
-      <p>在传统 Vulkan 1.0/1.2 中，每次绘制前必须预先创建 <code>VkRenderPass</code> 与 <code>VkFramebuffer</code>。这在静态管线里尚可忍受，但在支持<b>热切换特效图</b>的 RDG 渲染器里会出现组合爆炸：同一张着色器可能一会儿写入 3 张 G-Buffer，一会儿只写 1 张 Debug 视图，Load/Store Op 变化一次就要重造一套 RenderPass 对象。</p>
-
-      <div class="compare-grid">
-        <div class="compare-box bad">
-          <h4>传统 VkRenderPass + VkFramebuffer</h4>
-          <ul>
-            <li>需维护复杂的 RenderPass 缓存键（附件格式、数量、Load/Store、Layout 组合）。</li>
-            <li>子通道（Subpass）依赖写法晦涩，动态增删 Pass 极易导致校验错误。</li>
-          </ul>
-        </div>
-        <div class="compare-box good">
-          <h4>Vulkan 1.3 Dynamic Rendering</h4>
-          <ul>
-            <li><code>vkCmdBeginRendering</code> 直接在录制期声明本 Pass 绑定的 Color/Depth 附件与 Load/Store。</li>
-            <li>Pipeline 只需知道附件格式数组，与 Framebuffer 对象彻底解耦，天然契合 <code>FRDGBuilder</code>。</li>
-          </ul>
-        </div>
-      </div>
-
-      <h3>为什么 GPU 必须插入 Sync2 屏障（Execution vs Memory Dependency）</h3>
-      <p>现代 GPU 是高度异步的乱序流水线：上一个 Pass 的 Fragment Shader 还在向 L2 缓存写 <code>GBufferA</code>，下一个 Pass 的 Compute Shader 可能已经提前启动并读取同一个地址了。Synchronization2（<code>vkCmdPipelineBarrier2</code>）要求显式声明两个正交维度：</p>
+    <section class="card prose" id="sync">
+      <h2>1. Dynamic Rendering、Sync2 与 Timeline Semaphore 帧节流</h2>
       <ul>
-        <li><b>执行依赖（StageMask）</b>：告诉 GPU “在 <code>dstStage</code> 开始之前，<code>srcStage</code> 的命令必须执行完”（控制流水线先后顺序）。</li>
-        <li><b>内存依赖（AccessMask）</b>：告诉 GPU “把 <code>srcAccess</code> 产生的脏缓存刷回主存/L2（Flush），并使 <code>dstAccess</code> 的只读缓存失效（Invalidate）”，同时对纹理执行 <b>Image Layout Transition</b>（例如从压缩写入态 <code>COLOR_ATTACHMENT_OPTIMAL</code> 解压/重排为采样态 <code>SHADER_READ_ONLY_OPTIMAL</code>）。</li>
+        <li><b>零 <code>VkRenderPass</code> / <code>VkFramebuffer</code> 对象</b>：所有图形 Pass 均通过 <code>vkCmdBeginRendering</code> 动态绑定颜色/深度附件，消除多附件排列组合爆炸。</li>
+        <li><b>精确 Synchronization2 屏障（M37-1）</b>：已清零 Swapchain 转换、VMA 显存别名切换与 <code>UpdateBuffer</code> 中的 <code>VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT</code> 全管线停顿，并接入原生 <code>vkCmdFillBuffer</code> 用于清零计数器缓冲。</li>
+        <li><b>三帧节流与校准时间戳</b>：通过 Timeline Semaphore 与 <code>GMaxFramesInFlight = 2</code> 控制 CPU/GPU 流水线深度；帧首尾记录独立全局 <code>FrameBegin / FrameEnd</code> 时间戳计算真实 GPU 帧跨度，并探测 <code>VK_KHR/EXT_calibrated_timestamps</code> 与 CPU QPC 对齐。</li>
       </ul>
-      <p>UnicornEngine 在 RHI 层只暴露极简的语义枚举 <code>ERHIAccess</code>（如 <code>RTV</code>、<code>DSVWrite</code>、<code>SRVGraphics</code>、<code>SRVCompute</code>、<code>UAVCompute</code>、<code>CopyDst</code>），由 <code>VulkanInternal.h</code> 集中翻译成精确的 <code>(VkPipelineStageFlags2, VkAccessFlags2, VkImageLayout)</code> 三元组，杜绝上层特性写错屏障掩码。</p>
-    </section>
-
-    <section class="card prose" id="timeline">
-      <h2>2. Timeline Semaphore 帧节流与 Swapchain 三帧同步</h2>
-      <p>引擎允许 CPU 与 GPU 最多并发 <code>GMaxFramesInFlight = 2</code> 帧。传统 Binary Semaphore 只有 <code>0/1</code> 两种状态，需要给每个 FrameSlot 配一堆 Fence 才能判断资源何时可复用；而 <b>Timeline Semaphore</b> 是一个单调递增的 <code>uint64</code> 计数器：</p>
-      <ol class="algo-steps">
-        <li><b>提交标记</b>：第 <code>F</code> 帧向 <code>vkQueueSubmit2</code> 提交时，附带 <code>signal(TimelineSem, F)</code>。</li>
-        <li><b>背压等待</b>：CPU 准备录制第 <code>F+2</code> 帧前，只需 <code>vkWaitSemaphores(TimelineSem &gt;= F)</code>，即可保证第 <code>F</code> 帧占用的 Linear Arena、瞬态上传缓冲和待回收 Bindless 槽位已全部结束 GPU 读取。</li>
-      </ol>
-
-      <div class="pitfall">
-        <h4>⚠️ 真实工程踩坑：VUID-vkQueueSubmit2-semaphore-03868（Swapchain 3 张图 vs 2 个 FrameSlot）</h4>
-        <p><b>故障现象</b>：开启 Vulkan Validation 后，运行几帧随机报错：<code>RenderFinishedSemaphore is still in use by swapchain present</code>。</p>
-        <p><b>根因推导</b>：本机 Swapchain 实际创建了 <b>3 张图像</b>（Image 0, 1, 2），而 <code>FrameSlot</code> 只有 <b>2 个</b>（Slot 0, 1）。第 1 帧用 Slot 0 提交给 Image 0 并等待 Present；第 2 帧用 Slot 1 给 Image 1；第 3 帧复用 Slot 0 给 Image 2。此时 WSI 演示引擎可能<b>还没消费完 Image 0 对应的信号量</b>，而 CPU 已经把同一个 Slot 0 的 <code>RenderFinishedSemaphore</code> 再次提交出去了！</p>
-        <p><b>根治方案</b>：<code>ImageAvailableSemaphores</code> 依然按 <code>FrameSlot</code> 索引（用于 <code>AcquireNextImage</code>），而 <b><code>RenderFinishedSemaphores</code> 改为按 Swapchain <code>ImageIndex</code> 独立分配</b>——只有在 WSI 把某张 Image 再次交还给我们时，它的 RenderFinished 信号量才保证已彻底空闲。</p>
-      </div>
     </section>
 
     <section class="card prose" id="bindless">
-      <h2>3. 全局常驻 Bindless Set 0 与 GPU Timeline 延迟回收</h2>
-      <p>如果每次 Draw Call 都重新调用 <code>vkCmdBindDescriptorSets</code> 绑定材质贴图，上万个物体会拖垮 CPU；更严重的是，<b>GPU-Driven 管线在 GPU 端才知道某个像素命中了哪个 Meshlet 和材质</b>，根本不可能在 CPU 端预绑贴图。Bindless 利用 <code>VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | UPDATE_AFTER_BIND_BIT</code> 把引擎所有资源放进全局唯一的 Set 0 大数组，Shader 只需拿着整数下标即可直接索引。</p>
-
-      <table>
-        <thead><tr><th>Binding</th><th>Vulkan 类型</th><th>HLSL 声明 (<code>Platform.ush</code>)</th><th>用途与容量</th></tr></thead>
-        <tbody>
-          <tr><td><code>0</code></td><td><code>SAMPLED_IMAGE</code></td><td><code>Texture2D BindlessTextures[]</code></td><td>4,096 槽位：材质 Albedo/MR/Emissive、GBuffer、阴影与 GI 图集</td></tr>
-          <tr><td><code>1</code></td><td><code>SAMPLER</code></td><td><code>SamplerState BindlessSamplers[]</code></td><td>32 槽位：Linear/Nearest、Repeat/ClampToEdge</td></tr>
-          <tr><td><code>2</code></td><td><code>STORAGE_IMAGE</code></td><td><code>RWTexture2D&lt;float4/float2&gt; BindlessStorageImages[]</code></td><td>4,096 槽位：Compute Shader UAV 输出（支持逐 Mip UAV）</td></tr>
-          <tr><td><code>3</code></td><td><code>STORAGE_BUFFER</code></td><td><code>RWByteAddressBuffer / ByteAddressBuffer BindlessBuffers[]</code></td><td>4,096 槽位：GPUScene、光照、DDGI、体素与粒子缓冲</td></tr>
-          <tr><td><code>4</code></td><td><code>ACCELERATION_STRUCTURE_KHR</code></td><td><code>RaytracingAccelerationStructure BindlessTLAS</code></td><td>1 槽位（仅 <code>bRayQuery</code> 设备启用）：硬件光追场景 TLAS</td></tr>
-        </tbody>
-      </table>
-
-      <h3>交互演示：Bindless Set 0 槽位分配与 GPU Timeline 延迟回收</h3>
-      <p>如果 CPU 刚销毁一张纹理就立刻把它的 Bindless 下标 <code>idx</code> 分配给新纹理，上一帧仍在 GPU 上飞行的 Shader 就会采样到错误图像甚至触发 Device Lost。引擎通过<b>延迟回收队列</b>把释放请求与当前 <code>TimelineValue</code> 绑定，只有当 GPU 完成对应帧后槽位才真正回到空闲池：</p>
-      <div class="demo-box">
-        <canvas id="bindlessCanvas" width="840" height="220"></canvas>
-        <div class="controls">
-          <button type="button" id="allocBtn">分配贴图槽位</button>
-          <button type="button" id="freeBtn">标记旧槽位待回收</button>
-          <button type="button" id="tickGpuBtn">推进 GPU Timeline (+1 帧)</button>
-          <span class="stat-pill" id="blStat"></span>
-        </div>
-      </div>
-    </section>
-
-    <section class="card prose" id="arena">
-      <h2>4. Linear Arena 零堆分配命令流</h2>
-      <p>早期 RHI 每录制一条命令（Draw、Bind、Barrier）都 <code>new</code> 一个包含 <code>std::function</code> 和 <code>TArray</code> 的胖对象，一帧 10,000 条命令会产生数万次堆分配与指针追逐（Cache Miss）。现在 <code>FRHICommandList</code> 使用按帧复用的 <code>FLinearCommandAllocator</code>（默认 256 KB 连续内存块，8 字节对齐）：</p>
-
-      <div class="diagram-flow">
-        <div class="flow-box"><b>FRHICommandList</b><small>RenderThread 录制</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>FLinearCommandAllocator</b><small>256KB Chunk 连续递增指针</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>KeepAliveRefs</b><small>跨线程保活智能指针</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>VulkanCommandRecorder</b><small>RHIThread 顺序回放</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>Reset()</b><small>帧末 O(1) 归零偏移</small></div>
-      </div>
-
-      <div class="code-caption">Source/Runtime/RHI/Public/RHICommandList.h</div>
-      <pre class="code">class FLinearCommandAllocator
-{
-public:
-    static constexpr size_t GDefaultChunkSize = 256 * 1024; // 256 KB
-    static constexpr size_t AlignUp8(size_t Value) { return (Value + 7u) &amp; ~static_cast&lt;size_t&gt;(7u); }
-
-    void* Allocate(size_t Bytes)
-    {
-        const size_t AlignedBytes = AlignUp8(std::max&lt;size_t&gt;(Bytes, 8u));
-        while (CurrentChunkIndex &lt; Chunks.size())
-        {
-            FChunk&amp; Chunk = Chunks[CurrentChunkIndex];
-            if (Chunk.Offset + AlignedBytes &lt;= Chunk.Capacity)
-            {
-                uint8* Ptr = Chunk.Data.get() + Chunk.Offset;
-                Chunk.Offset += AlignedBytes;
-                TotalBytesUsed += AlignedBytes;
-                return Ptr;
-            }
-            ++CurrentChunkIndex;
-        }
-        // 仅在首帧扩容时触发一次 malloc；稳态每帧零堆分配
-        ...
-    }
-};</pre>
-      <p><b>内存安全细节</b>：由于命令载荷里存的是裸指针而非带析构的 <code>shared_ptr</code>，资源句柄会同步追加到当帧的 <code>KeepAliveRefs</code> 列表中，直到 <code>RHIThread</code> 回放完并提交 GPU 后才释放引用，既获得了 C 风格线性缓冲的极致吞吐，又完全杜绝跨线程悬垂指针。</p>
-    </section>
-
-    <section class="card prose" id="raytracing">
-      <h2>5. M12 硬件光追 BLAS / TLAS 构建与 Scratch 对齐</h2>
-      <p>为了给 <b>DDGI 硬件 RayQuery</b> 提供真实三角形级追踪，VulkanRHI 新增了两级加速结构：</p>
+      <h2>2. 全局 Bindless Set 0、Per-Frame AS Set 1 与 SPIR-V 反射布局</h2>
       <ul>
-        <li><b>BLAS（Bottom-Level AS）</b>：每个唯一 <code>UStaticMesh</code> 只构建一份，存储局部空间三角形 BVH。若场景里有 500 根相同的柱子，BLAS 只占 1 份显存。</li>
-        <li><b>TLAS（Top-Level AS）</b>：存储整个场景所有可见实例的 <code>VkTransformMatrixKHR</code>（3×4 行主序变换）和指向对应 BLAS 的 GPU 设备地址（BDA），每帧仅需重建极轻量的顶层包围盒树。</li>
+        <li><b>Set 0（常驻 Bindless 描述符集）</b>：包含 Sampler、Sampled Texture、Storage Image、RW Storage Buffer 与 ReadOnly Storage Buffer（M37-3 拆分只读缓冲恢复 GPU 标量缓存），并启用 <code>UPDATE_AFTER_BIND</code> 与 GPU Timeline 完成后的延迟槽位回收，零描述符泄漏。</li>
+        <li><b>Set 1（Per-Frame TLAS 描述符集）</b>：按帧槽位隔离加速结构绑定；当驱动不支持 <code>descriptorBindingAccelerationStructureUpdateAfterBind</code> 时，预扫描并在首次绑定前更新 Set 1 或从池中分配新 Set，杜绝合法性错误。</li>
+        <li><b>M40-2 紧凑 <code>VkPipelineLayout</code> 与 <code>SpecializationInfo</code></b>：管线创建时优先使用 <code>spirv_cross</code> 反射信息生成按需紧凑布局并缓存复用，同时校验 Push Constant 字节尺寸不超过硬件 128B 上限。</li>
       </ul>
-
-      <div class="code-caption">Source/Runtime/VulkanRHI/Private/VulkanRayTracing.cpp</div>
-      <pre class="code">static VkTransformMatrixKHR ToVkTransformMatrix(const FMatrix&amp; M)
-{
-    // FMatrix is column-major (M[col][row]); VkTransformMatrixKHR is 3x4 row-major
-    VkTransformMatrixKHR Out{};
-    for (int r = 0; r &lt; 3; ++r)
-        for (int c = 0; c &lt; 4; ++c)
-            Out.matrix[r][c] = M.M[c][r];
-    return Out;
-}
-
-// 构建 BLAS：显式按 MinASScratchAlignment 对齐 Scratch 缓冲，并在构建后插入同步屏障
-const uint64 AlignedScratchAddr = AlignUpU64(Scratch-&gt;GetDeviceAddress(), MinASScratchAlignment);
-vkCmdBuildAccelerationStructuresKHR(Cmd, 1, &amp;BuildInfo, &amp;RangePtr);</pre>
-
-      <div class="pitfall">
-        <h4>⚠️ 真实工程踩坑：VUID-vkCmdBuildAccelerationStructuresKHR-pInfos-03813（BDA 为 0）</h4>
-        <p><b>故障现象</b>：首次接入硬件光追时，<code>BuildTopLevelAS</code> 报错 <code>instance buffer deviceAddress is zero</code>。</p>
-        <p><b>根因</b>：Vulkan 规定任何传入 <code>vkCmdBuildAccelerationStructuresKHR</code> 的缓冲（实例缓冲、BLAS/TLAS 存储缓冲、Scratch 缓冲、几何顶点/索引缓冲）在创建时都必须携带 <code>VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT</code> 并查询 <code>vkGetBufferDeviceAddress</code>，缺一不可。</p>
-        <p><b>修复</b>：在 <code>FVulkanDynamicRHI::CreateBuffer</code> 中对 <code>AccelerationStructureInput</code> 与 <code>AccelerationStructureStorage</code> 标志自动追加 BDA 使用位并缓存 64 位设备地址；<code>BuildTopLevelAS</code> 的实例缓冲同样显式声明 <code>ShaderDeviceAddress</code>。</p>
-      </div>
+      <span class="pseudo-label">命令录制与描述符绑定流程（伪代码）</span>
+      <pre class="pseudo">record_begin(frame_slot):
+    if not as_update_after_bind: pre_update_set1_before_first_bind()
+    bind_descriptor_set(set=0, BindlessSet)
+    bind_descriptor_set(set=1, PerFrameASSet[frame_slot])
+    for cmd in linear_arena_chunked_fifo:
+        replay(cmd)           // 动态跟踪当前 BoundPipelineLayout 与 PushStageFlags
+        if cmd == BindTopLevelAS: update_or_rebind_set1_safe()</pre>
     </section>
 
-    <section class="card prose" id="aliasing-ts">
-      <h2>6. M19 真 VMA 显存别名、硬件校准时间戳与 WebGPURHI 现状</h2>
-      <h3>6.1 真 VMA 物理显存别名原语（M19-3）</h3>
-      <p>为避免 RDG 瞬态纹理“只算区间节省字节、物理显存依然各自独立申请”的伪优化，<code>FDynamicRHI</code> 暴露了真实物理页块与别名图像创建接口：</p>
+    <section class="card prose" id="memory">
+      <h2>3. Linear Staging Ring、Chunked FIFO 与真 VMA 显存别名</h2>
       <ul>
-        <li><code>CreateAliasingMemoryHeap(SizeBytes, Alignment, MemoryTypeBits, DebugName)</code>：基于开启 <code>VMA_ALLOCATION_CREATE_CAN_ALIAS_BIT</code> 的共享 <code>VmaAllocation</code> 申请物理显存堆（<code>FRHIMemoryHeap</code>）。</li>
-        <li><code>CreateAliasedTexture2D(Desc, Heap, OffsetBytes)</code>：内部调用 <b><code>vmaCreateAliasingImage2</code></b> 将生命周期不重叠的多张瞬态纹理绑定到同一物理显存偏移区间，配合 RDG 自动插入 <code>oldLayout = VK_IMAGE_LAYOUT_UNDEFINED</code> 的 Aliasing Barrier。</li>
+        <li><b>禁止录制期直接 <code>memcpy</code> 在用缓冲</b>：帧循环内的动态 <code>UpdateBuffer</code> 均通过按 <code>GMaxFramesInFlight</code> 隔离的 Linear Staging Ring Buffer + <code>vkCmdCopyBuffer</code>（或 ≤64KB 且 4B 对齐的 <code>vkCmdUpdateBuffer</code>）并附带精确 <code>TRANSFER_BIT</code> 屏障按 GPU 时间线生效。</li>
+        <li><b>真 <code>vmaCreateAliasingImage2</code> 物理显存别名</b>：RDG 瞬态显存池基于 Pass 生命周期区间分配重叠物理内存块（<code>--rdg-aliasing on|off</code>），在 <code>VulkanResources.cpp</code> 中真实创建别名图像并由 RDG 插入精确的别名布局转换屏障。</li>
+        <li><b>Chunked FIFO 命令流</b>：<code>FRHICommandList</code> 使用分页 Linear Arena 录制紧凑命令包，由 <code>RHIThread</code> 零堆分配顺序回放。</li>
       </ul>
+    </section>
 
-      <h3>6.2 硬件校准时间戳（M19-4 去伪重构）</h3>
-      <p>M19-4 彻底移除了 <code>VulkanCommandRecorder.cpp</code> 中硬编码的 <code>+ 50us</code> 假“资源传输”Span，以及在 <code>vkQueueSubmit2</code> 后用 CPU <code>NowUs()</code> 拼接历史耗时伪造实时 <code>GPUQueue</code> 泳道的逻辑。当前后端探测并接入 <b><code>VK_KHR_calibrated_timestamps</code> / <code>VK_EXT_calibrated_timestamps</code></b>，将硬件 GPU Tick 精确换算到 CPU 单调 QPC 微秒域；若设备不支持该扩展，UI 必须诚实标注为“上一已完成帧相对耗时分布”。</p>
+    <section class="card prose" id="rt">
+      <h2>4. 硬件光追加速结构（Opaque / Masked 双 BLAS + Refit）</h2>
+      <ul>
+        <li><b>Opaque / Masked 拆分</b>：静态模型分别构建不透明 BLAS（启用 <code>VK_GEOMETRY_OPAQUE_BIT_KHR</code> 跳过 Any-Hit）与 Alpha-Masked BLAS（取消 Opaque 标记，交由 <code>RayQueryAlphaMask.ush</code> 裁切）。</li>
+        <li><b><code>ALLOW_UPDATE</code> AS Refit</b>：动态蒙皮网格与变换更新均入当帧主 <code>VkCommandBuffer</code> 执行增量更新（Refit），消除运行期同步 <code>vkWaitForFences</code> / <code>ImmediateSubmit</code> 阻塞。</li>
+      </ul>
+    </section>
 
-      <h3>6.3 <code>WebGPURHI</code> 后端现状说明（诚实标注）</h3>
+    <section class="card prose" id="webgpu">
+      <h2>5. <code>WebGPURHI</code> 当前状态（诚实标注）</h2>
       <div class="callout warn">
-        <b>[Stub / 能力声明占位，未接入真实 <code>wgpu*</code> API]</b><br />
-        <code>Source/Runtime/WebGPURHI/</code>（<code>FWebGPUDynamicRHI</code>）目前仅实现静态 BindGroup 16 槽位能力声明与桌面端编译占位，用于跨平台导出接口与单元测试验证；尚未接入真实的 <code>WGPUInstance / WGPUDevice / WGPUQueue / wgpuQueueSubmit</code> 闭环与 WGSL 转译。完整原生 WebGPU RHI 实现规划于 <b>M22-3</b>。
+        <b><code>[Device/Resource + Clear/Copy Replay Only]</code></b>：<code>WebGPUDynamicRHI.cpp</code> 已接入 <code>wgpu-native v27.0.4.1</code>，实现了 <code>wgpuQueueWriteBuffer</code>、<code>wgpuQueueWriteTexture</code>、采样器映射、<code>wgpuDeviceCreateShaderModuleSpirV</code>、<code>CopyBuffer / BeginRendering / EndRendering</code> 基础回放与非阻塞 <code>wgpuDevicePoll</code>；<code>GetDeviceAddress()</code> 显式返回 <code>0</code>。<b>完整的 SPIR-V→WGSL 绘制/计算 BindGroup 管线回放尚未实现</b>（见 <code>docs/开发计划/00-里程碑总览.md</code> M22-3）。
       </div>
     </section>
 
-    <section class="card" id="tree">
-      <h2>7. 代码结构（M10 模块拆分 + M18/M19 扩展后）</h2>
-      <pre class="tree">Source/Runtime/
-├── RHI/Public/
-│   ├── RHIDefinitions.h          # EPixelFormat / ERHIAccess / EBufferUsageFlags(含 AS Input/Storage)
-│   ├── RHIResources.h            # FRHIBuffer / FRHITexture / FRHIMemoryHeap / FRHIAccelerationStructure
-│   ├── RHICommandList.h          # FLinearCommandAllocator + FRHICommandPacketPool + FRHIBarrierBatch
-│   └── DynamicRHI.h              # 后端无关接口（CreateAliasingMemoryHeap / CreateAliasedTexture2D / BuildBLAS / BuildTLAS）
-├── VulkanRHI/Private/
-│   ├── VulkanInternal.h          # 内部 ERHIAccess → Sync2 屏障状态翻译
-│   ├── VulkanLoader.cpp          # volk 动态 Vulkan 函数加载
-│   ├── VulkanDevice.cpp          # Instance / SyncValidation / RayQuery / CalibratedTimestamps 探测 / VkPipelineCache
-│   ├── VulkanSwapchain.cpp       # Surface / Swapchain / Per-Image RenderFinishedSemaphores / Proxy
-│   ├── VulkanBindless.cpp        # Set 0 (5 Binding) 描述符堆与延迟回收槽位池
-│   ├── VulkanResources.cpp       # VMA Buffer/Texture/vmaCreateAliasingImage2/Readback/自动 BDA 查询
-│   ├── VulkanPipelines.cpp       # DynamicRendering Graphics/Compute PSO + PipelineCache
-│   ├── VulkanCommandRecorder.cpp # Linear Arena 命令回放、Sync2 屏障合批、校准 Timestamp 查询
-│   └── VulkanRayTracing.cpp      # BLAS/TLAS 构建与 Binding 4 更新
-└── WebGPURHI/                    # [Stub / 能力声明占位，未接入真实 wgpu* API，真实现见 M22-3]</pre>
+    <section class="card" id="files">
+      <h2>6. 对应源码文件</h2>
+      <div class="file-list">
+        <span class="file-tag">Source/Runtime/RHI/Public/DynamicRHI.h</span>
+        <span class="file-tag">Source/Runtime/RHI/Public/RHICommandList.h</span>
+        <span class="file-tag">Source/Runtime/RHI/Public/RHIDefinitions.h</span>
+        <span class="file-tag">Source/Runtime/RHI/Public/RHIResources.h</span>
+        <span class="file-tag">Source/Runtime/VulkanRHI/Public/VulkanDynamicRHI.h</span>
+        <span class="file-tag">Source/Runtime/VulkanRHI/Private/VulkanLoader.cpp</span>
+        <span class="file-tag">Source/Runtime/VulkanRHI/Private/VulkanDevice.cpp</span>
+        <span class="file-tag">Source/Runtime/VulkanRHI/Private/VulkanSwapchain.cpp</span>
+        <span class="file-tag">Source/Runtime/VulkanRHI/Private/VulkanBindless.cpp</span>
+        <span class="file-tag">Source/Runtime/VulkanRHI/Private/VulkanResources.cpp</span>
+        <span class="file-tag">Source/Runtime/VulkanRHI/Private/VulkanPipelines.cpp</span>
+        <span class="file-tag">Source/Runtime/VulkanRHI/Private/VulkanCommandRecorder.cpp</span>
+        <span class="file-tag">Source/Runtime/VulkanRHI/Private/VulkanRayTracing.cpp</span>
+        <span class="file-tag">Source/Runtime/WebGPURHI/Private/WebGPUDynamicRHI.cpp</span>
+      </div>
     </section>
 
-    <div class="page-nav"><a href="01-Core.html">← 01 Core</a><a href="03-RenderCore.html">03 RenderCore →</a></div>
+    <div class="page-nav"><a href="01-Core.html">← 01 Core 核心基础</a><a href="03-RenderCore.html">03 RenderCore 三线程与 RDG v2 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("bindlessCanvas", 840, 220);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  const N = 24;
-  const slots = Array.from({ length: N }, (_, i) => ({ state: i < 8 ? 1 : 0, retireAt: 0 }));
-  let gpuFrame = 10, cpuFrame = 12;
-
-  function draw() {
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = "#9aa7bd"; ctx.font = "12px Consolas, monospace";
-    ctx.fillText(`CPU Frame Timeline: ${cpuFrame}   |   GPU Completed Timeline: ${gpuFrame}   |   延迟回收窗口: 2 帧`, 24, 30);
-
-    const bw = 28, bh = 54, gap = 5, startX = 24, y = 62;
-    for (let i = 0; i < N; i++) {
-      const x = startX + i * (bw + gap);
-      const st = slots[i].state;
-      ctx.fillStyle = st === 1 ? "#2a6ca8" : (st === 2 ? "#b45309" : "#1c2432");
-      ctx.strokeStyle = st === 1 ? "#4fa8ff" : (st === 2 ? "#f5b642" : "#2f3b52");
-      ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.roundRect(x, y, bw, bh, 5); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = "#e6edf7"; ctx.font = "11px Consolas, monospace";
-      ctx.fillText(String(i).padStart(2, "0"), x + 7, y + 22);
-      if (st === 2) {
-        ctx.fillStyle = "#fde68a"; ctx.font = "9.5px Consolas, monospace";
-        ctx.fillText(`F${slots[i].retireAt}`, x + 5, y + 42);
-      }
-    }
-    const used = slots.filter(x => x.state === 1).length;
-    const def  = slots.filter(x => x.state === 2).length;
-    const free = N - used - def;
-    ctx.fillStyle = "#9aa7bd"; ctx.font = "12px Microsoft YaHei, sans-serif";
-    ctx.fillText("图例：", 24, 158);
-    ctx.fillStyle = "#4fa8ff"; ctx.fillRect(72, 148, 12, 12); ctx.fillStyle = "#e6edf7"; ctx.fillText("活跃占用", 90, 159);
-    ctx.fillStyle = "#f5b642"; ctx.fillRect(170, 148, 12, 12); ctx.fillStyle = "#e6edf7"; ctx.fillText("延迟回收中 (GPU 仍在读取)", 188, 159);
-    ctx.fillStyle = "#2f3b52"; ctx.fillRect(390, 148, 12, 12); ctx.fillStyle = "#e6edf7"; ctx.fillText("空闲可分配", 408, 159);
-    document.getElementById("blStat").textContent = `活跃 ${used} · 待回收 ${def} · 空闲 ${free}`;
-  }
-
-  document.getElementById("allocBtn").onclick = () => {
-    const idx = slots.findIndex(x => x.state === 0);
-    if (idx >= 0) slots[idx] = { state: 1, retireAt: 0 };
-    draw();
-  };
-  document.getElementById("freeBtn").onclick = () => {
-    const idx = slots.findIndex(x => x.state === 1);
-    if (idx >= 0) { cpuFrame++; slots[idx] = { state: 2, retireAt: cpuFrame }; }
-    draw();
-  };
-  document.getElementById("tickGpuBtn").onclick = () => {
-    gpuFrame++;
-    for (const s of slots) if (s.state === 2 && s.retireAt <= gpuFrame) { s.state = 0; s.retireAt = 0; }
-    draw();
-  };
-  draw();
-})();
-</script>
 </body>
 </html>

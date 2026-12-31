@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>15 骨骼蒙皮、动画状态机与风场植被 · UnicornEngine</title>
+  <title>15 骨骼蒙皮、稀疏 MorphTarget 与风场植被 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,165 +10,72 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>15 · 骨骼蒙皮、序列/状态机与风场植被</h1>
-      <p><b>骨骼蒙皮</b> 在 GPU Compute 阶段执行 4-Bone 线性混合蒙皮（LBS，最高 128 根骨骼 + 紧凑 UV 打包 + 实时 CSM 阴影）；上层由 <b>共享局部 TRS + 最短弧四元数 Slerp 混合内核</b> 同时驱动 <b>Sequencer 骨骼轨道</b> 与 <b><code>FAnimStateMachine</code></b>；<b>植被</b> 走 <code>FOLIAGE_ASSET=1</code> GPU Instancing 风场偏移。</p>
-      <div class="badges"><span class="badge blue">4-Bone LBS (128 Bones)</span><span class="badge">Sequencer 骨骼轨道</span><span class="badge warn">FAnimStateMachine</span><span class="badge purple">GPU Instancing 植被</span></div>
+      <h1>15 · 骨骼蒙皮、稀疏 MorphTarget 与风场植被</h1>
+      <p>光栅化与纯光追<b>共享前置阶段</b>：GPU Compute 4-Bone 线性混合蒙皮（LBS）+ <b>M30-4 GPU 稀疏 MorphTarget 变形管道</b>，严格按实例（Per-Instance）隔离 <code>BoneBuffer</code> / <code>SkinnedVertexBuffer</code> 并注册为 <code>FRDGBufferHandle</code>，驱动 G-Buffer、阴影与光追 BLAS Refit。</p>
+      <div class="badges"><span class="badge blue">4-Bone LBS + Morph</span><span class="badge">Per-Instance RDG 隔离</span><span class="badge">Montage / Notify / Socket</span><span class="badge">双面风场植被</span></div>
     </div>
 
-    <nav class="toc">
-      <span class="toc-label">本章目录</span>
-      <a href="#lbs">1. 层次运动学、逆绑定矩阵与 LBS</a>
-      <a href="#slerp">2. 为什么不能 Lerp 矩阵？TRS + Slerp</a>
-      <a href="#dual">3. Sequencer 轨道 + 状态机与 Fox.uscene</a>
-      <a href="#veg">4. 风场植被 GPU Instancing</a>
-      <a href="#code">5. ComputeSkinning 源码逐行剖析</a>
-      <a href="#tree">6. 目录结构</a>
-    </nav>
-
-    <section class="card prose" id="lbs">
-      <h2>1. 层次骨骼运动学、逆绑定矩阵与 4-Bone LBS</h2>
-      <p>静止绑定姿态（Bind Pose）下的顶点坐标位于角色模型空间。要让顶点跟着正在奔跑的骨骼一起动，不能直接乘以骨骼局部矩阵，而要经过<b>“回到骨骼局部空间 → 跟随层级动画 → 回到模型空间”</b>三步推导：</p>
-
-      <div class="math-block">
-        <div class="math-title">蒙皮矩阵链式推导与线性混合蒙皮（LBS）</div>
-        1. <b>前向运动学（FK）累积全局姿态</b>：<br>
-        &nbsp;&nbsp;&nbsp;M_global[i] = M_global[parent(i)] · M_local[i]<br><br>
-        2. <b>逆绑定偏移矩阵 M_offset[b]</b>：将 Bind Pose 顶点从模型空间变换到骨骼 b 的局部空间。<br><br>
-        3. <b>最终蒙皮矩阵（含右手 Y-Up → 左手 Z-Up 相似共轭转换）</b>：<br>
-        &nbsp;&nbsp;&nbsp;M_skin[b] = C · ( M_global[node(b)] · M_offset[b] ) · C⁻¹<br><br>
-        4. <b>4 骨骼线性混合蒙皮（Linear Blend Skinning）</b>：<br>
-        &nbsp;&nbsp;&nbsp;v' = Σ<sub>k=0..3</sub> w<sub>k</sub> · ( M<sub>skin</sub>[idx<sub>k</sub>] · v )  ,    n' = normalize( Σ<sub>k=0..3</sub> w<sub>k</sub> · ( (float3x3)M<sub>skin</sub>[idx<sub>k</sub>] · n ) )
-      </div>
-      <p><b>为什么必须用相似共轭 <code>C · M · C⁻¹</code>？</b>在第 1 章已证明右手 Y-Up 转左手 Z-Up 的置换矩阵 <code>C</code> 行列式为 <code>-1</code>（手性翻转）。如果只左乘 <code>C</code>，骨骼旋转轴会与输入顶点空间错位；两侧共轭才能严格保持几何等价。</p>
-    </section>
-
-    <section class="card prose" id="slerp">
-      <h2>2. 为什么动画混合绝不能直接对 4×4 矩阵做线性插值？</h2>
-      <p>考虑一个极简单的反例：待机姿势手臂旋转 <code>0°</code>（单位矩阵 <code>I</code>），挥手姿势旋转 <code>180°</code>（对角元 <code>(-1, -1, 1)</code>）。如果直接做矩阵 Lerp <code>0.5 · M_0 + 0.5 · M_1</code>，中间 <code>α = 0.5</code> 时左上角 2×2 子矩阵会变成<b>全零矩阵</b>——角色的手臂在过渡瞬间直接<b>缩水塌缩成一个纸片点</b>！</p>
-
-      <div class="compare-grid">
-        <div class="compare-box bad">
-          <h4>错误做法：矩阵 Lerp</h4>
-          <ul>
-            <li>旋转矩阵线性组合不再是正交矩阵，存在严重缩放萎缩。</li>
-            <li>全局空间混合导致肢体弧度变形、肘部穿模。</li>
-          </ul>
-        </div>
-        <div class="compare-box good">
-          <h4>UnicornEngine：局部 TRS + 最短弧 Slerp</h4>
-          <ul>
-            <li>在 <code>FSkeletonData</code> 中分解出每根骨骼的 <code>(Pos, Quat, Scale)</code>（带行列式反射检测）。</li>
-            <li><code>Pos/Scale</code> 线性插值；<code>Quat</code> 若 <code>dot(Q0, Q1) &lt; 0</code> 先取反 <code>-Q1</code> 走球面<b>最短弧</b> Slerp，最后统一 FK 累积！</li>
-          </ul>
-        </div>
-      </div>
-    </section>
-
-    <section class="card prose" id="dual">
-      <h2>3. 双模式驱动：Sequencer 骨骼轨道 + 状态机（<code>Fox.uscene</code>）</h2>
-      <p><b>双模式驱动与分节点资产加载</b>：无论上层是时间轴过场动画还是游戏逻辑驱动，底层 <code>FSkeletalSkinningPass</code> 都只消费 <code>(ClipA, TimeA, ClipB, TimeB, BlendAlpha)</code>。最新基线已支持 <code>.uscene</code> <b>分节点骨骼资产加载</b>（默认启动场景 <b><code>LuoTianyiDate.uscene</code></b>），且 <b>M19-2</b> 已彻底清除渲染器中残留的纯白方块挥手人等硬编码占位几何：</p>
+    <section class="card prose">
+      <h2>1. 动画求值与逐 Pass 详解</h2>
       <ul>
-        <li><b>Sequencer 骨骼轨道（<code>FSkeletalAnimTrack</code>）</b>：支持在同一轨道放置多个片段条 <code>FSkeletalAnimSection</code>（拖拽移动/缩放），当两个片段时间区间发生重叠时，自动按 <b>SmoothStep</b>（<code>t²(3 - 2t)</code>）计算交叉淡入淡出权重。</li>
-        <li><b>动画状态机（<code>FAnimStateMachine</code>）</b>：由状态节点（<code>Survey / Walk / Run</code>）、参数（如 <code>Speed</code>）与带过渡时长的条件连线组成。在 <code>Fox.uscene</code>（24 根骨骼）中：<code>Speed &gt; 40 → Walk (0.35s)</code>，<code>Speed &gt; 200 → Run (0.30s)</code>。</li>
+        <li><b>双模式驱动</b>：支持 <code>SSequencerPanel</code> 骨骼轨道片段混合（Cross-Fade）与 <code>FAnimStateMachine</code> 状态机切换；并支持 <code>Montage / Notify / Socket</code> 扩展（M30）。</li>
+        <li><b>稀疏 MorphTarget</b>：CPU 按帧求值表情/形变权重，GPU 仅遍历当前顶点的非零稀疏增量表 <code>[Offset, Count] + FMorphDeltaGPU</code>，避免全量顶点浪费。</li>
       </ul>
-      <div class="code-caption">Source/Runtime/AssetCore/AssetTypes/Cpp/Public/SkeletonAsset.h &amp; AnimStateMachine.h</div>
-      <pre class="code">Sk.Mesh-&gt;RenderData.Skeleton.EvaluateBlendedPose(
-    PoseEval.ClipA, PoseEval.TimeA, PoseEval.bLoopA,
-    PoseEval.ClipB, PoseEval.TimeB, PoseEval.bLoopB,
-    PoseEval.BlendAlpha, SkinMats);
 
-enum class ESkeletalAnimMode : uint8 { SingleClip = 0, Sequencer = 1, StateMachine = 2 };</pre>
-    </section>
-
-    <section class="card prose" id="veg">
-      <h2>4. GPU 实例化风场植被（<code>FOLIAGE_ASSET=1</code>）</h2>
-      <p><code>FVegetationPass</code> 把标记为 <code>bIsFoliage</code> 的模型走 GPU Instancing + Hi-Z 剔除。风场弯曲模拟悬臂梁物理——根部（<code>UV.y = 0</code>）牢牢钉死在地上，顶部（<code>UV.y = 1</code>）随高度平方弯曲：</p>
-      <div class="math-block">
-        <div class="math-title">悬臂梁二次风场偏移</div>
-        Offset = sin(Time · WindSpeed + WorldPos.x · 0.02) · WindStrength · (UV.y)²
+      <div class="pass-card copy">
+        <div class="pass-header"><h3>Skeletal_RestUpload</h3><span class="pass-badge copy">Transfer · 首次初始化</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>静态绑定姿势顶点、稀疏 Morph 增量表</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>GPU 持久化 <code>RestVB</code> 与 <code>MorphDataBuffer</code></li></ul></div>
+        </div>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Cpp/Private/SkeletalSkinningPass.cpp</span></div>
       </div>
-      <div class="demo-box">
-        <canvas id="vegCanvas" width="840" height="220"></canvas>
-        <div class="controls">
-          <label>风力强度 <input type="range" id="windStr" min="0" max="30" value="14" /></label>
-          <label>风速频率 <input type="range" id="windSpd" min="0.5" max="4" step="0.1" value="1.8" /></label>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>Skeletal_AssetSkinning_&lt;i&gt;</h3><span class="pass-badge compute">Compute · Per-Instance</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>RestVB</code>、<code>MorphDataBuffer</code>、当实例 <code>BoneBuffer[slot]</code> &amp; <code>MorphWeightBuffer[slot]</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>当实例 <code>SkinnedVertexBuffer</code>（同时保留上一帧位置供运动向量与光追 BLAS Refit）</li></ul></div>
+        </div>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">pos, norm = load_rest_vertex(vid)
+for delta in sparse_morph_deltas[vid]:               // M30-4 GPU 稀疏形变
+    pos  += delta.dpos  * morph_weights[delta.target]
+    norm += delta.dnorm * morph_weights[delta.target]
+mat = sum(w[k] * bones[idx[k]] for k in 0..3)        // 4-Bone LBS
+skinned[vid] = transform(pos, norm, mat)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Shaders/ComputeSkinning.usf</span>
+          <span class="file-tag">Source/Runtime/AssetCore/AssetTypes/Cpp/Private/SkeletonAsset.cpp</span>
+          <span class="file-tag">Source/Runtime/Engine/World/Cpp/Private/AnimStateMachine.cpp</span>
         </div>
       </div>
-      <p><b>叶片 Alpha-Test 修复记录</b>：在 <code>SanMiguel</code> 与 <code>Bistro</code> 中曾出现树叶出现方形黑边的问题，通过统一提取 OBJ <code>map_d</code> 透明度并合并至 Albedo Alpha 通道、在 <code>VisibilityRaster/VegetationGBuffer/CSMDepth</code> 同步按 <code>AlphaCutoff</code> 执行 <code>discard</code> 彻底解决。</p>
+
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>Skeletal_GBufferDraw</h3><span class="pass-badge">Graphics · G-Buffer</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>当实例 <code>SkinnedVertexBuffer</code>（当前帧 + 上一帧位置）、材质与纹理</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>合并写入 G-Buffer、<code>SceneDepth</code> 与精确蒙皮 <code>MotionVector</code></li></ul></div>
+        </div>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Shaders/SkeletalGBuffer.usf</span></div>
+      </div>
+
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>Vegetation_GBufferDraw</h3><span class="pass-badge">Graphics · Instanced Wind</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>植被簇实例缓冲、时间与风场参数</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>合并写入 G-Buffer 与 <code>SceneDepth</code>（双面渲染 + 根尖渐变着色）</li></ul></div>
+        </div>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Vegetation/Cpp/Private/VegetationPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Vegetation/Shaders/VegetationGBuffer.usf</span>
+        </div>
+      </div>
     </section>
 
-    <section class="card prose" id="code">
-      <h2>5. 源码逐行剖析：<code>ComputeSkinning.usf</code> 紧凑打包</h2>
-      <div class="code-caption">Source/Runtime/Renderer/Features/SkeletalSkinning/Shaders/ComputeSkinning.usf</div>
-      <pre class="code">// 输入 RestVB 使用 SharedGpuTypes.h FSkinRestVertexGPU (64B，利用 Pos.w/Norm.w 紧凑打包 UV)
-FSkinRestVertexGPU RestV = RestVB.Load&lt;FSkinRestVertexGPU&gt;(LocalVertIdx * sizeof(FSkinRestVertexGPU));
-float4 Pos4  = RestV.Pos;
-float4 Norm4 = RestV.Norm;
-float2 UV    = float2(Pos4.w, Norm4.w);
-uint4  BIdx  = uint4(RestV.BIdx[0], RestV.BIdx[1], RestV.BIdx[2], RestV.BIdx[3]);
-float4 BWgt  = RestV.BWgt;
-
-float3 SkPos = 0.0, SkNorm = 0.0;
-[unroll] for (int i = 0; i &lt; 4; ++i) {
-    float W = BWgt[i];
-    if (W &gt; 1e-4) {
-        float4x4 M = UnpackMat4(Bones.Load&lt;FShaderMat4&gt;((BoneBaseIdx + BIdx[i]) * sizeof(FShaderMat4)));
-        SkPos  += mul(M, float4(Pos4.xyz, 1.0)).xyz * W;
-        SkNorm += mul((float3x3)M, Norm4.xyz) * W;
-    }
-}
-// 输出 FSkinnedOutVertexGPU (32B)，直接供 SkeletalGBuffer 与 CSMDepth 双重复用！
-FSkinnedOutVertexGPU OutV;
-OutV.PosX = SkPos.x; OutV.PosY = SkPos.y; OutV.PosZ = SkPos.z;
-OutV.NormX = SkNorm.x; OutV.NormY = SkNorm.y; OutV.NormZ = SkNorm.z;
-OutV.U = UV.x; OutV.V = UV.y;
-SkinnedVB.Store&lt;FSkinnedOutVertexGPU&gt;(GlobalIdx * sizeof(FSkinnedOutVertexGPU), OutV);</pre>
-    </section>
-
-    <section class="card" id="tree">
-      <h2>6. 代码结构</h2>
-      <pre class="tree">Source/Runtime/
-├── AssetCore/AssetTypes/Cpp/Public/SkeletonAsset.h   # FSkeletonLocalPose / BlendLocalPoses / EvaluateBlendedPose
-├── Engine/World/Cpp/
-│   ├── Public/AnimationSequence.h                    # FSkeletalAnimSection / FSkeletalAnimTrack
-│   └── Public/AnimStateMachine.h                     # FAnimStateNode / FAnimStateTransition / FAnimStateMachine
-└── Renderer/Features/
-    ├── SkeletalSkinning/
-    │   ├── Cpp/{Public,Private}/SkeletalSkinningPass.*
-    │   └── Shaders/{ComputeSkinning,SkeletalGBuffer}.usf # 64B→32B UV 打包 + 分段 Bindless 贴图
-    └── Vegetation/
-        ├── Cpp/{Public,Private}/VegetationPass.*
-        └── Shaders/VegetationGBuffer.usf             # GPU Instancing + 风场顶点偏移 + Alpha discard</pre>
-    </section>
-
-    <div class="page-nav"><a href="14-ParticleAndBillboard.html">← 14 ParticleAndBillboard</a><a href="16-PostProcess-Engine-Editor.html">16 TAA / 后处理 / Engine / 编辑器 →</a></div>
+    <div class="page-nav"><a href="14-ParticleAndBillboard.html">← 14 ParticleAndBillboard</a><a href="16-PostProcess-Engine-Editor.html">16 DLSS/TAA · 后处理 · 运行时 · 编辑器 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("vegCanvas", 840, 220);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  const wsEl = document.getElementById("windStr"), spEl = document.getElementById("windSpd");
-  let t = 0;
-  function tick() {
-    t += 0.016 * +spEl.value;
-    const str = +wsEl.value;
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = "#1f2937"; ctx.fillRect(0, h - 26, w, 26);
-    for (let i = 0; i < 14; i++) {
-      const bx = 70 + i * 52, by = h - 26;
-      const sway = Math.sin(t + i * 0.55) * str;
-      ctx.strokeStyle = "#3dd5b0"; ctx.lineWidth = 4;
-      ctx.beginPath(); ctx.moveTo(bx, by);
-      ctx.quadraticCurveTo(bx + sway * 0.4, by - 55, bx + sway, by - 115 - (i % 3) * 14);
-      ctx.stroke();
-    }
-    requestAnimationFrame(tick);
-  }
-  tick();
-})();
-</script>
 </body>
 </html>

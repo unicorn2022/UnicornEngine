@@ -10,56 +10,30 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>05 · Visibility 可见性阶段（Forward / GPU-Driven）</h1>
-      <p>引擎提供两种可热切换的实现：传统 <code>ForwardVisibilityPass</code>（直接写 G-Buffer）与 <b><code>GPUDrivenVisibilityPass</code>（Two-Phase Hi-Z Meshlet 遮挡剔除 + 紧凑 <code>R32_UINT</code> VisibilityBuffer + 零阻塞异步 Cluster 剔除统计）</b>，统一支持 <b>64B <code>FGPUMaterialData</code> 切线空间法线映射</b>与无抖动 <code>MotionVector</code>。</p>
-      <div class="badges"><span class="badge blue">Two-Phase Hi-Z</span><span class="badge">VisibilityBuffer</span><span class="badge">64B 材质 + 法线贴图</span><span class="badge warn">零阻塞剔除统计</span></div>
+      <h1>05 · Visibility 可见性阶段（GPU-Driven / Forward）</h1>
+      <p>默认采用 <b><code>GPUDrivenVisibilityPass</code></b>（Two-Phase Hi-Z 遮挡剔除 + <code>VK_EXT_mesh_shader</code> 主路径 / Compute 三角形紧缩回退 + 紧凑 <code>R32_UINT</code> VisibilityBuffer SRV 恢复 DCC + 解析重心差分 Resolve），并保留可热切换的传统 <code>ForwardVisibilityPass</code>。</p>
+      <div class="badges"><span class="badge blue">Two-Phase Hi-Z</span><span class="badge">Mesh Shader / Compact 回退</span><span class="badge">解析 Bdx/Bdy</span><span class="badge warn">背面 + 法线锥剔除</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#why-vb">1. 为什么用 Visibility Buffer</a>
-      <a href="#two-phase">2. Two-Phase Hi-Z 遮挡剔除</a>
-      <a href="#cull-math">3. 视锥 / 法线锥 / Hi-Z 公式推导</a>
-      <a href="#resolve">4. 齐次重心插值与解析 UV 导数</a>
-      <a href="#gbuffer">5. 统一 G-Buffer 与无抖动速度场</a>
-      <a href="#tree">6. 目录结构</a>
+      <a href="#principle">1. 流程原理与 Two-Phase Hi-Z</a>
+      <a href="#gpudriven">2. GPUDrivenVisibilityPass 逐 Pass 详解</a>
+      <a href="#forward">3. ForwardVisibilityPass</a>
+      <a href="#gbuffer">4. 统一 G-Buffer 布局</a>
+      <a href="#files">5. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="why-vb">
-      <h2>1. 传统 Deferred G-Buffer 的带宽浪费 vs Visibility Buffer</h2>
-      <p>在 <code>BistroExterior</code>（297 万顶点）这种高密度建筑场景中，一个屏幕像素往往会被前后重叠的 5~10 个三角形重复覆盖（Overdraw）。传统 <code>ForwardVisibilityPass</code> 每通过一次深度测试就执行完整的材质贴图采样并写出 4 张 MRT 纹理（<code>GBufferA/B/C + MotionVector</code>，共约 <b>24 字节/像素/层</b>），绝大多数写入很快又被更近的墙面覆写——显存带宽和材质着色完全白费。</p>
-
-      <div class="compare-grid">
-        <div class="compare-box bad">
-          <h4>传统 G-Buffer 光栅化</h4>
-          <ul>
-            <li>每次光栅化片元都要解包切线、采样 Albedo/MR/Emissive 并写出 4 张全屏 MRT。</li>
-            <li><b>Quad Overdraw（2×2 辅助像素）</b>在细小三角形边缘浪费 50%+ 算力。</li>
-          </ul>
-        </div>
-        <div class="compare-box good">
-          <h4>Visibility Buffer（仅 4 字节/像素）</h4>
-          <ul>
-            <li>光栅化阶段只写一张 <code>R32_UINT</code>：<code>Packed = ((MeshletInstID + 1) &lt;&lt; 7) | LocalPrimID</code>（<code>0</code> 表示天空背景）。</li>
-            <li>全屏 Resolve 阶段只对<b>最终真正可见的 1 层像素</b>执行顶点属性插值与材质贴图采样，彻底消除 Overdraw 着色浪费！</li>
-          </ul>
-        </div>
-      </div>
-    </section>
-
-    <section class="card prose" id="two-phase">
-      <h2>2. Two-Phase Hi-Z 遮挡剔除：为什么单趟会闪烁？</h2>
-      <p>如果只用<b>上一帧的深度金字塔（PrevHiZ）</b>做一次遮挡剔除，当相机快速旋转或走出墙角时，上一帧藏在柱子后面的 Meshlet 在本帧已经暴露出来，但 PrevHiZ 仍然以为它被挡住并把它剔除——画面就会出现 <b>1 帧凭空闪现的空洞（Disocclusion Popping）</b>。</p>
-
-      <ol class="algo-steps">
-        <li><b>Phase 1（粗剔除 + 光栅化）</b>：用上一帧 Hi-Z 测试全部 Meshlet 实例。未通过视锥/背面锥的直接丢弃；<b>通过者</b>写入 <code>DrawArgs</code> 并光栅化至 VisibilityBuffer + SceneDepth；<b>被 PrevHiZ 遮挡的</b>不直接扔掉，而是追加进 <code>OccludedList</code> 候选队列！</li>
-        <li><b>构建本帧 Hi-Z 金字塔（<code>HiZBuild.usf</code>）</b>：从 Phase 1 的 <code>SceneDepth</code> 生成多级 Mip 深度图。在 <b>Reversed-Z</b> 下，每个 2×2 降采样必须取 <b><code>min(d00, d01, d10, d11)</code></b>（最远深度！），才能保证保守性——只有整个包围盒最前端都比这片区域最远的遮挡物更远，才允许判定为完全遮挡。</li>
-        <li><b>Phase 2（精准复测 + 补画）</b>：使用本帧真实 Hi-Z 对 <code>OccludedList</code> 重新做测试，所有新暴露（上一帧被挡、本帧已可见）的 Meshlet 立刻补画进 VisibilityBuffer 与 SceneDepth，再刷新一次 Hi-Z 供下一帧 Phase 1 使用。</li>
-      </ol>
-
-      <h3>交互演示：Two-Pass Hi-Z Meshlet 遮挡剔除</h3>
+    <section class="card prose" id="principle">
+      <h2>1. 流程原理：为什么用 Visibility Buffer + Two-Phase Hi-Z？</h2>
+      <p>高密度建筑场景（如 <code>Bistro</code>）单像素往往存在 5~10 层几何重叠。Visibility Buffer 光栅化阶段仅写出 4 字节/像素的 <code>R32_UINT</code>（打包 <code>MeshletInstID</code> 与 <code>LocalPrimID</code>），将昂贵的材质贴图采样与切线空间法线扰动推迟到全屏 Resolve 阶段，<b>彻底消除 Overdraw 着色浪费</b>。</p>
+      <ul>
+        <li><b>Two-Phase Hi-Z</b>：Phase 1 用<b>上一帧</b> <code>PrevHiZ</code> 粗剔除并光栅化可见簇，将被遮挡簇压入 <code>OccludedList</code>；构建本帧 Hi-Z（Reversed-Z 取 2×2 <code>min</code> 最远深度）后，Phase 2 复测补画新暴露簇，彻底杜绝单趟剔除导致的 Disocclusion 闪烁。</li>
+        <li><b>硬件双路径</b>：优先使用 <code>VK_EXT_mesh_shader</code>（<code>Task + Mesh + PS</code>）；在不支持或开启 <code>--no-mesh-shader</code> 时无缝回退至 Compute 三角形紧缩 + <code>DrawIndexedIndirect</code>。</li>
+        <li><b>M37~M39 关键修复</b>：恢复背面剔除与 Meshlet 法线锥剔除；将 <code>VisibilityBuffer</code> 切换为 <code>SRV</code> 读取以恢复硬件 DCC 带宽压缩；在 <code>VisibilityResolve</code> 中直接消费顶点切线并改用解析重心差分 <code>Bdx/Bdy</code>（禁用发散 <code>ddx/ddy</code>）；正确打包 <code>ShadingModel</code> 与 <code>ClearCoat</code>。</li>
+      </ul>
       <div class="demo-box">
-        <canvas id="cullCanvas" width="840" height="260"></canvas>
+        <canvas id="cullCanvas" width="840" height="240"></canvas>
         <div class="controls">
           <label>遮挡墙高度 <input type="range" id="wallH" min="20" max="150" value="95" /></label>
           <label>视锥张角(°) <input type="range" id="fov" min="30" max="80" value="55" /></label>
@@ -68,103 +42,128 @@
       </div>
     </section>
 
-    <section class="card prose" id="cull-math">
-      <h2>3. 视锥、背面法线锥与 Hi-Z Mip 层级公式推导</h2>
-      <p>对每个 <code>FGPUMeshletInstance</code>，<code>InstanceCull.usf</code> 按开销从低到高依次执行三重保守测试：</p>
+    <section class="card prose" id="gpudriven">
+      <h2>2. <code>GPUDrivenVisibilityPass</code> 逐 Pass 详解</h2>
 
-      <div class="math-block">
-        <div class="math-title">包围球屏幕 AABB 投影与 Reversed-Z Hi-Z 判定</div>
-        1. 将世界包围球 (Center, Radius) 的 8 个角点投射至裁剪空间 Clip = VP · (Corner, 1)<br>
-        &nbsp;&nbsp;&nbsp;若任意角点 Clip.w ≤ 1e-4（跨过近平面）→ 保守判定<b>可见</b>（绝不误剔）。<br>
-        2. 视锥测试：若 MaxNDC.x &lt; -1 || MinNDC.x &gt; 1 || MaxNDC.y &lt; -1 || MinNDC.y &gt; 1 || MaxClipZ &lt; 0 → 剔除。<br>
-        3. Hi-Z Mip 选择（让单次 2×2 采样完整覆盖包围盒屏幕尺寸）：<br>
-        &nbsp;&nbsp;&nbsp;size_px = max((MaxUV.x - MinUV.x) · HiZ_W, (MaxUV.y - MinUV.y) · HiZ_H)<br>
-        &nbsp;&nbsp;&nbsp;mip = clamp(ceil(log2(max(size_px, 1.0))), 0, HiZMipCount - 1)<br>
-        4. Reversed-Z 遮挡判据：<br>
-        &nbsp;&nbsp;&nbsp;minOccZ = min(HiZ[mip](MinUV), HiZ[mip](MaxUV), HiZ[mip](minX,maxY), HiZ[mip](maxX,minY))<br>
-        &nbsp;&nbsp;&nbsp;若 MaxClipZ &lt; minOccZ  ⇒  簇的<b>最近点</b>仍比背景区域<b>最远遮挡物</b>更远 → 安全剔除！
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>GPUDriven_Phase1_Cull &amp; GPUDriven_Phase1_Readback</h3><span class="pass-badge compute">Compute + Readback</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>FGPUScene</code> 实例/Meshlet/覆写缓冲</li><li>上一帧 <code>PrevHiZ</code>、<code>CameraMatrixBuffer</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VisibleList</code>、<code>OccludedList</code>、计数器</li><li>异步零阻塞 <code>CullReadbackBuffers[slot]</code></li></ul></div>
+        </div>
+        <p>对全部 Meshlet 实例执行视锥、背面法线锥与 <code>PrevHiZ</code>（使用 <code>PrevViewProj</code> 投影）三重保守剔除，并借助前缀和（<code>BlockScan / GlobalScan / Scatter</code>）写出紧凑列表，同步发起零阻塞剔除统计回读。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">if frustum_culled(sphere, curr_vp) or cone_culled(cone, cam_pos): discard
+if hiz_occluded(sphere, prev_vp, prev_hiz):
+    append(OccludedList, meshlet_inst_id)
+else:
+    append(VisibleList, meshlet_inst_id)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Cpp/Private/GPUDrivenVisibilityPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/InstanceCull.usf</span>
+        </div>
       </div>
 
-      <div class="code-caption">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/InstanceCull.usf</div>
-      <pre class="code">float2 MinNDC = float2(1e10, 1e10);
-float2 MaxNDC = float2(-1e10, -1e10);
-float MaxClipZ = 0.0; // Reversed-Z: closer to camera = larger Z in [0, 1]
-bool bAnyBehindNear = false;
-[unroll]
-for (uint i = 0; i &lt; 8; ++i) {
-    float3 Corner = Center + float3((i &amp; 1) ? Radius : -Radius, (i &amp; 2) ? Radius : -Radius, (i &amp; 4) ? Radius : -Radius);
-    float4 Clip = mul(CurrViewProj, float4(Corner, 1.0));
-    if (Clip.w &lt;= 1e-4) { bAnyBehindNear = true; continue; }
-    float3 NDC = Clip.xyz / Clip.w;
-    MinNDC = min(MinNDC, NDC.xy); MaxNDC = max(MaxNDC, NDC.xy); MaxClipZ = max(MaxClipZ, NDC.z);
-}
-if (bAnyBehindNear) return true;
-if (MaxNDC.x &lt; -1.0 || MinNDC.x &gt; 1.0 || MaxNDC.y &lt; -1.0 || MinNDC.y &gt; 1.0 || MaxClipZ &lt; 0.0) return false;</pre>
-      <div class="callout tip">
-        <b>注意 Phase 1 使用 <code>PrevViewProj</code> 投影 Hi-Z 坐标</b>：在 Phase 1 中，<code>HiZ</code> 来自上一帧视角，因此 <code>HMinNDC/HMaxNDC/HMaxClipZ</code> 必须用 <code>HiZViewProj</code>（即 <code>PrevViewProj</code>）投影，否则镜头平移时会去错的屏幕位置采样上一帧深度。
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>GPUDriven_Phase1_BuildMeshArgs / (ResetCompactArgs + Compact) → GPUDriven_Phase1_Raster</h3><span class="pass-badge">MeshShader / Indirect</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>VisibleList</code>、顶点/索引池、材质（Alpha-Mask 裁切）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VisibilityBuffer</code>（R32_UINT）、<code>SceneDepth</code>（D32F Reversed-Z）</li></ul></div>
+        </div>
+        <p>Mesh Shader 主路径直接生成 <code>MeshTaskArgs</code> 并调度 <code>VisibilityMeshShader.usf</code>；Compute 回退路径则通过 <code>ResetCompactArgs → TriangleCompact.usf → DrawIndexedIndirect</code> 写出紧缩三角形流并光栅化 <code>VisibilityRaster.usf</code>。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityMeshShader.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/TriangleCompact.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityRaster.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>GPUDriven_BuildHiZ_Phase1 → Phase2_Cull / Readback / Args → Phase2_Disocclusion → BuildHiZ_Final</h3><span class="pass-badge compute">Compute + Graphics</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>Phase 1 <code>SceneDepth</code> → 本帧 <code>HiZPyramid</code></li><li>Phase 1 <code>OccludedList</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>补画后的 <code>VisibilityBuffer</code> / <code>SceneDepth</code></li><li>最终静态 <code>HiZPyramid</code>（最多 8 级 R32F Mip）</li></ul></div>
+        </div>
+        <p>用 Reversed-Z <code>min()</code> 降采样生成本帧 Hi-Z 后，对 <code>OccludedList</code> 复测并补画新暴露簇（同样支持 Mesh Shader 与 Compute 紧缩双路径），再刷新一次 <code>HiZPyramid</code>。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/HiZBuild.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/InstanceCull.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>GPUDriven_VisibilityResolve</h3><span class="pass-badge">Graphics · Fullscreen</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>VisibilityBuffer</code>（SRV 恢复 DCC）、<code>SceneDepth</code></li><li>只读 Bindless 顶点/索引/材质/覆写缓冲</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>GBuffer_AlbedoMetallic</code>、<code>GBuffer_NormalRoughness</code>、<code>GBuffer_EmissiveAO</code>、<code>MotionVector</code></li></ul></div>
+        </div>
+        <p>对每个有效像素执行齐次裁剪空间重心插值（顶点 <code>w ≤ 0</code> 仍精确）、解析邻域偏导 <code>Bdx/Bdy</code> 供 <code>SampleGrad</code> 选择正确 Mip、消费顶点切线做 TBN 法线贴图扰动、写入无抖动运动向量，并正确打包 <code>ShadingModel</code> 与 <code>ClearCoat</code>。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">packed = VisibilityBuffer.Load(pixel)        // SRV 读取保持硬件 DCC 压缩
+if packed == 0: write_sky_motion_vector(); return
+(inst, prim) = unpack(packed)
+bary = eval_homogeneous_barycentrics(C0, C1, C2, ndc)
+duv_dx, duv_dy = eval_analytic_derivs(C0, C1, C2, uv, pixel_step)
+mat = sample_material_grad(inst.mat, uv, duv_dx, duv_dy)
+N = apply_normal_map_from_vertex_tangent(interp_N, interp_T, mat)
+write_gbuffer(mat, N, clear_coat, unjittered_mv)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityResolve.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>GPUDriven_RebuildHiZ_PostDynamic</h3><span class="pass-badge compute">Compute · 可选</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>合并骨骼蒙皮与植被深度后的 <code>SceneDepth</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>更新后的 <code>HiZPyramid</code>（供下游 SSGI / ReSTIR GI 步进）</li></ul></div>
+        </div>
       </div>
     </section>
 
-    <section class="card prose" id="resolve">
-      <h2>4. <code>VisibilityResolve.usf</code>：齐次裁剪空间重心坐标与解析 UV 导数</h2>
-      <p>Resolve 阶段是全屏 Compute/Pixel Pass，没有硬件光栅化插值器，必须自己算出当前像素在命中三角形 <code>(C0, C1, C2)</code> 上的<b>透视正确重心坐标</b> <code>(b0, b1, b2)</code>，以及屏幕像素对 UV 的偏导数 <code>(dUV/dx, dUV/dy)</code>（否则 <code>Sample</code> 无法选择正确的 Mipmap，远景墙面会出现严重摩尔纹闪烁）。</p>
-
-      <div class="math-block">
-        <div class="math-title">齐次裁剪空间重心坐标（即使顶点 w ≤ 0 也不崩溃）</div>
-        已知三角形三顶点在裁剪空间的齐次坐标 C0, C1, C2 ∈ ℝ⁴（仅取 (x, y, w) 分量）及像素 NDC 坐标 p = (ndc_x, ndc_y)：<br><br>
-        构造 2D 齐次边方程向量（来自矩阵 [C0.xyw, C1.xyw, C2.xyw] 的伴随矩阵/叉积）：<br>
-        &nbsp;&nbsp;E_0 = (C1.y·C2.w - C2.y·C1.w,  C2.x·C1.w - C1.x·C2.w,  C1.x·C2.y - C2.x·C1.y)<br>
-        &nbsp;&nbsp;E_1 = (C2.y·C0.w - C0.y·C2.w,  C0.x·C2.w - C2.x·C0.w,  C2.x·C0.y - C0.x·C2.y)<br>
-        &nbsp;&nbsp;E_2 = (C0.y·C1.w - C1.y·C0.w,  C1.x·C0.w - C0.x·C1.w,  C0.x·C1.y - C1.x·C0.y)<br><br>
-        对像素齐次点 P = (p.x, p.y, 1)：<br>
-        &nbsp;&nbsp;u_i = dot(E_i, P)   ⇒   b_i = u_i / (u_0 + u_1 + u_2)<br><br>
-        <b>解析偏导数（零 Quad 依赖）：</b><br>
-        在左右/上下各偏移 1 像素得到 P_x = (p.x + 2/W, p.y, 1)、P_y = (p.x, p.y - 2/H, 1)，<br>
-        直接代入同一公式求出 UV_x, UV_y，则 dUV/dx = UV_x - UV，dUV/dy = UV_y - UV，传给 <code>SampleGrad</code>！
+    <section class="card prose" id="forward">
+      <h2>3. 传统回退：<code>ForwardVisibilityPass</code></h2>
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>ForwardVisibilityPass</h3><span class="pass-badge">Graphics · Direct G-Buffer</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>场景静态网格列表、64B 材质缓冲、Bindless 纹理</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>直接写出全部 4 张 G-Buffer + <code>SceneDepth</code></li></ul></div>
+        </div>
+        <p>逐物体直接光栅化写入 G-Buffer（支持 Alpha-Mask、法线贴图、ClearCoat 与无抖动 Motion Vector），作为 GPU-Driven 的对照与回退基准。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/Forward/Cpp/Private/ForwardVisibilityPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/Forward/Shaders/GBufferBasePass.usf</span>
+        </div>
       </div>
-      <p><b>为什么比先算屏幕 2D 重心再除以 <code>w</code> 更稳？</b>当大三角形（如地面）的一个顶点在相机背后（<code>C.w &lt; 0</code>）时，直接 <code>C.xy / C.w</code> 会导致坐标翻转甚至除零飞到无穷大；而齐次边方程全程<b>不除以任何顶点自身的 <code>w</code></b>，数学上与硬件光栅化完全等价，永远精确！</p>
     </section>
 
     <section class="card prose" id="gbuffer">
-      <h2>5. 统一 G-Buffer 布局与无抖动 Motion Vector</h2>
+      <h2>4. 统一 G-Buffer 语义布局</h2>
       <table>
-        <thead><tr><th>目标纹理</th><th>像素格式</th><th>通道定义</th></tr></thead>
+        <thead><tr><th>资源名称</th><th>格式</th><th>通道定义</th></tr></thead>
         <tbody>
-          <tr><td><code>GBufferA</code></td><td><code>R8G8B8A8_UNORM</code></td><td><code>RGB</code> = BaseColor/Albedo，<code>A</code> = Metallic</td></tr>
-          <tr><td><code>GBufferB</code></td><td><code>R16G16B16A16_UNORM</code></td><td><code>RG</code> = 八面体压缩世界法线，<code>B</code> = Roughness，<code>A</code> = <code>ShadingModelId / 255</code></td></tr>
-          <tr><td><code>GBufferC</code></td><td><code>R16G16B16A16_SFLOAT</code></td><td><code>RGB</code> = HDR Emissive 自发光，<code>A</code> = AO</td></tr>
-          <tr><td><code>MotionVector</code></td><td><code>R16G16_SFLOAT</code></td><td><code>RG</code> = 无抖动前后帧屏幕速度 <code>currUV - prevUV</code>（含天空远平面重建）</td></tr>
-          <tr><td><code>SceneDepth</code></td><td><code>D32_SFLOAT</code></td><td>Reversed-Z 硬件深度缓冲（<code>Near=1, Far=0</code>）</td></tr>
+          <tr><td><code>GBuffer_AlbedoMetallic</code></td><td><code>R8G8B8A8_UNORM</code></td><td><code>RGB</code> = BaseColor，<code>A</code> = Metallic</td></tr>
+          <tr><td><code>GBuffer_NormalRoughness</code></td><td><code>R16G16B16A16_UNORM</code></td><td><code>RG</code> = 八面体世界法线，<code>B</code> = Roughness，<code>A</code> = ShadingModel / ClearCoat 编码</td></tr>
+          <tr><td><code>GBuffer_EmissiveAO</code></td><td><code>R16G16B16A16_SFLOAT</code></td><td><code>RGB</code> = HDR Emissive，<code>A</code> = AO</td></tr>
+          <tr><td><code>MotionVector</code></td><td><code>R16G16_SFLOAT</code></td><td><code>RG</code> = 无抖动屏幕空间速度（<code>CurrUV - PrevUV</code>）</td></tr>
+          <tr><td><code>SceneDepth</code></td><td><code>D32_SFLOAT</code></td><td>Reversed-Z 硬件深度缓冲</td></tr>
         </tbody>
       </table>
-      <div class="code-caption">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityResolve.usf</div>
-      <pre class="code">// 计算无抖动运动矢量（TAA Halton 抖动偏移不污染速度场）
-float4 CurrClipUnjit = mul(ViewProjMatrixUnjittered, float4(WorldPos, 1.0));
-float4 PrevClipUnjit = mul(PrevViewProjMatrixUnjittered, float4(PrevWorldPos, 1.0));
-float2 CurrUV = (CurrClipUnjit.xy / CurrClipUnjit.w) * 0.5 + 0.5;
-float2 PrevUV = (PrevClipUnjit.xy / PrevClipUnjit.w) * 0.5 + 0.5;
-OutMotionVector = CurrUV - PrevUV;</pre>
-      <div class="callout tip">
-        <b>M15 零阻塞 GPU Cluster 剔除统计回读</b>：<code>FGPUDrivenVisibilityPass</code> 按 <code>GMaxFramesInFlight</code> 维护 16B 的 <code>CullReadbackBuffers[2]</code>，每帧记录 <code>Phase1Visible / Phase2Visible</code>，在后续帧对应 Fence 完成后异步回读至 <code>FGPUCullStats</code>（总簇数、Phase1/Phase2 存活数、剔除率），零 <code>vkWaitForFences</code> 阻塞地喂给编辑器几何统计 UI。
-      </div>
-      <div class="callout tip">
-        <b>Alpha Masked 植被剔除与 M16 法线映射</b>：<code>VisibilityRaster.usf</code> 与 <code>CSMDepth.usf</code> 均读取 <code>FGPUMaterialData.Flags</code>（<code>bit0=bAlphaMasked, high16=AlphaCutoff*65535</code>）执行 <code>discard</code>；<code>GBufferBasePass.usf</code> 与 <code>VisibilityResolve.usf</code> 解包 64B <code>FGPUMaterialData</code> 中的 <code>NormalTexIdx</code>（<code>EmissiveTexIdx &gt;&gt; 16</code>）与 <code>NormalScale</code> 进行切线空间法线扰动后八面体编码写入 <code>GBufferB</code>。
-      </div>
     </section>
 
-    <section class="card" id="tree">
-      <h2>6. 代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/Features/Visibility/
-├── Forward/
-│   ├── Cpp/{Public,Private}/ForwardVisibilityPass.*
-│   └── Shaders/GBufferBasePass.usf         # 支持 Alpha Mask、64B 法线贴图、ShadingModel 与无抖动 MotionVector
-└── GPUDriven/
-    ├── Cpp/{Public,Private}/GPUDrivenVisibilityPass.* # 含零阻塞 CullReadbackBuffers 异步统计
-    └── Shaders/
-        ├── InstanceCull.usf                # Phase1CullCS / Phase2CullCS（视锥 + 法线锥 + Hi-Z）
-        ├── HiZBuild.usf                    # HiZMip0CS + HiZDownsampleCS（Reversed-Z 最小深度）
-        ├── VisibilityRaster.usf            # 仅写 R32_UINT (MeshletInstID + PrimID)
-        └── VisibilityResolve.usf           # 64B FGPUMaterialData 读取、法线贴图、齐次重心插值与 G-Buffer 重建</pre>
+    <section class="card" id="files">
+      <h2>5. 对应源码文件</h2>
+      <div class="file-list">
+        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Cpp/Private/GPUDrivenVisibilityPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/InstanceCull.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/HiZBuild.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityMeshShader.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/TriangleCompact.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityRaster.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/GPUDriven/Shaders/VisibilityResolve.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/Forward/Cpp/Private/ForwardVisibilityPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Visibility/Forward/Shaders/GBufferBasePass.usf</span>
+      </div>
     </section>
 
     <div class="page-nav"><a href="04-AssetCore.html">← 04 AssetCore</a><a href="06-Shadows.html">06 Shadows →</a></div>
@@ -173,36 +172,25 @@ OutMotionVector = CurrUV - PrevUV;</pre>
 <script src="assets/common.js"></script>
 <script>
 (() => {
-  const s = UnicornDoc.setupCanvas("cullCanvas", 840, 260);
+  const s = UnicornDoc.setupCanvas("cullCanvas", 840, 240);
   if (!s) return;
   const { ctx, w, h } = s;
   const wallEl = document.getElementById("wallH"), fovEl = document.getElementById("fov");
   const objs = [];
-  for (let i = 0; i < 18; i++) {
-    objs.push({ x: 320 + (i % 6) * 78, y: 40 + Math.floor(i / 6) * 82 + ((i % 2) * 14 - 7), r: 16 });
-  }
+  for (let i = 0; i < 18; i++) objs.push({ x: 320 + (i % 6) * 78, y: 36 + Math.floor(i / 6) * 78 + ((i % 2) * 14 - 7), r: 15 });
   function draw() {
     ctx.clearRect(0, 0, w, h);
     const cam = { x: 80, y: h / 2 };
     const halfFov = (+fovEl.value * Math.PI / 180) * 0.5;
     const wallX = 270, wh = +wallEl.value;
     const wallY0 = h / 2 - wh / 2, wallY1 = h / 2 + wh / 2;
-
-    ctx.fillStyle = "rgba(79,168,255,0.08)";
-    ctx.strokeStyle = "#4fa8ff"; ctx.lineWidth = 1.5;
+    ctx.fillStyle = "rgba(79,168,255,0.08)"; ctx.strokeStyle = "#4fa8ff"; ctx.lineWidth = 1.5;
     ctx.beginPath(); ctx.moveTo(cam.x, cam.y);
     ctx.lineTo(cam.x + 740, cam.y - Math.tan(halfFov) * 740);
     ctx.lineTo(cam.x + 740, cam.y + Math.tan(halfFov) * 740);
     ctx.closePath(); ctx.fill(); ctx.stroke();
-
-    const sy0 = cam.y + (wallY0 - cam.y) * ((w - cam.x) / (wallX - cam.x));
-    const sy1 = cam.y + (wallY1 - cam.y) * ((w - cam.x) / (wallX - cam.x));
-    ctx.fillStyle = "rgba(245,182,66,0.12)";
-    ctx.beginPath(); ctx.moveTo(wallX, wallY0); ctx.lineTo(w, sy0); ctx.lineTo(w, sy1); ctx.lineTo(wallX, wallY1); ctx.closePath(); ctx.fill();
-
     ctx.fillStyle = "#64748b"; ctx.fillRect(wallX - 6, wallY0, 12, wh);
     ctx.fillStyle = "#e6edf7"; ctx.beginPath(); ctx.arc(cam.x, cam.y, 7, 0, Math.PI * 2); ctx.fill();
-
     let vis = 0, frust = 0, occ = 0;
     for (const o of objs) {
       const ang = Math.abs(Math.atan2(o.y - cam.y, o.x - cam.x));
@@ -215,7 +203,7 @@ OutMotionVector = CurrUV - PrevUV;</pre>
       }
       ctx.fillStyle = st === "vis" ? "#3dd5b0" : (st === "occ" ? "#f5b642" : "#475569");
       ctx.beginPath(); ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2); ctx.fill();
-      ctx.fillStyle = "#090c12"; ctx.font = "700 10px Consolas, monospace";
+      ctx.fillStyle = "#090c12"; ctx.font = "700 9.5px Consolas, monospace";
       ctx.fillText(st === "vis" ? "DRAW" : (st === "occ" ? "HiZ" : "FR"), o.x - 11, o.y + 3);
     }
     document.getElementById("cullStat").textContent = `保留绘制: ${vis} · Hi-Z 遮挡剔除: ${occ} · 视锥剔除: ${frust}`;

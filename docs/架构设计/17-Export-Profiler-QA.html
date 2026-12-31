@@ -11,13 +11,13 @@
   <main class="main">
     <div class="hero">
       <h1>17 · 三线程剖析器、跨平台导出与自动化质量门禁</h1>
-      <p>汇总引擎工程可观测性与交付基础设施：<b><code>FThreadTimelineProfiler</code> 四泳道硬件校准时间轴剖析（M15-0 / M19-4）</b>、<b><code>Source/Export/</code> 跨平台打包架构（M18，仅 Windows <code>.exe</code> 已验收）</b>、<b>全仓 51 个 Shader 契约检查与 10 用例视觉回归门禁</b>，以及严格的工程诚实度红线与 M20 ~ M22 演进路线。</p>
+      <p>汇总引擎工程可观测性与交付基础设施：<b><code>FThreadTimelineProfiler</code> 四泳道硬件校准时间轴（含独立 <code>FrameBegin/End</code> GPU 跨度）</b>、<b><code>Source/Export/</code> 跨平台打包与诚实状态矩阵</b>、以及 <b>73 个 Shader 契约检查、CTest 4/4 与视觉回归门禁</b>。</p>
       <div class="badges">
         <span class="badge blue">Calibrated Timestamps</span>
         <span class="badge">Windows .exe ✅</span>
-        <span class="badge danger">Android/Web/WebGPURHI 未闭环</span>
-        <span class="badge warn">51 Shaders · 0 违规</span>
-        <span class="badge purple">CTest 4/4 · 回归 10/10</span>
+        <span class="badge">NGX DLSS/DLRR ✅</span>
+        <span class="badge danger">Android/Web/Linux/WebGPU 🚧</span>
+        <span class="badge warn">73 Shaders · 0 违规</span>
       </div>
     </div>
 
@@ -26,34 +26,18 @@
       <a href="#profiler">1. 三线程剖析与硬件时钟校准</a>
       <a href="#export">2. 跨平台导出与诚实状态矩阵</a>
       <a href="#qa">3. 自动化质量门禁体系</a>
-      <a href="#roadmap">4. 工程诚实度红线与 M20~M22</a>
-      <a href="#tree">5. 目录结构</a>
+      <a href="#files">4. 对应源码与脚本</a>
     </nav>
 
     <section class="card prose" id="profiler">
-      <h2>1. 三线程流水线时间轴剖析器与硬件时钟校准（M15-0 / M19-4）</h2>
-      <p>为定位真实瓶颈泳道与 CPU/GPU 并行重叠效率，引擎在 <code>Core</code> 模块内置 <code>FThreadTimelineProfiler</code>（256 帧环形缓冲、每帧 64 Span、12 类 <code>ESpanCategory</code>），并在编辑器中渲染 4 条实时泳道：<code>GameThread</code>、<code>RenderThread</code>、<code>RHIThread</code> 与 <code>GPUQueue</code>。</p>
-
-      <div class="compare-grid">
-        <div class="compare-box bad">
-          <h4>M19-4 之前（已废弃并彻底移除）</h4>
-          <ul>
-            <li>硬编码 <code>XferEv.EndUs = TNow + 50</code> 假“资源传输”Span。</li>
-            <li>在 <code>vkQueueSubmit2</code> 后用 CPU <code>NowUs()</code> 拼接上一帧 <code>PassGpuTimesMs</code>，伪造与 CPU 因果对齐的实时 <code>GPUQueue</code> 泳道。</li>
-          </ul>
-        </div>
-        <div class="compare-box good">
-          <h4>M19-4 之后（诚实校准测量）</h4>
-          <ul>
-            <li>探测并接入 <b><code>VK_KHR_calibrated_timestamps</code> / <code>VK_EXT_calibrated_timestamps</code></b>，将 GPU Tick 精确换算到 CPU QPC 微秒域。</li>
-            <li>若硬件不支持校准扩展，<code>bGpuLaneCalibrated = false</code>，UI 明确标注“上一已完成帧相对耗时分布”，绝不伪装成实时硬件泳道。</li>
-          </ul>
-        </div>
-      </div>
-
-      <h3>交互演示：4 泳道时间轴并行重叠与时钟校准状态</h3>
+      <h2>1. 三线程时间轴剖析器与真实 GPU 测量</h2>
+      <ul>
+        <li><b>四泳道可视化</b>：<code>GameThread</code>、<code>RenderThread</code>、<code>RHIThread</code> 与 <code>GPUQueue</code>（256 帧环形缓冲，每帧 64 Span）。</li>
+        <li><b>全局 <code>FrameBegin / FrameEnd</code> 时间戳</b>：在帧首尾单独记录 GPU 跨度，避免把可重叠 Pass 的 <code>TOP_OF_PIPE ~ BOTTOM_OF_PIPE</code> 耗时错误相加。</li>
+        <li><b>硬件时钟校准</b>：接入 <code>VK_KHR/EXT_calibrated_timestamps</code> 将 GPU Tick 换算至 CPU 微秒域；若设备不支持，UI 明确标注“上一已完成帧相对耗时分布”，绝不伪造实时耗时。</li>
+      </ul>
       <div class="demo-box">
-        <canvas id="profilerCanvas" width="840" height="250"></canvas>
+        <canvas id="profilerCanvas" width="840" height="240"></canvas>
         <div class="controls">
           <label>GPU 负载(ms) <input type="range" id="gpuLoad" min="3" max="16" value="7" /></label>
           <button type="button" id="calibBtn" class="active">硬件时钟校准: 已启用</button>
@@ -63,134 +47,110 @@
     </section>
 
     <section class="card prose" id="export">
-      <h2>2. 跨平台游戏导出与资产烘焙体系（M18）</h2>
-      <p>导出子系统独立于运行时，隔离在 <code>Source/Export/</code> 目录中，通过 <code>IGameExporter</code> 与 <code>FGameExporterRegistry</code> 统一调度：</p>
-
-      <div class="diagram-flow">
-        <div class="flow-box"><b>编辑器弹窗 / CLI</b><small>--export-platform</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>FAssetCooker</b><small>目标场景与渲染图打包</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>离线 Shader 编译</b><small>Shaders/Compiled/*.spv</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>FGameManifest</b><small>GameManifest.json</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>独立运行包</b><small>FPaths::IsPackagedBuild()</small></div>
-      </div>
-
-      <h3>各平台与相关后端诚实状态矩阵（严格对齐 <code>AGENTS.md</code>）</h3>
+      <h2>2. 跨平台导出与各后端诚实状态矩阵</h2>
+      <p>严格对齐 <code>AGENTS.md</code> 工程诚实度红线，所有未完成端到端实机验证的模块均如实标注：</p>
       <table>
-        <thead><tr><th>目标 / 模块</th><th>当前状态</th><th>真实能力边界说明</th><th>后续真实现里程碑</th></tr></thead>
+        <thead><tr><th>目标 / 模块</th><th>当前状态</th><th>真实能力边界说明</th><th>里程碑追踪</th></tr></thead>
         <tbody>
           <tr>
-            <td><b>Windows <code>.exe</code> 独立发布包</b></td>
+            <td><b>Windows <code>.exe</code> 独立包</b></td>
             <td>✅ 已实机验收</td>
-            <td><code>WindowsGameExporter</code> 拷贝 <code>UnicornGame.exe</code>、运行库、Cooked 场景、<code>GameManifest.json</code> 与离线 <code>Shaders/Compiled/*.spv</code>，已实测脱离源码与 <code>VULKAN_SDK</code> 独立零报错运行。</td>
-            <td>已闭环</td>
+            <td>打包 <code>UnicornGame.exe</code>、运行库、Cooked 场景、<code>GameManifest.json</code> 与离线 <code>Shaders/Compiled/*.spv</code>，脱离源码与 <code>VULKAN_SDK</code> 独立零报错运行。</td>
+            <td><a href="../开发计划/00-里程碑总览.md">M18</a></td>
           </tr>
           <tr>
-            <td><b>Android 导出</b></td>
-            <td>🚧 [工程模板 / 未出 APK]</td>
-            <td><code>AndroidGameExporter</code> 目前仅生成 Gradle/NDK 工程模板，<code>CMakeLists.txt</code> 未完成交叉编译产出 <code>arm64-v8a/libUnicornGame.so</code>，<b>严禁宣称可出 <code>.apk</code></b>。</td>
-            <td><b>M22-2</b></td>
-          </tr>
-          <tr>
-            <td><b>Web 导出</b></td>
-            <td>🚧 [静态网格预览页]</td>
-            <td><code>WebGameExporter</code> 目前生成轻量静态网格 WebGPU 预览页与 README/一键预览脚本，<b>未调用 <code>em++</code> 编译引擎 C++ 本体，非引擎 WASM 运行时</b>。</td>
-            <td><b>M22-4</b></td>
+            <td><b>NVIDIA NGX <code>DLSS-SR / DLRR</code></b></td>
+            <td>✅ 已接入真实 SDK</td>
+            <td>链接 <code>NVIDIA NGX SDK v310.5.3</code>，完整实现 <code>EvaluateSuperResolution</code> 与 <code>EvaluateRayReconstruction</code>（含光栅化统一 <code>DLUnified</code> 与纯光追 DLRR）；非 RTX 自动无缝回退 <code>TAA / SVGF</code>。</td>
+            <td><a href="../开发计划/00-里程碑总览.md">M22-1</a></td>
           </tr>
           <tr>
             <td><b><code>WebGPURHI</code></b></td>
-            <td>🚧 [Stub / 能力声明占位]</td>
-            <td><code>Source/Runtime/WebGPURHI/</code> 仅保留 16 槽位静态 BindGroup 能力声明供编译验证，<b>未接入真实 <code>wgpu*</code> 资源与 <code>wgpuQueueSubmit</code> 闭环</b>。</td>
-            <td><b>M22-3</b></td>
+            <td>🚧 清屏/拷贝回放</td>
+            <td><code>[Device/Resource + Clear/Copy Replay Only]</code>：已接入 <code>wgpu-native v27.0.4.1</code> 基础缓冲/纹理/采样器与 <code>CopyBuffer / BeginRendering / EndRendering</code> 回放；完整 SPIR-V→WGSL 绘制/计算管线回放待实现。</td>
+            <td><a href="../开发计划/00-里程碑总览.md">M22-3</a></td>
           </tr>
           <tr>
-            <td><b><code>DLSS-SR / DLRR</code></b></td>
-            <td>🚧 [Fallback Stub]</td>
-            <td><code>FNvidiaDLSSContext</code> 与 <code>DLRRGuidePack.usf</code> 已搭建接口与双分辨率解耦；<b>未链接真实 NGX SDK</b>，运行期自动无缝回退至 <code>TAAPass / SVGF</code>。</td>
-            <td><b>M22-1</b></td>
+            <td><b>Android 导出</b></td>
+            <td>🚧 工程模板</td>
+            <td><code>[仅 Gradle/NDK 工程模板，未产出 libUnicornGame.so 与 .apk]</code>，禁止宣称可出 <code>.apk</code>。</td>
+            <td><a href="../开发计划/00-里程碑总览.md">M22-2</a></td>
+          </tr>
+          <tr>
+            <td><b>Web 导出</b></td>
+            <td>🚧 静态预览页</td>
+            <td><code>[静态网格 WebGPU 预览页导出，非 Emscripten 引擎本体运行时]</code>。</td>
+            <td><a href="../开发计划/00-里程碑总览.md">M22-4</a></td>
+          </tr>
+          <tr>
+            <td><b>Linux 跨平台</b></td>
+            <td>🚧 代码与 CI 就绪</td>
+            <td>CMake / POSIX 适配层 / <code>scripts/build_linux.sh</code> / <code>.github/workflows/linux-build.yml</code> 已就绪，待 Linux 实机或 CI Runner 验收。</td>
+            <td><a href="../开发计划/00-里程碑总览.md">M24</a></td>
           </tr>
         </tbody>
       </table>
     </section>
 
     <section class="card prose" id="qa">
-      <h2>3. 自动化质量门禁体系（M13 / M15 / M19）</h2>
+      <h2>3. 自动化质量门禁体系</h2>
       <table>
-        <thead><tr><th>门禁脚本 / 套件</th><th>覆盖范围</th><th>核心断言与 M19 验收结果</th></tr></thead>
+        <thead><tr><th>门禁脚本 / 套件</th><th>覆盖范围</th><th>核心断言</th></tr></thead>
         <tbody>
           <tr>
-            <td><code>tools/check_shader_contracts.py</code></td>
-            <td>全仓 <b>51 个</b> <code>.usf / .ush / .slang</code>（排除 <code>SharedGpuTypes.h</code>）</td>
-            <td>4 条静态规则：禁止自定义 <code>LoadMat4*</code> 定义、禁止无类型 <code>.Load/.Store</code>、禁止带裸偏移魔数的 <code>.Load&lt;T&gt;()</code>、禁止封装函数传裸偏移。<b>结果：0 违规</b>。</td>
+            <td><code>scripts/tools/check_shader_contracts.py</code></td>
+            <td>全仓 <b>73 个</b> <code>.usf / .ush / .slang</code>（64 + 8 + 1）</td>
+            <td>禁止裸字节偏移/步长魔数与绕过辅助函数，强制 0 违规。</td>
           </tr>
           <tr>
-            <td><code>tools/verify_regression.py</code><br><code>run_regression.bat</code></td>
-            <td>10 组确定性机位与特性回归（含 Sponza 4 预设、TAA Off、DLSS/DLRR 回退、CornellBox ReSTIR/SSGI）</td>
-            <td>开启 <code>UNICORN_SYNC_VALIDATION=1</code> 断言 <code>ValidationErrors == 0</code>；SSIM ≥ 0.985；图像健康度门禁拦截 NaN/Inf（<code>alpha &lt; 255</code> 哨兵）、过暗/过爆与行间断层（<code>seam_1px / seam_2px</code>）。<b>结果：10/10 PASS</b>。</td>
+            <td><code>scripts/tools/verify_regression.py</code><br><code>scripts/run_regression.bat</code></td>
+            <td>多场景固定机位视觉回归与健康度检测</td>
+            <td><code>UNICORN_SYNC_VALIDATION=1</code> 下 <code>ValidationErrors == 0</code>；拦截 NaN/Inf（<code>alpha &lt; 255</code> 哨兵）、过暗/过爆与行间断层。</td>
           </tr>
           <tr>
-            <td>CTest 单元测试</td>
+            <td><code>CTest</code>（<code>Tests/CMakeLists.txt</code>）</td>
             <td><code>CoreTests</code> / <code>RDGTests</code> / <code>AssetTests</code> / <code>EngineTests</code></td>
-            <td>覆盖数学/任务图/RDG 依赖与别名/资产缓存/动态点光阴影图集分配等核心不变量。<b>结果：4/4 PASS</b>。</td>
-          </tr>
-          <tr>
-            <td>VMA 显存别名实测</td>
-            <td><code>--rdg-aliasing off</code> vs <code>--rdg-aliasing on</code></td>
-            <td>通过 <code>vmaGetHeapBudgets</code> 实测真实 GPU <code>allocationBytes</code>：<b>775.86 MB → 750.06 MB</b>（实测物理节省 25.80 MB，0 Validation Error）。</td>
+            <td>4 套 C++ 单元测试覆盖数学、任务图、RDG 拓扑/别名、资产缓存、导出注册与运行时子系统。</td>
           </tr>
         </tbody>
       </table>
     </section>
 
-    <section class="card prose" id="roadmap">
-      <h2>4. 工程诚实度红线与 M20 ~ M22 整改路线</h2>
-      <p>全部协作红线已固化于仓库根目录 <code>AGENTS.md</code>：禁止空壳冒充已落地、禁止“算完即扔”的假优化、禁止伪造剖析数据、禁止绕过静态检查、禁止靠死板 Clamp 掩盖辐射度学错误。</p>
-      <ol class="algo-steps">
-        <li><b>M20（P0 · Vulkan RHI 与三线程并发安全）</b>：<code>UpdateBuffer</code> 迁至帧级 Linear Staging Ring Buffer、消除运行期 <code>ImmediateSubmit</code>、<code>FRenderGraphAsset</code> 帧快照隔离、<code>SkeletalSkinningPass</code> Per-Instance 真 RDG 依赖与全局 <code>FrameBegin/End</code> GPU 时间戳跨度。</li>
-        <li><b>M21（P1 · GPUScene 动态光追与辐射度学纠偏）</b>：修复动态物体急停残留幽灵 Motion Vector、动态 TLAS 与自发光三角形表同步、<code>VisibilityResolve.usf</code> 移除发散 <code>ddx/ddy</code> 改用解析 <code>Bdx/Bdy</code>、光追 Alpha-Masked 裁切、ReSTIR 对称 Pairwise MIS / 前置 <code>HistM</code> 限幅、DDGI 八面体 UV 纠偏与 <code>LightingComposite</code> 菲涅尔漫反射能量守恒。</li>
-        <li><b>M22（P2 · 四项路线 A 真实现）</b>：<code>M22-1</code> NVIDIA NGX DLSS-SR/DLRR、<code>M22-2</code> Android NDK <code>libUnicornGame.so</code> 真 <code>.apk</code>、<code>M22-3</code> 原生 <code>wgpu*</code> WebGPURHI 与 WGSL 转译、<code>M22-4</code> Emscripten <code>.wasm + .js + .data</code> Web 导出。</li>
-      </ol>
+    <section class="card" id="files">
+      <h2>4. 对应源码与脚本</h2>
+      <div class="file-list">
+        <span class="file-tag">Source/Export/Common/GameExporter.cpp</span>
+        <span class="file-tag">Source/Export/Common/AssetCooker.cpp</span>
+        <span class="file-tag">Source/Export/Common/GameManifest.cpp</span>
+        <span class="file-tag">Source/Export/Windows/WindowsGameExporter.cpp</span>
+        <span class="file-tag">Source/Export/Android/AndroidGameExporter.cpp</span>
+        <span class="file-tag">Source/Export/Web/WebGameExporter.cpp</span>
+        <span class="file-tag">scripts/tools/check_shader_contracts.py</span>
+        <span class="file-tag">scripts/tools/verify_regression.py</span>
+        <span class="file-tag">scripts/run_regression.bat</span>
+        <span class="file-tag">scripts/build_linux.sh</span>
+        <span class="file-tag">Tests/CMakeLists.txt</span>
+      </div>
     </section>
 
-    <section class="card" id="tree">
-      <h2>5. 目录结构</h2>
-      <pre class="tree">Source/Export/
-├── Common/
-│   ├── GameExportTypes.h          # EExportPlatform / FGameExportConfig / FExportProgress
-│   ├── GameExporter.{h,cpp}       # IGameExporter / FGameExporterRegistry
-│   ├── AssetCooker.{h,cpp}        # 场景与平台 RenderGraph 打包
-│   └── GameManifest.{h,cpp}       # GameManifest.json 序列化
-├── Windows/WindowsGameExporter.*  # ✅ 已验收独立 .exe 发布包 + 离线 SPV
-├── Android/AndroidGameExporter.*  # 🚧 [仅 Gradle/NDK 工程模板，见 M22-2]
-└── Web/WebGameExporter.*          # 🚧 [静态网格 WebGPU 预览页导出，见 M22-4]
-tools/
-├── check_shader_contracts.py      # 全仓 51 个 .usf/.ush/.slang 静态契约门禁 (0 违规)
-└── verify_regression.py           # 10 用例视觉回归、Sync Validation 与图像健康度门禁</pre>
-    </section>
-
-    <div class="page-nav"><a href="16-PostProcess-Engine-Editor.html">← 16 TAA/DLSS* · 后处理 · 编辑器</a><a href="index.html">返回 00 架构总览 →</a></div>
+    <div class="page-nav"><a href="18-PathTracing.html">← 18 纯光追管线</a><a href="index.html">返回 00 架构总览 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
 <script>
 (() => {
-  const s = UnicornDoc.setupCanvas("profilerCanvas", 840, 250);
+  const s = UnicornDoc.setupCanvas("profilerCanvas", 840, 240);
   if (!s) return;
   const { ctx, w, h } = s;
   const gpuEl = document.getElementById("gpuLoad");
   const calibBtn = document.getElementById("calibBtn");
   let calibrated = true;
-
   calibBtn.onclick = () => {
     calibrated = !calibrated;
     calibBtn.classList.toggle("active", calibrated);
     calibBtn.textContent = calibrated ? "硬件时钟校准: 已启用" : "硬件时钟校准: 未启用 (相对分布)";
     draw();
   };
-
   function draw() {
     ctx.clearRect(0, 0, w, h);
     const gpuMs = +gpuEl.value;
@@ -199,42 +159,29 @@ tools/
     const actual = Math.max(gtMs, rtMs, rhiMs, gpuMs);
     const hiddenPct = Math.max(0, (1 - actual / serial) * 100);
     const sc = 28;
-
     const lanes = [
-      { label: "GameThread",   y: 34,  segs: [[0, 2.0, "#14b8a6", "Logic"], [2.0, 1.2, "#06b6d4", "Sync"], [3.2, 1.0, "#ec4899", "UI"]] },
-      { label: "RenderThread", y: 84,  segs: [[2.4, 1.6, "#8b5cf6", "RDG"], [4.0, 2.2, "#3b82f6", "Record"], [6.2, 1.8, "#f59e0b", "GI Build"]] },
-      { label: "RHIThread",    y: 134, segs: [[4.8, 1.0, "#f97316", "Xfer"], [5.8, 1.8, "#3b82f6", "Replay"], [7.6, 1.0, "#eab308", "Submit"]] },
-      { label: "GPUQueue",     y: 184, segs: calibrated
+      { label: "GameThread",   y: 30,  segs: [[0, 2.0, "#14b8a6", "Logic"], [2.0, 1.2, "#06b6d4", "Snap"], [3.2, 1.0, "#ec4899", "UI"]] },
+      { label: "RenderThread", y: 78,  segs: [[2.4, 1.6, "#8b5cf6", "RDG"], [4.0, 2.2, "#3b82f6", "Record"], [6.2, 1.8, "#f59e0b", "GI"]] },
+      { label: "RHIThread",    y: 126, segs: [[4.8, 1.0, "#f97316", "Stage"], [5.8, 1.8, "#3b82f6", "Replay"], [7.6, 1.0, "#eab308", "Submit"]] },
+      { label: "GPUQueue",     y: 174, segs: calibrated
         ? [[6.4, gpuMs * 0.28, "#84cc16", "Cull"], [6.4 + gpuMs * 0.28, gpuMs * 0.50, "#f59e0b", "Light/GI"], [6.4 + gpuMs * 0.78, gpuMs * 0.22, "#a855f7", "PP"]]
         : [[0.0, gpuMs * 0.28, "#64748b", "Prev Cull"], [gpuMs * 0.28, gpuMs * 0.50, "#64748b", "Prev GI"], [gpuMs * 0.78, gpuMs * 0.22, "#64748b", "Prev PP"]] }
     ];
-
     for (const lane of lanes) {
       ctx.fillStyle = "#e6edf7"; ctx.font = "600 12px Consolas, monospace";
       ctx.fillText(lane.label, 14, lane.y + 22);
-      ctx.fillStyle = "rgba(255,255,255,0.03)";
-      ctx.fillRect(126, lane.y, w - 144, 34);
+      ctx.fillStyle = "rgba(255,255,255,0.03)"; ctx.fillRect(126, lane.y, w - 144, 34);
       for (const [st, dur, col, lbl] of lane.segs) {
-        const x = 126 + st * sc;
-        const bw = Math.max(22, dur * sc - 2);
-        ctx.fillStyle = col + "cc";
-        ctx.beginPath(); ctx.roundRect(x, lane.y + 2, bw, 30, 5); ctx.fill();
+        const x = 126 + st * sc, bw = Math.max(22, dur * sc - 2);
+        ctx.fillStyle = col + "cc"; ctx.beginPath(); ctx.roundRect(x, lane.y + 2, bw, 30, 5); ctx.fill();
         ctx.fillStyle = "#090c12"; ctx.font = "700 10.5px Consolas, monospace";
         if (bw > 34) ctx.fillText(lbl, x + 6, lane.y + 21);
       }
     }
-
     ctx.fillStyle = "#9aa7bd"; ctx.font = "11.5px Microsoft YaHei, sans-serif";
-    ctx.fillText(
-      calibrated
-        ? "VK_KHR/EXT_calibrated_timestamps 已启用：GPUQueue 与 CPU 线程处于同一 QPC 微秒时钟域"
-        : "未支持校准扩展：左侧灰色条仅为上一已完成帧相对耗时分布，禁止与 CPU 泳道做因果对齐",
-      126, 238
-    );
-    document.getElementById("profStat").textContent =
-      `串行 ${serial.toFixed(1)}ms · 实际 ${actual.toFixed(1)}ms · 时间隐藏率 ${hiddenPct.toFixed(0)}%`;
+    ctx.fillText(calibrated ? "VK_KHR/EXT_calibrated_timestamps 已启用：GPUQueue 与 CPU 线程处于同一微秒时钟域" : "未支持校准扩展：灰色条仅为上一已完成帧相对耗时分布", 126, 228);
+    document.getElementById("profStat").textContent = `串行 ${serial.toFixed(1)}ms · 实际 ${actual.toFixed(1)}ms · 时间隐藏率 ${hiddenPct.toFixed(0)}%`;
   }
-
   gpuEl.oninput = draw;
   draw();
 })();

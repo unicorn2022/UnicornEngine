@@ -10,178 +10,106 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>07 · DeferredLighting 延迟光照阶段（Standard / Clustered）</h1>
-      <p>读取 <code>GBufferA/B/C(HDR Emissive)</code> 与 <code>SceneDepth</code>，执行基于物理的 <b>Cook-Torrance GGX 微表面 BRDF</b>、<b>M16 Kulla-Conty / Turquin 多散射能量补偿</b>、<b>Split-Sum 近似 IBL</b>、多 <code>ShadingModelID</code> 分发及 CSM / 动态点光阴影，支持 <code>Standard</code> 与 <b><code>Clustered 16×9×24</code></b>（最多 1,024 盏动态点光源）。</p>
-      <div class="badges"><span class="badge blue">Cook-Torrance GGX</span><span class="badge">Kulla-Conty 多散射补偿</span><span class="badge">Clustered 16×9×24</span><span class="badge warn">≤ 1024 动态点光源</span></div>
+      <h1>07 · DeferredLighting 延迟光照阶段（Clustered / Standard）</h1>
+      <p>消费 G-Buffer 与 <code>ShadowAtlas</code>，执行 Cook-Torrance 微表面 PBR、多散射能量补偿与 <b>M39-3 <code>ClearCoat</code> 双层菲涅尔能量守恒</b>。默认使用 <b><code>ClusteredDeferredLightingPass</code>（<code>16×9×24 = 3,456</code> 簇，支持最多 1,024 动态点光源）</b>，可热切换 <code>StandardDeferredLightingPass</code>。</p>
+      <div class="badges"><span class="badge blue">Clustered 16×9×24</span><span class="badge">最多 1,024 点光源</span><span class="badge">ClearCoat 双层守恒</span><span class="badge">多散射补偿</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#pbr">1. Cook-Torrance 微表面 PBR 推导</a>
-      <a href="#ibl">2. 能量守恒与 Karis EnvBRDFApprox</a>
-      <a href="#shading">3. 多着色模型分发</a>
-      <a href="#clustered">4. Clustered 3D 光源剔除推导</a>
-      <a href="#code">5. 源码剖析</a>
-      <a href="#tree">6. 目录结构</a>
+      <a href="#pbr">1. 光照原理与 ClearCoat 双层能量守恒</a>
+      <a href="#clustered">2. ClusteredDeferredLightingPass 逐 Pass 详解</a>
+      <a href="#standard">3. StandardDeferredLightingPass</a>
+      <a href="#files">4. 对应源码文件</a>
     </nav>
 
     <section class="card prose" id="pbr">
-      <h2>1. 渲染方程与 Cook-Torrance 微表面 PBR 完整推导</h2>
-      <p>基于物理的渲染（PBR）旨在求解 Kajiya 反射方程中的直接光照部分：对于着色点表面法线 <code>N</code>、视线 <code>V</code> 和光源方向 <code>L</code>（半程向量 <code>H = normalize(V + L)</code>），直接反射辐射度为：</p>
-
-      <div class="math-block">
-        <div class="math-title">Cook-Torrance BRDF（镜面微表面 + 能量守恒漫反射）</div>
-        L_o(V) = Σ_i  [ k_D · BaseColor / π  +  (D · G · F) / (4 · (N·V) · (N·L)) ] · L_i · max(N·L, 0)<br><br>
-        ① <b>GGX / Trowbridge-Reitz 法线分布函数 D(H)</b>（描述有多少微表面法线朝向 H）：<br>
-        &nbsp;&nbsp;&nbsp;α = Roughness² ,   D = α² / [ π · ( (N·H)² · (α² - 1) + 1 )² ]<br>
-        &nbsp;&nbsp;&nbsp;→ 比 Blinn-Phong 拥有更自然的“长拖尾柔和光晕”，能更真实表现金属拉丝与磨砂塑料。<br><br>
-        ② <b>Smith-Schlick 几何遮蔽项 G(V, L)</b>（微表面互相自阴影/遮挡）：<br>
-        &nbsp;&nbsp;&nbsp;k = (Roughness + 1)² / 8 ,   G_1(X) = (N·X) / [ (N·X)(1 - k) + k ] ,   G = G_1(V) · G_1(L)<br><br>
-        ③ <b>Schlick 菲涅尔近似 F(H, V)</b>（掠射角反射急剧增强至 100%）：<br>
-        &nbsp;&nbsp;&nbsp;F_0 = lerp(0.04, BaseColor, Metallic)<br>
-        &nbsp;&nbsp;&nbsp;F = F_0 + (1 - F_0) · (1 - H·V)⁵
-        <div class="math-note">
-          <b>为什么 <code>k_D = (1 - F) · (1 - Metallic)</code>？</b><br>
-          能量守恒要求反射光与折射进表面的漫反射光之和不超过入射光：被镜面反射掉的比例是 <code>F</code>，剩下 <code>(1 - F)</code> 才进入表面；而<b>纯金属（Metallic = 1）内部的自由电子会立即吸收全部折射光</b>，因此纯金属没有任何漫反射颜色，它的“颜色”完全来自着色的 <code>F_0 = BaseColor</code> 高光反射！
-        </div>
-      </div>
-    </section>
-
-    <section class="card prose" id="ibl">
-      <h2>2. Split-Sum IBL、<code>EnvBRDFApprox</code> 与 M16 多散射能量补偿</h2>
-      <p>对于环境光镜面反射，实时积分整个半球开销过高，Epic Games 提出了 Split-Sum 近似，将积分拆为“环境贴图预滤波”和“BRDF 2D LUT”。UnicornEngine 进一步采用 Brian Karis 的解析多项式拟合函数 <code>EnvBRDFApprox(F0, Roughness, NoV)</code>，<b>连 2D LUT 纹理查询都省掉</b>，只需几条 ALU 指令即可得到精确的 <code>F0·A + B</code> 积分权重；同时通过 <code>HorizonFade</code> 抑制非金属植被在掠射边缘的虚假白边。</p>
-      <div class="math-block">
-        <div class="math-title">M16 Kulla-Conty / Turquin 多散射微表面能量补偿</div>
-        经典单散射 Cook-Torrance GGX 在高粗糙度（Roughness → 1）时忽略了微表面之间的多次反弹，导致能量丢失、金属材质明显发暗。<br>
-        EnvSingle = EnvBRDFApprox(1.0, max(Roughness, 0.05), NdotV)<br>
-        E_ms      = clamp(EnvSingle.x, 0.05, 1.0)<br>
-        EnergyCompensation = 1.0 + F0 · (1.0 / E_ms - 1.0)<br>
-        Specular *= EnergyCompensation
-      </div>
-    </section>
-
-    <section class="card prose" id="shading">
-      <h2>3. 多着色模型延迟分发（<code>ShadingModelID</code>）</h2>
-      <p>G-Buffer B 的 A 通道存储了 <code>ShadingModelID</code>（由 Assimp 解析 glTF 材质扩展写入），光照阶段按模型分支分发：</p>
-      <table>
-        <thead><tr><th>ID / 名称</th><th>物理特征</th><th>公式要点</th></tr></thead>
-        <tbody>
-          <tr><td><code>0 · DefaultLit</code></td><td>标准不透明金属/非金属 PBR</td><td>完整的 Cook-Torrance GGX 镜面 + <code>k_D·Albedo/π</code> 漫反射。</td></tr>
-          <tr><td><code>1 · ClearCoat</code></td><td>汽车漆 / 清漆木器（双层介质）</td><td>在基础层之上叠加一层粗糙度极低、<code>F0 = 0.04</code> 的透明清漆镜面波瓣，并按清漆透射率衰减下层能量。</td></tr>
-          <tr><td><code>2 · Subsurface</code></td><td>皮肤 / 蜡烛 / 树叶次表面散射</td><td>使用 Wrap Diffuse 柔和包裹明暗交界线，并叠加背光透射项 <code>pow(saturate(dot(V, -L)), 3)</code>。</td></tr>
-          <tr><td><code>3 · Unlit</code></td><td>自发光灯箱 / 特效标记</td><td>跳过全部直接光与阴影计算，仅保留自身 <code>Emissive</code>。</td></tr>
-        </tbody>
-      </table>
+      <h2>1. 流程原理与 <code>BRDF.ush</code> 物理模型</h2>
+      <ul>
+        <li><b>直接光解耦</b>：当激活 GI + <code>LightingComposite</code> 时，延迟光照阶段抑制漫反射 IBL（<code>bSuppressDiffuseIBL = true</code>），仅输出直接光与自发光 <code>SceneColorHDR</code>，避免与下游 GI 重复累加。</li>
+        <li><b>多散射 BRDF 补偿</b>：高粗糙度金属通过单散射/多散射比例补偿修正暗边能量损失。</li>
+        <li><b><code>ClearCoat</code> 双层能量守恒（M39-3）</b>：从 G-Buffer 还原清漆强度与粗糙度，先计算清漆层镜面反射 <code>F_coat</code>，再将基底漫反射与高光统一乘以透射衰减 <code>(1 - F_coat)</code>。</li>
+      </ul>
     </section>
 
     <section class="card prose" id="clustered">
-      <h2>4. Clustered Deferred Lighting（<code>16×9×24 = 3,456</code> 簇）原理</h2>
-      <p>传统 <code>StandardDeferredLighting</code> 对全屏像素遍历场景中的每一盏点光源，当室内场景放置 500 盏灯时，复杂度为 <code>W × H × 500</code>（极度浪费——远处的一盏小台灯根本照不到当前像素）。Clustered 把视锥切成 <code>16 × 9 × 24 = 3,456</code> 个 3D 单元格，每个像素只需查<b>自己所属那个簇里的几盏活跃光源</b>：</p>
+      <h2>2. <code>ClusteredDeferredLightingPass</code> 逐 Pass 详解</h2>
 
-      <ol class="algo-steps">
-        <li><b>对数深度切片（Logarithmic Z Slicing）</b>：为让近景簇精细、远景簇覆盖宽广，第 <code>k</code> 层切片的视图深度边界为：
-          <br><code>z<sub>k</sub> = NearZ · (FarZ / NearZ)<sup>k / 24</sup></code>，反向查表只需 <code>k = floor(24 · ln(z / NearZ) / ln(FarZ / NearZ))</code>。</li>
-        <li><b><code>ClusterBuildAABB.usf</code>（仅视口/Near/Far 变化时执行）</b>：用逆投影矩阵将每个屏幕 Tile 四角投射到视图空间，与前后深度平面 <code>z<sub>k</sub>, z<sub>k+1</sub></code> 求交，得到紧凑的视图空间 AABB。</li>
-        <li><b><code>ClusterLightCull.usf</code>（每帧并行求交）</b>：对每盏点光源包围球 <code>(Center_VS, Radius)</code> 与簇 AABB 计算最近点距离平方 <code>dist² ≤ Radius²</code>，相交的光源下标原子写入 <code>LightIndexList</code>。</li>
-        <li><b><code>ClusteredDeferredLighting.usf</code>（单 Pass 着色）</b>：按像素坐标和线性视图深度算出簇 ID，仅循环遍历该簇内的少量光源并叠加 CSM/动态点光阴影。</li>
-      </ol>
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>Clustered_BuildAABB</h3><span class="pass-badge compute">Compute</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>相机投影与逆投影参数（<code>NearZ / FarZ</code>）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ClusterAABBBuffer</code>（<code>16×9×24</code> 视图空间包围盒）</li></ul></div>
+        </div>
+        <p>按对数深度切片划分 3,456 个屏幕空间视锥簇，为每个簇生成紧致的视图空间 AABB。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Cpp/Private/ClusteredDeferredLightingPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Shaders/ClusterBuildAABB.usf</span>
+        </div>
+      </div>
 
-      <h3>交互演示：Standard vs Clustered 光源评估开销对比</h3>
-      <div class="demo-box">
-        <canvas id="clusterCanvas" width="840" height="230"></canvas>
-        <div class="controls">
-          <label>动态点光源数 <input type="range" id="lightCnt" min="1" max="1024" value="128" /></label>
-          <span class="stat-pill" id="clStat"></span>
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>Clustered_LightCull</h3><span class="pass-badge compute">Compute</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>ClusterAABBBuffer</code>、动态点光缓冲（≤1,024 盏）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ClusterLightGrid</code>（偏移/数量）、<code>ClusterLightIndices</code></li></ul></div>
+        </div>
+        <p>并行执行点光源包围球与簇 AABB 的相交测试，仅将覆盖该簇的光源索引写入紧凑列表。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Shaders/ClusterLightCull.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>Clustered_DeferredLighting</h3><span class="pass-badge compute">Compute</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer 全部通道、<code>SceneDepth</code>、<code>ShadowAtlas</code></li><li><code>ClusterLightGrid</code>、<code>ClusterLightIndices</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SceneColorHDR</code>（RGBA16F 直接光 HDR）</li></ul></div>
+        </div>
+        <p>定位像素所属簇后仅遍历局部有效点光源与太阳平行光，调用 <code>BRDF.ush</code> 与 <code>Shadows.ush</code> 计算直接照明与自发光。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">cluster_id = compute_cluster_id(pixel, view_z)
+L = emissive + eval_sun_pbr_csm(gbuf, shadow_atlas)
+for light_idx in ClusterLightIndices[grid[cluster_id]]:
+    vis = sample_point_shadow_if_enabled(light_idx, world_pos)
+    L += vis * eval_point_pbr_clearcoat(gbuf, lights[light_idx])
+SceneColorHDR[pixel] = L</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Shaders/ClusteredDeferredLighting.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/BRDF.ush</span>
         </div>
       </div>
     </section>
 
-    <section class="card prose" id="code">
-      <h2>5. 源码剖析：<code>BRDF.ush</code> 与能量守恒协同</h2>
-      <div class="code-caption">Source/Runtime/Renderer/Common/Shaders/BRDF.ush</div>
-      <pre class="code">float DistributionGGX(float NdotH, float Roughness) {
-    float A = Roughness * Roughness; float A2 = A * A;
-    float Denom = (NdotH * NdotH * (A2 - 1.0) + 1.0);
-    return A2 / max(PI * Denom * Denom, 1e-6);
-}
-float GeometrySchlickGGX(float NdotV, float Roughness) {
-    float R = Roughness + 1.0; float K = (R * R) * 0.125;
-    return NdotV / max(NdotV * (1.0 - K) + K, 1e-6);
-}
-float3 EvaluateDirectPBR(float3 N, float3 V, float3 L, float3 BaseColor, float Metallic, float Roughness, float3 LightRad) {
-    float NdotL = max(dot(N, L), 0.0); if (NdotL &lt;= 0.0) return 0.0;
-    float NdotV = max(dot(N, V), 1e-4); float3 H = normalize(V + L);
-    float3 F0 = lerp(0.04, BaseColor, Metallic);
-    float D = DistributionGGX(max(dot(N, H), 0.0), max(Roughness, 0.05));
-    float G = GeometrySmith(NdotV, NdotL, max(Roughness, 0.05));
-    float3 F = FresnelSchlick(max(dot(H, V), 0.0), F0);
-    // Kulla-Conty / Turquin multi-scattering microfacet energy compensation (M16)
-    float3 EnvSingle = EnvBRDFApprox(float3(1.0, 1.0, 1.0), max(Roughness, 0.05), NdotV);
-    float Ems = clamp(EnvSingle.x, 0.05, 1.0);
-    float3 EnergyCompensation = 1.0 + F0 * (1.0 / Ems - 1.0);
-
-    float3 Specular = ((D * G * F) / max(4.0 * NdotV * NdotL, 1e-4)) * EnergyCompensation;
-    float3 KD = (1.0 - F) * (1.0 - Metallic);
-    float3 Diffuse = KD * BaseColor / PI;
-
-    return (Diffuse + Specular) * LightRadiance * NdotL;
-}</pre>
-      <div class="callout tip">
-        <b>防止环境光双算（Energy Conservation）</b>：当 <code>LightingCompositePass</code> 开启且动态 GI（SSGI/DDGI/Hybrid/ReSTIR）激活时，管线传入 <code>bSuppressDiffuseIBL = true</code>，只保留 <code>EvaluateHemisphereSpecularIBL</code>，把漫反射间接光完全交给 GI 阶段输出。
+    <section class="card prose" id="standard">
+      <h2>3. 传统对照：<code>StandardDeferredLightingPass</code></h2>
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>StandardDeferredLightingPass</h3><span class="pass-badge compute">Compute / Fullscreen</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>SceneDepth</code>、<code>ShadowAtlas</code>、点光缓冲</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SceneColorHDR</code></li></ul></div>
+        </div>
+        <p>不做分簇剔除，直接逐像素遍历激活光源，用于少量光源场景或与 Clustered 性能对照。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Standard/Cpp/Private/StandardDeferredLightingPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Standard/Shaders/StandardDeferredLighting.usf</span>
+        </div>
       </div>
     </section>
 
-    <section class="card" id="tree">
-      <h2>6. 代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/
-├── Common/Shaders/BRDF.ush           # Cook-Torrance GGX / EnvBRDFApprox / ShadingModel 分发
-└── Features/DeferredLighting/
-    ├── Standard/
-    │   ├── Cpp/{Public,Private}/StandardDeferredLightingPass.*
-    │   └── Shaders/StandardDeferredLighting.usf
-    └── Clustered/
-        ├── Cpp/{Public,Private}/ClusteredDeferredLightingPass.*
-        └── Shaders/
-            ├── ClusterBuildAABB.usf
-            ├── ClusterLightCull.usf
-            └── ClusteredDeferredLighting.usf</pre>
+    <section class="card" id="files">
+      <h2>4. 对应源码文件</h2>
+      <div class="file-list">
+        <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/BRDF.ush</span>
+        <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/Shadows.ush</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Cpp/Private/ClusteredDeferredLightingPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Standard/Cpp/Private/StandardDeferredLightingPass.cpp</span>
+      </div>
     </section>
 
     <div class="page-nav"><a href="06-Shadows.html">← 06 Shadows</a><a href="08-GlobalIllumination.html">08 GlobalIllumination →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("clusterCanvas", 840, 230);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  const lEl = document.getElementById("lightCnt");
-  function draw() {
-    ctx.clearRect(0, 0, w, h);
-    const L = +lEl.value;
-    const avgPerCluster = Math.min(L, Math.max(1, Math.round(Math.pow(L, 0.55) * 1.1)));
-    const maxW = w - 240;
-    const stdW = (L / 1024) * maxW;
-    const clW = (avgPerCluster / 1024) * maxW;
-
-    ctx.fillStyle = "#e6edf7"; ctx.font = "600 13px Microsoft YaHei, sans-serif";
-    ctx.fillText("Standard (逐像素/光源多遍累加)", 24, 70);
-    ctx.fillStyle = "#f06a6a"; ctx.beginPath(); ctx.roundRect(24, 82, Math.max(8, stdW), 32, 6); ctx.fill();
-    ctx.fillStyle = "#e6edf7"; ctx.font = "12px Consolas, monospace";
-    ctx.fillText(`${L} 次光照评估/像素`, 34 + stdW, 102);
-
-    ctx.fillStyle = "#e6edf7"; ctx.font = "600 13px Microsoft YaHei, sans-serif";
-    ctx.fillText("Clustered 16×9×24 (单 Pass 查表)", 24, 150);
-    ctx.fillStyle = "#3dd5b0"; ctx.beginPath(); ctx.roundRect(24, 162, Math.max(8, clW), 32, 6); ctx.fill();
-    ctx.fillStyle = "#e6edf7"; ctx.font = "12px Consolas, monospace";
-    ctx.fillText(`~${avgPerCluster} 次光照评估/像素 (估算)`, 34 + clW, 182);
-
-    document.getElementById("clStat").textContent = `估算加速比: ${(L / avgPerCluster).toFixed(1)}×`;
-  }
-  lEl.oninput = draw;
-  draw();
-})();
-</script>
 </body>
 </html>

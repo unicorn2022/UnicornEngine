@@ -1,27 +1,30 @@
 (function () {
   const NAV_ITEMS = [
     { group: "总览", items: [
-      { href: "index.html", num: "00", title: "架构总览与 13 阶段特效图" }
+      { href: "index.html", num: "00", title: "架构总览与双管线 Pass 全景" }
     ]},
     { group: "底层与核心运行时", items: [
       { href: "01-Core.html", num: "01", title: "Core 核心基础" },
       { href: "02-RHI-VulkanRHI.html", num: "02", title: "RHI & VulkanRHI 1.3" },
-      { href: "03-RenderCore.html", num: "03", title: "RenderCore 三线程与 RDG" },
-      { href: "04-AssetCore.html", num: "04", title: "AssetCore 资产与 Meshlet" }
+      { href: "03-RenderCore.html", num: "03", title: "RenderCore 三线程与 RDG v2" },
+      { href: "04-AssetCore.html", num: "04", title: "AssetCore 资产与 GPUScene" }
     ]},
-    { group: "渲染管线 13 阶段特性", items: [
+    { group: "光栅化管线 13 阶段", items: [
       { href: "05-Visibility.html", num: "05", title: "Visibility 可见性" },
       { href: "06-Shadows.html", num: "06", title: "Shadows 阴影" },
       { href: "07-DeferredLighting.html", num: "07", title: "DeferredLighting 延迟光照" },
       { href: "08-GlobalIllumination.html", num: "08", title: "GlobalIllumination 全局光照" },
       { href: "09-GIDenoiser.html", num: "09", title: "GIDenoiser GI 降噪" },
-      { href: "10-LightingComposite.html", num: "10", title: "LightingComposite 光照合成" },
+      { href: "10-LightingComposite.html", num: "10", title: "LightingComposite & IBL/反射" },
       { href: "11-DeferredDecal.html", num: "11", title: "DeferredDecal 延迟贴花" },
       { href: "12-SkyAndCloud.html", num: "12", title: "SkyAndCloud 大气与体积云" },
       { href: "13-Translucency.html", num: "13", title: "Translucency 半透明" },
       { href: "14-ParticleAndBillboard.html", num: "14", title: "ParticleAndBillboard 粒子" },
-      { href: "15-SkeletalSkinning-Vegetation.html", num: "15", title: "骨骼蒙皮与风场植被" },
-      { href: "16-PostProcess-Engine-Editor.html", num: "16", title: "TAA/DLSS* · 后处理 · Engine · 编辑器" }
+      { href: "15-SkeletalSkinning-Vegetation.html", num: "15", title: "骨骼蒙皮 · Morph · 植被" },
+      { href: "16-PostProcess-Engine-Editor.html", num: "16", title: "DLSS/TAA · 后处理 · 运行时 · 编辑器" }
+    ]},
+    { group: "独立纯光追管线", items: [
+      { href: "18-PathTracing.html", num: "18", title: "纯光追管线 (ReSTIR PT / ReBLUR)" }
     ]},
     { group: "剖析、导出与工程门禁", items: [
       { href: "17-Export-Profiler-QA.html", num: "17", title: "三线程剖析 · 跨平台导出 · 门禁" }

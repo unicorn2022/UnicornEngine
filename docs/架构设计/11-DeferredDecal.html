@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>11 DeferredDecal 延迟贴花 · UnicornEngine</title>
+  <title>11 DeferredDecal 延迟贴花阶段 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,110 +10,38 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>11 · DeferredDecal 延迟贴花阶段（数据驱动 Bindless）</h1>
-      <p>利用 OBB 盒体屏幕空间反投影，从 <code>SceneDepth</code> 重建世界坐标并反变换至贴花局部空间 <code>[-1,1]³</code>，就地修改 <code>GBufferA / B</code>。M11 起支持 <b>Bindless Albedo / Normal / ORM 真实贴图</b>、4 种混合模式与 <code>SortOrder</code> 分层。</p>
-      <div class="badges"><span class="badge blue">OBB 深度投影</span><span class="badge">Bindless Albedo/N/ORM</span><span class="badge warn">4 种 BlendMode + SortOrder</span></div>
+      <h1>11 · DeferredDecal 延迟贴花阶段</h1>
+      <p>利用 OBB 投影体积反投影屏幕深度至贴花局部空间，就地修改 <code>GBuffer_AlbedoMetallic</code> 与 <code>GBuffer_NormalRoughness</code>，支持 4 种混合模式与生命周期淡出；在纯光追模式下无 G-Buffer，由光追着色器在命中点直接评估。</p>
+      <div class="badges"><span class="badge blue">OBB 反投影</span><span class="badge">数据驱动 Bindless</span><span class="badge">纯光追原位评估</span></div>
     </div>
 
-    <nav class="toc">
-      <span class="toc-label">本章目录</span>
-      <a href="#obb">1. 为什么用延迟贴花与 OBB 反投影推导</a>
-      <a href="#angle">2. 防陡坡拉伸与混合模式</a>
-      <a href="#code">3. 源码剖析与内存布局</a>
-      <a href="#tree">4. 目录结构</a>
-    </nav>
-
-    <section class="card prose" id="obb">
-      <h2>1. 延迟贴花 vs 传统几何贴片 &amp; OBB 反投影推导</h2>
-      <p>如果把弹孔、水渍、路面标线做成贴在地板上的薄片三角形网格，一遇到台阶或斜坡就会穿模或发生剧烈 Z-Fighting，甚至需要 CPU 实时切割底层网格。<b>延迟贴花（Deferred Decal）</b>完全不修改任何场景几何——它只是一组有向包围盒（OBB），直接对已经写好的 G-Buffer 做屏幕空间“印章”投影：</p>
-
-      <div class="math-block">
-        <div class="math-title">屏幕空间深度重建 → 贴花局部空间裁剪</div>
-        1. P_world = ReconstructWorldPos(UV, SceneDepth, InvViewProj)<br>
-        2. P_local = (InvDecalMatrix · float4(P_world, 1.0)).xyz<br>
-        3. 若 max(|P_local.x|, |P_local.y|, |P_local.z|) &gt; 1.0  ⇒  位于 OBB 外部，直接跳过<br>
-        4. DecalUV = P_local.xy * 0.5 + 0.5   ∈ [0, 1]²
-      </div>
-
-      <h3>交互演示：OBB 贴花盒投影至高低台阶</h3>
-      <div class="demo-box">
-        <canvas id="decalCanvas" width="840" height="220"></canvas>
-        <div class="controls">
-          <label>贴花位置 X <input type="range" id="dx" min="180" max="660" value="420" /></label>
-          <label>旋转角度(°) <input type="range" id="rot" min="-35" max="35" value="0" /></label>
-          <label>样式
-            <select id="style"><option>纹章圆环</option><option>焦痕陨坑</option><option>科技网格</option><option>潮湿水渍</option></select>
-          </label>
+    <section class="card prose">
+      <h2>1. 流程原理与 Pass 详解</h2>
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>DeferredDecalPass</h3><span class="pass-badge compute">Compute · Read-Modify-Write</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SceneDepth</code>、贴花 OBB 描述符缓冲（<code>FDecalEntryGPU</code>）、Bindless 贴花纹理</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>就地更新 <code>GBuffer_AlbedoMetallic</code>、<code>GBuffer_NormalRoughness</code></li></ul></div>
+        </div>
+        <p>依据像素深度重建世界坐标，转换至贴花包围盒局部坐标 <code>[-0.5, 0.5]</code>，结合表面法线夹角衰减防止悬崖/垂直墙面拉伸，并按 <code>BlendMode</code>（Albedo / Normal / Wetness / Stain）与生命周期淡出系数混合写入。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">world_pos = reconstruct_world_pos(uv, depth, inv_vp)
+for decal in active_decals:
+    local = decal.inv_world * world_pos
+    if any(abs(local) &gt; 0.5): continue
+    angle_fade = smoothstep(0.1, 0.4, dot(surface_N, decal.forward))
+    blend_gbuffer(decal.sample(local.xy + 0.5), angle_fade * decal.opacity)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredDecal/Cpp/Public/DeferredDecalPass.h</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredDecal/Cpp/Private/DeferredDecalPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredDecal/Shaders/DeferredDecal.usf</span>
         </div>
       </div>
-    </section>
-
-    <section class="card prose" id="angle">
-      <h2>2. 防悬崖/垂直墙面拉伸与 4 种 BlendMode</h2>
-      <p>当贴花从正上方投射到一块垂直的墙面时，<code>P_local.xy</code> 几乎不变化，导致贴图在墙面上被拉成难看的条纹。<code>DeferredDecal.usf</code> 计算表面法线与贴花投影上轴的夹角衰减因子 <code>AngleFade = smoothstep(0.15, 0.55, abs(dot(N, DecalUp)))</code>，同时叠加盒体边缘衰减，实现贴花自然融出。</p>
-      <table>
-        <thead><tr><th>BlendMode</th><th>改写目标</th><th>典型用途</th></tr></thead>
-        <tbody>
-          <tr><td><code>Translucent</code></td><td>GBufferA(Color/M) + GBufferB(N/R)</td><td>普通贴纸、纹章、井盖、弹孔</td></tr>
-          <tr><td><code>Stain</code></td><td>乘法压暗 GBufferA</td><td>油污、雨后水渍、焦痕烟熏</td></tr>
-          <tr><td><code>NormalOnly</code></td><td>仅混合 GBufferB 法线</td><td>砖缝裂纹、凹凸浮雕（保留底色）</td></tr>
-          <tr><td><code>Emissive</code></td><td>叠加 GBufferC 自发光</td><td>地面霓虹标线、魔法阵光效</td></tr>
-        </tbody>
-      </table>
-    </section>
-
-    <section class="card prose" id="code">
-      <h2>3. 源码剖析：就地 Read-Modify-Write 与 128B 描述符</h2>
-      <div class="code-caption">Source/Runtime/Renderer/Features/DeferredDecal/Shaders/DeferredDecal.usf</div>
-      <pre class="code">float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
-float4 GBA = GBufferAUav[DTid.xy];
-float4 GBB = GBufferBUav[DTid.xy];
-float3 N = DecodeOctNormal(GBB.xy);
-
-for (uint i = 0u; i &lt; DecalCount; ++i) {
-    FDecalEntryGPU DE = DecalBuf.Load&lt;FDecalEntryGPU&gt;(i * sizeof(FDecalEntryGPU));
-    float4x4 InvDecal = UnpackMat4(DE.InvWorld);
-    uint4 TexBlend = uint4(DE.TexBlend[0], DE.TexBlend[1], DE.TexBlend[2], DE.TexBlend[3]);
-    // Albedo/Normal/ORM Bindless 槽位 + BlendMode
-    ...
-}</pre>
-      <p>因为贴花阶段排在 <code>Visibility</code> 之后、<code>DeferredLighting</code> 之前，所有修改后的反照率、粗糙度和法线都会<b>免费参与完整的 CSM 阴影、Clustered 光照与全局光照计算</b>。</p>
-    </section>
-
-    <section class="card" id="tree">
-      <h2>4. 代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/Features/DeferredDecal/
-├── Cpp/{Public,Private}/DeferredDecalPass.*  # 按 SortOrder 升序排列并绑定 Bindless 贴图槽位
-└── Shaders/DeferredDecal.usf                 # InvDecalMatrix 反投影 + 4 BlendMode + 角度衰减</pre>
     </section>
 
     <div class="page-nav"><a href="10-LightingComposite.html">← 10 LightingComposite</a><a href="12-SkyAndCloud.html">12 SkyAndCloud →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("decalCanvas", 840, 220);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  const dxEl = document.getElementById("dx"), rEl = document.getElementById("rot"), stEl = document.getElementById("style");
-  function draw() {
-    ctx.clearRect(0, 0, w, h);
-    const dx = +dxEl.value, ang = +rEl.value * Math.PI / 180;
-    ctx.fillStyle = "#334155"; ctx.fillRect(40, 150, w - 80, 40);
-    ctx.fillRect(360, 118, 120, 32);
-    ctx.save(); ctx.translate(dx, 130); ctx.rotate(ang);
-    ctx.fillStyle = "rgba(158,66,134,0.2)"; ctx.strokeStyle = "#d946ef"; ctx.lineWidth = 2;
-    ctx.fillRect(-85, -45, 170, 90); ctx.strokeRect(-85, -45, 170, 90);
-    ctx.fillStyle = "#f5d0fe"; ctx.font = "11px Consolas, monospace"; ctx.fillText("OBB Decal", -32, -52);
-    ctx.restore();
-    const col = stEl.selectedIndex === 0 ? "#f5b642" : (stEl.selectedIndex === 1 ? "#ef4444" : (stEl.selectedIndex === 2 ? "#38bdf8" : "#3dd5b0"));
-    ctx.fillStyle = col; ctx.fillRect(dx - 82, 148, 164, 5);
-    if (Math.abs(dx - 420) < 120) ctx.fillRect(Math.max(360, dx - 82), 116, Math.min(480, dx + 82) - Math.max(360, dx - 82), 5);
-  }
-  dxEl.oninput = rEl.oninput = stEl.onchange = draw;
-  draw();
-})();
-</script>
 </body>
 </html>

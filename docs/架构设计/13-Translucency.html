@@ -10,115 +10,38 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>13 · Translucency 半透明阶段（SortedForward + Beer-Lambert 体积透射）</h1>
-      <p>延迟渲染的单层 G-Buffer 无法存储前后叠加的多层透明表面。本阶段在大气与不透明合成之后独立执行 <b>从远到近（Back-to-Front）排序前向混合</b>（只读 Reversed-Z 深度），并在 M11 通过 <code>TRANSMISSIVE_ASSET=1</code> 变体原生支持 <b>glTF <code>KHR_materials_transmission + volume</code> 体积吸收</b>（已在 <code>DragonAttenuation.gltf</code> 实测验证）。</p>
-      <div class="badges"><span class="badge blue">Back-to-Front 排序</span><span class="badge">IOR Fresnel</span><span class="badge warn">Beer-Lambert 吸收</span></div>
+      <h1>13 · Translucency 半透明阶段（SortedForward）</h1>
+      <p>延迟 G-Buffer 仅记录最近一层不透明表面，无法表达玻璃、水面与水晶等透明叠加。本阶段将半透明物体按相机距离<b>从远到近排序</b>执行前向 PBR 绘制，支持 IOR 菲涅尔反射与 Beer-Lambert 指数体积吸收。</p>
+      <div class="badges"><span class="badge blue">SortedForward</span><span class="badge">IOR 菲涅尔</span><span class="badge">Beer-Lambert 吸收</span></div>
     </div>
 
-    <nav class="toc">
-      <span class="toc-label">本章目录</span>
-      <a href="#why">1. 为什么需要独立前向排序 Pass</a>
-      <a href="#physics">2. IOR 菲涅尔与 Beer-Lambert 体积吸收</a>
-      <a href="#code">3. 源码剖析（TRANSMISSIVE_ASSET=1）</a>
-      <a href="#tree">4. 目录结构</a>
-    </nav>
-
-    <section class="card prose" id="why">
-      <h2>1. 为什么延迟 G-Buffer 无法处理半透明？</h2>
-      <p>标准 G-Buffer 每个像素只有 1 个槽位，当玻璃杯放在砖墙前面时，写入玻璃会直接覆盖掉砖墙的材质和深度——后面的砖墙就永远消失了。因此 <code>FGPUScene</code> 在上传期自动把标记为半透明或透射的 Meshlet 分流至 <code>TranslucencyPass</code>：</p>
-      <ul>
-        <li><b>开启深度测试、关闭深度写入（<code>DepthTest=On, DepthWrite=Off</code>）</b>：不透明墙体依然能正确遮挡后面的玻璃，但前面的玻璃不会阻止后面的玻璃片参与混合。</li>
-        <li><b>画家算法由远及近排序</b>：每帧按物体到相机的距离降序排列后依次绘制，确保 Alpha 混合公式 <code>Dst = Src·α + Dst·(1-α)</code> 符合前后透叠顺序。</li>
-      </ul>
-    </section>
-
-    <section class="card prose" id="physics">
-      <h2>2. IOR 菲涅尔反射与 Beer-Lambert 指数体积吸收推导</h2>
-      <p>玻璃、玉石、琥珀等真实透射材质有两个关键光学现象：表面随视角剧烈变化的<b>菲涅尔反射</b>，以及光线穿透介质厚度时不同颜色波长以指数规律衰减的<b>体积吸收</b>：</p>
-      <div class="math-block">
-        <div class="math-title">Schlick Fresnel (IOR) &amp; Beer-Lambert Volume Attenuation</div>
-        ① <b>垂直入射反射率 F₀</b>：由空气（n₁ = 1.0）与介质折射率（n₂ = IOR）决定：<br>
-        &nbsp;&nbsp;&nbsp;F₀ = ( (IOR - 1) / (IOR + 1) )²    （例如玻璃 IOR = 1.5 ⇒ F₀ = 0.04）<br>
-        &nbsp;&nbsp;&nbsp;F(θ) = F₀ + (1 - F₀) · (1 - cos θ)⁵<br><br>
-        ② <b>Beer-Lambert 指数吸收定律</b>：<br>
-        &nbsp;&nbsp;&nbsp;glTF KHR_materials_volume 给出“光走过参考距离 d_atten 后变成颜色 C_atten”：<br>
-        &nbsp;&nbsp;&nbsp;消光系数 σ = -ln(max(C_atten, 1e-4)) / max(d_atten, 1e-4)<br>
-        &nbsp;&nbsp;&nbsp;穿透局部厚度 d（ThicknessFactor × ThicknessTex.g）后的透射率：<br>
-        &nbsp;&nbsp;&nbsp;T(d) = exp( -σ · d )
-        <div class="math-note">
-          <b>直观理解（<code>DragonAttenuation.gltf</code>）</b>：龙爪、薄翼等厚度 <code>d</code> 很小的部位呈透亮的浅色；躯干等厚度 <code>d</code> 很大的部位，吸收系数较高的红/蓝通道迅速趋近于 0，自然透出深邃浓郁的翠绿/琥珀质感！
+    <section class="card prose">
+      <h2>1. 流程原理与 Pass 详解</h2>
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>TranslucencyPass</h3><span class="pass-badge">Graphics · Alpha Blend</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SceneDepth</code>（只读深度测试，不写深度）、<code>ShadowAtlas</code></li><li>半透明材质描述（Assimp 透射/折射/IOR）、<code>SkyAndCloudHDR</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>就地 Alpha 混合写入 <code>TranslucentHDR</code></li></ul></div>
+        </div>
+        <p>CPU 侧按距离降序排序半透明物体后逐个前向绘制；着色器内部使用 <code>UNICORN_READONLY_BINDLESS_BUFFERS</code> 保障顶点阶段 SSBO 只读合规，依据法线与视线计算 Schlick 菲涅尔高光及 Beer-Lambert 透射吸收。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">sort_back_to_front(translucent_items, cam_pos)
+for item in translucent_items:
+    F = fresnel_schlick(NdotV, ior_to_f0(item.ior))
+    T = exp(-item.absorption * thickness)            // Beer-Lambert
+    alpha = saturate(lerp(item.opacity, 1.0, F))
+    blend_over(scene_hdr, direct_spec + tint * T, alpha)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Translucency/SortedForward/Cpp/Public/TranslucencyPass.h</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Translucency/SortedForward/Cpp/Private/TranslucencyPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Translucency/SortedForward/Shaders/TranslucentPBR.usf</span>
         </div>
       </div>
-
-      <h3>交互演示：IOR 菲涅尔曲线与半透明透叠效果</h3>
-      <div class="demo-box">
-        <canvas id="tranCanvas" width="840" height="220"></canvas>
-        <div class="controls">
-          <label>折射率 IOR <input type="range" id="ior" min="1.05" max="2.4" step="0.05" value="1.45" /></label>
-          <label>不透明度 α <input type="range" id="alpha" min="0.1" max="0.9" step="0.05" value="0.42" /></label>
-          <span class="stat-pill" id="tranStat"></span>
-        </div>
-      </div>
-    </section>
-
-    <section class="card prose" id="code">
-      <h2>3. 源码剖析：<code>TranslucentPBR.usf</code> 与 128B 透射材质记录</h2>
-      <div class="code-caption">Source/Runtime/Renderer/Features/Translucency/SortedForward/Shaders/TranslucentPBR.usf</div>
-      <pre class="code">#define UNICORN_READONLY_BINDLESS_BUFFERS  // 顶点阶段只读 SSBO，杜绝 Vulkan Validation 错误
-...
-#ifdef TRANSMISSIVE_ASSET
-    FTranslucentAssetGPU Obj = ObjBuf.Load&lt;FTranslucentAssetGPU&gt;(
-        PC.ObjectIndex * sizeof(FTranslucentAssetGPU));
-    float4 BaseColTrans = Obj.BaseColTrans;
-    float4 AttenColDist = Obj.AttenColDist;
-    float4 Params       = Obj.Params; // x=Rough, y=IOR, z=Thickness, w=Metallic
-    uint4  TexIdx       = uint4(Obj.TexIdx[0], Obj.TexIdx[1], Obj.TexIdx[2], Obj.TexIdx[3]);
-    if (TexIdx.y != 0xFFFFu)
-        Thickness *= BindlessTextures[NonUniformResourceIndex(TexIdx.y)].Sample(Samp, Input.UV).g;
-#endif</pre>
-      <p class="prose">M19-2 已剥离渲染器内残留的硬编码演示几何，全量透射材质与几何均由资产管线数据驱动。</p>
-    </section>
-
-    <section class="card" id="tree">
-      <h2>4. 代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/Features/Translucency/SortedForward/
-├── Cpp/{Public,Private}/TranslucencyPass.*   # bAlphaBlend=true, 深度只读, TRANSMISSIVE_ASSET 变体
-└── Shaders/TranslucentPBR.usf                # 前向 PBR + IOR Fresnel + Thickness 贴图 + Beer-Lambert</pre>
     </section>
 
     <div class="page-nav"><a href="12-SkyAndCloud.html">← 12 SkyAndCloud</a><a href="14-ParticleAndBillboard.html">14 ParticleAndBillboard →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("tranCanvas", 840, 220);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  const iEl = document.getElementById("ior"), aEl = document.getElementById("alpha");
-  function draw() {
-    ctx.clearRect(0, 0, w, h);
-    const ior = +iEl.value, alpha = +aEl.value;
-    const F0 = Math.pow((ior - 1) / (ior + 1), 2);
-    ctx.strokeStyle = "#34a8b2"; ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    for (let i = 0; i <= 90; i++) {
-      const cosT = Math.cos(i * Math.PI / 180);
-      const F = F0 + (1 - F0) * Math.pow(1 - cosT, 5);
-      const x = 40 + (i / 90) * 420, y = h - 34 - F * (h - 70);
-      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-    ctx.fillStyle = "#9aa7bd"; ctx.font = "11px Consolas, monospace";
-    ctx.fillText("掠射角 0° (正视) → 90° (边缘全反射)", 40, h - 14);
-    ctx.fillStyle = "#d97746"; ctx.fillRect(540, 56, 130, 110);
-    ctx.fillStyle = `rgba(89, 217, 255, ${alpha})`; ctx.fillRect(600, 40, 130, 110);
-    ctx.strokeStyle = "#e0f2fe"; ctx.lineWidth = 2; ctx.strokeRect(600, 40, 130, 110);
-    document.getElementById("tranStat").textContent = `F0 = ${(F0 * 100).toFixed(1)}% · α = ${alpha.toFixed(2)}`;
-  }
-  iEl.oninput = aEl.oninput = draw;
-  draw();
-})();
-</script>
 </body>
 </html>

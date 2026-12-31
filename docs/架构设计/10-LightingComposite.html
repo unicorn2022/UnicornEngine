@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>10 LightingComposite 光照合成 · UnicornEngine</title>
+  <title>10 LightingComposite 光照合成与动态 IBL/镜面反射 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,113 +10,92 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>10 · LightingComposite 光照合成阶段</h1>
-      <p>将延迟直接光照（<code>SceneColorHDR</code>）与经 <code>GIDenoiser</code> 降噪后的间接漫反射辐照度按物理能量守恒解耦合成，并输出每视口独立的乒乓历史双缓冲 <code>CompositeHDR_History[2]</code>，为下一帧 SSGI / ReSTIR GI 形成无限次多弹射闭环。</p>
-      <div class="badges"><span class="badge blue">DirectHDR + Indirect GI</span><span class="badge">Multi-Bounce Feedback</span><span class="badge warn">能量守恒</span></div>
+      <h1>10 · LightingComposite 光照合成、动态天空 IBL 与镜面反射</h1>
+      <p>将直接光 <code>SceneColorHDR</code>、降噪后的漫反射 GI（<code>SSGIIrradiance / DDGIIrradiance</code>）、<b>M39-2 动态八面体天空预滤波 IBL + Split-Sum BRDF LUT</b> 与<b>独立镜面反射（<code>RayQuery</code> / 3D SSR）</b>按物理菲涅尔能量守恒合成至双缓冲 <code>CompositeHDR</code>。</p>
+      <div class="badges"><span class="badge blue">EnvBRDFApprox 守恒</span><span class="badge">动态天空预滤波 IBL</span><span class="badge">RayQuery / 3D SSR 反射</span><span class="badge">双缓冲反馈闭环</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#demod">1. 反照率解调与能量守恒</a>
-      <a href="#modes">2. 五种 EGIBlendMode 公式</a>
-      <a href="#feedback">3. 每视口乒乓历史反馈闭环</a>
-      <a href="#tree">4. 目录结构</a>
+      <a href="#principle">1. 能量守恒与合成原理</a>
+      <a href="#passes">2. 5 个子 Pass 详解</a>
+      <a href="#files">3. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="demod">
-      <h2>1. 为什么要解耦合成？反照率解调（Albedo Demodulation）原理</h2>
-      <p>如果把 <code>BaseColor</code>（例如细腻的砖墙纹理或海报文字）提前乘进 GI 里再送进 <code>GIDenoiser</code> 做大半径 À-Trous 模糊，最终<b>材质纹理本身也会被模糊成一团</b>。因此 UnicornEngine 严格分离两个物理量：</p>
+    <section class="card prose" id="principle">
+      <h2>1. 能量守恒与多反弹反馈闭环</h2>
       <ul>
-        <li><b>GI 与 GIDenoiser 阶段</b>：仅在纯<b>辐照度域（Irradiance，不含表面 Albedo）</b>运行，因为间接光本来就是低频平滑信号。</li>
-        <li><b>LightingComposite 阶段</b>：在降噪结束后才把高频锐利的材质漫反射系数 <code>KD = (1 - Metallic) · BaseColor · AO</code> 乘回去，既抹平了蒙特卡洛噪点，又 100% 保留了纹理锐度！</li>
+        <li><b>反照率解调与菲涅尔扣除</b>：上游 GI 仅计算无反照率的漫反射辐照度；合成时乘以 <code>KD = (1 - Metallic) * BaseColor * AO</code> 并扣除镜面菲涅尔能量 <code>saturate(1 - EnvBRDFApprox(F0, Roughness, NdotV))</code>，杜绝金属与光滑表面能量超标。</li>
+        <li><b>双缓冲 <code>CompositeHistory[2]</code></b>：每视口独立维护双缓冲 HDR 纹理，本帧写入 <code>CompositeHDR_Curr</code> 并在下一帧作为 <code>PrevCompositeHDR</code> 喂回 GI 与镜面反射，形成多反弹能量闭环。</li>
       </ul>
-      <p><b>防双算与默认模式配合</b>：<code>Default.ugraph</code> 默认全局光照为 <code>ReSTIRGIPass</code>（对应 <code>BlendMode = 4</code>，封闭室内零蓝天泄漏）；当任意动态 GI 开启时，<code>RenderPipeline.cpp</code> 自动向延迟光照传递 <code>bSuppressDiffuseIBL = true</code>，确保默认天空球漫反射环境光不会与 GI 叠加造成暗部亮度翻倍。<code>GIIntensity</code> 与 <code>GIMaxBounces</code> 可在编辑器选中阶段后于右侧属性检视器实时调节。</p>
     </section>
 
-    <section class="card prose" id="modes">
-      <h2>2. 五种 <code>EGIBlendMode (0..4)</code> 合成公式与交互演示</h2>
-      <div class="demo-box">
-        <canvas id="compCanvas" width="840" height="200"></canvas>
-        <div class="controls">
-          <label>GI 强度 <input type="range" id="giInt" min="0" max="2.5" step="0.1" value="1.0" /></label>
-          <label>模式
-            <select id="bMode">
-              <option value="0">0 · Off (仅直接光)</option>
-              <option value="1">1 · SSGI (SkyFallback ↔ SSGI)</option>
-              <option value="2">2 · DDGI (Probe Irradiance)</option>
-              <option value="3" selected>3 · Hybrid (DDGI ↔ SSGI)</option>
-              <option value="4">4 · ReSTIR GI (无蓝天泄漏)</option>
-            </select>
-          </label>
-          <span class="stat-pill" id="compStat"></span>
+    <section class="card prose" id="passes">
+      <h2>2. <code>LightingCompositePass</code> 内部 5 个 Pass 详解</h2>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>IBL_IntegrateBRDFLUT</h3><span class="pass-badge compute">Compute · 仅首次初始化</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>—</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>IBL_BRDFLUT</code>（<code>R16G16_SFLOAT</code> Split-Sum 积分表）</li></ul></div>
         </div>
+        <p>首次运行时预积分 GGX 镜面 BRDF 的 Split-Sum 查找表（scale, bias）。</p>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SkyIBLPrefilter.usf</span></div>
       </div>
 
-      <div class="code-caption">Source/Runtime/Renderer/Features/LightingComposite/Shaders/LightingComposite.usf</div>
-      <pre class="code">float3 KD = (1.0 - Metallic) * BaseColor * AO;
-float3 SkyFallback = EvaluateHemisphereDiffuseIrradiance(N);
-float3 IndirectIrr = SkyFallback;
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>IBL_GenerateSkyMip0 &amp; IBL_PrefilterSkyGGX</h3><span class="pass-badge compute">Compute · 太阳变化时重烘</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>当前太阳方向、颜色与强度</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SkyIBL_EnvMip0</code> → 多级粗糙度八面体 <code>SkyIBL_OctPrefiltered</code></li></ul></div>
+        </div>
+        <p>生成与物理大气一致的八面体环境天空图，并按不同粗糙度 Mip 进行 GGX 重要性采样预滤波。</p>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SkyIBLPrefilter.usf</span></div>
+      </div>
 
-if (PC.BlendMode == 1u &amp;&amp; PC.bHasSSGI != 0u)        // SSGI-Only: 命中率不足时平滑回退天空球
-    IndirectIrr = lerp(SkyFallback, SSGI.rgb, saturate(SSGI.a * 0.85));
-else if (PC.BlendMode == 2u &amp;&amp; PC.bHasDDGI != 0u)   // DDGI-Only: 全场景 3D 探针辐照度
-    IndirectIrr = DDGI.rgb;
-else if (PC.BlendMode == 3u)                        // Hybrid: 近屏 SSGI 覆盖远场 DDGI
-    IndirectIrr = lerp(BaseDDGI, SSGI.rgb, saturate(SSGI.a * 0.85));
-else if (PC.BlendMode == 4u &amp;&amp; PC.bHasSSGI != 0u)   // ReSTIR GI: 无蓝天泄漏（室内封闭场景最佳）
-    IndirectIrr = SSGI.rgb;
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>SpecularReflectionPass</h3><span class="pass-badge rayquery">Compute · RayQuery / 3D SSR</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>SceneDepth</code>、<code>PrevCompositeHDR</code>、<code>SkyIBL_OctPrefiltered</code>、<code>BindlessTLAS</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SpecularReflection</code>（全/半分辨率间接镜面反射颜色）</li></ul></div>
+        </div>
+        <p>在支持硬件光追时使用 <code>VK_KHR_ray_query</code>（含 Alpha-Masked 裁切）追踪真实场景反射，无硬光追时回退至 3D 透视屏幕空间反射，未命中回退至预滤波天空 IBL。</p>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SpecularReflection.usf</span></div>
+      </div>
 
-OutHDR[DTid.xy] = float4(DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity, 1.0);</pre>
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>LightingCompositePass</h3><span class="pass-badge compute">Compute</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>DirectHDR</code>、G-Buffer、<code>SceneDepth</code>、<code>SSGIIrradiance</code>、<code>DDGIIrradiance</code>、<code>SpecularReflection</code>、<code>IBL_BRDFLUT</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>CompositeHDR_Curr</code>（RGBA16F，提取为下一帧 <code>PrevCompositeHDR</code>）</li></ul></div>
+        </div>
+        <span class="pseudo-label">核心合成公式（伪代码）</span>
+        <pre class="pseudo">env_brdf = sample(IBL_BRDFLUT, NdotV, roughness)
+spec_indirect = SpecularReflection * (F0 * env_brdf.x + env_brdf.y)
+kD = (1 - metallic) * saturate(1 - (F0 * env_brdf.x + env_brdf.y)) * base_color * AO
+diffuse_indirect = select_gi(mode, ssgi, ddgi) * gi_intensity * kD
+CompositeHDR = DirectHDR + diffuse_indirect + spec_indirect</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Cpp/Private/LightingCompositePass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/LightingComposite.usf</span>
+        </div>
+      </div>
     </section>
 
-    <section class="card prose" id="feedback">
-      <h2>3. 每视口 <code>CompositeHistory[2]</code> 乒乓反馈闭环</h2>
-      <p>一次弹射（Single Bounce）在室内死角依然偏暗。<code>RenderPipeline.cpp</code> 为每个视口独立维护两张 <code>CompositeHistory[2]</code> HDR 缓冲，每帧将上一帧合成完成的 <code>CompositeHDR_Prev</code> 喂给 SSGI 和 ReSTIR GI 作为命中表面的出射辐射度源，数学上等价于逐帧递归求解 <b>2 次、3 次……无限次漫反射弹射</b>；且因为按视口隔离，主视口与编辑器调试预览视口绝不会互相污染历史帧。</p>
-    </section>
-
-    <section class="card" id="tree">
-      <h2>4. 代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/Features/LightingComposite/
-├── Cpp/{Public,Private}/LightingCompositePass.*   # EGIBlendMode (0..4) 调度
-└── Shaders/LightingComposite.usf                  # Direct + (1-M)*Albedo*AO*IndirectIrr</pre>
+    <section class="card" id="files">
+      <h2>3. 对应源码文件</h2>
+      <div class="file-list">
+        <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Cpp/Public/LightingCompositePass.h</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Cpp/Private/LightingCompositePass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SkyIBLPrefilter.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/SpecularReflection.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/LightingComposite/Shaders/LightingComposite.usf</span>
+      </div>
     </section>
 
     <div class="page-nav"><a href="09-GIDenoiser.html">← 09 GIDenoiser</a><a href="11-DeferredDecal.html">11 DeferredDecal →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("compCanvas", 840, 200);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  const gEl = document.getElementById("giInt"), mEl = document.getElementById("bMode");
-  function draw() {
-    ctx.clearRect(0, 0, w, h);
-    const gi = +gEl.value, m = +mEl.value;
-    const direct = 0.55;
-    const ind = m === 0 ? 0 : (m === 1 ? 0.35 : (m === 2 ? 0.32 : (m === 3 ? 0.42 : 0.48)));
-    const tot = Math.min(1, direct + ind * gi);
-    const boxes = [
-      { label: "DirectHDR", val: direct, col: "#f5b642", x: 30 },
-      { label: "Indirect GI", val: Math.min(1, ind * gi), col: "#3dd5b0", x: 300 },
-      { label: "CompositeHDR", val: tot, col: "#4fa8ff", x: 570 }
-    ];
-    boxes.forEach(b => {
-      ctx.fillStyle = "#1c2432"; ctx.beginPath(); ctx.roundRect(b.x, 42, 230, 110, 10); ctx.fill();
-      ctx.fillStyle = b.col; ctx.globalAlpha = 0.15 + b.val * 0.85;
-      ctx.beginPath(); ctx.roundRect(b.x + 14, 56, 202, 58, 6); ctx.fill();
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = "#e6edf7"; ctx.font = "600 13px Consolas, monospace";
-      ctx.fillText(`${b.label}: ${b.val.toFixed(2)}`, b.x + 16, 136);
-    });
-    ctx.fillStyle = "#9aa7bd"; ctx.font = "22px Consolas, monospace";
-    ctx.fillText("+", 273, 102); ctx.fillText("=", 543, 102);
-    document.getElementById("compStat").textContent = `BlendMode = ${m} · GIIntensity = ${gi.toFixed(1)}`;
-  }
-  gEl.oninput = mEl.onchange = draw;
-  draw();
-})();
-</script>
 </body>
 </html>

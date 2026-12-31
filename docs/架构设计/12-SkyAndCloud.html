@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>12 SkyAndCloud 大气与体积云 · UnicornEngine</title>
+  <title>12 SkyAndCloud 大气散射与体积云 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -11,103 +11,38 @@
   <main class="main">
     <div class="hero">
       <h1>12 · SkyAndCloud 大气散射与体积云阶段</h1>
-      <p>基于物理近似的 <b>Rayleigh / Mie 大气散射</b> 天空穹顶、<b>24 步 FBM 体积云光线步进</b>（云壳高度 1500m–4200m，含 Beer-Powder 银边透射效应）以及指数高度空气透视雾，实时响应场景图 <code>SkyAtmosphere</code> 节点参数。</p>
-      <div class="badges"><span class="badge blue">Rayleigh + Mie</span><span class="badge">24 步 FBM 体积云</span><span class="badge warn">Beer-Powder + 空气透视</span></div>
+      <p>对背景天空像素渲染 Rayleigh / Mie 物理大气散射（<code>EvalPhysicalSky</code>，与纯光追及动态 IBL 同源对齐）与 24 步 FBM 体积云光线步进（Beer-Powder 银边效应），并对前景几何体叠加平滑空气透视雾。</p>
+      <div class="badges"><span class="badge blue">Rayleigh / Mie</span><span class="badge">24 步 FBM 体积云</span><span class="badge">空气透视雾</span></div>
     </div>
 
-    <nav class="toc">
-      <span class="toc-label">本章目录</span>
-      <a href="#scatter">1. Rayleigh 与 Mie 物理散射公式</a>
-      <a href="#cloud">2. 体积云 Raymarching 与 Beer-Powder</a>
-      <a href="#fog">3. 指数高度空气透视雾</a>
-      <a href="#tree">4. 目录结构</a>
-    </nav>
-
-    <section class="card prose" id="scatter">
-      <h2>1. 物理大气散射：为什么天空是蓝的、晚霞是红的？</h2>
-      <p>太阳白光穿过地球大气时，会被两种截然不同的微粒散射：</p>
-      <div class="math-block">
-        <div class="math-title">瑞利散射（Rayleigh）与米氏散射（Mie / Henyey-Greenstein）</div>
-        ① <b>瑞利散射（空气分子 ≪ 光波长）</b>：散射系数与波长四次方成反比 β_R(λ) ∝ λ⁻⁴<br>
-        &nbsp;&nbsp;&nbsp;P_R(θ) = 3 / (16π) · (1 + cos²θ)<br>
-        &nbsp;&nbsp;&nbsp;→ 蓝光波长短（~450nm），散射强度是红光（~650nm）的 <b>4.3 倍</b>，故晴空呈湛蓝；<br>
-        &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;日落时阳光斜穿大气的光程暴增，蓝光途中耗尽，只剩红橙光抵达人眼形成晚霞。<br><br>
-        ② <b>米氏散射（气溶胶/水汽颗粒 ≈ 光波长）</b>：与波长无关，呈强烈前向散射<br>
-        &nbsp;&nbsp;&nbsp;P_HG(θ, g) = (1 - g²) / [ 4π · (1 + g² - 2g·cosθ)<sup>3/2</sup> ]    （典型 g ≈ 0.76）<br>
-        &nbsp;&nbsp;&nbsp;→ 在太阳圆盘周围形成明亮柔美的日晕光环（Sun Halo）。
-      </div>
-
-      <h3>交互演示：太阳高度角与云层覆盖率</h3>
-      <div class="demo-box">
-        <canvas id="skyCanvas" width="840" height="240"></canvas>
-        <div class="controls">
-          <label>太阳高度角(°) <input type="range" id="sunAlt" min="-5" max="80" value="28" /></label>
-          <label>云层覆盖率 <input type="range" id="cov" min="0.1" max="0.9" step="0.05" value="0.48" /></label>
+    <section class="card prose">
+      <h2>1. 流程原理与 Pass 详解</h2>
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>SkyAndCloudPass</h3><span class="pass-badge compute">Compute</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>CompositeHDR</code>、<code>SceneDepth</code>、太阳方向与大气参数</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SkyAndCloudHDR</code>（RGBA16F，保留前景光照并填充天空与雾效）</li></ul></div>
+        </div>
+        <p>利用 Reversed-Z 判定 <code>depth == 0</code> 的远平面天空像素，计算物理散射与太阳盘，沿云层壳体执行 24 步 FBM 光线步进与 Beer-Powder 透射率累积；对有限深度前景像素执行基于距离与高度的指数空气透视雾融合，修复了地平线雾断层。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">if depth == 0:
+    sky = eval_physical_sky(view_dir, sun_dir)       // Rayleigh + Mie + Solar Disk
+    clouds = march_fbm_clouds_24steps(view_dir)      // Beer-Powder 银边
+    out_hdr = sky * clouds.transmittance + clouds.scatter
+else:
+    fog = eval_aerial_perspective_fog(world_pos, sun_dir)
+    out_hdr = lerp(scene_hdr, fog.color, fog.factor)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/SkyAndCloud/Cpp/Public/SkyAndCloudPass.h</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/SkyAndCloud/Cpp/Private/SkyAndCloudPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/SkyAndCloud/Shaders/SkyAndCloud.usf</span>
         </div>
       </div>
-    </section>
-
-    <section class="card prose" id="cloud">
-      <h2>2. 体积云 24 步光线步进与 Beer-Powder 银边效应</h2>
-      <p>对天空像素（<code>SceneDepth == 0</code>），射线与地球大气中 <b><code>[1500m, 4200m]</code></b> 的球壳求交，在交线段上做 24 步均匀步进：</p>
-      <ol class="algo-steps">
-        <li><b>3D FBM 密度场采样</b>：结合风速偏移 <code>WindSpeed * Time</code> 采样多倍频分形噪声（FBM），并乘以“底平顶圆”的高度梯度包络与 <code>CloudCoverage</code> 阈值得到局部云密度 <code>ρ</code>。</li>
-        <li><b>向太阳方向次级阴影步进</b>：当 <code>ρ &gt; 0</code> 时，沿太阳方向再采若干步累加光学深度 <code>τ</code>，评估当前云粒被上层厚云遮挡了多少阳光。</li>
-        <li><b>Beer-Powder 透射定律</b>：传统比尔-朗伯衰减 <code>exp(-τ)</code> 会让云朵背面和边缘显得死黑发扁。叠加“糖粉效应（Powder Effect）”后：
-          <br><code>LightEnergy(τ) = 2.0 · exp(-τ) · (1.0 - exp(-2.0 · τ))</code>
-          <br>它在云朵边缘（中等光学深度）形成通透璀璨的<b>银边（Silver Lining）</b>，同时保持厚云底部深邃的立体感。</li>
-      </ol>
-    </section>
-
-    <section class="card prose" id="fog">
-      <h2>3. 指数高度雾与空气透视（Aerial Perspective）</h2>
-      <p>对于有限深度像素（<code>SceneDepth &gt; 0</code>），<code>SkyAndCloud.usf</code> 根据世界距离 <code>d</code> 与海拔高度 <code>h</code> 计算消光率 <code>T = exp(-d · AerialFogDensity · exp(-h / H_scale))</code>，将远处建筑和山体平滑融入地平线大气散射雾色中，瞬间拉出大场景空间纵深感。</p>
-      <div class="callout tip">
-        <b>M13 地平线断层修复与自动化门禁</b>：修复了空气透视雾与天空盒交界处的地平线亮度阶跃，并在 <code>tools/verify_regression.py</code> 中引入行间梯度突变检测（<code>seam_1px ≤ 2.0</code>、<code>seam_2px ≤ 3.0</code>）防止回归。
-      </div>
-    </section>
-
-    <section class="card" id="tree">
-      <h2>4. 代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/Features/SkyAndCloud/
-├── Cpp/{Public,Private}/SkyAndCloudPass.*  # 绑定 CloudCoverage / Density / WindSpeed / AerialFogDensity
-└── Shaders/SkyAndCloud.usf                 # Rayleigh/Mie 散射 + 24 步 FBM 云层 + Beer-Powder + 空气透视</pre>
     </section>
 
     <div class="page-nav"><a href="11-DeferredDecal.html">← 11 DeferredDecal</a><a href="13-Translucency.html">13 Translucency →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("skyCanvas", 840, 240);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  const altEl = document.getElementById("sunAlt"), covEl = document.getElementById("cov");
-  function draw() {
-    const alt = +altEl.value, cov = +covEl.value;
-    const t = Math.max(0, Math.min(1, (alt + 5) / 85));
-    const g = ctx.createLinearGradient(0, 0, 0, h);
-    g.addColorStop(0, t < 0.35 ? "#1b2848" : "#1c4d8d");
-    g.addColorStop(0.75, t < 0.35 ? "#d97746" : "#6ca6df");
-    g.addColorStop(1, t < 0.35 ? "#f6b26b" : "#cfe4f8");
-    ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
-    const sx = w * 0.65, sy = h * (0.9 - t * 0.72);
-    const sg = ctx.createRadialGradient(sx, sy, 4, sx, sy, 90);
-    sg.addColorStop(0, "rgba(255,248,210,1)"); sg.addColorStop(0.3, "rgba(255,200,120,0.45)"); sg.addColorStop(1, "rgba(255,180,100,0)");
-    ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(sx, sy, 90, 0, Math.PI * 2); ctx.fill();
-    const n = Math.round(cov * 24);
-    for (let i = 0; i < n; i++) {
-      const cx = (i * 137) % w, cy = 40 + ((i * 53) % 70);
-      const r = 24 + (i % 5) * 10;
-      ctx.fillStyle = `rgba(245,248,255,${0.2 + cov * 0.35})`;
-      ctx.beginPath(); ctx.ellipse(cx, cy, r * 1.9, r * 0.7, 0, 0, Math.PI * 2); ctx.fill();
-    }
-    ctx.fillStyle = "#1f2937"; ctx.fillRect(0, h - 22, w, 22);
-  }
-  altEl.oninput = covEl.oninput = draw;
-  draw();
-})();
-</script>
 </body>
 </html>

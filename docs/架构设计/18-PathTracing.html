@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>18 纯光追管线 (PathTracing / ReSTIR PT / ReBLUR) · UnicornEngine</title>
+  <link rel="stylesheet" href="assets/common.css" />
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar"></aside>
+  <main class="main">
+    <div class="hero">
+      <h1>18 · 独立纯光追管线（PathTracing.ugraph）</h1>
+      <p>当顶层管线切换至 <code>ERenderPipelineMode::RayTracing</code>（<code>--pipeline pathtrace</code>）时，引擎完全绕过光栅化 G-Buffer、CSM 与延迟光照，独立运行 5 阶段纯光追管线：<b><code>SkeletalSkinning</code> → <code>RayTracingCore</code>（默认 <code>ReSTIR PT</code> / 单向 PT / Direct RT）→ <code>RayTracingAccumulation</code> → <code>RayTracingDenoiser</code>（全分辨率 SVGF / ReBLUR / NGX DLRR）→ <code>PostProcess</code></b>。</p>
+      <div class="badges"><span class="badge purple">零光栅化独立管线</span><span class="badge blue">ReSTIR PT (GRIS + PSR)</span><span class="badge">Ray Cone 纹理过滤</span><span class="badge">ReBLUR / SVGF / DLRR</span></div>
+    </div>
+
+    <nav class="toc">
+      <span class="toc-label">本章目录</span>
+      <a href="#flow">1. 整体流程原理与双模式协作</a>
+      <a href="#restirpt">2. ReSTIR PT 核心逐 Pass 详解</a>
+      <a href="#pt">3. 单向路径追踪与直接光追</a>
+      <a href="#accum">4. FP32 渐进式累积阶段</a>
+      <a href="#denoiser">5. 纯光追三大降噪器逐 Pass 详解</a>
+      <a href="#files">6. 对应源码目录总览</a>
+    </nav>
+
+    <section class="card prose" id="flow">
+      <h2>1. 整体流程原理</h2>
+      <p>纯光追管线直接基于 <code>FGPUScene</code> 的 <b>Opaque / Masked 双 BLAS</b> 与 <code>BindlessTLAS</code>（Set 1）执行硬件 <code>VK_KHR_ray_query</code> 求交，并复用主仓的 <code>SkeletalSkinning</code> 与 <code>PostProcess</code>（5 级 Karis Bloom + Slang ACES）。关键设计要点：</p>
+      <ul>
+        <li><b>主击中 AOV 解调与 PSR 虚拟表面展开</b>：光追核心在主射线命中（或镜面/低粗糙度反射的 <b>PSR</b> 展开表面）时同步写出 <code>PTGuideAlbedo</code>、<code>PTGuideNormalDepth</code>、<code>PTGuideEmissive</code> 与 <code>PTMotionVector</code>，供下游降噪器做反照率解调与重投影，避免纹理高频细节被模糊。</li>
+        <li><b>Ray Cone 纹理过滤</b>：随弹射距离与表面曲率/粗糙度传播射线锥张角，计算解析 Mip LOD 传给 <code>SampleLevel</code>，消除远景与二次弹射贴图走样。</li>
+        <li><b>原位贴花与 Alpha-Mask 裁切</b>：无 G-Buffer 阶段，因此贴花缓冲直接绑定至光追核心着色器，在命中点原位评估；Masked 几何体走独立 BLAS 并在 <code>Q.Proceed()</code> 中执行 Alpha 裁切。</li>
+      </ul>
+      <div class="demo-box">
+        <canvas id="ptCanvas" width="840" height="220"></canvas>
+        <div class="controls">
+          <button type="button" class="pt-btn active" data-pt="restirpt">ReSTIR PT + SVGF</button>
+          <button type="button" class="pt-btn" data-pt="unbiased">Unbiased PT + Accum</button>
+          <button type="button" class="pt-btn" data-pt="reblur">ReSTIR PT + ReBLUR</button>
+          <button type="button" class="pt-btn" data-pt="dlrr">ReSTIR PT + NGX DLRR</button>
+          <span class="stat-pill" id="ptStat"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card prose" id="restirpt">
+      <h2>2. 默认核心：<code>ReSTIRPTPass</code>（GRIS 重连移位映射）</h2>
+      <p>利用全分辨率双缓冲主表面快照（<code>RPT_Surfaces[2]</code>）与 4 份 64B/像素重连蓄水池，在低 SPP 下通过时空路径复用显著压低间接光与小面积光源方差。</p>
+
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>ReSTIRPT_InitialTrace</h3><span class="pass-badge rayquery">Compute · RayQuery</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>BindlessTLAS</code>（Opaque/Masked 双 BLAS）</li><li>场景常量 / 点光 / 贴花 / 自发光 CDF 缓冲</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>CurrSurface</code>、<code>InitReservoir</code>（64B/px）</li><li><code>PTGuideAlbedo / NormalDepth / Emissive / PTMotionVector</code>、<code>LinearDepthR32F</code></li></ul></div>
+        </div>
+        <p>发射主射线（支持低粗糙度反射 PSR 展开），执行初始随机路径追踪与 Talbot RIS 自发光/点光/太阳 NEE+MIS，将重连顶点（RCVertex）与后缀辐射度写入初始蓄水池，并导出主击中 AOV。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">hit = trace_primary_ray(pixel)            // 若命中低粗糙镜面且启用 PSR，沿镜面反射继续展开
+write_guide_aovs(hit, prev_view_proj)     // 输出解调 Albedo / NormalDepth / Emissive / MV
+rc_path = trace_bounce_with_ris_nee(hit)  // 含 Ray Cone Mip 估算与 Alpha-Mask 裁切
+reservoir[pixel] = init_reservoir(rc_path, target_pdf)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Cpp/Private/ReSTIRPTPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/ReSTIRPTInitial.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/ReSTIRPTCommon.ush</span>
+        </div>
+      </div>
+
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>ReSTIRPT_TemporalReuse</h3><span class="pass-badge rayquery">Compute · RayQuery</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>CurrSurface</code> / <code>PrevSurface</code></li><li><code>InitReservoir</code> / <code>PrevReservoir</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>TemporalReservoir</code>（写入当帧历史槽位前缓冲）</li></ul></div>
+        </div>
+        <p>依据无抖动运动向量找到上一帧主表面，校验法线/深度/材质一致性后，通过重连移位映射（Reconnection Shift Mapping）计算雅可比行列式与可见性阴影射线，在限制 <code>MaxTemporalM</code> 的前提下融合历史路径。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">prev_px = reproject(pixel, motion_vector)
+if surface_similar(curr_surf, prev_surf[prev_px]):
+    shifted_r = shift_reconnection(prev_res[prev_px], curr_surf, check_visibility=true)
+    merge_reservoir(curr_res, shifted_r, clamp_M=MaxTemporalM)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/ReSTIRPTTemporal.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>ReSTIRPT_SpatialReuse</h3><span class="pass-badge rayquery">Compute · RayQuery</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>CurrSurface</code>、<code>TemporalReservoir</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SpatialReservoir</code> &amp; <code>HistoryReservoir[write]</code></li></ul></div>
+        </div>
+        <p>在 <code>SpatialRadiusPx</code> 邻域内随机抽取 <code>SpatialNeighbors</code> 个相似表面邻居，执行对称 <b>Pairwise MIS</b> 与双向重连可见性验证，大幅消除孤立萤火虫与高频噪声。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/ReSTIRPTSpatial.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>ReSTIRPT_Resolve</h3><span class="pass-badge compute">Compute</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>CurrSurface</code>、<code>FinalReservoir</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>PathTracingHDR</code>（RGBA16F）</li></ul></div>
+        </div>
+        <p>将最终蓄水池权重与主表面直接光、PSR 透射/自发光项合成，输出单帧线性 HDR 图像。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/ReSTIRPTResolve.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>ReSTIRPT_DepthBlit</h3><span class="pass-badge">Graphics · Fullscreen</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>LinearDepthR32F</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SceneDepth</code>（D32F，供编辑器 Gizmo / 调试复用）</li></ul></div>
+        </div>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/PathTracingDepthBlit.usf</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card prose" id="pt">
+      <h2>3. 基准核心：<code>UnbiasedPathTracerPass</code> / <code>DirectRayTracingPass</code></h2>
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>PurePathTracingPass &amp; PurePathTracing_DepthBlit</h3><span class="pass-badge rayquery">Compute · RayQuery</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>BindlessTLAS</code>、材质/纹理、贴花、点光与自发光 CDF</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>PathTracingHDR</code>、<code>PTGuide*</code>、<code>LinearDepthR32F</code> → <code>SceneDepth</code></li></ul></div>
+        </div>
+        <p>单向蒙特卡洛路径追踪参考实现（Ground Truth 基准）：GGX + Lambertian 重要性采样、多灯 Talbot RIS 显式 NEE + Balance Heuristic MIS、无偏 Russian Roulette 与 Ray Cone 过滤。当选择 <code>DirectRayTracingPass</code> 时仅执行 1 次直接光采样，用于诊断直接光/间接光差异。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">for spp in 0..SamplesPerPixel:
+    throughput = 1, L = 0
+    for bounce in 0..MaxBounces:
+        hit = trace_ray(ray, ray_cone)
+        if miss: L += throughput * eval_physical_sky(ray.dir); break
+        L += throughput * (eval_emissive(hit) + ris_nee_mis(hit))
+        if bDirectOnly: break
+        ray = sample_bsdf(hit); throughput *= bsdf_weight
+        if bounce &gt;= RRStartBounce: russian_roulette(throughput)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Cpp/Private/PathTracingPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/PathTracing.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/PathTracingDepthBlit.usf</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card prose" id="accum">
+      <h2>4. <code>ProgressiveAccumulationPass</code></h2>
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>PurePathTracing_Accumulate</h3><span class="pass-badge compute">Compute</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>PathTracingHDR</code>、<code>AccumBuffer</code>（FP32 持久化）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>AccumBuffer</code>、<code>AccumulatedHDR</code>（RGBA16F）</li></ul></div>
+        </div>
+        <p>基于相机矩阵与场景轻量哈希（灯光数、实例数、贴花数、PT 参数）自动检测变动并清零历史；静态时执行无偏 FP32 在线均值累加，达到 <code>MaxFrames</code> 后自动冻结帧数避免数值漂移。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">if camera_changed or scene_state_hash_changed:
+    frame_count = 0
+if frame_count &lt; MaxFrames:
+    accum = (accum * frame_count + curr_hdr) / (frame_count + 1)
+    frame_count += 1
+output_hdr = accum</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Cpp/Private/PathTracingPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/ProgressiveAccumulation.usf</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card prose" id="denoiser">
+      <h2>5. 纯光追降噪阶段（<code>RayTracingDenoiser</code>）</h2>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>RayTracingSVGF_Temporal &amp; RayTracingSVGF_Atrous_0..4</h3><span class="pass-badge compute">Compute · 默认</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>InputHDR</code>、<code>RawHDR</code>、<code>PTGuideAlbedo / NormalDepth / Emissive / PTMotionVector</code></li><li>乒乓历史（Illum / Moments FP32 / NormalDepth）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>更新后历史、<code>AccumGuides</code>、<code>DenoisedHDR</code></li></ul></div>
+        </div>
+        <p>全分辨率 AOV 解调 SVGF：静态渐进累积模式下直接以样本方差 / N 引导收敛（遵循规范不叠加二次固定权重时域 EMA）；动态/实时模式下使用主击中运动向量重投影、6σ 萤火虫柔抑制，并执行 5 轮（<code>Step = 1, 2, 4, 8, 16</code>）方差引导 À-Trous 边缘保持滤波后重新乘回反照率并叠加自发光。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Cpp/Private/RayTracingDenoiserPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/RayTracingSVGFTemporal.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/RayTracingSVGFAtrous.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>ReBLUR_PrePass / Temporal / HistoryFix / MainBlur / PostBlur</h3><span class="pass-badge compute">Compute · NRD 算法</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>InputHDR</code>、<code>RawHDR</code>、<code>PTGuide*</code>（含 PSR 虚拟表面）</li><li>Fast/Slow 双路历史、历史帧长与法线深度历史</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>更新后双路历史、<code>DenoisedHDR</code></li></ul></div>
+        </div>
+        <p>参考 NVIDIA NRD ReBLUR 的原生 HLSL 四阶段实现：<code>PrePass</code> 转换 YCoCg 并归一化击中距离；<code>Temporal</code> 维护 Fast/Slow 双路累积与 Anti-Lag；<code>HistoryFix</code> 对解遮挡新生像素执行多步距快速补洞；<code>MainBlur</code> 与 <code>PostBlur</code> 依据击中距离与粗糙度执行自适应旋转泊松模糊并重调制反照率。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Cpp/Private/RayTracingReBLURDenoiserPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/RayTracingReBLURPrePass.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/RayTracingReBLURTemporal.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/RayTracingReBLURHistoryFix.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/PathTracing/Shaders/RayTracingReBLURBlur.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card ngx">
+        <div class="pass-header"><h3>RT_DLRR_GuidePack &amp; NVIDIA_RT_DLRR_Evaluate</h3><span class="pass-badge ngx">Compute · NVIDIA NGX</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>InputHDR</code>、<code>PTGuide*</code>、<code>PTMotionVector</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>打包引导图 → <code>DenoisedHDR</code>（NGX 神经光线重建输出）</li></ul></div>
+        </div>
+        <p>打包 <code>DiffuseAlbedo / SpecularAlbedo / NormalRoughness / LinearDepth / SpecHitDist</code> 后直接调用硬件 <code>NGX_VULKAN_EVALUATE_DLSSD_EXT</code> 执行纯光追场景神经重建；若无 RTX/NGX 则直通保留原始输入。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Cpp/Private/DLRRDenoiserPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSContext.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Shaders/DLRRGuidePack.usf</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="files">
+      <h2>6. 纯光追目录结构</h2>
+      <pre class="tree">Source/Runtime/Renderer/Features/PathTracing/
+├── Cpp/{Public,Private}/
+│   ├── PathTracingPass.{h,cpp}            # UnbiasedPathTracerPass / DirectRayTracingPass / ProgressiveAccumulationPass
+│   ├── ReSTIRPTPass.cpp                   # ReSTIRPTPass (GRIS 重连移位 + Pairwise MIS)
+│   ├── RayTracingDenoiserPass.{h,cpp}     # RayTracingSVGFDenoiserPass
+│   └── RayTracingReBLURDenoiserPass.cpp   # RayTracingReBLURDenoiserPass (NRD 算法原生 HLSL)
+└── Shaders/
+    ├── PathTracing.usf / PathTracingDepthBlit.usf / ProgressiveAccumulation.usf
+    ├── ReSTIRPTCommon.ush / ReSTIRPT{Initial,Temporal,Spatial,Resolve}.usf
+    ├── RayTracingSVGF{Temporal,Atrous}.usf
+    └── RayTracingReBLUR{PrePass,Temporal,HistoryFix,Blur}.usf</pre>
+    </section>
+
+    <div class="page-nav"><a href="16-PostProcess-Engine-Editor.html">← 16 DLSS/TAA · 后处理 · 编辑器</a><a href="17-Export-Profiler-QA.html">17 三线程剖析 · 导出 · 门禁 →</a></div>
+  </main>
+</div>
+<script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("ptCanvas", 840, 220);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  let mode = "restirpt";
+  const modes = {
+    restirpt: { desc: "默认推荐：ReSTIR PT 时空重采样 + FP32 累积 + 全分辨率 AOV 解调 SVGF", blocks: ["SkeletalSkinning", "ReSTIR PT (GRIS)", "FP32 Accum", "RT SVGF (5-pass)", "Bloom + ACES"] },
+    unbiased: { desc: "Ground Truth 基准：单向蒙特卡洛 PT + RIS-NEE + MIS + 渐进式累积", blocks: ["SkeletalSkinning", "Unbiased PT", "FP32 Accum", "直通 / SVGF", "Bloom + ACES"] },
+    reblur:   { desc: "实时抗拖影：ReSTIR PT + 四阶段原生 HLSL ReBLUR（含 PSR 虚拟表面）", blocks: ["SkeletalSkinning", "ReSTIR PT (PSR)", "Accum (可选)", "ReBLUR (4-stage)", "Bloom + ACES"] },
+    dlrr:     { desc: "硬件神经重建：ReSTIR PT + NVIDIA NGX DLSS-RR (DLRR)", blocks: ["SkeletalSkinning", "ReSTIR PT", "Accum (可选)", "NGX DLRR", "Bloom + ACES"] }
+  };
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    const cfg = modes[mode];
+    const bw = 136, bh = 58, gap = 24;
+    const totalW = cfg.blocks.length * bw + (cfg.blocks.length - 1) * gap;
+    let x = (w - totalW) * 0.5, y = 76;
+    const cols = ["#c65c52", "#a78bfa", "#3dd5b0", "#4098a8", "#764a9e"];
+    cfg.blocks.forEach((lbl, i) => {
+      ctx.fillStyle = "#18202d"; ctx.strokeStyle = cols[i]; ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.roundRect(x, y, bw, bh, 8); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = cols[i]; ctx.beginPath(); ctx.roundRect(x, y, bw, 10, [8,8,0,0]); ctx.fill();
+      ctx.fillStyle = "#e6edf7"; ctx.font = "600 12px Segoe UI, Microsoft YaHei, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(lbl, x + bw / 2, y + 38);
+      if (i < cfg.blocks.length - 1) {
+        ctx.strokeStyle = "#4fa8ff"; ctx.lineWidth = 2;
+        ctx.beginPath(); ctx.moveTo(x + bw + 2, y + bh / 2); ctx.lineTo(x + bw + gap - 2, y + bh / 2); ctx.stroke();
+      }
+      x += bw + gap;
+    });
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#9aa7bd"; ctx.font = "12px Microsoft YaHei, sans-serif";
+    ctx.fillText("所有光追核心均同步输出 PTGuideAlbedo / PTGuideNormalDepth / PTGuideEmissive / PTMotionVector", 44, 182);
+    document.getElementById("ptStat").textContent = cfg.desc;
+  }
+  document.querySelectorAll(".pt-btn").forEach(b => {
+    b.onclick = () => {
+      document.querySelectorAll(".pt-btn").forEach(x => x.classList.remove("active"));
+      b.classList.add("active"); mode = b.dataset.pt; draw();
+    };
+  });
+  draw();
+})();
+</script>
+</body>
+</html>

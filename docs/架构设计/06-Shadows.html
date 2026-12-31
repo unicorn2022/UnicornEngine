@@ -10,189 +10,102 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>06 · Shadows 阴影阶段（4 级 CSM + 动态点光阴影图集）</h1>
-      <p>方向光采用 <b>4 级联阴影贴图（CSM）</b>（<code>4096×4096</code>，PSSM 对数-线性切分、纹素对齐消除游走、自适应法线与坡度偏移）；局部点光源在 M12 升级为 <b><code>2048×2048</code> 16×16 网格动态 Tile 分配器（<code>512² / 256² / 128²</code>）</b> 与 <b>8-tap Vogel Disk + IGN 软阴影</b>。</p>
-      <div class="badges"><span class="badge blue">4 级 CSM · 4096</span><span class="badge">动态 Tile 512/256/128</span><span class="badge warn">Vogel Disk + IGN PCF</span></div>
+      <h1>06 · Shadows 阴影阶段（4 级 CSM + 8 盏动态点光阴影）</h1>
+      <p>统一渲染至单一 <b><code>4096×4096</code> <code>D32_SFLOAT</code> <code>ShadowAtlas</code></b>：4 级 PSSM 级联太阳阴影（带 Texel Snapping 防游泳）与按需分配的 360° 六面体局部点光源阴影图集，并落地 <b>M38-3 Opaque 纯深度无 PS / Alpha-Masked 分流绘制</b>。</p>
+      <div class="badges"><span class="badge blue">4 级 CSM</span><span class="badge">最多 8 盏点光 6 面</span><span class="badge">纯深度 / Masked 分流</span><span class="badge">8-Tap Vogel + IGN</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#pssm">1. PSSM 级联切分与纹素对齐</a>
-      <a href="#bias">2. Shadow Acne 与自适应偏移推导</a>
-      <a href="#atlas">3. 动态点光源 16×16 Atlas 分配</a>
-      <a href="#vogel">4. 8-Tap Vogel Disk + IGN 软阴影</a>
-      <a href="#code">5. 源码剖析</a>
-      <a href="#tree">6. 目录结构</a>
+      <a href="#principle">1. 流程原理与图集布局</a>
+      <a href="#passes">2. 逐 Pass 详解</a>
+      <a href="#sampling">3. 采样滤波（Shadows.ush）</a>
+      <a href="#files">4. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="pssm">
-      <h2>1. 透视走样根因、PSSM 级联切分与 Texel Snapping</h2>
-      <p>如果只用一张 <code>2048×2048</code> 的正交 ShadowMap 覆盖 <code>120 m</code> 的室外视锥，每个阴影纹素在世界空间就有 <code>6 cm</code> 宽——近处窗框、灯柱边缘会出现明显的“楼梯块锯齿”（Perspective Aliasing）。<b>CSM（Cascaded Shadow Maps）</b>沿相机观察深度将视锥切成 4 段，近段范围小、分辨率极高，远段范围大、覆盖宽广：</p>
-
-      <div class="math-block">
-        <div class="math-title">PSSM（Parallel-Split Shadow Maps）混合分割公式</div>
-        C_i = λ · n · (f / n)<sup>i / N</sup>  +  (1 - λ) · [ n + (i / N) · (f - n) ]     (N = 4, i = 1..4)<br><br>
-        • λ = 0：完全均匀线性分割（远景浪费大量纹素）<br>
-        • λ = 1：完全对数分割（极近处过密、中景突变）<br>
-        • 经验值 λ ≈ 0.75：在近景锐利度与远景平滑过渡间取得最佳平衡。<br><br>
-        <b>消除阴影边缘游走（Texel Snapping）：</b><br>
-        每帧用子视锥外接球构造固定半径的正交投影盒（相机旋转时盒宽不变），并把光空间中心吸附到纹素整数倍：<br>
-        TexelWorld = (2 · SphereRadius) / CascadeRes<br>
-        Center_LS.xy = floor(Center_LS.xy / TexelWorld) · TexelWorld
-      </div>
-      <p>由于投影盒宽度恒定且中心按整数纹素步进，相机平移或旋转时世界上的物体<b>不再相对于阴影纹素网格滑动</b>，彻底根治阴影边缘闪烁（Shadow Swimming）。</p>
-
-      <h3>交互演示：CSM PSSM 级联分割 &amp; 动态 16×16 点光图集分配预览</h3>
-      <div class="demo-box">
-        <canvas id="csmCanvas" width="840" height="230"></canvas>
-        <div class="controls">
-          <label>PSSM λ <input type="range" id="lambda" min="0" max="1" step="0.05" value="0.75" /></label>
-          <label>FarZ (m) <input type="range" id="farZ" min="40" max="200" value="120" /></label>
-          <span class="stat-pill" id="csmStat"></span>
-        </div>
-      </div>
-    </section>
-
-    <section class="card prose" id="bias">
-      <h2>2. Shadow Acne 与 Peter-Panning：自适应法线 + 坡度偏移推导</h2>
-      <p>由于 ShadowMap 是离散的 2D 网格，一个倾斜的表面在光空间会被量化成锯齿状台阶——表面上有一半像素比自己所属的阴影纹素稍“远”，于是自己遮挡了自己，产生难看的摩尔纹条纹（<b>Shadow Acne</b>）。但如果粗暴加上一个大固定 <code>DepthBias</code>，阴影又会脱离物体脚底（<b>Peter-Panning 悬空漏光</b>）。</p>
-
-      <div class="math-block">
-        <div class="math-title">Shadows.ush 自适应双偏移公式</div>
-        NdotL = clamp(dot(WorldNormal, SunToLight), 0, 1)<br>
-        SinTheta = sqrt(saturate(1 - NdotL²))            （入射越掠射，SinTheta 越接近 1）<br><br>
-        1. <b>世界空间法线偏移（Normal Offset Bias）</b>：<br>
-        &nbsp;&nbsp;&nbsp;NormalOffset = TexelWorld · (0.75 + 2.25 · SinTheta)<br>
-        &nbsp;&nbsp;&nbsp;BiasedPos = WorldPos + WorldNormal · NormalOffset<br><br>
-        2. <b>深度范围归一化斜率偏移（Slope-Scale Depth Bias）</b>：<br>
-        &nbsp;&nbsp;&nbsp;SlopeScale = clamp(SinTheta / max(NdotL, 0.15), 0, 6.0)<br>
-        &nbsp;&nbsp;&nbsp;DepthBias = max(TexelWorld · (0.65 + 1.25 · SlopeScale) / DepthRange, 0.00015)
-        <div class="math-note">
-          <b>为什么必须乘以 <code>TexelWorld</code>？</b>因为 <code>C0</code> 级联一格可能只有 <code>1.5 cm</code>，而 <code>C3</code> 一格可达 <code>25 cm</code>。自适应缩放让近处不产生任何悬空漏光、远处不出现任何自阴影条纹；并且相邻级联在 <code>[0.88·SplitFar, SplitFar]</code> 区间用 <code>smoothstep</code> 交叉淡入淡出，彻底隐藏级联切换缝。
-        </div>
-      </div>
-    </section>
-
-    <section class="card prose" id="atlas">
-      <h2>3. M12 动态点光源 16×16 Shadow Atlas 分配算法</h2>
-      <p>每个全向点光源都需要渲染 CubeMap 的 <b>6 个面</b>。旧版将 <code>2048×2048</code> 图集死板均分为 <code>8×8</code>（固定 <code>256²</code>），导致远处的弱小点光源白白占用大块显存，而近处主角面前的强灯却显得糊成一片。</p>
-      <ol class="algo-steps">
-        <li><b>优先级评分</b>：对每盏开启阴影的点光源计算屏幕重要性 <code>Score = Light.Radius / max(Distance, 10.0)</code> 并降序排序。</li>
-        <li><b>三级目标瓦片尺寸</b>：在 <code>16×16</code> 占用网格（每格 <code>128×128 px</code>）中：<code>Score ≥ 0.45 → 512² (4×4)</code>；<code>≥ 0.18 → 256² (2×2)</code>；其余 <code>→ 128² (1×1)</code>。</li>
-        <li><b>对齐块搜索与自动降级</b>：尝试为该光源连续寻找 6 个空闲对齐块；若图集拥挤放不下，自动向下一档降级（<code>512² → 256² → 128²</code>），确保绝不越界重叠。</li>
-      </ol>
-      <p>分配器 <code>FCascadedShadowPass::AllocatePointShadowAtlasTiles(...)</code> 设计为无 GPU 依赖的纯 CPU 静态函数，已在 <code>EngineTests.cpp</code> 断言验证 <code>512/256/128</code> 共 18 个面零重叠。</p>
-    </section>
-
-    <section class="card prose" id="vogel">
-      <h2>4. 8-Tap Vogel Disk + Interleaved Gradient Noise (IGN) 软阴影</h2>
-      <p>规则的 3×3 方格 PCF 在点光源半影处会产生明显的水平/垂直条带。<code>Shadows.ush</code> 改用<b>黄金角螺旋圆盘（Vogel Disk）</b>配合基于世界坐标的 <b>IGN 随机旋转</b>：</p>
-      <div class="math-block">
-        <div class="math-title">Vogel Disk 均匀圆盘采样与 IGN 旋转</div>
-        GoldenAngle φ_g = π · (3 - √5) ≈ 2.39996323 rad<br>
-        r_i = √((i + 0.5) / N) ,   θ_i = i · φ_g + Φ_IGN(WorldPos)<br>
-        Offset_i = (cos θ_i, sin θ_i) · r_i · FilterRadius
-        <div class="math-note">
-          <b>为什么半径取平方根 <code>√((i+0.5)/N)</code>？</b>圆盘面积与半径平方成正比，取平方根能保证 8 个采样点在圆盘面积上<b>完全等密度分布</b>而不扎堆圆心；再叠加 IGN 的高频蓝噪声式随机旋转角 <code>Φ_IGN</code>，把规整条带打散为极易被 TAA 融合抹平的细腻柔影。
-        </div>
-      </div>
-    </section>
-
-    <section class="card prose" id="code">
-      <h2>5. 源码剖析：<code>SharedGpuTypes.h</code> + <code>Shadows.ush</code></h2>
-      <div class="code-caption">Source/Runtime/Renderer/Common/Shaders/Shadows.ush</div>
-      <pre class="code">// 零手算偏移：直接按 SharedGpuTypes.h 结构体加载 CSM 头与点光面记录
-FCSMShadowHeaderGPU H = ShadowBuf.Load&lt;FCSMShadowHeaderGPU&gt;(0u);
-float4x4 LightVP = UnpackMat4(H.CascadeViewProj[CascadeIdx]);
-float TexelWorld = max(H.CascadeTexelWorld[CascadeIdx], 0.25);
-float DepthRange = max(H.CascadeDepthRange[CascadeIdx], 100.0);
-
-float NdotL = clamp(dot(WorldNormal, SunToLight), 0.0, 1.0);
-float SinTheta = sqrt(saturate(1.0 - NdotL * NdotL));
-float NormalOffset = TexelWorld * (0.75 + 2.25 * SinTheta);
-float3 BiasedPos = WorldPos + WorldNormal * NormalOffset;
-
-// 点光源动态 Tile 采样：零裸偏移，严格使用 sizeof() 与 SharedGpuTypes.h 类型化加载
-FPointShadowFaceGPU Face = ShadowBuf.Load&lt;FPointShadowFaceGPU&gt;(
-    sizeof(FCSMShadowHeaderGPU) + FlatIdx * sizeof(FPointShadowFaceGPU));
-float Phi = InterleavedGradientNoiseWorld(WorldPos) * 6.2831853;</pre>
-      <ul class="walkthrough">
-        <li><b>防跨面串色（Atlas Bleeding）</b>：每个级联与点光面都内缩 <code>EdgePad = 1.5 / AtlasRes</code>，双线性采样被严格 <code>clamp</code> 在 <code>[QuadMinUV, QuadMaxUV]</code> 内。</li>
-        <li><b>骨骼与植被阴影联动</b>：<code>CascadedShadowPass</code> 直接消费 <code>FSkeletalSkinningPass::GetShadowDrawItems()</code>，且 <code>CSMDepth.usf</code> 支持 <code>bAlphaMasked</code> 树叶剔除。</li>
+    <section class="card prose" id="principle">
+      <h2>1. 流程原理与图集布局</h2>
+      <ul>
+        <li><b>PSSM 对数/线性混合切分 + Texel Snapping</b>：将视锥沿深度切分为 4 个级联，把光源正交相机中心吸附至世界纹素网格整数倍，消除相机平移时的阴影边缘闪烁（Shadow Swimming）。</li>
+        <li><b>Opaque / Masked 分流绘制（M38-3）</b>：剔除阶段直接将 Meshlet 分为不透明与 Alpha-Masked 两条队列；不透明队列绑定<b>纯深度无 Pixel Shader</b> 管线，恢复 GPU 双倍纯深度光栅速率。</li>
+        <li><b>按需点光源阴影</b>：每盏开启阴影的局部点光源占 6 个透视面（最多 8 盏同时投射），按需写入图集子区域。</li>
       </ul>
     </section>
 
-    <section class="card" id="tree">
-      <h2>6. 代码结构</h2>
-      <pre class="tree">Source/Runtime/Renderer/
-├── Common/Shaders/Shadows.ush                    # SampleCSMShadow / SamplePointLightShadow / VogelDisk / IGN
-└── Features/Shadows/
-    ├── Cpp/{Public,Private}/CascadedShadowPass.* # 4 级 CSM + 16×16 动态 Tile 分配器
-    └── Shaders/CSMDepth.usf                      # 深度预通道 (支持 Alpha Mask 剔除)</pre>
+    <section class="card prose" id="passes">
+      <h2>2. <code>CascadedShadowPass</code> 逐 Pass 详解</h2>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>Shadow_ParallelCull</h3><span class="pass-badge compute">Compute · 多视图并行</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>FGPUScene</code> 实例/Meshlet 缓冲</li><li><code>ShadowCull_Views[slot]</code>（全部激活 CSM + 点光面）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VisibleListOrArgs</code>（不透明）与 <code>MaskedListOrArgs</code>（镂空）</li><li><code>MeshTaskArgs</code> / 计数器 &amp; 异步回读缓冲</li></ul></div>
+        </div>
+        <p>一次 Dispatch 并行完成全部激活阴影视图（4 级 CSM + 最多 48 个点光面）的包围球视锥剔除，并将不透明与 Alpha-Masked Meshlet 自动分流至独立间接参数队列。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">for view in active_shadow_views:
+    if sphere_outside_frustum(meshlet.bounds, view.vp): continue
+    if mat.bAlphaMasked:
+        append_masked(view, meshlet_inst)
+    else:
+        append_opaque(view, meshlet_inst)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Private/CascadedShadowPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ShadowCull.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>Shadow_CSM_Clear</h3><span class="pass-badge">Graphics · Clear</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>—</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ShadowAtlas</code>（清零为 Reversed-Z <code>0.0</code>）</li></ul></div>
+        </div>
+      </div>
+
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>Shadow_CSM_Cascade0 .. 3</h3><span class="pass-badge">Graphics · Opaque纯深度 + Masked</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>VisibleListOrArgs</code> / <code>MaskedListOrArgs</code></li><li>动态骨骼阴影绘制项（<code>SkinnedShadowItems</code>）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ShadowAtlas</code> 对应象限（Reversed-Z 深度）</li></ul></div>
+        </div>
+        <p>按级联分别渲染不透明纯深度队列（无 PS）、Alpha-Masked 镂空队列与动态骨骼网格阴影。</p>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ShadowDepthGPUDriven.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/CSMDepth.usf</span>
+        </div>
+      </div>
+
+      <div class="pass-card graphics">
+        <div class="pass-header"><h3>Shadow_PointLight_0 .. 7</h3><span class="pass-badge">Graphics · 6-Face Atlas</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>点光对应 6 个 90° FOV 视锥剔除列表</li><li>动态骨骼阴影绘制项</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ShadowAtlas</code> 点光 6 面子槽位</li></ul></div>
+        </div>
+        <p>每盏开启阴影的点光源逐面绘制 6 个方向的深度图，与 CSM 共享同一套 Opaque 纯深度/Masked 分流管线。</p>
+      </div>
+    </section>
+
+    <section class="card prose" id="sampling">
+      <h2>3. 统一软阴影采样（<code>Shadows.ush</code>）</h2>
+      <p>延迟光照、半透明与 DDGI/ReSTIR GI 统一调用 <code>Shadows.ush</code>：依据级联世界纹素尺寸执行自适应法线/坡度偏移防止 Shadow Acne 与 Peter-Panning，并使用 <b>8-Tap Vogel Disk + Interleaved Gradient Noise (IGN)</b> 旋转 PCF 生成自然软阴影边缘。</p>
+    </section>
+
+    <section class="card" id="files">
+      <h2>4. 对应源码文件</h2>
+      <div class="file-list">
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Public/CascadedShadowPass.h</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Private/CascadedShadowPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ShadowCull.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ShadowDepthGPUDriven.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/CSMDepth.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/Shadows.ush</span>
+      </div>
     </section>
 
     <div class="page-nav"><a href="05-Visibility.html">← 05 Visibility</a><a href="07-DeferredLighting.html">07 DeferredLighting →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("csmCanvas", 840, 230);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  const lEl = document.getElementById("lambda"), fEl = document.getElementById("farZ");
-  const cols = ["#4fa8ff", "#3dd5b0", "#f5b642", "#f06a6a"];
-  function draw() {
-    ctx.clearRect(0, 0, w, h);
-    const lam = +lEl.value, near = 0.5, far = +fEl.value;
-    const splits = [near];
-    for (let i = 1; i <= 4; i++) {
-      const logS = near * Math.pow(far / near, i / 4);
-      const uniS = near + (far - near) * (i / 4);
-      splits.push(lam * logS + (1 - lam) * uniS);
-    }
-    const barX = 32, barW = 540, barY = 72, barH = 54;
-    for (let i = 0; i < 4; i++) {
-      const x0 = barX + (splits[i] / far) * barW;
-      const x1 = barX + (splits[i+1] / far) * barW;
-      ctx.fillStyle = cols[i] + "aa"; ctx.strokeStyle = cols[i]; ctx.lineWidth = 2;
-      ctx.beginPath(); ctx.roundRect(x0, barY, Math.max(4, x1 - x0 - 2), barH, 6); ctx.fill(); ctx.stroke();
-      ctx.fillStyle = "#090c12"; ctx.font = "700 12px Consolas, monospace";
-      if (x1 - x0 > 38) ctx.fillText(`C${i}`, x0 + 8, barY + 24);
-      ctx.fillStyle = "#e6edf7"; ctx.font = "11px Consolas, monospace";
-      ctx.fillText(`${splits[i+1].toFixed(1)}m`, Math.min(barX + barW - 36, x1 - 24), barY + barH + 20);
-    }
-    ctx.fillStyle = "#9aa7bd"; ctx.font = "12px Microsoft YaHei, sans-serif";
-    ctx.fillText("方向光 CSM 4 级联分割 (4096×4096)", barX, 40);
-
-    // Right side: Dynamic 2048x2048 Point Shadow Atlas preview
-    const ax = 620, ay = 34, asz = 160;
-    ctx.fillStyle = "#161c26"; ctx.strokeStyle = "#2a3448"; ctx.lineWidth = 1.5;
-    ctx.fillRect(ax, ay, asz, asz); ctx.strokeRect(ax, ay, asz, asz);
-    ctx.fillStyle = "#9aa7bd"; ctx.font = "11px Microsoft YaHei, sans-serif";
-    ctx.fillText("动态点光图集 2048²", ax + 24, ay - 10);
-    const tiles = [
-      [0,0,40,"#4fa8ff","512"],[40,0,40,"#4fa8ff","512"],[80,0,40,"#4fa8ff","512"],[120,0,40,"#4fa8ff","512"],
-      [0,40,40,"#4fa8ff","512"],[40,40,40,"#4fa8ff","512"],
-      [80,40,20,"#3dd5b0",""],[100,40,20,"#3dd5b0",""],[120,40,20,"#3dd5b0",""],[140,40,20,"#3dd5b0",""],
-      [80,60,20,"#3dd5b0",""],[100,60,20,"#3dd5b0",""],
-      [120,60,10,"#f5b642",""],[130,60,10,"#f5b642",""],[140,60,10,"#f5b642",""],[150,60,10,"#f5b642",""],
-      [120,70,10,"#f5b642",""],[130,70,10,"#f5b642",""]
-    ];
-    for (const [tx,ty,ts,c,lbl] of tiles) {
-      ctx.fillStyle = c + "77"; ctx.strokeStyle = c; ctx.lineWidth = 1;
-      ctx.fillRect(ax + tx + 1, ay + ty + 1, ts - 2, ts - 2);
-      ctx.strokeRect(ax + tx + 1, ay + ty + 1, ts - 2, ts - 2);
-      if (lbl) { ctx.fillStyle = "#090c12"; ctx.font = "700 10px Consolas, monospace"; ctx.fillText(lbl, ax + tx + 10, ay + ty + 24); }
-    }
-    ctx.fillStyle = "#9aa7bd"; ctx.font = "10.5px Consolas, monospace";
-    ctx.fillText("蓝:近光512² 绿:中256² 黄:远128²", ax - 8, ay + asz + 18);
-
-    document.getElementById("csmStat").textContent = `C0=${splits[1].toFixed(1)}m · C1=${splits[2].toFixed(1)}m · C2=${splits[3].toFixed(1)}m · C3=${splits[4].toFixed(1)}m`;
-  }
-  lEl.oninput = fEl.oninput = draw;
-  draw();
-})();
-</script>
 </body>
 </html>

@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>04 AssetCore 资产与 Meshlet · UnicornEngine</title>
+  <title>04 AssetCore 资产与 GPUScene · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,195 +10,87 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>04 · AssetCore 资产导入、异步管线与 Meshlet 烘焙</h1>
-      <p>封装 <b>10 阶段异步多线程场景导入</b>、超大 OBJ 零拷贝分块并行解析（<code>FParallelObjImporter</code>）、Assimp v5.4.3 扩展材质与骨骼动画解析、<b>原生 DDS（BC1~BC5 / DX10）纹理解码</b>、<code>meshoptimizer</code> 烘焙、二进制 <b><code>.uasset v9</code></b> 缓存，以及 <code>FGPUScene</code> 去重上传（64B 材质、<code>EmissiveTriangleBuffer</code> CDF、BLAS/TLAS 与表面体素缓存）。</p>
-      <div class="badges"><span class="badge blue">Assimp v5.4.3</span><span class="badge">原生 DDS (BC1~BC5)</span><span class="badge">meshoptimizer</span><span class="badge warn">.uasset v9</span></div>
+      <h1>04 · AssetCore 资产导入、Meshlet 与 FGPUScene</h1>
+      <p>负责 10 阶段异步模型/场景导入（Assimp + <code>FParallelObjImporter</code> 零拷贝分块）、<code>meshoptimizer</code> 绕序统一与 Meshlet 法线锥切分、原生 DDS（BC1~BC5）解码、<code>.uasset v9</code> 分场景私有缓存、<code>FProceduralMeshBuilder</code>，以及每帧驱动双管线的 <b><code>GPUScene_DynamicSync</code></b> Pass。</p>
+      <div class="badges"><span class="badge blue">10 阶段异步导入</span><span class="badge">64B 材质 + ClearCoat</span><span class="badge">Opaque/Masked 双 BLAS</span><span class="badge">Emissive CDF</span></div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#async">1. 10 阶段异步导入与时间片提交</a>
-      <a href="#obj">2. FParallelObjImporter 分块并行解析</a>
-      <a href="#meshlet">3. meshoptimizer 顶点优化与 Meshlet</a>
-      <a href="#uasset">4. DDS / Assimp 扩展与 .uasset v9</a>
-      <a href="#gpuscene">5. FGPUScene 去重与 RT/体素构建</a>
-      <a href="#tree">6. 目录结构</a>
+      <a href="#import">1. 异步导入、Meshlet 与缓存分层</a>
+      <a href="#gpuscene">2. FGPUScene 核心缓冲与双 BLAS</a>
+      <a href="#pass">3. 每帧 Pass 详解：GPUScene_DynamicSync</a>
+      <a href="#files">4. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="async">
-      <h2>1. 为什么大场景导入必须做成 10 阶段异步管线</h2>
-      <p>以 <code>BistroExterior.uscene</code> 为例，它的核心模型是<b>单个超过 297 万顶点、850 万展开索引的 OBJ 文件</b>，外加数十张高分辨率 PBR 贴图。如果在主线程里同步调用单线程 Assimp 解析 + 同步上传 GPU，编辑器窗口会直接“未响应”卡死几十秒，甚至无法显示进度或中途取消。</p>
-
-      <div class="diagram-flow">
-        <div class="flow-box"><b>1~2 哈希校验</b><small>1MB 流式 FNV1a</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>3~4 并行解析</b><small>OBJ分块 / Assimp</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>5~6 几何烘焙</b><small>切线 / Meshlet / LOD1</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>7~8 落盘与解码</b><small>.uasset v9 / DDS+stb</small></div>
-        <span class="flow-arrow">→</span>
-        <div class="flow-box"><b>9~10 GPU 分帧提交</b><small>BudgetMs = 12ms</small></div>
-      </div>
-
+    <section class="card prose" id="import">
+      <h2>1. 10 阶段异步导入、绕序统一与缓存分层</h2>
       <ul>
-        <li><b>CPU 阶段（1~8）</b>：由 1 个独立 Coordinator 线程顺序编排，每个可并行的重活（OBJ 解析、Meshlet 构建、LOD 简化、贴图解码）都扇出到 <code>FTaskGraph::ParallelFor</code>（避免 Worker 嵌套等待死锁）。每步实时更新 <code>FSceneImportProgress</code> 快照，UI 弹窗零锁绘制多条独立子进度条。</li>
-        <li><b>GPU 阶段（9~10）</b>：Vulkan 上传必须在渲染上下文安全执行，主线程通过 <code>BeginCommitToGPU()</code> 与 <code>StepCommitToGPU(BudgetMs = 12ms)</code> 分帧切片上传纹理和缓冲，每帧只消耗 12ms 预算，保持编辑器窗口丝滑响应。</li>
-        <li><b>原子取消与无损回滚</b>：任意 CPU 阶段用户点击取消时，原场景 <code>EditorWorld</code> 完全不被污染。</li>
+        <li><b>多线程分块 OBJ（<code>FParallelObjImporter</code>）</b>：Windows 使用文件映射、POSIX 使用 <code>mmap</code> 并行解析超大单 OBJ 模型。</li>
+        <li><b>Assimp 扩展与原生 DDS</b>：提取 glTF/FBX 骨骼动画、稀疏 MorphTarget、透射/折射材质、ClearCoat 与贴花元数据；直接解码 BC1~BC5 DDS 纹理避免无谓重压缩。</li>
+        <li><b><code>meshoptimizer</code> 处理与绕序修复（M38-1 / M38-2）</b>：统一三角面叉积与顶点法线绕序（恢复硬件背面剔除），生成 Meshlet 拓扑与法线锥（Cone Cutoff），保留切线手性符号供 <code>VisibilityResolve</code> 直接消费。</li>
+        <li><b>缓存分层</b>：展开后的 <code>.uasset v9</code> / LOD / Meshlet 写入场景私有 <code>&lt;SceneDir&gt;/Cache/Assets/</code>，保持 Git 仓库轻量。</li>
+        <li><b><code>FProceduralMeshBuilder</code></b>：轻量程序化 PBR 几何体工厂（从上层玩法下沉至 AssetCore），供测试与运行时构造基础碰撞/演示几何。</li>
       </ul>
-    </section>
-
-    <section class="card prose" id="obj">
-      <h2>2. <code>FParallelObjImporter</code>：超大单 OBJ 多线程分块解析原理</h2>
-      <p>Assimp 对百 MB 级单 OBJ 文件只能单线程 <code>fgets</code> 逐行解析 + <code>std::vector</code> 动态扩容。<code>FParallelObjImporter</code> 直接利用 <b>操作系统内存映射（Windows <code>CreateFileMappingW + MapViewOfFile</code>）</b> 实现零拷贝只读视图，再按字节分块并行解析：</p>
-
-      <ol class="algo-steps">
-        <li><b>换行符对齐切片（Newline-Aligned Chunking）</b>：把总文件字节数 <code>FileSize</code> 均分为 <code>NumWorkers</code> 段，每段起止点向后推进到最近的 <code>\n</code>，确保绝不会把同一行 <code>v / vt / vn / f</code> 切裂。</li>
-        <li><b>各 Worker 无锁局部解析</b>：每个线程使用 <code>std::from_chars</code>（比 <code>atof/sscanf</code> 快数倍且无 locale 开销）解析自己负责区间内的顶点位置 <code>v</code>、UV <code>vt</code>、法线 <code>vn</code> 和面 <code>f</code>，全部写入线程局部私有数组，期间<b>零互斥锁竞争</b>。</li>
-        <li><b>前缀和（Prefix Sum）合并偏移</b>：汇总所有块的 <code>v/vt/vn</code> 计数做前缀和，得出每块的全局起始偏移；对于 OBJ 允许的负索引（如 <code>-1</code> 表示“截至目前最后一个顶点”），按行内局部出现序精确换算为全局正索引。</li>
-        <li><b>材质切段与去重</b>：根据 <code>usemtl</code> 切换边界将面片归并到对应材质 Slot，再交由 <code>meshoptimizer</code> 重建紧凑索引。</li>
-      </ol>
-
-      <div class="code-caption">Source/Runtime/AssetCore/Importers/Cpp/Private/ParallelObjImporter.cpp</div>
-      <pre class="code">// RAII zero-copy file mapping with ifstream fallback
-class FMappedFileView
-{
-    HANDLE hFile = INVALID_HANDLE_VALUE, hMapping = nullptr;
-    const char* MappedPtr = nullptr;
-    uint64 FileSize = 0;
-    // Windows 下使用 CreateFileMappingW + MapViewOfFile 只读映射，免去整文件拷贝进 heap！
-};</pre>
-    </section>
-
-    <section class="card prose" id="meshlet">
-      <h2>3. <code>meshoptimizer</code>：顶点缓存优化、Meshlet 切分与法线锥</h2>
-      <p>直接把解析出的三角形喂给 GPU 会导致大量顶点着色器重复计算和粗粒度剔除。<code>FMeshProcessor</code> 使用 <code>meshoptimizer</code> 执行四步几何预处理：</p>
-      <ol class="algo-steps">
-        <li><b>顶点缓存与抓取优化（ACMR / Vertex Fetch）</b>：重排三角形索引以最大化 GPU Post-Transform Vertex Cache 命中率，再重排顶点缓冲使内存访问连续，降低显存带宽。</li>
-        <li><b>贪心 Meshlet 切分（<code>≤ 64 顶点 / ≤ 124 三角形</code>）</b>：在材质边界内按空间邻近与共享顶点率贪心聚合三角形形成紧凑簇（Meshlet）。之所以选 <code>64 / 124</code>，是因为既能塞进单个 Compute/Task Workgroup 共享内存，又在剔除粒度与簇元数据开销（64B <code>FGPUMeshlet</code>）之间取得最佳平衡。</li>
-        <li><b>局部包围球与法线锥（Normal Cone）</b>：对每个 Meshlet 计算最小包围球 <code>(BoundsCenter, BoundsRadius)</code> 供视锥与 Hi-Z 测试，同时计算簇内所有三角形法线的平均轴 <code>ConeAxis</code> 与最大张角。其背面剔除判据如下：</li>
-      </ol>
-
-      <div class="math-block">
-        <div class="math-title">Meshlet 法线锥背面剔除推导</div>
-        令簇内任一三角形法线为 n_i，平均轴为 A，最大夹角 θ_max = max arccos(n_i · A)<br>
-        设 ConeCutoff = sin(θ_max) = √(1 - min(n_i · A)²)<br><br>
-        对于视线向量 V = normalize(ConeApex - CameraPos)：<br>
-        若  dot(V, A) ≥ ConeCutoff  ⇒  对簇内<b>所有</b>三角形都有 dot(V, n_i) ≥ 0（全部背对相机！）<br>
-        因此可一次性整簇丢弃，无需光栅化其中任何一个三角形。
-        <div class="math-note">
-          <b>为什么 <code>ConeCutoff</code> 默认初值为 <code>1.0f</code>？</b>当簇内三角形法线分布超过半球（例如球体或薄双面树叶，<code>θ_max ≥ 90°</code>）时，<code>dot(V, A) ≥ 1.0</code> 永远不成立，即自动安全退化为“不做背面锥剔除”，绝不会误剔正面可见面。
-        </div>
-      </div>
-
-      <ol class="algo-steps" style="counter-reset: algo 3;">
-        <li><b>QEM（二次误差度量）LOD1 简化</b>：基于边折叠（Edge Collapse）为每个模型生成远景 LOD1（保留轮廓边并限制最大几何误差），降低远景三角形密度。</li>
-      </ol>
-
-      <h3>交互演示：Meshlet 簇划分与包围球</h3>
-      <div class="demo-box">
-        <canvas id="meshletCanvas" width="840" height="240"></canvas>
-        <div class="controls">
-          <label>簇大小（每簇单元数） <input type="range" id="clusterSz" min="2" max="12" value="5" /></label>
-          <label><input type="checkbox" id="showBounds" checked /> 显示包围球</label>
-          <span class="stat-pill" id="mlStat"></span>
-        </div>
-      </div>
-    </section>
-
-    <section class="card prose" id="uasset">
-      <h2>4. 原生 DDS 解码、Assimp 扩展提取与 <code>.uasset v9</code> 缓存</h2>
-      <p>除超大 OBJ 外，glTF/GLB/FBX 等格式统一走 Assimp v5.4.3 解析，并做了完整的 PBR 扩展与纹理格式支持：</p>
-      <ul>
-        <li><b>原生 DDS 纹理解码（<code>DecodeDDSRGBA8</code>）</b>：内置无外部依赖软件解码器，支持 <code>BC1/DXT1</code>、<code>BC2/DXT3</code>、<code>BC3/DXT5</code>、<code>BC4/ATI1</code>、<code>BC5/ATI2</code>、<code>DX10</code> 扩展头（DXGI 28/29/71~78/80/83/87/91）及未压缩 <code>RGBA32/BGRA32/RGB24/BGR24</code>，完整支持 ZeroDay 等 DDS 资产包。</li>
-        <li><b>glTF 2.0 扩展</b>：<code>KHR_materials_transmission</code>（透射率）、<code>KHR_materials_ior</code>（折射率）、<code>KHR_materials_volume</code>（<code>AttenuationColor / AttenuationDistance / ThicknessFactor</code> + 厚度贴图，驱动 <code>DragonAttenuation.gltf</code> 真实玻璃/玉石吸收）、<code>KHR_materials_clearcoat</code>（清漆双高光）与 <code>KHR_materials_unlit</code>。</li>
-        <li><b>OBJ <code>map_d</code> Alpha 合并</b>：把独立的透明度灰度图合并入 Albedo A 通道，确保植被叶片 Alpha-Test 正确镂空。</li>
-        <li><b>分节点骨骼资产加载</b>：支持在 <code>.uscene</code> 中为每个 <code>SkeletalMesh</code> 节点独立绑定骨骼模型与状态机/动画序列；默认启动场景优先级为 <b><code>LuoTianyiDate.uscene</code> → <code>CornellBox.uscene</code> → <code>Sponza.uscene</code></b>。</li>
-      </ul>
-
-      <p>所有处理结果以二进制 <b><code>.uasset v9</code></b>（<code>FAssetArchive::Version = 9</code>）写入场景私有缓存 <code>&lt;SceneDir&gt;/Cache/Assets/&lt;Model&gt;_&lt;hash&gt;.uasset</code>。头部存储 <code>SourceHash</code>（4MB 并行分块 FNV1a 哈希，覆盖主模型 + <code>.mtl/.bin</code> 侧车）与 <code>OptionsHash</code>（导入选项），以及 4MB 分块写入进度反馈；源文件未变时二次打开直接反序列化，跳过全部几何烘焙。</p>
-
-      <div class="code-caption">Source/Runtime/AssetCore/AssetRegistry/Cpp/Private/AssetArchive.cpp</div>
-      <pre class="code">// 缓存路径分层：场景私有隔离（UnicornEngineScene 的 .gitignore 已排除 **/Cache/ 与 *.uasset）
-// D:/UnicornEngine/Content/Scenes/&lt;SceneName&gt;/Cache/Assets/&lt;Model&gt;_&lt;hash&gt;.uasset
-// 编辑器启动独立 PIE 子进程时，快照写入 AssetCacheDir 字段，使 UnicornGame.exe 秒级命中同一缓存！</pre>
     </section>
 
     <section class="card prose" id="gpuscene">
-      <h2>5. <code>FGPUScene</code> 去重、64B 材质与自发光三角形 CDF</h2>
-      <p>在 <code>FGPUScene</code> 上传阶段，引擎严格执行<b>唯一模型池（Deduplicated Mesh Pool）</b>与<b>场景实例表（Instance Table）</b>分离：</p>
-      <ul>
-        <li>同一 <code>UStaticMesh</code> 的顶点缓冲（48B）、展开索引缓冲、Meshlet 描述符（64B/簇）、<b>64B <code>FGPUMaterialData</code> 材质表</b>（M16 新增 <code>ClearCoat</code>、<code>ClearCoatRoughness</code>、<code>NormalScale</code>、<code>NormalTexIdx</code> 与 <code>SubsurfaceColorRGB</code>）和 <b>BLAS 加速结构</b>在显存中<b>永远只存 1 份</b>。</li>
-        <li>场景中每放置一个实例，只增加 1 条 <b>160B <code>FGPUSceneInstance</code></b>（含当前/上一帧世界矩阵、世界包围球、<code>BaseVertex / MeshletOffset / MaterialBase</code>）与 1 条 <b>TLAS 实例描述符</b>。</li>
-        <li><b>世界空间功率加权 <code>EmissiveTriangleBuffer</code>（ReSTIR GI NEE）</b>：按 <code>Power = Area × Luminance(Emissive)</code> 构建 64B <code>FGPUEmissiveTriangle</code> 数组与单调归一化 <code>CumulativeCDF</code>，供 ReSTIR GI 执行 O(log N) 显式自发光三角形重要性采样。</li>
-        <li><b>M12 光追回退体素缓存</b>：在 CPU 侧同步生成 <b><code>32×16×32</code> 表面反照率体素网格（<code>VoxelGridBuffer</code>）</b>，当显卡不支持 <code>VK_KHR_ray_query</code> 时，DDGI 自动无缝回退到体素射线步进。</li>
-      </ul>
+      <h2>2. <code>FGPUScene</code> 持久化 GPU 布局</h2>
+      <table>
+        <thead><tr><th>GPU 结构 / 缓冲</th><th>关键字段与设计目的</th></tr></thead>
+        <tbody>
+          <tr><td><code>FGPUMaterialData</code>（64B）</td><td>Albedo / Roughness / Metallic / Normal / Emissive 纹理索引、AlphaCutoff、<code>ClearCoat</code> 与 <code>ClearCoatRoughness</code>、<code>ShadingModelID</code>。</td></tr>
+          <tr><td><code>InstanceBuffer</code> &amp; <code>MeshletBuffer</code></td><td>去重静态几何顶点/索引池、Meshlet 包围球与法线锥、实例化世界矩阵与 <code>PrevWorldMatrix</code>（急停首帧同步归零消除幽灵 MV）。</td></tr>
+          <tr><td><code>InstanceOverrideBuffers[2]</code>（M37-4）</td><td>按帧槽位增量同步的每实例动态材质覆写缓冲（如高亮/溶解/变色），避免多帧竞争。</td></tr>
+          <tr><td><code>ModelBLASList</code> / <code>ModelMaskedBLASList</code></td><td>按材质是否 Alpha-Masked 拆分为两套独立 BLAS；Opaque 路径跳过 Any-Hit 显著提升光追吞吐。</td></tr>
+          <tr><td><code>EmissiveTriangleBuffer</code>（CDF）</td><td>世界空间功率加权自发光三角形数组与归一化累计分布函数，供 ReSTIR GI 与纯光追执行 O(log N) 二分查找 NEE+MIS。</td></tr>
+        </tbody>
+      </table>
     </section>
 
-    <section class="card" id="tree">
-      <h2>6. 代码结构</h2>
-      <pre class="tree">Source/Runtime/AssetCore/
-├── AssetTypes/Cpp/
-│   ├── Public/StaticMesh.h           # UStaticMesh / FMeshLOD / FMaterialAssetData (ShadingModel/BlendMode/NormalMap)
-│   └── Public/SkeletonAsset.h        # FSkeletonData / FSkeletonLocalPose / EvaluateBlendedPose
-├── Importers/Cpp/
-│   ├── Public/AssetImporter.h        # FAssimpImporter / FSceneImportProgress (10 阶段)
-│   ├── Private/AssetImporter.cpp     # Assimp v5.4.3 + 原生 DDS (BC1~BC5/DX10) 解码
-│   └── Private/ParallelObjImporter.cpp # 超大 OBJ 内存映射 + 换行符分块并行解析
-├── MeshProcessing/Cpp/               # FMeshProcessor (meshoptimizer ACMR / LOD / Meshlet / 法线锥)
-└── AssetRegistry/Cpp/                # FAssetArchive (.uasset v9 二进制读写与 4MB 并行 FNV1a 哈希校验)</pre>
+    <section class="card prose" id="pass">
+      <h2>3. 每帧同步 Pass 详解</h2>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>GPUScene_DynamicSync</h3><span class="pass-badge compute">Compute + AS Build/Refit</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>场景本帧变换、显隐与蒙皮输出 <code>SkinnedVertexBuffer</code></li><li><code>InstanceOverrideBuffers[slot]</code> 脏区间</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>更新后的 <code>InstanceBuffer</code>、<code>EmissiveTriangleBuffer</code></li><li>增量 Refit 的动态 BLAS 与当帧 <code>BindlessTLAS</code>（Set 1）</li></ul></div>
+        </div>
+        <p>在光栅化 <code>Visibility</code> 或纯光追 <code>RayTracingCore</code> 之前运行，将动态变换、蒙皮网格与自发光表面同步至 GPU 与光追加速结构，全程在当前帧主 <code>VkCommandBuffer</code> 内完成，<b>零 <code>ImmediateSubmit</code> 阻塞</b>。</p>
+        <span class="pseudo-label">核心伪代码</span>
+        <pre class="pseudo">if any_instance_override_dirty(slot):
+    stage_copy_dirty_overrides(slot)
+if any_dynamic_or_skinned_dirty:
+    refit_dynamic_blas_in_cmd_buffer(skinned_rt_inputs)
+    dispatch("EmissiveTableUpdate.usf", dynamic_emissive_instances)
+rebuild_or_update_tlas(opaque_blas, masked_blas, dynamic_blas)
+bind_tlas_to_per_frame_set1(slot)</pre>
+        <div class="file-list">
+          <span class="file-tag">Source/Runtime/Renderer/Common/Cpp/Public/GPUScene.h</span>
+          <span class="file-tag">Source/Runtime/Renderer/Common/Cpp/Private/GPUScene.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/EmissiveTableUpdate.usf</span>
+        </div>
+      </div>
     </section>
 
-    <div class="page-nav"><a href="03-RenderCore.html">← 03 RenderCore</a><a href="05-Visibility.html">05 Visibility →</a></div>
+    <section class="card" id="files">
+      <h2>4. 对应源码文件</h2>
+      <div class="file-list">
+        <span class="file-tag">Source/Runtime/AssetCore/AssetRegistry/Cpp/Private/AssetArchive.cpp</span>
+        <span class="file-tag">Source/Runtime/AssetCore/AssetTypes/Cpp/Private/StaticMesh.cpp</span>
+        <span class="file-tag">Source/Runtime/AssetCore/AssetTypes/Cpp/Private/SkeletonAsset.cpp</span>
+        <span class="file-tag">Source/Runtime/AssetCore/Importers/Cpp/Private/AssetImporter.cpp</span>
+        <span class="file-tag">Source/Runtime/AssetCore/Importers/Cpp/Private/ParallelObjImporter.cpp</span>
+        <span class="file-tag">Source/Runtime/AssetCore/MeshProcessing/Cpp/Private/MeshProcessor.cpp</span>
+        <span class="file-tag">Source/Runtime/AssetCore/MeshProcessing/Cpp/Private/ProceduralMeshBuilder.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Common/Cpp/Public/Scene.h</span>
+      </div>
+    </section>
+
+    <div class="page-nav"><a href="03-RenderCore.html">← 03 RenderCore 三线程与 RDG v2</a><a href="05-Visibility.html">05 Visibility 可见性 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
-<script>
-(() => {
-  const s = UnicornDoc.setupCanvas("meshletCanvas", 840, 240);
-  if (!s) return;
-  const { ctx, w, h } = s;
-  const cols = 20, rows = 8;
-  const palette = ["#4fa8ff","#3dd5b0","#f5b642","#f06a6a","#a78bfa","#38bdf8","#fb923c","#34d399"];
-  const csEl = document.getElementById("clusterSz"), bdEl = document.getElementById("showBounds");
-
-  function draw() {
-    ctx.clearRect(0, 0, w, h);
-    const sz = +csEl.value;
-    const cw = 32, ch = 22, ox = 100, oy = 32;
-    const groups = new Map();
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const gx = Math.floor(c / sz), gy = Math.floor(r / Math.max(1, Math.round(sz * 0.6)));
-        const key = `${gx},${gy}`;
-        if (!groups.has(key)) groups.set(key, []);
-        groups.get(key).push([c, r]);
-      }
-    }
-    let gi = 0;
-    for (const [, cells] of groups) {
-      const col = palette[gi++ % palette.length];
-      let minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
-      for (const [c, r] of cells) {
-        const x = ox + c * cw, y = oy + r * ch;
-        minX = Math.min(minX, x); minY = Math.min(minY, y); maxX = Math.max(maxX, x + cw); maxY = Math.max(maxY, y + ch);
-        ctx.fillStyle = col + "44"; ctx.strokeStyle = col; ctx.lineWidth = 1;
-        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x+cw, y); ctx.lineTo(x+cw, y+ch); ctx.closePath(); ctx.fill(); ctx.stroke();
-        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x+cw, y+ch); ctx.lineTo(x, y+ch); ctx.closePath(); ctx.fill(); ctx.stroke();
-      }
-      if (bdEl.checked) {
-        const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
-        const rad = Math.hypot(maxX - minX, maxY - minY) / 2 + 2;
-        ctx.strokeStyle = col + "aa"; ctx.setLineDash([4, 3]);
-        ctx.beginPath(); ctx.arc(cx, cy, rad, 0, Math.PI * 2); ctx.stroke();
-        ctx.setLineDash([]);
-      }
-    }
-    document.getElementById("mlStat").textContent = `总三角形: ${cols*rows*2} · Meshlet 簇数: ${groups.size}`;
-  }
-  csEl.oninput = bdEl.onchange = draw;
-  draw();
-})();
-</script>
 </body>
 </html>
