@@ -619,16 +619,31 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
     FrameSlot = Slot;
     FRHIBufferRef ActiveShadowBuf = ShadowDataBuffers[Slot];
 
+    FCascadedShadowData Out;
+    Out.PointLightShadowSlots.assign(Scene.PointLights.size(), -1);
+
+    const bool bDirShadow = Scene.DirectionalLight.bEnabled &&
+                            Scene.DirectionalLight.bCastShadow &&
+                            Scene.DirectionalLight.Intensity > 1e-4f;
+    const TArray<FPointShadowTileAlloc> TileAllocs =
+        AllocatePointShadowAtlasTiles(Scene.PointLights, View.CameraPosition, MaxPointShadowLights);
+    const uint32 LocalShadowCount = static_cast<uint32>(TileAllocs.size());
+
+    // Early-out when the scene has NO shadow-casting directional or local point lights (e.g. Cornell Box):
+    // skip creating the 64 MB CSM_ShadowAtlas and skip the Shadow_CSM_Clear pass completely.
+    if (!bDirShadow && LocalShadowCount == 0)
+    {
+        std::lock_guard<std::mutex> Lock(CullStatsMutex);
+        LastCullStats = FShadowCullStats{};
+        return Out;
+    }
+
     FRDGTextureHandle AtlasHandle = Builder.CreateTexture("CSM_ShadowAtlas",
         { AtlasResolution, AtlasResolution, 1, 1, EPixelFormat::D32_SFLOAT,
           ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
-
-    FCascadedShadowData Out;
     Out.ShadowAtlas = AtlasHandle;
     Out.ShadowDataBuffer = ActiveShadowBuf;
-    Out.PointLightShadowSlots.assign(Scene.PointLights.size(), -1);
 
-    const bool bDirShadow = Scene.DirectionalLight.bEnabled && Scene.DirectionalLight.bCastShadow;
     float SceneScale = 1.0f;
     float SceneRadius = 2000.0f;
     if (Scene.SceneBounds.bIsValid)
@@ -661,10 +676,6 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         }
     }
     const FVector SunToLight = (-Scene.DirectionalLight.Direction).GetSafeNormal();
-
-    const TArray<FPointShadowTileAlloc> TileAllocs =
-        AllocatePointShadowAtlasTiles(Scene.PointLights, View.CameraPosition, MaxPointShadowLights);
-    const uint32 LocalShadowCount = static_cast<uint32>(TileAllocs.size());
 
     TArray<FMatrix> LocalFaceVPs;
     LocalFaceVPs.reserve(static_cast<size_t>(LocalShadowCount) * 6u);

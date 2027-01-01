@@ -718,7 +718,11 @@ namespace
         if (Has("Skeletal_AssetSkinning"))       return "骨骼蒙皮计算变形";
         if (Has("Skeletal_RestUpload"))          return "静止姿态骨骼顶点上传";
         if (Has("Skeletal_GBufferDraw"))         return "骨骼模型 GBuffer 光栅化";
-        if (Has("GPUDriven_Phase1_Cull"))        return "Phase1 簇视锥剔除";
+        if (Has("GPUDriven_InstanceCull"))     return "实例剔除生成候选层级节点";
+        if (Has("GPUDriven_HierarchyCull"))    return "层级 BVH 遍历生成候选簇";
+        if (Has("GPUDriven_Phase1_ClusterCull")) return "Phase1 候选簇 LOD 选择与剔除";
+        if (Has("GPUDriven_Phase2_ClusterCull")) return "Phase2 遮挡重测候选簇剔除";
+        if (Has("GPUDriven_Phase1_Cull"))      return "Phase1 簇视锥剔除";
         if (Has("GPUDriven_Phase1_Raster"))      return "Phase1 主几何光栅化";
         if (Has("GPUDriven_Phase2_Cull"))        return "Phase2 遮挡重测剔除";
         if (Has("GPUDriven_Phase2_Disocclusion")) return "Phase2 补画光栅化";
@@ -802,6 +806,10 @@ namespace
         default: break;
         }
         const FString& P = Op.PipelineName;
+        if (Has(P, "InstanceCull"))        return "实例视锥剔除并输出根节点";
+        if (Has(P, "HierarchyCull"))       return "BVH 节点层级遍历剔除";
+        if (Has(P, "BuildDispatchArgs"))   return "生成间接派发参数";
+        if (Has(P, "Phase1ClusterCull"))   return "候选簇 LOD 选择与视锥背面剔除";
         if (Has(P, "Phase1Cull"))          return "Phase1 簇视锥与背面剔除";
         if (Has(P, "Phase2Cull"))          return "Phase2 Hi-Z 遮挡重测剔除";
         if (Has(P, "CullBlockScan") || Has(P, "LocalScan")) return "可见性标志块内前缀和扫描";

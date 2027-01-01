@@ -1040,4 +1040,49 @@ static_assert(sizeof(FMorphDeltaGPU) == 32, "FMorphDeltaGPU must be 32 bytes");
 static_assert(sizeof(FTranslucentViewFullGPU) == 368, "FTranslucentViewFullGPU must be 368 bytes");
 #endif
 
+// ----------------------------------------------------------------------------
+// Cluster DAG & 4-ary BVH Hierarchy Structures (GPU-Driven Hierarchical Culling)
+// ----------------------------------------------------------------------------
+
+// 64-byte BVH node for HierarchyCullCS (Root at index 0 per model, rebased in GPUScene)
+struct FGPUBVHNode
+{
+    float BoundsCenter[3];
+    float BoundsRadius;
+    float MaxParentLODError;
+    float MinLODError;
+    UNICORN_UINT ChildOffset;      // Global BVH node offset (internal) or global meshlet offset (leaf)
+    UNICORN_UINT ChildCount;       // bit31 = bIsLeaf, bits 0..30 = child/cluster count
+    UNICORN_UINT Level;
+    UNICORN_UINT Pad0;
+    UNICORN_UINT Pad1;
+    UNICORN_UINT Pad2;
+    float LODBoundsCenter[3];
+    float LODBoundsRadius;
+};
+
+// 32-byte per-cluster LOD cut descriptor (1:1 parallel with MeshletBuffer)
+struct FGPUClusterLODInfo
+{
+    float LODBoundsCenter[3];
+    float LODBoundsRadius;
+    float LODError;
+    float ParentLODError;
+    UNICORN_UINT LODLevel;
+    UNICORN_UINT GroupID;
+};
+
+// 8-byte candidate BVH node queue entry emitted by InstanceCullCS / HierarchyCullCS
+struct FGPUCandidateNode
+{
+    UNICORN_UINT InstanceID;
+    UNICORN_UINT NodeIndex;
+};
+
+#ifdef __cplusplus
+static_assert(sizeof(FGPUBVHNode) == 64, "FGPUBVHNode must be 64 bytes");
+static_assert(sizeof(FGPUClusterLODInfo) == 32, "FGPUClusterLODInfo must be 32 bytes");
+static_assert(sizeof(FGPUCandidateNode) == 8, "FGPUCandidateNode must be 8 bytes");
+#endif
+
 #endif // UNICORN_SHARED_GPU_TYPES_H

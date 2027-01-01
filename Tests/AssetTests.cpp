@@ -485,6 +485,62 @@ int main()
         UNICORN_LOG(LogAssetCore, Display, "[PASS] OBJ/MTL 零高光 (Ks=0) 哑光粗糙度回归测试");
     }
 
+    // Multi-level Cluster DAG builder test (parallel group simplification -> 1 root cluster + 4-ary BVH)
+    {
+        FStaticMeshRenderData RD;
+        FStaticMeshLOD LOD0;
+        constexpr uint32 GridN = 24;
+        for (uint32 y = 0; y <= GridN; ++y)
+        {
+            for (uint32 x = 0; x <= GridN; ++x)
+            {
+                FStaticMeshVertex V{};
+                V.Position[0] = static_cast<float>(x) * 10.0f;
+                V.Position[1] = static_cast<float>(y) * 10.0f;
+                V.Position[2] = std::sin(static_cast<float>(x) * 0.3f) * std::cos(static_cast<float>(y) * 0.3f) * 5.0f;
+                V.Normal[2] = 1.0f;
+                V.UV[0] = static_cast<float>(x) / static_cast<float>(GridN);
+                V.UV[1] = static_cast<float>(y) / static_cast<float>(GridN);
+                LOD0.Vertices.push_back(V);
+            }
+        }
+        for (uint32 y = 0; y < GridN; ++y)
+        {
+            for (uint32 x = 0; x < GridN; ++x)
+            {
+                const uint32 i0 = y * (GridN + 1u) + x;
+                const uint32 i1 = i0 + 1u;
+                const uint32 i2 = i0 + (GridN + 1u);
+                const uint32 i3 = i2 + 1u;
+                LOD0.Indices.push_back(i0); LOD0.Indices.push_back(i1); LOD0.Indices.push_back(i2);
+                LOD0.Indices.push_back(i1); LOD0.Indices.push_back(i3); LOD0.Indices.push_back(i2);
+            }
+        }
+        LOD0.Sections.push_back({ 0u, 0u, static_cast<uint32>(LOD0.Indices.size()) });
+        RD.LODs.push_back(std::move(LOD0));
+        RD.LocalBounds = FMeshProcessor::ComputeBounds(RD.LODs[0]);
+
+        FMeshProcessor::BuildClusterDAG(RD);
+        check(RD.ClusterDAG.IsValid());
+        check(RD.ClusterDAG.Level0ClusterCount > 1u);
+        check(RD.ClusterDAG.MaxLODLevel >= 1u);
+        check(RD.ClusterDAG.Clusters.size() > RD.ClusterDAG.Level0ClusterCount);
+        check(RD.ClusterDAG.ClusterLODInfos.size() == RD.ClusterDAG.Clusters.size());
+        check(!RD.ClusterDAG.BVHNodes.empty());
+        // Root cluster must have ParentLODError sentinel (1e30f)
+        uint32 RootClusterCount = 0;
+        for (const auto& Info : RD.ClusterDAG.ClusterLODInfos)
+        {
+            if (Info.ParentLODError >= 1e20f) ++RootClusterCount;
+            check(Info.LODError < Info.ParentLODError);
+        }
+        check(RootClusterCount == 1u);
+        UNICORN_LOG(LogAssetCore, Display,
+            "[PASS] 多级 Cluster DAG 构建测试 (Level0=%u簇 -> Total=%zu簇, MaxLOD=%u, BVHNodes=%zu, Root=1)",
+            RD.ClusterDAG.Level0ClusterCount, RD.ClusterDAG.Clusters.size(),
+            RD.ClusterDAG.MaxLODLevel, RD.ClusterDAG.BVHNodes.size());
+    }
+
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");
     return 0;
 }

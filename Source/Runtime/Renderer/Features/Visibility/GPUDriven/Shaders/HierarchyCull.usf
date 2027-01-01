@@ -1,0 +1,275 @@
+// ============================================================================
+// 3-Stage GPU-Driven Hierarchical Culling:
+//   1. InstanceCullCS    -> CandidateNodeQueue (BVH roots)
+//   2. HierarchyCullCS   -> Ping-pong BVH traversal -> CandidateClusters
+//   3. ClusterCullCS     -> LOD cut + Frustum/Cone/Hi-Z -> DrawArgs / Occluded
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FHierarchyCullPC
+{
+    uint CameraBufferIdx;
+    uint InstanceBufferIdx;
+    uint BVHNodeBufferIdx;
+    uint InstanceRootBufIdx;
+    uint MeshletBufferIdx;
+    uint ClusterLODInfoBufIdx;
+    uint QueueInBufIdx;
+    uint CountInBufIdx;
+    uint QueueOutBufIdx;
+    uint CountOutBufIdx;
+    uint DrawArgsBufIdx;
+    uint DrawCountBufIdx;
+    uint HiZTexIdx;
+    uint SamplerIdx;
+    uint ItemCount;
+    uint MaxQueueCapacity;
+    float PixelErrorThreshold;
+    float ProjScaleY;
+    uint HiZWidth;
+    uint HiZHeight;
+    uint HiZMipCount;
+    uint Flags; // bit0=bUseHiZ, bit1=bUsePrevVP, bit2=bResetOutCount, bit3=bEnableConeCull
+    uint OccludedBufIdx;
+    uint OccludedCountBufIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FHierarchyCullPC> PC;
+
+float MaxAxisScale(float4x4 M)
+{
+    float Sx = length(float3(M._11, M._21, M._31));
+    float Sy = length(float3(M._12, M._22, M._32));
+    float Sz = length(float3(M._13, M._23, M._33));
+    return max(max(Sx, Sy), max(Sz, 1e-4));
+}
+
+bool TestSphereFrustum(in FVisCullCameraGPU CamU, float3 Center, float Radius)
+{
+    [unroll]
+    for (uint p = 0u; p < 6u; ++p)
+    {
+        float4 Plane = CamU.FrustumPlanes[p];
+        if (dot(Plane.xyz, Center) + Plane.w < -Radius)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+float ComputeProjectedErrorPx(float3 WorldCenter, float ErrorWorld, in FVisCullCameraGPU CamU, float ProjScaleY)
+{
+    float Dist = max(length(WorldCenter - CamU.CameraPos), CamU.CurrNearZ);
+    return (ErrorWorld / Dist) * ProjScaleY;
+}
+
+// ----------------------------------------------------------------------------
+// Helper: Convert atomic count buffer -> VkDispatchIndirectCommand (64 threads/group)
+// ----------------------------------------------------------------------------
+[numthreads(1, 1, 1)]
+void BuildDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer CountIn = BindlessBuffers[NonUniformResourceIndex(PC.CountInBufIdx)];
+    RWByteAddressBuffer ArgsOut = BindlessRWBuffers[NonUniformResourceIndex(PC.QueueOutBufIdx)];
+    FUIntElemGPU RawCnt = CountIn.Load<FUIntElemGPU>(0u);
+    uint Cnt = min(RawCnt.Value, PC.MaxQueueCapacity);
+    FGPUDrawMeshTasksIndirectCommand Cmd;
+    Cmd.GroupCountX = (Cnt + 63u) / 64u;
+    Cmd.GroupCountY = 1u;
+    Cmd.GroupCountZ = 1u;
+    ArgsOut.Store<FGPUDrawMeshTasksIndirectCommand>(0u, Cmd);
+    if ((PC.Flags & 4u) != 0u)
+    {
+        RWByteAddressBuffer CountReset = BindlessRWBuffers[NonUniformResourceIndex(PC.CountOutBufIdx)];
+        FUIntElemGPU ZeroVal;
+        ZeroVal.Value = 0u;
+        CountReset.Store<FUIntElemGPU>(0u, ZeroVal);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage 1: Instance Culling -> Emit surviving instance BVH roots
+// ----------------------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void InstanceCullCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint InstID = DTid.x;
+    if (InstID >= PC.ItemCount) return;
+
+    ByteAddressBuffer CamBuf = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer RootBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceRootBufIdx)];
+    RWByteAddressBuffer NodeOut = BindlessRWBuffers[NonUniformResourceIndex(PC.QueueOutBufIdx)];
+    RWByteAddressBuffer CountOut = BindlessRWBuffers[NonUniformResourceIndex(PC.CountOutBufIdx)];
+
+    FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstID * sizeof(FGPUSceneInstance));
+    float3 Center = float3(Inst.WorldBoundsSphere[0], Inst.WorldBoundsSphere[1], Inst.WorldBoundsSphere[2]);
+    float Radius = Inst.WorldBoundsSphere[3];
+
+    if (!TestSphereFrustum(CamU, Center, Radius))
+    {
+        return;
+    }
+
+    FUIntElemGPU RootElem = RootBuf.Load<FUIntElemGPU>(InstID * sizeof(FUIntElemGPU));
+    uint RootNodeIdx = RootElem.Value;
+    uint WriteIdx = 0u;
+    CountOut.InterlockedAdd(0u, 1u, WriteIdx);
+    if (WriteIdx < PC.MaxQueueCapacity)
+    {
+        FGPUCandidateNode OutNode;
+        OutNode.InstanceID = InstID;
+        OutNode.NodeIndex = RootNodeIdx;
+        NodeOut.Store<FGPUCandidateNode>(WriteIdx * sizeof(FGPUCandidateNode), OutNode);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage 2: Hierarchy BVH Node Traversal -> Emit child nodes OR candidate clusters
+// ----------------------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void HierarchyCullCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer CountInBuf = BindlessBuffers[NonUniformResourceIndex(PC.CountInBufIdx)];
+    FUIntElemGPU CntElem = CountInBuf.Load<FUIntElemGPU>(0u);
+    uint ActiveCount = min(CntElem.Value, PC.MaxQueueCapacity);
+    uint QueueIdx = DTid.x;
+    if (QueueIdx >= ActiveCount) return;
+
+    ByteAddressBuffer CamBuf = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer BVHBuf = BindlessBuffers[NonUniformResourceIndex(PC.BVHNodeBufferIdx)];
+    ByteAddressBuffer QueueInBuf = BindlessBuffers[NonUniformResourceIndex(PC.QueueInBufIdx)];
+
+    RWByteAddressBuffer NodeOutBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.QueueOutBufIdx)];
+    RWByteAddressBuffer NodeCountOut = BindlessRWBuffers[NonUniformResourceIndex(PC.CountOutBufIdx)];
+    RWByteAddressBuffer ClusterOutBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawArgsBufIdx)];
+    RWByteAddressBuffer ClusterCountOut = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawCountBufIdx)];
+
+    FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
+    FGPUCandidateNode Entry = QueueInBuf.Load<FGPUCandidateNode>(QueueIdx * sizeof(FGPUCandidateNode));
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Entry.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUBVHNode Node = BVHBuf.Load<FGPUBVHNode>(Entry.NodeIndex * sizeof(FGPUBVHNode));
+
+    float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
+    float MaxScale = MaxAxisScale(WorldM);
+    float3 LocalC = float3(Node.BoundsCenter[0], Node.BoundsCenter[1], Node.BoundsCenter[2]);
+    float3 WorldC = mul(WorldM, float4(LocalC, 1.0)).xyz;
+    float WorldR = Node.BoundsRadius * MaxScale;
+
+    if (!TestSphereFrustum(CamU, WorldC, WorldR))
+    {
+        return;
+    }
+
+    bool bIsLeaf = (Node.ChildCount & 0x80000000u) != 0u;
+    uint Count = Node.ChildCount & 0x7FFFFFFFu;
+
+    if (bIsLeaf)
+    {
+        uint BaseWrite = 0u;
+        ClusterCountOut.InterlockedAdd(0u, Count, BaseWrite);
+        for (uint k = 0u; k < Count; ++k)
+        {
+            uint Slot = BaseWrite + k;
+            if (Slot < PC.MaxQueueCapacity)
+            {
+                FGPUMeshletInstance Cand;
+                Cand.InstanceID = Entry.InstanceID;
+                Cand.GlobalMeshletID = Node.ChildOffset + k;
+                ClusterOutBuf.Store<FGPUMeshletInstance>(Slot * sizeof(FGPUMeshletInstance), Cand);
+            }
+        }
+    }
+    else
+    {
+        uint BaseWrite = 0u;
+        NodeCountOut.InterlockedAdd(0u, Count, BaseWrite);
+        for (uint k = 0u; k < Count; ++k)
+        {
+            uint Slot = BaseWrite + k;
+            if (Slot < PC.MaxQueueCapacity)
+            {
+                FGPUCandidateNode Child;
+                Child.InstanceID = Entry.InstanceID;
+                Child.NodeIndex = Node.ChildOffset + k;
+                NodeOutBuf.Store<FGPUCandidateNode>(Slot * sizeof(FGPUCandidateNode), Child);
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage 3: Candidate Cluster LOD Cut + Frustum + Backface Cone -> Final DrawArgs
+// ----------------------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer CountInBuf = BindlessBuffers[NonUniformResourceIndex(PC.CountInBufIdx)];
+    FUIntElemGPU CntElem = CountInBuf.Load<FUIntElemGPU>(0u);
+    uint ActiveCount = min(CntElem.Value, PC.MaxQueueCapacity);
+    uint QueueIdx = DTid.x;
+    if (QueueIdx >= ActiveCount) return;
+
+    ByteAddressBuffer CamBuf = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer MeshletBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer LODInfoBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterLODInfoBufIdx)];
+    ByteAddressBuffer CandBuf = BindlessBuffers[NonUniformResourceIndex(PC.QueueInBufIdx)];
+
+    RWByteAddressBuffer DrawArgsOut = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawArgsBufIdx)];
+    RWByteAddressBuffer DrawCountOut = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawCountBufIdx)];
+
+    FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
+    FGPUMeshletInstance Cand = CandBuf.Load<FGPUMeshletInstance>(QueueIdx * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Cand.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML = MeshletBuf.Load<FGPUMeshlet>(Cand.GlobalMeshletID * sizeof(FGPUMeshlet));
+    FGPUClusterLODInfo Info = LODInfoBuf.Load<FGPUClusterLODInfo>(Cand.GlobalMeshletID * sizeof(FGPUClusterLODInfo));
+
+    float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
+    float MaxScale = MaxAxisScale(WorldM);
+    float3 LODWorldC = mul(WorldM, float4(Info.LODBoundsCenter[0], Info.LODBoundsCenter[1], Info.LODBoundsCenter[2], 1.0)).xyz;
+
+    // Exact Nanite DAG cut: this cluster is coarse enough, and its parent is too coarse
+    float SelfErrPx = ComputeProjectedErrorPx(LODWorldC, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
+    float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(LODWorldC, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
+    if (!(SelfErrPx <= PC.PixelErrorThreshold && ParentErrPx > PC.PixelErrorThreshold))
+    {
+        return;
+    }
+
+    float3 WorldC = mul(WorldM, float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], 1.0)).xyz;
+    float WorldR = ML.BoundsRadius * MaxScale;
+    if (!TestSphereFrustum(CamU, WorldC, WorldR))
+    {
+        return;
+    }
+
+    if ((PC.Flags & 8u) != 0u && ML.ConeCutoff < 0.999)
+    {
+        float3 WorldAxis = normalize(mul((float3x3)WorldM, float3(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2])));
+        float3 WorldApex = mul(WorldM, float4(ML.ConeApex[0], ML.ConeApex[1], ML.ConeApex[2], 1.0)).xyz;
+        float3 ToCam = normalize(WorldApex - CamU.CameraPos);
+        if (dot(ToCam, WorldAxis) >= ML.ConeCutoff)
+        {
+            return;
+        }
+    }
+
+    uint WriteIdx = 0u;
+    DrawCountOut.InterlockedAdd(0u, 1u, WriteIdx);
+    if (WriteIdx < PC.MaxQueueCapacity)
+    {
+        FGPUDrawIndexedIndirectCommand Cmd;
+        Cmd.IndexCount = ML.TriangleCount * 3u;
+        Cmd.InstanceCount = 1u;
+        Cmd.FirstIndex = ML.FirstDrawIndex;
+        Cmd.VertexOffset = (int)Inst.BaseVertex;
+        Cmd.FirstInstance = (Cand.InstanceID & 0xFFFFu) | ((Cand.GlobalMeshletID & 0xFFFFu) << 16u);
+        DrawArgsOut.Store<FGPUDrawIndexedIndirectCommand>(WriteIdx * sizeof(FGPUDrawIndexedIndirectCommand), Cmd);
+    }
+}

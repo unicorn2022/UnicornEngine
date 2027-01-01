@@ -417,3 +417,405 @@ void FMeshProcessor::ComputeTangents(FStaticMeshLOD& LOD)
         }
     }
 }
+
+namespace
+{
+    inline uint32 ExpandBits3D(uint32 v)
+    {
+        v = (v | (v << 16u)) & 0x030000FFu;
+        v = (v | (v << 8u))  & 0x0300F00Fu;
+        v = (v | (v << 4u))  & 0x030C30C3u;
+        v = (v | (v << 2u))  & 0x09249249u;
+        return v;
+    }
+
+    inline uint32 ComputeMortonCode3D(const float Center[3], const FBox& Bounds)
+    {
+        const float SpanX = std::max(1e-4f, Bounds.Max.X - Bounds.Min.X);
+        const float SpanY = std::max(1e-4f, Bounds.Max.Y - Bounds.Min.Y);
+        const float SpanZ = std::max(1e-4f, Bounds.Max.Z - Bounds.Min.Z);
+        const float nx = std::clamp((Center[0] - Bounds.Min.X) / SpanX, 0.0f, 1.0f);
+        const float ny = std::clamp((Center[1] - Bounds.Min.Y) / SpanY, 0.0f, 1.0f);
+        const float nz = std::clamp((Center[2] - Bounds.Min.Z) / SpanZ, 0.0f, 1.0f);
+        const uint32 xx = ExpandBits3D(static_cast<uint32>(nx * 1023.0f));
+        const uint32 yy = ExpandBits3D(static_cast<uint32>(ny * 1023.0f));
+        const uint32 zz = ExpandBits3D(static_cast<uint32>(nz * 1023.0f));
+        return (xx << 2u) | (yy << 1u) | zz;
+    }
+
+    inline void ComputeMergedSphere(
+        const TArray<FVector>& Centers,
+        const TArray<float>& Radii,
+        float OutCenter[3],
+        float& OutRadius)
+    {
+        if (Centers.empty())
+        {
+            OutCenter[0] = OutCenter[1] = OutCenter[2] = 0.0f;
+            OutRadius = 0.0f;
+            return;
+        }
+        FVector MinP(1e30f, 1e30f, 1e30f);
+        FVector MaxP(-1e30f, -1e30f, -1e30f);
+        for (size_t i = 0; i < Centers.size(); ++i)
+        {
+            const float r = Radii[i];
+            MinP.X = std::min(MinP.X, Centers[i].X - r);
+            MinP.Y = std::min(MinP.Y, Centers[i].Y - r);
+            MinP.Z = std::min(MinP.Z, Centers[i].Z - r);
+            MaxP.X = std::max(MaxP.X, Centers[i].X + r);
+            MaxP.Y = std::max(MaxP.Y, Centers[i].Y + r);
+            MaxP.Z = std::max(MaxP.Z, Centers[i].Z + r);
+        }
+        const FVector C = (MinP + MaxP) * 0.5f;
+        float MaxR = 0.0f;
+        for (size_t i = 0; i < Centers.size(); ++i)
+        {
+            const float D = (Centers[i] - C).Size() + Radii[i];
+            MaxR = std::max(MaxR, D);
+        }
+        OutCenter[0] = C.X;
+        OutCenter[1] = C.Y;
+        OutCenter[2] = C.Z;
+        OutRadius = MaxR;
+    }
+}
+
+void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneImportProgress* Progress)
+{
+    FClusterDAGData& DAG = RenderData.ClusterDAG;
+    DAG = FClusterDAGData{};
+
+    if (RenderData.LODs.empty()) return;
+    FStaticMeshLOD& LOD0 = RenderData.LODs[0];
+    if (LOD0.Vertices.empty() || LOD0.Indices.empty()) return;
+    if (LOD0.Meshlets.empty())
+    {
+        BuildMeshlets(LOD0, Progress);
+    }
+    if (LOD0.Meshlets.empty()) return;
+
+    const FBox MeshBounds = RenderData.LocalBounds.bIsValid ? RenderData.LocalBounds : ComputeBounds(LOD0);
+
+    // 1. Seed Level 0 from LOD0 Meshlets
+    DAG.Level0ClusterCount = static_cast<uint32>(LOD0.Meshlets.size());
+    DAG.Clusters = LOD0.Meshlets;
+    DAG.ClusterDrawIndices = LOD0.MeshletDrawIndices;
+    DAG.ClusterLODInfos.resize(DAG.Clusters.size());
+
+    TArray<uint32> CurrentLevelIndices(DAG.Clusters.size());
+    for (uint32 i = 0; i < DAG.Level0ClusterCount; ++i)
+    {
+        const FMeshlet& ML = DAG.Clusters[i];
+        FGPUClusterLODInfo& Info = DAG.ClusterLODInfos[i];
+        std::memcpy(Info.LODBoundsCenter, ML.BoundsCenter, sizeof(Info.LODBoundsCenter));
+        Info.LODBoundsRadius = ML.BoundsRadius;
+        Info.LODError = 0.0f;
+        Info.ParentLODError = 1e30f; // Will be lowered when grouped into a parent
+        Info.LODLevel = 0u;
+        Info.GroupID = i;
+        CurrentLevelIndices[i] = i;
+    }
+
+    // 2. Iterative Multi-Level Parallel Simplification until 1 single Root Cluster remains
+    uint32 Level = 1u;
+    uint32 NextGroupID = DAG.Level0ClusterCount;
+    constexpr uint32 MaxLevels = 12u;
+    while (CurrentLevelIndices.size() > 1u && Level <= MaxLevels)
+    {
+        if (Progress && Progress->IsCancelled()) return;
+
+        // Sort current level clusters by (MaterialIndex, MortonCode) for spatial locality
+        const bool bForceFinalMerge = (CurrentLevelIndices.size() <= 4u);
+        std::sort(CurrentLevelIndices.begin(), CurrentLevelIndices.end(),
+            [&](uint32 A, uint32 B)
+            {
+                if (!bForceFinalMerge && DAG.Clusters[A].MaterialIndex != DAG.Clusters[B].MaterialIndex)
+                {
+                    return DAG.Clusters[A].MaterialIndex < DAG.Clusters[B].MaterialIndex;
+                }
+                return ComputeMortonCode3D(DAG.Clusters[A].BoundsCenter, MeshBounds) <
+                       ComputeMortonCode3D(DAG.Clusters[B].BoundsCenter, MeshBounds);
+            });
+
+        // Partition into spatial groups of 2..4 clusters
+        TArray<TArray<uint32>> Groups;
+        for (size_t i = 0; i < CurrentLevelIndices.size();)
+        {
+            const uint32 MatIdx = DAG.Clusters[CurrentLevelIndices[i]].MaterialIndex;
+            TArray<uint32> G;
+            G.push_back(CurrentLevelIndices[i++]);
+            while (i < CurrentLevelIndices.size() && G.size() < 4u)
+            {
+                if (!bForceFinalMerge && DAG.Clusters[CurrentLevelIndices[i]].MaterialIndex != MatIdx)
+                {
+                    break;
+                }
+                G.push_back(CurrentLevelIndices[i++]);
+            }
+            Groups.push_back(std::move(G));
+        }
+
+        if (Progress)
+        {
+            char Msg[128]{};
+            std::snprintf(Msg, sizeof(Msg), "并行简化多级 Cluster DAG (LOD %u -> %zu 组)...", Level, Groups.size());
+            Progress->UpdateStageFraction(ESceneImportStage::GeneratingLODs, 0.5f, Level, MaxLevels, Msg);
+        }
+
+        struct FGroupResult
+        {
+            TArray<FMeshlet> NewClusters;
+            TArray<uint32> NewDrawIndices;
+            float GroupError = 0.0f;
+            float GroupBoundsCenter[3]{};
+            float GroupBoundsRadius = 0.0f;
+            uint32 GroupID = 0;
+        };
+        TArray<FGroupResult> GroupResults(Groups.size());
+
+        const uint32 GroupCount = static_cast<uint32>(Groups.size());
+        FTaskGraph::Get().ParallelFor(GroupCount, [&](uint32 GIdx)
+        {
+            const TArray<uint32>& G = Groups[GIdx];
+            FGroupResult& Res = GroupResults[GIdx];
+            Res.GroupID = NextGroupID + GIdx;
+
+            TArray<uint32> MergedIndices;
+            TArray<FVector> ChildCenters;
+            TArray<float> ChildRadii;
+            float MaxChildErr = 0.0f;
+            const uint32 GroupMat = DAG.Clusters[G[0]].MaterialIndex;
+
+            for (uint32 CIdx : G)
+            {
+                const FMeshlet& ML = DAG.Clusters[CIdx];
+                const FGPUClusterLODInfo& Info = DAG.ClusterLODInfos[CIdx];
+                ChildCenters.emplace_back(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2]);
+                ChildRadii.push_back(ML.BoundsRadius);
+                MaxChildErr = std::max(MaxChildErr, Info.LODError);
+                const size_t Start = ML.FirstDrawIndex;
+                const size_t Count = static_cast<size_t>(ML.TriangleCount) * 3u;
+                if (Start + Count <= DAG.ClusterDrawIndices.size())
+                {
+                    MergedIndices.insert(MergedIndices.end(),
+                        DAG.ClusterDrawIndices.begin() + Start,
+                        DAG.ClusterDrawIndices.begin() + Start + Count);
+                }
+            }
+            ComputeMergedSphere(ChildCenters, ChildRadii, Res.GroupBoundsCenter, Res.GroupBoundsRadius);
+
+            if (MergedIndices.size() < 3u) return;
+
+            const size_t MaxTriIdx = static_cast<size_t>(MaxMeshletTriangles) * 3u;
+            const size_t TargetCount = bForceFinalMerge
+                ? std::min(MergedIndices.size(), MaxTriIdx)
+                : std::max<size_t>(3u, MergedIndices.size() / 2u);
+
+            TArray<uint32> Simplified(MergedIndices.size());
+            float SimplifyErr = 0.0f;
+            size_t ActualIdx = meshopt_simplify(
+                Simplified.data(),
+                MergedIndices.data(),
+                MergedIndices.size(),
+                &LOD0.Vertices[0].Position[0],
+                LOD0.Vertices.size(),
+                sizeof(FStaticMeshVertex),
+                TargetCount,
+                bForceFinalMerge ? 1.0f : 0.05f,
+                bForceFinalMerge ? 0u : meshopt_SimplifyLockBorder,
+                &SimplifyErr);
+            if (bForceFinalMerge && ActualIdx > MaxTriIdx)
+            {
+                // Ensure the root ALWAYS collapses to <= 1 cluster
+                ActualIdx = MaxTriIdx;
+                Simplified.assign(Simplified.begin(), Simplified.begin() + ActualIdx);
+            }
+            else
+            {
+                Simplified.resize(ActualIdx);
+            }
+            if (Simplified.size() < 3u)
+            {
+                Simplified = MergedIndices;
+            }
+            Res.GroupError = std::max(MaxChildErr + 1e-4f, SimplifyErr * std::max(Res.GroupBoundsRadius, 1.0f));
+
+            const size_t MaxML = meshopt_buildMeshletsBound(Simplified.size(), MaxMeshletVertices, MaxMeshletTriangles);
+            TArray<meshopt_Meshlet> RawML(MaxML);
+            TArray<uint32> MLVerts(MaxML * MaxMeshletVertices);
+            TArray<uint8> MLTris(MaxML * MaxMeshletTriangles * 3u);
+            const size_t MLCount = meshopt_buildMeshlets(
+                RawML.data(), MLVerts.data(), MLTris.data(),
+                Simplified.data(), Simplified.size(),
+                &LOD0.Vertices[0].Position[0], LOD0.Vertices.size(), sizeof(FStaticMeshVertex),
+                MaxMeshletVertices, MaxMeshletTriangles, 0.5f);
+            RawML.resize(MLCount);
+
+            // If we are forcing the final root merge and meshopt returned >1 cluster, pack into 1 cluster
+            const size_t EmitCount = (bForceFinalMerge && GroupCount == 1u && MLCount > 1u) ? 1u : MLCount;
+            for (size_t m = 0; m < EmitCount; ++m)
+            {
+                const auto& RM = RawML[m];
+                FMeshlet OutML{};
+                std::memcpy(OutML.BoundsCenter, Res.GroupBoundsCenter, sizeof(OutML.BoundsCenter));
+                OutML.BoundsRadius = Res.GroupBoundsRadius;
+                OutML.ConeCutoff = 1.0f; // Conservative disable for merged LOD parents
+                OutML.FirstDrawIndex = static_cast<uint32>(Res.NewDrawIndices.size());
+                OutML.MaterialIndex = GroupMat;
+                if (bForceFinalMerge && GroupCount == 1u && MLCount > 1u)
+                {
+                    const size_t Cnt = std::min(Simplified.size(), MaxTriIdx);
+                    Res.NewDrawIndices.insert(Res.NewDrawIndices.end(), Simplified.begin(), Simplified.begin() + Cnt);
+                    OutML.VertexCount = static_cast<uint32>(std::min<size_t>(MaxMeshletVertices, Cnt));
+                    OutML.TriangleCount = static_cast<uint32>(Cnt / 3u);
+                }
+                else
+                {
+                    const meshopt_Bounds B = meshopt_computeMeshletBounds(
+                        &MLVerts[RM.vertex_offset], &MLTris[RM.triangle_offset], RM.triangle_count,
+                        &LOD0.Vertices[0].Position[0], LOD0.Vertices.size(), sizeof(FStaticMeshVertex));
+                    std::memcpy(OutML.BoundsCenter, B.center, sizeof(OutML.BoundsCenter));
+                    OutML.BoundsRadius = B.radius;
+                    OutML.VertexCount = RM.vertex_count;
+                    OutML.TriangleCount = RM.triangle_count;
+                    for (uint32 t = 0; t < RM.triangle_count * 3u; ++t)
+                    {
+                        const uint8 LocalV = MLTris[RM.triangle_offset + t];
+                        Res.NewDrawIndices.push_back(MLVerts[RM.vertex_offset + LocalV]);
+                    }
+                }
+                Res.NewClusters.push_back(OutML);
+            }
+        });
+
+        NextGroupID += GroupCount;
+        TArray<uint32> NextLevelIndices;
+        for (uint32 GIdx = 0; GIdx < GroupCount; ++GIdx)
+        {
+            const auto& Res = GroupResults[GIdx];
+            if (Res.NewClusters.empty()) continue;
+
+            // Stamp ParentLODError & shared LODBounds onto children in this group
+            for (uint32 CIdx : Groups[GIdx])
+            {
+                FGPUClusterLODInfo& ChildInfo = DAG.ClusterLODInfos[CIdx];
+                ChildInfo.ParentLODError = Res.GroupError;
+                std::memcpy(ChildInfo.LODBoundsCenter, Res.GroupBoundsCenter, sizeof(ChildInfo.LODBoundsCenter));
+                ChildInfo.LODBoundsRadius = Res.GroupBoundsRadius;
+                ChildInfo.GroupID = Res.GroupID;
+            }
+
+            const uint32 BaseDrawIdx = static_cast<uint32>(DAG.ClusterDrawIndices.size());
+            DAG.ClusterDrawIndices.insert(DAG.ClusterDrawIndices.end(), Res.NewDrawIndices.begin(), Res.NewDrawIndices.end());
+            for (FMeshlet ML : Res.NewClusters)
+            {
+                ML.FirstDrawIndex += BaseDrawIdx;
+                const uint32 NewIdx = static_cast<uint32>(DAG.Clusters.size());
+                DAG.Clusters.push_back(ML);
+
+                FGPUClusterLODInfo ParentInfo{};
+                std::memcpy(ParentInfo.LODBoundsCenter, Res.GroupBoundsCenter, sizeof(ParentInfo.LODBoundsCenter));
+                ParentInfo.LODBoundsRadius = Res.GroupBoundsRadius;
+                ParentInfo.LODError = Res.GroupError;
+                ParentInfo.ParentLODError = 1e30f; // Root sentinel until grouped in next level
+                ParentInfo.LODLevel = Level;
+                ParentInfo.GroupID = Res.GroupID;
+                DAG.ClusterLODInfos.push_back(ParentInfo);
+                NextLevelIndices.push_back(NewIdx);
+            }
+        }
+
+        if (NextLevelIndices.empty() || NextLevelIndices.size() >= CurrentLevelIndices.size())
+        {
+            break;
+        }
+        DAG.MaxLODLevel = Level;
+        CurrentLevelIndices = std::move(NextLevelIndices);
+        ++Level;
+    }
+
+    // 3. Build Bottom-Up 4-ary BVH over ALL DAG Clusters (ordered so Root is at BVHNodes[0])
+    const uint32 TotalClusters = static_cast<uint32>(DAG.Clusters.size());
+    TArray<FGPUBVHNode> TempNodes;
+    TArray<uint32> CurNodeLevel;
+    for (uint32 i = 0; i < TotalClusters; i += 4u)
+    {
+        const uint32 Count = std::min(4u, TotalClusters - i);
+        TArray<FVector> Centers;
+        TArray<float> Radii;
+        float MinErr = 1e30f;
+        float MaxParentErr = 0.0f;
+        for (uint32 k = 0; k < Count; ++k)
+        {
+            const FMeshlet& ML = DAG.Clusters[i + k];
+            const FGPUClusterLODInfo& Info = DAG.ClusterLODInfos[i + k];
+            Centers.emplace_back(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2]);
+            Radii.push_back(ML.BoundsRadius);
+            MinErr = std::min(MinErr, Info.LODError);
+            MaxParentErr = std::max(MaxParentErr, Info.ParentLODError);
+        }
+        FGPUBVHNode Leaf{};
+        ComputeMergedSphere(Centers, Radii, Leaf.BoundsCenter, Leaf.BoundsRadius);
+        std::memcpy(Leaf.LODBoundsCenter, Leaf.BoundsCenter, sizeof(Leaf.LODBoundsCenter));
+        Leaf.LODBoundsRadius = Leaf.BoundsRadius;
+        Leaf.MinLODError = MinErr;
+        Leaf.MaxParentLODError = MaxParentErr;
+        Leaf.ChildOffset = i;
+        Leaf.ChildCount = Count | 0x80000000u; // Leaf bit
+        Leaf.Level = 0u;
+        CurNodeLevel.push_back(static_cast<uint32>(TempNodes.size()));
+        TempNodes.push_back(Leaf);
+    }
+
+    uint32 BVHLevel = 1u;
+    while (CurNodeLevel.size() > 1u)
+    {
+        TArray<uint32> NextNodeLevel;
+        for (size_t i = 0; i < CurNodeLevel.size(); i += 4u)
+        {
+            const uint32 Count = static_cast<uint32>(std::min<size_t>(4u, CurNodeLevel.size() - i));
+            TArray<FVector> Centers;
+            TArray<float> Radii;
+            float MinErr = 1e30f;
+            float MaxParentErr = 0.0f;
+            for (uint32 k = 0; k < Count; ++k)
+            {
+                const FGPUBVHNode& C = TempNodes[CurNodeLevel[i + k]];
+                Centers.emplace_back(C.BoundsCenter[0], C.BoundsCenter[1], C.BoundsCenter[2]);
+                Radii.push_back(C.BoundsRadius);
+                MinErr = std::min(MinErr, C.MinLODError);
+                MaxParentErr = std::max(MaxParentErr, C.MaxParentLODError);
+            }
+            FGPUBVHNode Node{};
+            ComputeMergedSphere(Centers, Radii, Node.BoundsCenter, Node.BoundsRadius);
+            std::memcpy(Node.LODBoundsCenter, Node.BoundsCenter, sizeof(Node.LODBoundsCenter));
+            Node.LODBoundsRadius = Node.BoundsRadius;
+            Node.MinLODError = MinErr;
+            Node.MaxParentLODError = MaxParentErr;
+            Node.ChildOffset = CurNodeLevel[i]; // Contiguous children in TempNodes
+            Node.ChildCount = Count;
+            Node.Level = BVHLevel;
+            NextNodeLevel.push_back(static_cast<uint32>(TempNodes.size()));
+            TempNodes.push_back(Node);
+        }
+        CurNodeLevel = std::move(NextNodeLevel);
+        ++BVHLevel;
+    }
+
+    // Reorder so Root is strictly at BVHNodes[0] (reverse TempNodes and fix internal ChildOffset)
+    const uint32 NodeCount = static_cast<uint32>(TempNodes.size());
+    DAG.BVHNodes.resize(NodeCount);
+    for (uint32 i = 0; i < NodeCount; ++i)
+    {
+        FGPUBVHNode N = TempNodes[NodeCount - 1u - i];
+        if ((N.ChildCount & 0x80000000u) == 0u)
+        {
+            const uint32 Cnt = N.ChildCount & 0x7FFFFFFFu;
+            const uint32 OldFirst = N.ChildOffset;
+            const uint32 OldLast = OldFirst + Cnt - 1u;
+            N.ChildOffset = NodeCount - 1u - OldLast;
+        }
+        DAG.BVHNodes[i] = N;
+    }
+}

@@ -440,8 +440,11 @@ void FRenderPipeline::RegisterBuiltinExecutors()
                 &SkeletalSkinningPass.GetShadowDrawItems(), &Ctx.GPUScene);
             const FRDGTextureHandle ShadowAtlas = ShadowData.ShadowAtlas;
             Ctx.Blackboard.Set<FCascadedShadowData>(std::move(ShadowData));
-            Ctx.SetOutputTexture("ShadowAtlas", ShadowAtlas);
-            Ctx.Blackboard.PublishPin("ShadowAtlas", ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));
+            if (ShadowAtlas.IsValid())
+            {
+                Ctx.SetOutputTexture("ShadowAtlas", ShadowAtlas);
+                Ctx.Blackboard.PublishPin("ShadowAtlas", ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));
+            }
         }
     });
 

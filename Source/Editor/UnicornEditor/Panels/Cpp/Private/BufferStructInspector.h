@@ -35,6 +35,14 @@ namespace BufferInspector
             return sizeof(FGPUEmissiveTriangle);
         if (Name.find("InstanceOverrides") != FString::npos)
             return sizeof(FInstanceMaterialOverrideGPU);
+        if (Name.find("CandidateNodeQueue") != FString::npos)
+            return sizeof(FGPUCandidateNode);
+        if (Name.find("CandidateClusters") != FString::npos)
+            return sizeof(FGPUMeshletInstance);
+        if (Name.find("BVHNodes") != FString::npos)
+            return sizeof(FGPUBVHNode);
+        if (Name.find("ClusterLODInfos") != FString::npos)
+            return sizeof(FGPUClusterLODInfo);
         if (Name.find("Clustered_AABBs") != FString::npos)
             return sizeof(FClusterAABBGPU);
         if (Name.find("CameraMatrices") != FString::npos)

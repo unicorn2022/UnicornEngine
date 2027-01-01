@@ -15,12 +15,12 @@ namespace
     };
     static_assert(sizeof(FGPUDecal) == 128, "FGPUDecal must be 128 bytes");
 
-    struct FDecalViewUniformGPU
+    struct FDecalViewUniformLocal
     {
         float InvViewProjMatrix[16]; // 0..63
         uint32 Params[4];            // 64..79: x=W, y=H, z=DecalCount, w=LinearClampSamplerIdx
     };
-    static_assert(sizeof(FDecalViewUniformGPU) == 80, "FDecalViewUniformGPU must be 80 bytes");
+    static_assert(sizeof(FDecalViewUniformLocal) == 80, "FDecalViewUniformLocal must be 80 bytes");
 
     struct FDecalPC
     {
@@ -58,8 +58,8 @@ FDeferredDecalPass::FDeferredDecalPass()
 FPassMemoryFootprint FDeferredDecalPass::GetMemoryFootprint(const FIntPoint& /*ViewportSize*/) const
 {
     FPassMemoryFootprint FP;
-    FP.CpuPersistentBytes = sizeof(FDecalViewUniformGPU) * GMaxFramesInFlight;
-    FP.GpuPersistentBytes = (sizeof(FDecalViewUniformGPU) + MaxDecals * sizeof(FGPUDecal)) * GMaxFramesInFlight;
+    FP.CpuPersistentBytes = sizeof(FDecalViewUniformLocal) * GMaxFramesInFlight;
+    FP.GpuPersistentBytes = (sizeof(FDecalViewUniformLocal) + MaxDecals * sizeof(FGPUDecal)) * GMaxFramesInFlight;
     FP.GpuTransientEstBytes = 0;
     return FP;
 }
@@ -82,7 +82,7 @@ bool FDeferredDecalPass::Initialize(FDynamicRHI& RHI)
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         ViewBuffers[i] = RHI.CreateBuffer({
-            sizeof(FDecalViewUniformGPU), 16,
+            sizeof(FDecalViewUniformLocal), 16,
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("Decal_View_") + std::to_string(i)
         });
@@ -129,7 +129,7 @@ void FDeferredDecalPass::AddToRDG(
     std::stable_sort(SortedDecals.begin(), SortedDecals.end(),
         [](const FDecalData& A, const FDecalData& B) { return A.SortOrder < B.SortOrder; });
 
-    FDecalViewUniformGPU U{};
+    FDecalViewUniformLocal U{};
     std::memcpy(U.InvViewProjMatrix, View.InvViewProjMatrix.Data(), sizeof(U.InvViewProjMatrix));
     U.Params[0] = W;
     U.Params[1] = H;

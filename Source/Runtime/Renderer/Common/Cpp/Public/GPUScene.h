@@ -77,11 +77,20 @@ public:
     uint32 GetUniqueModelCount() const { return UniqueModelCount; }
     uint32 GetUniqueMeshletCount() const { return UniqueMeshletCount; }
     uint32 GetTotalMeshletInstances() const { return MeshletInstanceCount; }
+    uint32 GetTotalBVHNodeCount() const { return TotalBVHNodeCount; }
+    uint32 GetMaxBVHDepth() const { return MaxBVHDepth; }
+    bool HasClusterDAG() const
+    {
+        return ClusterLODInfoBuffer && BVHNodeBuffer && InstanceBVHRootBuffer && TotalBVHNodeCount > 0;
+    }
     uint64 GetGpuPersistentBytes() const { return GpuPersistentBytes; }
     const TArray<FGPUSceneInstance>& GetCachedInstances() const { return CachedInstances; }
 
     FRHIBufferRef InstanceBuffer;
     FRHIBufferRef MeshletBuffer;
+    FRHIBufferRef ClusterLODInfoBuffer;
+    FRHIBufferRef BVHNodeBuffer;
+    FRHIBufferRef InstanceBVHRootBuffer;
     FRHIBufferRef MeshletInstanceBuffer;
     FRHIBufferRef MaterialBuffer;
     FRHIBufferRef VertexPoolBuffer;
@@ -119,6 +128,8 @@ private:
     uint32 UniqueModelCount = 0;
     uint32 UniqueMeshletCount = 0;
     uint32 MeshletInstanceCount = 0;
+    uint32 TotalBVHNodeCount = 0;
+    uint32 MaxBVHDepth = 0;
     uint32 EmissiveTriangleCount = 0;
     uint64 GpuPersistentBytes = 0;
     uint32 ActiveTLASSlot = 0;

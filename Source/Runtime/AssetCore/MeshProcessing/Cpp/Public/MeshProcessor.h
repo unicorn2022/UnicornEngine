@@ -23,5 +23,8 @@ public:
         const FStaticMeshLOD& SourceLOD,
         float TargetRatio,
         FSceneImportProgress* Progress = nullptr);
+    static void BuildClusterDAG(
+        FStaticMeshRenderData& RenderData,
+        FSceneImportProgress* Progress = nullptr);
     static FBox ComputeBounds(const FStaticMeshLOD& LOD);
 };

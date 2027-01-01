@@ -4,6 +4,7 @@
 #include "Math/UnicornMath.h"
 #include "RHIResources.h"
 #include "SkeletonAsset.h"
+#include "SharedGpuTypes.h"
 
 struct FStaticMeshVertex
 {
@@ -99,12 +100,25 @@ struct FMaterialAssetData
     }
 };
 
+struct FClusterDAGData
+{
+    TArray<FMeshlet> Clusters;                  // Level 0 clusters first, then Level 1..Root
+    TArray<FGPUClusterLODInfo> ClusterLODInfos; // 1:1 parallel with Clusters
+    TArray<uint32> ClusterDrawIndices;          // Flat vertex index stream (into LODs[0].Vertices)
+    TArray<FGPUBVHNode> BVHNodes;               // Flat 4-ary BVH tree (Root always at index 0)
+    uint32 Level0ClusterCount = 0;
+    uint32 MaxLODLevel = 0;
+
+    bool IsValid() const { return !Clusters.empty() && !BVHNodes.empty(); }
+};
+
 struct FStaticMeshRenderData
 {
     TArray<FStaticMeshLOD> LODs;
     TArray<FMaterialAssetData> Materials;
     FBox LocalBounds;
     FSkeletonData Skeleton;
+    FClusterDAGData ClusterDAG;
 };
 
 class UStaticMesh
