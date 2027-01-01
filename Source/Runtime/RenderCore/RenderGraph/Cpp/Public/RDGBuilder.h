@@ -251,6 +251,14 @@ public:
         ERHIAccess& InOutCurrentAccess,
         bool bIsOutput,
         bool bMip0Only = false) = 0;
+    virtual bool ShouldCaptureBuffer(const FString& /*SnapshotKey*/) const { return false; }
+    virtual void CaptureBuffer(
+        FRHICommandList& /*RHICmdList*/,
+        const FString& /*SnapshotKey*/,
+        const FRHIBufferRef& /*Buffer*/,
+        const FRHIBufferDesc& /*Desc*/,
+        ERHIAccess& /*InOutCurrentAccess*/,
+        bool /*bIsOutput*/) {}
 };
 
 struct FRDGCompiledGraphSnapshot

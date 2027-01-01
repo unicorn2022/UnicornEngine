@@ -1,4 +1,5 @@
 #include "EditorPanelsInternal.h"
+#include "BufferStructInspector.h"
 
 // ============================================================================
 // SProfilerPanel
@@ -703,9 +704,97 @@ namespace
         }
     }
 
+    FString DescribePassActionChinese(const FString& PassName, ERDGPassExecKind Kind)
+    {
+        const char* KindZh =
+            Kind == ERDGPassExecKind::Compute  ? "计算" :
+            Kind == ERDGPassExecKind::Raster   ? "光栅" :
+            Kind == ERDGPassExecKind::Transfer ? "传输" :
+            Kind == ERDGPassExecKind::Native   ? "原生" :
+            Kind == ERDGPassExecKind::RasterAndCompute ? "计算+光栅" : "空操作";
+
+        auto Has = [&](const char* Sub) { return PassName.find(Sub) != FString::npos; };
+        FString Action;
+        if (Has("Shadow_ParallelCull"))          Action = "全部阴影视图并行视锥剔除";
+        else if (Has("Shadow_CSM_Clear"))        Action = "CSM 阴影图集深度清除";
+        else if (Has("Shadow_CSM_Cascade") && Has("_Cull"))   Action = "级联阴影计算剔除";
+        else if (Has("Shadow_CSM_Cascade") && Has("_Raster")) Action = "级联阴影深度光栅化";
+        else if (Has("Shadow_CSM_Cascade"))      Action = "级联阴影深度生成";
+        else if (Has("Shadow_PointLight") && Has("_Cull"))    Action = "点光源阴影面计算剔除";
+        else if (Has("Shadow_PointLight") && Has("_Raster"))  Action = "点光源阴影面深度光栅化";
+        else if (Has("Shadow_PointLight"))       Action = "点光源阴影面深度生成";
+        else if (Has("Skeletal_AssetSkinning"))  Action = "骨骼蒙皮计算变形";
+        else if (Has("Skeletal_RestUpload"))     Action = "静止姿态骨骼顶点上传";
+        else if (Has("Skeletal_GBufferDraw"))    Action = "骨骼模型 GBuffer 光栅化";
+        else if (Has("GPUDriven_Phase1_Cull"))   Action = "Phase1 簇视锥剔除";
+        else if (Has("GPUDriven_Phase1_Raster")) Action = "Phase1 主几何光栅化";
+        else if (Has("GPUDriven_Phase2_Cull"))   Action = "Phase2 遮挡重测剔除";
+        else if (Has("GPUDriven_Phase2_Disocclusion")) Action = "Phase2 补画光栅化";
+        else if (Has("BuildHiZ_Phase1"))         Action = "Phase1 构建 Hi-Z 深度金字塔";
+        else if (Has("BuildHiZ_Final"))          Action = "构建最终 Hi-Z 深度金字塔";
+        else if (Has("RebuildHiZ_PostDynamic"))  Action = "动态物体后重建 Hi-Z";
+        else if (Has("VisibilityResolve"))       Action = "可见性缓冲解析至 GBuffer";
+        else if (Has("BuildMeshArgs"))           Action = "生成间接绘制参数";
+        else if (Has("ResetCompactArgs"))        Action = "重置压缩参数";
+        else if (Has("Compact"))                 Action = "压缩可见三角形索引";
+        else if (Has("Readback"))                Action = "统计数据回读拷贝";
+        else if (Has("DeferredDecalPass"))       Action = "延迟贴花投影";
+        else if (Has("Clustered_BuildAABB"))     Action = "构建集群光照包围盒";
+        else if (Has("Clustered_LightCull"))     Action = "集群光源求交剔除";
+        else if (Has("Clustered_DeferredLighting")) Action = "集群延迟直接光照";
+        else if (Has("StandardDeferredLighting"))   Action = "标准延迟直接光照";
+        else if (Has("DDGI_RayTrace"))           Action = "DDGI 探针光线追踪";
+        else if (Has("DDGI_UpdateIrradiance"))   Action = "DDGI 更新辐照度图集";
+        else if (Has("DDGI_UpdateVisibility"))   Action = "DDGI 更新可见性图集";
+        else if (Has("DDGI_Evaluate"))           Action = "DDGI 采样评估漫反射间接光";
+        else if (Has("ReSTIRGI_InitialSample"))  Action = "ReSTIR GI 初始采样";
+        else if (Has("ReSTIRGI_TemporalReuse"))  Action = "ReSTIR GI 时域复用";
+        else if (Has("ReSTIRGI_SpatialReuse"))   Action = "ReSTIR GI 空域复用";
+        else if (Has("ReSTIRGI_Resolve"))        Action = "ReSTIR GI 解析输出";
+        else if (Has("SSGI_RayMarch"))           Action = "屏幕空间 GI 光线步进";
+        else if (Has("SVGF_Temporal"))           Action = "SVGF 时域累积与方差估计";
+        else if (Has("SVGF_"))                   Action = "SVGF 小波空间降噪";
+        else if (Has("ReLAX_Temporal"))          Action = "ReLAX 时域累积";
+        else if (Has("ReLAX_"))                  Action = "ReLAX 空间降噪";
+        else if (Has("Bilateral_"))              Action = "双边滤波降噪";
+        else if (Has("IBL_IntegrateBRDFLUT"))    Action = "预计算 BRDF LUT";
+        else if (Has("IBL_GenerateSkyMip0"))     Action = "生成天空环境贴图 Mip0";
+        else if (Has("IBL_PrefilterSkyGGX"))     Action = "预滤波 GGX 天空反射";
+        else if (Has("SpecularReflectionPass"))  Action = "镜面反射追踪/计算";
+        else if (Has("SpecReflTemporalPass"))    Action = "镜面反射时域稳帧";
+        else if (Has("LightingCompositePass"))   Action = "光照合成 (直接+间接+反射)";
+        else if (Has("SkyAndCloudPass"))         Action = "天空大气与体积云渲染";
+        else if (Has("TranslucencyPass"))        Action = "半透明前向排序绘制";
+        else if (Has("Particle_Simulate"))       Action = "粒子模拟更新";
+        else if (Has("Particle_RenderBillboards")) Action = "粒子公告板绘制";
+        else if (Has("Billboard_Render"))        Action = "独立公告板绘制";
+        else if (Has("TAA_Resolve"))             Action = "TAA 时域抗锯齿解析";
+        else if (Has("TAA_RCAS"))                Action = "TAA 锐化 (RCAS)";
+        else if (Has("NVIDIA_DLSS_SR_Evaluate")) Action = "DLSS-SR 超分重建";
+        else if (Has("NVIDIA_DLRR_UnifiedEvaluate")) Action = "DLRR 统一重建降噪";
+        else if (Has("DLRR_GuidePack"))          Action = "DLRR 引导缓冲打包";
+        else if (Has("Bloom_Extract"))           Action = "泛光高光提取";
+        else if (Has("Bloom_"))                  Action = "泛光多级降/升采样";
+        else if (Has("ToneMappingPass"))         Action = "色调映射与输出";
+        else if (Has("PinInspectPass"))          Action = "引脚探针可视化";
+        else if (Has("EditorImGuiComposite"))    Action = "编辑器 ImGui 界面合成";
+        else if (Has("EditorImGuiCapture"))      Action = "编辑器界面截图捕获";
+        else if (Has("GPUScene_DynamicSync"))    Action = "GPUScene 动态变换同步";
+        else                                     Action = PassName;
+
+        return FString(KindZh) + " · " + Action;
+    }
+
     void DrawResourceCard(
         const FRDGPassResourceRef& Res,
         const std::function<void*(const FString&)>& LookupPreviewTex,
+        const std::function<bool(const FString&, FBufferSnapshotData&)>& LookupBufferData,
+        const TMap<FString, FBufferSnapshotData>* FrozenBuffers,
+        TMap<FString, bool>& InOutBufExpanded,
+        TMap<FString, int>& InOutBufStart,
+        TMap<FString, int>& InOutBufCount,
+        TMap<FString, bool>& InOutBufValidOnly,
+        TArray<FBufferInspectRequest>& OutRequestedBuffers,
         float Scale,
         bool bPaused)
     {
@@ -719,6 +808,53 @@ namespace
             ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.30f, 1.0f), "[Buffer]");
             ImGui::SameLine();
             ImGui::Text("%s  |  %s  |  %s", Res.Name.c_str(), SizeBuf, LifeTag);
+
+            if (!Res.SnapshotKey.empty())
+            {
+                bool& bExp = InOutBufExpanded[Res.SnapshotKey];
+                int& StartIdx = InOutBufStart[Res.SnapshotKey];
+                int& MaxCount = InOutBufCount[Res.SnapshotKey];
+                if (MaxCount <= 0) MaxCount = 10;
+                bool& bValidOnly = InOutBufValidOnly[Res.SnapshotKey];
+                const char* CurLabel = bExp ? "查看结构化内容" : "不查看";
+                ImGui::SameLine();
+                ImGui::SetNextItemWidth(130.0f * Scale);
+                if (ImGui::BeginCombo("##BufOpt", CurLabel))
+                {
+                    if (ImGui::Selectable("不查看", !bExp)) bExp = false;
+                    if (ImGui::Selectable("查看结构化内容", bExp)) bExp = true;
+                    ImGui::EndCombo();
+                }
+
+                if (bExp)
+                {
+                    const uint64 Stride = BufferInspector::EstimateStructStride(Res.Name);
+                    OutRequestedBuffers.push_back({ Res.SnapshotKey, static_cast<uint64>(std::max(0, StartIdx)) * Stride });
+                    FBufferSnapshotData Data;
+                    bool bFound = false;
+                    if (bPaused && FrozenBuffers)
+                    {
+                        auto It = FrozenBuffers->find(Res.SnapshotKey);
+                        if (It != FrozenBuffers->end())
+                        {
+                            Data = It->second;
+                            bFound = true;
+                        }
+                    }
+                    else if (LookupBufferData)
+                    {
+                        bFound = LookupBufferData(Res.SnapshotKey, Data);
+                    }
+                    if (bFound)
+                    {
+                        BufferInspector::DrawStructuredBufferView(Res.Name, Data, StartIdx, MaxCount, bValidOnly);
+                    }
+                    else
+                    {
+                        ImGui::TextDisabled(bPaused ? "  [当前冻结帧未捕获该 Buffer]" : "  [等待 GPU Buffer 回读...]");
+                    }
+                }
+            }
             ImGui::PopID();
             return;
         }
@@ -783,7 +919,8 @@ FProfilerDrawResult SProfilerPanel::Draw(
     bool bFocusTimelineTab,
     uint64 LiveAliasedSavedBytes,
     uint64 LiveGPUSceneBytes,
-    std::function<void*(const FString& SnapshotKey)> LookupPreviewTex)
+    std::function<void*(const FString& SnapshotKey)> LookupPreviewTex,
+    std::function<bool(const FString& SnapshotKey, FBufferSnapshotData& OutData)> LookupBufferData)
 {
     FProfilerDrawResult Result;
     const float Scale = EditorUI::GetEditorUiScale();
@@ -850,6 +987,7 @@ FProfilerDrawResult SProfilerPanel::Draw(
         : (GDynamicRHI ? GDynamicRHI->GetLastFrameGpuTotalMs() : 0.0f);
 
     ActiveExpandedPassKeys.clear();
+    ActiveRequestedBuffers.clear();
 
     if (ImGui::BeginTabBar("##ProfilerTabs"))
     {
@@ -860,7 +998,10 @@ FProfilerDrawResult SProfilerPanel::Draw(
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem("GPU Pass 与显存"))
+        const ImGuiTabItemFlags GpuTabFlags = (!bFocusTimelineTab && !bDefaultGpuTabApplied)
+            ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+        if (!bFocusTimelineTab) bDefaultGpuTabApplied = true;
+        if (ImGui::BeginTabItem("GPU Pass 与显存", nullptr, GpuTabFlags))
         {
             ImGui::Text("%s: %u   |   %s: %u   |   %s: ",
                 LOCTEXT("Profiler_ActivePasses", "活跃 RDG Pass").ToString().c_str(), ActivePasses,
@@ -963,8 +1104,7 @@ FProfilerDrawResult SProfilerPanel::Draw(
                 for (const auto& S : Stats)
                 {
                     const ImU32 StageCol = EditorUI::UiStageColor(S.StageId, S.bIsNull);
-                    const ImU32 StageBgCol = EditorUI::UiStageColorMuted(S.StageId, S.bIsNull ? 12 : 34);
-                    const bool bExpandable = !S.SubPassTimings.empty();
+                    const ImU32 StageBgCol = EditorUI::UiStageColorMuted(S.StageId, S.bIsNull ? 18 : 44);
 
                     ImGui::TableNextRow();
                     ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, StageBgCol);
@@ -977,18 +1117,10 @@ FProfilerDrawResult SProfilerPanel::Draw(
                         StageCol);
                     ImGui::SetCursorScreenPos(ImVec2(RowStart.x + 5.0f, RowStart.y));
 
-                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(S.bIsNull ? IM_COL32(138, 144, 160, 255) : StageCol));
-                    bool bStageOpen = false;
-                    if (bExpandable)
-                    {
-                        const ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_SpanFullWidth;
-                        FString StageLabel = S.StageId + " (" + std::to_string(S.SubPassTimings.size()) + ")";
-                        bStageOpen = ImGui::TreeNodeEx(S.StageId.c_str(), Flags, "%s", StageLabel.c_str());
-                    }
-                    else
-                    {
-                        ImGui::TextUnformatted(S.StageId.c_str());
-                    }
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(242, 246, 252, 255)));
+                    const ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_SpanFullWidth;
+                    FString StageLabel = S.StageId + " (" + std::to_string(S.SubPassTimings.size()) + ")";
+                    const bool bStageOpen = ImGui::TreeNodeEx(S.StageId.c_str(), Flags, "%s", StageLabel.c_str());
                     ImGui::PopStyleColor();
 
                     ImGui::TableSetColumnIndex(1);
@@ -1021,20 +1153,33 @@ FProfilerDrawResult SProfilerPanel::Draw(
 
                     if (bStageOpen)
                     {
+                        if (S.SubPassTimings.empty())
+                        {
+                            ImGui::TableNextRow();
+                            ImGui::TableSetColumnIndex(0);
+                            ImGui::TextDisabled(S.bIsNull ? "  (空 — 未启用 / 空实现)" : "  (空 — 当前帧未执行 GPU Pass)");
+                            ImGui::TableSetColumnIndex(1); ImGui::TextDisabled("-");
+                            ImGui::TableSetColumnIndex(2); ImGui::TextDisabled("-");
+                            ImGui::TableSetColumnIndex(3); ImGui::TextDisabled("-");
+                            ImGui::TableSetColumnIndex(4); ImGui::TextDisabled("-");
+                        }
                         for (const auto& Sub : S.SubPassTimings)
                         {
                             const float Pct = (S.GpuTimeMs > 1e-4f) ? (Sub.GpuTimeMs / S.GpuTimeMs * 100.0f) : 0.0f;
                             const FString PassKey = S.StageId + "|" + Sub.PassName;
+                            const FString PassDescZh = DescribePassActionChinese(Sub.PassName, Sub.ExecKind);
 
                             ImGui::TableNextRow();
                             ImGui::TableSetColumnIndex(0);
                             ImGui::PushID(static_cast<int>(Sub.ExecutionOrderIndex));
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(242, 246, 252, 255)));
                             const bool bPassOpen = ImGui::TreeNodeEx(
                                 "##PassNode",
                                 ImGuiTreeNodeFlags_SpanFullWidth,
                                 "[%s] %s",
                                 GetExecKindLabel(Sub.ExecKind),
-                                Sub.PassName.c_str());
+                                PassDescZh.c_str());
+                            ImGui::PopStyleColor();
 
                             if (bPassOpen)
                             {
@@ -1070,8 +1215,15 @@ FProfilerDrawResult SProfilerPanel::Draw(
 
                             if (bPassOpen)
                             {
+                                static TMap<FString, bool> SBufExpanded;
+                                static TMap<FString, int> SBufStart;
+                                static TMap<FString, int> SBufCount;
+                                static TMap<FString, bool> SBufValidOnly;
+
                                 ImGui::TableNextRow();
                                 ImGui::TableSetColumnIndex(0);
+                                ImGui::TextDisabled("内部 Pass 名称: %s  |  执行序号: #%u",
+                                    Sub.PassName.c_str(), Sub.ExecutionOrderIndex);
                                 ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "输入 (%zu)", Sub.Inputs.size());
                                 if (Sub.Inputs.empty())
                                 {
@@ -1081,7 +1233,10 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                 {
                                     for (const auto& InRes : Sub.Inputs)
                                     {
-                                        DrawResourceCard(InRes, LookupPreviewTex, Scale, bPaused);
+                                        DrawResourceCard(InRes, LookupPreviewTex, LookupBufferData,
+                                            bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
+                                            SBufExpanded, SBufStart, SBufCount, SBufValidOnly,
+                                            ActiveRequestedBuffers, Scale, bPaused);
                                     }
                                 }
 
@@ -1095,7 +1250,10 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                 {
                                     for (const auto& OutRes : Sub.Outputs)
                                     {
-                                        DrawResourceCard(OutRes, LookupPreviewTex, Scale, bPaused);
+                                        DrawResourceCard(OutRes, LookupPreviewTex, LookupBufferData,
+                                            bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
+                                            SBufExpanded, SBufStart, SBufCount, SBufValidOnly,
+                                            ActiveRequestedBuffers, Scale, bPaused);
                                     }
                                 }
 

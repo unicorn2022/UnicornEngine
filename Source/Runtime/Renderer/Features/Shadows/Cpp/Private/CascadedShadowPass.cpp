@@ -1036,17 +1036,9 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         }
     };
 
-    // Shared sequential cull + draw lambda (reuses ContextIdx = 0)
-    auto RecordSharedSequentialView = [this, GPUScene, ActiveCullViewsBuf, ActiveReadbackBuf, bUseMeshNow, MeshletInstCount, SlotCap, PostCullListAccess, PostCullCntAccess, RecordDrawCulledView]
-                                      (FRHICommandList& Cmd,
-                                       uint32 ViewIdx,
-                                       const FIntPoint& RenderArea,
-                                       uint32 VX, uint32 VY, uint32 VW, uint32 VH,
-                                       ELoadOp DepthLoadOp,
-                                       const FRHITextureRef& DepthTex,
-                                       const FMatrix& ViewProj,
-                                       const TArray<FSkinnedShadowDrawItem>* SkinnedPtr,
-                                       const std::function<void(FRHICommandList&, const FMatrix&, const TArray<FSkinnedShadowDrawItem>&)>& DrawSkinnedFn)
+    // Shared sequential cull (reuses ContextIdx = 0)
+    auto RecordSharedSequentialCull = [this, GPUScene, ActiveCullViewsBuf, ActiveReadbackBuf, bUseMeshNow, MeshletInstCount, SlotCap, PostCullListAccess, PostCullCntAccess]
+                                      (FRHICommandList& Cmd, uint32 ViewIdx)
     {
         auto VisBuf        = SharedCullCtx.VisibleListOrArgsBuffer;
         auto CntBuf        = SharedCullCtx.VisibleCountBuffer;
@@ -1117,7 +1109,20 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             Cmd.TransitionBuffer(VisBuf,       ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
             Cmd.TransitionBuffer(MaskedVisBuf, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
         }
+    };
 
+    // Shared sequential raster (reads ContextIdx = 0 culled results)
+    auto RecordSharedSequentialRaster = [RecordDrawCulledView]
+                                        (FRHICommandList& Cmd,
+                                         uint32 ViewIdx,
+                                         const FIntPoint& RenderArea,
+                                         uint32 VX, uint32 VY, uint32 VW, uint32 VH,
+                                         ELoadOp DepthLoadOp,
+                                         const FRHITextureRef& DepthTex,
+                                         const FMatrix& ViewProj,
+                                         const TArray<FSkinnedShadowDrawItem>* SkinnedPtr,
+                                         const std::function<void(FRHICommandList&, const FMatrix&, const TArray<FSkinnedShadowDrawItem>&)>& DrawSkinnedFn)
+    {
         FRHIRenderingInfo Info;
         Info.RenderArea = RenderArea;
         Info.DepthAttachment = { DepthTex, DepthLoadOp, EStoreOp::Store, 0.0f };
@@ -1259,10 +1264,58 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                 }
             }
 
+            if (!bParallelMode && bRunGPUDriven)
+            {
+                TArray<FRDGBufferUsage> CullBufReads;
+                TArray<FRDGBufferUsage> CullBufWrites;
+                if (c == 0)
+                {
+                    CullBufWrites.push_back({ ShadowDataH, ERHIAccess::CopyDst });
+                    CullBufWrites.push_back({ CullViewsH,  ERHIAccess::CopyDst });
+                }
+                else
+                {
+                    CullBufReads.push_back({ CullViewsH, ERHIAccess::SRVCompute });
+                }
+                CullBufWrites.push_back({ SharedVisListH, PostCullListAccess });
+                CullBufWrites.push_back({ SharedVisCntH,  PostCullCntAccess });
+                if (bUseMeshNow) CullBufWrites.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+
+                Builder.AddPass(FString(GCascadePassNames[c]) + "_Cull", {}, {}, CullBufReads, CullBufWrites,
+                    [c, UploadFrameShadowData, RecordSharedSequentialCull](FRDGPassExecuteContext& Ctx)
+                {
+                    if (c == 0) UploadFrameShadowData(Ctx);
+                    RecordSharedSequentialCull(Ctx.RHICmdList, c);
+                });
+
+                TArray<FRDGBufferUsage> RastBufReads = {
+                    { CullViewsH,     ERHIAccess::SRVGraphics },
+                    { SharedVisListH, PostCullListAccess },
+                    { SharedVisCntH,  PostCullCntAccess }
+                };
+                if (bUseMeshNow) RastBufReads.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+
+                Builder.AddPass(FString(GCascadePassNames[c]) + "_Raster", TexReads, TexWrites, RastBufReads, {},
+                    [this, c, AtlasHandle, RecordSharedSequentialRaster, DrawSkinnedShadowItems,
+                     CascadeVPs, SkinnedCopy, QuadrantRes](FRDGPassExecuteContext& Ctx)
+                {
+                    if (!DepthPSO) return;
+                    auto AtlasTex = Ctx.GetTexture(AtlasHandle);
+                    const uint32 QX = (c & 1u) * QuadrantRes;
+                    const uint32 QY = ((c >> 1u) & 1u) * QuadrantRes;
+                    const ELoadOp LoadOp = (c == 0) ? ELoadOp::Clear : ELoadOp::Load;
+                    const FIntPoint Area{ static_cast<int32>(AtlasResolution), static_cast<int32>(AtlasResolution) };
+                    RecordSharedSequentialRaster(
+                        Ctx.RHICmdList, c, Area, QX, QY, QuadrantRes, QuadrantRes,
+                        LoadOp, AtlasTex, CascadeVPs[c], &SkinnedCopy, DrawSkinnedShadowItems);
+                });
+                continue;
+            }
+
             Builder.AddPass(GCascadePassNames[c], TexReads, TexWrites, BufReads, BufWrites,
-                [this, c, AtlasHandle, UploadFrameShadowData, RecordSharedSequentialView, RecordDrawCulledView,
+                [this, c, AtlasHandle, UploadFrameShadowData, RecordDrawCulledView,
                  DrawShadowProxyFallback, DrawSkinnedShadowItems,
-                 bRunGPUDriven, bParallelMode, CascadeVPs, SkinnedCopy, &Scene, QuadrantRes](FRDGPassExecuteContext& Ctx)
+                 bParallelMode, CascadeVPs, SkinnedCopy, &Scene, QuadrantRes](FRDGPassExecuteContext& Ctx)
             {
                 if (!DepthPSO) return;
                 if (!bParallelMode && c == 0)
@@ -1289,12 +1342,6 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                         DrawSkinnedShadowItems(Cmd, CascadeVPs[c], SkinnedCopy);
                     }
                     Cmd.EndRendering();
-                }
-                else if (bRunGPUDriven)
-                {
-                    RecordSharedSequentialView(
-                        Ctx.RHICmdList, c, Area, QX, QY, QuadrantRes, QuadrantRes,
-                        LoadOp, AtlasTex, CascadeVPs[c], &SkinnedCopy, DrawSkinnedShadowItems);
                 }
                 else
                 {
@@ -1371,9 +1418,56 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                 }
             }
 
+            if (!bParallelMode && bRunGPUDriven)
+            {
+                for (uint32 f = 0; f < 6u; ++f)
+                {
+                    const uint32 FlatIdx = l * 6u + f;
+                    const uint32 ViewIdx = CascadeCount + FlatIdx;
+                    const ELoadOp LoadOp = (l == 0 && f == 0) ? ELoadOp::Clear : ELoadOp::Load;
+                    const FString BaseName = FString(GPointLightPassNames[l]) + "_Face" + std::to_string(f);
+
+                    TArray<FRDGBufferUsage> CullBufReads = { { CullViewsH, ERHIAccess::SRVCompute } };
+                    TArray<FRDGBufferUsage> CullBufWrites = {
+                        { SharedVisListH, PostCullListAccess },
+                        { SharedVisCntH,  PostCullCntAccess }
+                    };
+                    if (bUseMeshNow) CullBufWrites.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+
+                    Builder.AddPass(BaseName + "_Cull", {}, {}, CullBufReads, CullBufWrites,
+                        [ViewIdx, RecordSharedSequentialCull](FRDGPassExecuteContext& Ctx)
+                    {
+                        RecordSharedSequentialCull(Ctx.RHICmdList, ViewIdx);
+                    });
+
+                    TArray<FRDGTextureUsage> FaceReads;
+                    if (l > 0 || f > 0) FaceReads.push_back({ LocalAtlasHandle, ERHIAccess::DSVWrite });
+                    TArray<FRDGBufferUsage> RastBufReads = {
+                        { CullViewsH,     ERHIAccess::SRVGraphics },
+                        { SharedVisListH, PostCullListAccess },
+                        { SharedVisCntH,  PostCullCntAccess }
+                    };
+                    if (bUseMeshNow) RastBufReads.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+
+                    Builder.AddPass(BaseName + "_Raster", FaceReads, TexWrites, RastBufReads, {},
+                        [this, l, f, FlatIdx, ViewIdx, LoadOp, LocalAtlasHandle, TileAllocs, LocalFaceVPs, RecordSharedSequentialRaster](FRDGPassExecuteContext& Ctx)
+                    {
+                        auto LocalTex = Ctx.GetTexture(LocalAtlasHandle);
+                        if (!LocalTex || !DepthPSO) return;
+                        const auto& Alloc = TileAllocs[l];
+                        const FIntPoint Area{ static_cast<int32>(LocalAtlasResolution), static_cast<int32>(LocalAtlasResolution) };
+                        RecordSharedSequentialRaster(
+                            Ctx.RHICmdList, ViewIdx, Area, Alloc.FaceX[f], Alloc.FaceY[f], Alloc.TileSizePx, Alloc.TileSizePx,
+                            LoadOp, LocalTex, LocalFaceVPs[FlatIdx], nullptr,
+                            [](FRHICommandList&, const FMatrix&, const TArray<FSkinnedShadowDrawItem>&) {});
+                    });
+                }
+                continue;
+            }
+
             Builder.AddPass(GPointLightPassNames[l], TexReads, TexWrites, BufReads, BufWrites,
-                [this, l, LocalAtlasHandle, TileAllocs, LocalFaceVPs, RecordSharedSequentialView, RecordDrawCulledView,
-                 DrawShadowProxyFallback, bRunGPUDriven, bParallelMode, &Scene](FRDGPassExecuteContext& Ctx)
+                [this, l, LocalAtlasHandle, TileAllocs, LocalFaceVPs, RecordDrawCulledView,
+                 DrawShadowProxyFallback, bParallelMode, &Scene](FRDGPassExecuteContext& Ctx)
             {
                 auto LocalTex = Ctx.GetTexture(LocalAtlasHandle);
                 if (!LocalTex || !DepthPSO) return;
@@ -1399,17 +1493,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                 for (uint32 f = 0; f < 6u; ++f)
                 {
                     const uint32 FlatIdx = l * 6u + f;
-                    const uint32 ViewIdx = CascadeCount + FlatIdx;
                     const ELoadOp LoadOp = (l == 0 && f == 0) ? ELoadOp::Clear : ELoadOp::Load;
-
-                    if (bRunGPUDriven)
-                    {
-                        RecordSharedSequentialView(
-                            Ctx.RHICmdList, ViewIdx, Area, Alloc.FaceX[f], Alloc.FaceY[f], Alloc.TileSizePx, Alloc.TileSizePx,
-                            LoadOp, LocalTex, LocalFaceVPs[FlatIdx], nullptr,
-                            [](FRHICommandList&, const FMatrix&, const TArray<FSkinnedShadowDrawItem>&) {});
-                    }
-                    else
                     {
                         auto& Cmd = Ctx.RHICmdList;
                         FRHIRenderingInfo Info;

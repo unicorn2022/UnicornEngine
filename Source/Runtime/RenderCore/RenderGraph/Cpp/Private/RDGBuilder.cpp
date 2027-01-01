@@ -1458,6 +1458,27 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             }
         }
 
+        // Pre-pass input buffer snapshot (BEFORE QueueBufTransition mutates Buf.CurrentAccess)
+        TMap<uint32, FString> CapturedInBufKeys;
+        {
+            TArray<uint32> SeenInBuf;
+            for (const auto& R : Pass.BufferReads)
+            {
+                if (!R.Buffer.IsValid() || R.Buffer.Index >= Buffers.size()) continue;
+                if (std::find(SeenInBuf.begin(), SeenInBuf.end(), R.Buffer.Index) != SeenInBuf.end()) continue;
+                SeenInBuf.push_back(R.Buffer.Index);
+
+                auto& Buf = Buffers[R.Buffer.Index];
+                const FString SnapKey = "BufIn_" + std::to_string(OrderIdx) + "_" + Buf.Name;
+                CapturedInBufKeys[R.Buffer.Index] = SnapKey;
+                if (bCapturePass && Buf.PhysicalBuffer && Buf.CurrentAccess != ERHIAccess::Unknown &&
+                    PassSnapshotHook->ShouldCaptureBuffer(SnapKey))
+                {
+                    PassSnapshotHook->CaptureBuffer(RHICmdList, SnapKey, Buf.PhysicalBuffer, Buf.Desc, Buf.CurrentAccess, /*bIsOutput=*/false);
+                }
+            }
+        }
+
         for (const auto& U : MergedTexUsages) QueueTexTransition(U);
         for (const auto& U : MergedBufUsages) QueueBufTransition(U);
 
@@ -1532,6 +1553,27 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
                     PassSnapshotHook->CaptureTexture(RHICmdList, SnapKey, Tex.PhysicalTexture, Tex.Desc, Tex.CurrentAccess, /*bIsOutput=*/true, /*bMip0Only=*/false);
                 }
                 CapturedOutputKeys[W.Texture.Index] = SnapKey;
+            }
+        }
+
+        // Post-pass immediate output buffer snapshot (AFTER EndGpuTimestamp, BEFORE transient Release)
+        TMap<uint32, FString> CapturedOutBufKeys;
+        {
+            TArray<uint32> SeenOutBuf;
+            for (const auto& W : Pass.BufferWrites)
+            {
+                if (!W.Buffer.IsValid() || W.Buffer.Index >= Buffers.size()) continue;
+                if (std::find(SeenOutBuf.begin(), SeenOutBuf.end(), W.Buffer.Index) != SeenOutBuf.end()) continue;
+                SeenOutBuf.push_back(W.Buffer.Index);
+
+                auto& Buf = Buffers[W.Buffer.Index];
+                const FString SnapKey = "BufOut_" + std::to_string(OrderIdx) + "_" + Buf.Name;
+                CapturedOutBufKeys[W.Buffer.Index] = SnapKey;
+                if (bCapturePass && Buf.PhysicalBuffer && Buf.CurrentAccess != ERHIAccess::Unknown &&
+                    PassSnapshotHook->ShouldCaptureBuffer(SnapKey))
+                {
+                    PassSnapshotHook->CaptureBuffer(RHICmdList, SnapKey, Buf.PhysicalBuffer, Buf.Desc, Buf.CurrentAccess, /*bIsOutput=*/true);
+                }
             }
         }
 
@@ -1610,6 +1652,8 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
                 Ref.bIsAliased = Buf.bAliased;
                 Ref.SizeBytes = Buf.Desc.SizeBytes;
                 Ref.Access = R.Access;
+                auto ItBK = CapturedInBufKeys.find(R.Buffer.Index);
+                if (ItBK != CapturedInBufKeys.end()) Ref.SnapshotKey = ItBK->second;
                 Info.Inputs.push_back(std::move(Ref));
             }
             for (const auto& W : Pass.Writes)
@@ -1646,6 +1690,8 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
                 Ref.bIsAliased = Buf.bAliased;
                 Ref.SizeBytes = Buf.Desc.SizeBytes;
                 Ref.Access = W.Access;
+                auto ItBK = CapturedOutBufKeys.find(W.Buffer.Index);
+                if (ItBK != CapturedOutBufKeys.end()) Ref.SnapshotKey = ItBK->second;
                 Info.Outputs.push_back(std::move(Ref));
             }
             ExecutedReport.Passes.push_back(std::move(Info));

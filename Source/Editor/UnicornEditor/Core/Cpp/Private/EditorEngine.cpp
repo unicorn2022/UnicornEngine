@@ -353,7 +353,7 @@ bool UEditorEngine::InitImGui()
             }
         }
     }
-    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败切换新建共个极乐净土叮当乘风开心摇元气爵士舞台完整四层领域言灵博弈新手教程启动游戏竞技场窗口化全屏开发者模式瞬时持久化输入立即输出冻结抓取单帧恢复光栅计算传输缓冲别名未采样放大悬浮按开关实时采集中正在等待回读捕获锁定当前纹理");
+    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败切换新建共个极乐净土叮当乘风开心摇元气爵士舞台完整四层领域言灵博弈新手教程启动游戏竞技场窗口化全屏开发者模式瞬时持久化输入立即输出冻结抓取单帧恢复光栅计算传输缓冲别名未采样放大悬浮按开关实时采集中正在等待回读捕获锁定当前纹理●■◎结构化内容查看不起始项显示数总步长偏移仅有效无内部执行序号工作量级联阴影视锥剔除深度清除点光源面可见性阶段解析重建蒙皮上传绘制集群光照包围盒环境遮蔽时间空间复用降噪历史修正辐射度合成反射天空云半透明粒子公告板色调映射泛光提取模糊编辑器界面合成空");
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -588,10 +588,21 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
         VkDescriptorSet ImGuiDescSet = nullptr;
     };
 
+    struct FBufferStagingEntry
+    {
+        FRHIBufferRef StagingBuffer;
+        uint64 TotalBufferBytes = 0;
+        uint64 ByteOffset = 0;
+        uint64 CopiedBytes = 0;
+        bool bValid = false;
+    };
+
     mutable std::mutex MapMutex;
     TMap<FString, FPreviewEntry> Entries;
+    TMap<FString, FBufferStagingEntry> BufferEntries;
     bool bCaptureAllPasses = false;
     TArray<FString> ExpandedPassKeys;
+    TArray<FBufferInspectRequest> RequestedBuffers;
     float NearZ = 10.0f;
     float Exposure = 1.25f;
 
@@ -605,13 +616,127 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
         ClearAll();
     }
 
-    void ConfigureForFrame(bool bInCaptureAll, const TArray<FString>& InExpandedKeys, float InNearZ, float InExposure)
+    void ConfigureForFrame(
+        bool bInCaptureAll,
+        const TArray<FString>& InExpandedKeys,
+        const TArray<FBufferInspectRequest>& InRequestedBuffers,
+        float InNearZ,
+        float InExposure)
     {
         std::lock_guard<std::mutex> Lock(MapMutex);
         bCaptureAllPasses = bInCaptureAll;
         ExpandedPassKeys = InExpandedKeys;
+        RequestedBuffers = InRequestedBuffers;
         NearZ = InNearZ;
         Exposure = InExposure;
+    }
+
+    bool ShouldCaptureBuffer(const FString& SnapshotKey) const override
+    {
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        if (bCaptureAllPasses)
+        {
+            return true;
+        }
+        for (const auto& Req : RequestedBuffers)
+        {
+            if (Req.SnapshotKey == SnapshotKey) return true;
+        }
+        return false;
+    }
+
+    void CaptureBuffer(
+        FRHICommandList& RHICmdList,
+        const FString& SnapshotKey,
+        const FRHIBufferRef& Buffer,
+        const FRHIBufferDesc& Desc,
+        ERHIAccess& InOutCurrentAccess,
+        bool /*bIsOutput*/) override
+    {
+        if (!Buffer || Desc.SizeBytes == 0) return;
+
+        uint64 ByteOffset = 0;
+        {
+            std::lock_guard<std::mutex> Lock(MapMutex);
+            for (const auto& Req : RequestedBuffers)
+            {
+                if (Req.SnapshotKey == SnapshotKey)
+                {
+                    ByteOffset = Req.ByteOffset;
+                    break;
+                }
+            }
+        }
+        ByteOffset = (ByteOffset / 4ull) * 4ull;
+        if (ByteOffset >= Desc.SizeBytes) ByteOffset = 0;
+
+        constexpr uint64 MaxCaptureBytes = 256ull * 1024ull;
+        uint64 CopyBytes = std::min(Desc.SizeBytes - ByteOffset, MaxCaptureBytes);
+        CopyBytes = (CopyBytes / 4ull) * 4ull;
+        if (CopyBytes == 0) return;
+
+        FRHIBufferRef Staging;
+        {
+            std::lock_guard<std::mutex> Lock(MapMutex);
+            auto& Entry = BufferEntries[SnapshotKey];
+            if (!Entry.StagingBuffer || Entry.StagingBuffer->GetSize() < CopyBytes)
+            {
+                FRHIBufferDesc SD{};
+                SD.SizeBytes = std::max<uint64>(CopyBytes, 4096ull);
+                SD.Usage = EBufferUsageFlags::TransferDst | EBufferUsageFlags::CpuVisible;
+                SD.DebugName = "DevBufStage_" + SnapshotKey;
+                Entry.StagingBuffer = RHI.CreateBuffer(SD, nullptr);
+            }
+            Staging = Entry.StagingBuffer;
+            Entry.TotalBufferBytes = Desc.SizeBytes;
+            Entry.ByteOffset = ByteOffset;
+            Entry.CopiedBytes = CopyBytes;
+            Entry.bValid = (Staging != nullptr);
+        }
+        if (!Staging) return;
+
+        if (InOutCurrentAccess != ERHIAccess::CopySrc)
+        {
+            RHICmdList.TransitionBuffer(Buffer, InOutCurrentAccess, ERHIAccess::CopySrc);
+            InOutCurrentAccess = ERHIAccess::CopySrc;
+        }
+        RHICmdList.CopyBuffer(Buffer, ByteOffset, Staging, 0, CopyBytes);
+    }
+
+    bool ReadBufferSnapshot(const FString& SnapshotKey, FBufferSnapshotData& OutData) const
+    {
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        auto It = BufferEntries.find(SnapshotKey);
+        if (It == BufferEntries.end() || !It->second.bValid || !It->second.StagingBuffer)
+        {
+            return false;
+        }
+        const void* Mapped = It->second.StagingBuffer->GetMappedData();
+        if (!Mapped || It->second.CopiedBytes == 0) return false;
+        OutData.TotalBufferBytes = It->second.TotalBufferBytes;
+        OutData.ByteOffset = It->second.ByteOffset;
+        OutData.Bytes.resize(static_cast<size_t>(It->second.CopiedBytes));
+        std::memcpy(OutData.Bytes.data(), Mapped, static_cast<size_t>(It->second.CopiedBytes));
+        return true;
+    }
+
+    TMap<FString, FBufferSnapshotData> CopyAllBufferSnapshots() const
+    {
+        TMap<FString, FBufferSnapshotData> Out;
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        for (const auto& KV : BufferEntries)
+        {
+            if (!KV.second.bValid || !KV.second.StagingBuffer) continue;
+            const void* Mapped = KV.second.StagingBuffer->GetMappedData();
+            if (!Mapped || KV.second.CopiedBytes == 0) continue;
+            FBufferSnapshotData D;
+            D.TotalBufferBytes = KV.second.TotalBufferBytes;
+            D.ByteOffset = KV.second.ByteOffset;
+            D.Bytes.resize(static_cast<size_t>(KV.second.CopiedBytes));
+            std::memcpy(D.Bytes.data(), Mapped, static_cast<size_t>(KV.second.CopiedBytes));
+            Out[KV.first] = std::move(D);
+        }
+        return Out;
     }
 
     bool ShouldCapturePass(uint32 /*ExecOrderIdx*/, const FString& StageId, const FString& PassName) const override
@@ -767,6 +892,7 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
             }
         }
         Entries.clear();
+        BufferEntries.clear();
     }
 };
 
@@ -1974,6 +2100,11 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             if (!PassSnapshotHook) return nullptr;
             return PassSnapshotHook->GetOrCreateImGuiTexId(SnapshotKey, ViewportImGuiSampler);
         };
+        auto LookupBuffer = [this](const FString& SnapshotKey, FBufferSnapshotData& OutData) -> bool
+        {
+            if (!PassSnapshotHook) return false;
+            return PassSnapshotHook->ReadBufferSnapshot(SnapshotKey, OutData);
+        };
         const FProfilerDrawResult PRes = ProfilerPanel.Draw(
             &bDeveloperMode,
             CachedStageStats,
@@ -1985,7 +2116,8 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             bRequestFocusProfilerTimeline,
             LastAliasedSavedBytes,
             GPUScene.GetGpuPersistentBytes(),
-            LookupPreview);
+            LookupPreview,
+            LookupBuffer);
         bRequestFocusProfilerTimeline = false;
 
         if (PRes.bRequestFreezeCapture)
@@ -2007,6 +2139,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         else if (!ProfilerPanel.IsPaused())
         {
             CachedExpandedPassKeys = ProfilerPanel.GetExpandedPassKeys();
+            CachedRequestedBuffers = ProfilerPanel.GetRequestedBuffers();
         }
     }
     else
@@ -2254,7 +2387,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
     }
     if (bAttachSnapshotHook && PassSnapshotHook)
     {
-        PassSnapshotHook->ConfigureForFrame(bDoFreezeCapture, FrameExpandedKeys, SceneView.NearZ, Pipeline.ToneMapPass.Exposure);
+        PassSnapshotHook->ConfigureForFrame(bDoFreezeCapture, FrameExpandedKeys, CachedRequestedBuffers, SceneView.NearZ, Pipeline.ToneMapPass.Exposure);
     }
 
     {
@@ -2415,6 +2548,10 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
         Snap.SceneStats = CachedSceneStats;
         Snap.StageStats = Pipeline.GatherStageStats(VulkanRHI, ViewportRTSize);
         FThreadTimelineProfiler::Get().CaptureRecentFrames(8, Snap.TimelineFrames, Snap.TimelineSummary);
+        if (PassSnapshotHook)
+        {
+            Snap.BufferSnapshots = PassSnapshotHook->CopyAllBufferSnapshots();
+        }
         ProfilerPanel.CommitFrozenSnapshot(std::move(Snap));
         bPendingFreezeCapture = false;
     }

@@ -133,6 +133,7 @@ private:
     struct FEditorPassSnapshotHook;
     TUniquePtr<FEditorPassSnapshotHook> PassSnapshotHook;
     TArray<FString> CachedExpandedPassKeys;
+    TArray<FBufferInspectRequest> CachedRequestedBuffers;
     TArray<uint16> FontGlyphRanges;
     FString SceneStatusToast;
     float SceneStatusToastTimer = 0.0f;

@@ -199,7 +199,7 @@ FVulkanShader::~FVulkanShader()
 // ============================================================================
 FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const void* InitialData)
 {
-    VkBufferUsageFlags Usage = 0;
+    VkBufferUsageFlags Usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::VertexBuffer))        Usage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndexBuffer))         Usage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::UniformBuffer))       Usage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -691,7 +691,7 @@ bool FVulkanDynamicRHI::GetBufferMemoryRequirements(const FRHIBufferDesc& Desc, 
         return false;
     }
 
-    VkBufferUsageFlags VkUsage = 0;
+    VkBufferUsageFlags VkUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::VertexBuffer))   VkUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndexBuffer))    VkUsage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::UniformBuffer))  VkUsage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
@@ -733,7 +733,7 @@ FRHIBufferRef FVulkanDynamicRHI::CreateAliasedBuffer(const FRHIBufferDesc& Desc,
     }
     auto VkHeap = std::static_pointer_cast<FVulkanMemoryHeap>(Heap);
 
-    VkBufferUsageFlags VkUsage = 0;
+    VkBufferUsageFlags VkUsage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::VertexBuffer))   VkUsage |= VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::IndexBuffer))    VkUsage |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     if (EnumHasAnyFlags(Desc.Usage, EBufferUsageFlags::UniformBuffer))  VkUsage |= VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;

@@ -107,6 +107,19 @@ public:
         bool bRequestFocus);
 };
 
+struct FBufferSnapshotData
+{
+    uint64 TotalBufferBytes = 0;
+    uint64 ByteOffset = 0;
+    TArray<uint8> Bytes;
+};
+
+struct FBufferInspectRequest
+{
+    FString SnapshotKey;
+    uint64 ByteOffset = 0;
+};
+
 struct FProfilerFrozenSnapshot
 {
     uint64 FrameIndex = 0;
@@ -123,6 +136,7 @@ struct FProfilerFrozenSnapshot
     TArray<FStageRuntimeStats> StageStats;
     TArray<FFrameTimelineSnapshot> TimelineFrames;
     FPipelineSummaryMetrics TimelineSummary{};
+    TMap<FString, FBufferSnapshotData> BufferSnapshots;
 };
 
 struct FProfilerDrawResult
@@ -145,12 +159,14 @@ public:
         bool bFocusTimelineTab = false,
         uint64 LiveAliasedSavedBytes = 0,
         uint64 LiveGPUSceneBytes = 0,
-        std::function<void*(const FString& SnapshotKey)> LookupPreviewTex = nullptr);
+        std::function<void*(const FString& SnapshotKey)> LookupPreviewTex = nullptr,
+        std::function<bool(const FString& SnapshotKey, FBufferSnapshotData& OutData)> LookupBufferData = nullptr);
 
     bool IsPaused() const { return bPaused; }
     void SetPaused(bool bInPaused) { bPaused = bInPaused; }
     void CommitFrozenSnapshot(FProfilerFrozenSnapshot Snapshot);
     const TArray<FString>& GetExpandedPassKeys() const { return ActiveExpandedPassKeys; }
+    const TArray<FBufferInspectRequest>& GetRequestedBuffers() const { return ActiveRequestedBuffers; }
 
 private:
     void DrawThreeThreadTimelineTab(const FSceneGeometryStats& SceneStats);
@@ -159,10 +175,21 @@ private:
     bool bHasFrozenSnapshot = false;
     bool bShowHandoffArrows = true;
     bool bShowFrameBorders = true;
+    bool bDefaultGpuTabApplied = false;
     FProfilerFrozenSnapshot FrozenSnapshot{};
     TArray<FFrameTimelineSnapshot> FrozenFrames;
     FPipelineSummaryMetrics FrozenSummary{};
     TArray<FString> ActiveExpandedPassKeys;
+    TArray<FBufferInspectRequest> ActiveRequestedBuffers;
+
+    struct FBufferInspectUIState
+    {
+        bool bExpanded = false;
+        int StartIndex = 0;
+        int MaxCount = 10;
+        bool bValidOnly = true;
+    };
+    TMap<FString, FBufferInspectUIState> BufferInspectStates;
 };
 
 struct FSceneImportProgress;
