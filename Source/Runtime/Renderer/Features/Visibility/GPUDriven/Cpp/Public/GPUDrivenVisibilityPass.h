@@ -60,7 +60,10 @@ private:
     FRHIComputePipelineStateRef CullScatterPSO;
     FRHIComputePipelineStateRef HiZMip0PSO;
     FRHIComputePipelineStateRef HiZDownsamplePSO;
+    FRHIComputePipelineStateRef HiZSpdBatchPSO;
     FRHIComputePipelineStateRef HiZSpdTailPSO;
+    FRHIComputePipelineStateRef BuildPhase2DispatchArgsPSO;
+    FRHIComputePipelineStateRef Phase2OccludedCullPSO;
     FRHIGraphicsPipelineStateRef VisMeshOpaquePSO;
     FRHIGraphicsPipelineStateRef VisMeshPSO;
     FRHIGraphicsPipelineStateRef CompactVisRasterOpaquePSO;
@@ -103,6 +106,7 @@ private:
     uint32 CompactedTriCapacity = 0;
     FRHIBufferRef OccludedListBuffer;
     FRHIBufferRef OccludedCountBuffer;
+    FRHIBufferRef Phase2DispatchArgsBuffer;
     FRHIBufferRef CullFlagsBuffer;
     FRHIBufferRef CullLocalPrefixBuffer;
     FRHIBufferRef CullBlockSumsBuffer;

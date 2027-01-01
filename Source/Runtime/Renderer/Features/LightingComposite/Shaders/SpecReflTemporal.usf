@@ -73,15 +73,46 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    float3 CurrRGB = max(CurrReflTex.Load(int3(DTid.xy, 0)).rgb, 0.0);
+    float4 CurrRaw = CurrReflTex.Load(int3(DTid.xy, 0));
+    float3 CurrRGB = max(CurrRaw.rgb, 0.0);
     if (!all(isfinite(CurrRGB)))
     {
         CurrRGB = float3(0.0, 0.0, 0.0);
     }
-    float3 CurrK = SpecTempTonemapKaris(CurrRGB);
 
     int2 MaxPx = int2(int(PC.ViewportWidth) - 1, int(PC.ViewportHeight) - 1);
     float2 FullSize = float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
+
+    // Reconstruct skipped checkerboard pixels (CurrRaw.a < 0) from depth/normal-gated 4-neighbors
+    if (CurrRaw.a < 0.0)
+    {
+        float3 ReconSum = float3(0.0, 0.0, 0.0);
+        float ReconW = 0.0;
+        static const int2 Off4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        [unroll]
+        for (int k = 0; k < 4; ++k)
+        {
+            int2 C = clamp(int2(DTid.xy) + Off4[k], int2(0, 0), MaxPx);
+            float4 Tap = CurrReflTex.Load(int3(C, 0));
+            if (Tap.a < 0.0 || !all(isfinite(Tap.rgb))) continue;
+            float SD = DepthTex.Load(int3(C, 0)).r;
+            if (SD <= 1e-6) continue;
+            float SLinCm = min(PC.NearZ / max(SD, 1e-6), 1e7);
+            float3 SN = DecodeOctNormal(GBBTex.Load(int3(C, 0)).xy);
+            float RelD = abs(SLinCm - LinearCm) / max(LinearCm, 10.0);
+            if (RelD < 0.05 && dot(SN, N) > 0.85)
+            {
+                float W = exp(-RelD * 20.0) * max(dot(SN, N), 0.0);
+                ReconSum += max(Tap.rgb, 0.0) * W;
+                ReconW += W;
+            }
+        }
+        if (ReconW > 1e-5)
+        {
+            CurrRGB = ReconSum / ReconW;
+        }
+    }
+    float3 CurrK = SpecTempTonemapKaris(CurrRGB);
 
     // Depth/normal-gated 3x3 neighborhood moments in reversible Karis tonemap space
     float3 M1 = float3(0.0, 0.0, 0.0);
@@ -95,8 +126,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         {
             int2 C = clamp(int2(DTid.xy) + int2(dx, dy), int2(0, 0), MaxPx);
             bool bAccept = (dx == 0 && dy == 0);
+            float4 TapRaw = CurrReflTex.Load(int3(C, 0));
             if (!bAccept)
             {
+                if (TapRaw.a < 0.0) continue;
                 float SD = DepthTex.Load(int3(C, 0)).r;
                 if (SD > 1e-6)
                 {
@@ -108,7 +141,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             }
             if (bAccept)
             {
-                float3 TapRGB = max(CurrReflTex.Load(int3(C, 0)).rgb, 0.0);
+                float3 TapRGB = (dx == 0 && dy == 0) ? CurrRGB : max(TapRaw.rgb, 0.0);
                 if (all(isfinite(TapRGB)))
                 {
                     float3 K = SpecTempTonemapKaris(TapRGB);

@@ -701,8 +701,9 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             V.ViewProj.StoreFrom(CascadeVPs[c]);
             ExtractNormalizedFrustumPlanes(CascadeVPs[c], V.FrustumPlanes);
         }
+        const FVector LightRayDir = Scene.DirectionalLight.Direction.GetSafeNormal();
         V.SphereCullCenterRadius = { 0.0f, 0.0f, 0.0f, 0.0f };
-        V.ViewOriginAndFlags = { CascadeEyes[c].X, CascadeEyes[c].Y, CascadeEyes[c].Z, 0.0f };
+        V.ViewOriginAndFlags = { LightRayDir.X, LightRayDir.Y, LightRayDir.Z, 0.0f };
     }
     for (uint32 l = 0; l < LocalShadowCount; ++l)
     {
