@@ -1221,6 +1221,7 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
             Sub.PersistentBytes = P->PersistentBytes;
             Sub.Inputs = P->Inputs;
             Sub.Outputs = P->Outputs;
+            Sub.SubOps = P->SubOps;
 
             float PassMs = 0.0f;
             if (RHI.TryGetPassGpuTimeMs(P->TimestampKey, PassMs))

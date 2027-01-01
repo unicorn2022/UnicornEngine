@@ -56,8 +56,7 @@ namespace BufferInspector
         const FString& BufferName,
         const FBufferSnapshotData& Data,
         int& InOutStartIdx,
-        int& InOutMaxCount,
-        bool& InOutValidOnly)
+        int& InOutMaxCount)
     {
         if (Data.Bytes.empty())
         {
@@ -70,8 +69,6 @@ namespace BufferInspector
         const uint64 TotalElems = Data.TotalBufferBytes / std::max<uint64>(1, Stride);
         const uint64 BaseElemIdx = Data.ByteOffset / std::max<uint64>(1, Stride);
 
-        ImGui::Checkbox("仅显示有效项", &InOutValidOnly);
-        ImGui::SameLine();
         ImGui::SetNextItemWidth(76.0f);
         ImGui::InputInt("起始项", &InOutStartIdx);
         ImGui::SameLine();
@@ -97,7 +94,7 @@ namespace BufferInspector
             if (bValid) ++ValidCount;
             const uint64 GlobalIdx = BaseElemIdx + i;
             if (GlobalIdx < static_cast<uint64>(InOutStartIdx)) continue;
-            if (InOutValidOnly && !bValid) continue;
+            if (!bValid) continue;
             if (static_cast<int>(Shown.size()) < InOutMaxCount)
             {
                 Shown.push_back(i);

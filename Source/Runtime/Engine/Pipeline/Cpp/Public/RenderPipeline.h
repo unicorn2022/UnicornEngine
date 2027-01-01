@@ -45,6 +45,7 @@ struct FSubPassGpuTiming
     uint64 PersistentBytes = 0;
     TArray<FRDGPassResourceRef> Inputs;
     TArray<FRDGPassResourceRef> Outputs;
+    TArray<FRHISubOpRecord> SubOps;
 };
 
 struct FStageRuntimeStats

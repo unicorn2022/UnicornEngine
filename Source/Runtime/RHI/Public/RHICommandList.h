@@ -563,6 +563,31 @@ struct FRHICommandWorkCounters
     uint32 CustomNativeCount = 0;
 };
 
+enum class ERHISubOpKind : uint8
+{
+    Dispatch = 0,
+    DispatchIndirect,
+    Draw,
+    DrawIndexed,
+    DrawIndirect,
+    DrawIndexedIndirect,
+    DrawIndexedIndirectCount,
+    DrawMeshTasksIndirect,
+    CopyBuffer,
+    FillBuffer,
+    UpdateBuffer
+};
+
+struct FRHISubOpRecord
+{
+    ERHISubOpKind Kind = ERHISubOpKind::Dispatch;
+    FString PipelineName;
+    uint32 Param0 = 0;
+    uint32 Param1 = 0;
+    uint32 Param2 = 0;
+    FString ResourceHint;
+};
+
 // Backend-agnostic command list recorded on Render Thread and executed on RHI Thread
 class FRHICommandList
 {
@@ -608,11 +633,17 @@ public:
     size_t GetArenaBytesUsed() const { return CurrentPacket ? CurrentPacket->GetArenaBytesUsed() : 0; }
     uint64 GetArenaChunkAllocCount() const { return CurrentPacket ? CurrentPacket->GetArenaChunkAllocCount() : 0; }
     const FRHICommandWorkCounters& GetWorkCounters() const { return WorkCounters; }
+    void SetRecordSubOpTrace(bool bEnable) { bRecordSubOpTrace = bEnable; }
+    bool IsRecordingSubOpTrace() const { return bRecordSubOpTrace; }
+    const TArray<FRHISubOpRecord>& GetRecordedSubOps() const { return RecordedSubOps; }
 
 private:
     void EnsurePacket();
     TUniquePtr<FRHICommandPacket> CurrentPacket;
     FRHICommandWorkCounters WorkCounters{};
+    bool bRecordSubOpTrace = false;
+    FString CurrentPipelineName;
+    TArray<FRHISubOpRecord> RecordedSubOps;
 };
 
 class FRHICommandListImmediate : public FRHICommandList

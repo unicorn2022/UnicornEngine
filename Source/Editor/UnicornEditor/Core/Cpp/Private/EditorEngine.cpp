@@ -353,7 +353,7 @@ bool UEditorEngine::InitImGui()
             }
         }
     }
-    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败切换新建共个极乐净土叮当乘风开心摇元气爵士舞台完整四层领域言灵博弈新手教程启动游戏竞技场窗口化全屏开发者模式瞬时持久化输入立即输出冻结抓取单帧恢复光栅计算传输缓冲别名未采样放大悬浮按开关实时采集中正在等待回读捕获锁定当前纹理●■◎结构化内容查看不起始项显示数总步长偏移仅有效无内部执行序号工作量级联阴影视锥剔除深度清除点光源面可见性阶段解析重建蒙皮上传绘制集群光照包围盒环境遮蔽时间空间复用降噪历史修正辐射度合成反射天空云半透明粒子公告板色调映射泛光提取模糊编辑器界面合成空调用派发数据拷贝次");
+    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败切换新建共个极乐净土叮当乘风开心摇元气爵士舞台完整四层领域言灵博弈新手教程启动游戏竞技场窗口化全屏开发者模式瞬时持久化输入立即输出冻结抓取单帧恢复光栅计算传输缓冲别名未采样放大悬浮按开关实时采集中正在等待回读捕获锁定当前纹理●■◎结构化内容查看不起始项显示数总步长偏移仅有效无内部执行序号工作量级联阴影视锥剔除深度清除点光源面可见性阶段解析重建蒙皮上传绘制集群光照包围盒环境遮蔽时间空间复用降噪历史修正辐射度合成反射天空云半透明粒子公告板色调映射泛光提取模糊编辑器界面合成空调用派发数据拷贝次逐总体第线程组顶点数索引间接最大字节填充更新看展闭列");
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -2130,6 +2130,11 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             bPendingFreezeCapture = false;
             ClearPassSnapshots();
         }
+        if (PRes.bRequestClearSnapshots)
+        {
+            ClearPassSnapshots();
+            CachedRequestedBuffers.clear();
+        }
         if (!bDeveloperMode)
         {
             bPendingFreezeCapture = false;
@@ -2380,7 +2385,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
 
     const bool bDoFreezeCapture = bDeveloperMode && bPendingFreezeCapture;
     const bool bCaptureTimestamps = (bDeveloperMode && !ProfilerPanel.IsPaused()) || bDoFreezeCapture;
-    const bool bAttachSnapshotHook = bDeveloperMode && (!ProfilerPanel.IsPaused() || bDoFreezeCapture);
+    const bool bAttachSnapshotHook = bDeveloperMode && !ProfilerPanel.IsTimingAndVramOnly() && (!ProfilerPanel.IsPaused() || bDoFreezeCapture);
     const TArray<FString> FrameExpandedKeys = bDoFreezeCapture ? TArray<FString>{} : CachedExpandedPassKeys;
     if (bAttachSnapshotHook && !PassSnapshotHook)
     {
@@ -2502,6 +2507,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
             {
                 UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "命令录制");
                 RHICmdList.BeginFrame(FrameIndex);
+                RHICmdList.SetRecordSubOpTrace(bCaptureTimestamps);
                 const uint32 PoolSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
                 auto& Pool = TransientPools[PoolSlot];
                 auto& BufPool = TransientBufferPools[PoolSlot];

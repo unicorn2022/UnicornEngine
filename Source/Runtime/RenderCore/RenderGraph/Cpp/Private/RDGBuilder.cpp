@@ -1493,6 +1493,7 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
         }
 
         const FRHICommandWorkCounters CountersBefore = RHICmdList.GetWorkCounters();
+        const size_t SubOpStart = RHICmdList.GetRecordedSubOps().size();
         if (Pass.ExecuteFn)
         {
             FRDGPassExecuteContext Ctx{
@@ -1503,6 +1504,8 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             Pass.ExecuteFn(Ctx);
         }
         const FRHICommandWorkCounters CountersAfter = RHICmdList.GetWorkCounters();
+        const auto& AllSubOps = RHICmdList.GetRecordedSubOps();
+        const size_t SubOpEnd = AllSubOps.size();
 
         if (bEnableTimestamps && GDynamicRHI)
         {
@@ -1597,6 +1600,11 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             else if (Info.TransferOps > 0) Info.ExecKind = ERDGPassExecKind::Transfer;
             else if (NativeOps > 0) Info.ExecKind = ERDGPassExecKind::Native;
             else Info.ExecKind = ERDGPassExecKind::Empty;
+
+            if (SubOpEnd > SubOpStart)
+            {
+                Info.SubOps.assign(AllSubOps.begin() + SubOpStart, AllSubOps.begin() + SubOpEnd);
+            }
 
             TArray<uint32> SeenResTex;
             TArray<uint32> SeenResBuf;

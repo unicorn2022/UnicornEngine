@@ -52,6 +52,8 @@ void FRHICommandList::EnsurePacket()
 void FRHICommandList::BeginFrame(uint64 FrameNumber)
 {
     WorkCounters = FRHICommandWorkCounters{};
+    CurrentPipelineName.clear();
+    RecordedSubOps.clear();
     if (CurrentPacket)
     {
         CurrentPacket->Reset(FrameNumber);
@@ -182,6 +184,7 @@ void FRHICommandList::SetScissor(int32 X, int32 Y, uint32 Width, uint32 Height)
 void FRHICommandList::SetGraphicsPipeline(const FRHIGraphicsPipelineStateRef& Pipeline)
 {
     EnsurePacket();
+    if (bRecordSubOpTrace && Pipeline) CurrentPipelineName = Pipeline->GetDebugName();
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdGraphicsPipeline>(ERHICommandType::SetGraphicsPipeline);
     Cmd->Pipeline = CurrentPacket->KeepAlive(Pipeline);
 }
@@ -189,6 +192,7 @@ void FRHICommandList::SetGraphicsPipeline(const FRHIGraphicsPipelineStateRef& Pi
 void FRHICommandList::SetComputePipeline(const FRHIComputePipelineStateRef& Pipeline)
 {
     EnsurePacket();
+    if (bRecordSubOpTrace && Pipeline) CurrentPipelineName = Pipeline->GetDebugName();
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdComputePipeline>(ERHICommandType::SetComputePipeline);
     Cmd->Pipeline = CurrentPacket->KeepAlive(Pipeline);
 }
@@ -226,6 +230,8 @@ void FRHICommandList::Draw(uint32 VertexCount, uint32 InstanceCount, uint32 Firs
 {
     EnsurePacket();
     ++WorkCounters.DrawCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::Draw, CurrentPipelineName, VertexCount, InstanceCount, FirstVertex, "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDraw>(ERHICommandType::Draw);
     Cmd->VertexCount = VertexCount;
     Cmd->InstanceCount = InstanceCount;
@@ -237,6 +243,8 @@ void FRHICommandList::DrawIndexed(uint32 IndexCount, uint32 InstanceCount, uint3
 {
     EnsurePacket();
     ++WorkCounters.DrawCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::DrawIndexed, CurrentPipelineName, IndexCount, InstanceCount, FirstIndex, "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndexed>(ERHICommandType::DrawIndexed);
     Cmd->IndexCount = IndexCount;
     Cmd->InstanceCount = InstanceCount;
@@ -249,6 +257,8 @@ void FRHICommandList::DrawIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOff
 {
     EnsurePacket();
     ++WorkCounters.DrawCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::DrawIndirect, CurrentPipelineName, DrawCount, Stride, 0u, ArgBuffer ? ArgBuffer->GetDebugName() : "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndirect>(ERHICommandType::DrawIndirect);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->ArgOffset = ArgOffset;
@@ -260,6 +270,8 @@ void FRHICommandList::DrawIndexedIndirect(const FRHIBufferRef& ArgBuffer, uint64
 {
     EnsurePacket();
     ++WorkCounters.DrawCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::DrawIndexedIndirect, CurrentPipelineName, DrawCount, Stride, 0u, ArgBuffer ? ArgBuffer->GetDebugName() : "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndirect>(ERHICommandType::DrawIndexedIndirect);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->ArgOffset = ArgOffset;
@@ -271,6 +283,8 @@ void FRHICommandList::DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, u
 {
     EnsurePacket();
     ++WorkCounters.DrawCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::DrawIndexedIndirectCount, CurrentPipelineName, MaxDrawCount, Stride, 0u, ArgBuffer ? ArgBuffer->GetDebugName() : "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndexedIndirectCount>(ERHICommandType::DrawIndexedIndirectCount);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->CountBuffer = CurrentPacket->KeepAlive(CountBuffer);
@@ -284,6 +298,8 @@ void FRHICommandList::DrawMeshTasksIndirect(const FRHIBufferRef& ArgBuffer, uint
 {
     EnsurePacket();
     ++WorkCounters.DrawCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::DrawMeshTasksIndirect, CurrentPipelineName, DrawCount, Stride, 0u, ArgBuffer ? ArgBuffer->GetDebugName() : "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndirect>(ERHICommandType::DrawMeshTasksIndirect);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->ArgOffset = ArgOffset;
@@ -295,6 +311,8 @@ void FRHICommandList::Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 Gr
 {
     EnsurePacket();
     ++WorkCounters.DispatchCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::Dispatch, CurrentPipelineName, GroupCountX, GroupCountY, GroupCountZ, "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDispatch>(ERHICommandType::Dispatch);
     Cmd->GroupCountX = GroupCountX;
     Cmd->GroupCountY = GroupCountY;
@@ -305,6 +323,8 @@ void FRHICommandList::DispatchIndirect(const FRHIBufferRef& ArgBuffer, uint64 Ar
 {
     EnsurePacket();
     ++WorkCounters.DispatchCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::DispatchIndirect, CurrentPipelineName, 0u, 0u, 0u, ArgBuffer ? ArgBuffer->GetDebugName() : "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDispatchIndirect>(ERHICommandType::DispatchIndirect);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->ArgOffset = ArgOffset;
@@ -314,6 +334,8 @@ void FRHICommandList::FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uin
 {
     EnsurePacket();
     ++WorkCounters.TransferCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::FillBuffer, "", static_cast<uint32>(SizeBytes), Value, 0u, Buffer ? Buffer->GetDebugName() : "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdFillBuffer>(ERHICommandType::FillBuffer);
     Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
     Cmd->Offset = Offset;
@@ -329,6 +351,9 @@ void FRHICommandList::CopyBuffer(const FRHIBufferRef& Src, uint64 SrcOffset, con
     }
     EnsurePacket();
     ++WorkCounters.TransferCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::CopyBuffer, "", static_cast<uint32>(SizeBytes), 0u, 0u,
+            (Src ? Src->GetDebugName() : "?") + " -> " + (Dst ? Dst->GetDebugName() : "?") });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdCopyBuffer>(ERHICommandType::CopyBuffer);
     Cmd->Src = CurrentPacket->KeepAlive(Src);
     Cmd->SrcOffset = SrcOffset;
@@ -345,6 +370,8 @@ void FRHICommandList::UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data
     }
     EnsurePacket();
     ++WorkCounters.TransferCount;
+    if (bRecordSubOpTrace)
+        RecordedSubOps.push_back({ ERHISubOpKind::UpdateBuffer, "", static_cast<uint32>(SizeBytes), 0u, 0u, Buffer ? Buffer->GetDebugName() : "" });
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdUpdateBuffer>(ERHICommandType::UpdateBuffer, static_cast<size_t>(SizeBytes));
     Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
     Cmd->Offset = Offset;

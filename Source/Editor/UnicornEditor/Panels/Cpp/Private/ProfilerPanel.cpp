@@ -783,10 +783,10 @@ namespace
         TMap<FString, bool>& InOutBufExpanded,
         TMap<FString, int>& InOutBufStart,
         TMap<FString, int>& InOutBufCount,
-        TMap<FString, bool>& InOutBufValidOnly,
         TArray<FBufferInspectRequest>& OutRequestedBuffers,
         float Scale,
-        bool bPaused)
+        bool bPaused,
+        bool bTimingAndVramOnly)
     {
         ImGui::PushID(&Res);
         char SizeBuf[32]{};
@@ -799,13 +799,12 @@ namespace
             ImGui::SameLine();
             ImGui::Text("%s  |  %s  |  %s", Res.Name.c_str(), SizeBuf, LifeTag);
 
-            if (!Res.SnapshotKey.empty())
+            if (!bTimingAndVramOnly && !Res.SnapshotKey.empty())
             {
                 bool& bExp = InOutBufExpanded[Res.SnapshotKey];
                 int& StartIdx = InOutBufStart[Res.SnapshotKey];
                 int& MaxCount = InOutBufCount[Res.SnapshotKey];
                 if (MaxCount <= 0) MaxCount = 10;
-                bool& bValidOnly = InOutBufValidOnly[Res.SnapshotKey];
                 const char* CurLabel = bExp ? "查看结构化内容" : "不查看";
                 ImGui::SameLine();
                 ImGui::SetNextItemWidth(130.0f * Scale);
@@ -837,7 +836,7 @@ namespace
                     }
                     if (bFound)
                     {
-                        BufferInspector::DrawStructuredBufferView(Res.Name, Data, StartIdx, MaxCount, bValidOnly);
+                        BufferInspector::DrawStructuredBufferView(Res.Name, Data, StartIdx, MaxCount);
                     }
                     else
                     {
@@ -885,6 +884,10 @@ namespace
                 ImGui::Image(reinterpret_cast<ImTextureID>(TexId), ImVec2(ZW, ZH));
                 ImGui::EndTooltip();
             }
+        }
+        else if (bTimingAndVramOnly)
+        {
+            // No readback mode: metadata already displayed above.
         }
         else if (Res.Depth > 1)
         {
@@ -957,6 +960,14 @@ FProfilerDrawResult SProfilerPanel::Draw(
         else
         {
             ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "■ 正在冻结单帧...");
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Checkbox("不回读资源 (仅看耗时与显存)", &bTimingAndVramOnly))
+    {
+        if (bTimingAndVramOnly)
+        {
+            Result.bRequestClearSnapshots = true;
         }
     }
     ImGui::SameLine();
@@ -1182,6 +1193,10 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                 ActiveExpandedPassKeys.push_back(PassKey);
                             }
 
+                            static TMap<FString, bool> SPassSplitSubOps;
+                            const FString SplitKey = S.StageId + "|" + Sub.PassName + "#" + std::to_string(Sub.ExecutionOrderIndex);
+                            bool& bShowEach = SPassSplitSubOps[SplitKey];
+
                             ImGui::TableSetColumnIndex(1);
                             ImGui::TextColored(KindColor, "%.1f%%", Pct);
                             ImGui::SameLine();
@@ -1195,6 +1210,15 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                 ImGui::TextDisabled("数据拷贝 %u 次", Sub.TransferOps);
                             else
                                 ImGui::TextDisabled("执行序号 #%u", Sub.ExecutionOrderIndex);
+
+                            if (Sub.SubOps.size() > 1)
+                            {
+                                ImGui::SameLine();
+                                if (ImGui::SmallButton(bShowEach ? "查看总体" : "逐次查看"))
+                                {
+                                    bShowEach = !bShowEach;
+                                }
+                            }
 
                             char SubTransBuf[32]{};
                             char SubPersBuf[32]{};
@@ -1213,12 +1237,12 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                 static TMap<FString, bool> SBufExpanded;
                                 static TMap<FString, int> SBufStart;
                                 static TMap<FString, int> SBufCount;
-                                static TMap<FString, bool> SBufValidOnly;
 
                                 ImGui::TableNextRow();
                                 ImGui::TableSetColumnIndex(0);
-                                ImGui::TextDisabled("内部 Pass 名称: %s  |  执行序号: #%u",
-                                    Sub.PassName.c_str(), Sub.ExecutionOrderIndex);
+                                ImGui::TextDisabled("内部 Pass 名称: %s  |  执行序号: #%u%s",
+                                    Sub.PassName.c_str(), Sub.ExecutionOrderIndex,
+                                    bTimingAndVramOnly ? "  |  (已关闭资源回读 — 仅展示耗时、显存与资源列表)" : "");
                                 ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "输入 (%zu)", Sub.Inputs.size());
                                 if (Sub.Inputs.empty())
                                 {
@@ -1230,8 +1254,8 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                     {
                                         DrawResourceCard(InRes, LookupPreviewTex, LookupBufferData,
                                             bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
-                                            SBufExpanded, SBufStart, SBufCount, SBufValidOnly,
-                                            ActiveRequestedBuffers, Scale, bPaused);
+                                            SBufExpanded, SBufStart, SBufCount,
+                                            ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly);
                                     }
                                 }
 
@@ -1247,12 +1271,63 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                     {
                                         DrawResourceCard(OutRes, LookupPreviewTex, LookupBufferData,
                                             bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
-                                            SBufExpanded, SBufStart, SBufCount, SBufValidOnly,
-                                            ActiveRequestedBuffers, Scale, bPaused);
+                                            SBufExpanded, SBufStart, SBufCount,
+                                            ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly);
                                     }
                                 }
 
                                 ImGui::TreePop();
+                            }
+                            if (bShowEach && Sub.SubOps.size() > 1)
+                            {
+                                for (size_t oi = 0; oi < Sub.SubOps.size(); ++oi)
+                                {
+                                    const auto& Op = Sub.SubOps[oi];
+                                    ImGui::TableNextRow();
+                                    ImGui::TableSetColumnIndex(0);
+                                    ImGui::TextDisabled("      第 %zu/%zu 次", oi + 1, Sub.SubOps.size());
+                                    if (!Op.PipelineName.empty())
+                                    {
+                                        ImGui::SameLine();
+                                        ImGui::Text("· %s", Op.PipelineName.c_str());
+                                    }
+                                    ImGui::TableSetColumnIndex(1);
+                                    switch (Op.Kind)
+                                    {
+                                    case ERHISubOpKind::Dispatch:
+                                        ImGui::TextDisabled("线程组 (%u, %u, %u)", Op.Param0, Op.Param1, Op.Param2);
+                                        break;
+                                    case ERHISubOpKind::DispatchIndirect:
+                                        ImGui::TextDisabled("间接派发 (%s)", Op.ResourceHint.c_str());
+                                        break;
+                                    case ERHISubOpKind::Draw:
+                                        ImGui::TextDisabled("绘制 %u 顶点 × %u 实例", Op.Param0, Op.Param1);
+                                        break;
+                                    case ERHISubOpKind::DrawIndexed:
+                                        ImGui::TextDisabled("索引绘制 %u 索引 × %u 实例", Op.Param0, Op.Param1);
+                                        break;
+                                    case ERHISubOpKind::DrawIndirect:
+                                    case ERHISubOpKind::DrawIndexedIndirect:
+                                    case ERHISubOpKind::DrawMeshTasksIndirect:
+                                        ImGui::TextDisabled("间接绘制 %u 次 (%s)", Op.Param0, Op.ResourceHint.c_str());
+                                        break;
+                                    case ERHISubOpKind::DrawIndexedIndirectCount:
+                                        ImGui::TextDisabled("间接计数绘制 (上限 %u, %s)", Op.Param0, Op.ResourceHint.c_str());
+                                        break;
+                                    case ERHISubOpKind::CopyBuffer:
+                                        ImGui::TextDisabled("拷贝 %s (%u 字节)", Op.ResourceHint.c_str(), Op.Param0);
+                                        break;
+                                    case ERHISubOpKind::FillBuffer:
+                                        ImGui::TextDisabled("填充 %s (%u 字节, 值=%u)", Op.ResourceHint.c_str(), Op.Param0, Op.Param1);
+                                        break;
+                                    case ERHISubOpKind::UpdateBuffer:
+                                        ImGui::TextDisabled("更新 %s (%u 字节)", Op.ResourceHint.c_str(), Op.Param0);
+                                        break;
+                                    }
+                                    ImGui::TableSetColumnIndex(2); ImGui::TextDisabled("-");
+                                    ImGui::TableSetColumnIndex(3); ImGui::TextDisabled("-");
+                                    ImGui::TableSetColumnIndex(4); ImGui::TextDisabled("-");
+                                }
                             }
                             ImGui::PopID();
                         }

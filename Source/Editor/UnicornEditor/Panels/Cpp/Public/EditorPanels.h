@@ -143,6 +143,7 @@ struct FProfilerDrawResult
 {
     bool bRequestFreezeCapture = false;
     bool bRequestResume = false;
+    bool bRequestClearSnapshots = false;
 };
 
 class SProfilerPanel
@@ -163,6 +164,7 @@ public:
         std::function<bool(const FString& SnapshotKey, FBufferSnapshotData& OutData)> LookupBufferData = nullptr);
 
     bool IsPaused() const { return bPaused; }
+    bool IsTimingAndVramOnly() const { return bTimingAndVramOnly; }
     void SetPaused(bool bInPaused) { bPaused = bInPaused; }
     void CommitFrozenSnapshot(FProfilerFrozenSnapshot Snapshot);
     const TArray<FString>& GetExpandedPassKeys() const { return ActiveExpandedPassKeys; }
@@ -172,6 +174,7 @@ private:
     void DrawThreeThreadTimelineTab(const FSceneGeometryStats& SceneStats);
 
     bool bPaused = false;
+    bool bTimingAndVramOnly = false;
     bool bHasFrozenSnapshot = false;
     bool bShowHandoffArrows = true;
     bool bShowFrameBorders = true;
