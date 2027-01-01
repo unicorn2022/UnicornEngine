@@ -660,7 +660,7 @@ namespace
     {
         switch (Kind)
         {
-        case ERDGPassExecKind::Raster:           return "Raster";
+        case ERDGPassExecKind::Raster:           return "Rasterize";
         case ERDGPassExecKind::Compute:          return "Compute";
         case ERDGPassExecKind::RasterAndCompute: return "R+C";
         case ERDGPassExecKind::Transfer:         return "Transfer";
@@ -704,85 +704,75 @@ namespace
         }
     }
 
-    FString DescribePassActionChinese(const FString& PassName, ERDGPassExecKind Kind)
+    FString DescribePassActionChinese(const FString& PassName, ERDGPassExecKind /*Kind*/)
     {
-        const char* KindZh =
-            Kind == ERDGPassExecKind::Compute  ? "计算" :
-            Kind == ERDGPassExecKind::Raster   ? "光栅" :
-            Kind == ERDGPassExecKind::Transfer ? "传输" :
-            Kind == ERDGPassExecKind::Native   ? "原生" :
-            Kind == ERDGPassExecKind::RasterAndCompute ? "计算+光栅" : "空操作";
-
         auto Has = [&](const char* Sub) { return PassName.find(Sub) != FString::npos; };
-        FString Action;
-        if (Has("Shadow_ParallelCull"))          Action = "全部阴影视图并行视锥剔除";
-        else if (Has("Shadow_CSM_Clear"))        Action = "CSM 阴影图集深度清除";
-        else if (Has("Shadow_CSM_Cascade") && Has("_Cull"))   Action = "级联阴影计算剔除";
-        else if (Has("Shadow_CSM_Cascade") && Has("_Raster")) Action = "级联阴影深度光栅化";
-        else if (Has("Shadow_CSM_Cascade"))      Action = "级联阴影深度生成";
-        else if (Has("Shadow_PointLight") && Has("_Cull"))    Action = "点光源阴影面计算剔除";
-        else if (Has("Shadow_PointLight") && Has("_Raster"))  Action = "点光源阴影面深度光栅化";
-        else if (Has("Shadow_PointLight"))       Action = "点光源阴影面深度生成";
-        else if (Has("Skeletal_AssetSkinning"))  Action = "骨骼蒙皮计算变形";
-        else if (Has("Skeletal_RestUpload"))     Action = "静止姿态骨骼顶点上传";
-        else if (Has("Skeletal_GBufferDraw"))    Action = "骨骼模型 GBuffer 光栅化";
-        else if (Has("GPUDriven_Phase1_Cull"))   Action = "Phase1 簇视锥剔除";
-        else if (Has("GPUDriven_Phase1_Raster")) Action = "Phase1 主几何光栅化";
-        else if (Has("GPUDriven_Phase2_Cull"))   Action = "Phase2 遮挡重测剔除";
-        else if (Has("GPUDriven_Phase2_Disocclusion")) Action = "Phase2 补画光栅化";
-        else if (Has("BuildHiZ_Phase1"))         Action = "Phase1 构建 Hi-Z 深度金字塔";
-        else if (Has("BuildHiZ_Final"))          Action = "构建最终 Hi-Z 深度金字塔";
-        else if (Has("RebuildHiZ_PostDynamic"))  Action = "动态物体后重建 Hi-Z";
-        else if (Has("VisibilityResolve"))       Action = "可见性缓冲解析至 GBuffer";
-        else if (Has("BuildMeshArgs"))           Action = "生成间接绘制参数";
-        else if (Has("ResetCompactArgs"))        Action = "重置压缩参数";
-        else if (Has("Compact"))                 Action = "压缩可见三角形索引";
-        else if (Has("Readback"))                Action = "统计数据回读拷贝";
-        else if (Has("DeferredDecalPass"))       Action = "延迟贴花投影";
-        else if (Has("Clustered_BuildAABB"))     Action = "构建集群光照包围盒";
-        else if (Has("Clustered_LightCull"))     Action = "集群光源求交剔除";
-        else if (Has("Clustered_DeferredLighting")) Action = "集群延迟直接光照";
-        else if (Has("StandardDeferredLighting"))   Action = "标准延迟直接光照";
-        else if (Has("DDGI_RayTrace"))           Action = "DDGI 探针光线追踪";
-        else if (Has("DDGI_UpdateIrradiance"))   Action = "DDGI 更新辐照度图集";
-        else if (Has("DDGI_UpdateVisibility"))   Action = "DDGI 更新可见性图集";
-        else if (Has("DDGI_Evaluate"))           Action = "DDGI 采样评估漫反射间接光";
-        else if (Has("ReSTIRGI_InitialSample"))  Action = "ReSTIR GI 初始采样";
-        else if (Has("ReSTIRGI_TemporalReuse"))  Action = "ReSTIR GI 时域复用";
-        else if (Has("ReSTIRGI_SpatialReuse"))   Action = "ReSTIR GI 空域复用";
-        else if (Has("ReSTIRGI_Resolve"))        Action = "ReSTIR GI 解析输出";
-        else if (Has("SSGI_RayMarch"))           Action = "屏幕空间 GI 光线步进";
-        else if (Has("SVGF_Temporal"))           Action = "SVGF 时域累积与方差估计";
-        else if (Has("SVGF_"))                   Action = "SVGF 小波空间降噪";
-        else if (Has("ReLAX_Temporal"))          Action = "ReLAX 时域累积";
-        else if (Has("ReLAX_"))                  Action = "ReLAX 空间降噪";
-        else if (Has("Bilateral_"))              Action = "双边滤波降噪";
-        else if (Has("IBL_IntegrateBRDFLUT"))    Action = "预计算 BRDF LUT";
-        else if (Has("IBL_GenerateSkyMip0"))     Action = "生成天空环境贴图 Mip0";
-        else if (Has("IBL_PrefilterSkyGGX"))     Action = "预滤波 GGX 天空反射";
-        else if (Has("SpecularReflectionPass"))  Action = "镜面反射追踪/计算";
-        else if (Has("SpecReflTemporalPass"))    Action = "镜面反射时域稳帧";
-        else if (Has("LightingCompositePass"))   Action = "光照合成 (直接+间接+反射)";
-        else if (Has("SkyAndCloudPass"))         Action = "天空大气与体积云渲染";
-        else if (Has("TranslucencyPass"))        Action = "半透明前向排序绘制";
-        else if (Has("Particle_Simulate"))       Action = "粒子模拟更新";
-        else if (Has("Particle_RenderBillboards")) Action = "粒子公告板绘制";
-        else if (Has("Billboard_Render"))        Action = "独立公告板绘制";
-        else if (Has("TAA_Resolve"))             Action = "TAA 时域抗锯齿解析";
-        else if (Has("TAA_RCAS"))                Action = "TAA 锐化 (RCAS)";
-        else if (Has("NVIDIA_DLSS_SR_Evaluate")) Action = "DLSS-SR 超分重建";
-        else if (Has("NVIDIA_DLRR_UnifiedEvaluate")) Action = "DLRR 统一重建降噪";
-        else if (Has("DLRR_GuidePack"))          Action = "DLRR 引导缓冲打包";
-        else if (Has("Bloom_Extract"))           Action = "泛光高光提取";
-        else if (Has("Bloom_"))                  Action = "泛光多级降/升采样";
-        else if (Has("ToneMappingPass"))         Action = "色调映射与输出";
-        else if (Has("PinInspectPass"))          Action = "引脚探针可视化";
-        else if (Has("EditorImGuiComposite"))    Action = "编辑器 ImGui 界面合成";
-        else if (Has("EditorImGuiCapture"))      Action = "编辑器界面截图捕获";
-        else if (Has("GPUScene_DynamicSync"))    Action = "GPUScene 动态变换同步";
-        else                                     Action = PassName;
-
-        return FString(KindZh) + " · " + Action;
+        if (Has("Shadow_ParallelCull"))          return "全部阴影视图并行视锥剔除";
+        if (Has("Shadow_CSM_Clear"))             return "CSM 阴影图集深度清除";
+        if (Has("Shadow_CSM_Cascade") && Has("_Cull"))   return "级联阴影计算剔除";
+        if (Has("Shadow_CSM_Cascade") && Has("_Raster")) return "级联阴影深度光栅化";
+        if (Has("Shadow_CSM_Cascade"))           return "级联阴影深度生成";
+        if (Has("Shadow_PointLight") && Has("_Cull"))    return "点光源阴影面计算剔除";
+        if (Has("Shadow_PointLight") && Has("_Raster"))  return "点光源阴影面深度光栅化";
+        if (Has("Shadow_PointLight"))            return "点光源阴影面深度生成";
+        if (Has("Skeletal_AssetSkinning"))       return "骨骼蒙皮计算变形";
+        if (Has("Skeletal_RestUpload"))          return "静止姿态骨骼顶点上传";
+        if (Has("Skeletal_GBufferDraw"))         return "骨骼模型 GBuffer 光栅化";
+        if (Has("GPUDriven_Phase1_Cull"))        return "Phase1 簇视锥剔除";
+        if (Has("GPUDriven_Phase1_Raster"))      return "Phase1 主几何光栅化";
+        if (Has("GPUDriven_Phase2_Cull"))        return "Phase2 遮挡重测剔除";
+        if (Has("GPUDriven_Phase2_Disocclusion")) return "Phase2 补画光栅化";
+        if (Has("BuildHiZ_Phase1"))              return "Phase1 构建 Hi-Z 深度金字塔";
+        if (Has("BuildHiZ_Final"))               return "构建最终 Hi-Z 深度金字塔";
+        if (Has("RebuildHiZ_PostDynamic"))       return "动态物体后重建 Hi-Z";
+        if (Has("VisibilityResolve"))            return "可见性缓冲解析至 GBuffer";
+        if (Has("BuildMeshArgs"))                return "生成间接绘制参数";
+        if (Has("ResetCompactArgs"))             return "重置压缩参数";
+        if (Has("Compact"))                      return "压缩可见三角形索引";
+        if (Has("Readback"))                     return "统计数据回读拷贝";
+        if (Has("DeferredDecalPass"))            return "延迟贴花投影";
+        if (Has("Clustered_BuildAABB"))          return "构建集群光照包围盒";
+        if (Has("Clustered_LightCull"))          return "集群光源求交剔除";
+        if (Has("Clustered_DeferredLighting"))   return "集群延迟直接光照";
+        if (Has("StandardDeferredLighting"))     return "标准延迟直接光照";
+        if (Has("DDGI_RayTrace"))                return "DDGI 探针光线追踪";
+        if (Has("DDGI_UpdateIrradiance"))        return "DDGI 更新辐照度图集";
+        if (Has("DDGI_UpdateVisibility"))        return "DDGI 更新可见性图集";
+        if (Has("DDGI_Evaluate"))                return "DDGI 采样评估漫反射间接光";
+        if (Has("ReSTIRGI_InitialSample"))       return "ReSTIR GI 初始采样";
+        if (Has("ReSTIRGI_TemporalReuse"))       return "ReSTIR GI 时域复用";
+        if (Has("ReSTIRGI_SpatialReuse"))        return "ReSTIR GI 空域复用";
+        if (Has("ReSTIRGI_Resolve"))             return "ReSTIR GI 解析输出";
+        if (Has("SSGI_RayMarch"))                return "屏幕空间 GI 光线步进";
+        if (Has("SVGF_Temporal"))                return "SVGF 时域累积与方差估计";
+        if (Has("SVGF_"))                        return "SVGF 小波空间降噪";
+        if (Has("ReLAX_Temporal"))               return "ReLAX 时域累积";
+        if (Has("ReLAX_"))                       return "ReLAX 空间降噪";
+        if (Has("Bilateral_"))                   return "双边滤波降噪";
+        if (Has("IBL_IntegrateBRDFLUT"))         return "预计算 BRDF LUT";
+        if (Has("IBL_GenerateSkyMip0"))          return "生成天空环境贴图 Mip0";
+        if (Has("IBL_PrefilterSkyGGX"))          return "预滤波 GGX 天空反射";
+        if (Has("SpecularReflectionPass"))       return "镜面反射追踪/计算";
+        if (Has("SpecReflTemporalPass"))         return "镜面反射时域稳帧";
+        if (Has("LightingCompositePass"))        return "光照合成 (直接+间接+反射)";
+        if (Has("SkyAndCloudPass"))              return "天空大气与体积云渲染";
+        if (Has("TranslucencyPass"))             return "半透明前向排序绘制";
+        if (Has("Particle_Simulate"))            return "粒子模拟更新";
+        if (Has("Particle_RenderBillboards"))    return "粒子公告板绘制";
+        if (Has("Billboard_Render"))             return "独立公告板绘制";
+        if (Has("TAA_Resolve"))                  return "TAA 时域抗锯齿解析";
+        if (Has("TAA_RCAS"))                     return "TAA 锐化 (RCAS)";
+        if (Has("NVIDIA_DLSS_SR_Evaluate"))      return "DLSS-SR 超分重建";
+        if (Has("NVIDIA_DLRR_UnifiedEvaluate"))  return "DLRR 统一重建降噪";
+        if (Has("DLRR_GuidePack"))               return "DLRR 引导缓冲打包";
+        if (Has("Bloom_Extract"))                return "泛光高光提取";
+        if (Has("Bloom_"))                       return "泛光多级降/升采样";
+        if (Has("ToneMappingPass"))              return "色调映射与输出";
+        if (Has("PinInspectPass"))               return "引脚探针可视化";
+        if (Has("EditorImGuiComposite"))         return "编辑器 ImGui 界面合成";
+        if (Has("EditorImGuiCapture"))           return "编辑器界面截图捕获";
+        if (Has("GPUScene_DynamicSync"))         return "GPUScene 动态变换同步";
+        return PassName;
     }
 
     void DrawResourceCard(
@@ -1172,13 +1162,19 @@ FProfilerDrawResult SProfilerPanel::Draw(
                             ImGui::TableNextRow();
                             ImGui::TableSetColumnIndex(0);
                             ImGui::PushID(static_cast<int>(Sub.ExecutionOrderIndex));
-                            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(242, 246, 252, 255)));
                             const bool bPassOpen = ImGui::TreeNodeEx(
                                 "##PassNode",
                                 ImGuiTreeNodeFlags_SpanFullWidth,
-                                "[%s] %s",
-                                GetExecKindLabel(Sub.ExecKind),
-                                PassDescZh.c_str());
+                                "%s", "");
+                            ImGui::SameLine(0.0f, 4.0f);
+                            const float KindStartX = ImGui::GetCursorPosX();
+                            const float KindColW = ImGui::CalcTextSize("Rasterize").x + 8.0f;
+                            const ImVec4 KindColor = ImGui::ColorConvertU32ToFloat4(GetExecKindColor(Sub.ExecKind));
+                            ImGui::TextColored(KindColor, "%s", GetExecKindLabel(Sub.ExecKind));
+                            ImGui::SameLine();
+                            ImGui::SetCursorPosX(KindStartX + KindColW);
+                            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(242, 246, 252, 255)));
+                            ImGui::Text("· %s", PassDescZh.c_str());
                             ImGui::PopStyleColor();
 
                             if (bPassOpen)
@@ -1187,19 +1183,18 @@ FProfilerDrawResult SProfilerPanel::Draw(
                             }
 
                             ImGui::TableSetColumnIndex(1);
-                            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(GetExecKindColor(Sub.ExecKind)),
-                                "%.1f%%", Pct);
+                            ImGui::TextColored(KindColor, "%.1f%%", Pct);
                             ImGui::SameLine();
                             if (Sub.DrawCalls > 0 && Sub.Dispatches > 0)
-                                ImGui::TextDisabled("Draw:%u Disp:%u", Sub.DrawCalls, Sub.Dispatches);
+                                ImGui::TextDisabled("绘制调用 %u 次 / 计算派发 %u 次", Sub.DrawCalls, Sub.Dispatches);
                             else if (Sub.DrawCalls > 0)
-                                ImGui::TextDisabled("Draw:%u", Sub.DrawCalls);
+                                ImGui::TextDisabled("绘制调用 %u 次", Sub.DrawCalls);
                             else if (Sub.Dispatches > 0)
-                                ImGui::TextDisabled("Disp:%u", Sub.Dispatches);
+                                ImGui::TextDisabled("计算派发 %u 次", Sub.Dispatches);
                             else if (Sub.TransferOps > 0)
-                                ImGui::TextDisabled("Xfer:%u", Sub.TransferOps);
+                                ImGui::TextDisabled("数据拷贝 %u 次", Sub.TransferOps);
                             else
-                                ImGui::TextDisabled("#%u", Sub.ExecutionOrderIndex);
+                                ImGui::TextDisabled("执行序号 #%u", Sub.ExecutionOrderIndex);
 
                             char SubTransBuf[32]{};
                             char SubPersBuf[32]{};
