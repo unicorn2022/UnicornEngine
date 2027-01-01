@@ -53,8 +53,11 @@ void MainAS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uin
     ByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
 
     uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(PC.VisibleCountElemIdx * sizeof(FUIntElemGPU)).Value;
-    uint Base = Gid.x * 32u;
-    uint Count = (TotalVisible > Base) ? min(TotalVisible - Base, 32u) : 0u;
+    uint TotalGroups  = (TotalVisible + 31u) / 32u;
+    uint StrideY      = (TotalGroups > 65535u) ? 64u : 1u;
+    uint LinearGroup  = Gid.x * StrideY + Gid.y;
+    uint Base         = LinearGroup * 32u;
+    uint Count        = (TotalVisible > Base) ? min(TotalVisible - Base, 32u) : 0u;
 
     if (GTid.x < Count)
     {

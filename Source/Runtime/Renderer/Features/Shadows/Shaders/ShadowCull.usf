@@ -136,19 +136,47 @@ void ShadowBuildTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer TaskArgs = BindlessRWBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
 
     uint TotalVisible = CntBuf.Load<FUIntElemGPU>(ContextIdx * sizeof(FUIntElemGPU)).Value;
+    uint TotalGroups  = (TotalVisible + 31u) / 32u;
     FShadowTaskArgsSlotGPU Cmd;
-    Cmd.GroupCountX = (TotalVisible + 31u) / 32u;
-    Cmd.GroupCountY = 1u;
+    if (TotalGroups == 0u)
+    {
+        Cmd.GroupCountX = 0u;
+        Cmd.GroupCountY = 1u;
+    }
+    else if (TotalGroups <= 65535u)
+    {
+        Cmd.GroupCountX = TotalGroups;
+        Cmd.GroupCountY = 1u;
+    }
+    else
+    {
+        Cmd.GroupCountX = (TotalGroups + 63u) / 64u;
+        Cmd.GroupCountY = 64u;
+    }
     Cmd.GroupCountZ = 1u;
     Cmd.Pad0        = 0u;
     TaskArgs.Store<FShadowTaskArgsSlotGPU>(ContextIdx * sizeof(FShadowTaskArgsSlotGPU), Cmd);
 
     RWByteAddressBuffer MaskedCntBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.MaskedCountIdx)];
     RWByteAddressBuffer MaskedTaskArgs = BindlessRWBuffers[NonUniformResourceIndex(PC.MaskedMeshTaskArgsIdx)];
-    uint TotalMasked = MaskedCntBuf.Load<FUIntElemGPU>(ContextIdx * sizeof(FUIntElemGPU)).Value;
+    uint TotalMasked  = MaskedCntBuf.Load<FUIntElemGPU>(ContextIdx * sizeof(FUIntElemGPU)).Value;
+    uint MaskedGroups = (TotalMasked + 31u) / 32u;
     FShadowTaskArgsSlotGPU MCmd;
-    MCmd.GroupCountX = (TotalMasked + 31u) / 32u;
-    MCmd.GroupCountY = 1u;
+    if (MaskedGroups == 0u)
+    {
+        MCmd.GroupCountX = 0u;
+        MCmd.GroupCountY = 1u;
+    }
+    else if (MaskedGroups <= 65535u)
+    {
+        MCmd.GroupCountX = MaskedGroups;
+        MCmd.GroupCountY = 1u;
+    }
+    else
+    {
+        MCmd.GroupCountX = (MaskedGroups + 63u) / 64u;
+        MCmd.GroupCountY = 64u;
+    }
     MCmd.GroupCountZ = 1u;
     MCmd.Pad0        = 0u;
     MaskedTaskArgs.Store<FShadowTaskArgsSlotGPU>(ContextIdx * sizeof(FShadowTaskArgsSlotGPU), MCmd);
