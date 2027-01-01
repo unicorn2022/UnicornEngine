@@ -105,47 +105,53 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     OutND[DTid.xy] = float4(LinearDepth, N.x, N.y, N.z);
 
     // Compute geometry-gated 3x3 spatial mean and variance on demodulated single-frame signal
+    // Skip expensive 3x3 neighborhood scan when static progressive accumulation has converged (N >= 8)
     float3 CenterRawDemod = bDemodulate ? max(RawHDR - CurrEm, 0.0) / CurrAlb : RawHDR;
-    float LumSum = 0.0;
-    float LumM2  = 0.0;
-    float TapCount = 0.0;
     int2 MaxPx = int2(int(U.ViewportW) - 1, int(U.ViewportH) - 1);
-
-    for (int dy = -1; dy <= 1; ++dy)
+    float SpatialLumMean = 0.0;
+    float SpatialLumVar  = 0.0;
+    if (U.AccumFrameCount < 8u)
     {
-        for (int dx = -1; dx <= 1; ++dx)
+        float LumSum = 0.0;
+        float LumM2  = 0.0;
+        float TapCount = 0.0;
+
+        for (int dy = -1; dy <= 1; ++dy)
         {
-            int2 C = clamp(Px + int2(dx, dy), int2(0, 0), MaxPx);
-            bool bAccept = (dx == 0 && dy == 0);
-            if (!bAccept)
+            for (int dx = -1; dx <= 1; ++dx)
             {
-                float4 SND = GuideNDTex.Load(int3(C, 0));
-                if (SND.x > 1e-4)
+                int2 C = clamp(Px + int2(dx, dy), int2(0, 0), MaxPx);
+                bool bAccept = (dx == 0 && dy == 0);
+                if (!bAccept)
                 {
-                    float RelD = abs(SND.x - LinearDepth) / max(LinearDepth, 10.0);
-                    float3 SN = (length(SND.yzw) > 1e-4) ? normalize(SND.yzw) : float3(0.0, 0.0, 1.0);
-                    bAccept = (RelD < 0.05 && dot(SN, N) > 0.85);
+                    float4 SND = GuideNDTex.Load(int3(C, 0));
+                    if (SND.x > 1e-4)
+                    {
+                        float RelD = abs(SND.x - LinearDepth) / max(LinearDepth, 10.0);
+                        float3 SN = (length(SND.yzw) > 1e-4) ? normalize(SND.yzw) : float3(0.0, 0.0, 1.0);
+                        bAccept = (RelD < 0.05 && dot(SN, N) > 0.85);
+                    }
                 }
-            }
-            if (bAccept)
-            {
-                float3 SRaw = max(RawHDRTex.Load(int3(C, 0)).rgb, 0.0);
-                float3 SDemod = SRaw;
-                if (bDemodulate)
+                if (bAccept)
                 {
-                    float3 SAlb = max(GuideAlbTex.Load(int3(C, 0)).rgb, 0.05);
-                    float3 SEm  = max(GuideEmTex.Load(int3(C, 0)).rgb, 0.0);
-                    SDemod = max(SRaw - SEm, 0.0) / SAlb;
+                    float3 SRaw = max(RawHDRTex.Load(int3(C, 0)).rgb, 0.0);
+                    float3 SDemod = SRaw;
+                    if (bDemodulate)
+                    {
+                        float3 SAlb = max(GuideAlbTex.Load(int3(C, 0)).rgb, 0.05);
+                        float3 SEm  = max(GuideEmTex.Load(int3(C, 0)).rgb, 0.0);
+                        SDemod = max(SRaw - SEm, 0.0) / SAlb;
+                    }
+                    float SLum = RTSVGF_Luminance(SDemod);
+                    LumSum += SLum;
+                    LumM2  += SLum * SLum;
+                    TapCount += 1.0;
                 }
-                float SLum = RTSVGF_Luminance(SDemod);
-                LumSum += SLum;
-                LumM2  += SLum * SLum;
-                TapCount += 1.0;
             }
         }
+        SpatialLumMean = LumSum / max(TapCount, 1.0);
+        SpatialLumVar  = max(LumM2 / max(TapCount, 1.0) - SpatialLumMean * SpatialLumMean, 0.0);
     }
-    float SpatialLumMean = LumSum / max(TapCount, 1.0);
-    float SpatialLumVar  = max(LumM2 / max(TapCount, 1.0) - SpatialLumMean * SpatialLumMean, 0.0);
 
     // ------------------------------------------------------------------------
     // Mode A: Static unbiased progressive accumulation (AccumFrameCount >= 2)
