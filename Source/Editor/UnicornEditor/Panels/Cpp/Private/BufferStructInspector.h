@@ -37,6 +37,8 @@ namespace BufferInspector
             return sizeof(FInstanceMaterialOverrideGPU);
         if (Name.find("Clustered_AABBs") != FString::npos)
             return sizeof(FClusterAABBGPU);
+        if (Name.find("CameraMatrices") != FString::npos)
+            return sizeof(FVisCullCameraGPU);
         if (Name.find("Clustered_LightGrid") != FString::npos)
             return sizeof(FClusterGridEntryGPU);
         if (Name.find("ShadowCull_Views") != FString::npos)
@@ -112,6 +114,7 @@ namespace BufferInspector
         const bool bUInt     = (Stride == sizeof(uint32));
         const bool bInst     = (BufferName.find("InstanceBuffer") != FString::npos);
         const bool bCluster  = (BufferName.find("Clustered_AABBs") != FString::npos);
+        const bool bCamCull  = (BufferName.find("CameraMatrices") != FString::npos && Data.Bytes.size() >= 496);
 
         const char* TableId = "##BufStructTbl";
         if (bDrawArgs && ImGui::BeginTable(TableId, 6, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit))
@@ -190,6 +193,30 @@ namespace BufferInspector
                 ImGui::TableSetColumnIndex(3); ImGui::Text("%u / %u", Inst.MeshletOffset, Inst.MeshletCount);
                 ImGui::TableSetColumnIndex(4); ImGui::Text("%u / %u", Inst.BaseVertex, Inst.MaterialBase);
             }
+            ImGui::EndTable();
+        }
+        else if (bCamCull && ImGui::BeginTable(TableId, 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit))
+        {
+            ImGui::TableSetupColumn("#");
+            ImGui::TableSetupColumn("字段");
+            ImGui::TableSetupColumn("值");
+            ImGui::TableHeadersRow();
+            FVisCullCameraGPU Cam{};
+            std::memcpy(&Cam, Data.Bytes.data(), std::min(sizeof(Cam), Data.Bytes.size()));
+            auto Row = [](const char* F, const char* V)
+            {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0); ImGui::TextUnformatted("0");
+                ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(F);
+                ImGui::TableSetColumnIndex(2); ImGui::TextUnformatted(V);
+            };
+            char B[128]{};
+            std::snprintf(B, sizeof(B), "%.2f, %.2f, %.2f", Cam.CameraPos.x, Cam.CameraPos.y, Cam.CameraPos.z);
+            Row("CameraPos", B);
+            std::snprintf(B, sizeof(B), "P00=%.3f  P11=%.3f  NearZ=%.2f", Cam.CurrProjP00, Cam.CurrProjP11, Cam.CurrNearZ);
+            Row("CurrProj / NearZ", B);
+            std::snprintf(B, sizeof(B), "P00=%.3f  P11=%.3f  NearZ=%.2f", Cam.PrevProjP00, Cam.PrevProjP11, Cam.PrevNearZ);
+            Row("PrevProj / NearZ", B);
             ImGui::EndTable();
         }
         else if (bCluster && ImGui::BeginTable(TableId, 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingFixedFit))

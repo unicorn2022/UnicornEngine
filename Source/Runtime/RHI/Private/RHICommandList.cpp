@@ -371,7 +371,13 @@ void FRHICommandList::UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data
     EnsurePacket();
     ++WorkCounters.TransferCount;
     if (bRecordSubOpTrace)
-        RecordedSubOps.push_back({ ERHISubOpKind::UpdateBuffer, "", static_cast<uint32>(SizeBytes), 0u, 0u, Buffer ? Buffer->GetDebugName() : "" });
+    {
+        FRHISubOpRecord Rec{ ERHISubOpKind::UpdateBuffer, "", static_cast<uint32>(SizeBytes), 0u, 0u, Buffer ? Buffer->GetDebugName() : "", {} };
+        const size_t Cap = static_cast<size_t>(std::min<uint64>(SizeBytes, 4096ull));
+        Rec.InlineData.resize(Cap);
+        std::memcpy(Rec.InlineData.data(), Data, Cap);
+        RecordedSubOps.push_back(std::move(Rec));
+    }
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdUpdateBuffer>(ERHICommandType::UpdateBuffer, static_cast<size_t>(SizeBytes));
     Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
     Cmd->Offset = Offset;

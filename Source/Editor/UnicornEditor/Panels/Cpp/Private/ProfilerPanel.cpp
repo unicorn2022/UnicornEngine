@@ -839,6 +839,10 @@ namespace
             Ref.bIsTexture = false;
             Ref.bIsTransient = false;
             Ref.SizeBytes = Op.Param0;
+            if (!Op.InlineData.empty())
+            {
+                Ref.SnapshotKey = "Inline_" + std::to_string(ParentSub.ExecutionOrderIndex) + "_" + Ref.Name;
+            }
             OutOutputs.push_back(std::move(Ref));
             return;
         }
@@ -900,9 +904,11 @@ namespace
         TArray<FBufferInspectRequest>& OutRequestedBuffers,
         float Scale,
         bool bPaused,
-        bool bTimingAndVramOnly)
+        bool bTimingAndVramOnly,
+        const FBufferSnapshotData* InlineOverrideData = nullptr)
     {
-        ImGui::PushID(&Res);
+        const FString StableId = !Res.SnapshotKey.empty() ? Res.SnapshotKey : Res.Name;
+        ImGui::PushID(StableId.c_str());
         char SizeBuf[32]{};
         FormatBytesCompact(Res.SizeBytes, SizeBuf, sizeof(SizeBuf));
         const char* LifeTag = Res.bIsAliased ? "别名瞬态" : (Res.bIsTransient ? "瞬态" : "持久化");
@@ -935,7 +941,12 @@ namespace
                     OutRequestedBuffers.push_back({ Res.SnapshotKey, static_cast<uint64>(std::max(0, StartIdx)) * Stride });
                     FBufferSnapshotData Data;
                     bool bFound = false;
-                    if (bPaused && FrozenBuffers)
+                    if (InlineOverrideData && !InlineOverrideData->Bytes.empty())
+                    {
+                        Data = *InlineOverrideData;
+                        bFound = true;
+                    }
+                    else if (bPaused && FrozenBuffers)
                     {
                         auto It = FrozenBuffers->find(Res.SnapshotKey);
                         if (It != FrozenBuffers->end())
@@ -1056,7 +1067,7 @@ FProfilerDrawResult SProfilerPanel::Draw(
     }
 
     // Unified Pause/Freeze & Fullscreen Toolbar across both tabs
-    if (ImGui::Button(bMaximized ? "[❐] 还原窗口" : "[□] 全屏"))
+    if (ImGui::Button(bMaximized ? "还原窗口" : "全屏"))
     {
         if (!bMaximized)
         {
@@ -1504,6 +1515,7 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                         else
                                             ImGui::TextDisabled("父 Pass: %s  |  操作: %s", Sub.PassName.c_str(), OpDescZh.c_str());
                                         ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "输入 (%zu)", OpInputs.size());
+                                        ImGui::PushID("In");
                                         if (OpInputs.empty())
                                         {
                                             ImGui::TextDisabled("  (无)");
@@ -1518,10 +1530,21 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                                     ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly);
                                             }
                                         }
+                                        ImGui::PopID();
                                         ImGui::Unindent(28.0f);
 
                                         ImGui::TableSetColumnIndex(1);
                                         ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "立即输出 (%zu)", OpOutputs.size());
+                                        ImGui::PushID("Out");
+                                        FBufferSnapshotData InlineData;
+                                        const FBufferSnapshotData* InlinePtr = nullptr;
+                                        if (Op.Kind == ERHISubOpKind::UpdateBuffer && !Op.InlineData.empty())
+                                        {
+                                            InlineData.TotalBufferBytes = Op.Param0;
+                                            InlineData.ByteOffset = 0;
+                                            InlineData.Bytes = Op.InlineData;
+                                            InlinePtr = &InlineData;
+                                        }
                                         if (OpOutputs.empty())
                                         {
                                             ImGui::TextDisabled("  (无)");
@@ -1533,9 +1556,10 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                                 DrawResourceCard(OutRes, LookupPreviewTex, LookupBufferData,
                                                     bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
                                                     SSubBufExpanded, SSubBufStart, SSubBufCount,
-                                                    ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly);
+                                                    ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly, InlinePtr);
                                             }
                                         }
+                                        ImGui::PopID();
                                         ImGui::TreePop();
                                     }
                                     ImGui::PopID();

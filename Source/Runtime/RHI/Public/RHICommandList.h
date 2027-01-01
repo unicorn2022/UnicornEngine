@@ -586,6 +586,7 @@ struct FRHISubOpRecord
     uint32 Param1 = 0;
     uint32 Param2 = 0;
     FString ResourceHint;
+    TArray<uint8> InlineData;
 };
 
 // Backend-agnostic command list recorded on Render Thread and executed on RHI Thread
