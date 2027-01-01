@@ -148,20 +148,20 @@ struct FMeshPrimOutput
     uint PrimID : SV_PrimitiveID;
 };
 
-groupshared float4 gsClipPos[64];
-groupshared float2 gsVertUV[64];
+groupshared float4 gsClipPos[256];
+groupshared float2 gsVertUV[256];
 groupshared uint   gsSurvivingTriCount;
-groupshared uint   gsPackedSurvivingTris[124];
+groupshared uint   gsPackedSurvivingTris[128];
 
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void MainMS(
     uint3 GTid : SV_GroupThreadID,
     uint3 Gid  : SV_GroupID,
     in payload FMeshPayload Payload,
-    out vertices FMeshVSOutput OutVerts[64],
-    out indices uint3 OutTris[124],
-    out primitives FMeshPrimOutput OutPrims[124])
+    out vertices FMeshVSOutput OutVerts[256],
+    out indices uint3 OutTris[128],
+    out primitives FMeshPrimOutput OutPrims[128])
 {
     uint MeshletInstID = Payload.MeshletInstIDs[Gid.x];
 
@@ -176,8 +176,8 @@ void MainMS(
     FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
     FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
 
-    uint VertCount = min(ML.VertexCount & 0xFFFFu, 64u);
-    uint TriCount  = min(ML.TriangleCount, 124u);
+    uint VertCount = min(ML.VertexCount & 0xFFFFu, 256u);
+    uint TriCount  = min(ML.TriangleCount, 128u);
 
     float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
     float4x4 MVP = mul(PC.ViewProj, WorldMat);
@@ -186,12 +186,12 @@ void MainMS(
     {
         gsSurvivingTriCount = 0u;
     }
-    if (GTid.x < VertCount)
+    for (uint v = GTid.x; v < VertCount; v += 128u)
     {
-        uint LocalVertIdx = UVertBuf.Load<FUIntElemGPU>((ML.FirstUniqueVertex + GTid.x) * sizeof(FUIntElemGPU)).Value;
+        uint LocalVertIdx = UVertBuf.Load<FUIntElemGPU>((ML.FirstUniqueVertex + v) * sizeof(FUIntElemGPU)).Value;
         FStaticMeshVertexGPU V = VtxBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + LocalVertIdx) * sizeof(FStaticMeshVertexGPU));
-        gsClipPos[GTid.x] = mul(MVP, float4(V.Position, 1.0));
-        gsVertUV[GTid.x]  = V.UV;
+        gsClipPos[v] = mul(MVP, float4(V.Position, 1.0));
+        gsVertUV[v]  = V.UV;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -201,7 +201,7 @@ void MainMS(
         max(float(PC.PackViewportWH >> 16u), 1.0));
 
     uint FirstTri = ML.FirstDrawIndex / 3u;
-    for (uint t = GTid.x; t < TriCount; t += 64u)
+    for (uint t = GTid.x; t < TriCount; t += 128u)
     {
         uint Packed = LTriBuf.Load<FUIntElemGPU>((FirstTri + t) * sizeof(FUIntElemGPU)).Value;
         uint I0 = Packed & 0xFFu;
@@ -275,22 +275,22 @@ void MainMS(
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint FinalTriCount  = min(gsSurvivingTriCount, 124u);
+    uint FinalTriCount  = min(gsSurvivingTriCount, 128u);
     uint FinalVertCount = (FinalTriCount > 0u) ? VertCount : 0u;
     SetMeshOutputCounts(FinalVertCount, FinalTriCount);
 
-    if (GTid.x < FinalVertCount)
+    for (uint v = GTid.x; v < FinalVertCount; v += 128u)
     {
         FMeshVSOutput Out;
-        Out.Position      = gsClipPos[GTid.x];
+        Out.Position      = gsClipPos[v];
         Out.MeshletInstID = MeshletInstID;
-        Out.UV            = gsVertUV[GTid.x];
+        Out.UV            = gsVertUV[v];
         Out.MaterialIndex = ML.MaterialIndex;
         Out.InstanceID    = Pair.InstanceID;
-        OutVerts[GTid.x]  = Out;
+        OutVerts[v]       = Out;
     }
 
-    for (uint s = GTid.x; s < FinalTriCount; s += 64u)
+    for (uint s = GTid.x; s < FinalTriCount; s += 128u)
     {
         uint P = gsPackedSurvivingTris[s];
         OutTris[s] = uint3(P & 0xFFu, (P >> 8u) & 0xFFu, (P >> 16u) & 0xFFu);

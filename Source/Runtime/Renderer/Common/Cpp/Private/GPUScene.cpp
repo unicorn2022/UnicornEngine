@@ -223,7 +223,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 {
                     MeshletLocalTris.resize(TargetFirstTri, 0u);
                 }
-                uint32 LocalVertMap[64]{};
+                uint32 LocalVertMap[256]{};
                 uint32 LocalVertCount = 0;
 
                 const bool bIsTriMasked = (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].bAlphaMasked);
@@ -263,7 +263,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                             {
                                 if (LocalVertMap[u] == VIdx) return u;
                             }
-                            if (LocalVertCount < 64u)
+                            if (LocalVertCount < 256u)
                             {
                                 const uint32 Slot = LocalVertCount++;
                                 LocalVertMap[Slot] = VIdx;

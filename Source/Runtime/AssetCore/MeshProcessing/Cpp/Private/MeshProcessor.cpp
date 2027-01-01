@@ -525,35 +525,202 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
     {
         if (Progress && Progress->IsCancelled()) return;
 
-        // Sort current level clusters by (MaterialIndex, MortonCode) for spatial locality
-        const bool bForceFinalMerge = (CurrentLevelIndices.size() <= 4u);
-        std::sort(CurrentLevelIndices.begin(), CurrentLevelIndices.end(),
-            [&](uint32 A, uint32 B)
-            {
-                if (!bForceFinalMerge && DAG.Clusters[A].MaterialIndex != DAG.Clusters[B].MaterialIndex)
-                {
-                    return DAG.Clusters[A].MaterialIndex < DAG.Clusters[B].MaterialIndex;
-                }
-                return ComputeMortonCode3D(DAG.Clusters[A].BoundsCenter, MeshBounds) <
-                       ComputeMortonCode3D(DAG.Clusters[B].BoundsCenter, MeshBounds);
-            });
-
-        // Partition into spatial groups of 2..4 clusters
+        // UE5 Nanite-style shared-edge graph partitioning (8..16 clusters/group minimizing external boundary perimeter)
+        const bool bForceFinalMerge = (CurrentLevelIndices.size() <= 8u);
         TArray<TArray<uint32>> Groups;
-        for (size_t i = 0; i < CurrentLevelIndices.size();)
+        if (bForceFinalMerge)
         {
-            const uint32 MatIdx = DAG.Clusters[CurrentLevelIndices[i]].MaterialIndex;
-            TArray<uint32> G;
-            G.push_back(CurrentLevelIndices[i++]);
-            while (i < CurrentLevelIndices.size() && G.size() < 4u)
+            Groups.push_back(CurrentLevelIndices);
+        }
+        else
+        {
+            const uint32 NumCur = static_cast<uint32>(CurrentLevelIndices.size());
+            struct FClusterEdgeEntry
             {
-                if (!bForceFinalMerge && DAG.Clusters[CurrentLevelIndices[i]].MaterialIndex != MatIdx)
+                uint64 EdgeKey;
+                uint32 LocalCluster;
+            };
+            TArray<FClusterEdgeEntry> EdgeEntries;
+            EdgeEntries.reserve(static_cast<size_t>(NumCur) * MaxMeshletTriangles * 3u);
+            for (uint32 lc = 0; lc < NumCur; ++lc)
+            {
+                const FMeshlet& ML = DAG.Clusters[CurrentLevelIndices[lc]];
+                const size_t Start = ML.FirstDrawIndex;
+                const size_t End = std::min(Start + static_cast<size_t>(ML.TriangleCount) * 3u, DAG.ClusterDrawIndices.size());
+                for (size_t i = Start; i + 2 < End; i += 3)
                 {
-                    break;
+                    const uint32 v0 = DAG.ClusterDrawIndices[i + 0];
+                    const uint32 v1 = DAG.ClusterDrawIndices[i + 1];
+                    const uint32 v2 = DAG.ClusterDrawIndices[i + 2];
+                    auto PushEdge = [&](uint32 A, uint32 B)
+                    {
+                        const uint32 Lo = std::min(A, B);
+                        const uint32 Hi = std::max(A, B);
+                        EdgeEntries.push_back({ (static_cast<uint64>(Lo) << 32u) | static_cast<uint64>(Hi), lc });
+                    };
+                    PushEdge(v0, v1);
+                    PushEdge(v1, v2);
+                    PushEdge(v2, v0);
                 }
-                G.push_back(CurrentLevelIndices[i++]);
             }
-            Groups.push_back(std::move(G));
+            std::sort(EdgeEntries.begin(), EdgeEntries.end(),
+                [](const FClusterEdgeEntry& A, const FClusterEdgeEntry& B)
+                {
+                    return (A.EdgeKey != B.EdgeKey) ? (A.EdgeKey < B.EdgeKey) : (A.LocalCluster < B.LocalCluster);
+                });
+
+            // Build symmetric shared-edge adjacency (same material only)
+            TArray<TArray<std::pair<uint32, uint32>>> Adj(NumCur);
+            TArray<uint32> TotalDegree(NumCur, 0u);
+            auto AddEdgeWeight = [&](uint32 A, uint32 B)
+            {
+                if (A == B) return;
+                if (DAG.Clusters[CurrentLevelIndices[A]].MaterialIndex !=
+                    DAG.Clusters[CurrentLevelIndices[B]].MaterialIndex) return;
+                for (auto& P : Adj[A])
+                {
+                    if (P.first == B) { ++P.second; ++TotalDegree[A]; return; }
+                }
+                Adj[A].emplace_back(B, 1u);
+                ++TotalDegree[A];
+            };
+            for (size_t i = 0; i < EdgeEntries.size();)
+            {
+                size_t j = i + 1;
+                while (j < EdgeEntries.size() && EdgeEntries[j].EdgeKey == EdgeEntries[i].EdgeKey) ++j;
+                if (j - i >= 2 && j - i <= 8)
+                {
+                    for (size_t a = i; a < j; ++a)
+                    {
+                        for (size_t b = a + 1; b < j; ++b)
+                        {
+                            AddEdgeWeight(EdgeEntries[a].LocalCluster, EdgeEntries[b].LocalCluster);
+                            AddEdgeWeight(EdgeEntries[b].LocalCluster, EdgeEntries[a].LocalCluster);
+                        }
+                    }
+                }
+                i = j;
+            }
+
+            // Greedy region-growing: seed at lowest degree, expand maximizing (2 * sharedToGroup - totalDegree)
+            TArray<uint8> Assigned(NumCur, 0u);
+            uint32 AssignedCount = 0u;
+            constexpr uint32 TargetGroupSize = 8u;
+            constexpr uint32 MaxGroupSize = 16u;
+
+            while (AssignedCount < NumCur)
+            {
+                uint32 Seed = UINT32_MAX;
+                uint32 BestDeg = UINT32_MAX;
+                for (uint32 lc = 0; lc < NumCur; ++lc)
+                {
+                    if (Assigned[lc]) continue;
+                    uint32 UnassignedDeg = 0u;
+                    for (const auto& P : Adj[lc])
+                    {
+                        if (!Assigned[P.first]) UnassignedDeg += P.second;
+                    }
+                    if (UnassignedDeg < BestDeg)
+                    {
+                        BestDeg = UnassignedDeg;
+                        Seed = lc;
+                    }
+                }
+                if (Seed == UINT32_MAX) break;
+
+                const uint32 SeedMat = DAG.Clusters[CurrentLevelIndices[Seed]].MaterialIndex;
+                TArray<uint32> LocalGroup;
+                LocalGroup.push_back(Seed);
+                Assigned[Seed] = 1u;
+                ++AssignedCount;
+
+                FVector Centroid(
+                    DAG.Clusters[CurrentLevelIndices[Seed]].BoundsCenter[0],
+                    DAG.Clusters[CurrentLevelIndices[Seed]].BoundsCenter[1],
+                    DAG.Clusters[CurrentLevelIndices[Seed]].BoundsCenter[2]);
+
+                uint32 Limit = TargetGroupSize;
+                // Count remaining unassigned clusters with the same material to avoid tiny orphans
+                uint32 SameMatRemain = 0u;
+                for (uint32 lc = 0; lc < NumCur; ++lc)
+                {
+                    if (!Assigned[lc] && DAG.Clusters[CurrentLevelIndices[lc]].MaterialIndex == SeedMat) ++SameMatRemain;
+                }
+                if (SameMatRemain + 1u <= MaxGroupSize && SameMatRemain + 1u >= TargetGroupSize &&
+                    SameMatRemain + 1u - TargetGroupSize < 4u)
+                {
+                    Limit = SameMatRemain + 1u;
+                }
+
+                while (LocalGroup.size() < Limit)
+                {
+                    uint32 BestCand = UINT32_MAX;
+                    int32 BestGain = INT32_MIN;
+                    float BestDistSq = 1e30f;
+
+                    for (uint32 Member : LocalGroup)
+                    {
+                        for (const auto& P : Adj[Member])
+                        {
+                            const uint32 Cand = P.first;
+                            if (Assigned[Cand]) continue;
+                            uint32 SharedWithGroup = 0u;
+                            for (const auto& CP : Adj[Cand])
+                            {
+                                if (Assigned[CP.first])
+                                {
+                                    for (uint32 M : LocalGroup)
+                                    {
+                                        if (M == CP.first) { SharedWithGroup += CP.second; break; }
+                                    }
+                                }
+                            }
+                            const int32 Gain = static_cast<int32>(2u * SharedWithGroup) - static_cast<int32>(TotalDegree[Cand]);
+                            const FMeshlet& CML = DAG.Clusters[CurrentLevelIndices[Cand]];
+                            const FVector CPos(CML.BoundsCenter[0], CML.BoundsCenter[1], CML.BoundsCenter[2]);
+                            const float DistSq = (CPos - Centroid).SizeSquared();
+                            if (Gain > BestGain || (Gain == BestGain && DistSq < BestDistSq))
+                            {
+                                BestGain = Gain;
+                                BestDistSq = DistSq;
+                                BestCand = Cand;
+                            }
+                        }
+                    }
+
+                    // Fallback: nearest unassigned cluster of the same material
+                    if (BestCand == UINT32_MAX)
+                    {
+                        for (uint32 lc = 0; lc < NumCur; ++lc)
+                        {
+                            if (Assigned[lc]) continue;
+                            const FMeshlet& CML = DAG.Clusters[CurrentLevelIndices[lc]];
+                            if (CML.MaterialIndex != SeedMat) continue;
+                            const FVector CPos(CML.BoundsCenter[0], CML.BoundsCenter[1], CML.BoundsCenter[2]);
+                            const float DistSq = (CPos - Centroid).SizeSquared();
+                            if (DistSq < BestDistSq)
+                            {
+                                BestDistSq = DistSq;
+                                BestCand = lc;
+                            }
+                        }
+                    }
+                    if (BestCand == UINT32_MAX) break;
+
+                    const FMeshlet& Chosen = DAG.Clusters[CurrentLevelIndices[BestCand]];
+                    const float N = static_cast<float>(LocalGroup.size());
+                    const float InvN = 1.0f / (N + 1.0f);
+                    Centroid = (Centroid * N + FVector(Chosen.BoundsCenter[0], Chosen.BoundsCenter[1], Chosen.BoundsCenter[2])) * InvN;
+                    LocalGroup.push_back(BestCand);
+                    Assigned[BestCand] = 1u;
+                    ++AssignedCount;
+                }
+
+                TArray<uint32> GlobalGroup;
+                GlobalGroup.reserve(LocalGroup.size());
+                for (uint32 lc : LocalGroup) GlobalGroup.push_back(CurrentLevelIndices[lc]);
+                Groups.push_back(std::move(GlobalGroup));
+            }
         }
 
         if (Progress)

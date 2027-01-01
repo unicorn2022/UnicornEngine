@@ -70,9 +70,12 @@ private:
     FRHIComputePipelineStateRef BuildMeshTaskArgsPSO;
     FRHIComputePipelineStateRef BuildCompactDispatchArgsPSO;
     FRHIComputePipelineStateRef CompactTrianglesPSO;
+    FRHIComputePipelineStateRef NaniteSWRasterPSO;
+    FRHIGraphicsPipelineStateRef NaniteMergeSWPSO;
     FRHISamplerRef GetMaterialLinearSampler(float MipLodBias);
 
     bool bUseMeshShaderPath = false;
+    bool bUseNaniteSWRaster = false;
     FRHISamplerRef NearestClampSampler;
     FRHISamplerRef LinearRepeatSampler;
     static constexpr uint32 MaxMipBiasSteps = 13; // 0.0 down to -3.0 in 0.25 LOD steps
@@ -109,6 +112,14 @@ private:
     FRHIBufferRef CandidateClusterBuffer;
     FRHIBufferRef CandidateClusterCountBuffer;
     FRHIBufferRef IndirectDispatchArgsBuffer;
+    FRHIBufferRef VisibleClustersBuffer;
+    FRHIBufferRef VisibleClusterCountBuffer;
+    FRHIBufferRef SWClusterListBuffer;
+    FRHIBufferRef SWClusterCountBuffer;
+    FRHIBufferRef SWDispatchArgsBuffer;
+    FRHIBufferRef VisBuffer64;
+    uint32 VisBuffer64Width = 0;
+    uint32 VisBuffer64Height = 0;
     uint32 HierarchyQueueCapacity = 0;
     FRHIBufferRef CameraMatrixBuffers[GMaxFramesInFlight]; // 128B each: ViewProj + PrevViewProj (ring-buffered per frame in flight)
     FRHIBufferRef CullReadbackBuffers[GMaxFramesInFlight]; // 16B each: [0]=Phase1Visible, [1]=Phase2Visible (zero-stall host readback)

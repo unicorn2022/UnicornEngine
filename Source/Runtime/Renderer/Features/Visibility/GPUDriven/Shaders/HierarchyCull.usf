@@ -30,9 +30,13 @@ struct FHierarchyCullPC
     uint HiZWidth;
     uint HiZHeight;
     uint HiZMipCount;
-    uint Flags; // bit0=bUseHiZ, bit1=bUsePrevVP, bit2=bResetOutCount, bit3=bEnableConeCull
+    uint Flags; // bit0=bUseHiZ, bit1=bUsePrevVP, bit2=bResetOutCount, bit3=bEnableConeCull, bit4=bEnableSWRaster, bit5=bOneGroupPerItem
     uint OccludedBufIdx;
     uint OccludedCountBufIdx;
+    uint VisibleClustersBufIdx;
+    uint VisibleClusterCountBufIdx;
+    float SWPixelThreshold;
+    uint OverrideBufferIdx;
 };
 
 [[vk::push_constant]]
@@ -134,9 +138,19 @@ void BuildDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
     FUIntElemGPU RawCnt = CountIn.Load<FUIntElemGPU>(0u);
     uint Cnt = min(RawCnt.Value, PC.MaxQueueCapacity);
     FGPUDrawMeshTasksIndirectCommand Cmd;
-    Cmd.GroupCountX = (Cnt + 63u) / 64u;
-    Cmd.GroupCountY = 1u;
-    Cmd.GroupCountZ = 1u;
+    if ((PC.Flags & 32u) != 0u)
+    {
+        // 1 workgroup per item (2D grid folding safe > 65,535 clusters)
+        Cmd.GroupCountX = min(Cnt, 65535u);
+        Cmd.GroupCountY = (Cnt > 65535u) ? ((Cnt + 65534u) / 65535u) : 1u;
+        Cmd.GroupCountZ = 1u;
+    }
+    else
+    {
+        Cmd.GroupCountX = (Cnt + 63u) / 64u;
+        Cmd.GroupCountY = 1u;
+        Cmd.GroupCountZ = 1u;
+    }
     ArgsOut.Store<FGPUDrawMeshTasksIndirectCommand>(0u, Cmd);
     if ((PC.Flags & 4u) != 0u)
     {
@@ -223,6 +237,20 @@ void HierarchyCullCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
+    // Nanite 4-ary BVH subtree LOD-range early pruning
+    if (PC.ProjScaleY > 0.0 && PC.PixelErrorThreshold > 0.0)
+    {
+        float3 LODWorldC = mul(WorldM, float4(Node.LODBoundsCenter[0], Node.LODBoundsCenter[1], Node.LODBoundsCenter[2], 1.0)).xyz;
+        float MinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY);
+        float MaxParentErrPx = (Node.MaxParentLODError >= 1e20)
+            ? 1e30
+            : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY);
+        if (MinErrPx > PC.PixelErrorThreshold || MaxParentErrPx <= PC.PixelErrorThreshold)
+        {
+            return;
+        }
+    }
+
     bool bIsLeaf = (Node.ChildCount & 0x80000000u) != 0u;
     uint Count = Node.ChildCount & 0x7FFFFFFFu;
 
@@ -307,6 +335,20 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
+    // Nanite 4-ary BVH subtree LOD-range early pruning
+    if (PC.ProjScaleY > 0.0 && PC.PixelErrorThreshold > 0.0)
+    {
+        float3 LODWorldC = mul(WorldM, float4(Node.LODBoundsCenter[0], Node.LODBoundsCenter[1], Node.LODBoundsCenter[2], 1.0)).xyz;
+        float MinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY);
+        float MaxParentErrPx = (Node.MaxParentLODError >= 1e20)
+            ? 1e30
+            : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY);
+        if (MinErrPx > PC.PixelErrorThreshold || MaxParentErrPx <= PC.PixelErrorThreshold)
+        {
+            return;
+        }
+    }
+
     if ((PC.Flags & 8u) != 0u && ML.ConeCutoff < 0.999)
     {
         float3 WorldAxis = normalize(mul((float3x3)WorldM, float3(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2])));
@@ -338,17 +380,58 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    uint WriteIdx = 0u;
-    DrawCountOut.InterlockedAdd(0u, 1u, WriteIdx);
-    if (WriteIdx < PC.MaxQueueCapacity)
+    // Allocate globally unique visible cluster slot in unified VisibleClustersBuffer
+    RWByteAddressBuffer VisClustersOut = BindlessRWBuffers[NonUniformResourceIndex(PC.VisibleClustersBufIdx)];
+    RWByteAddressBuffer VisClusterCnt  = BindlessRWBuffers[NonUniformResourceIndex(PC.VisibleClusterCountBufIdx)];
+    uint VisClusterIdx = 0u;
+    VisClusterCnt.InterlockedAdd(0u, 1u, VisClusterIdx);
+    if (VisClusterIdx >= PC.MaxQueueCapacity)
     {
-        FGPUDrawIndexedIndirectCommand Cmd;
-        Cmd.IndexCount = ML.TriangleCount * 3u;
-        Cmd.InstanceCount = 1u;
-        Cmd.FirstIndex = ML.FirstDrawIndex;
-        Cmd.VertexOffset = (int)Inst.BaseVertex;
-        Cmd.FirstInstance = (Cand.InstanceID & 0xFFFFu) | ((Cand.GlobalMeshletID & 0xFFFFu) << 16u);
-        DrawArgsOut.Store<FGPUDrawIndexedIndirectCommand>(WriteIdx * sizeof(FGPUDrawIndexedIndirectCommand), Cmd);
+        return;
+    }
+    VisClustersOut.Store<FGPUMeshletInstance>(VisClusterIdx * sizeof(FGPUMeshletInstance), Cand);
+
+    // Dual-path Nanite classification: SW Compute Raster vs HW Raster
+    bool bUseSW = false;
+    if ((PC.Flags & 16u) != 0u)
+    {
+        float4x4 CurrView = UnpackMat4(CamU.CurrView);
+        float3 VC = mul(CurrView, float4(WorldC, 1.0)).xyz;
+        bool bNearClip = (VC.z - WorldR) <= (CamU.CurrNearZ * 1.15);
+        bool bMasked   = (ML.VertexCount & (1u << 16u)) != 0u;
+        bool bDithered = false;
+        if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
+        {
+            ByteAddressBuffer OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
+            FInstanceMaterialOverrideGPU Ov = OvBuf.Load<FInstanceMaterialOverrideGPU>(Cand.InstanceID * sizeof(FInstanceMaterialOverrideGPU));
+            float EffectiveOpacity = saturate(Ov.EffectParams[1] * (1.0 - Ov.EffectParams[0]));
+            bDithered = (EffectiveOpacity < 0.995);
+        }
+        float ProjDiamPx = (2.0 * WorldR / max(VC.z, CamU.CurrNearZ)) * PC.ProjScaleY;
+        bUseSW = !bNearClip && !bMasked && !bDithered && (ProjDiamPx <= PC.SWPixelThreshold);
+    }
+
+    FUIntElemGPU Elem;
+    Elem.Value = VisClusterIdx;
+    if (bUseSW)
+    {
+        RWByteAddressBuffer SWOut = BindlessRWBuffers[NonUniformResourceIndex(PC.QueueOutBufIdx)];
+        RWByteAddressBuffer SWCnt = BindlessRWBuffers[NonUniformResourceIndex(PC.CountOutBufIdx)];
+        uint WriteIdx = 0u;
+        SWCnt.InterlockedAdd(0u, 1u, WriteIdx);
+        if (WriteIdx < PC.MaxQueueCapacity)
+        {
+            SWOut.Store<FUIntElemGPU>(WriteIdx * sizeof(FUIntElemGPU), Elem);
+        }
+    }
+    else
+    {
+        uint WriteIdx = 0u;
+        DrawCountOut.InterlockedAdd(0u, 1u, WriteIdx);
+        if (WriteIdx < PC.MaxQueueCapacity)
+        {
+            DrawArgsOut.Store<FUIntElemGPU>(WriteIdx * sizeof(FUIntElemGPU), Elem);
+        }
     }
 }
 
@@ -387,16 +470,57 @@ void Phase2ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    uint WriteIdx = 0u;
-    DrawCountOut.InterlockedAdd(0u, 1u, WriteIdx);
-    if (WriteIdx < PC.MaxQueueCapacity)
+    // Allocate globally unique visible cluster slot in unified VisibleClustersBuffer
+    RWByteAddressBuffer VisClustersOut = BindlessRWBuffers[NonUniformResourceIndex(PC.VisibleClustersBufIdx)];
+    RWByteAddressBuffer VisClusterCnt  = BindlessRWBuffers[NonUniformResourceIndex(PC.VisibleClusterCountBufIdx)];
+    uint VisClusterIdx = 0u;
+    VisClusterCnt.InterlockedAdd(0u, 1u, VisClusterIdx);
+    if (VisClusterIdx >= PC.MaxQueueCapacity)
     {
-        FGPUDrawIndexedIndirectCommand Cmd;
-        Cmd.IndexCount = ML.TriangleCount * 3u;
-        Cmd.InstanceCount = 1u;
-        Cmd.FirstIndex = ML.FirstDrawIndex;
-        Cmd.VertexOffset = (int)Inst.BaseVertex;
-        Cmd.FirstInstance = (Cand.InstanceID & 0xFFFFu) | ((Cand.GlobalMeshletID & 0xFFFFu) << 16u);
-        DrawArgsOut.Store<FGPUDrawIndexedIndirectCommand>(WriteIdx * sizeof(FGPUDrawIndexedIndirectCommand), Cmd);
+        return;
+    }
+    VisClustersOut.Store<FGPUMeshletInstance>(VisClusterIdx * sizeof(FGPUMeshletInstance), Cand);
+
+    // Dual-path Nanite classification: SW Compute Raster vs HW Raster
+    bool bUseSW = false;
+    if ((PC.Flags & 16u) != 0u)
+    {
+        float4x4 CurrView = UnpackMat4(CamU.CurrView);
+        float3 VC = mul(CurrView, float4(WorldC, 1.0)).xyz;
+        bool bNearClip = (VC.z - WorldR) <= (CamU.CurrNearZ * 1.15);
+        bool bMasked   = (ML.VertexCount & (1u << 16u)) != 0u;
+        bool bDithered = false;
+        if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
+        {
+            ByteAddressBuffer OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
+            FInstanceMaterialOverrideGPU Ov = OvBuf.Load<FInstanceMaterialOverrideGPU>(Cand.InstanceID * sizeof(FInstanceMaterialOverrideGPU));
+            float EffectiveOpacity = saturate(Ov.EffectParams[1] * (1.0 - Ov.EffectParams[0]));
+            bDithered = (EffectiveOpacity < 0.995);
+        }
+        float ProjDiamPx = (2.0 * WorldR / max(VC.z, CamU.CurrNearZ)) * PC.ProjScaleY;
+        bUseSW = !bNearClip && !bMasked && !bDithered && (ProjDiamPx <= PC.SWPixelThreshold);
+    }
+
+    FUIntElemGPU Elem;
+    Elem.Value = VisClusterIdx;
+    if (bUseSW)
+    {
+        RWByteAddressBuffer SWOut = BindlessRWBuffers[NonUniformResourceIndex(PC.QueueOutBufIdx)];
+        RWByteAddressBuffer SWCnt = BindlessRWBuffers[NonUniformResourceIndex(PC.CountOutBufIdx)];
+        uint WriteIdx = 0u;
+        SWCnt.InterlockedAdd(0u, 1u, WriteIdx);
+        if (WriteIdx < PC.MaxQueueCapacity)
+        {
+            SWOut.Store<FUIntElemGPU>(WriteIdx * sizeof(FUIntElemGPU), Elem);
+        }
+    }
+    else
+    {
+        uint WriteIdx = 0u;
+        DrawCountOut.InterlockedAdd(0u, 1u, WriteIdx);
+        if (WriteIdx < PC.MaxQueueCapacity)
+        {
+            DrawArgsOut.Store<FUIntElemGPU>(WriteIdx * sizeof(FUIntElemGPU), Elem);
+        }
     }
 }

@@ -27,11 +27,42 @@ namespace
         uint32 HiZWidth;
         uint32 HiZHeight;
         uint32 HiZMipCount;
-        uint32 Flags; // bit0=bUseHiZ, bit1=bUsePrevVP, bit2=bResetOutCount, bit3=bEnableConeCull
+        uint32 Flags; // bit0=bUseHiZ, bit1=bUsePrevVP, bit2=bResetOutCount, bit3=bEnableConeCull, bit4=bEnableSWRaster, bit5=bOneGroupPerItem
         uint32 OccludedBufIdx;
         uint32 OccludedCountBufIdx;
+        uint32 VisibleClustersBufIdx;
+        uint32 VisibleClusterCountBufIdx;
+        float SWPixelThreshold;
+        uint32 OverrideBufferIdx;
     };
-    static_assert(sizeof(FHierarchyCullPC) == 96, "FHierarchyCullPC must be 96 bytes");
+    static_assert(sizeof(FHierarchyCullPC) == 112, "FHierarchyCullPC must be 112 bytes");
+
+    struct FNaniteSWRasterPC
+    {
+        float ViewProj[16];
+        uint32 InstanceBufferIdx;
+        uint32 MeshletBufferIdx;
+        uint32 VisibleClustersBufIdx;
+        uint32 VertexPoolIdx;
+        uint32 UniqueVertBufIdx;
+        uint32 LocalTriBufIdx;
+        uint32 SWClusterListIdx;
+        uint32 SWClusterCountIdx;
+        uint32 VisBuffer64Idx;
+        uint32 ViewportWidth;
+        uint32 ViewportHeight;
+        uint32 Pad;
+    };
+    static_assert(sizeof(FNaniteSWRasterPC) == 112, "FNaniteSWRasterPC must be 112 bytes");
+
+    struct FNaniteMergeSWPC
+    {
+        uint32 VisBuffer64Idx;
+        uint32 ViewportWidth;
+        uint32 ViewportHeight;
+        uint32 Pad;
+    };
+    static_assert(sizeof(FNaniteMergeSWPC) == 16, "FNaniteMergeSWPC must be 16 bytes");
 
     struct FHiZPushConstants
     {
@@ -329,9 +360,37 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
         }
     }
 
-    UNICORN_LOG(LogRDG, Display, "GPUDriven 可见性光栅化路径: %s (HardwareMeshShader=%d, ForceDisable=%d)",
+    // Compile Nanite Compute Software Rasterizer + HW Merge Pass (requires Vulkan 1.2 shaderBufferInt64Atomics)
+    bUseNaniteSWRaster = false;
+    if (RHI.GetCapabilities().bBufferInt64Atomics)
+    {
+        const auto SWOut    = SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteSWRaster.usf", "MainCS", EShaderFrequency::Compute });
+        const auto MVSOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteMergeSW.usf",  "MainVS", EShaderFrequency::Vertex });
+        const auto MPSOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteMergeSW.usf",  "MainPS", EShaderFrequency::Pixel });
+        if (SWOut.bSuccess && MVSOut.bSuccess && MPSOut.bSuccess)
+        {
+            NaniteSWRasterPSO = RHI.CreateComputePipelineState(
+                RHI.CreateShader(EShaderFrequency::Compute, SWOut.SpirvBytes, "MainCS", "Nanite_SWRasterCS"),
+                "Nanite_SWRasterPSO");
+            FRHIGraphicsPipelineDesc MDesc;
+            MDesc.VertexShader = RHI.CreateShader(EShaderFrequency::Vertex, MVSOut.SpirvBytes, "MainVS", "Nanite_MergeSW_VS");
+            MDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel,  MPSOut.SpirvBytes, "MainPS", "Nanite_MergeSW_PS");
+            MDesc.ColorAttachmentFormats = { EPixelFormat::R32_UINT };
+            MDesc.DepthAttachmentFormat  = EPixelFormat::D32_SFLOAT;
+            MDesc.CullMode               = ECullMode::None;
+            MDesc.bDepthTestEnable       = true;
+            MDesc.bDepthWriteEnable      = true;
+            MDesc.DepthCompareOp         = ECompareOp::Greater;
+            MDesc.DebugName              = "Nanite_MergeSWPSO";
+            NaniteMergeSWPSO = RHI.CreateGraphicsPipelineState(MDesc);
+            bUseNaniteSWRaster = (NaniteSWRasterPSO && NaniteMergeSWPSO);
+        }
+    }
+
+    UNICORN_LOG(LogRDG, Display, "GPUDriven 可见性光栅化路径: %s (HardwareMeshShader=%d, NaniteSWRaster=%d, ForceDisable=%d)",
         bUseMeshShaderPath ? "VK_EXT_mesh_shader (Task+Mesh)" : "Compute Triangle Compaction + Single DrawIndirect",
         RHI.GetCapabilities().bMeshShader ? 1 : 0,
+        bUseNaniteSWRaster ? 1 : 0,
         GForceDisableMeshShader ? 1 : 0);
 
     return InstanceCullPSO && BuildDispatchArgsPSO && HierarchyCullPSO && Phase1ClusterCullPSO && Phase2ClusterCullPSO &&
@@ -389,6 +448,14 @@ void FGPUDrivenVisibilityPass::Shutdown()
     CandidateClusterBuffer.reset();
     CandidateClusterCountBuffer.reset();
     IndirectDispatchArgsBuffer.reset();
+    VisibleClustersBuffer.reset();
+    VisibleClusterCountBuffer.reset();
+    SWClusterListBuffer.reset();
+    SWClusterCountBuffer.reset();
+    SWDispatchArgsBuffer.reset();
+    VisBuffer64.reset();
+    VisBuffer64Width = 0;
+    VisBuffer64Height = 0;
     HierarchyQueueCapacity = 0;
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
@@ -406,6 +473,8 @@ void FGPUDrivenVisibilityPass::Shutdown()
     VisMeshOpaquePSO.reset();
     VisMeshPSO.reset();
     CompactTrianglesPSO.reset();
+    NaniteMergeSWPSO.reset();
+    NaniteSWRasterPSO.reset();
     BuildCompactDispatchArgsPSO.reset();
     BuildMeshTaskArgsPSO.reset();
     HiZSpdTailPSO.reset();
@@ -578,6 +647,30 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
               "GPUDriven_IndirectDispatchArgs" });
     }
 
+    VisibleClustersBuffer = RHI.CreateBuffer(
+        { static_cast<uint64>(QueueCap) * sizeof(FGPUMeshletInstance), sizeof(FGPUMeshletInstance),
+          EBufferUsageFlags::StorageBuffer,
+          "Nanite_VisibleClusters" });
+    VisibleClusterCountBuffer = RHI.CreateBuffer(
+        { 16, 4,
+          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferSrc,
+          "Nanite_VisibleClusterCount" });
+    SWClusterListBuffer = RHI.CreateBuffer(
+        { static_cast<uint64>(QueueCap) * sizeof(uint32), sizeof(uint32),
+          EBufferUsageFlags::StorageBuffer,
+          "Nanite_SWClusterList" });
+    SWClusterCountBuffer = RHI.CreateBuffer(
+        { 16, 4,
+          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferSrc,
+          "Nanite_SWClusterCount" });
+    if (!SWDispatchArgsBuffer)
+    {
+        SWDispatchArgsBuffer = RHI.CreateBuffer(
+            { sizeof(FGPUDrawMeshTasksIndirectCommand), sizeof(FGPUDrawMeshTasksIndirectCommand),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
+              "Nanite_SWDispatchArgs" });
+    }
+
     BufferInstanceCapacity = NewCap;
 }
 
@@ -608,6 +701,18 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     EnsureHiZResources(*GDynamicRHI, W, H);
     const uint32 ClusterInstCount = GPUScene.GetTotalMeshletInstances();
     EnsureCullBuffers(*GDynamicRHI, ClusterInstCount);
+
+    const bool bSWEnabled = bUseNaniteSWRaster && NaniteSWRasterPSO && NaniteMergeSWPSO &&
+                            GPUScene.MeshletUniqueVerticesBuffer && GPUScene.MeshletLocalTrianglesBuffer;
+    if (bSWEnabled && (!VisBuffer64 || VisBuffer64Width != W || VisBuffer64Height != H))
+    {
+        VisBuffer64Width = W;
+        VisBuffer64Height = H;
+        VisBuffer64 = GDynamicRHI->CreateBuffer(
+            { static_cast<uint64>(W) * static_cast<uint64>(H) * sizeof(uint64), sizeof(uint64),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
+              "Nanite_VisBuffer64" });
+    }
 
     // Lock camera matrix SSBO slot to FrameSyncs[FrameIndex % GMaxFramesInFlight]
     const uint32 CamSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
@@ -751,6 +856,17 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     FRDGBufferHandle DispatchArgsH  = Builder.RegisterExternalBuffer("GPUDriven_IndirectDispatchArgs", IndirectDispatchArgsBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle OccListH       = Builder.RegisterExternalBuffer("GPUDriven_OccludedList", OccludedListBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle OccCntH        = Builder.RegisterExternalBuffer("GPUDriven_OccludedCount", OccludedCountBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle VisClustersH   = Builder.RegisterExternalBuffer("Nanite_VisibleClusters", VisibleClustersBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle VisClusterCntH = Builder.RegisterExternalBuffer("Nanite_VisibleClusterCount", VisibleClusterCountBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle SWListH        = Builder.RegisterExternalBuffer("Nanite_SWClusterList", SWClusterListBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle SWCntH         = Builder.RegisterExternalBuffer("Nanite_SWClusterCount", SWClusterCountBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle SWDispatchArgsH= Builder.RegisterExternalBuffer("Nanite_SWDispatchArgs", SWDispatchArgsBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle VisBuffer64H;
+    if (bSWEnabled && VisBuffer64)
+    {
+        VisBuffer64H = Builder.RegisterExternalBuffer("Nanite_VisBuffer64", VisBuffer64, ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(VisBuffer64H, ERHIAccess::UAVCompute);
+    }
     Builder.QueueBufferExtraction(DrawArgsH, ERHIAccess::IndirectArgs);
     Builder.QueueBufferExtraction(DrawCountH, ERHIAccess::IndirectArgs);
     Builder.QueueBufferExtraction(NodeQueue0H, ERHIAccess::UAVCompute);
@@ -762,6 +878,11 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     Builder.QueueBufferExtraction(DispatchArgsH, ERHIAccess::UAVCompute);
     Builder.QueueBufferExtraction(OccListH, ERHIAccess::UAVCompute);
     Builder.QueueBufferExtraction(OccCntH, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(VisClustersH, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(VisClusterCntH, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(SWListH, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(SWCntH, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(SWDispatchArgsH, ERHIAccess::UAVCompute);
 
     FRDGBufferHandle MeshTaskArgsH;
     FRDGBufferHandle CompactDispatchArgsH;
@@ -814,7 +935,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             { NodeCount0H,     ERHIAccess::UAVCompute },
             { CandClusterCntH, ERHIAccess::UAVCompute },
             { DrawCountH,      ERHIAccess::UAVCompute },
-            { OccCntH,         ERHIAccess::UAVCompute }
+            { OccCntH,         ERHIAccess::UAVCompute },
+            { VisClusterCntH,  ERHIAccess::UAVCompute },
+            { SWCntH,          ERHIAccess::UAVCompute }
         },
         [this, &GPUScene, ActiveCamBuf, ActiveReadbackBuf, ReadbackSlot, CamData, InstCount, SceneInstCount](FRDGPassExecuteContext& Ctx)
     {
@@ -842,6 +965,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.FillBuffer(CandidateClusterCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(DrawCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(OccludedCountBuffer, 0, 4, 0);
+        Cmd.FillBuffer(VisibleClusterCountBuffer, 0, 4, 0);
+        Cmd.FillBuffer(SWClusterCountBuffer, 0, 4, 0);
         Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
 
         FHierarchyCullPC PC{};
@@ -931,9 +1056,13 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             { DrawArgsH,       ERHIAccess::UAVCompute },
             { DrawCountH,      ERHIAccess::UAVCompute },
             { OccListH,        ERHIAccess::UAVCompute },
-            { OccCntH,         ERHIAccess::UAVCompute }
+            { OccCntH,         ERHIAccess::UAVCompute },
+            { VisClustersH,    ERHIAccess::UAVCompute },
+            { VisClusterCntH,  ERHIAccess::UAVCompute },
+            { SWListH,         ERHIAccess::UAVCompute },
+            { SWCntH,          ERHIAccess::UAVCompute }
         },
-        [this, &GPUScene, ActiveCamBuf, PrevHiZTex, bUsePrevHiZ, HiZW, HiZH, MipCount, ProjScaleY](FRDGPassExecuteContext& Ctx)
+        [this, &GPUScene, ActiveCamBuf, PrevHiZTex, bUsePrevHiZ, bSWEnabled, HiZW, HiZH, MipCount, ProjScaleY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
@@ -948,26 +1077,36 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.TransitionBuffer(IndirectDispatchArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
         Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
 
+        const uint32 ActiveOverrideIdx = (GPUScene.HasActiveDitherOverrides() && GPUScene.GetActiveInstanceOverrideBuffer())
+                                         ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                         : 0xFFFFFFFFu;
+
         FHierarchyCullPC PC{};
-        PC.CameraBufferIdx     = ActiveCamBuf->GetBindlessIndex();
-        PC.InstanceBufferIdx   = GPUScene.InstanceBuffer->GetBindlessIndex();
-        PC.MeshletBufferIdx    = GPUScene.MeshletBuffer->GetBindlessIndex();
-        PC.ClusterLODInfoBufIdx= GPUScene.ClusterLODInfoBuffer->GetBindlessIndex();
-        PC.QueueInBufIdx       = CandidateClusterBuffer->GetBindlessIndex();
-        PC.CountInBufIdx       = CandidateClusterCountBuffer->GetBindlessIndex();
-        PC.DrawArgsBufIdx      = DrawArgsBuffer->GetBindlessIndex();
-        PC.DrawCountBufIdx     = DrawCountBuffer->GetBindlessIndex();
-        PC.OccludedBufIdx      = OccludedListBuffer->GetBindlessIndex();
-        PC.OccludedCountBufIdx = OccludedCountBuffer->GetBindlessIndex();
-        PC.HiZTexIdx           = PrevHiZTex ? PrevHiZTex->GetBindlessIndex() : 0u;
-        PC.SamplerIdx          = NearestClampSampler->GetBindlessIndex();
-        PC.MaxQueueCapacity    = HierarchyQueueCapacity;
-        PC.PixelErrorThreshold = 1.0f;
-        PC.ProjScaleY          = ProjScaleY;
-        PC.HiZWidth            = HiZW;
-        PC.HiZHeight           = HiZH;
-        PC.HiZMipCount         = MipCount;
-        PC.Flags               = (bUsePrevHiZ ? 1u : 0u) | 8u; // bit0=HiZ, bit3=ConeCull
+        PC.CameraBufferIdx         = ActiveCamBuf->GetBindlessIndex();
+        PC.InstanceBufferIdx       = GPUScene.InstanceBuffer->GetBindlessIndex();
+        PC.MeshletBufferIdx        = GPUScene.MeshletBuffer->GetBindlessIndex();
+        PC.ClusterLODInfoBufIdx    = GPUScene.ClusterLODInfoBuffer->GetBindlessIndex();
+        PC.QueueInBufIdx           = CandidateClusterBuffer->GetBindlessIndex();
+        PC.CountInBufIdx           = CandidateClusterCountBuffer->GetBindlessIndex();
+        PC.QueueOutBufIdx          = SWClusterListBuffer->GetBindlessIndex();
+        PC.CountOutBufIdx          = SWClusterCountBuffer->GetBindlessIndex();
+        PC.DrawArgsBufIdx          = DrawArgsBuffer->GetBindlessIndex();
+        PC.DrawCountBufIdx         = DrawCountBuffer->GetBindlessIndex();
+        PC.OccludedBufIdx          = OccludedListBuffer->GetBindlessIndex();
+        PC.OccludedCountBufIdx     = OccludedCountBuffer->GetBindlessIndex();
+        PC.VisibleClustersBufIdx   = VisibleClustersBuffer->GetBindlessIndex();
+        PC.VisibleClusterCountBufIdx = VisibleClusterCountBuffer->GetBindlessIndex();
+        PC.SWPixelThreshold        = 64.0f;
+        PC.OverrideBufferIdx       = ActiveOverrideIdx;
+        PC.HiZTexIdx               = PrevHiZTex ? PrevHiZTex->GetBindlessIndex() : 0u;
+        PC.SamplerIdx              = NearestClampSampler->GetBindlessIndex();
+        PC.MaxQueueCapacity        = HierarchyQueueCapacity;
+        PC.PixelErrorThreshold     = 1.0f;
+        PC.ProjScaleY              = ProjScaleY;
+        PC.HiZWidth                = HiZW;
+        PC.HiZHeight               = HiZH;
+        PC.HiZMipCount             = MipCount;
+        PC.Flags                   = (bUsePrevHiZ ? 1u : 0u) | 8u | (bSWEnabled ? 16u : 0u);
 
         Cmd.SetComputePipeline(Phase1ClusterCullPSO);
         Cmd.SetPushConstants(&PC, sizeof(PC));
@@ -1037,7 +1176,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             std::memcpy(MPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(MPC.ViewProj));
             MPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
             MPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
-            MPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            MPC.MeshletInstanceBufferIdx = VisibleClustersBuffer->GetBindlessIndex();
             MPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
             MPC.LinearSamplerIdx         = GetMaterialLinearSampler(View.MipLodBias)->GetBindlessIndex();
             MPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
@@ -1107,7 +1246,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
             CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
             CPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
-            CPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            CPC.MeshletInstanceBufferIdx = VisibleClustersBuffer->GetBindlessIndex();
             CPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
             CPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
             CPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
@@ -1145,7 +1284,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
             CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
             CPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
-            CPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            CPC.MeshletInstanceBufferIdx = VisibleClustersBuffer->GetBindlessIndex();
             CPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
             CPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
             CPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
@@ -1180,6 +1319,81 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     }
 
     // ------------------------------------------------------------------------
+    // Pass 1e/1f: Phase 1 Nanite Compute SW Rasterizer + HW Merge
+    // ------------------------------------------------------------------------
+    if (bSWEnabled && VisBuffer64)
+    {
+        TArray<FRDGBufferUsage> SWRasterReads = CullBufReads;
+        SWRasterReads.push_back({ VisClustersH, ERHIAccess::SRVCompute });
+        SWRasterReads.push_back({ SWListH, ERHIAccess::SRVCompute });
+        SWRasterReads.push_back({ SWCntH, ERHIAccess::SRVCompute });
+
+        Builder.AddPass("GPUDriven_Phase1_SWRaster", {}, {},
+            SWRasterReads,
+            {
+                { SWDispatchArgsH, ERHIAccess::UAVCompute },
+                { VisBuffer64H,    ERHIAccess::UAVCompute }
+            },
+            [this, &GPUScene, View, W, H](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.FillBuffer(VisBuffer64, 0, static_cast<uint64>(W) * static_cast<uint64>(H) * sizeof(uint64), 0u);
+
+            FHierarchyCullPC ArgsPC{};
+            ArgsPC.CountInBufIdx    = SWClusterCountBuffer->GetBindlessIndex();
+            ArgsPC.QueueOutBufIdx   = SWDispatchArgsBuffer->GetBindlessIndex();
+            ArgsPC.MaxQueueCapacity = HierarchyQueueCapacity;
+            ArgsPC.Flags            = 32u; // bOneGroupPerItem (128 threads = 1 SW cluster)
+            Cmd.SetComputePipeline(BuildDispatchArgsPSO);
+            Cmd.SetPushConstants(&ArgsPC, sizeof(ArgsPC));
+            Cmd.Dispatch(1u, 1u, 1u);
+
+            Cmd.TransitionBuffer(SWDispatchArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+
+            FNaniteSWRasterPC SWPC{};
+            std::memcpy(SWPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(SWPC.ViewProj));
+            SWPC.InstanceBufferIdx     = GPUScene.InstanceBuffer->GetBindlessIndex();
+            SWPC.MeshletBufferIdx      = GPUScene.MeshletBuffer->GetBindlessIndex();
+            SWPC.VisibleClustersBufIdx = VisibleClustersBuffer->GetBindlessIndex();
+            SWPC.VertexPoolIdx         = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            SWPC.UniqueVertBufIdx      = GPUScene.MeshletUniqueVerticesBuffer->GetBindlessIndex();
+            SWPC.LocalTriBufIdx        = GPUScene.MeshletLocalTrianglesBuffer->GetBindlessIndex();
+            SWPC.SWClusterListIdx      = SWClusterListBuffer->GetBindlessIndex();
+            SWPC.SWClusterCountIdx     = SWClusterCountBuffer->GetBindlessIndex();
+            SWPC.VisBuffer64Idx        = VisBuffer64->GetBindlessIndex();
+            SWPC.ViewportWidth         = W;
+            SWPC.ViewportHeight        = H;
+            Cmd.SetComputePipeline(NaniteSWRasterPSO);
+            Cmd.SetPushConstants(&SWPC, sizeof(SWPC));
+            Cmd.DispatchIndirect(SWDispatchArgsBuffer, 0);
+
+            Cmd.TransitionBuffer(SWDispatchArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+        });
+
+        Builder.AddPass("GPUDriven_Phase1_MergeSW", {},
+            { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
+            { { VisBuffer64H, ERHIAccess::SRVGraphics } },
+            {},
+            [this, VisBuffer, Out, View, W, H](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            FRHIRenderingInfo Info;
+            Info.RenderArea = View.ViewportSize;
+            Info.ColorAttachments = { { Ctx.GetTexture(VisBuffer), ELoadOp::Load, EStoreOp::Store } };
+            Info.DepthAttachment  = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Load, EStoreOp::Store, 0.0f };
+            Cmd.BeginRendering(Info);
+            Cmd.SetViewport(0, 0, static_cast<float>(W), static_cast<float>(H));
+            Cmd.SetScissor(0, 0, W, H);
+            Cmd.SetGraphicsPipeline(NaniteMergeSWPSO);
+            FNaniteMergeSWPC MPC{ VisBuffer64->GetBindlessIndex(), W, H, 0u };
+            Cmd.SetPushConstants(&MPC, sizeof(MPC));
+            Cmd.Draw(3, 1, 0, 0);
+            Cmd.EndRendering();
+        });
+    }
+
+    // ------------------------------------------------------------------------
     // Pass 2: Build Phase 1 Hi-Z Pyramid
     // ------------------------------------------------------------------------
     Builder.AddPass("GPUDriven_BuildHiZ_Phase1",
@@ -1202,15 +1416,20 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         {
             { OccListH,      ERHIAccess::SRVCompute },
             { OccCntH,       ERHIAccess::SRVCompute },
-            { DispatchArgsH, ERHIAccess::UAVCompute },
-            { DrawArgsH,     ERHIAccess::UAVCompute },
-            { DrawCountH,    ERHIAccess::UAVCompute }
+            { DispatchArgsH,  ERHIAccess::UAVCompute },
+            { DrawArgsH,      ERHIAccess::UAVCompute },
+            { DrawCountH,     ERHIAccess::UAVCompute },
+            { VisClustersH,   ERHIAccess::UAVCompute },
+            { VisClusterCntH, ERHIAccess::UAVCompute },
+            { SWListH,        ERHIAccess::UAVCompute },
+            { SWCntH,         ERHIAccess::UAVCompute }
         },
-        [this, CurrHiZHandle, &GPUScene, ActiveCamBuf, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+        [this, CurrHiZHandle, &GPUScene, ActiveCamBuf, bSWEnabled, HiZW, HiZH, MipCount, ProjScaleY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
         Cmd.FillBuffer(DrawCountBuffer, 0, 4, 0);
+        Cmd.FillBuffer(SWClusterCountBuffer, 0, 4, 0);
         Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
 
         FHierarchyCullPC ArgsPC{};
@@ -1224,20 +1443,32 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.TransitionBuffer(IndirectDispatchArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
         Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
 
+        const uint32 ActiveOverrideIdx = (GPUScene.HasActiveDitherOverrides() && GPUScene.GetActiveInstanceOverrideBuffer())
+                                         ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                         : 0xFFFFFFFFu;
+
         FHierarchyCullPC PC{};
-        PC.CameraBufferIdx   = ActiveCamBuf->GetBindlessIndex();
-        PC.InstanceBufferIdx = GPUScene.InstanceBuffer->GetBindlessIndex();
-        PC.MeshletBufferIdx  = GPUScene.MeshletBuffer->GetBindlessIndex();
-        PC.QueueInBufIdx     = OccludedListBuffer->GetBindlessIndex();
-        PC.CountInBufIdx     = OccludedCountBuffer->GetBindlessIndex();
-        PC.DrawArgsBufIdx    = DrawArgsBuffer->GetBindlessIndex();
-        PC.DrawCountBufIdx   = DrawCountBuffer->GetBindlessIndex();
-        PC.HiZTexIdx         = Ctx.GetTexture(CurrHiZHandle)->GetBindlessIndex();
-        PC.SamplerIdx        = NearestClampSampler->GetBindlessIndex();
-        PC.MaxQueueCapacity  = HierarchyQueueCapacity;
-        PC.HiZWidth          = HiZW;
-        PC.HiZHeight         = HiZH;
-        PC.HiZMipCount       = MipCount;
+        PC.CameraBufferIdx           = ActiveCamBuf->GetBindlessIndex();
+        PC.InstanceBufferIdx         = GPUScene.InstanceBuffer->GetBindlessIndex();
+        PC.MeshletBufferIdx          = GPUScene.MeshletBuffer->GetBindlessIndex();
+        PC.QueueInBufIdx             = OccludedListBuffer->GetBindlessIndex();
+        PC.CountInBufIdx             = OccludedCountBuffer->GetBindlessIndex();
+        PC.QueueOutBufIdx            = SWClusterListBuffer->GetBindlessIndex();
+        PC.CountOutBufIdx            = SWClusterCountBuffer->GetBindlessIndex();
+        PC.DrawArgsBufIdx            = DrawArgsBuffer->GetBindlessIndex();
+        PC.DrawCountBufIdx           = DrawCountBuffer->GetBindlessIndex();
+        PC.VisibleClustersBufIdx     = VisibleClustersBuffer->GetBindlessIndex();
+        PC.VisibleClusterCountBufIdx = VisibleClusterCountBuffer->GetBindlessIndex();
+        PC.SWPixelThreshold          = 64.0f;
+        PC.OverrideBufferIdx         = ActiveOverrideIdx;
+        PC.HiZTexIdx                 = Ctx.GetTexture(CurrHiZHandle)->GetBindlessIndex();
+        PC.SamplerIdx                = NearestClampSampler->GetBindlessIndex();
+        PC.MaxQueueCapacity          = HierarchyQueueCapacity;
+        PC.ProjScaleY                = ProjScaleY;
+        PC.HiZWidth                  = HiZW;
+        PC.HiZHeight                 = HiZH;
+        PC.HiZMipCount               = MipCount;
+        PC.Flags                     = bSWEnabled ? 16u : 0u;
 
         Cmd.SetComputePipeline(Phase2ClusterCullPSO);
         Cmd.SetPushConstants(&PC, sizeof(PC));
@@ -1305,7 +1536,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             std::memcpy(MPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(MPC.ViewProj));
             MPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
             MPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
-            MPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            MPC.MeshletInstanceBufferIdx = VisibleClustersBuffer->GetBindlessIndex();
             MPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
             MPC.LinearSamplerIdx         = GetMaterialLinearSampler(View.MipLodBias)->GetBindlessIndex();
             MPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
@@ -1373,7 +1604,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
             CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
             CPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
-            CPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            CPC.MeshletInstanceBufferIdx = VisibleClustersBuffer->GetBindlessIndex();
             CPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
             CPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
             CPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
@@ -1410,7 +1641,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             std::memcpy(CPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(CPC.ViewProj));
             CPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
             CPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
-            CPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            CPC.MeshletInstanceBufferIdx = VisibleClustersBuffer->GetBindlessIndex();
             CPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
             CPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
             CPC.VisibleListIdx           = DrawArgsBuffer->GetBindlessIndex();
@@ -1444,6 +1675,79 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         });
     }
 
+    // Phase 2 Nanite Compute SW Rasterizer + HW Merge
+    if (bSWEnabled && VisBuffer64)
+    {
+        TArray<FRDGBufferUsage> SWRasterReads = CullBufReads;
+        SWRasterReads.push_back({ VisClustersH, ERHIAccess::SRVCompute });
+        SWRasterReads.push_back({ SWListH, ERHIAccess::SRVCompute });
+        SWRasterReads.push_back({ SWCntH, ERHIAccess::SRVCompute });
+
+        Builder.AddPass("GPUDriven_Phase2_SWRaster", {}, {},
+            SWRasterReads,
+            {
+                { SWDispatchArgsH, ERHIAccess::UAVCompute },
+                { VisBuffer64H,    ERHIAccess::UAVCompute }
+            },
+            [this, &GPUScene, View, W, H](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.FillBuffer(VisBuffer64, 0, static_cast<uint64>(W) * static_cast<uint64>(H) * sizeof(uint64), 0u);
+
+            FHierarchyCullPC ArgsPC{};
+            ArgsPC.CountInBufIdx    = SWClusterCountBuffer->GetBindlessIndex();
+            ArgsPC.QueueOutBufIdx   = SWDispatchArgsBuffer->GetBindlessIndex();
+            ArgsPC.MaxQueueCapacity = HierarchyQueueCapacity;
+            ArgsPC.Flags            = 32u;
+            Cmd.SetComputePipeline(BuildDispatchArgsPSO);
+            Cmd.SetPushConstants(&ArgsPC, sizeof(ArgsPC));
+            Cmd.Dispatch(1u, 1u, 1u);
+
+            Cmd.TransitionBuffer(SWDispatchArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+
+            FNaniteSWRasterPC SWPC{};
+            std::memcpy(SWPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(SWPC.ViewProj));
+            SWPC.InstanceBufferIdx     = GPUScene.InstanceBuffer->GetBindlessIndex();
+            SWPC.MeshletBufferIdx      = GPUScene.MeshletBuffer->GetBindlessIndex();
+            SWPC.VisibleClustersBufIdx = VisibleClustersBuffer->GetBindlessIndex();
+            SWPC.VertexPoolIdx         = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            SWPC.UniqueVertBufIdx      = GPUScene.MeshletUniqueVerticesBuffer->GetBindlessIndex();
+            SWPC.LocalTriBufIdx        = GPUScene.MeshletLocalTrianglesBuffer->GetBindlessIndex();
+            SWPC.SWClusterListIdx      = SWClusterListBuffer->GetBindlessIndex();
+            SWPC.SWClusterCountIdx     = SWClusterCountBuffer->GetBindlessIndex();
+            SWPC.VisBuffer64Idx        = VisBuffer64->GetBindlessIndex();
+            SWPC.ViewportWidth         = W;
+            SWPC.ViewportHeight        = H;
+            Cmd.SetComputePipeline(NaniteSWRasterPSO);
+            Cmd.SetPushConstants(&SWPC, sizeof(SWPC));
+            Cmd.DispatchIndirect(SWDispatchArgsBuffer, 0);
+
+            Cmd.TransitionBuffer(SWDispatchArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+        });
+
+        Builder.AddPass("GPUDriven_Phase2_MergeSW", {},
+            { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
+            { { VisBuffer64H, ERHIAccess::SRVGraphics } },
+            {},
+            [this, VisBuffer, Out, View, W, H](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            FRHIRenderingInfo Info;
+            Info.RenderArea = View.ViewportSize;
+            Info.ColorAttachments = { { Ctx.GetTexture(VisBuffer), ELoadOp::Load, EStoreOp::Store } };
+            Info.DepthAttachment  = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Load, EStoreOp::Store, 0.0f };
+            Cmd.BeginRendering(Info);
+            Cmd.SetViewport(0, 0, static_cast<float>(W), static_cast<float>(H));
+            Cmd.SetScissor(0, 0, W, H);
+            Cmd.SetGraphicsPipeline(NaniteMergeSWPSO);
+            FNaniteMergeSWPC MPC{ VisBuffer64->GetBindlessIndex(), W, H, 0u };
+            Cmd.SetPushConstants(&MPC, sizeof(MPC));
+            Cmd.Draw(3, 1, 0, 0);
+            Cmd.EndRendering();
+        });
+    }
+
     // ------------------------------------------------------------------------
     // Pass 4: Build Final Hi-Z Pyramid (for next frame Phase 1 & SSGI)
     // ------------------------------------------------------------------------
@@ -1460,6 +1764,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // Pass 5: Visibility Resolve -> Standardized G-Buffer A/B/C + MotionVector
     // ------------------------------------------------------------------------
     TArray<FRDGBufferUsage> ResolveBufReads;
+    ResolveBufReads.push_back({ VisClustersH, ERHIAccess::SRVGraphics });
     if (GPUScene.GetInstanceBufferRDG().IsValid())
     {
         ResolveBufReads.push_back({ GPUScene.GetInstanceBufferRDG(), ERHIAccess::SRVGraphics });
@@ -1497,7 +1802,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         RPC.VisBufferUavIdx          = Ctx.GetTexture(VisBuffer)->GetBindlessIndex();
         RPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
         RPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
-        RPC.MeshletInstanceBufferIdx = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+        RPC.MeshletInstanceBufferIdx = VisibleClustersBuffer->GetBindlessIndex();
         RPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
         RPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
         RPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();

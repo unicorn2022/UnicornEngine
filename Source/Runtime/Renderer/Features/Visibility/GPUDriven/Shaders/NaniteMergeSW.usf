@@ -1,0 +1,58 @@
+// ============================================================================
+// UE5 Nanite-style SW VisBuffer64 -> HW VisBuffer (R32_UINT) + SceneDepth Merge
+// Hardware Reverse-Z depth test (Greater) resolves SW vs HW intersections
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+[[vk::binding(3, 0)]] StructuredBuffer<uint64_t> BindlessU64Buffers[];
+
+struct FNaniteMergeSWPC
+{
+    uint VisBuffer64Idx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+    uint Pad;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FNaniteMergeSWPC> PC;
+
+struct FVSOutput
+{
+    float4 Position : SV_POSITION;
+};
+
+struct FPSOutput
+{
+    uint VisID  : SV_TARGET0;
+    float Depth : SV_Depth;
+};
+
+FVSOutput MainVS(uint VertexID : SV_VertexID)
+{
+    FVSOutput Out;
+    float2 UV;
+    GenerateFullscreenTriangle(VertexID, Out.Position, UV);
+    return Out;
+}
+
+FPSOutput MainPS(FVSOutput Input)
+{
+    FPSOutput Out;
+    int2 Px = int2(Input.Position.xy);
+    if (Px.x < 0 || Px.y < 0 || (uint)Px.x >= PC.ViewportWidth || (uint)Px.y >= PC.ViewportHeight)
+    {
+        discard;
+    }
+
+    uint FlatIdx = (uint)Px.y * PC.ViewportWidth + (uint)Px.x;
+    uint64_t Entry = BindlessU64Buffers[NonUniformResourceIndex(PC.VisBuffer64Idx)][FlatIdx];
+    if (Entry == 0ull)
+    {
+        discard;
+    }
+
+    Out.VisID = uint(Entry & 0xFFFFFFFFull);
+    Out.Depth = asfloat(uint(Entry >> 32));
+    return Out;
+}

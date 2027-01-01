@@ -432,12 +432,25 @@ bool FVulkanDynamicRHI::PickPhysicalDevice(VkSurfaceKHR TestSurface)
         vkGetPhysicalDeviceProperties2(PhysicalDevice, &QueryMsProps);
 
         if (MsFeats.taskShader == VK_TRUE && MsFeats.meshShader == VK_TRUE &&
-            MsProps.maxMeshOutputVertices >= 64u && MsProps.maxMeshOutputPrimitives >= 124u)
+            MsProps.maxMeshOutputVertices >= 256u && MsProps.maxMeshOutputPrimitives >= 128u)
         {
             Capabilities.bMeshShader = true;
         }
     }
 #endif
+
+    // Query Vulkan 1.2 core shaderInt64 + shaderBufferInt64Atomics for Nanite Compute SW Rasterizer
+    {
+        VkPhysicalDeviceVulkan12Features QueryFeat12{};
+        QueryFeat12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceFeatures2 QueryFeats2{};
+        QueryFeats2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        QueryFeats2.pNext = &QueryFeat12;
+        vkGetPhysicalDeviceFeatures2(PhysicalDevice, &QueryFeats2);
+        Capabilities.bBufferInt64Atomics =
+            (QueryFeats2.features.shaderInt64 == VK_TRUE &&
+             QueryFeat12.shaderBufferInt64Atomics == VK_TRUE);
+    }
 
     if (bHasASExt && bHasRQExt && bHasDeferredHostOps)
     {
@@ -520,6 +533,10 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     Feat12.drawIndirectCount = VK_TRUE;
     Feat12.bufferDeviceAddress = VK_TRUE;
     Feat12.scalarBlockLayout = VK_TRUE;
+    if (Capabilities.bBufferInt64Atomics)
+    {
+        Feat12.shaderBufferInt64Atomics = VK_TRUE;
+    }
 
     VkPhysicalDeviceVulkan11Features Feat11{};
     Feat11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
@@ -534,6 +551,10 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     Feat2.features.drawIndirectFirstInstance = VK_TRUE;
     Feat2.features.geometryShader = VK_TRUE;
     Feat2.features.fragmentStoresAndAtomics = VK_TRUE;
+    if (Capabilities.bBufferInt64Atomics)
+    {
+        Feat2.features.shaderInt64 = VK_TRUE;
+    }
 
     TArray<const char*> DeviceExtensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
 

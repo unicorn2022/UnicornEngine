@@ -7,8 +7,8 @@
 class FMeshProcessor
 {
 public:
-    static constexpr uint32 MaxMeshletVertices = 64;
-    static constexpr uint32 MaxMeshletTriangles = 124;
+    static constexpr uint32 MaxMeshletVertices = 256;
+    static constexpr uint32 MaxMeshletTriangles = 128;
 
     static void OptimizeLOD(FStaticMeshLOD& LOD, FSceneImportProgress* Progress = nullptr);
     // M38-2 (VIS-04): Orthogonalized tangent + exact bitangent handedness (W = +1 / -1) generation
