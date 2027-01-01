@@ -176,6 +176,12 @@ private:
     bool bPaused = false;
     bool bTimingAndVramOnly = false;
     bool bHasFrozenSnapshot = false;
+    bool bMaximized = false;
+    bool bRestoreWindowBounds = false;
+    float SavedWinX = 80.0f;
+    float SavedWinY = 60.0f;
+    float SavedWinW = 1080.0f;
+    float SavedWinH = 720.0f;
     bool bShowHandoffArrows = true;
     bool bShowFrameBorders = true;
     bool bDefaultGpuTabApplied = false;

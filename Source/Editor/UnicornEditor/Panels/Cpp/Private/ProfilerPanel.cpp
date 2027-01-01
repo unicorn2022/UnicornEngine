@@ -775,6 +775,120 @@ namespace
         return PassName;
     }
 
+    ERDGPassExecKind GetSubOpExecKind(ERHISubOpKind Kind)
+    {
+        switch (Kind)
+        {
+        case ERHISubOpKind::Dispatch:
+        case ERHISubOpKind::DispatchIndirect:
+            return ERDGPassExecKind::Compute;
+        case ERHISubOpKind::CopyBuffer:
+        case ERHISubOpKind::FillBuffer:
+        case ERHISubOpKind::UpdateBuffer:
+            return ERDGPassExecKind::Transfer;
+        default:
+            return ERDGPassExecKind::Raster;
+        }
+    }
+
+    FString DescribeSubOpActionChinese(const FRHISubOpRecord& Op)
+    {
+        auto Has = [](const FString& S, const char* Sub) { return S.find(Sub) != FString::npos; };
+        switch (Op.Kind)
+        {
+        case ERHISubOpKind::UpdateBuffer: return FString("上传/更新缓冲 ") + Op.ResourceHint;
+        case ERHISubOpKind::FillBuffer:   return FString("清零/填充缓冲 ") + Op.ResourceHint;
+        case ERHISubOpKind::CopyBuffer:   return FString("拷贝缓冲 ") + Op.ResourceHint;
+        default: break;
+        }
+        const FString& P = Op.PipelineName;
+        if (Has(P, "Phase1Cull"))          return "Phase1 簇视锥与背面剔除";
+        if (Has(P, "Phase2Cull"))          return "Phase2 Hi-Z 遮挡重测剔除";
+        if (Has(P, "CullBlockScan") || Has(P, "LocalScan")) return "可见性标志块内前缀和扫描";
+        if (Has(P, "CullGlobalScan") || Has(P, "BlockSum")) return "全局块和前缀扫描";
+        if (Has(P, "CullScatter") || Has(P, "Scatter"))     return "回写压缩后的可见绘制参数";
+        if (Has(P, "HiZ"))                 return "Hi-Z 深度金字塔降采样";
+        if (Has(P, "VisBuffer") && Has(P, "Masked")) return "Alpha 裁切几何可见性光栅化";
+        if (Has(P, "VisBuffer"))           return "不透明几何可见性光栅化";
+        if (Has(P, "Shadow") && Has(P, "Cull"))      return "阴影视图视锥剔除";
+        if (Has(P, "BuildTaskArgs"))       return "生成 Mesh Shader 间接任务参数";
+        if (Has(P, "Shadow") && Has(P, "Opaque"))    return "不透明几何阴影深度光栅化";
+        if (Has(P, "Shadow"))              return "Alpha 裁切几何阴影深度光栅化";
+        return P.empty() ? FString("GPU 子操作") : P;
+    }
+
+    void ResolveSubOpResources(
+        const FRHISubOpRecord& Op,
+        const FSubPassGpuTiming& ParentSub,
+        TArray<FRDGPassResourceRef>& OutInputs,
+        TArray<FRDGPassResourceRef>& OutOutputs)
+    {
+        auto FindBySub = [](const TArray<FRDGPassResourceRef>& List, const char* Sub, TArray<FRDGPassResourceRef>& Dest)
+        {
+            for (const auto& R : List)
+            {
+                if (R.Name.find(Sub) != FString::npos) Dest.push_back(R);
+            }
+        };
+        auto Has = [](const FString& S, const char* Sub) { return S.find(Sub) != FString::npos; };
+
+        if (Op.Kind == ERHISubOpKind::UpdateBuffer || Op.Kind == ERHISubOpKind::FillBuffer)
+        {
+            FRDGPassResourceRef Ref;
+            Ref.Name = Op.ResourceHint.empty() ? FString("Buffer") : Op.ResourceHint;
+            Ref.bIsTexture = false;
+            Ref.bIsTransient = false;
+            Ref.SizeBytes = Op.Param0;
+            OutOutputs.push_back(std::move(Ref));
+            return;
+        }
+        if (Op.Kind == ERHISubOpKind::CopyBuffer)
+        {
+            OutInputs = ParentSub.Inputs;
+            OutOutputs = ParentSub.Outputs;
+            return;
+        }
+
+        const FString& P = Op.PipelineName;
+        if (Has(P, "Phase1Cull") || Has(P, "Phase2Cull"))
+        {
+            OutInputs = ParentSub.Inputs;
+            FindBySub(ParentSub.Outputs, "CullFlags", OutOutputs);
+            if (OutOutputs.empty()) OutOutputs = ParentSub.Outputs;
+            return;
+        }
+        if (Has(P, "CullBlockScan") || Has(P, "LocalScan"))
+        {
+            FindBySub(ParentSub.Outputs, "CullFlags", OutInputs);
+            FindBySub(ParentSub.Outputs, "CullLocalPrefix", OutOutputs);
+            FindBySub(ParentSub.Outputs, "CullBlockSums", OutOutputs);
+            if (OutInputs.empty()) OutInputs = ParentSub.Inputs;
+            if (OutOutputs.empty()) OutOutputs = ParentSub.Outputs;
+            return;
+        }
+        if (Has(P, "CullGlobalScan") || Has(P, "BlockSum"))
+        {
+            FindBySub(ParentSub.Outputs, "CullBlockSums", OutInputs);
+            FindBySub(ParentSub.Outputs, "CullBlockSums", OutOutputs);
+            if (OutInputs.empty()) OutInputs = ParentSub.Inputs;
+            if (OutOutputs.empty()) OutOutputs = ParentSub.Outputs;
+            return;
+        }
+        if (Has(P, "CullScatter") || Has(P, "Scatter"))
+        {
+            FindBySub(ParentSub.Outputs, "CullFlags", OutInputs);
+            FindBySub(ParentSub.Outputs, "CullLocalPrefix", OutInputs);
+            FindBySub(ParentSub.Outputs, "CullBlockSums", OutInputs);
+            FindBySub(ParentSub.Outputs, "DrawArgs", OutOutputs);
+            FindBySub(ParentSub.Outputs, "DrawCount", OutOutputs);
+            if (OutInputs.empty()) OutInputs = ParentSub.Inputs;
+            if (OutOutputs.empty()) OutOutputs = ParentSub.Outputs;
+            return;
+        }
+        OutInputs = ParentSub.Inputs;
+        OutOutputs = ParentSub.Outputs;
+    }
+
     void DrawResourceCard(
         const FRDGPassResourceRef& Res,
         const std::function<void*(const FString&)>& LookupPreviewTex,
@@ -807,7 +921,7 @@ namespace
                 if (MaxCount <= 0) MaxCount = 10;
                 const char* CurLabel = bExp ? "查看结构化内容" : "不查看";
                 ImGui::SameLine();
-                ImGui::SetNextItemWidth(130.0f * Scale);
+                ImGui::SetNextItemWidth(110.0f * Scale);
                 if (ImGui::BeginCombo("##BufOpt", CurLabel))
                 {
                     if (ImGui::Selectable("不查看", !bExp)) bExp = false;
@@ -918,7 +1032,22 @@ FProfilerDrawResult SProfilerPanel::Draw(
     FProfilerDrawResult Result;
     const float Scale = EditorUI::GetEditorUiScale();
 
-    ImGui::SetNextWindowSize(ImVec2(1080.0f * Scale, 720.0f * Scale), ImGuiCond_FirstUseEver);
+    if (bMaximized)
+    {
+        const ImGuiViewport* VP = ImGui::GetMainViewport();
+        ImGui::SetNextWindowPos(VP->WorkPos, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(VP->WorkSize, ImGuiCond_Always);
+    }
+    else if (bRestoreWindowBounds)
+    {
+        ImGui::SetNextWindowPos(ImVec2(SavedWinX, SavedWinY), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(SavedWinW, SavedWinH), ImGuiCond_Always);
+        bRestoreWindowBounds = false;
+    }
+    else
+    {
+        ImGui::SetNextWindowSize(ImVec2(1080.0f * Scale, 720.0f * Scale), ImGuiCond_FirstUseEver);
+    }
     const FString Title = LOCTEXT("Panel_Profiler_Dev", "开发者模式 · 内存与 GPU 剖析器").ToString() + "###ProfilerPanel";
     if (!ImGui::Begin(Title.c_str(), pOpen, ImGuiWindowFlags_NoDocking))
     {
@@ -926,7 +1055,24 @@ FProfilerDrawResult SProfilerPanel::Draw(
         return Result;
     }
 
-    // Unified Pause/Freeze Toolbar across both tabs
+    // Unified Pause/Freeze & Fullscreen Toolbar across both tabs
+    if (ImGui::Button(bMaximized ? "[❐] 还原窗口" : "[□] 全屏"))
+    {
+        if (!bMaximized)
+        {
+            const ImVec2 Pos = ImGui::GetWindowPos();
+            const ImVec2 Sz = ImGui::GetWindowSize();
+            SavedWinX = Pos.x; SavedWinY = Pos.y;
+            SavedWinW = Sz.x;  SavedWinH = Sz.y;
+            bMaximized = true;
+        }
+        else
+        {
+            bMaximized = false;
+            bRestoreWindowBounds = true;
+        }
+    }
+    ImGui::SameLine();
     if (!bPaused)
     {
         if (ImGui::Button("[||] 暂停抓取 (冻结单帧)"))
@@ -1280,17 +1426,33 @@ FProfilerDrawResult SProfilerPanel::Draw(
                             }
                             if (bShowEach && Sub.SubOps.size() > 1)
                             {
+                                static TMap<FString, bool> SSubBufExpanded;
+                                static TMap<FString, int> SSubBufStart;
+                                static TMap<FString, int> SSubBufCount;
+
                                 for (size_t oi = 0; oi < Sub.SubOps.size(); ++oi)
                                 {
                                     const auto& Op = Sub.SubOps[oi];
+                                    const ERDGPassExecKind OpKind = GetSubOpExecKind(Op.Kind);
+                                    const ImVec4 OpKindColor = ImGui::ColorConvertU32ToFloat4(GetExecKindColor(OpKind));
+                                    const FString OpDescZh = DescribeSubOpActionChinese(Op);
+
+                                    ImGui::PushID(static_cast<int>(10000 + oi));
                                     ImGui::TableNextRow();
                                     ImGui::TableSetColumnIndex(0);
-                                    ImGui::TextDisabled("      第 %zu/%zu 次", oi + 1, Sub.SubOps.size());
-                                    if (!Op.PipelineName.empty())
-                                    {
-                                        ImGui::SameLine();
-                                        ImGui::Text("· %s", Op.PipelineName.c_str());
-                                    }
+                                    ImGui::Indent(14.0f);
+                                    const bool bSubOpOpen = ImGui::TreeNodeEx("##SubOpNode", ImGuiTreeNodeFlags_SpanFullWidth, "%s", "");
+                                    ImGui::SameLine(0.0f, 4.0f);
+                                    const float OpKindStartX = ImGui::GetCursorPosX();
+                                    const float OpKindColW = ImGui::CalcTextSize("Rasterize").x + 8.0f;
+                                    ImGui::TextColored(OpKindColor, "%s", GetExecKindLabel(OpKind));
+                                    ImGui::SameLine();
+                                    ImGui::SetCursorPosX(OpKindStartX + OpKindColW);
+                                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(IM_COL32(242, 246, 252, 255)));
+                                    ImGui::Text("· 第 %zu/%zu 次 · %s", oi + 1, Sub.SubOps.size(), OpDescZh.c_str());
+                                    ImGui::PopStyleColor();
+                                    ImGui::Unindent(14.0f);
+
                                     ImGui::TableSetColumnIndex(1);
                                     switch (Op.Kind)
                                     {
@@ -1327,6 +1489,56 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                     ImGui::TableSetColumnIndex(2); ImGui::TextDisabled("-");
                                     ImGui::TableSetColumnIndex(3); ImGui::TextDisabled("-");
                                     ImGui::TableSetColumnIndex(4); ImGui::TextDisabled("-");
+
+                                    if (bSubOpOpen)
+                                    {
+                                        TArray<FRDGPassResourceRef> OpInputs;
+                                        TArray<FRDGPassResourceRef> OpOutputs;
+                                        ResolveSubOpResources(Op, Sub, OpInputs, OpOutputs);
+
+                                        ImGui::TableNextRow();
+                                        ImGui::TableSetColumnIndex(0);
+                                        ImGui::Indent(28.0f);
+                                        if (!Op.PipelineName.empty())
+                                            ImGui::TextDisabled("内部管线: %s  |  父 Pass: %s", Op.PipelineName.c_str(), Sub.PassName.c_str());
+                                        else
+                                            ImGui::TextDisabled("父 Pass: %s  |  操作: %s", Sub.PassName.c_str(), OpDescZh.c_str());
+                                        ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "输入 (%zu)", OpInputs.size());
+                                        if (OpInputs.empty())
+                                        {
+                                            ImGui::TextDisabled("  (无)");
+                                        }
+                                        else
+                                        {
+                                            for (const auto& InRes : OpInputs)
+                                            {
+                                                DrawResourceCard(InRes, LookupPreviewTex, LookupBufferData,
+                                                    bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
+                                                    SSubBufExpanded, SSubBufStart, SSubBufCount,
+                                                    ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly);
+                                            }
+                                        }
+                                        ImGui::Unindent(28.0f);
+
+                                        ImGui::TableSetColumnIndex(1);
+                                        ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "立即输出 (%zu)", OpOutputs.size());
+                                        if (OpOutputs.empty())
+                                        {
+                                            ImGui::TextDisabled("  (无)");
+                                        }
+                                        else
+                                        {
+                                            for (const auto& OutRes : OpOutputs)
+                                            {
+                                                DrawResourceCard(OutRes, LookupPreviewTex, LookupBufferData,
+                                                    bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
+                                                    SSubBufExpanded, SSubBufStart, SSubBufCount,
+                                                    ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly);
+                                            }
+                                        }
+                                        ImGui::TreePop();
+                                    }
+                                    ImGui::PopID();
                                 }
                             }
                             ImGui::PopID();
