@@ -137,25 +137,11 @@
     </section>
 
     <section class="card prose" id="hotspots">
-      <h2>5. 当前性能瓶颈、潜在 Bug 与优化路线（代码实证）</h2>
-<div class="callout ok">
-  <strong>本轮已落地：</strong>
-  ① <code>TriangleCompact.usf</code> 修复先原子加后判容量越界 Bug，补齐背面/子像素剔除与 <code>groupshared</code> 单次原子聚合；
-  ② <code>VisibilityResolve.usf</code> 清理死变量 <code>dUV</code>，4 MRT 改 <code>ELoadOp::DontCare</code> 并补齐 RDG 读写依赖声明；
-  ③ <code>CullBlockScanCS</code> 升级 <code>WavePrefixSum</code>，<code>MainOpaqueAS/MainMaskedAS</code> 改用 <code>WavePrefixCountBits</code>，<code>MainMS</code> 增加子像素像素中心夹缝剔除；
-  ④ <code>HiZBuild.usf</code> 接入单 Workgroup <code>HiZSpdTailCS</code>（&le;64&times;64 尾部最多 4 级 Mip 1 次 Dispatch 完成，0 级间屏障），无 <code>PrevHiZ</code> 时跳过 Phase 2 与 Final Hi-Z，并清理死资源 <code>VisRasterPSO</code>。
-</div>
+      <h2>5. 远期演进方向</h2>
       <table>
-        <thead><tr><th>优先级</th><th>瓶颈 / 问题</th><th>代码根因</th><th>优化方向</th></tr></thead>
+        <thead><tr><th>优先级</th><th>优化方向</th><th>说明</th></tr></thead>
         <tbody>
-          <tr><td><b>P0</b></td><td>Hi-Z 构建 Dispatch 与屏障过多</td><td><code>HiZBuild.usf</code> 逐 Mip 串行 Dispatch（最多 12 次 + 11 屏障），每帧执行 2~3 遍（达 30+ 次），奇数维度全层 6~9 次读取</td><td>接入单 Pass <b>FidelityFX SPD</b>（1 次 Dispatch 产出全部 Mip）</td></tr>
-          <tr><td><b>P0</b></td><td>Phase 2 稀疏全场景重扫</td><td><code>Phase1CullCS</code> 未紧缩 <code>OccludedList</code>，导致 Phase 2 4-Dispatch 始终扫描全部 <code>N</code> 簇（含第 0 帧 0 遮挡），并重算已通过的视锥/法线锥</td><td>Phase 1 直接紧缩 <code>OccludedList</code> + <code>DispatchIndirect</code>，0 遮挡直接跳过 Phase 2 与 Final Hi-Z</td></tr>
-          <tr><td><b>P0</b></td><td>Task Shader 双遍读缓冲 + 乱序</td><td><code>MainOpaqueAS</code> 与 <code>MainMaskedAS</code> 均遍历完整 <code>VisibleList</code> 且 <code>InterlockedAdd</code> 打乱了前缀和辛苦维护的升序</td><td>在 <code>InstanceCull</code> 阶段直接分桶 Opaque / Masked（同 <code>ShadowCullCS</code>），改用 <code>WavePrefixCountBits</code></td></tr>
-          <tr><td><b>P1</b></td><td>前缀和屏障过多 &amp; 单 WG 全局扫描</td><td><code>CullBlockScanCS</code> Hillis-Steele 每块 16 次屏障；<code>CullGlobalScanCS</code> 仅 <code>(1,1,1)</code> 串行扫；视锥 6 平面每簇 GPU 归一化</td><td>改用 <code>WavePrefixSum</code>（1~2 屏障）、CPU 预归一化视锥平面、多 WG 分级扫描</td></tr>
-          <tr><td><b>P1</b></td><td>Mesh Shader 冗余输出与漏剔除</td><td>无顶点紧缩、无子像素像素中心夹缝剔除、统一属性放 Per-Vertex 而非 Per-Primitive、Opaque/Masked 共用 <code>MainMS</code></td><td>分离 Opaque 精简 <code>MainMS</code>、迁移至 Per-Primitive、增加 <code>any(floor(Min+0.5)==floor(Max+0.5))</code> 剔除</td></tr>
-          <tr><td><b>P1</b></td><td>Fallback <code>TriangleCompact</code> 瓶颈与<b>越界 Bug</b></td><td>无顶点复用、无背面剔除、逐三角全局 <code>InterlockedAdd(0,3)</code>、单一 discard PSO 禁用 Early-Z；且<b>先 <code>InterlockedAdd</code> 再判 <code>MaxCompactedTris</code> 会在 &gt;2M 三角时导致越界绘制</b></td><td>补齐背面剔除与 <code>groupshared</code>/Wave 聚合原子；修复越界截断顺序；按 Opaque/Masked 拆分</td></tr>
-          <tr><td><b>P1</b></td><td><code>VisibilityResolve</code> 带宽与瀑布效应</td><td>4 MRT 用 <code>ELoadOp::Clear</code>（22B/px）；无条件读 48B <code>OverrideBuffer</code>；单 PS <code>NonUniformResourceIndex</code> 跨材质瀑布；死 ALU <code>float2 dUV</code></td><td>改 <code>ELoadOp::DontCare</code>、按需绑定 Override、清理死变量；探索材质分桶/Compute Resolve</td></tr>
-          <tr><td><b>P2</b></td><td>RDG 追踪缺口与死资源</td><td><code>Phase1_Cull</code> 漏登记 <code>PrevHiZ</code>；<code>Resolve</code> 漏登记 <code>Instance/Override</code> 缓冲；<code>OccludedList/CountBuffer</code> 与 <code>VisRasterPSO</code> 为死分配</td><td>补齐 RDG read 声明，清理未使用缓冲与 dead shader</td></tr>
+          <tr><td><b>P2</b></td><td><code>VisibilityResolve</code> 材质分桶</td><td>当前单 PS 内通过 <code>NonUniformResourceIndex</code> 解码多材质，远期可探索按材质分桶或 Compute Resolve 消除瀑布效应。</td></tr>
         </tbody>
       </table>
     </section>

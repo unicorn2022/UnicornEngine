@@ -129,26 +129,20 @@
     </section>
 
     <section class="card prose" id="hotspots">
-      <h2>4. 单帧射线预算、性能瓶颈与潜在 Bug 清单（代码实证）</h2>
-<div class="callout ok">
-  <strong>本轮已落地：</strong><code>DDGIPass</code> 已将 <code>RayRadianceBuffer</code> 通过 <code>RegisterExternalBuffer</code> 纳入 <code>FRDGBufferHandle</code> 依赖追踪，移除手写 <code>TransitionBuffer</code> 屏障。
-</div>
+      <h2>4. 单帧射线预算与远期演进</h2>
       <table>
         <thead><tr><th>子系统</th><th>分辨率</th><th>常规在屏射线/像素</th><th>最坏情况（离屏/移动）</th></tr></thead>
         <tbody>
           <tr><td><b>ReSTIR GI Initial</b></td><td><code>1/Div</code></td><td><code>1~2</code>（复用 <code>PrevHDR</code>）</td><td><code>6 + ~1.5×K_pts</code>（K≤64）</td></tr>
           <tr><td><b>ReSTIR GI Temporal</b></td><td><code>1/Div</code></td><td><code>1</code>（静止跳过反向）</td><td><code>2</code>（正+反可见性）</td></tr>
           <tr><td><b>ReSTIR GI Spatial_0(/1)</b></td><td><code>1/Div</code></td><td><code>6~8</code></td><td><b><code>8</code>（1:1 双轮可达 <code>16</code>）</b></td></tr>
-          <tr><td><b>DDGI</b></td><td>固定 2048 探针</td><td colspan="2"><b>262,144 主射线 + 最多 262,144 NEE 阴影 = 524,288 射线/帧</b>（无分帧更新）</td></tr>
+          <tr><td><b>DDGI</b></td><td>固定 2048 探针</td><td colspan="2"><b>262,144 主射线 + 最多 262,144 NEE 阴影 = 524,288 射线/帧</b></td></tr>
         </tbody>
       </table>
       <table>
-        <thead><tr><th>优先级</th><th>瓶颈 / Bug</th><th>根因与优化方向</th></tr></thead>
+        <thead><tr><th>优先级</th><th>远期方向</th><th>说明</th></tr></thead>
         <tbody>
-          <tr><td><b>P0</b></td><td><code>SpatialReuse</code> 可见性射线爆炸</td><td>4 邻居 × 正反向 = <b>8 射线/追踪像素</b>，开销远高于 Initial（1080p 1:1 双轮约 3,300 万射线/帧）。建议按高权重候选延迟/概率性检测反向可见性，或降低邻居数并缓存重建后的 <code>WorldPos</code>。</td></tr>
-          <tr><td><b>P0</b></td><td>命中着色内 O(64) 点光逐盏光追</td><td><code>ReSTIRGIInitial::EvalDirectAndSun</code> 在 bounce 1 与 bounce 2 均线性遍历最多 64 盏点光并发射线。建议接入 Clustered 光源索引或统一 RIS 单阴影射线。</td></tr>
-          <tr><td><b>P1</b></td><td>RayQuery 缺乏 SER / 射线排序 &amp; Alpha-Mask 回调重</td><td>混合分支在同 8×8 wave 严重发散；每次非不透明候选均做 6~8 次 SSBO 加载 + 贴图采样；自发光阴影射线用 <code>RAY_FLAG_NONE</code> 而非缩短 <code>TMax</code> + <code>ACCEPT_FIRST_HIT</code>。</td></tr>
-          <tr><td><b>P1</b></td><td>DDGI 全量更新、手动屏障与固定 CSM 深度</td><td>建议分帧轮转更新探针、将 <code>RayRadianceBuffer</code> 纳入 <code>FRDGBufferHandle</code>、动态传探针到相机距离取代固定 <code>400cm</code>。<i>注：未使用的 <code>ProbeDataBuffer</code>（32 KB）与 <code>SSGIRayMarch</code> 96B 越界读取均已修复清理。</i></td></tr>
+          <tr><td><b>P1</b></td><td>RayQuery 射线排序 / SER</td><td>混合分支在同一 wave 内存在发散，远期可接入硬件 SER（<code>VK_NV_ray_tracing_invocation_reorder</code>）。</td></tr>
         </tbody>
       </table>
     </section>

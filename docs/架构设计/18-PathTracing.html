@@ -118,20 +118,11 @@
     </section>
 
     <section class="card prose" id="hotspots">
-      <h2>5. PT 性能瓶颈、质量缺口与 P0/P1/P2 优化路线（代码实证）</h2>
-<div class="callout ok">
-  <strong>本轮已落地：</strong><code>RayTracingSVGFTemporal.usf</code> 已为 3&times;3 空间邻域矩计算增加 <code>if (U.AccumFrameCount &lt; 8u)</code> 守卫，静态收敛期省去 36 次纹理读取/px。
-</div>
+      <h2>5. 远期演进方向</h2>
       <table>
-        <thead><tr><th>优先级</th><th>瓶颈 / 缺口</th><th>代码根因</th><th>优化方向</th></tr></thead>
+        <thead><tr><th>优先级</th><th>演进方向</th><th>说明</th></tr></thead>
         <tbody>
-          <tr><td><b>P0</b></td><td>ReSTIR PT 416 B/px 显存爆炸</td><td><code>PrimarySurface</code> 80B×2 + <code>Reservoir</code> 64B×4 = <b>3.21 GiB @ 4K</b>；<code>VisiblePos</code>(12B) 死字段；<code>Init/SpatialRes</code> 持久化阻断 RDG 别名</td><td>删 <code>VisiblePos</code>、压 Oct32 法线/RGBA8 反照率/RGB9E5 辐射度（可降至 ~160–200 B/px）；<code>Init/SpatialRes</code> 迁至 RDG 瞬态</td></tr>
-          <tr><td><b>P0</b></td><td>Megakernel Compute 寄存器与发散</td><td><code>PathTracing.usf</code>（977 行）与 <code>ReSTIRPTInitial.usf</code>（853 行）在单一 <code>[8,8,1]</code> Kernel 内混跑主射线/PSR/贴花/NEE/多弹射</td><td>拆分为 Wavefront PT 队列，或引入 SER（<code>VK_NV_ray_tracing_invocation_reorder</code>）</td></tr>
-          <tr><td><b>P0</b></td><td>阴影/移位射线冗余</td><td>Temporal 静态帧仍打 2 射线/px；Spatial 打 <code>2×K</code>；每弹射 O(64) 点光循环逐盏光追</td><td>同表面跳过静态反向射线；统一太阳/点光/自发光进单次 RIS 或 Light BVH</td></tr>
-          <tr><td><b>P1</b></td><td>CDF 二分查找带宽放大</td><td>18 步二分每次加载完整 64B <code>FGPUEmissiveTriangle</code> 只为比 4B <code>CumulativeCDF</code>（~1.1 KB/候选）</td><td>拆分独立 4B <code>float[]</code> CDF 缓冲或升级 <b>O(1) Alias Table</b>（降带宽 16×）</td></tr>
-          <tr><td><b>P1</b></td><td>全弹射贴花 &amp; <code>GetDimensions</code></td><td>每弹射遍历 ≤64×128B 贴花；每命中调用最多 4 次 <code>GetDimensions</code></td><td>贴花仅限主弹射（<code>bounce==0</code>）或分块剔除；<code>log2(TexArea)</code> 预存材质</td></tr>
-          <tr><td><b>P1</b></td><td>静态累积/冻结期降噪空转</td><td><code>N&gt;=2</code> 时 <code>ReBLUR_PrePass</code>/<code>HistoryFix</code> 仍全屏执行但结果未用/纯拷贝；SVGF <code>N&gt;=8</code> 仍跑 3×3 邻域（36 次加载/px）；<code>HistLen</code> 用 RGBA16F 存单标量；<code>bFrozen</code> 未跳过 PT/降噪</td><td>CPU 侧静态跳过 PrePass/HistoryFix、<code>bFrozen</code> 冻结直出；SVGF 加 <code>if(N&lt;8)</code>；<code>HistLen</code> 缩至 <code>R16F</code></td></tr>
-          <tr><td><b>P2</b></td><td>白噪声哈希与 6 处质量缺口</td><td>无 STBN/Sobol 蓝噪声；ReSTIR PT 固定 <code>x₂</code> 重连无粗糙度/距离阈值、无抖动主射线、缺 ClearCoat；<code>PathTracing</code> ClearCoat 未入 PDF；两处 <code>BlendMode==1</code> 贴花语义不一致；<code>StateHash</code> 漏灯光位置/颜色与材质编辑；DLRR 纯光追缺 <code>Metallic</code></td><td>引入蓝噪声/Sobol、补齐重连粗糙度阈值、统一贴花函数、完善 <code>StateHash</code> 与 DLRR Guide</td></tr>
+          <tr><td><b>P0</b></td><td>Megakernel → Wavefront PT / SER</td><td><code>PathTracing.usf</code> 与 <code>ReSTIRPTInitial.usf</code> 当前在单一 <code>[8,8,1]</code> Compute Kernel 内混跑多弹射，远期可拆分为 Wavefront PT 队列或引入硬件 SER（<code>VK_NV_ray_tracing_invocation_reorder</code>）。</td></tr>
         </tbody>
       </table>
     </section>
