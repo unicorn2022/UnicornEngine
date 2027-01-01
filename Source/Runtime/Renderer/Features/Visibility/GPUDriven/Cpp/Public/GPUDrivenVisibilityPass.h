@@ -53,17 +53,15 @@ private:
     void ReleaseHiZResources();
 
     FRenderPassDesc Desc;
-    FRHIComputePipelineStateRef Phase1CullPSO;
-    FRHIComputePipelineStateRef Phase2CullPSO;
-    FRHIComputePipelineStateRef CullBlockScanPSO;
-    FRHIComputePipelineStateRef CullGlobalScanPSO;
-    FRHIComputePipelineStateRef CullScatterPSO;
+    FRHIComputePipelineStateRef InstanceCullPSO;
+    FRHIComputePipelineStateRef BuildDispatchArgsPSO;
+    FRHIComputePipelineStateRef HierarchyCullPSO;
+    FRHIComputePipelineStateRef Phase1ClusterCullPSO;
+    FRHIComputePipelineStateRef Phase2ClusterCullPSO;
     FRHIComputePipelineStateRef HiZMip0PSO;
     FRHIComputePipelineStateRef HiZDownsamplePSO;
     FRHIComputePipelineStateRef HiZSpdBatchPSO;
     FRHIComputePipelineStateRef HiZSpdTailPSO;
-    FRHIComputePipelineStateRef BuildPhase2DispatchArgsPSO;
-    FRHIComputePipelineStateRef Phase2OccludedCullPSO;
     FRHIGraphicsPipelineStateRef VisMeshOpaquePSO;
     FRHIGraphicsPipelineStateRef VisMeshPSO;
     FRHIGraphicsPipelineStateRef CompactVisRasterOpaquePSO;
@@ -106,11 +104,12 @@ private:
     uint32 CompactedTriCapacity = 0;
     FRHIBufferRef OccludedListBuffer;
     FRHIBufferRef OccludedCountBuffer;
-    FRHIBufferRef Phase2DispatchArgsBuffer;
-    FRHIBufferRef CullFlagsBuffer;
-    FRHIBufferRef CullLocalPrefixBuffer;
-    FRHIBufferRef CullBlockSumsBuffer;
-    uint32 CullBlockCapacity = 0;
+    FRHIBufferRef CandidateNodeQueueBuffers[2];
+    FRHIBufferRef CandidateNodeCountBuffers[2];
+    FRHIBufferRef CandidateClusterBuffer;
+    FRHIBufferRef CandidateClusterCountBuffer;
+    FRHIBufferRef IndirectDispatchArgsBuffer;
+    uint32 HierarchyQueueCapacity = 0;
     FRHIBufferRef CameraMatrixBuffers[GMaxFramesInFlight]; // 128B each: ViewProj + PrevViewProj (ring-buffered per frame in flight)
     FRHIBufferRef CullReadbackBuffers[GMaxFramesInFlight]; // 16B each: [0]=Phase1Visible, [1]=Phase2Visible (zero-stall host readback)
     uint32 ReadbackSlotTotal[GMaxFramesInFlight]{};

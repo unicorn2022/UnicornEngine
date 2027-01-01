@@ -3,6 +3,7 @@
 #include "AssetImporter.h"
 #include "ShaderCompiler.h"
 #include "SkeletalSkinningPass.h"
+#include "MeshProcessor.h"
 
 static_assert(sizeof(FStaticMeshVertex) == 48, "FStaticMeshVertex must be 48 bytes for VisibilityResolve");
 
@@ -40,6 +41,7 @@ namespace
         uint32 RTMaskedFirstTri = 0;
         uint32 RTMaskedTriCount = 0;
         uint32 ModelIndex = 0;
+        uint32 RootBVHNodeIndex = 0;
         bool bHasAlphaMasked = false;
     };
 }
@@ -53,6 +55,10 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
     TArray<uint32> MeshletUniqueVerts;
     TArray<uint32> MeshletLocalTris;
     TArray<FGPUMeshlet> Meshlets;
+    TArray<FGPUClusterLODInfo> ClusterLODInfos;
+    TArray<FGPUBVHNode> BVHNodes;
+    TArray<uint32> InstanceBVHRoots;
+    MaxBVHDepth = 0;
     TArray<FGPUMaterialData> Materials;
     TArray<FString> MaterialEmissiveTexPaths;
     TArray<FGPUSceneInstance> Instances;
@@ -101,9 +107,20 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             TArray<uint32> ModelMaskedIdx;
             TArray<uint32> ModelMaskedMat;
 
-            // 1. Append model vertices and flattened meshlet draw indices
+            // 1. Ensure ClusterDAG exists (auto-built for procedural meshes / cached assets)
+            UStaticMesh* MutableMesh = const_cast<UStaticMesh*>(Mesh);
+            if (!MutableMesh->RenderData.ClusterDAG.IsValid())
+            {
+                FMeshProcessor::BuildClusterDAG(MutableMesh->RenderData);
+            }
+            const FClusterDAGData& DAG = MutableMesh->RenderData.ClusterDAG;
+            const bool bUseDAG = DAG.IsValid();
+
+            // Append model vertices and flattened meshlet draw indices
             Vertices.insert(Vertices.end(), LOD0.Vertices.begin(), LOD0.Vertices.end());
-            Indices.insert(Indices.end(), LOD0.MeshletDrawIndices.begin(), LOD0.MeshletDrawIndices.end());
+            Indices.insert(Indices.end(),
+                bUseDAG ? DAG.ClusterDrawIndices.begin() : LOD0.MeshletDrawIndices.begin(),
+                bUseDAG ? DAG.ClusterDrawIndices.end()   : LOD0.MeshletDrawIndices.end());
 
             // 2. Append model materials
             const auto& SrcMats = Mesh->RenderData.Materials;
@@ -256,6 +273,50 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             }
             Range.MeshletCount = static_cast<uint32>(Meshlets.size()) - Range.MeshletOffset;
 
+            if (bUseDAG)
+            {
+                const uint32 DagCount = static_cast<uint32>(DAG.Clusters.size());
+                // Append 1:1 LOD infos for Level 0 clusters already pushed, then Level 1..Root clusters
+                for (uint32 ci = 0; ci < DagCount; ++ci)
+                {
+                    if (ci >= DAG.Level0ClusterCount)
+                    {
+                        const FMeshlet& ML = DAG.Clusters[ci];
+                        const uint32 LocalMatIdx = (ML.MaterialIndex < MatCount) ? ML.MaterialIndex : 0u;
+                        FGPUMeshlet GML{};
+                        std::memcpy(GML.BoundsCenter, ML.BoundsCenter, sizeof(GML.BoundsCenter));
+                        GML.BoundsRadius = ML.BoundsRadius;
+                        std::memcpy(GML.ConeApex, ML.ConeApex, sizeof(GML.ConeApex));
+                        GML.ConeCutoff = 1.0f;
+                        std::memcpy(GML.ConeAxis, ML.ConeAxis, sizeof(GML.ConeAxis));
+                        GML.FirstDrawIndex = BaseDrawIndex + ML.FirstDrawIndex;
+                        GML.VertexCount = ML.VertexCount & 0xFFFFu;
+                        GML.TriangleCount = (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].IsTranslucent()) ? 0u : ML.TriangleCount;
+                        GML.MaterialIndex = Range.MaterialBase + LocalMatIdx;
+                        GML.FirstUniqueVertex = 0u;
+                        Meshlets.push_back(GML);
+                    }
+                    ClusterLODInfos.push_back(DAG.ClusterLODInfos[ci]);
+                }
+
+                // Rebase model BVH nodes into global BVHNodes pool
+                const uint32 BaseBVHOffset = static_cast<uint32>(BVHNodes.size());
+                Range.RootBVHNodeIndex = BaseBVHOffset;
+                for (FGPUBVHNode N : DAG.BVHNodes)
+                {
+                    if ((N.ChildCount & 0x80000000u) != 0u)
+                    {
+                        N.ChildOffset += Range.MeshletOffset;
+                    }
+                    else
+                    {
+                        N.ChildOffset += BaseBVHOffset;
+                    }
+                    BVHNodes.push_back(N);
+                }
+                MaxBVHDepth = std::max(MaxBVHDepth, DAG.BVHNodes[0].Level + 1u);
+            }
+
             Range.RTOpaqueFirstTri = static_cast<uint32>(RTOpaqueIndices.size() / 3u);
             Range.RTOpaqueTriCount = static_cast<uint32>(ModelOpaqueIdx.size() / 3u);
             if (!ModelOpaqueIdx.empty())
@@ -300,6 +361,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         Inst.MeshletCount = Range.MeshletCount;
         Inst.MaterialBase = Range.MaterialBase | (Proxy->bCastShadow ? 0u : 0x80000000u);
         Instances.push_back(Inst);
+        InstanceBVHRoots.push_back(Range.RootBVHNodeIndex);
         if (Range.RTOpaqueTriCount > 0u)
         {
             RTInstanceInfos.emplace_back(Range.BaseVertex, Range.RTOpaqueFirstTri, Range.RTOpaqueTriCount, InstanceID);
@@ -387,6 +449,29 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
           EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::ShaderDeviceAddress,
           "GPUScene_MeshletInstances" },
         MeshletInstances.data());
+
+    // Also create ClusterDAG & 4-ary BVH buffers for 3-stage GPU hierarchical culling
+    if (!ClusterLODInfos.empty() && !BVHNodes.empty() && !InstanceBVHRoots.empty())
+    {
+        ClusterLODInfoBuffer = RHI.CreateBuffer(
+            { ClusterLODInfos.size() * sizeof(FGPUClusterLODInfo), sizeof(FGPUClusterLODInfo),
+              EBufferUsageFlags::StorageBuffer, "GPUScene_ClusterLODInfos" },
+            ClusterLODInfos.data());
+        BVHNodeBuffer = RHI.CreateBuffer(
+            { BVHNodes.size() * sizeof(FGPUBVHNode), sizeof(FGPUBVHNode),
+              EBufferUsageFlags::StorageBuffer, "GPUScene_BVHNodes" },
+            BVHNodes.data());
+        InstanceBVHRootBuffer = RHI.CreateBuffer(
+            { InstanceBVHRoots.size() * sizeof(uint32), sizeof(uint32),
+              EBufferUsageFlags::StorageBuffer, "GPUScene_InstanceBVHRoots" },
+            InstanceBVHRoots.data());
+        TotalBVHNodeCount = static_cast<uint32>(BVHNodes.size());
+    }
+    else
+    {
+        TotalBVHNodeCount = 0;
+        MaxBVHDepth = 0;
+    }
 
     MaterialBuffer = RHI.CreateBuffer(
         { MatBytes, sizeof(FGPUMaterialData),
@@ -1300,6 +1385,11 @@ void FGPUScene::Shutdown()
     MeshletInstanceBuffer.reset();
     MeshletBuffer.reset();
     InstanceBuffer.reset();
+    ClusterLODInfoBuffer.reset();
+    BVHNodeBuffer.reset();
+    InstanceBVHRootBuffer.reset();
+    TotalBVHNodeCount = 0;
+    MaxBVHDepth = 0;
     MaterialBuffer.reset();
     VertexPoolBuffer.reset();
     IndexPoolBuffer.reset();

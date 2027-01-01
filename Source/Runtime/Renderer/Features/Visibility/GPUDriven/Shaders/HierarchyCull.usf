@@ -66,6 +66,63 @@ float ComputeProjectedErrorPx(float3 WorldCenter, float ErrorWorld, in FVisCullC
     return (ErrorWorld / Dist) * ProjScaleY;
 }
 
+bool ProjectSphereAxis(float u, float z, float r, float projScale, out float outMin, out float outMax)
+{
+    float d2 = u * u + z * z;
+    float denom = d2 - r * r;
+    if (denom <= 1e-6) { outMin = -1.0; outMax = 1.0; return false; }
+    float t = sqrt(denom);
+    float dLow  = t * z + r * u;
+    float dHigh = t * z - r * u;
+    if (dLow <= 1e-5 || dHigh <= 1e-5) { outMin = -1.0; outMax = 1.0; return false; }
+    float v0 = projScale * (t * u - r * z) / dLow;
+    float v1 = projScale * (t * u + r * z) / dHigh;
+    outMin = min(v0, v1);
+    outMax = max(v0, v1);
+    return true;
+}
+
+bool TestSphereHiZ(
+    in FVisCullCameraGPU CamU,
+    float3 WorldCenter,
+    float WorldRadius,
+    bool bUsePrev)
+{
+    if (PC.HiZWidth == 0u || PC.HiZHeight == 0u || PC.HiZMipCount == 0u) return true;
+    float4x4 ViewM = bUsePrev ? UnpackMat4(CamU.PrevView) : UnpackMat4(CamU.CurrView);
+    float P00 = bUsePrev ? CamU.PrevProjP00 : CamU.CurrProjP00;
+    float P11 = bUsePrev ? CamU.PrevProjP11 : CamU.CurrProjP11;
+    float NearZ = bUsePrev ? CamU.PrevNearZ : CamU.CurrNearZ;
+
+    float3 VC = mul(ViewM, float4(WorldCenter, 1.0)).xyz;
+    float NearestZ = VC.z - WorldRadius;
+    if (NearestZ <= NearZ || VC.z <= WorldRadius + 1e-4) return true;
+
+    float MinX, MaxX, MinY, MaxY;
+    if (!ProjectSphereAxis(VC.x, VC.z, WorldRadius, P00, MinX, MaxX) ||
+        !ProjectSphereAxis(VC.y, VC.z, WorldRadius, P11, MinY, MaxY))
+    {
+        return true;
+    }
+    if (bUsePrev && (MinX < -1.0 || MaxX > 1.0 || MinY < -1.0 || MaxY > 1.0)) return true;
+
+    float MaxClipZ = NearZ / NearestZ;
+    float2 UVMin = clamp(float2(MinX, MinY) * 0.5 + 0.5, 0.0, 1.0);
+    float2 UVMax = clamp(float2(MaxX, MaxY) * 0.5 + 0.5, 0.0, 1.0);
+    float2 ExtentPx = (UVMax - UVMin) * float2((float)PC.HiZWidth, (float)PC.HiZHeight);
+    float MaxDim = max(ExtentPx.x, ExtentPx.y);
+    float Mip = clamp(ceil(log2(max(MaxDim, 1.0))), 0.0, (float)(PC.HiZMipCount - 1u));
+
+    Texture2D HiZTex = BindlessTextures[NonUniformResourceIndex(PC.HiZTexIdx)];
+    SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    float D0 = HiZTex.SampleLevel(Samp, float2(UVMin.x, UVMin.y), Mip).r;
+    float D1 = HiZTex.SampleLevel(Samp, float2(UVMax.x, UVMin.y), Mip).r;
+    float D2 = HiZTex.SampleLevel(Samp, float2(UVMin.x, UVMax.y), Mip).r;
+    float D3 = HiZTex.SampleLevel(Samp, float2(UVMax.x, UVMax.y), Mip).r;
+    float MinHiZ = min(min(D0, D1), min(D2, D3));
+    return MaxClipZ >= MinHiZ; // Reverse-Z: visible if closer than or equal to farthest depth
+}
+
 // ----------------------------------------------------------------------------
 // Helper: Convert atomic count buffer -> VkDispatchIndirectCommand (64 threads/group)
 // ----------------------------------------------------------------------------
@@ -228,6 +285,7 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
     FGPUMeshletInstance Cand = CandBuf.Load<FGPUMeshletInstance>(QueueIdx * sizeof(FGPUMeshletInstance));
     FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Cand.InstanceID * sizeof(FGPUSceneInstance));
     FGPUMeshlet ML = MeshletBuf.Load<FGPUMeshlet>(Cand.GlobalMeshletID * sizeof(FGPUMeshlet));
+    if (ML.TriangleCount == 0u) return;
     FGPUClusterLODInfo Info = LODInfoBuf.Load<FGPUClusterLODInfo>(Cand.GlobalMeshletID * sizeof(FGPUClusterLODInfo));
 
     float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
@@ -258,6 +316,75 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
         {
             return;
         }
+    }
+
+    if ((PC.Flags & 1u) != 0u)
+    {
+        float4x4 PrevM = UnpackMat4FromArray(Inst.PrevWorldMatrix);
+        float PrevScale = MaxAxisScale(PrevM);
+        float3 PrevWorldC = mul(PrevM, float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], 1.0)).xyz;
+        float PrevWorldR = ML.BoundsRadius * PrevScale;
+        if (!TestSphereHiZ(CamU, PrevWorldC, PrevWorldR, true))
+        {
+            RWByteAddressBuffer OccOut = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedBufIdx)];
+            RWByteAddressBuffer OccCnt = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedCountBufIdx)];
+            uint OccIdx = 0u;
+            OccCnt.InterlockedAdd(0u, 1u, OccIdx);
+            if (OccIdx < PC.MaxQueueCapacity)
+            {
+                OccOut.Store<FGPUMeshletInstance>(OccIdx * sizeof(FGPUMeshletInstance), Cand);
+            }
+            return;
+        }
+    }
+
+    uint WriteIdx = 0u;
+    DrawCountOut.InterlockedAdd(0u, 1u, WriteIdx);
+    if (WriteIdx < PC.MaxQueueCapacity)
+    {
+        FGPUDrawIndexedIndirectCommand Cmd;
+        Cmd.IndexCount = ML.TriangleCount * 3u;
+        Cmd.InstanceCount = 1u;
+        Cmd.FirstIndex = ML.FirstDrawIndex;
+        Cmd.VertexOffset = (int)Inst.BaseVertex;
+        Cmd.FirstInstance = (Cand.InstanceID & 0xFFFFu) | ((Cand.GlobalMeshletID & 0xFFFFu) << 16u);
+        DrawArgsOut.Store<FGPUDrawIndexedIndirectCommand>(WriteIdx * sizeof(FGPUDrawIndexedIndirectCommand), Cmd);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage 3b: Phase 2 Disocclusion Re-test against Current-Frame Phase 1 Hi-Z
+// ----------------------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void Phase2ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer CountInBuf = BindlessBuffers[NonUniformResourceIndex(PC.CountInBufIdx)];
+    FUIntElemGPU CntElem = CountInBuf.Load<FUIntElemGPU>(0u);
+    uint ActiveCount = min(CntElem.Value, PC.MaxQueueCapacity);
+    uint QueueIdx = DTid.x;
+    if (QueueIdx >= ActiveCount) return;
+
+    ByteAddressBuffer CamBuf = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer MeshletBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer CandBuf = BindlessBuffers[NonUniformResourceIndex(PC.QueueInBufIdx)];
+
+    RWByteAddressBuffer DrawArgsOut = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawArgsBufIdx)];
+    RWByteAddressBuffer DrawCountOut = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawCountBufIdx)];
+
+    FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
+    FGPUMeshletInstance Cand = CandBuf.Load<FGPUMeshletInstance>(QueueIdx * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Cand.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML = MeshletBuf.Load<FGPUMeshlet>(Cand.GlobalMeshletID * sizeof(FGPUMeshlet));
+
+    float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
+    float MaxScale = MaxAxisScale(WorldM);
+    float3 WorldC = mul(WorldM, float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], 1.0)).xyz;
+    float WorldR = ML.BoundsRadius * MaxScale;
+
+    if (!TestSphereHiZ(CamU, WorldC, WorldR, false))
+    {
+        return;
     }
 
     uint WriteIdx = 0u;
