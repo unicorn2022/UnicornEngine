@@ -114,7 +114,88 @@ void HiZDownsampleCS(uint3 DTid : SV_DispatchThreadID)
     BindlessStorageImagesF[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = MinDepth;
 }
 
-// Single-dispatch multi-mip SPD reduction for up to 4 levels from SrcMip (max 32x32) down to 1x1.
+// Single-dispatch multi-mip reduction up to 4 levels per batch inside groupshared memory.
+// Reuse 24B FHiZPushConstants for HiZSpdTailCS (<= 64x64) and provide HiZSpdBatchCS for larger even chains.
+[numthreads(16, 16, 1)]
+void HiZSpdBatchCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint3 DTid : SV_DispatchThreadID)
+{
+    uint SrcW = PC.SrcWidth;
+    uint SrcH = PC.SrcHeight;
+    uint NumOut = min(PC.DstHeight, 4u);
+    uint DstUavs[4] = {
+        PC.DstUavIdx & 0xFFFFu,
+        (PC.DstUavIdx >> 16u) & 0xFFFFu,
+        PC.DstWidth & 0xFFFFu,
+        (PC.DstWidth >> 16u) & 0xFFFFu
+    };
+
+    RWTexture2D<float> SrcMip = BindlessStorageImagesF[NonUniformResourceIndex(PC.SrcIdx)];
+    int2 BaseC = int2(DTid.xy * 2u);
+    int2 MaxC = int2(int(SrcW) - 1, int(SrcH) - 1);
+
+    float M = 1.0;
+    uint OutW = max(1u, SrcW / 2u);
+    uint OutH = max(1u, SrcH / 2u);
+    if (DTid.x < OutW && DTid.y < OutH)
+    {
+        float D0 = SrcMip[clamp(BaseC + int2(0, 0), int2(0, 0), MaxC)];
+        float D1 = SrcMip[clamp(BaseC + int2(1, 0), int2(0, 0), MaxC)];
+        float D2 = SrcMip[clamp(BaseC + int2(0, 1), int2(0, 0), MaxC)];
+        float D3 = SrcMip[clamp(BaseC + int2(1, 1), int2(0, 0), MaxC)];
+        M = min(min(D0, D1), min(D2, D3));
+        BindlessStorageImagesF[NonUniformResourceIndex(DstUavs[0])][DTid.xy] = M;
+    }
+    gsTailA[GTid.y][GTid.x] = M;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (NumOut >= 2u && GTid.x < 8u && GTid.y < 8u)
+    {
+        uint2 C1 = Gid.xy * 8u + GTid.xy;
+        uint W1 = max(1u, OutW / 2u);
+        uint H1 = max(1u, OutH / 2u);
+        float M1 = min(
+            min(gsTailA[GTid.y * 2u][GTid.x * 2u], gsTailA[GTid.y * 2u][GTid.x * 2u + 1u]),
+            min(gsTailA[GTid.y * 2u + 1u][GTid.x * 2u], gsTailA[GTid.y * 2u + 1u][GTid.x * 2u + 1u]));
+        gsTailB[GTid.y][GTid.x] = M1;
+        if (C1.x < W1 && C1.y < H1)
+        {
+            BindlessStorageImagesF[NonUniformResourceIndex(DstUavs[1])][C1] = M1;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (NumOut >= 3u && GTid.x < 4u && GTid.y < 4u)
+    {
+        uint2 C2 = Gid.xy * 4u + GTid.xy;
+        uint W2 = max(1u, OutW / 4u);
+        uint H2 = max(1u, OutH / 4u);
+        float M2 = min(
+            min(gsTailB[GTid.y * 2u][GTid.x * 2u], gsTailB[GTid.y * 2u][GTid.x * 2u + 1u]),
+            min(gsTailB[GTid.y * 2u + 1u][GTid.x * 2u], gsTailB[GTid.y * 2u + 1u][GTid.x * 2u + 1u]));
+        gsTailA[GTid.y][GTid.x] = M2;
+        if (C2.x < W2 && C2.y < H2)
+        {
+            BindlessStorageImagesF[NonUniformResourceIndex(DstUavs[2])][C2] = M2;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (NumOut >= 4u && GTid.x < 2u && GTid.y < 2u)
+    {
+        uint2 C3 = Gid.xy * 2u + GTid.xy;
+        uint W3 = max(1u, OutW / 8u);
+        uint H3 = max(1u, OutH / 8u);
+        float M3 = min(
+            min(gsTailA[GTid.y * 2u][GTid.x * 2u], gsTailA[GTid.y * 2u][GTid.x * 2u + 1u]),
+            min(gsTailA[GTid.y * 2u + 1u][GTid.x * 2u], gsTailA[GTid.y * 2u + 1u][GTid.x * 2u + 1u]));
+        if (C3.x < W3 && C3.y < H3)
+        {
+            BindlessStorageImagesF[NonUniformResourceIndex(DstUavs[3])][C3] = M3;
+        }
+    }
+}
+
+// Single-dispatch multi-mip SPD reduction for up to 4 levels from SrcMip (max 64x64) down to 1x1.
 // PackDstUav0..3 packed in PC.DstUavIdx / SrcIdx? Wait: we simply pass DstWidth/DstHeight as packed UAV indices?
 // No: use a separate 4-level reduction inside HiZBuild.usf reading SrcIdx directly and writing
 // DstUavIdx[0..3] packed as 16-bit pairs into DstUavIdx / DstWidth / DstHeight!
