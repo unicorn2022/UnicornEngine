@@ -101,6 +101,7 @@ bool ProjectSphereViewSpace(
 }
 
 bool TestSphereVisible(
+    in FVisCullCameraGPU CamU,
     float3 WorldCenter,
     float WorldRadius,
     float3 PrevWorldCenter,
@@ -115,30 +116,14 @@ bool TestSphereVisible(
 {
     bOutOccludedByHiZ = false;
 
-    // Exact 6-plane Reversed-Z frustum sphere culling (handles spheres strictly behind the near plane)
-    float4 R0 = CurrViewProj[0];
-    float4 R1 = CurrViewProj[1];
-    float4 R2 = CurrViewProj[2];
-    float4 R3 = CurrViewProj[3];
-    float4 Planes[6] = {
-        R3 + R0, // Left
-        R3 - R0, // Right
-        R3 + R1, // Bottom
-        R3 - R1, // Top
-        R2,      // Far  (Reversed-Z: z >= 0)
-        R3 - R2  // Near (Reversed-Z: z <= w)
-    };
+    // Exact 6-plane CPU pre-normalized Reversed-Z frustum sphere culling
     [unroll]
     for (uint p = 0; p < 6; ++p)
     {
-        float Len = length(Planes[p].xyz);
-        if (Len > 1e-6)
+        float4 Plane = CamU.FrustumPlanes[p];
+        if (dot(Plane.xyz, WorldCenter) + Plane.w < -WorldRadius)
         {
-            float Dist = (dot(Planes[p].xyz, WorldCenter) + Planes[p].w) / Len;
-            if (Dist < -WorldRadius)
-            {
-                return false;
-            }
+            return false;
         }
     }
 
@@ -284,6 +269,7 @@ bool EvaluateMeshletVisible(uint MeshletInstID, bool bCheckHiZ, out bool bOutOcc
     }
 
     return TestSphereVisible(
+        CamU,
         WorldCenter, WorldRadius,
         PrevWorldCenter, PrevWorldRadius,
         CurrViewProj, CurrView, PrevView,
@@ -441,6 +427,10 @@ void CullGlobalScanCS(uint3 GTid : SV_GroupThreadID)
     uint NumBlocks = (PC.MeshletInstanceCount + 255u) / 256u;
     RWByteAddressBuffer BlockSumsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.CullBlockSumsIdx)];
 
+    uint WaveSize = WaveGetLaneCount();
+    uint WaveId   = Tid / WaveSize;
+    uint NumWaves = (256u + WaveSize - 1u) / WaveSize;
+
     uint RunningBase = 0u;
     for (uint Base = 0u; Base < NumBlocks; Base += 256u)
     {
@@ -449,21 +439,31 @@ void CullGlobalScanCS(uint3 GTid : SV_GroupThreadID)
             ? BlockSumsBuf.Load<FUIntElemGPU>(BlockIdx * sizeof(FUIntElemGPU)).Value
             : 0u;
 
-        GCullScan[Tid] = Val;
+        uint WaveExcl  = WavePrefixSum(Val);
+        uint WaveTotal = WaveActiveSum(Val);
+        if (WaveIsFirstLane())
+        {
+            GWaveSums[WaveId] = WaveTotal;
+        }
         GroupMemoryBarrierWithGroupSync();
 
-        [unroll]
-        for (uint Offset = 1u; Offset < 256u; Offset <<= 1u)
+        if (WaveId == 0u)
         {
-            uint AddVal = (Tid >= Offset) ? GCullScan[Tid - Offset] : 0u;
-            GroupMemoryBarrierWithGroupSync();
-            GCullScan[Tid] += AddVal;
-            GroupMemoryBarrierWithGroupSync();
+            uint WVal  = (Tid < NumWaves) ? GWaveSums[Tid] : 0u;
+            uint WExcl = WavePrefixSum(WVal);
+            uint WSum  = WaveActiveSum(WVal);
+            if (Tid < NumWaves)
+            {
+                GWaveSums[Tid] = WExcl;
+            }
+            if (Tid == 0u)
+            {
+                GCullScan[0] = WSum;
+            }
         }
+        GroupMemoryBarrierWithGroupSync();
 
-        uint Incl = GCullScan[Tid];
-        uint Excl = RunningBase + (Incl - Val);
-
+        uint Excl = RunningBase + GWaveSums[WaveId] + WaveExcl;
         if (BlockIdx < NumBlocks)
         {
             FUIntElemGPU OutElem;
@@ -471,7 +471,7 @@ void CullGlobalScanCS(uint3 GTid : SV_GroupThreadID)
             BlockSumsBuf.Store<FUIntElemGPU>(BlockIdx * sizeof(FUIntElemGPU), OutElem);
         }
 
-        RunningBase += GCullScan[255u];
+        RunningBase += GCullScan[0];
         GroupMemoryBarrierWithGroupSync();
     }
 
@@ -481,6 +481,52 @@ void CullGlobalScanCS(uint3 GTid : SV_GroupThreadID)
         FUIntElemGPU TotalElem;
         TotalElem.Value = RunningBase;
         CntBuf.Store<FUIntElemGPU>(0u, TotalElem);
+    }
+}
+
+// Indirect-dispatched Phase 2 culling over ONLY clusters flagged Hi-Z occluded in Phase 1.
+// Skips redundant frustum & normal-cone tests (already passed in Phase 1).
+[numthreads(1, 1, 1)]
+void BuildPhase2DispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer OccCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
+    RWByteAddressBuffer DispArgs = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
+    uint OccCount = OccCntBuf.Load<FUIntElemGPU>(0u).Value;
+    FGPUDrawMeshTasksIndirectCommand Cmd;
+    Cmd.GroupCountX = (OccCount > 0u) ? ((OccCount + 255u) / 256u) : 0u;
+    Cmd.GroupCountY = 1u;
+    Cmd.GroupCountZ = 1u;
+    DispArgs.Store<FGPUDrawMeshTasksIndirectCommand>(0u, Cmd);
+}
+
+[numthreads(256, 1, 1)]
+void Phase2OccludedCullCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer OccCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.OccludedCountIdx)];
+    uint OccCount = OccCntBuf.Load<FUIntElemGPU>(0u).Value;
+    if (DTid.x >= OccCount)
+    {
+        return;
+    }
+    ByteAddressBuffer OccListBuf = BindlessBuffers[NonUniformResourceIndex(PC.OccludedListIdx)];
+    uint MeshletInstID = OccListBuf.Load<FUIntElemGPU>(DTid.x * sizeof(FUIntElemGPU)).Value;
+    bool bStillOccluded = false;
+    bool bVisible = EvaluateMeshletVisible(MeshletInstID, true, bStillOccluded);
+    uint Slot = WavePrefixCountBits(bVisible);
+    uint Total = WaveActiveCountBits(bVisible);
+    uint Base = 0u;
+    if (Total > 0u && WaveIsFirstLane())
+    {
+        RWByteAddressBuffer CntBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawCountIdx)];
+        CntBuf.InterlockedAdd(0u, Total, Base);
+    }
+    Base = WaveReadLaneFirst(Base);
+    if (bVisible)
+    {
+        RWByteAddressBuffer ArgsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawArgsIdx)];
+        FUIntElemGPU Elem;
+        Elem.Value = MeshletInstID;
+        ArgsBuf.Store<FUIntElemGPU>((Base + Slot) * sizeof(FUIntElemGPU), Elem);
     }
 }
 

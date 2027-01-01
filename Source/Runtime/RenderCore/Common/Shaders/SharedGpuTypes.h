@@ -143,7 +143,7 @@ struct FGPUMaterialData
     float ClearCoat;
     float ClearCoatRoughness;
     float NormalScale;
-    UNICORN_UINT SubsurfaceColorRGB; // packed R8G8B8A8 or reserved flags
+    UNICORN_UINT PackedTexLog2Area; // 4x uint8: Albedo/MR/Emissive/Normal 0.5*log2(W*H)*16
 #ifdef __cplusplus
     FGPUMaterialData()
     {
@@ -158,7 +158,7 @@ struct FGPUMaterialData
         ClearCoat = 0.0f;
         ClearCoatRoughness = 0.1f;
         NormalScale = 1.0f;
-        SubsurfaceColorRGB = 0u;
+        PackedTexLog2Area = 0u;
     }
 #endif
 };
@@ -781,7 +781,7 @@ struct FSkinRestVertexGPU
 };
 
 // 144 bytes GPU-Driven culling camera uniform
-// 496 bytes GPU-driven visibility culling camera uniform (matches FCameraMatricesGPU in GPUDrivenVisibilityPass.cpp)
+// 608 bytes GPU-driven visibility culling camera uniform (CPU pre-normalized frustum planes + material/override bindless indices)
 struct FVisCullCameraGPU
 {
     FShaderMat4 CurrViewProj;          //   0..63
@@ -801,7 +801,15 @@ struct FVisCullCameraGPU
     float PrevProjP11;                 // 484..487
     float PrevNearZ;                   // 488..491
     float Pad2;                        // 492..495
+    UNICORN_FLOAT4 FrustumPlanes[6];   // 496..591 (normalized Reverse-Z planes: L, R, B, T, Far, Near)
+    UNICORN_UINT   MaterialBufferIdx;  // 592..595
+    UNICORN_UINT   OverrideBufferIdx;  // 596..599
+    UNICORN_UINT   Pad3;               // 600..603
+    UNICORN_UINT   Pad4;               // 604..607
 };
+#ifdef __cplusplus
+static_assert(sizeof(FVisCullCameraGPU) == 608, "FVisCullCameraGPU must be 608 bytes");
+#endif
 
 // 192 bytes per-shadow-view GPU culling descriptor (shared across CSM cascades and point-light cube faces)
 struct FShadowCullViewGPU
@@ -1011,7 +1019,7 @@ static_assert(sizeof(FTranslucentViewUniformGPU) == 112, "FTranslucentViewUnifor
 static_assert(sizeof(FTranslucentAssetGPU) == 128, "FTranslucentAssetGPU must be 128 bytes");
 static_assert(sizeof(FTranslucentProcGPU) == 96, "FTranslucentProcGPU must be 96 bytes");
 static_assert(sizeof(FSkinRestVertexGPU) == 64, "FSkinRestVertexGPU must be 64 bytes");
-static_assert(sizeof(FVisCullCameraGPU) == 496, "FVisCullCameraGPU must be 496 bytes");
+static_assert(sizeof(FVisCullCameraGPU) == 608, "FVisCullCameraGPU must be 608 bytes");
 static_assert(sizeof(FShadowCullViewGPU) == 192, "FShadowCullViewGPU must be 192 bytes");
 static_assert(sizeof(FShadowTaskArgsSlotGPU) == 16, "FShadowTaskArgsSlotGPU must be 16 bytes");
 static_assert(sizeof(FClusterGridEntryGPU) == 8, "FClusterGridEntryGPU must be 8 bytes");

@@ -337,7 +337,35 @@ uint CompactVisRasterPS(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID) : 
     return Meta.PackedVisID;
 }
 
-uint CompactVisRasterOpaquePS(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
+struct FCompactOpaqueVSOutput
+{
+    float4 Position : SV_POSITION;
+};
+
+FCompactOpaqueVSOutput CompactVisRasterOpaqueVS(uint VertexID : SV_VertexID)
+{
+    ByteAddressBuffer MetaBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    ByteAddressBuffer MLInstBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer InstBuf    = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer CompIdxBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedIndexBufIdx)];
+    ByteAddressBuffer VtxBuf     = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+
+    uint TriSlot = VertexID / 3u;
+    uint GlobalVertIdx = CompIdxBuf.Load<FUIntElemGPU>(VertexID * sizeof(FUIntElemGPU)).Value;
+    FStaticMeshVertexGPU V = VtxBuf.Load<FStaticMeshVertexGPU>(GlobalVertIdx * sizeof(FStaticMeshVertexGPU));
+
+    FCompactedTriMetaGPU Meta = MetaBuf.Load<FCompactedTriMetaGPU>(TriSlot * sizeof(FCompactedTriMetaGPU));
+    uint MeshletInstID = (Meta.PackedVisID >> 7u) - 1u;
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+
+    FCompactOpaqueVSOutput Out;
+    Out.Position = mul(PC.ViewProj, mul(WorldMat, float4(V.Position, 1.0)));
+    return Out;
+}
+
+uint CompactVisRasterOpaquePS(uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
     ByteAddressBuffer MetaBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
     FCompactedTriMetaGPU Meta = MetaBuf.Load<FCompactedTriMetaGPU>(PrimID * sizeof(FCompactedTriMetaGPU));
