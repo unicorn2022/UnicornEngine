@@ -350,7 +350,12 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         TraceReads.push_back({ PrevVisH, ERHIAccess::SRVCompute });
     }
 
-    Builder.AddPass("DDGI_RayTrace", TraceReads, {},
+    FRDGBufferHandle RayRadianceH = Builder.RegisterExternalBuffer(
+        "DDGI_RayRadiance", RayRadianceBuffer, ERHIAccess::SRVCompute);
+    Builder.QueueBufferExtraction(RayRadianceH, ERHIAccess::SRVCompute);
+
+    Builder.AddPass("DDGI_RayTrace", TraceReads, {}, {},
+        { { RayRadianceH, ERHIAccess::UAVCompute } },
         [this, ActiveVolBuf, Vol, ActiveLightBuf, Packed = std::move(Packed), PrevIrrH, PrevVisH, bUsePrev](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -359,7 +364,6 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         {
             Cmd.UpdateBuffer(ActiveLightBuf, Packed.data(), Packed.size() * sizeof(FDDGIPointLightGPU));
         }
-        Cmd.TransitionBuffer(RayRadianceBuffer, ERHIAccess::SRVCompute, ERHIAccess::UAVCompute);
         Cmd.SetComputePipeline(RayTracePSO);
         FDDGIRayTracePC PC{};
         PC.VolumeBufIdx      = ActiveVolBuf->GetBindlessIndex();
@@ -369,13 +373,13 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
         PC.LinearSamplerIdx  = LinearClampSampler->GetBindlessIndex();
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(TotalProbes, 1u, 1u);
-        Cmd.TransitionBuffer(RayRadianceBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
     }, /*bNeverCull=*/true);
 
     // Pass 2: Update Octahedral Irradiance Atlas (8x8 + 1px border)
     TArray<FRDGTextureUsage> IrrReads;
     if (bUsePrev) IrrReads.push_back({ PrevIrrH, ERHIAccess::SRVCompute });
     Builder.AddPass("DDGI_UpdateIrradiance", IrrReads, { { CurrIrrH, ERHIAccess::UAVCompute } },
+        { { RayRadianceH, ERHIAccess::SRVCompute } }, {},
         [this, ActiveVolBuf, PrevIrrH, CurrIrrH, bUsePrev](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -394,6 +398,7 @@ FRDGTextureHandle FDDGIPass::AddToRDG(
     TArray<FRDGTextureUsage> VisReads;
     if (bUsePrev) VisReads.push_back({ PrevVisH, ERHIAccess::SRVCompute });
     Builder.AddPass("DDGI_UpdateVisibility", VisReads, { { CurrVisH, ERHIAccess::UAVCompute } },
+        { { RayRadianceH, ERHIAccess::SRVCompute } }, {},
         [this, ActiveVolBuf, PrevVisH, CurrVisH, bUsePrev](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
