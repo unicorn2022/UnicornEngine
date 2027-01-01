@@ -1178,3 +1178,105 @@ float FVulkanDynamicRHI::GetLastFrameGpuTotalMs() const
     std::lock_guard Lock(TimestampMutex);
     return LastFrameGpuTotalMs;
 }
+
+void FVulkanDynamicRHI::HarvestCompletedTimestampsNow()
+{
+    // Caller must have called WaitIdle() beforehand so GPU results are ready.
+    int BestIdx = -1;
+    uint64 BestFrame = 0;
+    for (int i = 0; i < static_cast<int>(GMaxFramesInFlight); ++i)
+    {
+        auto& Sync = FrameSyncs[i];
+        if (Sync.TimestampQueryPool != VK_NULL_HANDLE && Sync.NextQueryIndex > 0)
+        {
+            if (BestIdx < 0 || Sync.FrameNumber >= BestFrame)
+            {
+                BestIdx = i;
+                BestFrame = Sync.FrameNumber;
+            }
+        }
+    }
+    if (BestIdx < 0)
+    {
+        return;
+    }
+
+    auto& Sync = FrameSyncs[BestIdx];
+    uint64 Results[GMaxTimestampQueriesPerFrame]{};
+    const uint32 Count = Sync.NextQueryIndex;
+    if (vkGetQueryPoolResults(Device, Sync.TimestampQueryPool, 0, Count,
+        Count * sizeof(uint64), Results, sizeof(uint64),
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
+    {
+        auto TickToCpuUs = [&](uint64 Tick) -> uint64
+        {
+            const int64 DeltaTicks = static_cast<int64>(Tick - Sync.CalibGpuTick);
+            const double DeltaUs = static_cast<double>(DeltaTicks) * static_cast<double>(TimestampPeriodNs) * 0.001;
+            const int64 AbsUs = static_cast<int64>(Sync.CalibCpuUs) + static_cast<int64>(std::llround(DeltaUs));
+            return (AbsUs > 0) ? static_cast<uint64>(AbsUs) : 0ull;
+        };
+
+        {
+            std::lock_guard Lock(TimestampMutex);
+            PassGpuTimesMs.clear();
+            for (const auto& Rec : Sync.PendingTimestamps)
+            {
+                if (Rec.EndQuery > Rec.StartQuery && Rec.EndQuery < Count)
+                {
+                    const double DeltaNs = static_cast<double>(Results[Rec.EndQuery] - Results[Rec.StartQuery]) * TimestampPeriodNs;
+                    PassGpuTimesMs[Rec.PassName] = static_cast<float>(DeltaNs * 1e-6);
+                }
+            }
+            if (Sync.FrameBeginQuery < Count && Sync.FrameEndQuery < Count &&
+                Results[Sync.FrameEndQuery] >= Results[Sync.FrameBeginQuery])
+            {
+                const double TotalNs = static_cast<double>(Results[Sync.FrameEndQuery] - Results[Sync.FrameBeginQuery]) * TimestampPeriodNs;
+                LastFrameGpuTotalMs = static_cast<float>(TotalNs * 1e-6);
+            }
+        }
+
+        if (Sync.bHasCalibration &&
+            Sync.FrameBeginQuery < Count && Sync.FrameEndQuery < Count &&
+            Results[Sync.FrameEndQuery] >= Results[Sync.FrameBeginQuery])
+        {
+            const uint64 FrameStartUs = TickToCpuUs(Results[Sync.FrameBeginQuery]);
+            const uint64 FrameEndUs = TickToCpuUs(Results[Sync.FrameEndQuery]);
+
+            FThreadSpanEvent GpuOuter{};
+            GpuOuter.FrameIndex = Sync.FrameNumber;
+            GpuOuter.Lane = EThreadLane::GPUQueue;
+            GpuOuter.Category = ESpanCategory::DrawCompute;
+            GpuOuter.Depth = 0;
+            GpuOuter.StartUs = FrameStartUs;
+            GpuOuter.EndUs = std::max(FrameEndUs, FrameStartUs);
+            std::snprintf(GpuOuter.Name, sizeof(GpuOuter.Name), "GPU Frame");
+            FThreadTimelineProfiler::Get().RecordSpan(GpuOuter);
+
+            for (const auto& Rec : Sync.PendingTimestamps)
+            {
+                if (Rec.EndQuery > Rec.StartQuery && Rec.EndQuery < Count)
+                {
+                    const uint64 SUs = TickToCpuUs(Results[Rec.StartQuery]);
+                    const uint64 EUs = TickToCpuUs(Results[Rec.EndQuery]);
+                    if (EUs > SUs)
+                    {
+                        FThreadSpanEvent Ev{};
+                        Ev.FrameIndex = Sync.FrameNumber;
+                        Ev.Lane = EThreadLane::GPUQueue;
+                        Ev.Category = ClassifyGpuPassName(Rec.PassName);
+                        Ev.Depth = 1;
+                        Ev.StartUs = SUs;
+                        Ev.EndUs = EUs;
+                        std::snprintf(Ev.Name, sizeof(Ev.Name), "%s", Rec.PassName.c_str());
+                        FThreadTimelineProfiler::Get().RecordSpan(Ev);
+                    }
+                }
+            }
+        }
+    }
+    Sync.PendingTimestamps.clear();
+    Sync.NextQueryIndex = 0;
+    Sync.FrameBeginQuery = UINT32_MAX;
+    Sync.FrameEndQuery = UINT32_MAX;
+    Sync.bHasCalibration = false;
+}

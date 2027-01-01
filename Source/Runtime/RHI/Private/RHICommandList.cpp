@@ -51,6 +51,7 @@ void FRHICommandList::EnsurePacket()
 
 void FRHICommandList::BeginFrame(uint64 FrameNumber)
 {
+    WorkCounters = FRHICommandWorkCounters{};
     if (CurrentPacket)
     {
         CurrentPacket->Reset(FrameNumber);
@@ -128,6 +129,7 @@ void FRHICommandList::RHIMemoryBarrier(ERHIAccess Before, ERHIAccess After)
 void FRHICommandList::BeginRendering(const FRHIRenderingInfo& Info)
 {
     EnsurePacket();
+    ++WorkCounters.BeginRenderingCount;
     const size_t ColorCount = Info.ColorAttachments.size();
     const size_t ExtraBytes = ColorCount * sizeof(FRHICmdColorAttachment);
 
@@ -223,6 +225,7 @@ void FRHICommandList::BindIndexBuffer(const FRHIBufferRef& Buffer, uint64 Offset
 void FRHICommandList::Draw(uint32 VertexCount, uint32 InstanceCount, uint32 FirstVertex, uint32 FirstInstance)
 {
     EnsurePacket();
+    ++WorkCounters.DrawCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDraw>(ERHICommandType::Draw);
     Cmd->VertexCount = VertexCount;
     Cmd->InstanceCount = InstanceCount;
@@ -233,6 +236,7 @@ void FRHICommandList::Draw(uint32 VertexCount, uint32 InstanceCount, uint32 Firs
 void FRHICommandList::DrawIndexed(uint32 IndexCount, uint32 InstanceCount, uint32 FirstIndex, int32 VertexOffset, uint32 FirstInstance)
 {
     EnsurePacket();
+    ++WorkCounters.DrawCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndexed>(ERHICommandType::DrawIndexed);
     Cmd->IndexCount = IndexCount;
     Cmd->InstanceCount = InstanceCount;
@@ -244,6 +248,7 @@ void FRHICommandList::DrawIndexed(uint32 IndexCount, uint32 InstanceCount, uint3
 void FRHICommandList::DrawIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride)
 {
     EnsurePacket();
+    ++WorkCounters.DrawCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndirect>(ERHICommandType::DrawIndirect);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->ArgOffset = ArgOffset;
@@ -254,6 +259,7 @@ void FRHICommandList::DrawIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOff
 void FRHICommandList::DrawIndexedIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride)
 {
     EnsurePacket();
+    ++WorkCounters.DrawCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndirect>(ERHICommandType::DrawIndexedIndirect);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->ArgOffset = ArgOffset;
@@ -264,6 +270,7 @@ void FRHICommandList::DrawIndexedIndirect(const FRHIBufferRef& ArgBuffer, uint64
 void FRHICommandList::DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, const FRHIBufferRef& CountBuffer, uint64 CountOffset, uint32 MaxDrawCount, uint32 Stride)
 {
     EnsurePacket();
+    ++WorkCounters.DrawCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndexedIndirectCount>(ERHICommandType::DrawIndexedIndirectCount);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->CountBuffer = CurrentPacket->KeepAlive(CountBuffer);
@@ -276,6 +283,7 @@ void FRHICommandList::DrawIndexedIndirectCount(const FRHIBufferRef& ArgBuffer, u
 void FRHICommandList::DrawMeshTasksIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset, uint32 DrawCount, uint32 Stride)
 {
     EnsurePacket();
+    ++WorkCounters.DrawCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDrawIndirect>(ERHICommandType::DrawMeshTasksIndirect);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->ArgOffset = ArgOffset;
@@ -286,6 +294,7 @@ void FRHICommandList::DrawMeshTasksIndirect(const FRHIBufferRef& ArgBuffer, uint
 void FRHICommandList::Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 GroupCountZ)
 {
     EnsurePacket();
+    ++WorkCounters.DispatchCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDispatch>(ERHICommandType::Dispatch);
     Cmd->GroupCountX = GroupCountX;
     Cmd->GroupCountY = GroupCountY;
@@ -295,6 +304,7 @@ void FRHICommandList::Dispatch(uint32 GroupCountX, uint32 GroupCountY, uint32 Gr
 void FRHICommandList::DispatchIndirect(const FRHIBufferRef& ArgBuffer, uint64 ArgOffset)
 {
     EnsurePacket();
+    ++WorkCounters.DispatchCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdDispatchIndirect>(ERHICommandType::DispatchIndirect);
     Cmd->ArgBuffer = CurrentPacket->KeepAlive(ArgBuffer);
     Cmd->ArgOffset = ArgOffset;
@@ -303,6 +313,7 @@ void FRHICommandList::DispatchIndirect(const FRHIBufferRef& ArgBuffer, uint64 Ar
 void FRHICommandList::FillBuffer(const FRHIBufferRef& Buffer, uint64 Offset, uint64 SizeBytes, uint32 Value)
 {
     EnsurePacket();
+    ++WorkCounters.TransferCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdFillBuffer>(ERHICommandType::FillBuffer);
     Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
     Cmd->Offset = Offset;
@@ -317,6 +328,7 @@ void FRHICommandList::CopyBuffer(const FRHIBufferRef& Src, uint64 SrcOffset, con
         return;
     }
     EnsurePacket();
+    ++WorkCounters.TransferCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdCopyBuffer>(ERHICommandType::CopyBuffer);
     Cmd->Src = CurrentPacket->KeepAlive(Src);
     Cmd->SrcOffset = SrcOffset;
@@ -332,6 +344,7 @@ void FRHICommandList::UpdateBuffer(const FRHIBufferRef& Buffer, const void* Data
         return;
     }
     EnsurePacket();
+    ++WorkCounters.TransferCount;
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdUpdateBuffer>(ERHICommandType::UpdateBuffer, static_cast<size_t>(SizeBytes));
     Cmd->Buffer = CurrentPacket->KeepAlive(Buffer);
     Cmd->Offset = Offset;
@@ -381,6 +394,7 @@ void FRHICommandList::BindTopLevelAS(const FRHIAccelerationStructureRef& TLAS, u
 void FRHICommandList::FlushPendingASBuilds()
 {
     EnsurePacket();
+    ++WorkCounters.TransferCount;
     auto* Cmd = static_cast<FRHICmdFlushPendingASBuilds*>(
         CurrentPacket->AllocateCommand(ERHICommandType::FlushPendingASBuilds, sizeof(FRHICmdFlushPendingASBuilds)));
     Cmd->BatchId = GDynamicRHI ? GDynamicRHI->SealPendingASBatch() : 0ull;
@@ -389,6 +403,7 @@ void FRHICommandList::FlushPendingASBuilds()
 void FRHICommandList::ExecuteCustomNative(std::function<void(void*)> Callback)
 {
     EnsurePacket();
+    ++WorkCounters.CustomNativeCount;
     const uint32 Idx = static_cast<uint32>(CurrentPacket->CustomCallbacks.size());
     CurrentPacket->CustomCallbacks.push_back(std::move(Callback));
     auto* Cmd = CurrentPacket->PushCommand<FRHICmdCustomNative>(ERHICommandType::ExecuteCustomNative);

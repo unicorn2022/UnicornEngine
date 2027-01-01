@@ -629,23 +629,227 @@ void SProfilerPanel::DrawThreeThreadTimelineTab(const FSceneGeometryStats& Scene
     }
 }
 
-void SProfilerPanel::Draw(
-    const TArray<FStageRuntimeStats>& Stats,
-    const FSceneGeometryStats& SceneStats,
-    uint32 ActivePasses,
-    uint32 CulledPasses,
-    uint64 PeakTransientBytes,
-    uint64 ValidationErrors,
-    bool bFocusTimelineTab,
-    uint64 AliasedSavedBytes,
-    uint64 GPUSceneBytes)
+void SProfilerPanel::CommitFrozenSnapshot(FProfilerFrozenSnapshot Snapshot)
 {
-    const FString Title = LOCTEXT("Panel_Profiler", "内存与 GPU 剖析器").ToString() + "###ProfilerPanel";
-    if (!ImGui::Begin(Title.c_str()))
+    FrozenSnapshot = std::move(Snapshot);
+    FrozenFrames = FrozenSnapshot.TimelineFrames;
+    FrozenSummary = FrozenSnapshot.TimelineSummary;
+    bHasFrozenSnapshot = true;
+    bPaused = true;
+}
+
+namespace
+{
+    const char* FormatBytesCompact(uint64 Bytes, char* Buf, size_t BufSz)
+    {
+        if (Bytes == 0)
+        {
+            std::snprintf(Buf, BufSz, "-");
+            return Buf;
+        }
+        const double MB = static_cast<double>(Bytes) / (1024.0 * 1024.0);
+        if (MB >= 0.01)
+            std::snprintf(Buf, BufSz, "%.2f MB", MB);
+        else
+            std::snprintf(Buf, BufSz, "%.1f KB", static_cast<double>(Bytes) / 1024.0);
+        return Buf;
+    }
+
+    const char* GetExecKindLabel(ERDGPassExecKind Kind)
+    {
+        switch (Kind)
+        {
+        case ERDGPassExecKind::Raster:           return "Raster";
+        case ERDGPassExecKind::Compute:          return "Compute";
+        case ERDGPassExecKind::RasterAndCompute: return "R+C";
+        case ERDGPassExecKind::Transfer:         return "Transfer";
+        case ERDGPassExecKind::Native:           return "Native";
+        default:                                 return "No-Op";
+        }
+    }
+
+    ImU32 GetExecKindColor(ERDGPassExecKind Kind)
+    {
+        switch (Kind)
+        {
+        case ERDGPassExecKind::Raster:           return IM_COL32(0x3B, 0x82, 0xF6, 255);
+        case ERDGPassExecKind::Compute:          return IM_COL32(0x10, 0xB9, 0x81, 255);
+        case ERDGPassExecKind::RasterAndCompute: return IM_COL32(0xA8, 0x55, 0xF7, 255);
+        case ERDGPassExecKind::Transfer:         return IM_COL32(0xF5, 0x9E, 0x0B, 255);
+        case ERDGPassExecKind::Native:           return IM_COL32(0xEC, 0x48, 0x99, 255);
+        default:                                 return IM_COL32(0x64, 0x74, 0x8B, 255);
+        }
+    }
+
+    const char* GetPixelFormatShort(EPixelFormat Fmt)
+    {
+        switch (Fmt)
+        {
+        case EPixelFormat::R8_UNORM:            return "R8";
+        case EPixelFormat::R8G8B8A8_UNORM:      return "RGBA8";
+        case EPixelFormat::R8G8B8A8_SRGB:       return "RGBA8_sRGB";
+        case EPixelFormat::B8G8R8A8_UNORM:      return "BGRA8";
+        case EPixelFormat::B8G8R8A8_SRGB:       return "BGRA8_sRGB";
+        case EPixelFormat::R16G16_SFLOAT:       return "RG16F";
+        case EPixelFormat::R32G32_SFLOAT:       return "RG32F";
+        case EPixelFormat::R16G16B16A16_UNORM:  return "RGBA16";
+        case EPixelFormat::R16G16B16A16_SFLOAT: return "RGBA16F";
+        case EPixelFormat::R32G32B32A32_SFLOAT: return "RGBA32F";
+        case EPixelFormat::R32_SFLOAT:          return "R32F";
+        case EPixelFormat::R32_UINT:            return "R32U";
+        case EPixelFormat::D32_SFLOAT:          return "D32F";
+        case EPixelFormat::D24_UNORM_S8_UINT:   return "D24S8";
+        default:                                return "Unknown";
+        }
+    }
+
+    void DrawResourceCard(
+        const FRDGPassResourceRef& Res,
+        const std::function<void*(const FString&)>& LookupPreviewTex,
+        float Scale,
+        bool bPaused)
+    {
+        ImGui::PushID(&Res);
+        char SizeBuf[32]{};
+        FormatBytesCompact(Res.SizeBytes, SizeBuf, sizeof(SizeBuf));
+        const char* LifeTag = Res.bIsAliased ? "别名瞬态" : (Res.bIsTransient ? "瞬态" : "持久化");
+
+        if (!Res.bIsTexture)
+        {
+            ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.30f, 1.0f), "[Buffer]");
+            ImGui::SameLine();
+            ImGui::Text("%s  |  %s  |  %s", Res.Name.c_str(), SizeBuf, LifeTag);
+            ImGui::PopID();
+            return;
+        }
+
+        ImGui::Text("%s", Res.Name.c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s %ux%u | %s | %s",
+            GetPixelFormatShort(Res.Format), Res.Width, Res.Height, SizeBuf, LifeTag);
+
+        void* TexId = (LookupPreviewTex && !Res.SnapshotKey.empty()) ? LookupPreviewTex(Res.SnapshotKey) : nullptr;
+        if (TexId)
+        {
+            const float Aspect = (Res.Height > 0) ? (static_cast<float>(Res.Width) / static_cast<float>(Res.Height)) : (16.0f / 9.0f);
+            const float MaxW = 192.0f * Scale;
+            const float MaxH = 108.0f * Scale;
+            float DrawW = MaxW;
+            float DrawH = DrawW / std::max(0.25f, Aspect);
+            if (DrawH > MaxH)
+            {
+                DrawH = MaxH;
+                DrawW = DrawH * Aspect;
+            }
+            ImGui::Image(reinterpret_cast<ImTextureID>(TexId), ImVec2(DrawW, DrawH));
+            if (ImGui::IsItemHovered())
+            {
+                const float ZoomMaxW = 512.0f * Scale;
+                const float ZoomMaxH = 288.0f * Scale;
+                float ZW = ZoomMaxW;
+                float ZH = ZW / std::max(0.25f, Aspect);
+                if (ZH > ZoomMaxH)
+                {
+                    ZH = ZoomMaxH;
+                    ZW = ZH * Aspect;
+                }
+                ImGui::BeginTooltip();
+                ImGui::Text("%s  (%s %ux%u Mips:%u)", Res.Name.c_str(), GetPixelFormatShort(Res.Format), Res.Width, Res.Height, Res.MipLevels);
+                ImGui::TextDisabled("大小: %s  |  生命周期: %s", SizeBuf, LifeTag);
+                ImGui::Image(reinterpret_cast<ImTextureID>(TexId), ImVec2(ZW, ZH));
+                ImGui::EndTooltip();
+            }
+        }
+        else if (Res.Depth > 1)
+        {
+            ImGui::TextDisabled("  [3D 纹理 (%ux%ux%u) 暂不预览]", Res.Width, Res.Height, Res.Depth);
+        }
+        else
+        {
+            ImGui::TextDisabled(bPaused ? "  [当前冻结帧未捕获该纹理]" : "  [等待 GPU 回读捕获...]");
+        }
+        ImGui::PopID();
+    }
+}
+
+FProfilerDrawResult SProfilerPanel::Draw(
+    bool* pOpen,
+    const TArray<FStageRuntimeStats>& LiveStats,
+    const FSceneGeometryStats& LiveSceneStats,
+    uint32 LiveActivePasses,
+    uint32 LiveCulledPasses,
+    uint64 LivePeakTransientBytes,
+    uint64 LiveValidationErrors,
+    bool bFocusTimelineTab,
+    uint64 LiveAliasedSavedBytes,
+    uint64 LiveGPUSceneBytes,
+    std::function<void*(const FString& SnapshotKey)> LookupPreviewTex)
+{
+    FProfilerDrawResult Result;
+    const float Scale = EditorUI::GetEditorUiScale();
+
+    ImGui::SetNextWindowSize(ImVec2(1080.0f * Scale, 720.0f * Scale), ImGuiCond_FirstUseEver);
+    const FString Title = LOCTEXT("Panel_Profiler_Dev", "开发者模式 · 内存与 GPU 剖析器").ToString() + "###ProfilerPanel";
+    if (!ImGui::Begin(Title.c_str(), pOpen, ImGuiWindowFlags_NoDocking))
     {
         ImGui::End();
-        return;
+        return Result;
     }
+
+    // Unified Pause/Freeze Toolbar across both tabs
+    if (!bPaused)
+    {
+        if (ImGui::Button("[||] 暂停抓取 (冻结单帧)"))
+        {
+            bPaused = true;
+            Result.bRequestFreezeCapture = true;
+        }
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.20f, 0.85f, 0.55f, 1.0f), "● 实时采集中");
+    }
+    else
+    {
+        if (ImGui::Button("[>] 恢复实时抓取"))
+        {
+            bPaused = false;
+            bHasFrozenSnapshot = false;
+            Result.bRequestResume = true;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("[◎] 抓取下一帧"))
+        {
+            Result.bRequestFreezeCapture = true;
+        }
+        ImGui::SameLine();
+        if (bHasFrozenSnapshot)
+        {
+            ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f),
+                "■ 已冻结单帧 #%llu — 所有数据与纹理已锁定",
+                static_cast<unsigned long long>(FrozenSnapshot.FrameIndex));
+        }
+        else
+        {
+            ImGui::TextColored(ImVec4(0.96f, 0.62f, 0.04f, 1.0f), "■ 正在冻结单帧...");
+        }
+    }
+    ImGui::SameLine();
+    ImGui::TextDisabled("  |  按 Tab 开关开发者模式");
+    ImGui::Separator();
+
+    const bool bUseFrozen = bPaused && bHasFrozenSnapshot;
+    const TArray<FStageRuntimeStats>& Stats = bUseFrozen ? FrozenSnapshot.StageStats : LiveStats;
+    const FSceneGeometryStats& SceneStats = bUseFrozen ? FrozenSnapshot.SceneStats : LiveSceneStats;
+    const uint32 ActivePasses = bUseFrozen ? FrozenSnapshot.ActivePasses : LiveActivePasses;
+    const uint32 CulledPasses = bUseFrozen ? FrozenSnapshot.CulledPasses : LiveCulledPasses;
+    const uint64 PeakTransientBytes = bUseFrozen ? FrozenSnapshot.PeakTransientBytes : LivePeakTransientBytes;
+    const uint64 AliasedSavedBytes = bUseFrozen ? FrozenSnapshot.AliasedSavedBytes : LiveAliasedSavedBytes;
+    const uint64 GPUSceneBytes = bUseFrozen ? FrozenSnapshot.GPUSceneBytes : LiveGPUSceneBytes;
+    const uint64 ValidationErrors = bUseFrozen ? FrozenSnapshot.ValidationErrors : LiveValidationErrors;
+    const float RealGpuFrameMs = bUseFrozen
+        ? FrozenSnapshot.RealGpuFrameMs
+        : (GDynamicRHI ? GDynamicRHI->GetLastFrameGpuTotalMs() : 0.0f);
+
+    ActiveExpandedPassKeys.clear();
 
     if (ImGui::BeginTabBar("##ProfilerTabs"))
     {
@@ -666,7 +870,6 @@ void SProfilerPanel::Draw(
             ImGui::TextColored(ValidationErrors == 0 ? ImVec4(0.35f, 0.92f, 0.55f, 1.0f) : ImVec4(1.0f, 0.35f, 0.35f, 1.0f),
                 "%llu", static_cast<unsigned long long>(ValidationErrors));
 
-            const float RealGpuFrameMs = GDynamicRHI ? GDynamicRHI->GetLastFrameGpuTotalMs() : 0.0f;
             float SumPassMs = 0.0f;
             uint64 SumStagePersistentBytes = 0;
             for (const auto& S : Stats)
@@ -680,9 +883,19 @@ void SProfilerPanel::Draw(
             ImGui::TextDisabled("真实 GPU 帧总跨度 (FrameBegin~End): %.2f ms   |   各阶段跨度累计 (含并行重叠): %.2f ms",
                 RealGpuFrameMs, SumPassMs);
 
-            // Real VRAM breakdown (VK_EXT_memory_budget + VMA + tracked live objects)
             FRHIMemoryStats MemStats{};
-            if (GDynamicRHI && GDynamicRHI->GetMemoryStats(MemStats))
+            bool bHasMem = false;
+            if (bUseFrozen)
+            {
+                MemStats = FrozenSnapshot.MemStats;
+                bHasMem = FrozenSnapshot.bHasMemStats;
+            }
+            else if (GDynamicRHI)
+            {
+                bHasMem = GDynamicRHI->GetMemoryStats(MemStats);
+            }
+
+            if (bHasMem)
             {
                 constexpr double ToMB = 1.0 / (1024.0 * 1024.0);
                 constexpr double ToGB = 1.0 / (1024.0 * 1024.0 * 1024.0);
@@ -721,7 +934,6 @@ void SProfilerPanel::Draw(
                     static_cast<double>(PeakTransientBytes) * ToMB,
                     static_cast<double>(AliasedSavedBytes) * ToMB,
                     static_cast<double>(SumStagePersistentBytes) * ToMB);
-                ImGui::TextDisabled("注：进程专用显存含 VMA、NGX DLSS/DLRR 模型、Swapchain 与驱动；任务管理器总计另含 DWM 与其他进程。");
             }
             else
             {
@@ -732,12 +944,16 @@ void SProfilerPanel::Draw(
                     static_cast<double>(SumStagePersistentBytes) / (1024.0 * 1024.0));
             }
             ImGui::Separator();
-            if (ImGui::BeginTable("##ProfilerTable", 4, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable))
+
+            if (ImGui::BeginTable("##ProfilerTable", 5,
+                ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg | ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY))
             {
-                ImGui::TableSetupColumn(LOCTEXT("Profiler_Stage", "阶段").ToString().c_str(), ImGuiTableColumnFlags_WidthStretch, 0.30f);
-                ImGui::TableSetupColumn("耗时占比", ImGuiTableColumnFlags_WidthStretch, 0.34f);
-                ImGui::TableSetupColumn(LOCTEXT("Profiler_Time", "耗时 (ms)").ToString().c_str(), ImGuiTableColumnFlags_WidthFixed, 92.0f);
-                ImGui::TableSetupColumn(LOCTEXT("Profiler_VRAM", "持久化显存").ToString().c_str(), ImGuiTableColumnFlags_WidthFixed, 96.0f);
+                ImGui::TableSetupScrollFreeze(0, 1);
+                ImGui::TableSetupColumn("阶段 / Pass", ImGuiTableColumnFlags_WidthStretch, 0.34f);
+                ImGui::TableSetupColumn("耗时占比", ImGuiTableColumnFlags_WidthStretch, 0.28f);
+                ImGui::TableSetupColumn("GPU 耗时 (ms)", ImGuiTableColumnFlags_WidthFixed, 96.0f);
+                ImGui::TableSetupColumn("瞬时显存", ImGuiTableColumnFlags_WidthFixed, 92.0f);
+                ImGui::TableSetupColumn("持久化显存", ImGuiTableColumnFlags_WidthFixed, 96.0f);
                 ImGui::TableHeadersRow();
 
                 float MaxStageMs = 0.1f;
@@ -746,21 +962,35 @@ void SProfilerPanel::Draw(
 
                 for (const auto& S : Stats)
                 {
-                    const bool bExpandable = !S.SubPassTimings.empty() &&
-                                             (S.SubPassTimings.size() > 1 || S.StageId == "Shadow");
+                    const ImU32 StageCol = EditorUI::UiStageColor(S.StageId, S.bIsNull);
+                    const ImU32 StageBgCol = EditorUI::UiStageColorMuted(S.StageId, S.bIsNull ? 12 : 34);
+                    const bool bExpandable = !S.SubPassTimings.empty();
+
                     ImGui::TableNextRow();
+                    ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg1, StageBgCol);
                     ImGui::TableSetColumnIndex(0);
-                    bool bOpen = false;
+
+                    const ImVec2 RowStart = ImGui::GetCursorScreenPos();
+                    TDL->AddRectFilled(
+                        ImVec2(RowStart.x - 2.0f, RowStart.y + 1.0f),
+                        ImVec2(RowStart.x + 2.0f, RowStart.y + ImGui::GetTextLineHeight() + 3.0f),
+                        StageCol);
+                    ImGui::SetCursorScreenPos(ImVec2(RowStart.x + 5.0f, RowStart.y));
+
+                    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::ColorConvertU32ToFloat4(S.bIsNull ? IM_COL32(138, 144, 160, 255) : StageCol));
+                    bool bStageOpen = false;
                     if (bExpandable)
                     {
-                        ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_SpanFullWidth;
-                        if (S.StageId == "Shadow") Flags |= ImGuiTreeNodeFlags_DefaultOpen;
-                        bOpen = ImGui::TreeNodeEx(S.StageId.c_str(), Flags);
+                        const ImGuiTreeNodeFlags Flags = ImGuiTreeNodeFlags_SpanFullWidth;
+                        FString StageLabel = S.StageId + " (" + std::to_string(S.SubPassTimings.size()) + ")";
+                        bStageOpen = ImGui::TreeNodeEx(S.StageId.c_str(), Flags, "%s", StageLabel.c_str());
                     }
                     else
                     {
                         ImGui::TextUnformatted(S.StageId.c_str());
                     }
+                    ImGui::PopStyleColor();
+
                     ImGui::TableSetColumnIndex(1);
                     if (S.bIsNull)
                     {
@@ -773,28 +1003,105 @@ void SProfilerPanel::Draw(
                         const float BH = 10.0f;
                         const float Frac = std::clamp(S.GpuTimeMs / MaxStageMs, 0.02f, 1.0f);
                         TDL->AddRectFilled(ImVec2(BP.x, BP.y + 3.0f), ImVec2(BP.x + BW, BP.y + 3.0f + BH), EditorUI::UiHexCol32(0x1D222E), 3.0f);
-                        TDL->AddRectFilled(ImVec2(BP.x, BP.y + 3.0f), ImVec2(BP.x + BW * Frac, BP.y + 3.0f + BH), EditorUI::UiStageColor(S.StageId, false), 3.0f);
+                        TDL->AddRectFilled(ImVec2(BP.x, BP.y + 3.0f), ImVec2(BP.x + BW * Frac, BP.y + 3.0f + BH), StageCol, 3.0f);
                         ImGui::Dummy(ImVec2(BW, BH + 6.0f));
                     }
+
+                    char StageTransBuf[32]{};
+                    char StagePersBuf[32]{};
+                    FormatBytesCompact(S.TransientBytes, StageTransBuf, sizeof(StageTransBuf));
+                    FormatBytesCompact(S.Footprint.GpuPersistentBytes, StagePersBuf, sizeof(StagePersBuf));
+
                     ImGui::TableSetColumnIndex(2);
                     ImGui::Text("%.3f ms", S.GpuTimeMs);
                     ImGui::TableSetColumnIndex(3);
-                    ImGui::Text("%.2f MB", static_cast<double>(S.Footprint.GpuPersistentBytes) / (1024.0 * 1024.0));
+                    ImGui::TextUnformatted(StageTransBuf);
+                    ImGui::TableSetColumnIndex(4);
+                    ImGui::TextUnformatted(StagePersBuf);
 
-                    if (bOpen)
+                    if (bStageOpen)
                     {
                         for (const auto& Sub : S.SubPassTimings)
                         {
                             const float Pct = (S.GpuTimeMs > 1e-4f) ? (Sub.GpuTimeMs / S.GpuTimeMs * 100.0f) : 0.0f;
+                            const FString PassKey = S.StageId + "|" + Sub.PassName;
+
                             ImGui::TableNextRow();
                             ImGui::TableSetColumnIndex(0);
-                            ImGui::TextDisabled("  %s", Sub.PassName.c_str());
+                            ImGui::PushID(static_cast<int>(Sub.ExecutionOrderIndex));
+                            const bool bPassOpen = ImGui::TreeNodeEx(
+                                "##PassNode",
+                                ImGuiTreeNodeFlags_SpanFullWidth,
+                                "[%s] %s",
+                                GetExecKindLabel(Sub.ExecKind),
+                                Sub.PassName.c_str());
+
+                            if (bPassOpen)
+                            {
+                                ActiveExpandedPassKeys.push_back(PassKey);
+                            }
+
                             ImGui::TableSetColumnIndex(1);
-                            ImGui::TextDisabled("子 Pass (%.1f%%)", Pct);
+                            ImGui::TextColored(ImGui::ColorConvertU32ToFloat4(GetExecKindColor(Sub.ExecKind)),
+                                "%.1f%%", Pct);
+                            ImGui::SameLine();
+                            if (Sub.DrawCalls > 0 && Sub.Dispatches > 0)
+                                ImGui::TextDisabled("Draw:%u Disp:%u", Sub.DrawCalls, Sub.Dispatches);
+                            else if (Sub.DrawCalls > 0)
+                                ImGui::TextDisabled("Draw:%u", Sub.DrawCalls);
+                            else if (Sub.Dispatches > 0)
+                                ImGui::TextDisabled("Disp:%u", Sub.Dispatches);
+                            else if (Sub.TransferOps > 0)
+                                ImGui::TextDisabled("Xfer:%u", Sub.TransferOps);
+                            else
+                                ImGui::TextDisabled("#%u", Sub.ExecutionOrderIndex);
+
+                            char SubTransBuf[32]{};
+                            char SubPersBuf[32]{};
+                            FormatBytesCompact(Sub.TransientBytes, SubTransBuf, sizeof(SubTransBuf));
+                            FormatBytesCompact(Sub.PersistentBytes, SubPersBuf, sizeof(SubPersBuf));
+
                             ImGui::TableSetColumnIndex(2);
                             ImGui::Text("%.3f ms", Sub.GpuTimeMs);
                             ImGui::TableSetColumnIndex(3);
-                            ImGui::TextDisabled("-");
+                            ImGui::TextUnformatted(SubTransBuf);
+                            ImGui::TableSetColumnIndex(4);
+                            ImGui::TextUnformatted(SubPersBuf);
+
+                            if (bPassOpen)
+                            {
+                                ImGui::TableNextRow();
+                                ImGui::TableSetColumnIndex(0);
+                                ImGui::TextColored(ImVec4(0.45f, 0.78f, 1.0f, 1.0f), "输入 (%zu)", Sub.Inputs.size());
+                                if (Sub.Inputs.empty())
+                                {
+                                    ImGui::TextDisabled("  (无)");
+                                }
+                                else
+                                {
+                                    for (const auto& InRes : Sub.Inputs)
+                                    {
+                                        DrawResourceCard(InRes, LookupPreviewTex, Scale, bPaused);
+                                    }
+                                }
+
+                                ImGui::TableSetColumnIndex(1);
+                                ImGui::TextColored(ImVec4(0.35f, 0.92f, 0.55f, 1.0f), "立即输出 (%zu)", Sub.Outputs.size());
+                                if (Sub.Outputs.empty())
+                                {
+                                    ImGui::TextDisabled("  (无)");
+                                }
+                                else
+                                {
+                                    for (const auto& OutRes : Sub.Outputs)
+                                    {
+                                        DrawResourceCard(OutRes, LookupPreviewTex, Scale, bPaused);
+                                    }
+                                }
+
+                                ImGui::TreePop();
+                            }
+                            ImGui::PopID();
                         }
                         ImGui::TreePop();
                     }
@@ -806,5 +1113,6 @@ void SProfilerPanel::Draw(
         ImGui::EndTabBar();
     }
     ImGui::End();
+    return Result;
 }
 

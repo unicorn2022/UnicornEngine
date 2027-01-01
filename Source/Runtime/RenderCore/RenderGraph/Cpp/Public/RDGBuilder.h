@@ -184,6 +184,75 @@ struct FRDGCompiledPassNode
     TArray<uint32> DependsOnPasses;
 };
 
+enum class ERDGPassExecKind : uint8
+{
+    Empty = 0,
+    Raster,
+    Compute,
+    RasterAndCompute,
+    Transfer,
+    Native
+};
+
+struct FRDGPassResourceRef
+{
+    FString Name;
+    bool bIsTexture = true;
+    bool bIsTransient = false;
+    bool bIsAliased = false;
+    EPixelFormat Format = EPixelFormat::Unknown;
+    uint32 Width = 0;
+    uint32 Height = 0;
+    uint32 Depth = 1;
+    uint32 MipLevels = 1;
+    uint32 ArrayLayers = 1;
+    uint64 SizeBytes = 0;
+    ERHIAccess Access = ERHIAccess::Unknown;
+    FString SnapshotKey;
+};
+
+struct FRDGExecutedPassInfo
+{
+    uint32 ExecutionOrderIndex = 0;
+    FString StageId;
+    FString PassName;
+    FString TimestampKey;
+    ERDGPassExecKind ExecKind = ERDGPassExecKind::Empty;
+    uint32 RenderPassCount = 0;
+    uint32 DrawCalls = 0;
+    uint32 Dispatches = 0;
+    uint32 TransferOps = 0;
+    uint64 TransientBytes = 0;
+    uint64 PersistentBytes = 0;
+    TArray<FRDGPassResourceRef> Inputs;
+    TArray<FRDGPassResourceRef> Outputs;
+};
+
+struct FRDGExecutedFrameReport
+{
+    uint64 FrameIndex = 0;
+    uint32 ActivePassCount = 0;
+    uint32 CulledPassCount = 0;
+    uint64 PeakTransientBytes = 0;
+    uint64 AliasedSavedBytes = 0;
+    TArray<FRDGExecutedPassInfo> Passes;
+};
+
+class IRDGPassSnapshotHook
+{
+public:
+    virtual ~IRDGPassSnapshotHook() = default;
+    virtual bool ShouldCapturePass(uint32 ExecOrderIdx, const FString& StageId, const FString& PassName) const = 0;
+    virtual void CaptureTexture(
+        FRHICommandList& RHICmdList,
+        const FString& SnapshotKey,
+        const FRHITextureRef& Texture,
+        const FRHITextureDesc& Desc,
+        ERHIAccess& InOutCurrentAccess,
+        bool bIsOutput,
+        bool bMip0Only = false) = 0;
+};
+
 struct FRDGCompiledGraphSnapshot
 {
     uint64 FrameIndex = 0;
@@ -253,6 +322,28 @@ public:
     static bool IsAliasingEnabled() { return bEnableAliasing; }
     bool WasPassCulled(const FString& PassName) const;
     bool DoesPassDependOn(const FString& PassName, const FString& DependencyName) const;
+    void SetCurrentStage(const FString& StageId) { CurrentStageId = StageId; }
+    const FString& GetCurrentStage() const { return CurrentStageId; }
+    void SetPassSnapshotHook(IRDGPassSnapshotHook* Hook) { PassSnapshotHook = Hook; }
+    const FRDGExecutedFrameReport& GetExecutedFrameReport() const { return ExecutedReport; }
+
+    struct FRDGStageScope
+    {
+        FRDGBuilder& Builder;
+        FString PrevStageId;
+
+        FRDGStageScope(FRDGBuilder& InBuilder, const FString& InStageId)
+            : Builder(InBuilder), PrevStageId(InBuilder.GetCurrentStage())
+        {
+            Builder.SetCurrentStage(InStageId);
+        }
+
+        ~FRDGStageScope()
+        {
+            Builder.SetCurrentStage(PrevStageId);
+        }
+    };
+
     FRDGCompiledGraphSnapshot CaptureCompiledGraph(uint64 FrameIndex = 0) const;
 
 private:
@@ -349,6 +440,8 @@ private:
     struct FPassRecord
     {
         FString Name;
+        FString StageId;
+        FString TimestampKey;
         TArray<FRDGTextureUsage> Reads;
         TArray<FRDGTextureUsage> Writes;
         TArray<FRDGBufferUsage> BufferReads;
@@ -379,5 +472,8 @@ private:
     uint32 ExecutedPassCount = 0;
     uint32 EmittedBarrierCount = 0;
     uint64 AliasedSavedBytes = 0;
+    FString CurrentStageId;
+    IRDGPassSnapshotHook* PassSnapshotHook = nullptr;
+    FRDGExecutedFrameReport ExecutedReport;
     inline static bool bEnableAliasing = true;
 };

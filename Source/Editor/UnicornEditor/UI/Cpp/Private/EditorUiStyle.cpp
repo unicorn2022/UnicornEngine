@@ -227,6 +227,8 @@ namespace EditorUI
         if (StageId == "ParticleAndBillboard")   return UiHexCol32(0x7C3AED);
         if (StageId == "TemporalAA")             return UiHexCol32(0x3B82F6);
         if (StageId == "PostProcess")            return UiHexCol32(0x475569);
+        if (StageId == "EditorUI")               return UiHexCol32(0xEC4899);
+        if (StageId == "Debug")                  return UiHexCol32(0x06B6D4);
         return UiHexCol32(0x3B82F6);
     }
 

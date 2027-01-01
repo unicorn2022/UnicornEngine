@@ -125,6 +125,8 @@ public:
     uint64 QpcToUs(uint64 QpcTicks) const;
     void SetGpuLaneCalibrated(bool bCalibrated) { bGpuLaneCalibrated.store(bCalibrated, std::memory_order_relaxed); }
     bool IsGpuLaneCalibrated() const { return bGpuLaneCalibrated.load(std::memory_order_relaxed); }
+    void SetEnabled(bool bInEnabled) { bEnabled.store(bInEnabled, std::memory_order_relaxed); }
+    bool IsEnabled() const { return bEnabled.load(std::memory_order_relaxed); }
     void Reset();
     void BeginFrame(uint64 FrameIndex);
     void RecordSpan(const FThreadSpanEvent& Event);
@@ -158,6 +160,7 @@ private:
     int64 QpcFreq = 1;
     uint64 EpochMonotonicRawNs = 0;
     std::atomic<bool> bGpuLaneCalibrated{ false };
+    std::atomic<bool> bEnabled{ true };
     mutable std::mutex Mutex;
     FFrameBucket Buckets[MaxFrames]{};
     uint64 LatestFrameIndex = 0;

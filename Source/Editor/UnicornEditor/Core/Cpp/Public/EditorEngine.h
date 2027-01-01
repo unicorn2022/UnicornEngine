@@ -25,6 +25,10 @@ enum class EEditorRenderResolutionPreset : uint8
 
 class UEditorEngine final : public UEngine
 {
+public:
+    UEditorEngine();
+    ~UEditorEngine() override;
+
 protected:
     bool OnPostInitialize() override;
     void OnPreShutdown() override;
@@ -40,6 +44,7 @@ private:
     void ApplyEditorTheme(float DpiScale);
     void RecreateViewportRT(uint32 NewW, uint32 NewH);
     void ReleaseViewportRT();
+    void ClearPassSnapshots();
     void BuildEditorUI(float DeltaSec, const FSceneView& SceneView);
     void EnterPIE();
     void LaunchExternalGame(const FString& ExeName, const FString& ExtraArgs, const FString& DisplayName);
@@ -122,7 +127,12 @@ private:
     TArray<FStageRuntimeStats> CachedStageStats;
     FSceneGeometryStats CachedSceneStats;
     bool bShowSceneStatsHud = true;
+    bool bDeveloperMode = false;
+    bool bPendingFreezeCapture = false;
     bool bRequestFocusProfilerTimeline = false;
+    struct FEditorPassSnapshotHook;
+    TUniquePtr<FEditorPassSnapshotHook> PassSnapshotHook;
+    TArray<FString> CachedExpandedPassKeys;
     TArray<uint16> FontGlyphRanges;
     FString SceneStatusToast;
     float SceneStatusToastTimer = 0.0f;

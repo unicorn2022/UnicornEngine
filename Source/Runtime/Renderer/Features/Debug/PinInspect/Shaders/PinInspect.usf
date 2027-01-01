@@ -85,6 +85,8 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     }
     case 10u: // Ambient Occlusion (GBuffer_EmissiveAO.a)
         return float4(Val.aaa, 1.0);
+    case 11u: // Single-channel float grayscale
+        return float4(Val.rrr, 1.0);
     case 0u: // Raw / Passthrough
     default:
         return float4(Val.rgb, 1.0);

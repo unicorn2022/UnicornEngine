@@ -253,11 +253,15 @@ bool UEditorEngine::OnPostInitialize()
         return false;
     }
     RecreateViewportRT(static_cast<uint32>(ViewportRTSize.X), static_cast<uint32>(ViewportRTSize.Y));
+    // Default developer mode OFF so main editor shows real performance without profiler overhead
+    FThreadTimelineProfiler::Get().SetEnabled(false);
     return ViewportRT != nullptr;
 }
 
 void UEditorEngine::OnPreShutdown()
 {
+    ClearPassSnapshots();
+    PassSnapshotHook.reset();
     if (ActiveImportTask)
     {
         if (ActiveImportTask->Progress)
@@ -349,7 +353,7 @@ bool UEditorEngine::InitImGui()
             }
         }
     }
-    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败切换新建共个极乐净土叮当乘风开心摇元气爵士舞台完整四层领域言灵博弈新手教程启动游戏竞技场窗口化全屏");
+    Builder.AddText("动画状态机单片段序列骨添加骨骼轨道重置默认入口过渡规则强制待机行走奔跑倍速循环混合稳定播放删除未处于独立运行窗口已启动关闭停止失败切换新建共个极乐净土叮当乘风开心摇元气爵士舞台完整四层领域言灵博弈新手教程启动游戏竞技场窗口化全屏开发者模式瞬时持久化输入立即输出冻结抓取单帧恢复光栅计算传输缓冲别名未采样放大悬浮按开关实时采集中正在等待回读捕获锁定当前纹理");
     // Automatically collect all text from registered render stages and passes
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -480,14 +484,14 @@ bool UEditorEngine::InitImGui()
     IO.FontDefault = BodyFont;
     EditorUI::SetEditorUiFonts(BodyFont, HeadingFont, MonoFont);
 
-    // Create dedicated descriptor pool for ImGui fonts & offscreen viewport texture
+    // Create dedicated descriptor pool for ImGui fonts, offscreen viewport & pass snapshot previews
     VkDescriptorPoolSize PoolSizes[] = {
-        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 }
+        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024 }
     };
     VkDescriptorPoolCreateInfo PoolInfo{};
     PoolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
     PoolInfo.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
-    PoolInfo.maxSets = 64;
+    PoolInfo.maxSets = 1024;
     PoolInfo.poolSizeCount = 1;
     PoolInfo.pPoolSizes = PoolSizes;
     if (vkCreateDescriptorPool(VulkanRHI.Device, &PoolInfo, nullptr, &ImGuiDescriptorPool) != VK_SUCCESS)
@@ -570,6 +574,212 @@ void UEditorEngine::ApplyEditorTheme(float DpiScale)
 {
     EditorUI::InitializeEditorUiStyle(DpiScale);
 }
+
+struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHook
+{
+    FVulkanDynamicRHI& RHI;
+    const FPinInspectPass& InspectPass;
+
+    struct FPreviewEntry
+    {
+        FRHITextureRef Texture;
+        FIntPoint Size{ 0, 0 };
+        ERHIAccess CurrentAccess = ERHIAccess::Unknown;
+        VkDescriptorSet ImGuiDescSet = nullptr;
+    };
+
+    mutable std::mutex MapMutex;
+    TMap<FString, FPreviewEntry> Entries;
+    bool bCaptureAllPasses = false;
+    TArray<FString> ExpandedPassKeys;
+    float NearZ = 10.0f;
+    float Exposure = 1.25f;
+
+    FEditorPassSnapshotHook(FVulkanDynamicRHI& InRHI, const FPinInspectPass& InInspectPass)
+        : RHI(InRHI), InspectPass(InInspectPass)
+    {
+    }
+
+    ~FEditorPassSnapshotHook() override
+    {
+        ClearAll();
+    }
+
+    void ConfigureForFrame(bool bInCaptureAll, const TArray<FString>& InExpandedKeys, float InNearZ, float InExposure)
+    {
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        bCaptureAllPasses = bInCaptureAll;
+        ExpandedPassKeys = InExpandedKeys;
+        NearZ = InNearZ;
+        Exposure = InExposure;
+    }
+
+    bool ShouldCapturePass(uint32 /*ExecOrderIdx*/, const FString& StageId, const FString& PassName) const override
+    {
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        if (bCaptureAllPasses)
+        {
+            return true;
+        }
+        const FString Key = StageId + "|" + PassName;
+        return std::find(ExpandedPassKeys.begin(), ExpandedPassKeys.end(), Key) != ExpandedPassKeys.end();
+    }
+
+    static EPinInspectMode ChooseInspectMode(const FString& SnapshotKey, const FRHITextureDesc& Desc)
+    {
+        if (Desc.Format == EPixelFormat::R32_UINT)
+            return EPinInspectMode::UintHash;
+        if (Desc.Format == EPixelFormat::D32_SFLOAT || Desc.Format == EPixelFormat::D24_UNORM_S8_UINT)
+        {
+            if (SnapshotKey.find("Shadow") != FString::npos) return EPinInspectMode::ShadowAtlas;
+            return EPinInspectMode::SceneDepth;
+        }
+        if (SnapshotKey.find("HiZ") != FString::npos)
+            return EPinInspectMode::HiZPyramid;
+        if (SnapshotKey.find("MotionVector") != FString::npos || Desc.Format == EPixelFormat::R16G16_SFLOAT)
+            return EPinInspectMode::MotionVector;
+        if (SnapshotKey.find("Normal") != FString::npos)
+            return EPinInspectMode::WorldNormal;
+        if (Desc.Format == EPixelFormat::R16G16B16A16_SFLOAT || Desc.Format == EPixelFormat::R32G32B32A32_SFLOAT)
+            return EPinInspectMode::HDRACES;
+        if (Desc.Format == EPixelFormat::R32_SFLOAT || Desc.Format == EPixelFormat::R8_UNORM)
+            return EPinInspectMode::GrayscaleR;
+        return EPinInspectMode::RawPassthrough;
+    }
+
+    void CaptureTexture(
+        FRHICommandList& RHICmdList,
+        const FString& SnapshotKey,
+        const FRHITextureRef& Texture,
+        const FRHITextureDesc& Desc,
+        ERHIAccess& InOutCurrentAccess,
+        bool /*bIsOutput*/,
+        bool bMip0Only = false) override
+    {
+        if (!Texture || Desc.Width == 0 || Desc.Height == 0 || Desc.Depth > 1)
+        {
+            return;
+        }
+
+        const uint32 MaxDim = bCaptureAllPasses ? 320u : 512u;
+        const float Scale = std::min(1.0f, static_cast<float>(MaxDim) / static_cast<float>(std::max(Desc.Width, Desc.Height)));
+        const uint32 PrevW = std::max(16u, static_cast<uint32>(std::round(static_cast<float>(Desc.Width) * Scale)));
+        const uint32 PrevH = std::max(16u, static_cast<uint32>(std::round(static_cast<float>(Desc.Height) * Scale)));
+        const FIntPoint PrevSize{ static_cast<int32>(PrevW), static_cast<int32>(PrevH) };
+
+        FRHITextureRef DstTex;
+        ERHIAccess PrevDstAccess = ERHIAccess::Unknown;
+        {
+            std::lock_guard<std::mutex> Lock(MapMutex);
+            auto& Entry = Entries[SnapshotKey];
+            if (!Entry.Texture || Entry.Size.X != PrevSize.X || Entry.Size.Y != PrevSize.Y)
+            {
+                if (Entry.ImGuiDescSet)
+                {
+                    VkDescriptorSet OldSet = Entry.ImGuiDescSet;
+                    RHI.EnqueueNativeDeferredDeletion([OldSet]() { ImGui_ImplVulkan_RemoveTexture(OldSet); });
+                    Entry.ImGuiDescSet = nullptr;
+                }
+                FRHITextureDesc PD{};
+                PD.Width = PrevW;
+                PD.Height = PrevH;
+                PD.Depth = 1;
+                PD.MipLevels = 1;
+                PD.Format = EPixelFormat::R8G8B8A8_UNORM;
+                PD.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled;
+                PD.DebugName = "DevPreview_" + SnapshotKey;
+                Entry.Texture = RHI.CreateTexture2D(PD);
+                Entry.Size = PrevSize;
+                Entry.CurrentAccess = ERHIAccess::Unknown;
+            }
+            DstTex = Entry.Texture;
+            PrevDstAccess = Entry.CurrentAccess;
+        }
+
+        if (!DstTex)
+        {
+            return;
+        }
+
+        FRHIBarrierBatch PreBatch;
+        if (InOutCurrentAccess != ERHIAccess::SRVGraphics)
+        {
+            FRHITextureBarrier SrcB{};
+            SrcB.Texture = Texture;
+            SrcB.Before = InOutCurrentAccess;
+            SrcB.After = ERHIAccess::SRVGraphics;
+            SrcB.BaseMipLevel = 0;
+            SrcB.MipLevelCount = bMip0Only ? 1u : UINT32_MAX;
+            SrcB.BaseArrayLayer = 0;
+            SrcB.ArrayLayerCount = bMip0Only ? 1u : UINT32_MAX;
+            PreBatch.TextureBarriers.push_back(SrcB);
+        }
+        PreBatch.TextureBarriers.push_back({ DstTex, PrevDstAccess, ERHIAccess::RTV });
+        RHICmdList.SubmitBarrierBatch(PreBatch);
+        InOutCurrentAccess = ERHIAccess::SRVGraphics;
+
+        const EPinInspectMode Mode = ChooseInspectMode(SnapshotKey, Desc);
+        InspectPass.RecordPreviewDraw(RHICmdList, Texture, DstTex, PrevSize, Mode, NearZ, Exposure);
+
+        FRHIBarrierBatch PostBatch;
+        PostBatch.TextureBarriers.push_back({ DstTex, ERHIAccess::RTV, ERHIAccess::SRVGraphics });
+        RHICmdList.SubmitBarrierBatch(PostBatch);
+
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        auto It = Entries.find(SnapshotKey);
+        if (It != Entries.end() && It->second.Texture == DstTex)
+        {
+            It->second.CurrentAccess = ERHIAccess::SRVGraphics;
+        }
+    }
+
+    void* GetOrCreateImGuiTexId(const FString& SnapshotKey, VkSampler Sampler)
+    {
+        if (!Sampler) return nullptr;
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        auto It = Entries.find(SnapshotKey);
+        if (It == Entries.end() || !It->second.Texture || It->second.CurrentAccess != ERHIAccess::SRVGraphics)
+        {
+            return nullptr;
+        }
+        if (!It->second.ImGuiDescSet)
+        {
+            auto VkTex = std::static_pointer_cast<FVulkanTexture>(It->second.Texture);
+            if (VkTex && VkTex->ImageView != VK_NULL_HANDLE)
+            {
+                It->second.ImGuiDescSet = ImGui_ImplVulkan_AddTexture(
+                    Sampler, VkTex->ImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
+        }
+        return It->second.ImGuiDescSet;
+    }
+
+    void ClearAll()
+    {
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        for (auto& KV : Entries)
+        {
+            if (KV.second.ImGuiDescSet)
+            {
+                VkDescriptorSet OldSet = KV.second.ImGuiDescSet;
+                RHI.EnqueueNativeDeferredDeletion([OldSet]() { ImGui_ImplVulkan_RemoveTexture(OldSet); });
+                KV.second.ImGuiDescSet = nullptr;
+            }
+        }
+        Entries.clear();
+    }
+};
+
+void UEditorEngine::ClearPassSnapshots()
+{
+    if (PassSnapshotHook)
+    {
+        PassSnapshotHook->ClearAll();
+    }
+}
+
+UEditorEngine::UEditorEngine() = default;
+UEditorEngine::~UEditorEngine() = default;
 
 void UEditorEngine::ReleaseViewportRT()
 {
@@ -1199,6 +1409,22 @@ bool UEditorEngine::HandleEvent(const SDL_Event& Ev)
         return true;
     }
 #endif
+    if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_TAB && Ev.key.repeat == 0 && !ActiveImportTask)
+    {
+        const bool bTypingText = bImGuiInitialized && ImGui::GetIO().WantTextInput;
+        if (!bTypingText)
+        {
+            bDeveloperMode = !bDeveloperMode;
+            if (!bDeveloperMode)
+            {
+                bPendingFreezeCapture = false;
+                ClearPassSnapshots();
+                FThreadTimelineProfiler::Get().SetEnabled(false);
+                CachedStageStats.clear();
+            }
+            return true;
+        }
+    }
     if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_SPACE && Ev.key.repeat == 0 && !ActiveImportTask && ActiveWorld)
     {
         const bool bTypingText = bImGuiInitialized && ImGui::GetIO().WantTextInput;
@@ -1420,10 +1646,19 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         if (ImGui::BeginMenu(LOCTEXT("Menu_View", "视图").ToString().c_str()))
         {
             ImGui::MenuItem("显示视口几何统计 HUD", nullptr, &bShowSceneStatsHud);
-            if (ImGui::MenuItem("聚焦三线程流水线剖析器"))
+            if (ImGui::MenuItem("开发者模式 / 性能剖析器 (Tab)", nullptr, &bDeveloperMode))
             {
-                bRequestFocusProfilerTimeline = true;
-                ImGui::SetWindowFocus((LOCTEXT("Panel_Profiler", "内存与 GPU 剖析器").ToString() + "###ProfilerPanel").c_str());
+                if (!bDeveloperMode)
+                {
+                    bPendingFreezeCapture = false;
+                    ClearPassSnapshots();
+                    FThreadTimelineProfiler::Get().SetEnabled(false);
+                    CachedStageStats.clear();
+                }
+                else
+                {
+                    bRequestFocusProfilerTimeline = true;
+                }
             }
             ImGui::Separator();
             if (ImGui::BeginMenu("界面画风 (Theme)"))
@@ -1607,7 +1842,6 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         ImGuiID BottomID = ImGui::DockBuilderSplitNode(MainID, ImGuiDir_Down, 0.36f, nullptr, &MainID);
         ImGuiID LeftID = ImGui::DockBuilderSplitNode(MainID, ImGuiDir_Left, 0.17f, nullptr, &MainID);
         ImGuiID RightID = ImGui::DockBuilderSplitNode(MainID, ImGuiDir_Right, 0.23f, nullptr, &MainID);
-        ImGuiID BottomRightID = ImGui::DockBuilderSplitNode(BottomID, ImGuiDir_Right, 0.34f, nullptr, &BottomID);
 
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Outliner", "场景大纲").ToString() + "###OutlinerPanel").c_str(), LeftID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Viewport", "主视口").ToString() + "###ViewportPanel").c_str(), MainID);
@@ -1615,12 +1849,21 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_RenderGraph", "特效图编辑器").ToString() + "###RenderGraphPanel").c_str(), BottomID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Sequencer", "动画序列").ToString() + "###SequencerPanel").c_str(), BottomID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_AnimStateMachine", "动画状态机").ToString() + "###AnimStateMachinePanel").c_str(), BottomID);
-        ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Profiler", "内存与 GPU 剖析器").ToString() + "###ProfilerPanel").c_str(), BottomRightID);
         ImGui::DockBuilderFinish(DockID);
     }
     ImGui::End();
 
-    CachedStageStats = Pipeline.GatherStageStats(VulkanRHI, ViewportRTSize);
+    const bool bProfilerPaused = ProfilerPanel.IsPaused();
+    const bool bProfilerLive = bDeveloperMode && !bProfilerPaused;
+    FThreadTimelineProfiler::Get().SetEnabled(bProfilerLive);
+    if (bProfilerLive)
+    {
+        CachedStageStats = Pipeline.GatherStageStats(VulkanRHI, ViewportRTSize);
+    }
+    else if (!bDeveloperMode)
+    {
+        CachedStageStats.clear();
+    }
 
     const uint64 TrackedNodeId = OutlinerPanel.SelectedNodeId;
     bool bHadBeforeTransform = false;
@@ -1724,10 +1967,52 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             }
         }
     }
-    ProfilerPanel.Draw(CachedStageStats, CachedSceneStats, LastExecutedPasses, LastCulledPasses,
-        GetTransientPoolPeakBytes(), VulkanRHI.GetValidationErrorCount(), bRequestFocusProfilerTimeline,
-        LastAliasedSavedBytes, GPUScene.GetGpuPersistentBytes());
-    bRequestFocusProfilerTimeline = false;
+    if (bDeveloperMode)
+    {
+        auto LookupPreview = [this](const FString& SnapshotKey) -> void*
+        {
+            if (!PassSnapshotHook) return nullptr;
+            return PassSnapshotHook->GetOrCreateImGuiTexId(SnapshotKey, ViewportImGuiSampler);
+        };
+        const FProfilerDrawResult PRes = ProfilerPanel.Draw(
+            &bDeveloperMode,
+            CachedStageStats,
+            CachedSceneStats,
+            LastExecutedPasses,
+            LastCulledPasses,
+            GetTransientPoolPeakBytes(),
+            VulkanRHI.GetValidationErrorCount(),
+            bRequestFocusProfilerTimeline,
+            LastAliasedSavedBytes,
+            GPUScene.GetGpuPersistentBytes(),
+            LookupPreview);
+        bRequestFocusProfilerTimeline = false;
+
+        if (PRes.bRequestFreezeCapture)
+        {
+            bPendingFreezeCapture = true;
+        }
+        if (PRes.bRequestResume)
+        {
+            bPendingFreezeCapture = false;
+            ClearPassSnapshots();
+        }
+        if (!bDeveloperMode)
+        {
+            bPendingFreezeCapture = false;
+            ClearPassSnapshots();
+            FThreadTimelineProfiler::Get().SetEnabled(false);
+            CachedStageStats.clear();
+        }
+        else if (!ProfilerPanel.IsPaused())
+        {
+            CachedExpandedPassKeys = ProfilerPanel.GetExpandedPassKeys();
+        }
+    }
+    else
+    {
+        bRequestFocusProfilerTimeline = false;
+    }
 
     if (ActiveImportTask && ActiveImportTask->Progress)
     {
@@ -1902,7 +2187,9 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                 FRDGTextureHandle BackBufferHandle = Builder.RegisterExternalTexture("BackBuffer", BackBuffer, ERHIAccess::Unknown);
                 Builder.QueueTextureExtraction(BackBufferHandle, ERHIAccess::Present);
 
-                Builder.AddPass("EditorImGuiComposite",
+                {
+                    FRDGBuilder::FRDGStageScope StageScope(Builder, "EditorUI");
+                    Builder.AddPass("EditorImGuiComposite",
                     {},
                     { { BackBufferHandle, ERHIAccess::RTV } },
                     [SwapSize, BackBufferHandle, DrawSnap](FRDGPassExecuteContext& Ctx)
@@ -1922,6 +2209,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                     }
                     Ctx.RHICmdList.EndRendering();
                 });
+                }
 
                 Builder.Compile();
                 RHICmdList.BeginFrame(FrameIndex);
@@ -1956,16 +2244,33 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
     bViewportRTInitialized = true;
     const FPinInspectSelection FrameInspect = InspectSelection;
 
+    const bool bDoFreezeCapture = bDeveloperMode && bPendingFreezeCapture;
+    const bool bCaptureTimestamps = (bDeveloperMode && !ProfilerPanel.IsPaused()) || bDoFreezeCapture;
+    const bool bAttachSnapshotHook = bDeveloperMode && (!ProfilerPanel.IsPaused() || bDoFreezeCapture);
+    const TArray<FString> FrameExpandedKeys = bDoFreezeCapture ? TArray<FString>{} : CachedExpandedPassKeys;
+    if (bAttachSnapshotHook && !PassSnapshotHook)
+    {
+        PassSnapshotHook = std::make_unique<FEditorPassSnapshotHook>(VulkanRHI, Pipeline.GetPinInspectPass());
+    }
+    if (bAttachSnapshotHook && PassSnapshotHook)
+    {
+        PassSnapshotHook->ConfigureForFrame(bDoFreezeCapture, FrameExpandedKeys, SceneView.NearZ, Pipeline.ToneMapPass.Exposure);
+    }
+
     {
         UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::CommandRecordReplay, "入队渲染命令");
         ENQUEUE_RENDER_COMMAND(RenderEditorFrame)(
             [this, FrameScene = std::move(FrameScene), FrameStageImpls = std::move(FrameStageImpls), FramePipelineMode, SceneView, SwapSize,
-             FrameViewportRT, PrevVPAccess, FrameInspect, DrawSnap, FrameIndex](FRHICommandListImmediate& RHICmdList)
+             FrameViewportRT, PrevVPAccess, FrameInspect, DrawSnap, FrameIndex, bCaptureTimestamps, bAttachSnapshotHook](FRHICommandListImmediate& RHICmdList)
         {
             FScopedThreadTimelineSpan RTFrameSpan(FrameIndex, EThreadLane::RenderThread, ESpanCategory::CommandRecordReplay, "RenderThread Frame", 0);
             auto BackBuffer = VulkanRHI.GetViewport()->GetCurrentBackBuffer();
             const uint32 PoolSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
-            FRDGBuilder Builder(&TransientPools[PoolSlot], /*bEnableTimestamps=*/true, &TransientBufferPools[PoolSlot]);
+            FRDGBuilder Builder(&TransientPools[PoolSlot], bCaptureTimestamps, &TransientBufferPools[PoolSlot]);
+            if (bAttachSnapshotHook && PassSnapshotHook)
+            {
+                Builder.SetPassSnapshotHook(PassSnapshotHook.get());
+            }
 
             FRDGTextureHandle VPHandle = Builder.RegisterExternalTexture("Editor_ViewportRT", FrameViewportRT, PrevVPAccess);
             Builder.QueueTextureExtraction(VPHandle, ERHIAccess::SRVGraphics);
@@ -1977,7 +2282,9 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                 UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::RenderThread, ESpanCategory::RDGBuildCompile, "RDG 构建");
                 Pipeline.BuildFrame(Builder, FrameScene, GPUScene, SceneView, VPHandle, FrameInspect.Mode, FrameInspect.PinName, FrameIndex, &FrameStageImpls, FramePipelineMode, /*bUseAssetMode=*/false);
 
-                Builder.AddPass("EditorImGuiComposite",
+                {
+                    FRDGBuilder::FRDGStageScope StageScope(Builder, "EditorUI");
+                    Builder.AddPass("EditorImGuiComposite",
                     { { VPHandle, ERHIAccess::SRVGraphics } },
                     { { BackBufferHandle, ERHIAccess::RTV } },
                     [SwapSize, BackBufferHandle, DrawSnap](FRDGPassExecuteContext& Ctx)
@@ -1997,6 +2304,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                     }
                     Ctx.RHICmdList.EndRendering();
                 });
+                }
 
                 if (bDumpEditorUI)
                 {
@@ -2066,6 +2374,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
                 Pool.BeginFrame(FrameIndex);
                 BufPool.BeginFrame(FrameIndex);
                 Builder.Execute(RHICmdList);
+                Pipeline.SetLatestExecutedReport(Builder.GetExecutedFrameReport());
                 Pool.SweepExpired(120);
                 BufPool.SweepExpired(120);
                 LastCulledPasses = Builder.GetCulledPassCount();
@@ -2084,5 +2393,29 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
     {
         UNICORN_TIMELINE_SCOPE(FrameIndex, EThreadLane::GameThread, ESpanCategory::SyncWait, "FrameEndSync 等待");
         FrameEndSync.Sync();
+    }
+
+    if (bDoFreezeCapture)
+    {
+        FRenderThread::Get().Flush();
+        VulkanRHI.FlushRHIThread();
+        VulkanRHI.WaitIdle();
+        VulkanRHI.HarvestCompletedTimestampsNow();
+
+        FProfilerFrozenSnapshot Snap;
+        Snap.FrameIndex = FrameIndex;
+        Snap.ActivePasses = LastExecutedPasses;
+        Snap.CulledPasses = LastCulledPasses;
+        Snap.PeakTransientBytes = GetTransientPoolPeakBytes();
+        Snap.AliasedSavedBytes = LastAliasedSavedBytes;
+        Snap.GPUSceneBytes = GPUScene.GetGpuPersistentBytes();
+        Snap.ValidationErrors = VulkanRHI.GetValidationErrorCount();
+        Snap.RealGpuFrameMs = VulkanRHI.GetLastFrameGpuTotalMs();
+        Snap.bHasMemStats = VulkanRHI.GetMemoryStats(Snap.MemStats);
+        Snap.SceneStats = CachedSceneStats;
+        Snap.StageStats = Pipeline.GatherStageStats(VulkanRHI, ViewportRTSize);
+        FThreadTimelineProfiler::Get().CaptureRecentFrames(8, Snap.TimelineFrames, Snap.TimelineSummary);
+        ProfilerPanel.CommitFrozenSnapshot(std::move(Snap));
+        bPendingFreezeCapture = false;
     }
 }

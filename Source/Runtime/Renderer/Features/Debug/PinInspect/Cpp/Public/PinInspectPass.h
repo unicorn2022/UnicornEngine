@@ -15,7 +15,9 @@ enum class EPinInspectMode : uint32
     ShadowAtlas    = 7,
     HDRACES        = 8,
     MotionVector   = 9,
-    AmbientOcclusion = 10
+    AmbientOcclusion = 10,
+    GrayscaleR     = 11,
+    UintHash       = 12
 };
 
 class FPinInspectPass final : public FRenderPass
@@ -37,8 +39,20 @@ public:
         EPinInspectMode Mode,
         float Exposure = 1.25f);
 
+    void RecordPreviewDraw(
+        FRHICommandList& Cmd,
+        const FRHITextureRef& SrcTex,
+        const FRHITextureRef& DstPreviewTex,
+        const FIntPoint& DstSize,
+        EPinInspectMode Mode,
+        float NearZ = 10.0f,
+        float Exposure = 1.25f) const;
+
 private:
     FRenderPassDesc Desc;
     FRHISamplerRef NearestSampler;
     FRHIGraphicsPipelineStateRef InspectPSO;
+    FRHIGraphicsPipelineStateRef InspectUintPSO;
+    FRHIGraphicsPipelineStateRef PreviewPSO;
+    FRHIGraphicsPipelineStateRef PreviewUintPSO;
 };

@@ -123,6 +123,10 @@ FThreadTimelineProfiler::FFrameBucket& FThreadTimelineProfiler::FindOrCreateBuck
 
 void FThreadTimelineProfiler::BeginFrame(uint64 FrameIndex)
 {
+    if (!IsEnabled())
+    {
+        return;
+    }
     const uint64 T = NowUs();
     std::lock_guard Lock(Mutex);
     FFrameBucket& B = FindOrCreateBucketLocked(FrameIndex);
@@ -134,6 +138,10 @@ void FThreadTimelineProfiler::BeginFrame(uint64 FrameIndex)
 
 void FThreadTimelineProfiler::RecordSpan(const FThreadSpanEvent& Event)
 {
+    if (!IsEnabled())
+    {
+        return;
+    }
     std::lock_guard Lock(Mutex);
     FFrameBucket& B = FindOrCreateBucketLocked(Event.FrameIndex);
     if (B.FrameStartUs == 0 || Event.StartUs < B.FrameStartUs)
@@ -351,6 +359,11 @@ FScopedThreadTimelineSpan::FScopedThreadTimelineSpan(
     const char* InName,
     uint8 InDepth)
 {
+    if (!FThreadTimelineProfiler::Get().IsEnabled())
+    {
+        bFinished = true;
+        return;
+    }
     Event.FrameIndex  = InFrameIndex;
     Event.Lane        = InLane;
     Event.Category    = InCategory;
@@ -391,6 +404,10 @@ void FScopedThreadTimelineSpan::Finish()
         return;
     }
     bFinished = true;
+    if (!FThreadTimelineProfiler::Get().IsEnabled())
+    {
+        return;
+    }
     Event.EndUs = FThreadTimelineProfiler::Get().NowUs();
     FThreadTimelineProfiler::Get().RecordSpan(Event);
 }

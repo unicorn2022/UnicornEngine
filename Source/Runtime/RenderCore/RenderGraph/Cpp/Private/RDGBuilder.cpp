@@ -490,6 +490,7 @@ void FRDGBuilder::AddPass(
     const uint32 PassIdx = static_cast<uint32>(Passes.size());
     FPassRecord Pass;
     Pass.Name = Name;
+    Pass.StageId = CurrentStageId;
     Pass.Reads = TexReads;
     Pass.Writes = TexWrites;
     Pass.BufferReads = BufReads;
@@ -1171,6 +1172,10 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
     ExecutedPassCount = 0;
     EmittedBarrierCount = 0;
     AcquiredThisFrame.clear();
+    ExecutedReport = FRDGExecutedFrameReport{};
+    ExecutedReport.CulledPassCount = CulledPassCount;
+    ExecutedReport.AliasedSavedBytes = AliasedSavedBytes;
+    TMap<FString, uint32> PassNameCounts;
 
     // Materialize physical VMA aliasing heaps and aliased resources strictly at Execute() time
     if (bEnableAliasing && GDynamicRHI)
@@ -1396,6 +1401,63 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
         for (const auto& W : Pass.BufferWrites) AppendMergedBuf(W);
         for (const auto& R : Pass.BufferReads)  AppendMergedBuf(R);
 
+        // Compute unique timestamp key to prevent collisions when multiple passes share a name
+        uint32& NameSeq = PassNameCounts[Pass.Name];
+        ++NameSeq;
+        Pass.TimestampKey = (NameSeq == 1u) ? Pass.Name : (Pass.Name + "#" + std::to_string(NameSeq));
+
+        const bool bCapturePass = (PassSnapshotHook != nullptr) &&
+            PassSnapshotHook->ShouldCapturePass(OrderIdx, Pass.StageId, Pass.Name);
+
+        // Pre-pass input snapshot (BEFORE QueueTexTransition mutates Tex.CurrentAccess & BEFORE GPU timestamp)
+        TMap<uint32, FString> CapturedInputKeys;
+        if (bCapturePass)
+        {
+            TArray<uint32> SeenInTex;
+            for (const auto& R : Pass.Reads)
+            {
+                if (!R.Texture.IsValid() || R.Texture.Index >= Textures.size()) continue;
+                if (std::find(SeenInTex.begin(), SeenInTex.end(), R.Texture.Index) != SeenInTex.end()) continue;
+                SeenInTex.push_back(R.Texture.Index);
+
+                auto& Tex = Textures[R.Texture.Index];
+                if (!Tex.PhysicalTexture || Tex.Desc.Depth > 1 ||
+                    !EnumHasAnyFlags(Tex.Desc.Usage, ETextureUsageFlags::Sampled))
+                {
+                    continue;
+                }
+                const FString SnapKey = "In_" + std::to_string(OrderIdx) + "_" + Tex.Name;
+                if (Tex.bUseSubresourceStates)
+                {
+                    const FSubresourceKey Key0{ 0, 0 };
+                    ERHIAccess PrevSub = Tex.InitialAccess;
+                    bool bFoundSub = false;
+                    for (auto& Pair : Tex.SubresourceStates)
+                    {
+                        if (Pair.first == Key0) { PrevSub = Pair.second; bFoundSub = true; break; }
+                    }
+                    if (PrevSub == ERHIAccess::Unknown) continue;
+                    ERHIAccess TempAccess = PrevSub;
+                    PassSnapshotHook->CaptureTexture(RHICmdList, SnapKey, Tex.PhysicalTexture, Tex.Desc, TempAccess, /*bIsOutput=*/false, /*bMip0Only=*/true);
+                    if (bFoundSub)
+                    {
+                        for (auto& Pair : Tex.SubresourceStates)
+                            if (Pair.first == Key0) { Pair.second = TempAccess; break; }
+                    }
+                    else
+                    {
+                        Tex.SubresourceStates.push_back({ Key0, TempAccess });
+                    }
+                }
+                else
+                {
+                    if (Tex.CurrentAccess == ERHIAccess::Unknown) continue;
+                    PassSnapshotHook->CaptureTexture(RHICmdList, SnapKey, Tex.PhysicalTexture, Tex.Desc, Tex.CurrentAccess, /*bIsOutput=*/false, /*bMip0Only=*/false);
+                }
+                CapturedInputKeys[R.Texture.Index] = SnapKey;
+            }
+        }
+
         for (const auto& U : MergedTexUsages) QueueTexTransition(U);
         for (const auto& U : MergedBufUsages) QueueBufTransition(U);
 
@@ -1406,9 +1468,10 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
 
         if (bEnableTimestamps && GDynamicRHI)
         {
-            RHICmdList.BeginGpuTimestamp(Pass.Name);
+            RHICmdList.BeginGpuTimestamp(Pass.TimestampKey);
         }
 
+        const FRHICommandWorkCounters CountersBefore = RHICmdList.GetWorkCounters();
         if (Pass.ExecuteFn)
         {
             FRDGPassExecuteContext Ctx{
@@ -1418,10 +1481,174 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             };
             Pass.ExecuteFn(Ctx);
         }
+        const FRHICommandWorkCounters CountersAfter = RHICmdList.GetWorkCounters();
 
         if (bEnableTimestamps && GDynamicRHI)
         {
-            RHICmdList.EndGpuTimestamp(Pass.Name);
+            RHICmdList.EndGpuTimestamp(Pass.TimestampKey);
+        }
+
+        // Post-pass immediate output snapshot (AFTER EndGpuTimestamp, BEFORE transient pool Release)
+        TMap<uint32, FString> CapturedOutputKeys;
+        if (bCapturePass)
+        {
+            TArray<uint32> SeenOutTex;
+            for (const auto& W : Pass.Writes)
+            {
+                if (!W.Texture.IsValid() || W.Texture.Index >= Textures.size()) continue;
+                if (std::find(SeenOutTex.begin(), SeenOutTex.end(), W.Texture.Index) != SeenOutTex.end()) continue;
+                SeenOutTex.push_back(W.Texture.Index);
+
+                auto& Tex = Textures[W.Texture.Index];
+                if (!Tex.PhysicalTexture || Tex.Desc.Depth > 1 ||
+                    !EnumHasAnyFlags(Tex.Desc.Usage, ETextureUsageFlags::Sampled))
+                {
+                    continue;
+                }
+                const FString SnapKey = "Out_" + std::to_string(OrderIdx) + "_" + Tex.Name;
+                if (Tex.bUseSubresourceStates)
+                {
+                    const FSubresourceKey Key0{ 0, 0 };
+                    ERHIAccess PrevSub = Tex.InitialAccess;
+                    bool bFoundSub = false;
+                    for (auto& Pair : Tex.SubresourceStates)
+                    {
+                        if (Pair.first == Key0) { PrevSub = Pair.second; bFoundSub = true; break; }
+                    }
+                    ERHIAccess TempAccess = PrevSub;
+                    PassSnapshotHook->CaptureTexture(RHICmdList, SnapKey, Tex.PhysicalTexture, Tex.Desc, TempAccess, /*bIsOutput=*/true, /*bMip0Only=*/true);
+                    if (bFoundSub)
+                    {
+                        for (auto& Pair : Tex.SubresourceStates)
+                            if (Pair.first == Key0) { Pair.second = TempAccess; break; }
+                    }
+                    else
+                    {
+                        Tex.SubresourceStates.push_back({ Key0, TempAccess });
+                    }
+                }
+                else
+                {
+                    PassSnapshotHook->CaptureTexture(RHICmdList, SnapKey, Tex.PhysicalTexture, Tex.Desc, Tex.CurrentAccess, /*bIsOutput=*/true, /*bMip0Only=*/false);
+                }
+                CapturedOutputKeys[W.Texture.Index] = SnapKey;
+            }
+        }
+
+        // Record 1:1 executed pass info (deduplicated transient/persistent bytes)
+        {
+            FRDGExecutedPassInfo Info;
+            Info.ExecutionOrderIndex = OrderIdx;
+            Info.StageId = Pass.StageId;
+            Info.PassName = Pass.Name;
+            Info.TimestampKey = Pass.TimestampKey;
+            Info.RenderPassCount = CountersAfter.BeginRenderingCount - CountersBefore.BeginRenderingCount;
+            Info.DrawCalls = CountersAfter.DrawCount - CountersBefore.DrawCount;
+            Info.Dispatches = CountersAfter.DispatchCount - CountersBefore.DispatchCount;
+            Info.TransferOps = CountersAfter.TransferCount - CountersBefore.TransferCount;
+            const uint32 NativeOps = CountersAfter.CustomNativeCount - CountersBefore.CustomNativeCount;
+            const bool bHasRaster = (Info.RenderPassCount > 0 || Info.DrawCalls > 0);
+            const bool bHasCompute = (Info.Dispatches > 0);
+            if (bHasRaster && bHasCompute) Info.ExecKind = ERDGPassExecKind::RasterAndCompute;
+            else if (bHasRaster) Info.ExecKind = ERDGPassExecKind::Raster;
+            else if (bHasCompute) Info.ExecKind = ERDGPassExecKind::Compute;
+            else if (Info.TransferOps > 0) Info.ExecKind = ERDGPassExecKind::Transfer;
+            else if (NativeOps > 0) Info.ExecKind = ERDGPassExecKind::Native;
+            else Info.ExecKind = ERDGPassExecKind::Empty;
+
+            TArray<uint32> SeenResTex;
+            TArray<uint32> SeenResBuf;
+            auto AccumTexBytes = [&](uint32 TexIdx)
+            {
+                if (std::find(SeenResTex.begin(), SeenResTex.end(), TexIdx) != SeenResTex.end()) return;
+                SeenResTex.push_back(TexIdx);
+                const auto& Tex = Textures[TexIdx];
+                const uint64 Bytes = FRDGTexturePool::EstimateTextureBytes(Tex.Desc);
+                if (Tex.bExternal) Info.PersistentBytes += Bytes;
+                else Info.TransientBytes += Bytes;
+            };
+            auto AccumBufBytes = [&](uint32 BufIdx)
+            {
+                if (std::find(SeenResBuf.begin(), SeenResBuf.end(), BufIdx) != SeenResBuf.end()) return;
+                SeenResBuf.push_back(BufIdx);
+                const auto& Buf = Buffers[BufIdx];
+                if (Buf.bExternal) Info.PersistentBytes += Buf.Desc.SizeBytes;
+                else Info.TransientBytes += Buf.Desc.SizeBytes;
+            };
+
+            for (const auto& R : Pass.Reads)
+            {
+                if (!R.Texture.IsValid() || R.Texture.Index >= Textures.size()) continue;
+                const auto& Tex = Textures[R.Texture.Index];
+                AccumTexBytes(R.Texture.Index);
+                FRDGPassResourceRef Ref;
+                Ref.Name = Tex.Name;
+                Ref.bIsTexture = true;
+                Ref.bIsTransient = !Tex.bExternal;
+                Ref.bIsAliased = Tex.bAliased;
+                Ref.Format = Tex.Desc.Format;
+                Ref.Width = Tex.Desc.Width;
+                Ref.Height = Tex.Desc.Height;
+                Ref.Depth = Tex.Desc.Depth;
+                Ref.MipLevels = Tex.Desc.MipLevels;
+                Ref.ArrayLayers = Tex.Desc.ArrayLayers;
+                Ref.SizeBytes = FRDGTexturePool::EstimateTextureBytes(Tex.Desc);
+                Ref.Access = R.Access;
+                auto ItK = CapturedInputKeys.find(R.Texture.Index);
+                if (ItK != CapturedInputKeys.end()) Ref.SnapshotKey = ItK->second;
+                Info.Inputs.push_back(std::move(Ref));
+            }
+            for (const auto& R : Pass.BufferReads)
+            {
+                if (!R.Buffer.IsValid() || R.Buffer.Index >= Buffers.size()) continue;
+                const auto& Buf = Buffers[R.Buffer.Index];
+                AccumBufBytes(R.Buffer.Index);
+                FRDGPassResourceRef Ref;
+                Ref.Name = Buf.Name;
+                Ref.bIsTexture = false;
+                Ref.bIsTransient = !Buf.bExternal;
+                Ref.bIsAliased = Buf.bAliased;
+                Ref.SizeBytes = Buf.Desc.SizeBytes;
+                Ref.Access = R.Access;
+                Info.Inputs.push_back(std::move(Ref));
+            }
+            for (const auto& W : Pass.Writes)
+            {
+                if (!W.Texture.IsValid() || W.Texture.Index >= Textures.size()) continue;
+                const auto& Tex = Textures[W.Texture.Index];
+                AccumTexBytes(W.Texture.Index);
+                FRDGPassResourceRef Ref;
+                Ref.Name = Tex.Name;
+                Ref.bIsTexture = true;
+                Ref.bIsTransient = !Tex.bExternal;
+                Ref.bIsAliased = Tex.bAliased;
+                Ref.Format = Tex.Desc.Format;
+                Ref.Width = Tex.Desc.Width;
+                Ref.Height = Tex.Desc.Height;
+                Ref.Depth = Tex.Desc.Depth;
+                Ref.MipLevels = Tex.Desc.MipLevels;
+                Ref.ArrayLayers = Tex.Desc.ArrayLayers;
+                Ref.SizeBytes = FRDGTexturePool::EstimateTextureBytes(Tex.Desc);
+                Ref.Access = W.Access;
+                auto ItK = CapturedOutputKeys.find(W.Texture.Index);
+                if (ItK != CapturedOutputKeys.end()) Ref.SnapshotKey = ItK->second;
+                Info.Outputs.push_back(std::move(Ref));
+            }
+            for (const auto& W : Pass.BufferWrites)
+            {
+                if (!W.Buffer.IsValid() || W.Buffer.Index >= Buffers.size()) continue;
+                const auto& Buf = Buffers[W.Buffer.Index];
+                AccumBufBytes(W.Buffer.Index);
+                FRDGPassResourceRef Ref;
+                Ref.Name = Buf.Name;
+                Ref.bIsTexture = false;
+                Ref.bIsTransient = !Buf.bExternal;
+                Ref.bIsAliased = Buf.bAliased;
+                Ref.SizeBytes = Buf.Desc.SizeBytes;
+                Ref.Access = W.Access;
+                Info.Outputs.push_back(std::move(Ref));
+            }
+            ExecutedReport.Passes.push_back(std::move(Info));
         }
 
         ++ExecutedPassCount;
@@ -1465,6 +1692,9 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
     {
         RHICmdList.SubmitBarrierBatch(ExtractBatch);
     }
+
+    ExecutedReport.ActivePassCount = ExecutedPassCount;
+    ExecutedReport.PeakTransientBytes = GetPeakTransientBytes();
 
     // Safety release: ensure every acquired non-external, non-extracted transient resource returns to the pool
     for (auto& Tex : Textures)

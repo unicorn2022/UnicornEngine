@@ -554,6 +554,15 @@ private:
     TArray<TUniquePtr<FRHICommandPacket>> FreePackets;
 };
 
+struct FRHICommandWorkCounters
+{
+    uint32 BeginRenderingCount = 0;
+    uint32 DrawCount = 0;
+    uint32 DispatchCount = 0;
+    uint32 TransferCount = 0;
+    uint32 CustomNativeCount = 0;
+};
+
 // Backend-agnostic command list recorded on Render Thread and executed on RHI Thread
 class FRHICommandList
 {
@@ -598,10 +607,12 @@ public:
     uint32 GetCommandCount() const { return CurrentPacket ? CurrentPacket->GetCommandCount() : 0; }
     size_t GetArenaBytesUsed() const { return CurrentPacket ? CurrentPacket->GetArenaBytesUsed() : 0; }
     uint64 GetArenaChunkAllocCount() const { return CurrentPacket ? CurrentPacket->GetArenaChunkAllocCount() : 0; }
+    const FRHICommandWorkCounters& GetWorkCounters() const { return WorkCounters; }
 
 private:
     void EnsurePacket();
     TUniquePtr<FRHICommandPacket> CurrentPacket;
+    FRHICommandWorkCounters WorkCounters{};
 };
 
 class FRHICommandListImmediate : public FRHICommandList

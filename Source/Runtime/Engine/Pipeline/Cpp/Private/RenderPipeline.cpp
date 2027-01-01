@@ -1091,7 +1091,10 @@ void FRenderPipeline::BuildFrameForViewport(
             ImplName,
             FrameIndex
         };
-        ItExec->second(Ctx);
+        {
+            FRDGBuilder::FRDGStageScope StageScope(Builder, StageId);
+            ItExec->second(Ctx);
+        }
     }
 
     // Publish latest available pin names for the editor UI
@@ -1114,6 +1117,7 @@ void FRenderPipeline::BuildFrameForViewport(
             const EPinInspectMode EffectiveMode = (InspectMode == EPinInspectMode::RawPassthrough)
                 ? static_cast<EPinInspectMode>(Pin->InspectMode)
                 : InspectMode;
+            FRDGBuilder::FRDGStageScope StageScope(Builder, "Debug");
             PinInspectPass.AddToRDG(Builder, Pin->Texture, OutputTarget, View, EffectiveMode, ToneMapPass.Exposure);
             return;
         }
@@ -1138,15 +1142,18 @@ void FRenderPipeline::BuildFrameForViewport(
     }
 
     // Final PostProcess stage
-    auto ItPP = StageImpls.find("PostProcess");
-    const FString PPImpl = (ItPP != StageImpls.end() && !ItPP->second.empty()) ? ItPP->second : "ToneMappingPass";
-    if (PPImpl == "ToneMappingPass")
     {
-        ToneMapPass.AddToRDG(Builder, FinalHDR, OutputTarget, View);
-    }
-    else
-    {
-        PinInspectPass.AddToRDG(Builder, FinalHDR, OutputTarget, View, EPinInspectMode::RawPassthrough, ToneMapPass.Exposure);
+        FRDGBuilder::FRDGStageScope StageScope(Builder, "PostProcess");
+        auto ItPP = StageImpls.find("PostProcess");
+        const FString PPImpl = (ItPP != StageImpls.end() && !ItPP->second.empty()) ? ItPP->second : "ToneMappingPass";
+        if (PPImpl == "ToneMappingPass")
+        {
+            ToneMapPass.AddToRDG(Builder, FinalHDR, OutputTarget, View);
+        }
+        else
+        {
+            PinInspectPass.AddToRDG(Builder, FinalHDR, OutputTarget, View, EPinInspectMode::RawPassthrough, ToneMapPass.Exposure);
+        }
     }
 }
 
@@ -1162,6 +1169,18 @@ FRDGCompiledGraphSnapshot FRenderPipeline::GetLatestCompiledGraph() const
     return LatestCompiledGraph;
 }
 
+void FRenderPipeline::SetLatestExecutedReport(FRDGExecutedFrameReport Report)
+{
+    std::lock_guard<std::mutex> Lock(DebugSnapshotMutex);
+    LatestExecutedReport = std::move(Report);
+}
+
+FRDGExecutedFrameReport FRenderPipeline::GetLatestExecutedReport() const
+{
+    std::lock_guard<std::mutex> Lock(DebugSnapshotMutex);
+    return LatestExecutedReport;
+}
+
 TArray<FString> FRenderPipeline::GetPublishedPinNames() const
 {
     std::lock_guard<std::mutex> Lock(DebugSnapshotMutex);
@@ -1170,7 +1189,73 @@ TArray<FString> FRenderPipeline::GetPublishedPinNames() const
 
 TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& RHI, const FIntPoint& ViewportSize) const
 {
+    const FRDGExecutedFrameReport Report = GetLatestExecutedReport();
+
+    // Group 1:1 executed RDG passes by StageId in actual execution order
+    TMap<FString, TArray<const FRDGExecutedPassInfo*>> StageToPasses;
+    TArray<FString> ExtraStageIds;
+    for (const auto& P : Report.Passes)
+    {
+        const FString Key = P.StageId.empty() ? FString("Other") : P.StageId;
+        StageToPasses[Key].push_back(&P);
+    }
+
+    auto PopulateStageFromExecuted = [&](FStageRuntimeStats& S, const TArray<const FRDGExecutedPassInfo*>& ExecPasses)
+    {
+        float TotalMs = 0.0f;
+        TMap<FString, uint64> UniqueTransient;
+        TMap<FString, uint64> UniquePersistent;
+
+        for (const auto* P : ExecPasses)
+        {
+            FSubPassGpuTiming Sub;
+            Sub.ExecutionOrderIndex = P->ExecutionOrderIndex;
+            Sub.PassName = P->PassName;
+            Sub.TimestampKey = P->TimestampKey;
+            Sub.ExecKind = P->ExecKind;
+            Sub.RenderPassCount = P->RenderPassCount;
+            Sub.DrawCalls = P->DrawCalls;
+            Sub.Dispatches = P->Dispatches;
+            Sub.TransferOps = P->TransferOps;
+            Sub.TransientBytes = P->TransientBytes;
+            Sub.PersistentBytes = P->PersistentBytes;
+            Sub.Inputs = P->Inputs;
+            Sub.Outputs = P->Outputs;
+
+            float PassMs = 0.0f;
+            if (RHI.TryGetPassGpuTimeMs(P->TimestampKey, PassMs))
+            {
+                Sub.GpuTimeMs = PassMs;
+                TotalMs += PassMs;
+            }
+            for (const auto& R : P->Inputs)
+            {
+                if (R.bIsTransient) UniqueTransient[R.Name] = std::max(UniqueTransient[R.Name], R.SizeBytes);
+                else UniquePersistent[R.Name] = std::max(UniquePersistent[R.Name], R.SizeBytes);
+            }
+            for (const auto& R : P->Outputs)
+            {
+                if (R.bIsTransient) UniqueTransient[R.Name] = std::max(UniqueTransient[R.Name], R.SizeBytes);
+                else UniquePersistent[R.Name] = std::max(UniquePersistent[R.Name], R.SizeBytes);
+            }
+            S.SubPassTimings.push_back(std::move(Sub));
+        }
+
+        S.GpuTimeMs = TotalMs;
+        uint64 StageTrans = 0;
+        for (const auto& KV : UniqueTransient) StageTrans += KV.second;
+        S.TransientBytes = StageTrans;
+
+        if (S.Footprint.GpuPersistentBytes == 0 && !UniquePersistent.empty())
+        {
+            uint64 StagePers = 0;
+            for (const auto& KV : UniquePersistent) StagePers += KV.second;
+            S.Footprint.GpuPersistentBytes = StagePers;
+        }
+    };
+
     TArray<FStageRuntimeStats> Out;
+    TMap<FString, bool> EmittedStages;
     const ERenderPipelineMode ActiveMode = GraphAsset.GetPipelineMode();
     for (const auto& Slot : FRenderStageRegistry::Get().GetAllStageSlots())
     {
@@ -1178,6 +1263,7 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
         {
             continue;
         }
+        EmittedStages[Slot.StageId] = true;
         FStageRuntimeStats S;
         S.StageId = Slot.StageId;
         S.ImplTypeName = GraphAsset.GetStageImpl(Slot.StageId, "NullRenderPass");
@@ -1194,23 +1280,33 @@ TArray<FStageRuntimeStats> FRenderPipeline::GatherStageStats(const FDynamicRHI& 
             S.bIsNull = true;
         }
 
-        if (!S.bIsNull)
+        auto ItExec = StageToPasses.find(Slot.StageId);
+        if (ItExec != StageToPasses.end() && !ItExec->second.empty())
         {
-            auto ItTs = PassTimestampNames.find(S.ImplTypeName);
-            if (ItTs != PassTimestampNames.end())
-            {
-                float TotalMs = 0.0f;
-                for (const auto& Name : ItTs->second)
-                {
-                    float PassMs = 0.0f;
-                    if (RHI.TryGetPassGpuTimeMs(Name, PassMs))
-                    {
-                        S.SubPassTimings.push_back({ Name, PassMs });
-                        TotalMs += PassMs;
-                    }
-                }
-                S.GpuTimeMs = TotalMs;
-            }
+            S.bIsNull = false;
+            PopulateStageFromExecuted(S, ItExec->second);
+        }
+        Out.push_back(std::move(S));
+    }
+
+    // Append any non-registered executed stages (e.g., EditorUI, Debug, Other) in order
+    for (const auto& P : Report.Passes)
+    {
+        const FString Key = P.StageId.empty() ? FString("Other") : P.StageId;
+        if (EmittedStages.find(Key) != EmittedStages.end())
+        {
+            continue;
+        }
+        EmittedStages[Key] = true;
+        FStageRuntimeStats S;
+        S.StageId = Key;
+        S.ImplTypeName = Key;
+        S.DisplayName = FText::FromString(Key);
+        S.bIsNull = false;
+        auto ItExec = StageToPasses.find(Key);
+        if (ItExec != StageToPasses.end())
+        {
+            PopulateStageFromExecuted(S, ItExec->second);
         }
         Out.push_back(std::move(S));
     }

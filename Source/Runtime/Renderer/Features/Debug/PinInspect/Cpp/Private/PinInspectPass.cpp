@@ -52,11 +52,33 @@ bool FPinInspectPass::Initialize(FDynamicRHI& RHI, EPixelFormat OutputFormat)
     PDesc.bDepthWriteEnable = false;
     PDesc.DebugName = "PinInspectPSO";
     InspectPSO = RHI.CreateGraphicsPipelineState(PDesc);
-    return InspectPSO != nullptr && NearestSampler != nullptr;
+
+    PDesc.ColorAttachmentFormats = { EPixelFormat::R8G8B8A8_UNORM };
+    PDesc.DebugName = "PinInspectPreviewPSO";
+    PreviewPSO = RHI.CreateGraphicsPipelineState(PDesc);
+
+    const auto UintPSOut = SCM.CompileShader({ "/Features/Debug/PinInspect/PinInspectUint.usf", "MainPS", EShaderFrequency::Pixel });
+    if (UintPSOut.bSuccess)
+    {
+        auto UintPS = RHI.CreateShader(EShaderFrequency::Pixel, UintPSOut.SpirvBytes, "MainPS", "PinInspectUint_PS");
+        FRHIGraphicsPipelineDesc UPDesc = PDesc;
+        UPDesc.PixelShader = UintPS;
+        UPDesc.ColorAttachmentFormats = { OutputFormat };
+        UPDesc.DebugName = "PinInspectUintPSO";
+        InspectUintPSO = RHI.CreateGraphicsPipelineState(UPDesc);
+
+        UPDesc.ColorAttachmentFormats = { EPixelFormat::R8G8B8A8_UNORM };
+        UPDesc.DebugName = "PinInspectPreviewUintPSO";
+        PreviewUintPSO = RHI.CreateGraphicsPipelineState(UPDesc);
+    }
+    return InspectPSO != nullptr && PreviewPSO != nullptr && NearestSampler != nullptr;
 }
 
 void FPinInspectPass::Shutdown()
 {
+    PreviewUintPSO.reset();
+    PreviewPSO.reset();
+    InspectUintPSO.reset();
     InspectPSO.reset();
     NearestSampler.reset();
 }
@@ -97,9 +119,47 @@ void FPinInspectPass::AddToRDG(
         Cmd.BeginRendering(Info);
         Cmd.SetViewport(0, 0, static_cast<float>(View.ViewportSize.X), static_cast<float>(View.ViewportSize.Y));
         Cmd.SetScissor(0, 0, static_cast<uint32>(View.ViewportSize.X), static_cast<uint32>(View.ViewportSize.Y));
-        Cmd.SetGraphicsPipeline(InspectPSO);
+        Cmd.SetGraphicsPipeline((Mode == EPinInspectMode::UintHash && InspectUintPSO) ? InspectUintPSO : InspectPSO);
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Draw(3);
         Cmd.EndRendering();
     });
+}
+
+void FPinInspectPass::RecordPreviewDraw(
+    FRHICommandList& Cmd,
+    const FRHITextureRef& SrcTex,
+    const FRHITextureRef& DstPreviewTex,
+    const FIntPoint& DstSize,
+    EPinInspectMode Mode,
+    float NearZ,
+    float Exposure) const
+{
+    const bool bUint = (Mode == EPinInspectMode::UintHash);
+    const FRHIGraphicsPipelineStateRef& PSO = (bUint && PreviewUintPSO) ? PreviewUintPSO : PreviewPSO;
+    if (!PSO || !NearestSampler || !SrcTex || !DstPreviewTex || DstSize.X <= 0 || DstSize.Y <= 0)
+    {
+        return;
+    }
+
+    FRHIRenderingInfo Info;
+    Info.RenderArea = DstSize;
+    Info.ColorAttachments = {
+        { DstPreviewTex, ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 1) }
+    };
+
+    FPinInspectPC PC{};
+    PC.TexIdx      = SrcTex->GetBindlessIndex();
+    PC.SamplerIdx  = NearestSampler->GetBindlessIndex();
+    PC.InspectMode = static_cast<uint32>(Mode);
+    PC.NearZ       = NearZ;
+    PC.Exposure    = Exposure;
+
+    Cmd.BeginRendering(Info);
+    Cmd.SetViewport(0, 0, static_cast<float>(DstSize.X), static_cast<float>(DstSize.Y));
+    Cmd.SetScissor(0, 0, static_cast<uint32>(DstSize.X), static_cast<uint32>(DstSize.Y));
+    Cmd.SetGraphicsPipeline(PSO);
+    Cmd.SetPushConstants(&PC, sizeof(PC));
+    Cmd.Draw(3);
+    Cmd.EndRendering();
 }

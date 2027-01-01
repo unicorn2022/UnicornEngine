@@ -81,6 +81,7 @@ public:
     virtual float GetPassGpuTimeMs(FStringView /*PassName*/) const { return 0.0f; }
     virtual bool TryGetPassGpuTimeMs(FStringView /*PassName*/, float& /*OutMs*/) const { return false; }
     virtual float GetLastFrameGpuTotalMs() const { return 0.0f; }
+    virtual void HarvestCompletedTimestampsNow() {}
     virtual uint64 GetRuntimeImmediateSubmitCount() const { return 0; }
     virtual uint64 GetSteadyStateBufferCreateCount() const { return 0; }
     virtual uint64 GetSteadyStateASCreateCount() const { return 0; }

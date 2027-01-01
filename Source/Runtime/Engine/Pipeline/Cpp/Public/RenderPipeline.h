@@ -32,8 +32,19 @@
 
 struct FSubPassGpuTiming
 {
+    uint32 ExecutionOrderIndex = 0;
     FString PassName;
+    FString TimestampKey;
+    ERDGPassExecKind ExecKind = ERDGPassExecKind::Empty;
+    uint32 RenderPassCount = 0;
+    uint32 DrawCalls = 0;
+    uint32 Dispatches = 0;
+    uint32 TransferOps = 0;
     float GpuTimeMs = 0.0f;
+    uint64 TransientBytes = 0;
+    uint64 PersistentBytes = 0;
+    TArray<FRDGPassResourceRef> Inputs;
+    TArray<FRDGPassResourceRef> Outputs;
 };
 
 struct FStageRuntimeStats
@@ -42,6 +53,7 @@ struct FStageRuntimeStats
     FString ImplTypeName;
     FText DisplayName;
     float GpuTimeMs = 0.0f;
+    uint64 TransientBytes = 0;
     TArray<FSubPassGpuTiming> SubPassTimings;
     FPassMemoryFootprint Footprint;
     bool bIsNull = true;
@@ -197,6 +209,9 @@ public:
 
     void SetLatestCompiledGraph(FRDGCompiledGraphSnapshot Snapshot);
     FRDGCompiledGraphSnapshot GetLatestCompiledGraph() const;
+    void SetLatestExecutedReport(FRDGExecutedFrameReport Report);
+    FRDGExecutedFrameReport GetLatestExecutedReport() const;
+    const FPinInspectPass& GetPinInspectPass() const { return PinInspectPass; }
     TArray<FString> GetPublishedPinNames() const;
 
     TArray<FStageRuntimeStats> GatherStageStats(const class FDynamicRHI& RHI, const FIntPoint& ViewportSize) const;
@@ -257,6 +272,7 @@ private:
 
     mutable std::mutex DebugSnapshotMutex;
     FRDGCompiledGraphSnapshot LatestCompiledGraph;
+    FRDGExecutedFrameReport LatestExecutedReport;
     TArray<FString> LatestPublishedPinNames;
 
     bool bInitialized = false;

@@ -606,6 +606,71 @@ int main()
         UNICORN_LOG(LogRDG, Display, "[PASS] RDG 子资源级精确依赖追踪与同 Pass 复合访问掩码测试");
     }
 
+    // 16. Test FRDGStageScope, 1:1 ExecutedFrameReport & IRDGPassSnapshotHook ordering
+    {
+        struct FMockSnapshotHook final : public IRDGPassSnapshotHook
+        {
+            TArray<FString> Events;
+            bool ShouldCapturePass(uint32, const FString& StageId, const FString& PassName) const override
+            {
+                return StageId == "Visibility" || PassName == "ComputePass";
+            }
+            void CaptureTexture(FRHICommandList&, const FString& SnapshotKey, const FRHITextureRef&, const FRHITextureDesc&, ERHIAccess& InOutCurrentAccess, bool bIsOutput, bool) override
+            {
+                Events.push_back(FString(bIsOutput ? "OUT:" : "IN:") + SnapshotKey);
+                InOutCurrentAccess = ERHIAccess::SRVGraphics;
+            }
+        } Hook;
+
+        FRDGBuilder Builder(/*Pool=*/nullptr, /*bEnableTimestamps=*/false);
+        Builder.SetPassSnapshotHook(&Hook);
+
+        FRHITextureDesc TD{ 64, 64, 1, 1, EPixelFormat::R8G8B8A8_UNORM, ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled, "Tex" };
+        FRDGTextureHandle T0 = Builder.CreateTexture("T0", TD);
+        FRDGTextureHandle T1 = Builder.CreateTexture("T1", TD);
+        Builder.QueueTextureExtraction(T1, ERHIAccess::Present);
+
+        {
+            FRDGBuilder::FRDGStageScope S(Builder, "Visibility");
+            Builder.AddPass("RasterPass", {}, { { T0, ERHIAccess::RTV } },
+                [](FRDGPassExecuteContext& Ctx)
+                {
+                    Ctx.RHICmdList.Draw(3);
+                });
+        }
+        {
+            FRDGBuilder::FRDGStageScope S(Builder, "Lighting");
+            Builder.AddPass("ComputePass", { { T0, ERHIAccess::SRVCompute } }, { { T1, ERHIAccess::UAVCompute } },
+                [](FRDGPassExecuteContext& Ctx)
+                {
+                    Ctx.RHICmdList.Dispatch(1, 1, 1);
+                });
+        }
+
+        Builder.Compile();
+        FRHICommandList Cmd;
+        Cmd.BeginFrame(1);
+        Builder.Execute(Cmd);
+
+        const FRDGExecutedFrameReport& Report = Builder.GetExecutedFrameReport();
+        check(Report.ActivePassCount == 2);
+        check(Report.Passes.size() == 2);
+        check(Report.Passes[0].StageId == "Visibility");
+        check(Report.Passes[0].PassName == "RasterPass");
+        check(Report.Passes[0].ExecKind == ERDGPassExecKind::Raster);
+        check(Report.Passes[0].DrawCalls == 1);
+        check(Report.Passes[1].StageId == "Lighting");
+        check(Report.Passes[1].PassName == "ComputePass");
+        check(Report.Passes[1].ExecKind == ERDGPassExecKind::Compute);
+        check(Report.Passes[1].Dispatches == 1);
+        check(Report.Passes[1].Inputs.size() == 1 && Report.Passes[1].Outputs.size() == 1);
+        check(Report.Passes[0].TransientBytes > 0 && Report.Passes[1].TransientBytes > 0);
+        // Note: without a real GPU RHI creating physical textures, Hook is only called when PhysicalTexture != nullptr;
+        // verify ExecutedReport metadata is 100% consistent in headless mode.
+        check(Report.Passes[0].PersistentBytes == 0 && Report.Passes[1].PersistentBytes == 0);
+        UNICORN_LOG(LogRDG, Display, "[PASS] FRDGStageScope / ExecutedFrameReport 1:1 统计测试");
+    }
+
     UNICORN_LOG(LogRDG, Display, "RDGTests 全部通过！");
     return 0;
 }

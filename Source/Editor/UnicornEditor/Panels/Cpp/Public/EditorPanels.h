@@ -107,28 +107,62 @@ public:
         bool bRequestFocus);
 };
 
+struct FProfilerFrozenSnapshot
+{
+    uint64 FrameIndex = 0;
+    uint32 ActivePasses = 0;
+    uint32 CulledPasses = 0;
+    uint64 PeakTransientBytes = 0;
+    uint64 AliasedSavedBytes = 0;
+    uint64 GPUSceneBytes = 0;
+    uint64 ValidationErrors = 0;
+    float RealGpuFrameMs = 0.0f;
+    FRHIMemoryStats MemStats{};
+    bool bHasMemStats = false;
+    FSceneGeometryStats SceneStats{};
+    TArray<FStageRuntimeStats> StageStats;
+    TArray<FFrameTimelineSnapshot> TimelineFrames;
+    FPipelineSummaryMetrics TimelineSummary{};
+};
+
+struct FProfilerDrawResult
+{
+    bool bRequestFreezeCapture = false;
+    bool bRequestResume = false;
+};
+
 class SProfilerPanel
 {
 public:
-    void Draw(
-        const TArray<FStageRuntimeStats>& Stats,
-        const FSceneGeometryStats& SceneStats,
-        uint32 ActivePasses,
-        uint32 CulledPasses,
-        uint64 PeakTransientBytes,
-        uint64 ValidationErrors,
+    FProfilerDrawResult Draw(
+        bool* pOpen,
+        const TArray<FStageRuntimeStats>& LiveStats,
+        const FSceneGeometryStats& LiveSceneStats,
+        uint32 LiveActivePasses,
+        uint32 LiveCulledPasses,
+        uint64 LivePeakTransientBytes,
+        uint64 LiveValidationErrors,
         bool bFocusTimelineTab = false,
-        uint64 AliasedSavedBytes = 0,
-        uint64 GPUSceneBytes = 0);
+        uint64 LiveAliasedSavedBytes = 0,
+        uint64 LiveGPUSceneBytes = 0,
+        std::function<void*(const FString& SnapshotKey)> LookupPreviewTex = nullptr);
+
+    bool IsPaused() const { return bPaused; }
+    void SetPaused(bool bInPaused) { bPaused = bInPaused; }
+    void CommitFrozenSnapshot(FProfilerFrozenSnapshot Snapshot);
+    const TArray<FString>& GetExpandedPassKeys() const { return ActiveExpandedPassKeys; }
 
 private:
     void DrawThreeThreadTimelineTab(const FSceneGeometryStats& SceneStats);
 
     bool bPaused = false;
+    bool bHasFrozenSnapshot = false;
     bool bShowHandoffArrows = true;
     bool bShowFrameBorders = true;
+    FProfilerFrozenSnapshot FrozenSnapshot{};
     TArray<FFrameTimelineSnapshot> FrozenFrames;
     FPipelineSummaryMetrics FrozenSummary{};
+    TArray<FString> ActiveExpandedPassKeys;
 };
 
 struct FSceneImportProgress;

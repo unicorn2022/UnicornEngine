@@ -255,6 +255,7 @@ public:
     float GetPassGpuTimeMs(FStringView PassName) const override;
     bool TryGetPassGpuTimeMs(FStringView PassName, float& OutMs) const override;
     float GetLastFrameGpuTotalMs() const override;
+    void HarvestCompletedTimestampsNow() override;
     uint64 GetRuntimeImmediateSubmitCount() const override { return RuntimeImmediateSubmitCount.load(std::memory_order_relaxed); }
     uint64 GetSteadyStateBufferCreateCount() const override { return SteadyStateBufferCreateCount.load(std::memory_order_relaxed); }
     uint64 GetSteadyStateASCreateCount() const override { return SteadyStateASCreateCount.load(std::memory_order_relaxed); }
