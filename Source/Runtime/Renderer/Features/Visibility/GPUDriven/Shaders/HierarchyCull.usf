@@ -335,20 +335,6 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    // Nanite 4-ary BVH subtree LOD-range early pruning
-    if (PC.ProjScaleY > 0.0 && PC.PixelErrorThreshold > 0.0)
-    {
-        float3 LODWorldC = mul(WorldM, float4(Node.LODBoundsCenter[0], Node.LODBoundsCenter[1], Node.LODBoundsCenter[2], 1.0)).xyz;
-        float MinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY);
-        float MaxParentErrPx = (Node.MaxParentLODError >= 1e20)
-            ? 1e30
-            : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY);
-        if (MinErrPx > PC.PixelErrorThreshold || MaxParentErrPx <= PC.PixelErrorThreshold)
-        {
-            return;
-        }
-    }
-
     if ((PC.Flags & 8u) != 0u && ML.ConeCutoff < 0.999)
     {
         float3 WorldAxis = normalize(mul((float3x3)WorldM, float3(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2])));

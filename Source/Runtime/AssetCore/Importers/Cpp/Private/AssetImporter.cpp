@@ -1545,37 +1545,25 @@ TSharedPtr<UStaticMesh> FAssimpImporter::ImportStaticMesh(const FString& FilePat
     }
     Mesh->RenderData.LODs.push_back(std::move(LOD0));
 
-    if (Options.bGenerateLODs && Mesh->RenderData.LODs[0].Indices.size() >= 180)
+    if (Options.bGenerateLODs && Options.bBuildMeshlets && !Mesh->RenderData.LODs[0].Meshlets.empty())
     {
         if (Options.Progress)
         {
             Options.Progress->BeginStage(
                 ESceneImportStage::GeneratingLODs,
-                static_cast<uint64>(Mesh->RenderData.LODs[0].Sections.size()) * 2u,
-                "段",
-                "并行简化 LOD1...");
+                12u,
+                "级",
+                "并行简化构建多级 Cluster DAG...");
         }
-        FStaticMeshLOD LOD1 = FMeshProcessor::GenerateSimplifiedLOD(Mesh->RenderData.LODs[0], 0.5f, Options.Progress);
+        FMeshProcessor::BuildClusterDAG(Mesh->RenderData, Options.Progress);
         if (Options.Progress && Options.Progress->IsCancelled()) return nullptr;
 
-        if (!LOD1.Indices.empty())
+        if (Options.Progress)
         {
-            if (Options.bBuildMeshlets)
-            {
-                FMeshProcessor::BuildMeshlets(LOD1, Options.Progress, ESceneImportStage::GeneratingLODs, 0.5f, 0.5f);
-            }
-            const uint32 Lod1Tris = static_cast<uint32>(LOD1.Indices.size() / 3);
-            Mesh->RenderData.LODs.push_back(std::move(LOD1));
-            if (Options.Progress)
-            {
-                Options.Progress->CompleteStage(
-                    ESceneImportStage::GeneratingLODs,
-                    "LOD1 · " + FormatCountWAssimp(Lod1Tris) + "面");
-            }
-        }
-        else if (Options.Progress)
-        {
-            Options.Progress->SkipStage(ESceneImportStage::GeneratingLODs, "简化后为空，跳过 LOD1");
+            Options.Progress->CompleteStage(
+                ESceneImportStage::GeneratingLODs,
+                "LOD 0.." + std::to_string(Mesh->RenderData.ClusterDAG.MaxLODLevel) + " · " +
+                FormatCountWAssimp(static_cast<uint32>(Mesh->RenderData.ClusterDAG.Clusters.size())) + " 簇");
         }
     }
     else if (Options.Progress)

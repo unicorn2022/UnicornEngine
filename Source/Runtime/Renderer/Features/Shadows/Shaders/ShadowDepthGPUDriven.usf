@@ -69,19 +69,19 @@ void MainAS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uin
     DispatchMesh(Count, 1u, 1u, GShadowPayload);
 }
 
-groupshared float4 gsShadowClipPos[64];
-groupshared float2 gsShadowVertUV[64];
+groupshared float4 gsShadowClipPos[256];
+groupshared float2 gsShadowVertUV[256];
 groupshared uint   gsShadowSurvivingCount;
-groupshared uint   gsShadowSurvivingTris[124];
+groupshared uint   gsShadowSurvivingTris[128];
 
-[numthreads(64, 1, 1)]
+[numthreads(128, 1, 1)]
 [outputtopology("triangle")]
 void MainMS(
     uint3 GTid : SV_GroupThreadID,
     uint3 Gid  : SV_GroupID,
     in payload FShadowMeshPayload Payload,
-    out vertices FShadowDepthOut OutVerts[64],
-    out indices uint3 OutTris[124])
+    out vertices FShadowDepthOut OutVerts[256],
+    out indices uint3 OutTris[128])
 {
     uint MeshletInstID = Payload.MeshletInstIDs[Gid.x];
 
@@ -98,8 +98,8 @@ void MainMS(
     FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
     FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
 
-    uint VertCount = min(ML.VertexCount & 0xFFFFu, 64u);
-    uint TriCount  = min(ML.TriangleCount, 124u);
+    uint VertCount = min(ML.VertexCount & 0xFFFFu, 256u);
+    uint TriCount  = min(ML.TriangleCount, 128u);
 
     float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
     float4x4 ViewProj = UnpackMat4(View.ViewProj);
@@ -109,18 +109,18 @@ void MainMS(
     {
         gsShadowSurvivingCount = 0u;
     }
-    if (GTid.x < VertCount)
+    for (uint v = GTid.x; v < VertCount; v += 128u)
     {
-        uint LocalVertIdx = UVertBuf.Load<FUIntElemGPU>((ML.FirstUniqueVertex + GTid.x) * sizeof(FUIntElemGPU)).Value;
+        uint LocalVertIdx = UVertBuf.Load<FUIntElemGPU>((ML.FirstUniqueVertex + v) * sizeof(FUIntElemGPU)).Value;
         FStaticMeshVertexGPU V = VtxBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + LocalVertIdx) * sizeof(FStaticMeshVertexGPU));
-        gsShadowClipPos[GTid.x] = mul(MVP, float4(V.Position, 1.0));
-        gsShadowVertUV[GTid.x]  = V.UV;
+        gsShadowClipPos[v] = mul(MVP, float4(V.Position, 1.0));
+        gsShadowVertUV[v]  = V.UV;
     }
     GroupMemoryBarrierWithGroupSync();
 
     bool bDoubleSided = (ML.VertexCount & (1u << 17u)) != 0u;
     uint FirstTri = ML.FirstDrawIndex / 3u;
-    for (uint t = GTid.x; t < TriCount; t += 64u)
+    for (uint t = GTid.x; t < TriCount; t += 128u)
     {
         uint Packed = LTriBuf.Load<FUIntElemGPU>((FirstTri + t) * sizeof(FUIntElemGPU)).Value;
         uint I0 = Packed & 0xFFu;
@@ -158,20 +158,20 @@ void MainMS(
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint FinalTriCount  = min(gsShadowSurvivingCount, 124u);
+    uint FinalTriCount  = min(gsShadowSurvivingCount, 128u);
     uint FinalVertCount = (FinalTriCount > 0u) ? VertCount : 0u;
     SetMeshOutputCounts(FinalVertCount, FinalTriCount);
 
-    if (GTid.x < FinalVertCount)
+    for (uint v = GTid.x; v < FinalVertCount; v += 128u)
     {
         FShadowDepthOut Out;
-        Out.Position = gsShadowClipPos[GTid.x];
-        Out.UV = gsShadowVertUV[GTid.x];
+        Out.Position = gsShadowClipPos[v];
+        Out.UV = gsShadowVertUV[v];
         Out.MaterialIndex = ML.MaterialIndex;
-        OutVerts[GTid.x] = Out;
+        OutVerts[v] = Out;
     }
 
-    for (uint s = GTid.x; s < FinalTriCount; s += 64u)
+    for (uint s = GTid.x; s < FinalTriCount; s += 128u)
     {
         uint P = gsShadowSurvivingTris[s];
         OutTris[s] = uint3(P & 0xFFu, (P >> 8u) & 0xFFu, (P >> 16u) & 0xFFu);

@@ -121,7 +121,7 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     float4x4 MVP = mul(PC.ViewProj, WorldMat);
     float2 VPSize = float2(float(PC.PackViewportWH & 0xFFFFu), float(PC.PackViewportWH >> 16u));
     bool bDoubleSided = (ML.VertexCount & (1u << 17u)) != 0u;
-    uint TriCount = min(ML.TriangleCount, 124u);
+    uint TriCount = min(ML.TriangleCount, 128u);
 
     for (uint t = GTid.x; t < TriCount; t += 64u)
     {

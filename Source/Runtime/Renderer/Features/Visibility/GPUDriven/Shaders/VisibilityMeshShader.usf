@@ -33,7 +33,6 @@ struct FMeshPayload
 };
 
 groupshared FMeshPayload GPayload;
-groupshared uint GFilteredCount;
 
 bool IsMeshletMaskedOrDithered(uint MeshletInstID)
 {
@@ -117,21 +116,6 @@ void MainMaskedAS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
     }
     GroupMemoryBarrierWithGroupSync();
     DispatchMesh(TotalKept, 1u, 1u, GPayload);
-}
-
-[numthreads(32, 1, 1)]
-void MainAS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
-{
-    uint TotalVisible = 0u;
-    uint Base = ResolveTaskGroupBase(Gid, TotalVisible);
-    uint Count = (TotalVisible > Base) ? min(TotalVisible - Base, 32u) : 0u;
-    if (GTid.x < Count)
-    {
-        ByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
-        GPayload.MeshletInstIDs[GTid.x] = VisListBuf.Load<FUIntElemGPU>((Base + GTid.x) * sizeof(FUIntElemGPU)).Value;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    DispatchMesh(Count, 1u, 1u, GPayload);
 }
 
 struct FMeshVSOutput
@@ -316,134 +300,6 @@ struct FMeshOpaquePrimOutput
     uint PrimID : SV_PrimitiveID;
     [[vk::location(0)]] nointerpolation uint MeshletInstID : MESHLETINSTID;
 };
-
-struct FMeshOpaqueVertOutput
-{
-    float4 Position : SV_POSITION;
-};
-
-[numthreads(64, 1, 1)]
-[outputtopology("triangle")]
-void MainOpaqueMS(
-    uint3 GTid : SV_GroupThreadID,
-    uint3 Gid  : SV_GroupID,
-    in payload FMeshPayload Payload,
-    out vertices FMeshOpaqueVertOutput OutVerts[64],
-    out indices uint3 OutTris[124],
-    out primitives FMeshOpaquePrimOutput OutPrims[124])
-{
-    uint MeshletInstID = Payload.MeshletInstIDs[Gid.x];
-
-    ByteAddressBuffer MLInstBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
-    ByteAddressBuffer MLBuf      = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
-    ByteAddressBuffer InstBuf    = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    ByteAddressBuffer VtxBuf     = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
-    ByteAddressBuffer UVertBuf   = BindlessBuffers[NonUniformResourceIndex(PC.UniqueVertBufIdx)];
-    ByteAddressBuffer LTriBuf    = BindlessBuffers[NonUniformResourceIndex(PC.LocalTriBufIdx)];
-
-    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
-    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
-    FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
-
-    uint VertCount = min(ML.VertexCount & 0xFFFFu, 64u);
-    uint TriCount  = min(ML.TriangleCount, 124u);
-
-    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
-    float4x4 MVP = mul(PC.ViewProj, WorldMat);
-
-    if (GTid.x == 0u)
-    {
-        gsSurvivingTriCount = 0u;
-    }
-    if (GTid.x < VertCount)
-    {
-        uint LocalVertIdx = UVertBuf.Load<FUIntElemGPU>((ML.FirstUniqueVertex + GTid.x) * sizeof(FUIntElemGPU)).Value;
-        FStaticMeshVertexGPU V = VtxBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + LocalVertIdx) * sizeof(FStaticMeshVertexGPU));
-        gsClipPos[GTid.x] = mul(MVP, float4(V.Position, 1.0));
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    bool bDoubleSided = (ML.VertexCount & (1u << 17u)) != 0u;
-    float2 VPSize = float2(
-        max(float(PC.PackViewportWH & 0xFFFFu), 1.0),
-        max(float(PC.PackViewportWH >> 16u), 1.0));
-
-    uint FirstTri = ML.FirstDrawIndex / 3u;
-    for (uint t = GTid.x; t < TriCount; t += 64u)
-    {
-        uint Packed = LTriBuf.Load<FUIntElemGPU>((FirstTri + t) * sizeof(FUIntElemGPU)).Value;
-        uint I0 = Packed & 0xFFu;
-        uint I1 = (Packed >> 8u) & 0xFFu;
-        uint I2 = (Packed >> 16u) & 0xFFu;
-
-        float4 C0 = gsClipPos[I0];
-        float4 C1 = gsClipPos[I1];
-        float4 C2 = gsClipPos[I2];
-
-        if (C0.w <= 0.0 && C1.w <= 0.0 && C2.w <= 0.0)
-        {
-            continue;
-        }
-        float Det = (C1.x * C2.y - C2.x * C1.y) * C0.w
-                  + (C2.x * C0.y - C0.x * C2.y) * C1.w
-                  + (C0.x * C1.y - C1.x * C0.y) * C2.w;
-        if (!bDoubleSided)
-        {
-            if (C0.w > 0.0 && C1.w > 0.0 && C2.w > 0.0 && Det <= 0.0)
-            {
-                continue;
-            }
-        }
-        else if (Det < 0.0)
-        {
-            uint Tmp = I1; I1 = I2; I2 = Tmp;
-        }
-        if (C0.w > 1e-4 && C1.w > 1e-4 && C2.w > 1e-4)
-        {
-            float2 N0 = C0.xy / C0.w;
-            float2 N1 = C1.xy / C1.w;
-            float2 N2 = C2.xy / C2.w;
-            float2 MinN = min(min(N0, N1), N2);
-            float2 MaxN = max(max(N0, N1), N2);
-            if (MaxN.x < -1.0 || MinN.x > 1.0 || MaxN.y < -1.0 || MinN.y > 1.0) continue;
-            if (max(max(C0.z / C0.w, C1.z / C1.w), C2.z / C2.w) < 0.0) continue;
-            float2 S0 = (N0 * 0.5 + 0.5) * VPSize;
-            float2 S1 = (N1 * 0.5 + 0.5) * VPSize;
-            float2 S2 = (N2 * 0.5 + 0.5) * VPSize;
-            float2 MinS = min(min(S0, S1), S2);
-            float2 MaxS = max(max(S0, S1), S2);
-            if (any(floor(MinS + 0.5) == floor(MaxS + 0.5))) continue;
-            float Area2 = abs((S1.x - S0.x) * (S2.y - S0.y) - (S2.x - S0.x) * (S1.y - S0.y));
-            if (Area2 < 1e-4) continue;
-        }
-
-        uint OutSlot = 0u;
-        InterlockedAdd(gsSurvivingTriCount, 1u, OutSlot);
-        gsPackedSurvivingTris[OutSlot] = (I0 & 0xFFu) | ((I1 & 0xFFu) << 8u) | ((I2 & 0xFFu) << 16u) | ((t & 0xFFu) << 24u);
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    uint FinalTriCount  = min(gsSurvivingTriCount, 124u);
-    uint FinalVertCount = (FinalTriCount > 0u) ? VertCount : 0u;
-    SetMeshOutputCounts(FinalVertCount, FinalTriCount);
-
-    if (GTid.x < FinalVertCount)
-    {
-        FMeshOpaqueVertOutput Out;
-        Out.Position = gsClipPos[GTid.x];
-        OutVerts[GTid.x] = Out;
-    }
-
-    for (uint s = GTid.x; s < FinalTriCount; s += 64u)
-    {
-        uint P = gsPackedSurvivingTris[s];
-        OutTris[s] = uint3(P & 0xFFu, (P >> 8u) & 0xFFu, (P >> 16u) & 0xFFu);
-        FMeshOpaquePrimOutput POut;
-        POut.PrimID = (P >> 24u) & 0x7Fu;
-        POut.MeshletInstID = MeshletInstID;
-        OutPrims[s] = POut;
-    }
-}
 
 // Pure-opaque fragment entry point: zero discard/OpKill -> preserves 100% hardware Early-Z
 uint MainOpaquePS(FMeshOpaquePrimOutput Input) : SV_TARGET0

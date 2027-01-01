@@ -74,18 +74,6 @@ namespace
         uint32 DstHeight;
     };
 
-    struct FVisRasterPC
-    {
-        float ViewProj[16];
-        uint32 InstanceBufferIdx;
-        uint32 MeshletBufferIdx;
-        uint32 MeshletInstanceBufferIdx;
-        uint32 MaterialBufferIdx;
-        uint32 LinearSamplerIdx;
-        uint32 OverrideBufferIdx;
-    };
-    static_assert(sizeof(FVisRasterPC) == 88, "FVisRasterPC must be 88 bytes");
-
     struct FResolvePC
     {
         uint32 CameraBufferIdx;
@@ -590,7 +578,7 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer,
               "GPUDriven_CompactedDrawArgs" });
     }
-    const uint32 ReqTris = std::max(65536u, NewCap * 124u);
+    const uint32 ReqTris = std::max(65536u, NewCap * 128u);
     if (!CompactedIndexBuffer || CompactedTriCapacity < ReqTris)
     {
         CompactedTriCapacity = std::min(ReqTris, 2000000u);
@@ -997,7 +985,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             { CandClusterCntH, ERHIAccess::UAVCompute },
             { DispatchArgsH,   ERHIAccess::UAVCompute }
         },
-        [this, &GPUScene, ActiveCamBuf, BVHDepth](FRDGPassExecuteContext& Ctx)
+        [this, &GPUScene, ActiveCamBuf, BVHDepth, ProjScaleY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         for (uint32 Step = 0; Step < BVHDepth; ++Step)
@@ -1029,6 +1017,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             HierPC.DrawArgsBufIdx   = CandidateClusterBuffer->GetBindlessIndex();
             HierPC.DrawCountBufIdx  = CandidateClusterCountBuffer->GetBindlessIndex();
             HierPC.MaxQueueCapacity = HierarchyQueueCapacity;
+            HierPC.PixelErrorThreshold = 1.0f;
+            HierPC.ProjScaleY          = ProjScaleY;
             Cmd.SetComputePipeline(HierarchyCullPSO);
             Cmd.SetPushConstants(&HierPC, sizeof(HierPC));
             Cmd.DispatchIndirect(IndirectDispatchArgsBuffer, 0);

@@ -60,7 +60,6 @@ private:
     FRHIComputePipelineStateRef Phase2ClusterCullPSO;
     FRHIComputePipelineStateRef HiZMip0PSO;
     FRHIComputePipelineStateRef HiZDownsamplePSO;
-    FRHIComputePipelineStateRef HiZSpdBatchPSO;
     FRHIComputePipelineStateRef HiZSpdTailPSO;
     FRHIGraphicsPipelineStateRef VisMeshOpaquePSO;
     FRHIGraphicsPipelineStateRef VisMeshPSO;

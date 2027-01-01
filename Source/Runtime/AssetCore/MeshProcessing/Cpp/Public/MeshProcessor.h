@@ -19,10 +19,6 @@ public:
         ESceneImportStage TargetStage = ESceneImportStage::OptimizingMeshlets,
         float ProgressBase = 0.5f,
         float ProgressSpan = 0.5f);
-    static FStaticMeshLOD GenerateSimplifiedLOD(
-        const FStaticMeshLOD& SourceLOD,
-        float TargetRatio,
-        FSceneImportProgress* Progress = nullptr);
     static void BuildClusterDAG(
         FStaticMeshRenderData& RenderData,
         FSceneImportProgress* Progress = nullptr);
