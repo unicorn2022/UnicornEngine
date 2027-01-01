@@ -79,6 +79,11 @@ void BuildCompactDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
     DispArgs.Store<FGPUDrawMeshTasksIndirectCommand>(0u, Cmd);
 }
 
+groupshared uint gsCompactedCount;
+groupshared uint gsCompactedBaseTri;
+groupshared uint gsPackedTris[124];
+groupshared uint gsTriLocalIds[124];
+
 [numthreads(64, 1, 1)]
 void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
@@ -89,6 +94,12 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     {
         return;
     }
+
+    if (GTid.x == 0u)
+    {
+        gsCompactedCount = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
 
     ByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
     uint MeshletInstID = VisListBuf.Load<FUIntElemGPU>(VisIdx * sizeof(FUIntElemGPU)).Value;
@@ -109,8 +120,10 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
     float4x4 MVP = mul(PC.ViewProj, WorldMat);
     float2 VPSize = float2(float(PC.PackViewportWH & 0xFFFFu), float(PC.PackViewportWH >> 16u));
+    bool bDoubleSided = (ML.VertexCount & (1u << 17u)) != 0u;
+    uint TriCount = min(ML.TriangleCount, 124u);
 
-    for (uint t = GTid.x; t < ML.TriangleCount; t += 64u)
+    for (uint t = GTid.x; t < TriCount; t += 64u)
     {
         FTriangleIndicesGPU Tri = IdxBuf.Load<FTriangleIndicesGPU>((ML.FirstDrawIndex + t * 3u) * sizeof(FUIntElemGPU));
         uint GI0 = Inst.BaseVertex + Tri.I0;
@@ -124,6 +137,31 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
         float4 C0 = mul(MVP, float4(P0, 1.0));
         float4 C1 = mul(MVP, float4(P1, 1.0));
         float4 C2 = mul(MVP, float4(P2, 1.0));
+
+        // Cull triangles completely behind camera near plane
+        if (C0.w <= 0.0 && C1.w <= 0.0 && C2.w <= 0.0)
+        {
+            continue;
+        }
+
+        float Det = (C1.x * C2.y - C2.x * C1.y) * C0.w
+                  + (C2.x * C0.y - C0.x * C2.y) * C1.w
+                  + (C0.x * C1.y - C1.x * C0.y) * C2.w;
+
+        // Backface culling for single-sided meshlets; flip winding for double-sided back faces
+        if (!bDoubleSided)
+        {
+            if (C0.w > 0.0 && C1.w > 0.0 && C2.w > 0.0 && Det <= 0.0)
+            {
+                continue;
+            }
+        }
+        else if (Det < 0.0)
+        {
+            uint Tmp = GI1;
+            GI1 = GI2;
+            GI2 = Tmp;
+        }
 
         // Conservative frustum / sub-pixel culling only when all vertices are strictly in front of near plane
         if (C0.w > 1e-4 && C1.w > 1e-4 && C2.w > 1e-4)
@@ -145,6 +183,12 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             float2 S0 = (N0 * 0.5 + 0.5) * VPSize;
             float2 S1 = (N1 * 0.5 + 0.5) * VPSize;
             float2 S2 = (N2 * 0.5 + 0.5) * VPSize;
+            float2 MinS = min(min(S0, S1), S2);
+            float2 MaxS = max(max(S0, S1), S2);
+            if (any(floor(MinS + 0.5) == floor(MaxS + 0.5)))
+            {
+                continue;
+            }
             float Area2 = abs((S1.x - S0.x) * (S2.y - S0.y) - (S2.x - S0.x) * (S1.y - S0.y));
             if (Area2 < 1e-4)
             {
@@ -152,26 +196,52 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             }
         }
 
+        uint LocalSlot = 0u;
+        InterlockedAdd(gsCompactedCount, 1u, LocalSlot);
+        gsPackedTris[LocalSlot] = t;
+        gsTriLocalIds[LocalSlot] = (Det < 0.0 && bDoubleSided) ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint LocalCount = gsCompactedCount;
+    if (LocalCount == 0u)
+    {
+        return;
+    }
+
+    if (GTid.x == 0u)
+    {
         uint PrevIndexCount = 0u;
-        OutArgs.InterlockedAdd(0u, 3u, PrevIndexCount);
-        uint TriSlot = PrevIndexCount / 3u;
+        OutArgs.InterlockedAdd(0u, LocalCount * 3u, PrevIndexCount);
+        gsCompactedBaseTri = PrevIndexCount / 3u;
+        // Clamp draw args index count safely within buffer capacity to prevent OOB draw
+        uint MaxIndices = PC.MaxCompactedTris * 3u;
+        if (PrevIndexCount + LocalCount * 3u > MaxIndices)
+        {
+            uint Dummy = 0u;
+            OutArgs.InterlockedMin(0u, MaxIndices, Dummy);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint BaseTri = gsCompactedBaseTri;
+    for (uint s = GTid.x; s < LocalCount; s += 64u)
+    {
+        uint TriSlot = BaseTri + s;
         if (TriSlot >= PC.MaxCompactedTris)
         {
-            continue;
+            break;
         }
-
-        // Keep double-sided meshlets front-facing for hardware ECullMode::Back
-        if ((ML.VertexCount & (1u << 17u)) != 0u)
+        uint t = gsPackedTris[s];
+        FTriangleIndicesGPU Tri = IdxBuf.Load<FTriangleIndicesGPU>((ML.FirstDrawIndex + t * 3u) * sizeof(FUIntElemGPU));
+        uint GI0 = Inst.BaseVertex + Tri.I0;
+        uint GI1 = Inst.BaseVertex + Tri.I1;
+        uint GI2 = Inst.BaseVertex + Tri.I2;
+        if (gsTriLocalIds[s] != 0u)
         {
-            float Det = (C1.x * C2.y - C2.x * C1.y) * C0.w
-                      + (C2.x * C0.y - C0.x * C2.y) * C1.w
-                      + (C0.x * C1.y - C1.x * C0.y) * C2.w;
-            if (Det < 0.0)
-            {
-                uint Tmp = GI1;
-                GI1 = GI2;
-                GI2 = Tmp;
-            }
+            uint Tmp = GI1;
+            GI1 = GI2;
+            GI2 = Tmp;
         }
 
         FTriangleIndicesGPU OutTri;

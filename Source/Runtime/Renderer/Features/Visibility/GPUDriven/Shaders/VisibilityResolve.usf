@@ -152,7 +152,6 @@ FGBufferOutput MainPS(FVSOutput Input)
     float2 UV   = UV0 * B.x   + UV1 * B.y   + UV2 * B.z;
     float2 UVdx = UV0 * Bdx.x + UV1 * Bdx.y + UV2 * Bdx.z;
     float2 UVdy = UV0 * Bdy.x + UV1 * Bdy.y + UV2 * Bdy.z;
-    float2 dUV  = max(abs(UVdx - UV) + abs(UVdy - UV), 1e-4);
 
     float3 LocalPos = Pos0 * B.x + Pos1 * B.y + Pos2 * B.z;
     float3 RawLocalN = N0 * B.x + N1 * B.y + N2 * B.z;

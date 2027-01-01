@@ -755,7 +755,13 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // ------------------------------------------------------------------------
     // Pass 1a: Phase 1 Frustum + Previous-Frame Hi-Z Culling
     // ------------------------------------------------------------------------
-    Builder.AddPass("GPUDriven_Phase1_Cull", {}, {},
+    TArray<FRDGTextureUsage> Phase1TexReads;
+    if (bUsePrevHiZ && PrevHiZTex)
+    {
+        FRDGTextureHandle PrevHiZH = Builder.RegisterExternalTexture("HiZPyramid_Prev", PrevHiZTex, ERHIAccess::SRVCompute);
+        Phase1TexReads.push_back({ PrevHiZH, ERHIAccess::SRVCompute });
+    }
+    Builder.AddPass("GPUDriven_Phase1_Cull", Phase1TexReads, {},
         CullBufReads,
         {
             { DrawArgsH,      ERHIAccess::UAVCompute },
@@ -1318,10 +1324,21 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // ------------------------------------------------------------------------
     // Pass 5: Visibility Resolve -> Standardized G-Buffer A/B/C + MotionVector
     // ------------------------------------------------------------------------
+    TArray<FRDGBufferUsage> ResolveBufReads;
+    if (GPUScene.GetInstanceBufferRDG().IsValid())
+    {
+        ResolveBufReads.push_back({ GPUScene.GetInstanceBufferRDG(), ERHIAccess::SRVGraphics });
+    }
+    if (GPUScene.GetInstanceOverrideBufferRDG().IsValid())
+    {
+        ResolveBufReads.push_back({ GPUScene.GetInstanceOverrideBufferRDG(), ERHIAccess::SRVGraphics });
+    }
     Builder.AddPass("GPUDriven_VisibilityResolve",
         { { VisBuffer, ERHIAccess::SRVGraphics } },
         { { Out.GBufferA, ERHIAccess::RTV }, { Out.GBufferB, ERHIAccess::RTV },
           { Out.GBufferC, ERHIAccess::RTV }, { Out.MotionVector, ERHIAccess::RTV } },
+        ResolveBufReads,
+        {},
         [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, View, W, H](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -1329,10 +1346,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         FRHIRenderingInfo Info;
         Info.RenderArea = View.ViewportSize;
         Info.ColorAttachments = {
-            { Ctx.GetTexture(Out.GBufferA),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) },
-            { Ctx.GetTexture(Out.GBufferB),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.5f, 0.5f, 0.5f, 0.5f) },
-            { Ctx.GetTexture(Out.GBufferC),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 1) },
-            { Ctx.GetTexture(Out.MotionVector), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
+            { Ctx.GetTexture(Out.GBufferA),     ELoadOp::DontCare, EStoreOp::Store, FLinearColor(0, 0, 0, 0) },
+            { Ctx.GetTexture(Out.GBufferB),     ELoadOp::DontCare, EStoreOp::Store, FLinearColor(0.5f, 0.5f, 0.5f, 0.5f) },
+            { Ctx.GetTexture(Out.GBufferC),     ELoadOp::DontCare, EStoreOp::Store, FLinearColor(0, 0, 0, 1) },
+            { Ctx.GetTexture(Out.MotionVector), ELoadOp::DontCare, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
         };
 
         Cmd.BeginRendering(Info);
