@@ -1976,6 +1976,7 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_Sequencer", "动画序列").ToString() + "###SequencerPanel").c_str(), BottomID);
         ImGui::DockBuilderDockWindow((LOCTEXT("Panel_AnimStateMachine", "动画状态机").ToString() + "###AnimStateMachinePanel").c_str(), BottomID);
         ImGui::DockBuilderFinish(DockID);
+        ImGui::SetWindowFocus((LOCTEXT("Panel_RenderGraph", "特效图编辑器").ToString() + "###RenderGraphPanel").c_str());
     }
     ImGui::End();
 
