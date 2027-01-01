@@ -119,6 +119,9 @@
 
     <section class="card prose" id="hotspots">
       <h2>5. PT 性能瓶颈、质量缺口与 P0/P1/P2 优化路线（代码实证）</h2>
+<div class="callout ok">
+  <strong>本轮已落地：</strong><code>RayTracingSVGFTemporal.usf</code> 已为 3&times;3 空间邻域矩计算增加 <code>if (U.AccumFrameCount &lt; 8u)</code> 守卫，静态收敛期省去 36 次纹理读取/px。
+</div>
       <table>
         <thead><tr><th>优先级</th><th>瓶颈 / 缺口</th><th>代码根因</th><th>优化方向</th></tr></thead>
         <tbody>

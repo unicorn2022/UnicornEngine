@@ -138,6 +138,13 @@
 
     <section class="card prose" id="hotspots">
       <h2>5. 当前性能瓶颈、潜在 Bug 与优化路线（代码实证）</h2>
+<div class="callout ok">
+  <strong>本轮已落地：</strong>
+  ① <code>TriangleCompact.usf</code> 修复先原子加后判容量越界 Bug，补齐背面/子像素剔除与 <code>groupshared</code> 单次原子聚合；
+  ② <code>VisibilityResolve.usf</code> 清理死变量 <code>dUV</code>，4 MRT 改 <code>ELoadOp::DontCare</code> 并补齐 RDG 读写依赖声明；
+  ③ <code>CullBlockScanCS</code> 升级 <code>WavePrefixSum</code>，<code>MainOpaqueAS/MainMaskedAS</code> 改用 <code>WavePrefixCountBits</code>，<code>MainMS</code> 增加子像素像素中心夹缝剔除；
+  ④ <code>HiZBuild.usf</code> 接入单 Workgroup <code>HiZSpdTailCS</code>（&le;64&times;64 尾部最多 4 级 Mip 1 次 Dispatch 完成，0 级间屏障），无 <code>PrevHiZ</code> 时跳过 Phase 2 与 Final Hi-Z，并清理死资源 <code>VisRasterPSO</code>。
+</div>
       <table>
         <thead><tr><th>优先级</th><th>瓶颈 / 问题</th><th>代码根因</th><th>优化方向</th></tr></thead>
         <tbody>

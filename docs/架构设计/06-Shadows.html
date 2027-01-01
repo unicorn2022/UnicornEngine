@@ -82,7 +82,10 @@
     <section class="card prose" id="sampling">
       <h2>3. 统一软阴影采样（<code>Shadows.ush</code>）与可优化点</h2>
       <p>延迟光照、半透明与 DDGI/ReSTIR GI 统一调用 <code>Shadows.ush</code>：依据级联世界纹素尺寸执行自适应法线/坡度偏移防止 Shadow Acne 与 Peter-Panning，并使用 <b>8-Tap Vogel Disk + Interleaved Gradient Noise (IGN)</b> 旋转 PCF 生成自然软阴影边缘。</p>
-      <div class="callout warn">
+      <div class="callout ok">
+  <strong>本轮已落地：</strong><code>ShadowBuildTaskArgsCS</code> 与 <code>MainAS</code> 已支持 2D 网格折叠（&gt;65535 时折为 64 行），消除 Vulkan <code>GroupCountX &gt; 65535</code> 限制。
+</div>
+<div class="callout warn">
         <b>GPU-Driven 阴影当前可优化点 / 问题：</b>
         ① <code>ShadowDepthGPUDriven.usf::MainMS [64,1,1]</code> 当前<b>无任何逐三角剔除</b>（且 <code>ShadowCullCS</code> 无背面法线锥剔除）；
         ② <code>ShadowBuildTaskArgsCS [1,1,1]</code> 未做 2D 网格折叠（可见簇超 <code>2,097,120</code> 会触发 Vulkan <code>GroupCountX &gt; 65535</code> 限制）；

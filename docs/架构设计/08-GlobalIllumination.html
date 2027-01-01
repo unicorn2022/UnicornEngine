@@ -130,6 +130,9 @@
 
     <section class="card prose" id="hotspots">
       <h2>4. 单帧射线预算、性能瓶颈与潜在 Bug 清单（代码实证）</h2>
+<div class="callout ok">
+  <strong>本轮已落地：</strong><code>DDGIPass</code> 已将 <code>RayRadianceBuffer</code> 通过 <code>RegisterExternalBuffer</code> 纳入 <code>FRDGBufferHandle</code> 依赖追踪，移除手写 <code>TransitionBuffer</code> 屏障。
+</div>
       <table>
         <thead><tr><th>子系统</th><th>分辨率</th><th>常规在屏射线/像素</th><th>最坏情况（离屏/移动）</th></tr></thead>
         <tbody>

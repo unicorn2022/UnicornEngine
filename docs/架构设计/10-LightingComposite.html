@@ -102,6 +102,9 @@ CompositeHDR = DirectHDR + diffuse_indirect + spec_indirect</pre>
 
     <section class="card prose" id="files">
       <h2>3. 当前可优化点与对应源码文件</h2>
+<div class="callout ok">
+  <strong>本轮已落地：</strong><code>LightingComposite.usf</code> 已消除同一像素内对 <code>FLightingCompositeUniformGPU</code> 与 <code>ReconstructWorldPos</code> 的双倍重复加载与计算，复用外层局部变量。
+</div>
       <div class="callout tip">
         <b>高光反射链路优化空间：</b>① 当前 <code>SpecularReflection</code> + <code>SpecReflTemporal</code> + <code>LightingComposite</code> 内联 8-tap 泊松模糊<b>全部在全分辨率运行</b>，且混合粗糙度 tile 存在早退稀疏 lane，可探索对 <code>Roughness &gt; 0.25</code> 降半分辨率追踪；② <code>LightingComposite.usf</code> 同一像素内重复加载 <code>FLightingCompositeUniformGPU</code> 与计算两次 <code>ReconstructWorldPos</code>，可直接复用局部变量。
       </div>
