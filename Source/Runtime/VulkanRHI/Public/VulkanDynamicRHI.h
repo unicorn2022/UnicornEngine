@@ -230,6 +230,7 @@ public:
     bool GetGpuMemoryHeapBudget(uint64& OutAllocatedBytes, uint64& OutUsageBytes) const override;
     bool GetMemoryStats(FRHIMemoryStats& OutStats) const override;
     bool ReadbackTexture2D(const FRHITextureRef& Texture, TArray<uint8>& OutRGBA8, ERHIAccess CurrentAccess = ERHIAccess::SRVGraphics) override;
+    bool ReadbackTexture2DFloat4(const FRHITextureRef& Texture, TArray<float>& OutRGBA32F, ERHIAccess CurrentAccess = ERHIAccess::SRVGraphics) override;
     FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) override;
     FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) override;
     FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) override;

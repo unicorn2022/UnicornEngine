@@ -120,6 +120,26 @@ struct FBufferInspectRequest
     uint64 ByteOffset = 0;
 };
 
+struct FTexturePixelSnapshot
+{
+    uint32 Width = 0;
+    uint32 Height = 0;
+    uint32 OrigWidth = 0;
+    uint32 OrigHeight = 0;
+    EPixelFormat OrigFormat = EPixelFormat::Unknown;
+    float NearZ = 10.0f;
+    uint64 Gen = 0;
+    TArray<float> RGBA32F;
+};
+
+struct FTextureInspectRequest
+{
+    bool bActive = false;
+    FString SnapshotKey;
+    uint32 InspectMode = 0;
+    uint32 ChannelMask = 0xFu;
+};
+
 struct FProfilerFrozenSnapshot
 {
     uint64 FrameIndex = 0;
@@ -161,7 +181,9 @@ public:
         uint64 LiveAliasedSavedBytes = 0,
         uint64 LiveGPUSceneBytes = 0,
         std::function<void*(const FString& SnapshotKey)> LookupPreviewTex = nullptr,
-        std::function<bool(const FString& SnapshotKey, FBufferSnapshotData& OutData)> LookupBufferData = nullptr);
+        std::function<bool(const FString& SnapshotKey, FBufferSnapshotData& OutData)> LookupBufferData = nullptr,
+        std::function<void*(const FTextureInspectRequest& Req)> LookupInspectTex = nullptr,
+        std::function<bool(const FString& SnapshotKey, FTexturePixelSnapshot& OutPixels)> LookupTexturePixels = nullptr);
 
     bool IsPaused() const { return bPaused; }
     bool IsTimingAndVramOnly() const { return bTimingAndVramOnly; }
@@ -170,8 +192,25 @@ public:
     const TArray<FString>& GetExpandedPassKeys() const { return ActiveExpandedPassKeys; }
     const TArray<FBufferInspectRequest>& GetRequestedBuffers() const { return ActiveRequestedBuffers; }
 
+    bool IsTextureViewerOpen() const { return bTextureViewerOpen; }
+    void CloseTextureViewer() { bTextureViewerOpen = false; }
+    FTextureInspectRequest GetActiveTextureInspectRequest() const
+    {
+        FTextureInspectRequest Req;
+        Req.bActive = bTextureViewerOpen && !ViewerSnapshotKey.empty();
+        Req.SnapshotKey = ViewerSnapshotKey;
+        Req.InspectMode = ViewerInspectMode;
+        Req.ChannelMask = ViewerChannelMask;
+        return Req;
+    }
+
 private:
     void DrawThreeThreadTimelineTab(const FSceneGeometryStats& SceneStats);
+    void DrawFullscreenTextureViewer(
+        float Scale,
+        std::function<void*(const FString& SnapshotKey)> LookupPreviewTex,
+        std::function<void*(const FTextureInspectRequest& Req)> LookupInspectTex,
+        std::function<bool(const FString& SnapshotKey, FTexturePixelSnapshot& OutPixels)> LookupTexturePixels);
 
     bool bPaused = false;
     bool bTimingAndVramOnly = false;
@@ -199,6 +238,17 @@ private:
         bool bValidOnly = true;
     };
     TMap<FString, FBufferInspectUIState> BufferInspectStates;
+
+    // Fullscreen Texture Viewer state
+    bool bTextureViewerOpen = false;
+    FString ViewerSnapshotKey;
+    FRDGPassResourceRef ViewerRes{};
+    uint32 ViewerInspectMode = 0;
+    uint32 ViewerChannelMask = 0xFu;
+    float ViewerZoom = 1.0f;
+    float ViewerPanX = 0.0f;
+    float ViewerPanY = 0.0f;
+    bool bViewerFitOnce = true;
 };
 
 struct FSceneImportProgress;

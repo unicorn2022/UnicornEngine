@@ -397,16 +397,59 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
     {
         if (Progress && Progress->IsCancelled()) return;
 
-        // UE5 Nanite-style shared-edge graph partitioning (8..16 clusters/group minimizing external boundary perimeter)
-        const bool bForceFinalMerge = (CurrentLevelIndices.size() <= 8u);
-        TArray<TArray<uint32>> Groups;
-        if (bForceFinalMerge)
+        // Partition strictly per MaterialIndex so clusters of different materials are NEVER merged.
+        // Materials with only 1 cluster left stay as per-material DAG roots (ParentLODError = 1e30f).
+        TMap<uint32, TArray<uint32>> ClustersByMaterial;
+        for (uint32 CIdx : CurrentLevelIndices)
         {
-            Groups.push_back(CurrentLevelIndices);
+            ClustersByMaterial[DAG.Clusters[CIdx].MaterialIndex].push_back(CIdx);
         }
-        else
+
+        TArray<TArray<uint32>> Groups;
+        for (auto& MatPair : ClustersByMaterial)
         {
-            const uint32 NumCur = static_cast<uint32>(CurrentLevelIndices.size());
+            TArray<uint32>& MatClusters = MatPair.second;
+            const uint32 NumCur = static_cast<uint32>(MatClusters.size());
+            if (NumCur <= 1u)
+            {
+                continue;
+            }
+            if (NumCur <= 8u)
+            {
+                Groups.push_back(MatClusters);
+                continue;
+            }
+
+            // Pre-sort by 3D Morton code so window-based seed & fallback selection run in O(1) amortized
+            auto ExpandBits10 = [](uint32 v) -> uint32
+            {
+                v = (v * 0x00010001u) & 0xFF0000FFu;
+                v = (v * 0x00000101u) & 0x0F00F00Fu;
+                v = (v * 0x00000011u) & 0xC30C30C3u;
+                v = (v * 0x00000005u) & 0x49249249u;
+                return v;
+            };
+            auto Morton3D = [&](const float C[3]) -> uint32
+            {
+                const float dx = std::max(1e-4f, MeshBounds.Max.X - MeshBounds.Min.X);
+                const float dy = std::max(1e-4f, MeshBounds.Max.Y - MeshBounds.Min.Y);
+                const float dz = std::max(1e-4f, MeshBounds.Max.Z - MeshBounds.Min.Z);
+                const float nx = std::clamp((C[0] - MeshBounds.Min.X) / dx, 0.0f, 1.0f);
+                const float ny = std::clamp((C[1] - MeshBounds.Min.Y) / dy, 0.0f, 1.0f);
+                const float nz = std::clamp((C[2] - MeshBounds.Min.Z) / dz, 0.0f, 1.0f);
+                const uint32 xx = ExpandBits10(static_cast<uint32>(nx * 1023.0f));
+                const uint32 yy = ExpandBits10(static_cast<uint32>(ny * 1023.0f));
+                const uint32 zz = ExpandBits10(static_cast<uint32>(nz * 1023.0f));
+                return (xx << 2u) | (yy << 1u) | zz;
+            };
+            std::sort(MatClusters.begin(), MatClusters.end(),
+                [&](uint32 A, uint32 B)
+                {
+                    return Morton3D(DAG.Clusters[A].BoundsCenter) <
+                           Morton3D(DAG.Clusters[B].BoundsCenter);
+                });
+
+            // UE5 Nanite-style shared-edge graph partitioning (8..16 clusters/group minimizing external boundary perimeter)
             struct FClusterEdgeEntry
             {
                 uint64 EdgeKey;
@@ -416,7 +459,7 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
             EdgeEntries.reserve(static_cast<size_t>(NumCur) * MaxMeshletTriangles * 3u);
             for (uint32 lc = 0; lc < NumCur; ++lc)
             {
-                const FMeshlet& ML = DAG.Clusters[CurrentLevelIndices[lc]];
+                const FMeshlet& ML = DAG.Clusters[MatClusters[lc]];
                 const size_t Start = ML.FirstDrawIndex;
                 const size_t End = std::min(Start + static_cast<size_t>(ML.TriangleCount) * 3u, DAG.ClusterDrawIndices.size());
                 for (size_t i = Start; i + 2 < End; i += 3)
@@ -441,14 +484,12 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                     return (A.EdgeKey != B.EdgeKey) ? (A.EdgeKey < B.EdgeKey) : (A.LocalCluster < B.LocalCluster);
                 });
 
-            // Build symmetric shared-edge adjacency (same material only)
+            // Build symmetric shared-edge adjacency (within the same material)
             TArray<TArray<std::pair<uint32, uint32>>> Adj(NumCur);
             TArray<uint32> TotalDegree(NumCur, 0u);
             auto AddEdgeWeight = [&](uint32 A, uint32 B)
             {
                 if (A == B) return;
-                if (DAG.Clusters[CurrentLevelIndices[A]].MaterialIndex !=
-                    DAG.Clusters[CurrentLevelIndices[B]].MaterialIndex) return;
                 for (auto& P : Adj[A])
                 {
                     if (P.first == B) { ++P.second; ++TotalDegree[A]; return; }
@@ -474,19 +515,27 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                 i = j;
             }
 
-            // Greedy region-growing: seed at lowest degree, expand maximizing (2 * sharedToGroup - totalDegree)
+            // Greedy region-growing with O(1) amortized cursor/window + stamp lookup
             TArray<uint8> Assigned(NumCur, 0u);
+            TArray<uint32> InGroupStamp(NumCur, 0u);
+            uint32 CurStamp = 0u;
             uint32 AssignedCount = 0u;
+            uint32 SeedCursor = 0u;
             constexpr uint32 TargetGroupSize = 8u;
             constexpr uint32 MaxGroupSize = 16u;
 
             while (AssignedCount < NumCur)
             {
-                uint32 Seed = UINT32_MAX;
+                while (SeedCursor < NumCur && Assigned[SeedCursor]) ++SeedCursor;
+                if (SeedCursor >= NumCur) break;
+
+                uint32 Seed = SeedCursor;
                 uint32 BestDeg = UINT32_MAX;
-                for (uint32 lc = 0; lc < NumCur; ++lc)
+                uint32 Checked = 0u;
+                for (uint32 lc = SeedCursor; lc < NumCur && Checked < 16u; ++lc)
                 {
                     if (Assigned[lc]) continue;
+                    ++Checked;
                     uint32 UnassignedDeg = 0u;
                     for (const auto& P : Adj[lc])
                     {
@@ -498,26 +547,21 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                         Seed = lc;
                     }
                 }
-                if (Seed == UINT32_MAX) break;
 
-                const uint32 SeedMat = DAG.Clusters[CurrentLevelIndices[Seed]].MaterialIndex;
+                ++CurStamp;
                 TArray<uint32> LocalGroup;
                 LocalGroup.push_back(Seed);
                 Assigned[Seed] = 1u;
+                InGroupStamp[Seed] = CurStamp;
                 ++AssignedCount;
 
                 FVector Centroid(
-                    DAG.Clusters[CurrentLevelIndices[Seed]].BoundsCenter[0],
-                    DAG.Clusters[CurrentLevelIndices[Seed]].BoundsCenter[1],
-                    DAG.Clusters[CurrentLevelIndices[Seed]].BoundsCenter[2]);
+                    DAG.Clusters[MatClusters[Seed]].BoundsCenter[0],
+                    DAG.Clusters[MatClusters[Seed]].BoundsCenter[1],
+                    DAG.Clusters[MatClusters[Seed]].BoundsCenter[2]);
 
                 uint32 Limit = TargetGroupSize;
-                // Count remaining unassigned clusters with the same material to avoid tiny orphans
-                uint32 SameMatRemain = 0u;
-                for (uint32 lc = 0; lc < NumCur; ++lc)
-                {
-                    if (!Assigned[lc] && DAG.Clusters[CurrentLevelIndices[lc]].MaterialIndex == SeedMat) ++SameMatRemain;
-                }
+                const uint32 SameMatRemain = NumCur - AssignedCount;
                 if (SameMatRemain + 1u <= MaxGroupSize && SameMatRemain + 1u >= TargetGroupSize &&
                     SameMatRemain + 1u - TargetGroupSize < 4u)
                 {
@@ -539,16 +583,13 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                             uint32 SharedWithGroup = 0u;
                             for (const auto& CP : Adj[Cand])
                             {
-                                if (Assigned[CP.first])
+                                if (InGroupStamp[CP.first] == CurStamp)
                                 {
-                                    for (uint32 M : LocalGroup)
-                                    {
-                                        if (M == CP.first) { SharedWithGroup += CP.second; break; }
-                                    }
+                                    SharedWithGroup += CP.second;
                                 }
                             }
                             const int32 Gain = static_cast<int32>(2u * SharedWithGroup) - static_cast<int32>(TotalDegree[Cand]);
-                            const FMeshlet& CML = DAG.Clusters[CurrentLevelIndices[Cand]];
+                            const FMeshlet& CML = DAG.Clusters[MatClusters[Cand]];
                             const FVector CPos(CML.BoundsCenter[0], CML.BoundsCenter[1], CML.BoundsCenter[2]);
                             const float DistSq = (CPos - Centroid).SizeSquared();
                             if (Gain > BestGain || (Gain == BestGain && DistSq < BestDistSq))
@@ -560,14 +601,15 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                         }
                     }
 
-                    // Fallback: nearest unassigned cluster of the same material
+                    // Fallback: nearest unassigned cluster within a 32-cluster Morton window
                     if (BestCand == UINT32_MAX)
                     {
-                        for (uint32 lc = 0; lc < NumCur; ++lc)
+                        uint32 FBChecked = 0u;
+                        for (uint32 lc = SeedCursor; lc < NumCur && FBChecked < 32u; ++lc)
                         {
                             if (Assigned[lc]) continue;
-                            const FMeshlet& CML = DAG.Clusters[CurrentLevelIndices[lc]];
-                            if (CML.MaterialIndex != SeedMat) continue;
+                            ++FBChecked;
+                            const FMeshlet& CML = DAG.Clusters[MatClusters[lc]];
                             const FVector CPos(CML.BoundsCenter[0], CML.BoundsCenter[1], CML.BoundsCenter[2]);
                             const float DistSq = (CPos - Centroid).SizeSquared();
                             if (DistSq < BestDistSq)
@@ -579,20 +621,26 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                     }
                     if (BestCand == UINT32_MAX) break;
 
-                    const FMeshlet& Chosen = DAG.Clusters[CurrentLevelIndices[BestCand]];
+                    const FMeshlet& Chosen = DAG.Clusters[MatClusters[BestCand]];
                     const float N = static_cast<float>(LocalGroup.size());
                     const float InvN = 1.0f / (N + 1.0f);
                     Centroid = (Centroid * N + FVector(Chosen.BoundsCenter[0], Chosen.BoundsCenter[1], Chosen.BoundsCenter[2])) * InvN;
                     LocalGroup.push_back(BestCand);
                     Assigned[BestCand] = 1u;
+                    InGroupStamp[BestCand] = CurStamp;
                     ++AssignedCount;
                 }
 
                 TArray<uint32> GlobalGroup;
                 GlobalGroup.reserve(LocalGroup.size());
-                for (uint32 lc : LocalGroup) GlobalGroup.push_back(CurrentLevelIndices[lc]);
+                for (uint32 lc : LocalGroup) GlobalGroup.push_back(MatClusters[lc]);
                 Groups.push_back(std::move(GlobalGroup));
             }
+        }
+
+        if (Groups.empty())
+        {
+            break;
         }
 
         if (Progress)
@@ -647,9 +695,7 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
             if (MergedIndices.size() < 3u) return;
 
             const size_t MaxTriIdx = static_cast<size_t>(MaxMeshletTriangles) * 3u;
-            const size_t TargetCount = bForceFinalMerge
-                ? std::min(MergedIndices.size(), MaxTriIdx)
-                : std::max<size_t>(3u, MergedIndices.size() / 2u);
+            const size_t TargetCount = std::max<size_t>(3u, MergedIndices.size() / 2u);
 
             TArray<uint32> Simplified(MergedIndices.size());
             float SimplifyErr = 0.0f;
@@ -661,19 +707,10 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                 LOD0.Vertices.size(),
                 sizeof(FStaticMeshVertex),
                 TargetCount,
-                bForceFinalMerge ? 1.0f : 0.05f,
-                bForceFinalMerge ? 0u : meshopt_SimplifyLockBorder,
+                0.05f,
+                meshopt_SimplifyLockBorder,
                 &SimplifyErr);
-            if (bForceFinalMerge && ActualIdx > MaxTriIdx)
-            {
-                // Ensure the root ALWAYS collapses to <= 1 cluster
-                ActualIdx = MaxTriIdx;
-                Simplified.assign(Simplified.begin(), Simplified.begin() + ActualIdx);
-            }
-            else
-            {
-                Simplified.resize(ActualIdx);
-            }
+            Simplified.resize(ActualIdx);
             if (Simplified.size() < 3u)
             {
                 Simplified = MergedIndices;
@@ -691,9 +728,12 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                 MaxMeshletVertices, MaxMeshletTriangles, 0.5f);
             RawML.resize(MLCount);
 
-            // If we are forcing the final root merge and meshopt returned >1 cluster, pack into 1 cluster
-            const size_t EmitCount = (bForceFinalMerge && GroupCount == 1u && MLCount > 1u) ? 1u : MLCount;
-            for (size_t m = 0; m < EmitCount; ++m)
+            // Only emit parent clusters if this group actually reduced cluster count
+            if (MLCount == 0u || MLCount >= G.size())
+            {
+                return;
+            }
+            for (size_t m = 0; m < MLCount; ++m)
             {
                 const auto& RM = RawML[m];
                 FMeshlet OutML{};
@@ -702,27 +742,17 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                 OutML.ConeCutoff = 1.0f; // Conservative disable for merged LOD parents
                 OutML.FirstDrawIndex = static_cast<uint32>(Res.NewDrawIndices.size());
                 OutML.MaterialIndex = GroupMat;
-                if (bForceFinalMerge && GroupCount == 1u && MLCount > 1u)
+                const meshopt_Bounds B = meshopt_computeMeshletBounds(
+                    &MLVerts[RM.vertex_offset], &MLTris[RM.triangle_offset], RM.triangle_count,
+                    &LOD0.Vertices[0].Position[0], LOD0.Vertices.size(), sizeof(FStaticMeshVertex));
+                std::memcpy(OutML.BoundsCenter, B.center, sizeof(OutML.BoundsCenter));
+                OutML.BoundsRadius = B.radius;
+                OutML.VertexCount = RM.vertex_count;
+                OutML.TriangleCount = RM.triangle_count;
+                for (uint32 t = 0; t < RM.triangle_count * 3u; ++t)
                 {
-                    const size_t Cnt = std::min<size_t>(Simplified.size(), 60u); // <= 20 tris (<= 60 verts)
-                    Res.NewDrawIndices.insert(Res.NewDrawIndices.end(), Simplified.begin(), Simplified.begin() + Cnt);
-                    OutML.VertexCount = static_cast<uint32>(Cnt);
-                    OutML.TriangleCount = static_cast<uint32>(Cnt / 3u);
-                }
-                else
-                {
-                    const meshopt_Bounds B = meshopt_computeMeshletBounds(
-                        &MLVerts[RM.vertex_offset], &MLTris[RM.triangle_offset], RM.triangle_count,
-                        &LOD0.Vertices[0].Position[0], LOD0.Vertices.size(), sizeof(FStaticMeshVertex));
-                    std::memcpy(OutML.BoundsCenter, B.center, sizeof(OutML.BoundsCenter));
-                    OutML.BoundsRadius = B.radius;
-                    OutML.VertexCount = RM.vertex_count;
-                    OutML.TriangleCount = RM.triangle_count;
-                    for (uint32 t = 0; t < RM.triangle_count * 3u; ++t)
-                    {
-                        const uint8 LocalV = MLTris[RM.triangle_offset + t];
-                        Res.NewDrawIndices.push_back(MLVerts[RM.vertex_offset + LocalV]);
-                    }
+                    const uint8 LocalV = MLTris[RM.triangle_offset + t];
+                    Res.NewDrawIndices.push_back(MLVerts[RM.vertex_offset + LocalV]);
                 }
                 Res.NewClusters.push_back(OutML);
             }

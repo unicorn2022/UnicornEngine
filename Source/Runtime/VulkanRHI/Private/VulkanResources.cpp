@@ -963,6 +963,71 @@ bool FVulkanDynamicRHI::ReadbackTexture2D(const FRHITextureRef& Texture, TArray<
     return true;
 }
 
+bool FVulkanDynamicRHI::ReadbackTexture2DFloat4(const FRHITextureRef& Texture, TArray<float>& OutRGBA32F, ERHIAccess CurrentAccess)
+{
+    if (!Texture) return false;
+    auto VkTex = std::static_pointer_cast<FVulkanTexture>(Texture);
+    if (VkTex->Image == VK_NULL_HANDLE) return false;
+
+    const uint32 W = VkTex->Desc.Width;
+    const uint32 H = VkTex->Desc.Height;
+    if (W == 0 || H == 0 || VkTex->Desc.Format != EPixelFormat::R32G32B32A32_SFLOAT)
+    {
+        return false;
+    }
+
+    const uint64 ByteSize = static_cast<uint64>(W) * static_cast<uint64>(H) * 16ull;
+    FRHIBufferDesc ReadbackDesc{ ByteSize, 0, EBufferUsageFlags::TransferDst | EBufferUsageFlags::CpuVisible, "TempTexReadbackF32" };
+    auto Staging = std::static_pointer_cast<FVulkanBuffer>(CreateBuffer(ReadbackDesc, nullptr));
+    if (!Staging || !Staging->MappedPtr) return false;
+
+    const VkImageLayout OldLayout = (CurrentAccess == ERHIAccess::Present)
+        ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR
+        : (CurrentAccess == ERHIAccess::RTV ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+
+    ImmediateSubmit([&](VkCommandBuffer Cmd) {
+        VkImageMemoryBarrier2 ToSrc{};
+        ToSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        ToSrc.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ToSrc.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
+        ToSrc.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        ToSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        ToSrc.oldLayout = OldLayout;
+        ToSrc.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        ToSrc.image = VkTex->Image;
+        ToSrc.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+        VkDependencyInfo Dep{};
+        Dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        Dep.imageMemoryBarrierCount = 1;
+        Dep.pImageMemoryBarriers = &ToSrc;
+        vkCmdPipelineBarrier2(Cmd, &Dep);
+
+        VkBufferImageCopy Region{};
+        Region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+        Region.imageExtent = { W, H, 1 };
+        vkCmdCopyImageToBuffer(Cmd, VkTex->Image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, Staging->Buffer, 1, &Region);
+
+        VkImageMemoryBarrier2 Restore{};
+        Restore.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        Restore.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        Restore.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+        Restore.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        Restore.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        Restore.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        Restore.newLayout = OldLayout;
+        Restore.image = VkTex->Image;
+        Restore.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+
+        Dep.pImageMemoryBarriers = &Restore;
+        vkCmdPipelineBarrier2(Cmd, &Dep);
+    });
+
+    OutRGBA32F.resize(static_cast<size_t>(W) * static_cast<size_t>(H) * 4ull);
+    std::memcpy(OutRGBA32F.data(), Staging->MappedPtr, static_cast<size_t>(ByteSize));
+    return true;
+}
+
 FRHISamplerRef FVulkanDynamicRHI::CreateSampler(const FRHISamplerDesc& Desc)
 {
     VkSamplerCreateInfo Info{};

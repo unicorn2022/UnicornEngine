@@ -10,7 +10,7 @@ struct FPinInspectPC
     uint InspectMode;
     float NearZ;
     float Exposure;
-    float Pad0;
+    uint ChannelMask; // bit0=R, bit1=G, bit2=B, bit3=A (0 or 0xF = default/all)
     float Pad1;
     float Pad2;
 };
@@ -41,11 +41,38 @@ float3 ACESFilm(float3 X)
     return saturate((X * (A * X + B)) / (X * (C * X + D) + E));
 }
 
+float4 ApplyChannelMask(float4 Raw, uint Mask)
+{
+    const uint bR = (Mask & 1u) != 0u ? 1u : 0u;
+    const uint bG = (Mask & 2u) != 0u ? 1u : 0u;
+    const uint bB = (Mask & 4u) != 0u ? 1u : 0u;
+    const uint bA = (Mask & 8u) != 0u ? 1u : 0u;
+    const uint Count = bR + bG + bB + bA;
+    if (Count == 1u)
+    {
+        float V = bR ? Raw.r : (bG ? Raw.g : (bB ? Raw.b : Raw.a));
+        return float4(V, V, V, 1.0);
+    }
+    return float4(bR ? Raw.r : 0.0, bG ? Raw.g : 0.0, bB ? Raw.b : 0.0, 1.0);
+}
+
 float4 MainPS(FVSOutput Input) : SV_TARGET
 {
     Texture2D Tex = BindlessTextures[NonUniformResourceIndex(PC.TexIdx)];
     SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
     float4 Val = Tex.SampleLevel(Samp, Input.UV, 0);
+
+    // Raw float dump for CPU pixel inspection & frozen re-visualization
+    if (PC.InspectMode == 21u)
+    {
+        return Val;
+    }
+
+    // Independent R/G/B/A channel selection on raw values
+    if (PC.ChannelMask != 0u && PC.ChannelMask != 0xFu)
+    {
+        return ApplyChannelMask(Val, PC.ChannelMask);
+    }
 
     switch (PC.InspectMode)
     {
@@ -87,6 +114,28 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         return float4(Val.aaa, 1.0);
     case 11u: // Single-channel float grayscale
         return float4(Val.rrr, 1.0);
+    case 13u: // ClearCoat (GBuffer_NormalRoughness.a)
+        return float4(Val.aaa, 1.0);
+    case 14u: // Emissive (ACES)
+        return float4(ACESFilm(Val.rgb * PC.Exposure), 1.0);
+    case 15u: // Luminance
+    {
+        float L = dot(max(Val.rgb, 0.0), float3(0.2126, 0.7152, 0.0722));
+        float V = L / (1.0 + L);
+        return float4(V, V, V, 1.0);
+    }
+    case 16u: // Motion U (horizontal)
+    {
+        float U = Val.x * 40.0;
+        return float4(saturate(U), saturate(-U), 0.0, 1.0);
+    }
+    case 17u: // Motion V (vertical)
+    {
+        float V = Val.y * 40.0;
+        return float4(saturate(V), saturate(-V), 0.0, 1.0);
+    }
+    case 18u: // Raw Octahedral Normal RG
+        return float4(saturate(Val.xy), 0.0, 1.0);
     case 0u: // Raw / Passthrough
     default:
         return float4(Val.rgb, 1.0);

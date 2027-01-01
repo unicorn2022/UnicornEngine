@@ -13,7 +13,7 @@ struct FPinInspectPC
     uint InspectMode;
     float NearZ;
     float Exposure;
-    float Pad0;
+    uint ChannelMask;
     float Pad1;
     float Pad2;
 };
@@ -57,5 +57,19 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         int2(0, 0),
         int2(int(TexW) - 1, int(TexH) - 1));
     const uint Val = Tex.Load(int3(Coord, 0));
+
+    // Raw dump: R=raw VisID, G=VisClusterID (-1 if empty), B=LocalPrimID, A=valid
+    if (PC.InspectMode == 21u)
+    {
+        return float4(float(Val), (Val > 0u) ? float((Val >> 7u) - 1u) : -1.0, float(Val & 0x7Fu), (Val > 0u) ? 1.0 : 0.0);
+    }
+    if (PC.InspectMode == 19u) // UintClusterID
+    {
+        return float4(HashUintToColor((Val > 0u) ? ((Val >> 7u) - 1u + 1u) : 0u), 1.0);
+    }
+    if (PC.InspectMode == 20u) // UintPrimID
+    {
+        return float4(HashUintToColor((Val > 0u) ? ((Val & 0x7Fu) + 1u) : 0u), 1.0);
+    }
     return float4(HashUintToColor(Val), 1.0);
 }

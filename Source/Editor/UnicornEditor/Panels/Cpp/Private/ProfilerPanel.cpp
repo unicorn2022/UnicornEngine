@@ -901,6 +901,123 @@ namespace
         OutOutputs = ParentSub.Outputs;
     }
 
+    struct FTexPresetOption
+    {
+        const char* Label;
+        uint32 InspectMode;
+        uint32 ChannelMask;
+    };
+
+    TArray<FTexPresetOption> BuildTexturePresets(const FRDGPassResourceRef& Res)
+    {
+        const FString& N = Res.Name;
+        if (Res.Format == EPixelFormat::R32_UINT || N.find("VisibilityBuffer") != FString::npos)
+        {
+            return {
+                { "哈希综合 (VisID)", 12u, 0xFu },
+                { "可见簇ID (ClusterID)", 19u, 0xFu },
+                { "局部三角ID (PrimID)", 20u, 0xFu }
+            };
+        }
+        if (N.find("AlbedoMetallic") != FString::npos)
+        {
+            return {
+                { "Albedo (RGB 基础色)", 1u, 0xFu },
+                { "Metallic (A 金属度)", 2u, 0xFu },
+                { "原始 RGBA", 0u, 0xFu }
+            };
+        }
+        if (N.find("NormalRoughness") != FString::npos)
+        {
+            return {
+                { "世界法线 (解码 Oct)", 3u, 0xFu },
+                { "粗糙度 (B)", 4u, 0xFu },
+                { "清漆 (A)", 13u, 0xFu },
+                { "原始八面体法线 (RG)", 18u, 0xFu }
+            };
+        }
+        if (N.find("EmissiveAO") != FString::npos)
+        {
+            return {
+                { "自发光 (RGB ACES)", 14u, 0xFu },
+                { "环境遮蔽 AO (A)", 10u, 0xFu },
+                { "原始 RGBA", 0u, 0xFu }
+            };
+        }
+        if (Res.Format == EPixelFormat::D32_SFLOAT || Res.Format == EPixelFormat::D24_UNORM_S8_UINT)
+        {
+            if (N.find("Shadow") != FString::npos)
+            {
+                return {
+                    { "阴影图集深度", 7u, 0xFu },
+                    { "线性灰度 (R)", 11u, 0xFu }
+                };
+            }
+            return {
+                { "线性深度 (Reverse-Z)", 5u, 0xFu },
+                { "原始深度 (R)", 11u, 0xFu }
+            };
+        }
+        if (N.find("HiZ") != FString::npos)
+        {
+            return {
+                { "Hi-Z 深度可视化", 6u, 0xFu },
+                { "原始深度 (R)", 11u, 0xFu }
+            };
+        }
+        if (N.find("MotionVector") != FString::npos || Res.Format == EPixelFormat::R16G16_SFLOAT)
+        {
+            return {
+                { "运动向量 (幅度)", 9u, 0xFu },
+                { "水平位移 (dU)", 16u, 0xFu },
+                { "垂直位移 (dV)", 17u, 0xFu },
+                { "原始 RG", 0u, 0xFu }
+            };
+        }
+        if (Res.Format == EPixelFormat::R16G16B16A16_SFLOAT || Res.Format == EPixelFormat::R32G32B32A32_SFLOAT)
+        {
+            return {
+                { "HDR ACES 色调映射", 8u, 0xFu },
+                { "亮度 (Luminance)", 15u, 0xFu },
+                { "原始线性 RGB", 0u, 0xFu },
+                { "Alpha (A 置信度)", 11u, 0x8u }
+            };
+        }
+        if (Res.Format == EPixelFormat::R32_SFLOAT || Res.Format == EPixelFormat::R8_UNORM)
+        {
+            return {
+                { "灰度 (R)", 11u, 0xFu },
+                { "原始 RGBA", 0u, 0xFu }
+            };
+        }
+        return {
+            { "原始 RGB", 0u, 0xFu },
+            { "亮度 (Luminance)", 15u, 0xFu }
+        };
+    }
+
+    void DecodeOctNormalCPU(float X, float Y, float& OutX, float& OutY, float& OutZ)
+    {
+        float FX = X * 2.0f - 1.0f;
+        float FY = Y * 2.0f - 1.0f;
+        float FZ = 1.0f - std::abs(FX) - std::abs(FY);
+        if (FZ < 0.0f)
+        {
+            const float OX = FX;
+            FX = (1.0f - std::abs(FY)) * (OX >= 0.0f ? 1.0f : -1.0f);
+            FY = (1.0f - std::abs(OX)) * (FY >= 0.0f ? 1.0f : -1.0f);
+        }
+        const float Len = std::sqrt(FX * FX + FY * FY + FZ * FZ);
+        if (Len > 1e-6f)
+        {
+            OutX = FX / Len; OutY = FY / Len; OutZ = FZ / Len;
+        }
+        else
+        {
+            OutX = 0.0f; OutY = 0.0f; OutZ = 1.0f;
+        }
+    }
+
     void DrawResourceCard(
         const FRDGPassResourceRef& Res,
         const std::function<void*(const FString&)>& LookupPreviewTex,
@@ -913,7 +1030,8 @@ namespace
         float Scale,
         bool bPaused,
         bool bTimingAndVramOnly,
-        const FBufferSnapshotData* InlineOverrideData = nullptr)
+        const FBufferSnapshotData* InlineOverrideData = nullptr,
+        const std::function<void(const FRDGPassResourceRef&)>& OnDoubleClickTex = nullptr)
     {
         const FString StableId = !Res.SnapshotKey.empty() ? Res.SnapshotKey : Res.Name;
         ImGui::PushID(StableId.c_str());
@@ -1002,6 +1120,10 @@ namespace
             ImGui::Image(reinterpret_cast<ImTextureID>(TexId), ImVec2(DrawW, DrawH));
             if (ImGui::IsItemHovered())
             {
+                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && OnDoubleClickTex)
+                {
+                    OnDoubleClickTex(Res);
+                }
                 const float ZoomMaxW = 512.0f * Scale;
                 const float ZoomMaxH = 288.0f * Scale;
                 float ZW = ZoomMaxW;
@@ -1013,7 +1135,7 @@ namespace
                 }
                 ImGui::BeginTooltip();
                 ImGui::Text("%s  (%s %ux%u Mips:%u)", Res.Name.c_str(), GetPixelFormatShort(Res.Format), Res.Width, Res.Height, Res.MipLevels);
-                ImGui::TextDisabled("大小: %s  |  生命周期: %s", SizeBuf, LifeTag);
+                ImGui::TextDisabled("大小: %s  |  生命周期: %s  |  左键双击全屏检视（支持像素查看与通道切换）", SizeBuf, LifeTag);
                 ImGui::Image(reinterpret_cast<ImTextureID>(TexId), ImVec2(ZW, ZH));
                 ImGui::EndTooltip();
             }
@@ -1046,10 +1168,26 @@ FProfilerDrawResult SProfilerPanel::Draw(
     uint64 LiveAliasedSavedBytes,
     uint64 LiveGPUSceneBytes,
     std::function<void*(const FString& SnapshotKey)> LookupPreviewTex,
-    std::function<bool(const FString& SnapshotKey, FBufferSnapshotData& OutData)> LookupBufferData)
+    std::function<bool(const FString& SnapshotKey, FBufferSnapshotData& OutData)> LookupBufferData,
+    std::function<void*(const FTextureInspectRequest& Req)> LookupInspectTex,
+    std::function<bool(const FString& SnapshotKey, FTexturePixelSnapshot& OutPixels)> LookupTexturePixels)
 {
     FProfilerDrawResult Result;
     const float Scale = EditorUI::GetEditorUiScale();
+
+    auto OpenTextureViewer = [this](const FRDGPassResourceRef& Res)
+    {
+        bTextureViewerOpen = true;
+        ViewerSnapshotKey = Res.SnapshotKey;
+        ViewerRes = Res;
+        const auto Presets = BuildTexturePresets(Res);
+        ViewerInspectMode = Presets.empty() ? 0u : Presets[0].InspectMode;
+        ViewerChannelMask = Presets.empty() ? 0xFu : Presets[0].ChannelMask;
+        ViewerZoom = 1.0f;
+        ViewerPanX = 0.0f;
+        ViewerPanY = 0.0f;
+        bViewerFitOnce = true;
+    };
 
     if (bMaximized)
     {
@@ -1420,7 +1558,7 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                         DrawResourceCard(InRes, LookupPreviewTex, LookupBufferData,
                                             bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
                                             SBufExpanded, SBufStart, SBufCount,
-                                            ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly);
+                                            ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly, nullptr, OpenTextureViewer);
                                     }
                                 }
 
@@ -1437,7 +1575,7 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                         DrawResourceCard(OutRes, LookupPreviewTex, LookupBufferData,
                                             bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
                                             SBufExpanded, SBufStart, SBufCount,
-                                            ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly);
+                                            ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly, nullptr, OpenTextureViewer);
                                     }
                                 }
 
@@ -1535,7 +1673,7 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                                 DrawResourceCard(InRes, LookupPreviewTex, LookupBufferData,
                                                     bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
                                                     SSubBufExpanded, SSubBufStart, SSubBufCount,
-                                                    ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly);
+                                                    ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly, nullptr, OpenTextureViewer);
                                             }
                                         }
                                         ImGui::PopID();
@@ -1564,7 +1702,7 @@ FProfilerDrawResult SProfilerPanel::Draw(
                                                 DrawResourceCard(OutRes, LookupPreviewTex, LookupBufferData,
                                                     bUseFrozen ? &FrozenSnapshot.BufferSnapshots : nullptr,
                                                     SSubBufExpanded, SSubBufStart, SSubBufCount,
-                                                    ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly, InlinePtr);
+                                                    ActiveRequestedBuffers, Scale, bPaused, bTimingAndVramOnly, InlinePtr, OpenTextureViewer);
                                             }
                                         }
                                         ImGui::PopID();
@@ -1585,6 +1723,237 @@ FProfilerDrawResult SProfilerPanel::Draw(
         ImGui::EndTabBar();
     }
     ImGui::End();
+
+    if (bTextureViewerOpen)
+    {
+        DrawFullscreenTextureViewer(Scale, LookupPreviewTex, LookupInspectTex, LookupTexturePixels);
+    }
     return Result;
+}
+
+void SProfilerPanel::DrawFullscreenTextureViewer(
+    float Scale,
+    std::function<void*(const FString& SnapshotKey)> LookupPreviewTex,
+    std::function<void*(const FTextureInspectRequest& Req)> LookupInspectTex,
+    std::function<bool(const FString& SnapshotKey, FTexturePixelSnapshot& OutPixels)> LookupTexturePixels)
+{
+    const ImGuiViewport* VP = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(VP->WorkPos, ImGuiCond_Always);
+    ImGui::SetNextWindowSize(VP->WorkSize, ImGuiCond_Always);
+    const FString WinTitle = "全屏纹理检视器 · " + ViewerRes.Name + "###ProfilerTexViewer";
+    if (!ImGui::Begin(WinTitle.c_str(), &bTextureViewerOpen,
+        ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse))
+    {
+        ImGui::End();
+        return;
+    }
+
+    char SizeBuf[32]{};
+    FormatBytesCompact(ViewerRes.SizeBytes, SizeBuf, sizeof(SizeBuf));
+    ImGui::Text("%s  (%s %ux%u Mips:%u | %s)",
+        ViewerRes.Name.c_str(), GetPixelFormatShort(ViewerRes.Format),
+        ViewerRes.Width, ViewerRes.Height, ViewerRes.MipLevels, SizeBuf);
+
+    // Semantic preset selector tailored to the texture's actual content
+    const TArray<FTexPresetOption> Presets = BuildTexturePresets(ViewerRes);
+    ImGui::SameLine();
+    ImGui::TextDisabled("|  预设:");
+    for (const auto& P : Presets)
+    {
+        ImGui::SameLine();
+        const bool bActive = (ViewerInspectMode == P.InspectMode && ViewerChannelMask == P.ChannelMask);
+        if (bActive)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.78f, 1.0f));
+        }
+        if (ImGui::SmallButton(P.Label))
+        {
+            ViewerInspectMode = P.InspectMode;
+            ViewerChannelMask = P.ChannelMask;
+        }
+        if (bActive)
+        {
+            ImGui::PopStyleColor();
+        }
+    }
+
+    // Independent R / G / B / A channel toggle buttons
+    ImGui::SameLine();
+    ImGui::TextDisabled("|  通道:");
+    auto ToggleChan = [&](const char* Label, uint32 Bit, const ImVec4& Col)
+    {
+        ImGui::SameLine();
+        const bool bOn = (ViewerChannelMask & Bit) != 0u;
+        if (bOn) ImGui::PushStyleColor(ImGuiCol_Button, Col);
+        if (ImGui::SmallButton(Label))
+        {
+            ViewerChannelMask ^= Bit;
+            if (ViewerChannelMask == 0u) ViewerChannelMask = 0xFu;
+        }
+        if (bOn) ImGui::PopStyleColor();
+    };
+    ToggleChan("R", 1u, ImVec4(0.75f, 0.22f, 0.22f, 1.0f));
+    ToggleChan("G", 2u, ImVec4(0.22f, 0.68f, 0.28f, 1.0f));
+    ToggleChan("B", 4u, ImVec4(0.22f, 0.42f, 0.80f, 1.0f));
+    ToggleChan("A", 8u, ImVec4(0.55f, 0.55f, 0.60f, 1.0f));
+
+    ImGui::SameLine();
+    if (ImGui::SmallButton("适应窗口"))
+    {
+        ViewerZoom = 1.0f;
+        ViewerPanX = 0.0f;
+        ViewerPanY = 0.0f;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("1:1"))
+    {
+        ViewerZoom = 1.0f;
+        ViewerPanX = 0.0f;
+        ViewerPanY = 0.0f;
+        bViewerFitOnce = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::SmallButton("关闭 (ESC)"))
+    {
+        bTextureViewerOpen = false;
+    }
+
+    ImGui::Separator();
+
+    const float FooterH = 74.0f * Scale;
+    const ImVec2 Avail = ImGui::GetContentRegionAvail();
+    const ImVec2 CanvasSize(std::max(64.0f, Avail.x), std::max(64.0f, Avail.y - FooterH));
+    const ImVec2 CanvasPos = ImGui::GetCursorScreenPos();
+
+    const FTextureInspectRequest Req = GetActiveTextureInspectRequest();
+    void* TexId = LookupInspectTex ? LookupInspectTex(Req) : nullptr;
+    if (!TexId && LookupPreviewTex)
+    {
+        TexId = LookupPreviewTex(ViewerSnapshotKey);
+    }
+
+    ImGui::InvisibleButton("##TexViewerCanvas", CanvasSize, ImGuiButtonFlags_MouseButtonLeft);
+    const bool bHovered = ImGui::IsItemHovered();
+    const bool bActive = ImGui::IsItemActive();
+    const ImGuiIO& IO = ImGui::GetIO();
+
+    if (bHovered && std::abs(IO.MouseWheel) > 0.0f)
+    {
+        const float Factor = (IO.MouseWheel > 0.0f) ? 1.25f : 0.8f;
+        ViewerZoom = std::clamp(ViewerZoom * Factor, 0.25f, 32.0f);
+    }
+    if (bActive && ImGui::IsMouseDragging(ImGuiMouseButton_Left))
+    {
+        ViewerPanX += IO.MouseDelta.x;
+        ViewerPanY += IO.MouseDelta.y;
+    }
+
+    const float Aspect = (ViewerRes.Height > 0) ? (static_cast<float>(ViewerRes.Width) / static_cast<float>(ViewerRes.Height)) : (16.0f / 9.0f);
+    float BaseW = CanvasSize.x;
+    float BaseH = BaseW / std::max(0.1f, Aspect);
+    if (BaseH > CanvasSize.y)
+    {
+        BaseH = CanvasSize.y;
+        BaseW = BaseH * Aspect;
+    }
+    const float DrawW = BaseW * ViewerZoom;
+    const float DrawH = BaseH * ViewerZoom;
+    const ImVec2 ImgMin(
+        CanvasPos.x + (CanvasSize.x - DrawW) * 0.5f + ViewerPanX,
+        CanvasPos.y + (CanvasSize.y - DrawH) * 0.5f + ViewerPanY);
+    const ImVec2 ImgMax(ImgMin.x + DrawW, ImgMin.y + DrawH);
+
+    ImDrawList* DL = ImGui::GetWindowDrawList();
+    DL->PushClipRect(CanvasPos, ImVec2(CanvasPos.x + CanvasSize.x, CanvasPos.y + CanvasSize.y), true);
+    DL->AddRectFilled(CanvasPos, ImVec2(CanvasPos.x + CanvasSize.x, CanvasPos.y + CanvasSize.y), IM_COL32(18, 20, 24, 255));
+    if (TexId)
+    {
+        DL->AddImage(reinterpret_cast<ImTextureID>(TexId), ImgMin, ImgMax);
+    }
+    DL->AddRect(ImgMin, ImgMax, IM_COL32(90, 100, 118, 180));
+
+    float NormU = -1.0f;
+    float NormV = -1.0f;
+    if (bHovered && DrawW > 1.0f && DrawH > 1.0f)
+    {
+        const float U = (IO.MousePos.x - ImgMin.x) / DrawW;
+        const float V = (IO.MousePos.y - ImgMin.y) / DrawH;
+        if (U >= 0.0f && U <= 1.0f && V >= 0.0f && V <= 1.0f)
+        {
+            NormU = U;
+            NormV = V;
+            DL->AddLine(ImVec2(IO.MousePos.x, ImgMin.y), ImVec2(IO.MousePos.x, ImgMax.y), IM_COL32(255, 255, 255, 70));
+            DL->AddLine(ImVec2(ImgMin.x, IO.MousePos.y), ImVec2(ImgMax.x, IO.MousePos.y), IM_COL32(255, 255, 255, 70));
+        }
+    }
+    DL->PopClipRect();
+
+    // Pixel Inspector footer
+    ImGui::Separator();
+    FTexturePixelSnapshot Pix{};
+    const bool bHasPix = LookupTexturePixels && LookupTexturePixels(ViewerSnapshotKey, Pix) &&
+                         Pix.Width > 0 && Pix.Height > 0 &&
+                         Pix.RGBA32F.size() >= static_cast<size_t>(Pix.Width) * static_cast<size_t>(Pix.Height) * 4ull;
+    if (NormU >= 0.0f && bHasPix)
+    {
+        const uint32 px = std::min(Pix.Width - 1u, static_cast<uint32>(NormU * static_cast<float>(Pix.Width)));
+        const uint32 py = std::min(Pix.Height - 1u, static_cast<uint32>(NormV * static_cast<float>(Pix.Height)));
+        const uint32 OrigX = std::min(std::max(1u, Pix.OrigWidth) - 1u, static_cast<uint32>(NormU * static_cast<float>(Pix.OrigWidth)));
+        const uint32 OrigY = std::min(std::max(1u, Pix.OrigHeight) - 1u, static_cast<uint32>(NormV * static_cast<float>(Pix.OrigHeight)));
+        const size_t Idx = (static_cast<size_t>(py) * static_cast<size_t>(Pix.Width) + static_cast<size_t>(px)) * 4ull;
+        const float R = Pix.RGBA32F[Idx + 0];
+        const float G = Pix.RGBA32F[Idx + 1];
+        const float B = Pix.RGBA32F[Idx + 2];
+        const float A = Pix.RGBA32F[Idx + 3];
+
+        ImGui::Text("像素 (%u, %u)  [缩放 %.2fx]  |  原始 RGBA = (%.4f, %.4f, %.4f, %.4f)", OrigX, OrigY, ViewerZoom, R, G, B, A);
+        if (ViewerRes.Name.find("NormalRoughness") != FString::npos)
+        {
+            float NX = 0, NY = 0, NZ = 1;
+            DecodeOctNormalCPU(R, G, NX, NY, NZ);
+            ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.95f, 1.0f),
+                "语义: 法线 = (%.3f, %.3f, %.3f)  |  粗糙度 = %.3f  |  清漆 = %.3f", NX, NY, NZ, B, A);
+        }
+        else if (ViewerRes.Name.find("AlbedoMetallic") != FString::npos)
+        {
+            ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.95f, 1.0f),
+                "语义: 基础色 = (%.3f, %.3f, %.3f)  |  金属度 = %.3f", R, G, B, A);
+        }
+        else if (ViewerRes.Name.find("EmissiveAO") != FString::npos)
+        {
+            ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.95f, 1.0f),
+                "语义: 自发光 = (%.3f, %.3f, %.3f)  |  环境遮蔽 AO = %.3f", R, G, B, A);
+        }
+        else if (ViewerRes.Format == EPixelFormat::R32_UINT || ViewerRes.Name.find("VisibilityBuffer") != FString::npos)
+        {
+            ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.95f, 1.0f),
+                "语义: VisID = %.0f  |  可见簇ID = %.0f  |  局部三角ID = %.0f  |  有效 = %s",
+                R, G, B, A > 0.5f ? "是" : "否");
+        }
+        else if (ViewerRes.Format == EPixelFormat::D32_SFLOAT || ViewerRes.Name.find("HiZ") != FString::npos)
+        {
+            const float LinearCm = (R > 1e-6f) ? (Pix.NearZ / R) : 0.0f;
+            ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.95f, 1.0f),
+                "语义: Reverse-Z = %.6f  |  线性深度 = %.1f cm (%.2f m)", R, LinearCm, LinearCm * 0.01f);
+        }
+        else if (ViewerRes.Name.find("MotionVector") != FString::npos)
+        {
+            ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.95f, 1.0f),
+                "语义: dUV = (%.5f, %.5f)  |  屏幕位移 ≈ (%.2f, %.2f) px",
+                R, G, R * static_cast<float>(Pix.OrigWidth), G * static_cast<float>(Pix.OrigHeight));
+        }
+        else
+        {
+            const float Lum = R * 0.2126f + G * 0.7152f + B * 0.0722f;
+            ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.95f, 1.0f),
+                "语义: 亮度 Luminance = %.4f  |  滚轮缩放 / 左键拖拽平移 / ESC 关闭", Lum);
+        }
+    }
+    else
+    {
+        ImGui::TextDisabled("将鼠标移到纹理上查看像素精确值与语义解码  |  滚轮缩放 (%.2fx)  |  左键拖拽平移  |  ESC 关闭", ViewerZoom);
+    }
+
+    ImGui::End();
 }
 

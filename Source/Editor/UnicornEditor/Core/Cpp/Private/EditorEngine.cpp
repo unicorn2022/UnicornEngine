@@ -583,10 +583,28 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
     struct FPreviewEntry
     {
         FRHITextureRef Texture;
+        FRHITextureRef RawTexture;
         FIntPoint Size{ 0, 0 };
+        uint32 OrigWidth = 0;
+        uint32 OrigHeight = 0;
+        EPixelFormat OrigFormat = EPixelFormat::Unknown;
+        uint64 CaptureGen = 0;
         ERHIAccess CurrentAccess = ERHIAccess::Unknown;
+        ERHIAccess RawAccess = ERHIAccess::Unknown;
         VkDescriptorSet ImGuiDescSet = nullptr;
     };
+
+    FRHITextureRef InspectDisplayTex;
+    FIntPoint InspectDisplaySize{ 0, 0 };
+    ERHIAccess InspectDisplayAccess = ERHIAccess::Unknown;
+    VkDescriptorSet InspectImGuiDescSet = nullptr;
+    FString LastInspectKey;
+    uint32 LastInspectMode = 0;
+    uint32 LastInspectMask = 0xFu;
+    uint64 LastInspectGen = 0;
+    FTexturePixelSnapshot PixelCache{};
+    FString LastPixelKey;
+    uint64 LastPixelGen = 0;
 
     struct FBufferStagingEntry
     {
@@ -793,7 +811,9 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
         const FIntPoint PrevSize{ static_cast<int32>(PrevW), static_cast<int32>(PrevH) };
 
         FRHITextureRef DstTex;
+        FRHITextureRef RawTex;
         ERHIAccess PrevDstAccess = ERHIAccess::Unknown;
+        ERHIAccess PrevRawAccess = ERHIAccess::Unknown;
         {
             std::lock_guard<std::mutex> Lock(MapMutex);
             auto& Entry = Entries[SnapshotKey];
@@ -814,11 +834,23 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
                 PD.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled;
                 PD.DebugName = "DevPreview_" + SnapshotKey;
                 Entry.Texture = RHI.CreateTexture2D(PD);
+
+                FRHITextureDesc RD = PD;
+                RD.Format = EPixelFormat::R32G32B32A32_SFLOAT;
+                RD.DebugName = "DevRaw_" + SnapshotKey;
+                Entry.RawTexture = RHI.CreateTexture2D(RD);
+
                 Entry.Size = PrevSize;
                 Entry.CurrentAccess = ERHIAccess::Unknown;
+                Entry.RawAccess = ERHIAccess::Unknown;
             }
+            Entry.OrigWidth = Desc.Width;
+            Entry.OrigHeight = Desc.Height;
+            Entry.OrigFormat = Desc.Format;
             DstTex = Entry.Texture;
+            RawTex = Entry.RawTexture;
             PrevDstAccess = Entry.CurrentAccess;
+            PrevRawAccess = Entry.RawAccess;
         }
 
         if (!DstTex)
@@ -840,14 +872,26 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
             PreBatch.TextureBarriers.push_back(SrcB);
         }
         PreBatch.TextureBarriers.push_back({ DstTex, PrevDstAccess, ERHIAccess::RTV });
+        if (RawTex)
+        {
+            PreBatch.TextureBarriers.push_back({ RawTex, PrevRawAccess, ERHIAccess::RTV });
+        }
         RHICmdList.SubmitBarrierBatch(PreBatch);
         InOutCurrentAccess = ERHIAccess::SRVGraphics;
 
         const EPinInspectMode Mode = ChooseInspectMode(SnapshotKey, Desc);
         InspectPass.RecordPreviewDraw(RHICmdList, Texture, DstTex, PrevSize, Mode, NearZ, Exposure);
+        if (RawTex)
+        {
+            InspectPass.RecordRawDumpDraw(RHICmdList, Texture, RawTex, PrevSize, Desc.Format == EPixelFormat::R32_UINT);
+        }
 
         FRHIBarrierBatch PostBatch;
         PostBatch.TextureBarriers.push_back({ DstTex, ERHIAccess::RTV, ERHIAccess::SRVGraphics });
+        if (RawTex)
+        {
+            PostBatch.TextureBarriers.push_back({ RawTex, ERHIAccess::RTV, ERHIAccess::SRVGraphics });
+        }
         RHICmdList.SubmitBarrierBatch(PostBatch);
 
         std::lock_guard<std::mutex> Lock(MapMutex);
@@ -855,6 +899,11 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
         if (It != Entries.end() && It->second.Texture == DstTex)
         {
             It->second.CurrentAccess = ERHIAccess::SRVGraphics;
+            if (It->second.RawTexture == RawTex && RawTex)
+            {
+                It->second.RawAccess = ERHIAccess::SRVGraphics;
+            }
+            ++It->second.CaptureGen;
         }
     }
 
@@ -879,9 +928,153 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
         return It->second.ImGuiDescSet;
     }
 
+    void* GetOrCreateInspectImGuiTexId(const FTextureInspectRequest& Req, VkSampler Sampler)
+    {
+        if (!Req.bActive || !Sampler) return nullptr;
+        FRHITextureRef RawTex;
+        FIntPoint RawSize{ 0, 0 };
+        uint64 Gen = 0;
+        float NearZCopy = 10.0f;
+        float ExpCopy = 1.25f;
+        {
+            std::lock_guard<std::mutex> Lock(MapMutex);
+            auto It = Entries.find(Req.SnapshotKey);
+            if (It == Entries.end() || !It->second.RawTexture || It->second.RawAccess != ERHIAccess::SRVGraphics)
+            {
+                return nullptr;
+            }
+            RawTex = It->second.RawTexture;
+            RawSize = It->second.Size;
+            Gen = It->second.CaptureGen;
+            NearZCopy = NearZ;
+            ExpCopy = Exposure;
+        }
+
+        const bool bNeedRedraw = !InspectDisplayTex ||
+            InspectDisplaySize.X != RawSize.X || InspectDisplaySize.Y != RawSize.Y ||
+            LastInspectKey != Req.SnapshotKey || LastInspectMode != Req.InspectMode ||
+            LastInspectMask != Req.ChannelMask || LastInspectGen != Gen;
+        if (bNeedRedraw && RawSize.X > 0 && RawSize.Y > 0)
+        {
+            if (!InspectDisplayTex || InspectDisplaySize.X != RawSize.X || InspectDisplaySize.Y != RawSize.Y)
+            {
+                if (InspectImGuiDescSet)
+                {
+                    VkDescriptorSet OldSet = InspectImGuiDescSet;
+                    RHI.EnqueueNativeDeferredDeletion([OldSet]() { ImGui_ImplVulkan_RemoveTexture(OldSet); });
+                    InspectImGuiDescSet = nullptr;
+                }
+                FRHITextureDesc PD{};
+                PD.Width = static_cast<uint32>(RawSize.X);
+                PD.Height = static_cast<uint32>(RawSize.Y);
+                PD.Depth = 1;
+                PD.MipLevels = 1;
+                PD.Format = EPixelFormat::R8G8B8A8_UNORM;
+                PD.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled;
+                PD.DebugName = "DevInspectDisplay";
+                InspectDisplayTex = RHI.CreateTexture2D(PD);
+                InspectDisplaySize = RawSize;
+                InspectDisplayAccess = ERHIAccess::Unknown;
+            }
+            if (InspectDisplayTex)
+            {
+                FRHICommandList Cmd;
+                Cmd.BeginFrame(0);
+                FRHIBarrierBatch Pre;
+                Pre.TextureBarriers.push_back({ InspectDisplayTex, InspectDisplayAccess, ERHIAccess::RTV });
+                Cmd.SubmitBarrierBatch(Pre);
+                // RawTexture already stores unpacked floats (and unpacked VisID in RG), so use float preview PSO
+                EPinInspectMode DrawMode = static_cast<EPinInspectMode>(Req.InspectMode);
+                if (DrawMode == EPinInspectMode::UintHash || DrawMode == EPinInspectMode::UintClusterID || DrawMode == EPinInspectMode::UintPrimID)
+                {
+                    DrawMode = EPinInspectMode::RawPassthrough;
+                }
+                InspectPass.RecordPreviewDraw(Cmd, RawTex, InspectDisplayTex, RawSize, DrawMode, NearZCopy, ExpCopy, Req.ChannelMask);
+                FRHIBarrierBatch Post;
+                Post.TextureBarriers.push_back({ InspectDisplayTex, ERHIAccess::RTV, ERHIAccess::SRVGraphics });
+                Cmd.SubmitBarrierBatch(Post);
+                RHI.SubmitCommandPacket(Cmd.ExtractPacket(), false);
+                RHI.FlushRHIThread();
+                InspectDisplayAccess = ERHIAccess::SRVGraphics;
+                LastInspectKey = Req.SnapshotKey;
+                LastInspectMode = Req.InspectMode;
+                LastInspectMask = Req.ChannelMask;
+                LastInspectGen = Gen;
+            }
+        }
+        if (!InspectDisplayTex || InspectDisplayAccess != ERHIAccess::SRVGraphics) return nullptr;
+        if (!InspectImGuiDescSet)
+        {
+            auto VkTex = std::static_pointer_cast<FVulkanTexture>(InspectDisplayTex);
+            if (VkTex && VkTex->ImageView != VK_NULL_HANDLE)
+            {
+                InspectImGuiDescSet = ImGui_ImplVulkan_AddTexture(
+                    Sampler, VkTex->ImageView, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
+        }
+        return InspectImGuiDescSet;
+    }
+
+    bool ReadTexturePixels(const FString& SnapshotKey, FTexturePixelSnapshot& OutPixels)
+    {
+        FRHITextureRef RawTex;
+        uint32 W = 0, H = 0, OrigW = 0, OrigH = 0;
+        EPixelFormat OrigFmt = EPixelFormat::Unknown;
+        uint64 Gen = 0;
+        float NearZCopy = 10.0f;
+        {
+            std::lock_guard<std::mutex> Lock(MapMutex);
+            auto It = Entries.find(SnapshotKey);
+            if (It == Entries.end() || !It->second.RawTexture || It->second.RawAccess != ERHIAccess::SRVGraphics)
+            {
+                return false;
+            }
+            RawTex = It->second.RawTexture;
+            W = static_cast<uint32>(It->second.Size.X);
+            H = static_cast<uint32>(It->second.Size.Y);
+            OrigW = It->second.OrigWidth;
+            OrigH = It->second.OrigHeight;
+            OrigFmt = It->second.OrigFormat;
+            Gen = It->second.CaptureGen;
+            NearZCopy = NearZ;
+        }
+        if (LastPixelKey != SnapshotKey || LastPixelGen != Gen)
+        {
+            TArray<float> Buf;
+            if (!RHI.ReadbackTexture2DFloat4(RawTex, Buf, ERHIAccess::SRVGraphics))
+            {
+                return false;
+            }
+            PixelCache.Width = W;
+            PixelCache.Height = H;
+            PixelCache.OrigWidth = OrigW;
+            PixelCache.OrigHeight = OrigH;
+            PixelCache.OrigFormat = OrigFmt;
+            PixelCache.NearZ = NearZCopy;
+            PixelCache.Gen = Gen;
+            PixelCache.RGBA32F = std::move(Buf);
+            LastPixelKey = SnapshotKey;
+            LastPixelGen = Gen;
+        }
+        OutPixels = PixelCache;
+        return true;
+    }
+
     void ClearAll()
     {
         std::lock_guard<std::mutex> Lock(MapMutex);
+        if (InspectImGuiDescSet)
+        {
+            VkDescriptorSet OldSet = InspectImGuiDescSet;
+            RHI.EnqueueNativeDeferredDeletion([OldSet]() { ImGui_ImplVulkan_RemoveTexture(OldSet); });
+            InspectImGuiDescSet = nullptr;
+        }
+        InspectDisplayTex.reset();
+        InspectDisplaySize = { 0, 0 };
+        InspectDisplayAccess = ERHIAccess::Unknown;
+        LastInspectKey.clear();
+        LastPixelKey.clear();
+        PixelCache = {};
         for (auto& KV : Entries)
         {
             if (KV.second.ImGuiDescSet)
@@ -1575,6 +1768,42 @@ bool UEditorEngine::HandleEvent(const SDL_Event& Ev)
     }
     if (Ev.type == SDL_KEYDOWN && Ev.key.keysym.sym == SDLK_ESCAPE && !bInPIE)
     {
+        // Strict topmost-layer ESC handling: exit editor only when no overlay/modal/profiler/preview is open
+        if (bImGuiInitialized && ImGui::GetIO().WantTextInput)
+        {
+            return true;
+        }
+        if (bShowExportModal)
+        {
+            if (!ExportProgress.bRunning.load())
+            {
+                bShowExportModal = false;
+            }
+            return true;
+        }
+        if (bImGuiInitialized && ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId))
+        {
+            return true;
+        }
+        if (bDeveloperMode && ProfilerPanel.IsTextureViewerOpen())
+        {
+            ProfilerPanel.CloseTextureViewer();
+            return true;
+        }
+        if (bDeveloperMode)
+        {
+            bDeveloperMode = false;
+            bPendingFreezeCapture = false;
+            ClearPassSnapshots();
+            FThreadTimelineProfiler::Get().SetEnabled(false);
+            CachedStageStats.clear();
+            return true;
+        }
+        if (InspectSelection.IsActive())
+        {
+            InspectSelection.Clear();
+            return true;
+        }
         bRunning = false;
         return true;
     }
@@ -2111,6 +2340,16 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             if (!PassSnapshotHook) return false;
             return PassSnapshotHook->ReadBufferSnapshot(SnapshotKey, OutData);
         };
+        auto LookupInspect = [this](const FTextureInspectRequest& Req) -> void*
+        {
+            if (!PassSnapshotHook) return nullptr;
+            return PassSnapshotHook->GetOrCreateInspectImGuiTexId(Req, ViewportImGuiSampler);
+        };
+        auto LookupPixels = [this](const FString& SnapshotKey, FTexturePixelSnapshot& OutPixels) -> bool
+        {
+            if (!PassSnapshotHook) return false;
+            return PassSnapshotHook->ReadTexturePixels(SnapshotKey, OutPixels);
+        };
         const FProfilerDrawResult PRes = ProfilerPanel.Draw(
             &bDeveloperMode,
             CachedStageStats,
@@ -2123,7 +2362,9 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
             LastAliasedSavedBytes,
             GPUScene.GetGpuPersistentBytes(),
             LookupPreview,
-            LookupBuffer);
+            LookupBuffer,
+            LookupInspect,
+            LookupPixels);
         bRequestFocusProfilerTimeline = false;
 
         if (PRes.bRequestFreezeCapture)

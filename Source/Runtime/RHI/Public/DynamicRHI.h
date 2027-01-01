@@ -54,6 +54,7 @@ public:
     virtual bool GetGpuMemoryHeapBudget(uint64& /*OutAllocatedBytes*/, uint64& /*OutUsageBytes*/) const { return false; }
     virtual bool GetMemoryStats(FRHIMemoryStats& /*OutStats*/) const { return false; }
     virtual bool ReadbackTexture2D(const FRHITextureRef& /*Texture*/, TArray<uint8>& /*OutRGBA8*/, ERHIAccess /*CurrentAccess*/ = ERHIAccess::SRVGraphics) { return false; }
+    virtual bool ReadbackTexture2DFloat4(const FRHITextureRef& /*Texture*/, TArray<float>& /*OutRGBA32F*/, ERHIAccess /*CurrentAccess*/ = ERHIAccess::SRVGraphics) { return false; }
     virtual FRHISamplerRef CreateSampler(const FRHISamplerDesc& Desc) = 0;
     virtual FRHIShaderRef CreateShader(EShaderFrequency Frequency, TSpan<const uint8> SpirvBytes, FStringView EntryPoint, FStringView DebugName) = 0;
     virtual FRHIGraphicsPipelineStateRef CreateGraphicsPipelineState(const FRHIGraphicsPipelineDesc& Desc) = 0;

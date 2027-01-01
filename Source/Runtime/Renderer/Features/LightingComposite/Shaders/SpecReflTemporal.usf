@@ -160,6 +160,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float2 PrevPos = float2(DTid.xy) - MV * FullSize;
     float MotionPx = length(MV * FullSize);
 
+    // Motion-aware minimum variance floor prevents 1-SPP empty-3x3-miss frames from collapsing the clamp box
+    float MotionT = saturate(MotionPx * 0.25);
+    float MinSigma = lerp(0.06, 0.01, MotionT);
+    Sigma = max(Sigma, float3(MinSigma, MinSigma, MinSigma));
+
     bool bValidHist = (PC.bHasHistory != 0u) && all(PrevPos >= -0.5) && all(PrevPos <= FullSize - 0.5);
     float3 PrevK = CurrK;
     float HistLen = 1.0;
@@ -205,12 +210,17 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             PrevK = SpecTempTonemapKaris(PrevRGB);
             float PrevHistLen = LenSum / WSum;
 
-            float KSigma = lerp(3.0, 1.35, saturate(MotionPx * 0.25));
+            float KSigma = lerp(3.0, 1.35, MotionT);
             float3 BoxMin = max(Mean - KSigma * Sigma, 0.0);
             float3 BoxMax = Mean + KSigma * Sigma;
-            PrevK = clamp(PrevK, BoxMin, BoxMax);
+            float3 ClampedPrevK = clamp(PrevK, BoxMin, BoxMax);
+            float ClampStrength = (PrevHistLen >= 4.0) ? lerp(0.35, 1.0, MotionT) : 1.0;
+            PrevK = lerp(PrevK, ClampedPrevK, ClampStrength);
 
-            float MaxHistLen = lerp(20.0, 5.0, saturate(MotionPx * 0.25));
+            // Suppress isolated single-frame 1-SPP fireflies before blending into converged history
+            CurrK = min(CurrK, Mean + 4.5 * Sigma);
+
+            float MaxHistLen = lerp(32.0, 6.0, MotionT);
             HistLen = min(PrevHistLen + 1.0, MaxHistLen);
         }
         else
@@ -219,7 +229,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    float MinAlpha = lerp(0.05, 0.22, saturate(MotionPx * 0.25));
+    float MinAlpha = lerp(0.03, 0.22, MotionT);
     float Alpha = bValidHist ? max(1.0 / HistLen, MinAlpha) : 1.0;
     float3 OutK = lerp(PrevK, CurrK, Alpha);
     float3 OutRGB = SpecTempInvTonemapKaris(OutK);

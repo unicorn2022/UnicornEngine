@@ -541,6 +541,51 @@ int main()
             RD.ClusterDAG.MaxLODLevel, RD.ClusterDAG.BVHNodes.size());
     }
 
+    // 14. Regression test: multi-material ClusterDAG must NEVER merge across different MaterialIndex values
+    {
+        FStaticMeshRenderData RD;
+        FStaticMeshLOD LOD0;
+        constexpr uint32 NumMats = 7u;
+        for (uint32 m = 0; m < NumMats; ++m)
+        {
+            const float x0 = static_cast<float>(m) * 100.0f;
+            const uint32 BaseV = static_cast<uint32>(LOD0.Vertices.size());
+            auto PushV = [&](float X, float Y, float Z) {
+                FStaticMeshVertex V{};
+                V.Position[0] = X; V.Position[1] = Y; V.Position[2] = Z;
+                V.Normal[2] = 1.0f;
+                LOD0.Vertices.push_back(V);
+            };
+            PushV(x0, 0.0f, 0.0f);
+            PushV(x0 + 50.0f, 0.0f, 0.0f);
+            PushV(x0 + 50.0f, 50.0f, 0.0f);
+            PushV(x0, 50.0f, 0.0f);
+            const uint32 FirstI = static_cast<uint32>(LOD0.Indices.size());
+            LOD0.Indices.push_back(BaseV + 0); LOD0.Indices.push_back(BaseV + 1); LOD0.Indices.push_back(BaseV + 2);
+            LOD0.Indices.push_back(BaseV + 0); LOD0.Indices.push_back(BaseV + 2); LOD0.Indices.push_back(BaseV + 3);
+            LOD0.Sections.push_back({ m, FirstI, 6u });
+        }
+        RD.LODs.push_back(std::move(LOD0));
+        RD.LocalBounds = FMeshProcessor::ComputeBounds(RD.LODs[0]);
+        FMeshProcessor::BuildMeshlets(RD.LODs[0]);
+        FMeshProcessor::BuildClusterDAG(RD);
+
+        check(RD.ClusterDAG.IsValid());
+        check(RD.ClusterDAG.Clusters.size() == NumMats);
+        check(!RD.ClusterDAG.BVHNodes.empty());
+        uint32 FoundMask = 0u;
+        for (size_t i = 0; i < RD.ClusterDAG.Clusters.size(); ++i)
+        {
+            const uint32 Mat = RD.ClusterDAG.Clusters[i].MaterialIndex;
+            check(Mat < NumMats);
+            FoundMask |= (1u << Mat);
+            check(RD.ClusterDAG.ClusterLODInfos[i].ParentLODError >= 1e20f);
+        }
+        check(FoundMask == ((1u << NumMats) - 1u));
+        UNICORN_LOG(LogAssetCore, Display,
+            "[PASS] 多材质 Cluster DAG 防串色回归测试 (%u 种材质均独立保留为根簇，无跨材质合并)", NumMats);
+    }
+
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");
     return 0;
 }
