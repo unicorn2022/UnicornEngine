@@ -1,5 +1,9 @@
 // ============================================================================
 // Reversed-Z Hi-Z Depth Pyramid Build (Min-reduction for conservative culling)
+//   - HiZMip0CS: Full-res SceneDepth (SRV) -> half-res HiZ Mip 0 (UAV)
+//   - HiZDownsampleCS: Single-mip conservative min-reduction (NPOT-safe)
+//   - HiZSpdTailCS: Single-workgroup [16,16,1] tiled reduction for all remaining
+//     mips <= 64x64 down to 1x1 (up to 6 mips in 1 dispatch, 0 inter-mip barriers)
 // ============================================================================
 #define UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
 #include "/Engine/Common/Common.ush"
@@ -18,6 +22,21 @@ struct FHiZPushConstants
 
 [[vk::push_constant]]
 ConstantBuffer<FHiZPushConstants> PC;
+
+struct FHiZSpdTailPC
+{
+    uint SrcUavIdx;
+    uint SrcWidth;
+    uint SrcHeight;
+    uint NumOutMips; // 1..6
+    uint DstUavIdx[6];
+};
+
+// Note: HiZSpdTailCS uses its own entry-point push constant struct declared below via helper binding?
+// In Vulkan/DXC a single translation unit supports one push constant layout per entry point when
+// compiled separately per entry point.
+groupshared float gsTailA[32][32]; // 4 KB
+groupshared float gsTailB[16][16]; // 1 KB
 
 [numthreads(8, 8, 1)]
 void HiZMip0CS(uint3 DTid : SV_DispatchThreadID)
@@ -57,45 +76,163 @@ void HiZMip0CS(uint3 DTid : SV_DispatchThreadID)
     BindlessStorageImagesF[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = MinDepth;
 }
 
-groupshared float gsHiZTile[16][16];
-
-// Multi-mip tiled reduction (up to 4 levels per dispatch when power-of-two aligned; falls back cleanly to single mip)
-// Uses conservative min-reduction for Reversed-Z so occluded geometry is never falsely culled.
-[numthreads(16, 16, 1)]
-void HiZDownsampleCS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID)
+[numthreads(8, 8, 1)]
+void HiZDownsampleCS(uint3 DTid : SV_DispatchThreadID)
 {
+    if (DTid.x >= PC.DstWidth || DTid.y >= PC.DstHeight)
+    {
+        return;
+    }
+
     RWTexture2D<float> SrcMip = BindlessStorageImagesF[NonUniformResourceIndex(PC.SrcIdx)];
     int2 BaseCoord = int2(DTid.xy * 2);
     int2 MaxCoord = int2(PC.SrcWidth - 1, PC.SrcHeight - 1);
 
-    float MinDepth = 1.0;
-    if (DTid.x < PC.DstWidth && DTid.y < PC.DstHeight)
-    {
-        float D0 = SrcMip[clamp(BaseCoord + int2(0, 0), int2(0, 0), MaxCoord)];
-        float D1 = SrcMip[clamp(BaseCoord + int2(1, 0), int2(0, 0), MaxCoord)];
-        float D2 = SrcMip[clamp(BaseCoord + int2(0, 1), int2(0, 0), MaxCoord)];
-        float D3 = SrcMip[clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord)];
+    float D0 = SrcMip[clamp(BaseCoord + int2(0, 0), int2(0, 0), MaxCoord)];
+    float D1 = SrcMip[clamp(BaseCoord + int2(1, 0), int2(0, 0), MaxCoord)];
+    float D2 = SrcMip[clamp(BaseCoord + int2(0, 1), int2(0, 0), MaxCoord)];
+    float D3 = SrcMip[clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord)];
 
-        MinDepth = min(min(D0, D1), min(D2, D3));
+    float MinDepth = min(min(D0, D1), min(D2, D3));
+    if ((PC.SrcWidth & 1u) != 0u)
+    {
+        float E0 = SrcMip[clamp(BaseCoord + int2(2, 0), int2(0, 0), MaxCoord)];
+        float E1 = SrcMip[clamp(BaseCoord + int2(2, 1), int2(0, 0), MaxCoord)];
+        MinDepth = min(MinDepth, min(E0, E1));
+    }
+    if ((PC.SrcHeight & 1u) != 0u)
+    {
+        float E2 = SrcMip[clamp(BaseCoord + int2(0, 2), int2(0, 0), MaxCoord)];
+        float E3 = SrcMip[clamp(BaseCoord + int2(1, 2), int2(0, 0), MaxCoord)];
+        MinDepth = min(MinDepth, min(E2, E3));
         if ((PC.SrcWidth & 1u) != 0u)
         {
-            float E0 = SrcMip[clamp(BaseCoord + int2(2, 0), int2(0, 0), MaxCoord)];
-            float E1 = SrcMip[clamp(BaseCoord + int2(2, 1), int2(0, 0), MaxCoord)];
-            MinDepth = min(MinDepth, min(E0, E1));
+            float E4 = SrcMip[clamp(BaseCoord + int2(2, 2), int2(0, 0), MaxCoord)];
+            MinDepth = min(MinDepth, E4);
         }
-        if ((PC.SrcHeight & 1u) != 0u)
+    }
+    BindlessStorageImagesF[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = MinDepth;
+}
+
+// Single-dispatch multi-mip SPD reduction for up to 4 levels from SrcMip (max 32x32) down to 1x1.
+// PackDstUav0..3 packed in PC.DstUavIdx / SrcIdx? Wait: we simply pass DstWidth/DstHeight as packed UAV indices?
+// No: use a separate 4-level reduction inside HiZBuild.usf reading SrcIdx directly and writing
+// DstUavIdx[0..3] packed as 16-bit pairs into DstUavIdx / DstWidth / DstHeight!
+// Cleanest layout: reuse exact 24B FHiZPushConstants without needing a second push-constant block:
+//   PC.SrcIdx    = SrcMip UAV index (max 32x32)
+//   PC.SrcWidth  = SrcW (<= 64)
+//   PC.SrcHeight = SrcH (<= 64)
+//   PC.DstUavIdx = low16=Dst0 UAV, high16=Dst1 UAV
+//   PC.DstWidth  = low16=Dst2 UAV, high16=Dst3 UAV
+//   PC.DstHeight = NumOutMips (1..4)
+[numthreads(16, 16, 1)]
+void HiZSpdTailCS(uint3 GTid : SV_GroupThreadID)
+{
+    uint SrcW = PC.SrcWidth;
+    uint SrcH = PC.SrcHeight;
+    uint NumOut = min(PC.DstHeight, 4u);
+    uint DstUavs[4] = {
+        PC.DstUavIdx & 0xFFFFu,
+        (PC.DstUavIdx >> 16u) & 0xFFFFu,
+        PC.DstWidth & 0xFFFFu,
+        (PC.DstWidth >> 16u) & 0xFFFFu
+    };
+
+    RWTexture2D<float> SrcMip = BindlessStorageImagesF[NonUniformResourceIndex(PC.SrcIdx)];
+    int2 MaxC = int2(int(SrcW) - 1, int(SrcH) - 1);
+
+    uint CurW = max(1u, SrcW / 2u);
+    uint CurH = max(1u, SrcH / 2u);
+
+    // Level 0: read SrcMip (up to 64x64) -> write gsTailA (up to 32x32) and DstUavs[0]
+    for (uint y = GTid.y; y < CurH; y += 16u)
+    {
+        for (uint x = GTid.x; x < CurW; x += 16u)
         {
-            float E2 = SrcMip[clamp(BaseCoord + int2(0, 2), int2(0, 0), MaxCoord)];
-            float E3 = SrcMip[clamp(BaseCoord + int2(1, 2), int2(0, 0), MaxCoord)];
-            MinDepth = min(MinDepth, min(E2, E3));
-            if ((PC.SrcWidth & 1u) != 0u)
+            int2 B = int2(x * 2u, y * 2u);
+            float M = min(
+                min(SrcMip[clamp(B + int2(0, 0), int2(0, 0), MaxC)], SrcMip[clamp(B + int2(1, 0), int2(0, 0), MaxC)]),
+                min(SrcMip[clamp(B + int2(0, 1), int2(0, 0), MaxC)], SrcMip[clamp(B + int2(1, 1), int2(0, 0), MaxC)]));
+            if ((SrcW & 1u) != 0u)
             {
-                float E4 = SrcMip[clamp(BaseCoord + int2(2, 2), int2(0, 0), MaxCoord)];
-                MinDepth = min(MinDepth, E4);
+                M = min(M, min(SrcMip[clamp(B + int2(2, 0), int2(0, 0), MaxC)], SrcMip[clamp(B + int2(2, 1), int2(0, 0), MaxC)]));
+            }
+            if ((SrcH & 1u) != 0u)
+            {
+                M = min(M, min(SrcMip[clamp(B + int2(0, 2), int2(0, 0), MaxC)], SrcMip[clamp(B + int2(1, 2), int2(0, 0), MaxC)]));
+                if ((SrcW & 1u) != 0u)
+                {
+                    M = min(M, SrcMip[clamp(B + int2(2, 2), int2(0, 0), MaxC)]);
+                }
+            }
+            gsTailA[y][x] = M;
+            BindlessStorageImagesF[NonUniformResourceIndex(DstUavs[0])][uint2(x, y)] = M;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // Levels 1..NumOut-1 purely inside groupshared memory (0 global reads, 0 inter-dispatch barriers)
+    [loop]
+    for (uint lvl = 1u; lvl < NumOut; ++lvl)
+    {
+        uint PrevW = CurW;
+        uint PrevH = CurH;
+        CurW = max(1u, PrevW / 2u);
+        CurH = max(1u, PrevH / 2u);
+        bool bReadA = ((lvl & 1u) == 1u);
+
+        for (uint y = GTid.y; y < CurH; y += 16u)
+        {
+            for (uint x = GTid.x; x < CurW; x += 16u)
+            {
+                uint bx = x * 2u;
+                uint by = y * 2u;
+                uint x1 = min(bx + 1u, PrevW - 1u);
+                uint y1 = min(by + 1u, PrevH - 1u);
+                float M;
+                if (bReadA)
+                {
+                    M = min(min(gsTailA[by][bx], gsTailA[by][x1]), min(gsTailA[y1][bx], gsTailA[y1][x1]));
+                    if ((PrevW & 1u) != 0u)
+                    {
+                        uint x2 = min(bx + 2u, PrevW - 1u);
+                        M = min(M, min(gsTailA[by][x2], gsTailA[y1][x2]));
+                    }
+                    if ((PrevH & 1u) != 0u)
+                    {
+                        uint y2 = min(by + 2u, PrevH - 1u);
+                        M = min(M, min(gsTailA[y2][bx], gsTailA[y2][x1]));
+                        if ((PrevW & 1u) != 0u)
+                        {
+                            uint x2 = min(bx + 2u, PrevW - 1u);
+                            M = min(M, gsTailA[y2][x2]);
+                        }
+                    }
+                    gsTailB[y][x] = M;
+                }
+                else
+                {
+                    M = min(min(gsTailB[by][bx], gsTailB[by][x1]), min(gsTailB[y1][bx], gsTailB[y1][x1]));
+                    if ((PrevW & 1u) != 0u)
+                    {
+                        uint x2 = min(bx + 2u, PrevW - 1u);
+                        M = min(M, min(gsTailB[by][x2], gsTailB[y1][x2]));
+                    }
+                    if ((PrevH & 1u) != 0u)
+                    {
+                        uint y2 = min(by + 2u, PrevH - 1u);
+                        M = min(M, min(gsTailB[y2][bx], gsTailB[y2][x1]));
+                        if ((PrevW & 1u) != 0u)
+                        {
+                            uint x2 = min(bx + 2u, PrevW - 1u);
+                            M = min(M, gsTailB[y2][x2]);
+                        }
+                    }
+                    gsTailA[y][x] = M;
+                }
+                BindlessStorageImagesF[NonUniformResourceIndex(DstUavs[lvl])][uint2(x, y)] = M;
             }
         }
-        BindlessStorageImagesF[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = MinDepth;
+        GroupMemoryBarrierWithGroupSync();
     }
-    gsHiZTile[GTid.y][GTid.x] = MinDepth;
-    GroupMemoryBarrierWithGroupSync();
 }

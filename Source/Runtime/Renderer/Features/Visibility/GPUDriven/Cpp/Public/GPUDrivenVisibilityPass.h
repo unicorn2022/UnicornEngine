@@ -60,7 +60,7 @@ private:
     FRHIComputePipelineStateRef CullScatterPSO;
     FRHIComputePipelineStateRef HiZMip0PSO;
     FRHIComputePipelineStateRef HiZDownsamplePSO;
-    FRHIGraphicsPipelineStateRef VisRasterPSO;
+    FRHIComputePipelineStateRef HiZSpdTailPSO;
     FRHIGraphicsPipelineStateRef VisMeshOpaquePSO;
     FRHIGraphicsPipelineStateRef VisMeshPSO;
     FRHIGraphicsPipelineStateRef CompactVisRasterOpaquePSO;

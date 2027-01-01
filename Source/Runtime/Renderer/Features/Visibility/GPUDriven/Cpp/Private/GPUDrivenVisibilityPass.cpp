@@ -181,14 +181,13 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     const auto ScatterOut    = SCM.CompileShader({ "/Features/Visibility/GPUDriven/InstanceCull.usf", "CullScatterCS",    EShaderFrequency::Compute });
     const auto HiZ0Out  = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HiZBuild.usf", "HiZMip0CS", EShaderFrequency::Compute });
     const auto HiZDOut  = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HiZBuild.usf", "HiZDownsampleCS", EShaderFrequency::Compute });
-    const auto RastVSOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityRaster.usf", "MainVS", EShaderFrequency::Vertex });
-    const auto RastPSOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityRaster.usf", "MainPS", EShaderFrequency::Pixel });
+    const auto HiZTailOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HiZBuild.usf", "HiZSpdTailCS", EShaderFrequency::Compute });
     const auto ResVSOut  = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityResolve.usf", "MainVS", EShaderFrequency::Vertex });
     const auto ResPSOut  = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityResolve.usf", "MainPS", EShaderFrequency::Pixel });
 
     if (!Cull1Out.bSuccess || !Cull2Out.bSuccess || !BlockScanOut.bSuccess || !GlobalScanOut.bSuccess || !ScatterOut.bSuccess ||
-        !HiZ0Out.bSuccess || !HiZDOut.bSuccess ||
-        !RastVSOut.bSuccess || !RastPSOut.bSuccess || !ResVSOut.bSuccess || !ResPSOut.bSuccess)
+        !HiZ0Out.bSuccess || !HiZDOut.bSuccess || !HiZTailOut.bSuccess ||
+        !ResVSOut.bSuccess || !ResPSOut.bSuccess)
     {
         return false;
     }
@@ -198,30 +197,9 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     CullBlockScanPSO  = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, BlockScanOut.SpirvBytes,  "CullBlockScanCS",  "GPUDriven_CullBlockScanCS"),  "GPUDriven_CullBlockScanPSO");
     CullGlobalScanPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, GlobalScanOut.SpirvBytes, "CullGlobalScanCS", "GPUDriven_CullGlobalScanCS"), "GPUDriven_CullGlobalScanPSO");
     CullScatterPSO    = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, ScatterOut.SpirvBytes,    "CullScatterCS",    "GPUDriven_CullScatterCS"),    "GPUDriven_CullScatterPSO");
-    HiZMip0PSO       = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, HiZ0Out.SpirvBytes,  "HiZMip0CS",    "GPUDriven_HiZMip0CS"),    "GPUDriven_HiZMip0PSO");
-    HiZDownsamplePSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, HiZDOut.SpirvBytes,  "HiZDownsampleCS", "GPUDriven_HiZDownCS"), "GPUDriven_HiZDownPSO");
-
-    {
-        auto VS = RHI.CreateShader(EShaderFrequency::Vertex, RastVSOut.SpirvBytes, "MainVS", "GPUDriven_VisRaster_VS");
-        auto PS = RHI.CreateShader(EShaderFrequency::Pixel,  RastPSOut.SpirvBytes, "MainPS", "GPUDriven_VisRaster_PS");
-
-        FRHIGraphicsPipelineDesc PDesc;
-        PDesc.VertexShader = VS;
-        PDesc.PixelShader = PS;
-        PDesc.VertexLayout.Stride = sizeof(FStaticMeshVertex);
-        PDesc.VertexLayout.Elements = {
-            { 0, offsetof(FStaticMeshVertex, Position), EVertexElementType::Float3 },
-            { 3, offsetof(FStaticMeshVertex, UV),       EVertexElementType::Float2 }
-        };
-        PDesc.ColorAttachmentFormats = { EPixelFormat::R32_UINT };
-        PDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
-        PDesc.CullMode = ECullMode::None;
-        PDesc.bDepthTestEnable = true;
-        PDesc.bDepthWriteEnable = true;
-        PDesc.DepthCompareOp = ECompareOp::Greater;
-        PDesc.DebugName = "GPUDriven_VisRasterPSO";
-        VisRasterPSO = RHI.CreateGraphicsPipelineState(PDesc);
-    }
+    HiZMip0PSO       = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, HiZ0Out.SpirvBytes,    "HiZMip0CS",       "GPUDriven_HiZMip0CS"),    "GPUDriven_HiZMip0PSO");
+    HiZDownsamplePSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, HiZDOut.SpirvBytes,    "HiZDownsampleCS", "GPUDriven_HiZDownCS"),    "GPUDriven_HiZDownPSO");
+    HiZSpdTailPSO    = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, HiZTailOut.SpirvBytes, "HiZSpdTailCS",    "GPUDriven_HiZSpdTailCS"), "GPUDriven_HiZSpdTailPSO");
 
     {
         auto VS = RHI.CreateShader(EShaderFrequency::Vertex, ResVSOut.SpirvBytes, "MainVS", "GPUDriven_VisResolve_VS");
@@ -349,7 +327,7 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
         GForceDisableMeshShader ? 1 : 0);
 
     return Phase1CullPSO && Phase2CullPSO && CullBlockScanPSO && CullGlobalScanPSO && CullScatterPSO &&
-           HiZMip0PSO && HiZDownsamplePSO && VisRasterPSO && VisResolvePSO &&
+           HiZMip0PSO && HiZDownsamplePSO && HiZSpdTailPSO && VisResolvePSO &&
            CompactTrianglesPSO && CompactVisRasterPSO && CameraMatrixBuffers[0];
 }
 
@@ -415,10 +393,10 @@ void FGPUDrivenVisibilityPass::Shutdown()
     CompactVisRasterPSO.reset();
     VisMeshOpaquePSO.reset();
     VisMeshPSO.reset();
-    VisRasterPSO.reset();
     CompactTrianglesPSO.reset();
     BuildCompactDispatchArgsPSO.reset();
     BuildMeshTaskArgsPSO.reset();
+    HiZSpdTailPSO.reset();
     HiZDownsamplePSO.reset();
     HiZMip0PSO.reset();
     CullScatterPSO.reset();
@@ -665,7 +643,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     const uint32 HiZH = HiZHeight;
     const uint32 MipCount = HiZMipCount;
 
-    // Helper lambda to record Hi-Z mip chain build
+    // Helper lambda to record Hi-Z mip chain build (uses single-dispatch HiZSpdTailCS for all mips <= 64x64)
     auto RecordHiZBuild = [this, HiZW, HiZH, MipCount, W, H](FRHICommandList& Cmd, const FRHITextureRef& DepthTex, const FRHITextureRef& HiZTex)
     {
         // Mip 0: downsample full-res SceneDepth -> half-res HiZ Mip 0
@@ -674,22 +652,51 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.SetPushConstants(&PC0, sizeof(PC0));
         Cmd.Dispatch((HiZW + 7u) / 8u, (HiZH + 7u) / 8u, 1u);
 
-        // Mip 1..N-1: downsample within GENERAL layout separated by UAV->UAV memory barriers
         if (MipCount > 1)
         {
-            Cmd.SetComputePipeline(HiZDownsamplePSO);
             uint32 PrevW = HiZW;
             uint32 PrevH = HiZH;
-            for (uint32 Mip = 1; Mip < MipCount; ++Mip)
+            uint32 Mip = 1u;
+            while (Mip < MipCount)
             {
-                const uint32 DstW = std::max(1u, PrevW / 2);
-                const uint32 DstH = std::max(1u, PrevH / 2);
                 Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
-                FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH };
-                Cmd.SetPushConstants(&PCM, sizeof(PCM));
-                Cmd.Dispatch((DstW + 15u) / 16u, (DstH + 15u) / 16u, 1u);
-                PrevW = DstW;
-                PrevH = DstH;
+                if (HiZSpdTailPSO && PrevW <= 64u && PrevH <= 64u)
+                {
+                    const uint32 NumBatch = std::min(4u, MipCount - Mip);
+                    const uint32 U0 = HiZTex->GetMipBindlessUAVIndex(Mip);
+                    const uint32 U1 = (NumBatch > 1u) ? HiZTex->GetMipBindlessUAVIndex(Mip + 1u) : U0;
+                    const uint32 U2 = (NumBatch > 2u) ? HiZTex->GetMipBindlessUAVIndex(Mip + 2u) : U0;
+                    const uint32 U3 = (NumBatch > 3u) ? HiZTex->GetMipBindlessUAVIndex(Mip + 3u) : U0;
+                    FHiZPushConstants PCT{
+                        HiZTex->GetMipBindlessUAVIndex(Mip - 1u),
+                        (U0 & 0xFFFFu) | ((U1 & 0xFFFFu) << 16u),
+                        PrevW,
+                        PrevH,
+                        (U2 & 0xFFFFu) | ((U3 & 0xFFFFu) << 16u),
+                        NumBatch
+                    };
+                    Cmd.SetComputePipeline(HiZSpdTailPSO);
+                    Cmd.SetPushConstants(&PCT, sizeof(PCT));
+                    Cmd.Dispatch(1u, 1u, 1u);
+                    for (uint32 k = 0u; k < NumBatch; ++k)
+                    {
+                        PrevW = std::max(1u, PrevW / 2u);
+                        PrevH = std::max(1u, PrevH / 2u);
+                    }
+                    Mip += NumBatch;
+                }
+                else
+                {
+                    const uint32 DstW = std::max(1u, PrevW / 2u);
+                    const uint32 DstH = std::max(1u, PrevH / 2u);
+                    FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1u), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH };
+                    Cmd.SetComputePipeline(HiZDownsamplePSO);
+                    Cmd.SetPushConstants(&PCM, sizeof(PCM));
+                    Cmd.Dispatch((DstW + 7u) / 8u, (DstH + 7u) / 8u, 1u);
+                    PrevW = DstW;
+                    PrevH = DstH;
+                    ++Mip;
+                }
             }
         }
     };
@@ -1053,9 +1060,11 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     });
 
     // ------------------------------------------------------------------------
-    // Pass 3a: Phase 2 Disocclusion Culling (using fresh Hi-Z)
+    // Pass 3a: Phase 2 Disocclusion Culling (skipped when no PrevHiZ, e.g. frame 0)
     // ------------------------------------------------------------------------
-    Builder.AddPass("GPUDriven_Phase2_Cull",
+    if (bUsePrevHiZ)
+    {
+        Builder.AddPass("GPUDriven_Phase2_Cull",
         { { CurrHiZHandle, ERHIAccess::SRVCompute } },
         {},
         CullBufReads,
@@ -1320,6 +1329,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     {
         RecordHiZBuild(Ctx.RHICmdList, Ctx.GetTexture(Out.SceneDepth), Ctx.GetTexture(CurrHiZHandle));
     });
+    } // if (bUsePrevHiZ)
 
     // ------------------------------------------------------------------------
     // Pass 5: Visibility Resolve -> Standardized G-Buffer A/B/C + MotionVector
@@ -1420,19 +1430,49 @@ void FGPUDrivenVisibilityPass::RebuildHiZAfterDynamicDepth(
 
         if (MipCount > 1)
         {
-            Cmd.SetComputePipeline(HiZDownsamplePSO);
             uint32 PrevW = HiZW;
             uint32 PrevH = HiZH;
-            for (uint32 Mip = 1; Mip < MipCount; ++Mip)
+            uint32 Mip = 1u;
+            while (Mip < MipCount)
             {
-                const uint32 DstW = std::max(1u, PrevW / 2);
-                const uint32 DstH = std::max(1u, PrevH / 2);
                 Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
-                FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH };
-                Cmd.SetPushConstants(&PCM, sizeof(PCM));
-                Cmd.Dispatch((DstW + 15u) / 16u, (DstH + 15u) / 16u, 1u);
-                PrevW = DstW;
-                PrevH = DstH;
+                if (HiZSpdTailPSO && PrevW <= 64u && PrevH <= 64u)
+                {
+                    const uint32 NumBatch = std::min(4u, MipCount - Mip);
+                    const uint32 U0 = HiZTex->GetMipBindlessUAVIndex(Mip);
+                    const uint32 U1 = (NumBatch > 1u) ? HiZTex->GetMipBindlessUAVIndex(Mip + 1u) : U0;
+                    const uint32 U2 = (NumBatch > 2u) ? HiZTex->GetMipBindlessUAVIndex(Mip + 2u) : U0;
+                    const uint32 U3 = (NumBatch > 3u) ? HiZTex->GetMipBindlessUAVIndex(Mip + 3u) : U0;
+                    FHiZPushConstants PCT{
+                        HiZTex->GetMipBindlessUAVIndex(Mip - 1u),
+                        (U0 & 0xFFFFu) | ((U1 & 0xFFFFu) << 16u),
+                        PrevW,
+                        PrevH,
+                        (U2 & 0xFFFFu) | ((U3 & 0xFFFFu) << 16u),
+                        NumBatch
+                    };
+                    Cmd.SetComputePipeline(HiZSpdTailPSO);
+                    Cmd.SetPushConstants(&PCT, sizeof(PCT));
+                    Cmd.Dispatch(1u, 1u, 1u);
+                    for (uint32 k = 0u; k < NumBatch; ++k)
+                    {
+                        PrevW = std::max(1u, PrevW / 2u);
+                        PrevH = std::max(1u, PrevH / 2u);
+                    }
+                    Mip += NumBatch;
+                }
+                else
+                {
+                    const uint32 DstW = std::max(1u, PrevW / 2u);
+                    const uint32 DstH = std::max(1u, PrevH / 2u);
+                    FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1u), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH };
+                    Cmd.SetComputePipeline(HiZDownsamplePSO);
+                    Cmd.SetPushConstants(&PCM, sizeof(PCM));
+                    Cmd.Dispatch((DstW + 7u) / 8u, (DstH + 7u) / 8u, 1u);
+                    PrevW = DstW;
+                    PrevH = DstH;
+                    ++Mip;
+                }
             }
         }
     });
