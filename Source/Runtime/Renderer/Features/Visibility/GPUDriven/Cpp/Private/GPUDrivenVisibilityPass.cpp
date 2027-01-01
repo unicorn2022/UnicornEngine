@@ -687,7 +687,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                 Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
                 FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH };
                 Cmd.SetPushConstants(&PCM, sizeof(PCM));
-                Cmd.Dispatch((DstW + 7u) / 8u, (DstH + 7u) / 8u, 1u);
+                Cmd.Dispatch((DstW + 15u) / 16u, (DstH + 15u) / 16u, 1u);
                 PrevW = DstW;
                 PrevH = DstH;
             }
@@ -1430,7 +1430,7 @@ void FGPUDrivenVisibilityPass::RebuildHiZAfterDynamicDepth(
                 Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
                 FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH };
                 Cmd.SetPushConstants(&PCM, sizeof(PCM));
-                Cmd.Dispatch((DstW + 7u) / 8u, (DstH + 7u) / 8u, 1u);
+                Cmd.Dispatch((DstW + 15u) / 16u, (DstH + 15u) / 16u, 1u);
                 PrevW = DstW;
                 PrevH = DstH;
             }
