@@ -74,55 +74,49 @@ uint ResolveTaskGroupBase(uint3 Gid, out uint OutTotalVisible)
 [numthreads(32, 1, 1)]
 void MainOpaqueAS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
 {
-    if (GTid.x == 0u)
-    {
-        GFilteredCount = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
     uint TotalVisible = 0u;
     uint Base = ResolveTaskGroupBase(Gid, TotalVisible);
     uint Count = (TotalVisible > Base) ? min(TotalVisible - Base, 32u) : 0u;
+    uint MeshletInstID = 0u;
+    bool bKeep = false;
     if (GTid.x < Count)
     {
         ByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
-        uint MeshletInstID = VisListBuf.Load<FUIntElemGPU>((Base + GTid.x) * sizeof(FUIntElemGPU)).Value;
-        if (!IsMeshletMaskedOrDithered(MeshletInstID))
-        {
-            uint Slot = 0u;
-            InterlockedAdd(GFilteredCount, 1u, Slot);
-            GPayload.MeshletInstIDs[Slot] = MeshletInstID;
-        }
+        MeshletInstID = VisListBuf.Load<FUIntElemGPU>((Base + GTid.x) * sizeof(FUIntElemGPU)).Value;
+        bKeep = !IsMeshletMaskedOrDithered(MeshletInstID);
+    }
+    uint Slot = WavePrefixCountBits(bKeep);
+    uint TotalKept = WaveActiveCountBits(bKeep);
+    if (bKeep)
+    {
+        GPayload.MeshletInstIDs[Slot] = MeshletInstID;
     }
     GroupMemoryBarrierWithGroupSync();
-    DispatchMesh(GFilteredCount, 1u, 1u, GPayload);
+    DispatchMesh(TotalKept, 1u, 1u, GPayload);
 }
 
 [numthreads(32, 1, 1)]
 void MainMaskedAS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
 {
-    if (GTid.x == 0u)
-    {
-        GFilteredCount = 0u;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
     uint TotalVisible = 0u;
     uint Base = ResolveTaskGroupBase(Gid, TotalVisible);
     uint Count = (TotalVisible > Base) ? min(TotalVisible - Base, 32u) : 0u;
+    uint MeshletInstID = 0u;
+    bool bKeep = false;
     if (GTid.x < Count)
     {
         ByteAddressBuffer VisListBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleListIdx)];
-        uint MeshletInstID = VisListBuf.Load<FUIntElemGPU>((Base + GTid.x) * sizeof(FUIntElemGPU)).Value;
-        if (IsMeshletMaskedOrDithered(MeshletInstID))
-        {
-            uint Slot = 0u;
-            InterlockedAdd(GFilteredCount, 1u, Slot);
-            GPayload.MeshletInstIDs[Slot] = MeshletInstID;
-        }
+        MeshletInstID = VisListBuf.Load<FUIntElemGPU>((Base + GTid.x) * sizeof(FUIntElemGPU)).Value;
+        bKeep = IsMeshletMaskedOrDithered(MeshletInstID);
+    }
+    uint Slot = WavePrefixCountBits(bKeep);
+    uint TotalKept = WaveActiveCountBits(bKeep);
+    if (bKeep)
+    {
+        GPayload.MeshletInstIDs[Slot] = MeshletInstID;
     }
     GroupMemoryBarrierWithGroupSync();
-    DispatchMesh(GFilteredCount, 1u, 1u, GPayload);
+    DispatchMesh(TotalKept, 1u, 1u, GPayload);
 }
 
 [numthreads(32, 1, 1)]
@@ -262,6 +256,12 @@ void MainMS(
             float2 S0 = (N0 * 0.5 + 0.5) * VPSize;
             float2 S1 = (N1 * 0.5 + 0.5) * VPSize;
             float2 S2 = (N2 * 0.5 + 0.5) * VPSize;
+            float2 MinS = min(min(S0, S1), S2);
+            float2 MaxS = max(max(S0, S1), S2);
+            if (any(floor(MinS + 0.5) == floor(MaxS + 0.5)))
+            {
+                continue;
+            }
             float Area2 = abs((S1.x - S0.x) * (S2.y - S0.y) - (S2.x - S0.x) * (S1.y - S0.y));
             if (Area2 < 1e-4)
             {

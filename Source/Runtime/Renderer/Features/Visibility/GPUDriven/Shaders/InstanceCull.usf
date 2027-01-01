@@ -367,6 +367,7 @@ void Phase2CullCS(uint3 DTid : SV_DispatchThreadID)
 }
 
 groupshared uint GCullScan[256];
+groupshared uint GWaveSums[16];
 
 [numthreads(256, 1, 1)]
 void CullBlockScanCS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
@@ -382,21 +383,39 @@ void CullBlockScanCS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThre
         Val = (Flag == 1u) ? 1u : 0u;
     }
 
-    GCullScan[Tid] = Val;
+    uint WaveSize   = WaveGetLaneCount();
+    uint WaveId     = Tid / WaveSize;
+    uint NumWaves   = (256u + WaveSize - 1u) / WaveSize;
+    uint WaveExcl   = WavePrefixSum(Val);
+    uint WaveTotal  = WaveActiveSum(Val);
+
+    if (WaveIsFirstLane())
+    {
+        GWaveSums[WaveId] = WaveTotal;
+    }
     GroupMemoryBarrierWithGroupSync();
 
-    // Inclusive Hillis-Steele scan in shared memory
-    [unroll]
-    for (uint Offset = 1u; Offset < 256u; Offset <<= 1u)
+    uint BlockBase = 0u;
+    uint BlockTotal = 0u;
+    if (WaveId == 0u)
     {
-        uint AddVal = (Tid >= Offset) ? GCullScan[Tid - Offset] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        GCullScan[Tid] += AddVal;
-        GroupMemoryBarrierWithGroupSync();
+        uint WVal = (Tid < NumWaves) ? GWaveSums[Tid] : 0u;
+        uint WExcl = WavePrefixSum(WVal);
+        uint WSum  = WaveActiveSum(WVal);
+        if (Tid < NumWaves)
+        {
+            GWaveSums[Tid] = WExcl;
+        }
+        if (Tid == 0u)
+        {
+            GCullScan[0] = WSum;
+        }
     }
+    GroupMemoryBarrierWithGroupSync();
 
-    uint Incl = GCullScan[Tid];
-    uint Excl = Incl - Val;
+    BlockBase  = GWaveSums[WaveId];
+    BlockTotal = GCullScan[0];
+    uint Excl  = BlockBase + WaveExcl;
 
     if (Idx < PC.MeshletInstanceCount)
     {
@@ -406,11 +425,11 @@ void CullBlockScanCS(uint3 DTid : SV_DispatchThreadID, uint3 GTid : SV_GroupThre
         PrefixBuf.Store<FUIntElemGPU>(Idx * sizeof(FUIntElemGPU), P);
     }
 
-    if (Tid == 255u)
+    if (Tid == 0u)
     {
         RWByteAddressBuffer BlockSumsBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.CullBlockSumsIdx)];
         FUIntElemGPU S;
-        S.Value = Incl;
+        S.Value = BlockTotal;
         BlockSumsBuf.Store<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU), S);
     }
 }
