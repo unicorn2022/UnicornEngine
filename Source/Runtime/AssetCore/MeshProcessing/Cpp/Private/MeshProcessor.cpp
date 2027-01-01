@@ -665,9 +665,9 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                 OutML.MaterialIndex = GroupMat;
                 if (bForceFinalMerge && GroupCount == 1u && MLCount > 1u)
                 {
-                    const size_t Cnt = std::min(Simplified.size(), MaxTriIdx);
+                    const size_t Cnt = std::min<size_t>(Simplified.size(), 60u); // <= 20 tris (<= 60 verts)
                     Res.NewDrawIndices.insert(Res.NewDrawIndices.end(), Simplified.begin(), Simplified.begin() + Cnt);
-                    OutML.VertexCount = static_cast<uint32>(std::min<size_t>(MaxMeshletVertices, Cnt));
+                    OutML.VertexCount = static_cast<uint32>(Cnt);
                     OutML.TriangleCount = static_cast<uint32>(Cnt / 3u);
                 }
                 else

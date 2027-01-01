@@ -179,32 +179,43 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 }
             }
 
-            // 3. Append opaque/masked model meshlet descriptors with global pool offsets
-            // Translucent/transmissive materials are routed to FTranslucencyPass.
-            Meshlets.reserve(Meshlets.size() + LOD0.Meshlets.size());
-            for (const auto& ML : LOD0.Meshlets)
+            // 3. Append ALL ClusterDAG clusters (Level 0..Root) 1:1 with ClusterLODInfos & BVHNodes.
+            // Translucent clusters are kept as TriangleCount=0 placeholders so indices never drift!
+            const TArray<FMeshlet>& SrcClusters = bUseDAG ? DAG.Clusters : LOD0.Meshlets;
+            const TArray<uint32>& SrcDrawIdx    = bUseDAG ? DAG.ClusterDrawIndices : LOD0.MeshletDrawIndices;
+            const uint32 Level0Count = bUseDAG ? DAG.Level0ClusterCount : static_cast<uint32>(LOD0.Meshlets.size());
+
+            Meshlets.reserve(Meshlets.size() + SrcClusters.size());
+            for (uint32 ci = 0; ci < static_cast<uint32>(SrcClusters.size()); ++ci)
             {
+                const FMeshlet& ML = SrcClusters[ci];
                 const uint32 LocalMatIdx = (ML.MaterialIndex < MatCount) ? ML.MaterialIndex : 0u;
-                if (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].IsTranslucent())
-                {
-                    continue;
-                }
-                const uint32 OutFirstDrawIndex = static_cast<uint32>(Indices.size());
-                //Wait: BaseDrawIndex already holds LOD0.MeshletDrawIndices verbatim; keep FirstDrawIndex aligned!
-                FGPUMeshlet GML;
+                const bool bIsTranslucent = (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].IsTranslucent());
+                const bool bIsLevel0 = (ci < Level0Count);
+
+                FGPUMeshlet GML{};
                 std::memcpy(GML.BoundsCenter, ML.BoundsCenter, sizeof(GML.BoundsCenter));
                 GML.BoundsRadius = ML.BoundsRadius;
                 std::memcpy(GML.ConeApex, ML.ConeApex, sizeof(GML.ConeApex));
                 const bool bMatMasked = (!SrcMats.empty() && LocalMatIdx < SrcMats.size()) && SrcMats[LocalMatIdx].bAlphaMasked;
                 const bool bMatDoubleSided = (!SrcMats.empty() && LocalMatIdx < SrcMats.size()) &&
                                              (SrcMats[LocalMatIdx].bDoubleSided || bMatMasked);
-                GML.ConeCutoff = bMatDoubleSided ? 1.0f : ML.ConeCutoff;
+                GML.ConeCutoff = (bIsLevel0 && !bMatDoubleSided) ? ML.ConeCutoff : 1.0f;
                 std::memcpy(GML.ConeAxis, ML.ConeAxis, sizeof(GML.ConeAxis));
                 GML.FirstDrawIndex = BaseDrawIndex + ML.FirstDrawIndex;
-                GML.TriangleCount = ML.TriangleCount;
                 GML.MaterialIndex = Range.MaterialBase + LocalMatIdx;
                 GML.FirstUniqueVertex = static_cast<uint32>(MeshletUniqueVerts.size());
-                (void)OutFirstDrawIndex;
+
+                if (bIsTranslucent)
+                {
+                    GML.TriangleCount = 0u;
+                    GML.VertexCount = 0u;
+                    Meshlets.push_back(GML);
+                    if (bUseDAG) ClusterLODInfos.push_back(DAG.ClusterLODInfos[ci]);
+                    continue;
+                }
+
+                GML.TriangleCount = ML.TriangleCount;
 
                 // Ensure MeshletLocalTris aligns with GML.FirstDrawIndex / 3
                 const uint32 TargetFirstTri = GML.FirstDrawIndex / 3u;
@@ -215,33 +226,35 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 uint32 LocalVertMap[64]{};
                 uint32 LocalVertCount = 0;
 
-                // Collect opaque vs alpha-masked triangles separately for dual-BLAS hardware RayQuery
                 const bool bIsTriMasked = (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].bAlphaMasked);
-                if (bIsTriMasked)
+                if (bIsLevel0 && bIsTriMasked)
                 {
                     Range.bHasAlphaMasked = true;
                 }
                 for (uint32 t = 0; t < ML.TriangleCount; ++t)
                 {
                     const uint32 BaseIdx = ML.FirstDrawIndex + t * 3u;
-                    if (BaseIdx + 2u < LOD0.MeshletDrawIndices.size())
+                    if (BaseIdx + 2u < SrcDrawIdx.size())
                     {
-                        const uint32 I0 = LOD0.MeshletDrawIndices[BaseIdx + 0u];
-                        const uint32 I1 = LOD0.MeshletDrawIndices[BaseIdx + 1u];
-                        const uint32 I2 = LOD0.MeshletDrawIndices[BaseIdx + 2u];
-                        if (bIsTriMasked)
+                        const uint32 I0 = SrcDrawIdx[BaseIdx + 0u];
+                        const uint32 I1 = SrcDrawIdx[BaseIdx + 1u];
+                        const uint32 I2 = SrcDrawIdx[BaseIdx + 2u];
+                        if (bIsLevel0)
                         {
-                            ModelMaskedIdx.push_back(I0);
-                            ModelMaskedIdx.push_back(I1);
-                            ModelMaskedIdx.push_back(I2);
-                            ModelMaskedMat.push_back(GML.MaterialIndex);
-                        }
-                        else
-                        {
-                            ModelOpaqueIdx.push_back(I0);
-                            ModelOpaqueIdx.push_back(I1);
-                            ModelOpaqueIdx.push_back(I2);
-                            ModelOpaqueMat.push_back(GML.MaterialIndex);
+                            if (bIsTriMasked)
+                            {
+                                ModelMaskedIdx.push_back(I0);
+                                ModelMaskedIdx.push_back(I1);
+                                ModelMaskedIdx.push_back(I2);
+                                ModelMaskedMat.push_back(GML.MaterialIndex);
+                            }
+                            else
+                            {
+                                ModelOpaqueIdx.push_back(I0);
+                                ModelOpaqueIdx.push_back(I1);
+                                ModelOpaqueIdx.push_back(I2);
+                                ModelOpaqueMat.push_back(GML.MaterialIndex);
+                            }
                         }
 
                         auto FindOrAddLocal = [&](uint32 VIdx) -> uint32
@@ -270,35 +283,12 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                                   (bMatMasked ? (1u << 16u) : 0u) |
                                   (bMatDoubleSided ? (1u << 17u) : 0u);
                 Meshlets.push_back(GML);
+                if (bUseDAG) ClusterLODInfos.push_back(DAG.ClusterLODInfos[ci]);
             }
-            Range.MeshletCount = static_cast<uint32>(Meshlets.size()) - Range.MeshletOffset;
+            Range.MeshletCount = Level0Count;
 
             if (bUseDAG)
             {
-                const uint32 DagCount = static_cast<uint32>(DAG.Clusters.size());
-                // Append 1:1 LOD infos for Level 0 clusters already pushed, then Level 1..Root clusters
-                for (uint32 ci = 0; ci < DagCount; ++ci)
-                {
-                    if (ci >= DAG.Level0ClusterCount)
-                    {
-                        const FMeshlet& ML = DAG.Clusters[ci];
-                        const uint32 LocalMatIdx = (ML.MaterialIndex < MatCount) ? ML.MaterialIndex : 0u;
-                        FGPUMeshlet GML{};
-                        std::memcpy(GML.BoundsCenter, ML.BoundsCenter, sizeof(GML.BoundsCenter));
-                        GML.BoundsRadius = ML.BoundsRadius;
-                        std::memcpy(GML.ConeApex, ML.ConeApex, sizeof(GML.ConeApex));
-                        GML.ConeCutoff = 1.0f;
-                        std::memcpy(GML.ConeAxis, ML.ConeAxis, sizeof(GML.ConeAxis));
-                        GML.FirstDrawIndex = BaseDrawIndex + ML.FirstDrawIndex;
-                        GML.VertexCount = ML.VertexCount & 0xFFFFu;
-                        GML.TriangleCount = (!SrcMats.empty() && LocalMatIdx < SrcMats.size() && SrcMats[LocalMatIdx].IsTranslucent()) ? 0u : ML.TriangleCount;
-                        GML.MaterialIndex = Range.MaterialBase + LocalMatIdx;
-                        GML.FirstUniqueVertex = 0u;
-                        Meshlets.push_back(GML);
-                    }
-                    ClusterLODInfos.push_back(DAG.ClusterLODInfos[ci]);
-                }
-
                 // Rebase model BVH nodes into global BVHNodes pool
                 const uint32 BaseBVHOffset = static_cast<uint32>(BVHNodes.size());
                 Range.RootBVHNodeIndex = BaseBVHOffset;
