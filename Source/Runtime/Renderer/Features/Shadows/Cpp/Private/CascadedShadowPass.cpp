@@ -747,10 +747,13 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
     FRHIBufferRef ActiveReadbackBuf  = SharedCullCtx.ReadbackBuffers[Slot];
     if (bRunGPUDriven)
     {
-        SharedVisListH  = Builder.RegisterExternalBuffer("ShadowCull_VisListOrArgs", SharedCullCtx.VisibleListOrArgsBuffer, PostCullListAccess);
-        SharedVisCntH   = Builder.RegisterExternalBuffer("ShadowCull_VisCounts",     SharedCullCtx.VisibleCountBuffer,      PostCullCntAccess);
-        SharedTaskArgsH = Builder.RegisterExternalBuffer("ShadowCull_MeshTaskArgs",  SharedCullCtx.MeshTaskArgsBuffer,      ERHIAccess::IndirectArgs);
-        CullViewsH      = Builder.RegisterExternalBuffer("ShadowCull_Views",         ActiveCullViewsBuf,                      ERHIAccess::CopyDst);
+        SharedVisListH    = Builder.RegisterExternalBuffer("ShadowCull_VisListOrArgs",    SharedCullCtx.VisibleListOrArgsBuffer,    PostCullListAccess);
+        SharedVisCntH     = Builder.RegisterExternalBuffer("ShadowCull_VisCounts",        SharedCullCtx.VisibleCountBuffer,         PostCullCntAccess);
+        SharedTaskArgsH   = Builder.RegisterExternalBuffer("ShadowCull_MeshTaskArgs",     SharedCullCtx.MeshTaskArgsBuffer,         ERHIAccess::IndirectArgs);
+        Builder.RegisterExternalBuffer("ShadowCull_MaskedListOrArgs", SharedCullCtx.MaskedListOrArgsBuffer, PostCullListAccess);
+        Builder.RegisterExternalBuffer("ShadowCull_MaskedCounts",     SharedCullCtx.MaskedCountBuffer,      PostCullCntAccess);
+        Builder.RegisterExternalBuffer("ShadowCull_MaskedTaskArgs",   SharedCullCtx.MaskedMeshTaskArgsBuffer, ERHIAccess::IndirectArgs);
+        CullViewsH        = Builder.RegisterExternalBuffer("ShadowCull_Views",            ActiveCullViewsBuf,                       ERHIAccess::CopyDst);
     }
 
     TArray<FSkinnedShadowDrawItem> SkinnedCopy;
