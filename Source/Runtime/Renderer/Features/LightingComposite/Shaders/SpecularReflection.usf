@@ -144,6 +144,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
+    // Half-resolution checkerboard tracing for medium/high roughness (> 0.25) when temporal reconstruction is active
+    if (PC.Pad0 != 0u && Roughness > 0.25 && ((DTid.x ^ DTid.y ^ U.FrameIndex) & 1u) != 0u)
+    {
+        OutRefl[DTid.xy] = float4(0.0, 0.0, 0.0, -1.0);
+        return;
+    }
+
     float RayBias = max(0.25, ViewDist * 0.0005);
     float3 HitColor = float3(0.0, 0.0, 0.0);
     float HitConf = 0.0;

@@ -313,13 +313,9 @@ void RPT_ApplyDecals(
         {
             if (BlendMode == 1u)
             {
-                BaseColor += DecalCol * Alpha;
+                BaseColor = lerp(BaseColor, BaseColor * DecalCol, Alpha);
             }
-            else if (BlendMode == 2u)
-            {
-                BaseColor *= lerp(float3(1.0, 1.0, 1.0), DecalCol, Alpha);
-            }
-            else
+            else if (BlendMode != 2u)
             {
                 BaseColor = lerp(BaseColor, DecalCol, Alpha);
                 Roughness = lerp(Roughness, TargetRough, Alpha);

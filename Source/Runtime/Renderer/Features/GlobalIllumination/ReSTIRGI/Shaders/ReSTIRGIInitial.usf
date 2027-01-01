@@ -172,8 +172,8 @@ bool TraceEmissiveShadowRay(
     Desc.TMin      = TMin;
     Desc.TMax      = TMax;
 
-    RayQuery<RAY_FLAG_NONE> Q;
-    Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(View.TLASSlot)], RAY_FLAG_NONE, 0xFFu, Desc);
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
+    Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(View.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
     while (Q.Proceed())
     {
         if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
@@ -187,30 +187,7 @@ bool TraceEmissiveShadowRay(
             }
         }
     }
-    if (Q.CommittedStatus() == COMMITTED_NOTHING)
-    {
-        return true;
-    }
-
-    float HitT = Q.CommittedRayT();
-    uint InstIdx = Q.CommittedInstanceID();
-    if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
-    {
-        return false;
-    }
-    uint PrimIdx = Q.CommittedPrimitiveIndex();
-    FRTInstanceInfo Info = InfoBuf.Load<FRTInstanceInfo>(InstIdx * sizeof(FRTInstanceInfo));
-    uint GlobalTriIdx = Info.RTFirstTriangle + PrimIdx;
-    uint MatIdx = TriMatBuf.Load<FUIntElemGPU>(GlobalTriIdx * sizeof(FUIntElemGPU)).Value;
-    FGPUMaterialData HitMat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
-    float3 HitEm = float3(HitMat.EmissiveColor[0], HitMat.EmissiveColor[1], HitMat.EmissiveColor[2]);
-    uint HitEmIdx = HitMat.EmissiveTexIdx & 0xFFFFu;
-    if (Luminance(HitEm) >= 0.08 || (HitEmIdx != 0xFFFFu && HitT > Dist * 0.85))
-    {
-        InOutLightPos = Origin + Dir * max(HitT - RayBias, 0.1);
-        return true;
-    }
-    return false;
+    return Q.CommittedStatus() == COMMITTED_NOTHING;
 }
 
 float3 EvalEmissiveNEEAtHit(

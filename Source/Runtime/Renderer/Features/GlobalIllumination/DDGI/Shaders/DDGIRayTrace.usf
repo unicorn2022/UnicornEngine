@@ -224,7 +224,7 @@ float3 ShadeSurfaceHit(
     float3 Radiance = Emissive;
 
     // 1. Directional sun contribution (Lambertian BRDF = Albedo / PI, shadowed by CSM)
-    float SunVis = SampleCSMShadow(Vol.ShadowDataBufIdx, HitPos, HitN, 400.0);
+    float SunVis = SampleCSMShadow(Vol.ShadowDataBufIdx, HitPos, HitN, max(length(HitPos - Vol.CameraPos), Vol.NearZ));
     float NdotL = max(dot(HitN, SunDir), 0.0);
     Radiance += (Albedo / PI) * Vol.DirLightColor * Vol.DirLightIntensity * NdotL * SunVis;
 
