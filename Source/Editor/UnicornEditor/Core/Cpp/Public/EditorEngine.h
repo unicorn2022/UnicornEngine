@@ -130,6 +130,7 @@ private:
     bool bDeveloperMode = false;
     bool bPendingFreezeCapture = false;
     bool bRequestFocusProfilerTimeline = false;
+    bool bRequestFocusRenderGraph = false;
     struct FEditorPassSnapshotHook;
     TUniquePtr<FEditorPassSnapshotHook> PassSnapshotHook;
     TArray<FString> CachedExpandedPassKeys;
