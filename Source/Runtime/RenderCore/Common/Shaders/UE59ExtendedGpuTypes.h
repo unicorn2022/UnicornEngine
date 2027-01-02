@@ -75,6 +75,19 @@ struct FSHARCUniformGPU
     UNICORN_UINT   Reserved[4];            // 48..63
 };
 
+// 64-byte UE 5.9 Hillaire Physical Sky Atmosphere Multi-LUT parameters
+struct FSkyAtmosphereLUTUniformGPU
+{
+    UNICORN_FLOAT3 SunDir;                 //  0..11
+    float          BottomRadiusKm;         // 12..15 (6360.0 km)
+    UNICORN_FLOAT3 RayleighScattering;     // 16..27 (5.802e-3, 13.558e-3, 33.1e-3 /km)
+    float          TopRadiusKm;            // 28..31 (6460.0 km)
+    UNICORN_FLOAT3 MieScattering;          // 32..43 (3.996e-3 /km)
+    float          MieAnisotropyG;         // 44..47 (0.80)
+    UNICORN_FLOAT3 OzoneAbsorption;        // 48..59 (0.650e-3, 1.881e-3, 0.085e-3 /km)
+    float          CameraAltitudeKm;       // 60..63 (0.05 km)
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -85,6 +98,7 @@ static_assert(sizeof(FReSTIRGIHotReservoirGPU) == 32, "FReSTIRGIHotReservoirGPU 
 static_assert(sizeof(FReSTIRGIColdSampleGPU) == 16, "FReSTIRGIColdSampleGPU must be 16 bytes");
 static_assert(sizeof(FSHARCCellGPU) == 16, "FSHARCCellGPU must be 16 bytes");
 static_assert(sizeof(FSHARCUniformGPU) == 64, "FSHARCUniformGPU must be 64 bytes");
+static_assert(sizeof(FSkyAtmosphereLUTUniformGPU) == 64, "FSkyAtmosphereLUTUniformGPU must be 64 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 

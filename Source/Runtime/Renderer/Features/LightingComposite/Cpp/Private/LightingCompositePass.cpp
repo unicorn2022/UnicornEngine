@@ -457,7 +457,7 @@ void FLightingCompositePass::AddToRDG(
         if (bHasSky)  SpecReads.push_back({ SkyH, ERHIAccess::SRVCompute });
 
         Builder.AddPass("SpecularReflectionPass", SpecReads, { { SpecReflH, ERHIAccess::UAVCompute } },
-            [this, ActiveUB, U, GBuffer, PrevCompositeHDR, SkyH, SpecReflH, W, H, SkyIBLScale, bHasPrev, bHasSky](FRDGPassExecuteContext& Ctx)
+            [this, ActiveUB, U, GBuffer, PrevCompositeHDR, SkyH, SpecReflH, W, H, SkyIBLScale, bHasPrev, bHasSky, bEnableSpecTemporal](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             if (ActiveUB)
@@ -481,6 +481,7 @@ void FLightingCompositePass::AddToRDG(
             SPC.bHasPrevHDR       = bHasPrev ? 1u : 0u;
             SPC.bHasSkyIBL        = bHasSky ? 1u : 0u;
             SPC.SkyIBLScale       = SkyIBLScale;
+            SPC.Pad0              = (bEnableSpecTemporal && SpecReflTemporalPSO && GBuffer.MotionVector.IsValid()) ? 1u : 0u;
             Cmd.SetPushConstants(&SPC, sizeof(SPC));
             Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
         });

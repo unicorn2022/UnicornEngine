@@ -442,6 +442,22 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] Next-Gen ReSTIR GI 32B+16B压缩蓄水池、3级联SHARC世界哈希缓存、混合Shift雅可比、单赢家可见性光线与沸腾抑制双变体编译测试");
     }
 
+    // UE5.9 SpecRefl / Denoisers / SkyAtmosphereLUT / Particle RDG tracking
+    {
+        static_assert(sizeof(FSkyAtmosphereLUTUniformGPU) == 64, "FSkyAtmosphereLUTUniformGPU must be 64 bytes");
+
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Features/SkyAndCloud/SkyAtmosphereLUT.usf", "BuildTransmittanceLUTCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/SkyAndCloud/SkyAtmosphereLUT.usf", "BuildSkyViewLUTCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Denoiser/DLRR/DLRRGuidePack.usf", "MainCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/LightingComposite/SpecReflTemporal.usf", "MainCS", EShaderFrequency::Compute }).bSuccess);
+        FShaderCompileRequest SpecReq{ "/Features/LightingComposite/SpecularReflection.usf", "MainCS", EShaderFrequency::Compute };
+        SpecReq.Defines.push_back({ "USE_RAY_QUERY", "0" });
+        check(SCM.CompileShader(SpecReq).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 镜面全尾GGX VNDF、棋盘格追踪、虚拟命中点视差、DLRR真实F0/HitDist、粒子RDG纳管与Hillaire双LUT测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

@@ -72,7 +72,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float3 N = (length(ND.yzw) > 1e-4) ? normalize(ND.yzw) : float3(0.0, 0.0, 1.0);
         float Roughness = isfinite(AlbRgh.a) ? clamp(AlbRgh.a, 0.04, 1.0) : 1.0;
         float3 DiffAlbedo = all(isfinite(AlbRgh.rgb)) ? clamp(AlbRgh.rgb, 0.0, 1.0) : float3(0.5, 0.5, 0.5);
-        float3 SpecAlbedo = EnvBRDFApprox(float3(0.04, 0.04, 0.04), Roughness, 0.5);
+        float2 RTUV = (float2(DTid.xy) + 0.5) / float2(Width, Height);
+        float3 RTViewDir = normalize(PC.CameraPos - ReconstructWorldPos(RTUV, clamp(PC.NearZ / max(LinZ, 1.0), 1e-5, 1.0), PC.InvViewProj));
+        float3 SpecAlbedo = EnvBRDFApprox(lerp(float3(0.04, 0.04, 0.04), DiffAlbedo, 0.25), Roughness, max(saturate(dot(N, RTViewDir)), 1e-3));
         float HitDist = (isfinite(EmHit.a) && EmHit.a > 0.0) ? EmHit.a : max(LinZ * 0.5, 1.0);
 
         OutDiff[DTid.xy] = float4(DiffAlbedo, 1.0);
@@ -117,5 +119,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     OutSpec[DTid.xy] = float4(SpecAlbedo, 1.0);
     OutNR[DTid.xy]   = float4(N, Roughness);
     OutLinZ[DTid.xy] = float4(LinZ, 0.0, 0.0, 0.0);
-    OutHitD[DTid.xy] = float4(clamp(LinZ * 0.25, 0.1, 100.0), 0.0, 0.0, 0.0);
+    float EstHitDistM = clamp(LinZ * 0.01 * lerp(0.85, 0.15, Roughness), 0.05, 250.0);
+    OutHitD[DTid.xy] = float4(EstHitDistM, 0.0, 0.0, 0.0);
 }

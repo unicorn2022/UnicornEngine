@@ -29,6 +29,8 @@ public:
 
 private:
     FRenderPassDesc Desc;
+    FRHIComputePipelineStateRef TransmittanceLUTPSO;
+    FRHIComputePipelineStateRef SkyViewLUTPSO;
     FRHISamplerRef NearestSampler;
     FRHIComputePipelineStateRef SkyCloudPSO;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];

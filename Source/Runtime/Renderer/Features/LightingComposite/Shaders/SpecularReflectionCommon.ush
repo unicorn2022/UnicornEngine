@@ -1,0 +1,54 @@
+// ============================================================================
+// UE 5.9 Glossy Specular Reflection Helpers:
+// - Full Heitz 2018 Exact GGX VNDF Half-Vector Sampling
+// - Virtual Hit-Point Parallax Motion Vector Reprojection
+// ============================================================================
+#ifndef UNICORN_SPECULAR_REFLECTION_COMMON_USH
+#define UNICORN_SPECULAR_REFLECTION_COMMON_USH
+
+#include "/Engine/Common/Common.ush"
+
+float3 SampleHeitz2018GGXVNDF_UE59(float3 Ve, float AlphaX, float AlphaY, float U1, float U2)
+{
+    float3 Vh = normalize(float3(AlphaX * Ve.x, AlphaY * Ve.y, max(Ve.z, 0.0)));
+    float Lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+    float3 T1 = (Lensq > 1e-7) ? (float3(-Vh.y, Vh.x, 0.0) * rsqrt(Lensq)) : float3(1.0, 0.0, 0.0);
+    float3 T2 = cross(Vh, T1);
+
+    float R = sqrt(saturate(U1));
+    float Phi = 2.0 * PI * U2;
+    float t1 = R * cos(Phi);
+    float t2 = R * sin(Phi);
+    float s = 0.5 * (1.0 + Vh.z);
+    t2 = (1.0 - s) * sqrt(max(0.0, 1.0 - t1 * t1)) + s * t2;
+
+    float3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+    return normalize(float3(AlphaX * Nh.x, AlphaY * Nh.y, max(0.0, Nh.z)));
+}
+
+float2 ComputeSpecularVirtualHitParallaxPrevUV_UE59(
+    float3 WorldPos,
+    float3 CameraPos,
+    float  HitDistCm,
+    float  Roughness,
+    float2 SurfacePrevUV,
+    float4x4 PrevViewProjUnjit)
+{
+    if (HitDistCm <= 0.1 || Roughness > 0.65)
+    {
+        return SurfacePrevUV;
+    }
+    float3 ViewRayDir = normalize(WorldPos - CameraPos);
+    float  PrimaryDist = length(WorldPos - CameraPos);
+    float3 VirtualWorldPos = CameraPos + ViewRayDir * (PrimaryDist + HitDistCm);
+    float4 PrevClip = mul(PrevViewProjUnjit, float4(VirtualWorldPos, 1.0));
+    if (PrevClip.w <= 1e-4)
+    {
+        return SurfacePrevUV;
+    }
+    float2 VirtualPrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+    float ParallaxWeight = saturate(1.0 - Roughness / 0.45);
+    return lerp(SurfacePrevUV, VirtualPrevUV, ParallaxWeight * ParallaxWeight);
+}
+
+#endif

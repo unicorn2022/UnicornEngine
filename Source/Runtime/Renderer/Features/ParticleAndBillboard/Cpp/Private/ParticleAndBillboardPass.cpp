@@ -322,14 +322,17 @@ void FParticleAndBillboardPass::AddToRDG(
     if (ActiveCount > 0u && SimPSO && BillboardPSO && ParticleBuffer)
     {
         FRHIBufferRef ActiveEmitterBuf = EmitterBuffers[Slot];
-        Builder.AddPass("Particle_Simulate", {}, {},
-            [this, ActiveUniformBuf, ActiveEmitterBuf, PackedEmitters, U, ActiveCount, EmitterCount, bResetInit](FRDGPassExecuteContext& Ctx)
+        FRDGBufferHandle ParticleBufH = Builder.RegisterExternalBuffer(
+            "Particle_StateBuffer", ParticleBuffer, bResetInit ? ERHIAccess::Unknown : ERHIAccess::SRVGraphics);
+        Builder.QueueBufferExtraction(ParticleBufH, ERHIAccess::SRVGraphics);
+
+        Builder.AddPass("Particle_Simulate", {}, {}, {}, { { ParticleBufH, ERHIAccess::UAVCompute } },
+            [this, ActiveUniformBuf, ActiveEmitterBuf, PackedEmitters, U, ActiveCount, EmitterCount](FRDGPassExecuteContext& Ctx)
         {
             if (!ActiveUniformBuf || !ActiveEmitterBuf || !ParticleBuffer) return;
             auto& Cmd = Ctx.RHICmdList;
             Cmd.UpdateBuffer(ActiveUniformBuf, &U, sizeof(U));
             Cmd.UpdateBuffer(ActiveEmitterBuf, PackedEmitters.data(), static_cast<uint64>(EmitterCount) * sizeof(FGPUEmitter));
-            Cmd.TransitionBuffer(ParticleBuffer, bResetInit ? ERHIAccess::Unknown : ERHIAccess::SRVGraphics, ERHIAccess::UAVCompute);
             Cmd.SetComputePipeline(SimPSO);
 
             FParticlePC PC{};
@@ -339,12 +342,11 @@ void FParticleAndBillboardPass::AddToRDG(
             PC.Arg3          = EmitterCount;
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.Dispatch((ActiveCount + 63u) / 64u, 1u, 1u);
-            Cmd.TransitionBuffer(ParticleBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVGraphics);
         }, /*bNeverCull=*/true);
 
         TArray<FRDGTextureUsage> Reads = { { SceneDepth, ERHIAccess::SRVGraphics } };
         TArray<FRDGTextureUsage> Writes = { { TargetHDR, ERHIAccess::RTV } };
-        Builder.AddPass("Particle_RenderBillboards", Reads, Writes,
+        Builder.AddPass("Particle_RenderBillboards", Reads, Writes, { { ParticleBufH, ERHIAccess::SRVGraphics } }, {},
             [this, TargetHDR, SceneDepth, ActiveUniformBuf, ActiveCount, W, H](FRDGPassExecuteContext& Ctx)
         {
             if (!ActiveUniformBuf || !ParticleBuffer || !BillboardPSO) return;

@@ -1,3 +1,4 @@
+#include "/Features/LightingComposite/SpecularReflectionCommon.ush"
 // ============================================================================
 // Glossy Specular Reflection Temporal Accumulation & Variance Clipping
 // Stabilizes 1-SPP stochastic GGX VNDF reflections in reversible Karis space

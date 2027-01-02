@@ -1,3 +1,4 @@
+#include "/Features/LightingComposite/SpecularReflectionCommon.ush"
 // ============================================================================
 // Glossy Specular Reflection Pass
 // - Path A (USE_RAY_QUERY=1): Hardware VK_KHR_ray_query along R = reflect(-V, N)
@@ -107,9 +108,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 R = MirrorR;
     if (Roughness >= 0.06)
     {
-        // Bounded 75% VNDF lobe bias reduces fireflies at 1 SPP while capturing true GGX glossy elongation
+        // UE 5.9 Exact Unbiased Heitz 2018 Full-Tail GGX VNDF Sampling (no 0.75 lobe truncation!)
         float2 Xi = ReflSampleR2Jitter(DTid.xy, U.FrameIndex);
-        Xi.x *= 0.75;
         float Alpha = Roughness * Roughness;
         float3 H = ReflSampleGGXVNDF(Xi, N, V, Alpha);
         float3 CandR = reflect(-V, H);

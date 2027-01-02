@@ -83,11 +83,27 @@ bool FSkyAndCloudPass::Initialize(FDynamicRHI& RHI)
         });
     }
 
+        {
+        auto& SCM = FShaderCompilerManager::Get();
+        const auto TrOut = SCM.CompileShader({ "/Features/SkyAndCloud/SkyAtmosphereLUT.usf", "BuildTransmittanceLUTCS", EShaderFrequency::Compute });
+        const auto SvOut = SCM.CompileShader({ "/Features/SkyAndCloud/SkyAtmosphereLUT.usf", "BuildSkyViewLUTCS", EShaderFrequency::Compute });
+        if (TrOut.bSuccess && SvOut.bSuccess)
+        {
+            TransmittanceLUTPSO = RHI.CreateComputePipelineState(
+                RHI.CreateShader(EShaderFrequency::Compute, TrOut.SpirvBytes, "BuildTransmittanceLUTCS", "Sky_TransmittanceLUTCS"),
+                "Sky_TransmittanceLUTPSO");
+            SkyViewLUTPSO = RHI.CreateComputePipelineState(
+                RHI.CreateShader(EShaderFrequency::Compute, SvOut.SpirvBytes, "BuildSkyViewLUTCS", "Sky_SkyViewLUTCS"),
+                "Sky_SkyViewLUTPSO");
+        }
+    }
     return NearestSampler && SkyCloudPSO && UniformBuffers[0];
 }
 
 void FSkyAndCloudPass::Shutdown()
 {
+    TransmittanceLUTPSO.reset();
+    SkyViewLUTPSO.reset();
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         UniformBuffers[i].reset();
