@@ -1,0 +1,125 @@
+// ============================================================================
+// UE 5.9 Virtual Shadow Maps (VSM) Page Request Marking & Physical Pool Allocator
+// - Projects visible G-Buffer depth pixels into 16K x 16K Virtual Shadow space
+//   (128x128 virtual page table, 128x128 texels/page) and marks active pages.
+// - Allocates physical tiles from the pooled R32_UINT Physical Shadow Page Pool
+//   using subgroup wave compaction and temporal cache retention flags.
+// - Strictly uses SharedGpuTypes.h contracts (0 raw byte offsets).
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FVSMPagePC
+{
+    uint VSMUniformBufIdx;
+    uint DepthTexIdx;
+    uint SamplerIdx;
+    uint VirtualPageTableUavIdx;
+    uint AllocCounterUavIdx;
+    uint PhysicalMetaUavIdx;
+    uint Pad0;
+    uint Pad1;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FVSMPagePC> PC;
+
+[numthreads(8, 8, 1)]
+void MarkNeededVSMPagesCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.VSMUniformBufIdx)];
+    FVSMUniformGPU U = UBuf.Load<FVSMUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(U.ViewportW), float(U.ViewportH));
+    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthTexIdx)].SampleLevel(S, UV, 0).r;
+    if (Depth <= 1e-6)
+    {
+        return;
+    }
+
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, UnpackMat4(U.InvViewProj));
+    float4 LightClip = mul(UnpackMat4(U.LightViewProj0), float4(WorldPos, 1.0));
+    if (LightClip.w <= 1e-5)
+    {
+        return;
+    }
+    float2 ShadowUV = (LightClip.xy / LightClip.w) * 0.5 + 0.5;
+    if (any(ShadowUV < 0.0) || any(ShadowUV > 1.0))
+    {
+        return;
+    }
+
+    uint2 PageCoord = min(uint2(ShadowUV * float(U.VirtualPageDim)), uint2(U.VirtualPageDim - 1u, U.VirtualPageDim - 1u));
+    uint PageFlatIdx = PageCoord.y * U.VirtualPageDim + PageCoord.x;
+
+    // Deduplicate identical page requests across the wave before touching global memory
+    uint FirstPage = WaveReadLaneFirst(PageFlatIdx);
+    bool bSameAsFirst = (PageFlatIdx == FirstPage);
+    RWByteAddressBuffer PageTable = BindlessRWBuffers[NonUniformResourceIndex(PC.VirtualPageTableUavIdx)];
+    if (bSameAsFirst)
+    {
+        if (WaveIsFirstLane())
+        {
+            uint DummyPrev = 0u;
+            PageTable.InterlockedOr(PageFlatIdx * sizeof(FVSMVirtualPageEntryGPU), 1u, DummyPrev);
+        }
+    }
+    else
+    {
+        uint DummyPrev = 0u;
+        PageTable.InterlockedOr(PageFlatIdx * sizeof(FVSMVirtualPageEntryGPU), 1u, DummyPrev);
+    }
+}
+
+[numthreads(64, 1, 1)]
+void AllocatePhysicalVSMPagesCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.VSMUniformBufIdx)];
+    FVSMUniformGPU U = UBuf.Load<FVSMUniformGPU>(0u);
+    uint TotalVirtualPages = U.VirtualPageDim * U.VirtualPageDim;
+    uint PageIdx = DTid.x;
+    if (PageIdx >= TotalVirtualPages)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer PageTable = BindlessRWBuffers[NonUniformResourceIndex(PC.VirtualPageTableUavIdx)];
+    RWByteAddressBuffer CounterBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.AllocCounterUavIdx)];
+
+    FVSMVirtualPageEntryGPU Entry = PageTable.Load<FVSMVirtualPageEntryGPU>(PageIdx * sizeof(FVSMVirtualPageEntryGPU));
+    bool bRequested = (Entry.PackedEntry & 1u) != 0u;
+    bool bAlreadyCached = (Entry.PackedEntry & 2u) != 0u;
+
+    uint OutPacked = 0u;
+    if (bRequested)
+    {
+        if (bAlreadyCached)
+        {
+            // Retain cached physical page across static frames (UE 5.9 VSM static page caching)
+            OutPacked = Entry.PackedEntry | 3u;
+        }
+        else
+        {
+            uint WaveSlot = WavePrefixCountBits(true);
+            uint WaveNeed = WaveActiveCountBits(true);
+            uint WaveBase = 0u;
+            if (WaveIsFirstLane())
+            {
+                CounterBuf.InterlockedAdd(0u, WaveNeed, WaveBase);
+            }
+            uint PhysPage = WaveReadLaneFirst(WaveBase) + WaveSlot;
+            if (PhysPage < U.MaxPhysicalPages)
+            {
+                OutPacked = 3u | (PhysPage << 16u);
+            }
+        }
+    }
+    FVSMVirtualPageEntryGPU NewEntry;
+    NewEntry.PackedEntry = OutPacked;
+    PageTable.Store<FVSMVirtualPageEntryGPU>(PageIdx * sizeof(FVSMVirtualPageEntryGPU), NewEntry);
+}

@@ -80,17 +80,36 @@ float SampleSingleCascadePCF(
     float WorldDepthBias = TexelWorld * (0.65 + 1.25 * SlopeScale);
     float DepthBias = max(WorldDepthBias / DepthRange, 0.00015);
 
+    // UE 5.9 PCSS Blocker-Aware Rotated Vogel Disk PCF (eliminates 3x3 axis-aligned grid banding)
+    float RotPhi = frac(52.9829189 * frac(dot(WorldPos.xy * 0.17 + WorldPos.z * 0.09, float2(0.06711056, 0.00583715)))) * 6.2831853;
+    float BlockerDepthSum = 0.0;
+    float BlockerCount = 0.0;
+    [unroll]
+    for (int b = 0; b < 4; ++b)
+    {
+        float Ang = float(b) * 1.5707963 + RotPhi;
+        float2 SearchUV = clamp(BaseAtlasUV + float2(cos(Ang), sin(Ang)) * TexelSize * 2.25, QuadMinUV, QuadMaxUV);
+        float OccD = ShadowAtlas.SampleLevel(Samp, SearchUV, 0).r;
+        if (CompareDepth + DepthBias < OccD) // Reverse-Z: larger depth in shadow map = closer to light (occluder!)
+        {
+            BlockerDepthSum += (OccD - CompareDepth);
+            BlockerCount += 1.0;
+        }
+    }
+    float PenumbraScale = (BlockerCount > 0.0)
+        ? clamp(1.0 + (BlockerDepthSum / BlockerCount) * (DepthRange / max(TexelWorld, 1.0)) * 0.18, 1.0, 3.25)
+        : 1.0;
+
     float LitSum = 0.0;
     [unroll]
-    for (int Y = -1; Y <= 1; ++Y)
+    for (int s = 0; s < 9; ++s)
     {
-        [unroll]
-        for (int X = -1; X <= 1; ++X)
-        {
-            float2 SampleUV = BaseAtlasUV + float2(float(X), float(Y)) * TexelSize;
-            LitSum += SampleBilinearShadowTap(
-                ShadowAtlas, Samp, SampleUV, QuadMinUV, QuadMaxUV, AtlasRes, CompareDepth, DepthBias);
-        }
+        float GoldenAngle = 2.39996323;
+        float R = sqrt((float(s) + 0.5) / 9.0) * 1.45 * PenumbraScale;
+        float Theta = float(s) * GoldenAngle + RotPhi;
+        float2 SampleUV = BaseAtlasUV + float2(cos(Theta), sin(Theta)) * R * TexelSize;
+        LitSum += SampleBilinearShadowTap(
+            ShadowAtlas, Samp, SampleUV, QuadMinUV, QuadMaxUV, AtlasRes, CompareDepth, DepthBias);
     }
     return LitSum / 9.0;
 }

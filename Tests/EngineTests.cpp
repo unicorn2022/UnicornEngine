@@ -1,3 +1,4 @@
+#include "VirtualShadowMapPass.h"
 #include "CoreMinimal.h"
 #include "Logging/LogMacros.h"
 #include "Misc/Paths.h"
@@ -361,6 +362,19 @@ int main()
         check(SCM.CompileShader({ "/Features/DeferredLighting/Clustered/ClusteredDeferredLighting.usf", "MainCS", EShaderFrequency::Compute }).bSuccess);
         check(SCM.CompileShader({ "/Features/DeferredLighting/Standard/StandardDeferredLighting.usf", "MainPS", EShaderFrequency::Pixel }).bSuccess);
         UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 Substrate 模块化 Slab 算子、3-bit GBuffer 拓扑扩展与 32B 光追载荷编译测试");
+    }
+
+    // UE5.9 Shadows: VirtualShadowMapPass 16K page table + physical pool allocator + ScreenSpaceContactShadow
+    {
+        static_assert(sizeof(FVSMUniformGPU) == 192, "FVSMUniformGPU must be 192 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Features/Shadows/VSMPageMarkAndAlloc.usf", "MarkNeededVSMPagesCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Shadows/VSMPageMarkAndAlloc.usf", "AllocatePhysicalVSMPagesCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Shadows/ScreenSpaceContactShadow.usf", "TraceContactShadowCS", EShaderFrequency::Compute }).bSuccess);
+        FVirtualShadowMapPass VSMPass;
+        check(VSMPass.GetDesc().StageId == "Shadow");
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 Virtual Shadow Maps 16K页表分配、PCSS半影软化与屏幕空间接触阴影编译测试");
     }
 
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering

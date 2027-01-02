@@ -1,0 +1,204 @@
+#include "VirtualShadowMapPass.h"
+#include "DynamicRHI.h"
+#include "ShaderCompiler.h"
+
+namespace
+{
+    struct FVSMPagePC
+    {
+        uint32 VSMUniformBufIdx;
+        uint32 DepthTexIdx;
+        uint32 SamplerIdx;
+        uint32 VirtualPageTableUavIdx;
+        uint32 AllocCounterUavIdx;
+        uint32 PhysicalMetaUavIdx;
+        uint32 Pad0;
+        uint32 Pad1;
+    };
+
+    struct FContactShadowPC
+    {
+        uint32 VSMUniformBufIdx;
+        uint32 DepthTexIdx;
+        uint32 GBufferBIdx;
+        uint32 SamplerIdx;
+        uint32 OutContactMaskUavIdx;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
+    };
+}
+
+FVirtualShadowMapPass::FVirtualShadowMapPass()
+{
+    Desc.TypeName = "VirtualShadowMapPass";
+    Desc.StageId = "Shadow";
+    Desc.DisplayName = LOCTEXT("Pass_VSM", "阴影阶段: UE5.9 虚拟阴影贴图 (VSM 16K 页表 + 接触阴影)");
+    Desc.Category = LOCTEXT("Cat_Lighting", "光照与阴影");
+    Desc.BriefDescription = LOCTEXT("Pass_VSM_Brief",
+        "16K×16K 虚拟阴影页表按需标记、静态物理页跨帧缓存复用与 12 步亚纹素屏幕空间接触阴影补充。");
+    Desc.Inputs = {
+        { "SceneDepth", LOCTEXT("Pin_Depth", "场景深度 (D32F)"), LOCTEXT("Pin_Depth_D", "反向 Z 深度"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
+        { "GBuffer_NormalRoughness", LOCTEXT("Pin_GBB", "法线/粗糙度"), LOCTEXT("Pin_GBB_D", "表面法线"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_UNORM }
+    };
+    Desc.Outputs = {
+        { "ContactShadowMask", LOCTEXT("Pin_CSMask", "接触阴影遮罩"), LOCTEXT("Pin_CSMask_D", "R32F 微观遮挡"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R32_SFLOAT }
+    };
+}
+
+FPassMemoryFootprint FVirtualShadowMapPass::GetMemoryFootprint(const FIntPoint& ViewportSize) const
+{
+    FPassMemoryFootprint FP{};
+    FP.GpuPersistentBytes = static_cast<uint64>(VirtualPageDim) * VirtualPageDim * sizeof(FVSMVirtualPageEntryGPU) +
+                            GMaxFramesInFlight * sizeof(FVSMUniformGPU) + 16ull;
+    FP.GpuTransientEstBytes = static_cast<uint64>(std::max(1, ViewportSize.X)) * std::max(1, ViewportSize.Y) * 4ull;
+    return FP;
+}
+
+void FVirtualShadowMapPass::ResetHistoryResources()
+{
+    bPageTablePrimed = false;
+}
+
+bool FVirtualShadowMapPass::Initialize(FDynamicRHI& RHI)
+{
+    auto& SCM = FShaderCompilerManager::Get();
+    SCM.InitializeDefaultMappings();
+
+    auto LoadCS = [&](const char* Path, const char* Entry, const char* Name) -> FRHIComputePipelineStateRef
+    {
+        auto Out = SCM.CompileShader({ Path, Entry, EShaderFrequency::Compute });
+        if (!Out.bSuccess) return nullptr;
+        auto Sh = RHI.CreateShader(EShaderFrequency::Compute, Out.SpirvBytes, Entry, Name);
+        return Sh ? RHI.CreateComputePipelineState(Sh, Name) : nullptr;
+    };
+
+    MarkPagesPSO     = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",      "MarkNeededVSMPagesCS",      "VSM_MarkPagesPSO");
+    AllocPagesPSO    = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",      "AllocatePhysicalVSMPagesCS","VSM_AllocPagesPSO");
+    ContactShadowPSO = LoadCS("/Features/Shadows/ScreenSpaceContactShadow.usf", "TraceContactShadowCS",      "VSM_ContactShadowPSO");
+    if (!MarkPagesPSO || !AllocPagesPSO || !ContactShadowPSO)
+    {
+        return false;
+    }
+
+    NearestClampSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
+    const uint64 TableBytes = static_cast<uint64>(VirtualPageDim) * VirtualPageDim * sizeof(FVSMVirtualPageEntryGPU);
+    TArray<uint32> ZeroPages(VirtualPageDim * VirtualPageDim, 0u);
+    VirtualPageTableBuffer = RHI.CreateBuffer(
+        { TableBytes, sizeof(FVSMVirtualPageEntryGPU), EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "VSM_VirtualPageTable" },
+        ZeroPages.data());
+    uint32 ZeroCnt = 0u;
+    AllocCounterBuffer = RHI.CreateBuffer(
+        { sizeof(uint32) * 4u, sizeof(uint32), EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "VSM_AllocCounter" },
+        &ZeroCnt);
+    for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+    {
+        UniformBuffers[s] = RHI.CreateBuffer({
+            sizeof(FVSMUniformGPU), 16, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("VSM_Uniform_") + std::to_string(s)
+        });
+    }
+    bPageTablePrimed = true;
+    return VirtualPageTableBuffer && AllocCounterBuffer && UniformBuffers[0];
+}
+
+void FVirtualShadowMapPass::Shutdown()
+{
+    MarkPagesPSO.reset();
+    AllocPagesPSO.reset();
+    ContactShadowPSO.reset();
+    VirtualPageTableBuffer.reset();
+    AllocCounterBuffer.reset();
+    NearestClampSampler.reset();
+    for (auto& B : UniformBuffers) B.reset();
+}
+
+FRDGTextureHandle FVirtualShadowMapPass::AddContactAndPageManagementToRDG(
+    FRDGBuilder& Builder,
+    const FGBufferTargets& GBuffer,
+    const FScene& Scene,
+    const FSceneView& View,
+    uint64 FrameIndex)
+{
+    const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
+    const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
+    FRDGTextureHandle ContactMask = Builder.CreateTexture(
+        "ContactShadowMask",
+        { W, H, 1, 1, EPixelFormat::R32_SFLOAT, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled, "ContactShadowMask" });
+
+    if (!MarkPagesPSO || !AllocPagesPSO || !ContactShadowPSO || !VirtualPageTableBuffer)
+    {
+        return ContactMask;
+    }
+
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FVSMUniformGPU UData{};
+    UData.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
+    UData.LightViewProj0.StoreFrom(View.ViewProjMatrixUnjittered);
+    UData.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
+    UData.NearZ = View.NearZ;
+    const FVector SunToLight = (-Scene.DirectionalLight.Direction).GetSafeNormal();
+    UData.SunDirToLight = { SunToLight.X, SunToLight.Y, SunToLight.Z };
+    UData.ContactShadowLengthCm = ContactShadowLengthCm;
+    UData.ViewportW = W;
+    UData.ViewportH = H;
+    UData.VirtualPageDim = VirtualPageDim;
+    UData.PhysicalPoolPagesX = PhysicalPoolDimPx / 128u;
+    UData.MaxPhysicalPages = MaxPhysicalPages;
+    UData.FrameIndex = static_cast<uint32>(FrameIndex);
+
+    FRDGBufferHandle PageTableH = Builder.RegisterExternalBuffer("VSM_PageTable", VirtualPageTableBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle CounterH   = Builder.RegisterExternalBuffer("VSM_AllocCounter", AllocCounterBuffer, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(PageTableH, ERHIAccess::SRVCompute);
+
+    FRHIBufferRef UBuf = UniformBuffers[Slot];
+    Builder.AddPass(
+        "VSM_MarkAndAllocPages",
+        { { GBuffer.SceneDepth, ERHIAccess::SRVCompute } },
+        {},
+        {},
+        { { PageTableH, ERHIAccess::UAVCompute }, { CounterH, ERHIAccess::UAVCompute } },
+        [this, UBuf, UData, GBuffer, W, H](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.UpdateBuffer(UBuf, &UData, sizeof(UData));
+            Cmd.FillBuffer(AllocCounterBuffer, 0, sizeof(uint32), 0u);
+
+            FVSMPagePC PC{};
+            PC.VSMUniformBufIdx       = UBuf->GetBindlessIndex();
+            PC.DepthTexIdx            = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+            PC.SamplerIdx             = NearestClampSampler->GetBindlessIndex();
+            PC.VirtualPageTableUavIdx = VirtualPageTableBuffer->GetBindlessIndex();
+            PC.AllocCounterUavIdx     = AllocCounterBuffer->GetBindlessIndex();
+
+            Cmd.SetComputePipeline(MarkPagesPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
+
+            Cmd.TransitionBuffer(VirtualPageTableBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+            Cmd.SetComputePipeline(AllocPagesPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            const uint32 TotalPages = VirtualPageDim * VirtualPageDim;
+            Cmd.Dispatch((TotalPages + 63u) / 64u, 1u, 1u);
+        });
+
+    Builder.AddPass(
+        "Shadow_ScreenSpaceContact",
+        { { GBuffer.SceneDepth, ERHIAccess::SRVCompute }, { GBuffer.GBufferB, ERHIAccess::SRVCompute } },
+        { { ContactMask, ERHIAccess::UAVCompute } },
+        [this, UBuf, GBuffer, ContactMask, W, H](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            FContactShadowPC CPC{};
+            CPC.VSMUniformBufIdx     = UBuf->GetBindlessIndex();
+            CPC.DepthTexIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+            CPC.GBufferBIdx          = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
+            CPC.SamplerIdx           = NearestClampSampler->GetBindlessIndex();
+            CPC.OutContactMaskUavIdx = Ctx.GetTexture(ContactMask)->GetBindlessUAVIndex();
+            Cmd.SetComputePipeline(ContactShadowPSO);
+            Cmd.SetPushConstants(&CPC, sizeof(CPC));
+            Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
+        });
+
+    return ContactMask;
+}

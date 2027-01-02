@@ -1,0 +1,110 @@
+// ============================================================================
+// UE 5.9 Screen-Space Contact Shadows (Sub-Texel Depth Raymarch)
+// - Complements VSM / CSM macro shadows with crisp 5-35 cm contact occlusion on
+//   foliage stems, pebbles, character fingers, and architectural trims.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FContactShadowPC
+{
+    uint VSMUniformBufIdx;
+    uint DepthTexIdx;
+    uint GBufferBIdx;
+    uint SamplerIdx;
+    uint OutContactMaskUavIdx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FContactShadowPC> PC;
+
+float ContactIGN(float2 Pixel, uint FrameIdx)
+{
+    float2 P = Pixel + float(FrameIdx & 63u) * float2(5.588238, 3.141592);
+    return frac(52.9829189 * frac(dot(P, float2(0.06711056, 0.00583715))));
+}
+
+[numthreads(8, 8, 1)]
+void TraceContactShadowCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.VSMUniformBufIdx)];
+    FVSMUniformGPU U = UBuf.Load<FVSMUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    RWTexture2D<float4> OutMask = BindlessStorageImages[NonUniformResourceIndex(PC.OutContactMaskUavIdx)];
+    float2 InvVP = 1.0 / float2(float(U.ViewportW), float(U.ViewportH));
+    float2 UV = (float2(DTid.xy) + 0.5) * InvVP;
+
+    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthTexIdx)];
+    float Depth = DepthTex.SampleLevel(S, UV, 0).r;
+    if (Depth <= 1e-6)
+    {
+        OutMask[DTid.xy] = float4(1.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    float3 N = DecodeOctNormal(BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].SampleLevel(S, UV, 0).xy);
+    float NdotL = dot(N, U.SunDirToLight);
+    if (NdotL <= 0.02)
+    {
+        OutMask[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    float4x4 InvVPMat = UnpackMat4(U.InvViewProj);
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVPMat);
+    float ViewDistCm = length(WorldPos - U.CameraPos);
+    float RayLenCm = clamp(U.ContactShadowLengthCm * (ViewDistCm * 0.0025), 4.0, 45.0);
+    float ThicknessCm = RayLenCm * 0.22;
+
+    // Reconstruct ViewProj inverse mapping via 2 endpoints in world space -> screen UV+Depth
+    float3 EndWorld = WorldPos + N * 0.35 + U.SunDirToLight * RayLenCm;
+    // Project EndWorld using finite-difference screen Jacobian from InvViewProj? Even better: LightViewProj is stored,
+    // and we can step in world space and project via view-ray depth comparison!
+    // Wait: let's step in screen-space using local screen-to-world tangent frame at UV!
+    float3 WorldRight = ReconstructWorldPos(UV + float2(InvVP.x, 0.0), Depth, InvVPMat) - WorldPos;
+    float3 WorldDown  = ReconstructWorldPos(UV + float2(0.0, InvVP.y), Depth, InvVPMat) - WorldPos;
+    float3 ViewFwd    = normalize(WorldPos - U.CameraPos);
+
+    float Rx = dot(U.SunDirToLight, WorldRight) / max(dot(WorldRight, WorldRight), 1e-5);
+    float Ry = dot(U.SunDirToLight, WorldDown)  / max(dot(WorldDown, WorldDown), 1e-5);
+    float Rz = dot(U.SunDirToLight, ViewFwd);
+
+    float2 ScreenStepUV = float2(Rx, Ry) * InvVP * (RayLenCm / 12.0);
+    float Jitter = ContactIGN(float2(DTid.xy), U.FrameIndex);
+
+    float Visibility = 1.0;
+    const uint NumSteps = 12u;
+    [unroll]
+    for (uint s = 1u; s <= NumSteps; ++s)
+    {
+        float T = (float(s) - 0.5 + Jitter) / float(NumSteps);
+        float2 SampleUV = UV + ScreenStepUV * (T * float(NumSteps));
+        if (any(SampleUV <= 0.0) || any(SampleUV >= 1.0))
+        {
+            break;
+        }
+        float SampleD = DepthTex.SampleLevel(S, SampleUV, 0).r;
+        if (SampleD <= 1e-6)
+        {
+            continue;
+        }
+        float SampleLinZ = U.NearZ / max(SampleD, 1e-6);
+        float RayLinZ    = (U.NearZ / max(Depth, 1e-6)) + Rz * (RayLenCm * T);
+        float DiffCm     = RayLinZ - SampleLinZ;
+        if (DiffCm > 0.35 && DiffCm < ThicknessCm)
+        {
+            Visibility = min(Visibility, smoothstep(0.0, 1.0, T * 0.35));
+            break;
+        }
+    }
+
+    OutMask[DTid.xy] = float4(Visibility, 0.0, 0.0, 1.0);
+}

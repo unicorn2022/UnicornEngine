@@ -990,7 +990,34 @@ struct FGPUSceneDirtyInstanceGPU
     FGPUSceneInstance  Payload;            // 16..175
 };
 
+// 160-byte UE 5.9 Virtual Shadow Map (VSM) clipmap & page-pool uniform
+struct FVSMUniformGPU
+{
+    FShaderMat4       InvViewProj;          //   0..63
+    FShaderMat4       LightViewProj0;       //  64..127
+    UNICORN_FLOAT3 CameraPos;            // 128..139
+    float          NearZ;                // 140..143
+    UNICORN_FLOAT3 SunDirToLight;        // 144..155
+    float          ContactShadowLengthCm;// 156..159
+    UNICORN_UINT   ViewportW;            // 160..163
+    UNICORN_UINT   ViewportH;            // 164..167
+    UNICORN_UINT   VirtualPageDim;       // 168..171 (e.g. 128 -> 16K virtual shadow map @ 128px pages)
+    UNICORN_UINT   PhysicalPoolPagesX;   // 172..175 (e.g. 32 -> 4096x4096 physical page pool)
+    UNICORN_UINT   MaxPhysicalPages;     // 176..179
+    UNICORN_UINT   FrameIndex;           // 180..183
+    UNICORN_UINT   Pad0;                 // 184..187
+    UNICORN_UINT   Pad1;                 // 188..191
+};
+
+// 4-byte VSM virtual page table entry (bit0=bRequested, bit1=bMapped, bits 16..31=PhysicalPageIdx)
+struct FVSMVirtualPageEntryGPU
+{
+    UNICORN_UINT PackedEntry;
+};
+
 #ifdef __cplusplus
+static_assert(sizeof(FVSMUniformGPU) == 192, "FVSMUniformGPU must be 192 bytes");
+static_assert(sizeof(FVSMVirtualPageEntryGPU) == 4, "FVSMVirtualPageEntryGPU must be 4 bytes");
 static_assert(sizeof(FGPUSceneDirtyInstanceGPU) == 176, "FGPUSceneDirtyInstanceGPU must be 176 bytes");
 static_assert(sizeof(FPackedMaterialClosestHitPayload) == 32, "FPackedMaterialClosestHitPayload must be 32 bytes");
 static_assert(sizeof(FGPUEmissiveSourceTriangle) == 64, "FGPUEmissiveSourceTriangle must be 64 bytes");
