@@ -18,6 +18,8 @@ struct FReSTIRSpatialPC
     uint NearestSamplerIdx;
     uint SearchRadiusPx;
     uint PassSeed;
+    uint HiZIdx;
+    uint bHasHiZ;
 };
 
 [[vk::push_constant]]
@@ -104,6 +106,35 @@ float ComputeJacobianBetween(float3 SamplePos, float3 SampleNormal, float3 SrcPo
     float CosSrc = max(RawSrc, 0.05);
     float CosDst = max(RawDst, 0.05);
     return (CosDst / CosSrc) * (SrcDistSq / DstDistSq);
+}
+
+// Ultra-cheap 3-step coarse Hi-Z occlusion pre-filter BEFORE Pairwise MIS denominator accumulation!
+// Prevents obviously blocked spatial neighbors from diluting canonical center MIS weight DenomC.
+bool CheckCoarseHiZPreVisibility(
+    float3 StartPos, float3 EndPos,
+    float4x4 ViewProj, float NearZ,
+    Texture2D HiZTex, SamplerState NearSamp, uint bHasHiZ)
+{
+    if (bHasHiZ == 0u) return true;
+    [unroll]
+    for (uint s = 1u; s <= 3u; ++s)
+    {
+        float T = float(s) * 0.25;
+        float3 P = lerp(StartPos, EndPos, T);
+        float4 Clip = mul(ViewProj, float4(P, 1.0));
+        if (Clip.w <= 1e-4) continue;
+        float2 UV = (Clip.xy / Clip.w) * 0.5 + 0.5;
+        if (any(UV < 0.0) || any(UV > 1.0)) continue;
+        float CoarseD = HiZTex.SampleLevel(NearSamp, UV, 1.0).r;
+        if (CoarseD <= 1e-6) continue;
+        float RayLin = NearZ / max(Clip.z / Clip.w, 1e-6);
+        float HiZLin = NearZ / max(CoarseD, 1e-6);
+        if (RayLin - HiZLin > 26.0 && RayLin - HiZLin < 145.0)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool CheckScreenVisibility(
@@ -275,8 +306,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float TotalM = float(Center.M);
     float WeightSum = 0.0;
 
+    float4x4 ViewProjMat = UnpackMat4(View.ViewProj);
+    Texture2D HiZTex = BindlessTextures[NonUniformResourceIndex((PC.bHasHiZ != 0u) ? PC.HiZIdx : PC.DepthIdx)];
+    float RayBiasPre = max(0.25, DN.x * 0.0005);
+
     FReservoir OutR = Center;
     OutR.Valid = 0u;
+    float PickedNeighborW = 0.0;
+    float CenterCanonicalW = 0.0;
 
     for (uint i = 0u; i < ValidK; ++i)
     {
@@ -297,7 +334,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         {
             float J_i_to_q = ComputeExactHybridShiftJacobian(CurrPos, NR.VisiblePos, NR.SamplePos, NR.SampleNormal);
             float p_q_xi = ComputeTargetPdf(NR, CurrPos, CurrNorm);
-            if (J_i_to_q > 32.0 || J_i_to_q <= 1e-4)
+            if (J_i_to_q > 32.0 || J_i_to_q <= 1e-4 ||
+                !CheckCoarseHiZPreVisibility(CurrPos + CurrNorm * RayBiasPre, NR.SamplePos, ViewProjMat, View.NearZ, HiZTex, NearSamp, PC.bHasHiZ))
             {
                 p_q_xi = 0.0;
             }
@@ -315,6 +353,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 OutR.SampleNormal = NR.SampleNormal;
                 OutR.SampleRadiance = NR.SampleRadiance;
                 OutR.Valid = 1u;
+                PickedNeighborW = w_i;
             }
         }
 
@@ -324,7 +363,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         {
             float p_i_xc = ComputeTargetPdf(Center, NPos, NNorm);
             float J_q_to_i = ComputeExactHybridShiftJacobian(NPos, CurrPos, Center.SamplePos, Center.SampleNormal);
-            if (J_q_to_i > 32.0 || J_q_to_i <= 1e-4)
+            if (J_q_to_i > 32.0 || J_q_to_i <= 1e-4 ||
+                !CheckCoarseHiZPreVisibility(NPos + NNorm * RayBiasPre, Center.SamplePos, ViewProjMat, View.NearZ, HiZTex, NearSamp, PC.bHasHiZ))
             {
                 p_i_xc = 0.0;
             }
@@ -337,6 +377,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (Center.Valid != 0u && Center.W > 0.0 && CenterPHat > 1e-5)
     {
         float w_c = CenterMisWeight * CenterPHat * Center.W;
+        CenterCanonicalW = w_c;
         WeightSum += w_c;
         if (w_c > 0.0 && Rand01(Rng) * WeightSum <= w_c)
         {
@@ -344,19 +385,32 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             OutR.SampleNormal = Center.SampleNormal;
             OutR.SampleRadiance = Center.SampleRadiance;
             OutR.Valid = 1u;
+            PickedNeighborW = 0.0;
         }
     }
 
-    // Single Deferred Winner Visibility Ray: verify occlusion ONLY if a spatial neighbor won over canonical center!
-    bool bPickedNeighbor = (OutR.Valid != 0u) && any(abs(OutR.SamplePos - Center.SamplePos) > 1e-3);
+    // Single Deferred Winner Visibility Ray + Conditioned Canonical Fallback Energy Compensation!
+    bool bPickedNeighbor = (OutR.Valid != 0u) && (PickedNeighborW > 0.0);
     if (bPickedNeighbor)
     {
         float RayBias = max(0.25, DN.x * 0.0005);
         if (!CheckVisibility(View, CurrPos + CurrNorm * RayBias, OutR.SamplePos, RayBias, DepthTex, NearSamp))
         {
-            OutR.W = 0.0;
-            WeightSum = 0.0;
-            OutR.Valid = 0u;
+            if (Center.Valid != 0u && CenterCanonicalW > 0.0 && CenterPHat > 1e-5)
+            {
+                // Conditioned fallback to already-validated canonical center sample prevents dark corner energy loss!
+                OutR.SamplePos      = Center.SamplePos;
+                OutR.SampleNormal   = Center.SampleNormal;
+                OutR.SampleRadiance = Center.SampleRadiance;
+                OutR.Valid          = 1u;
+                WeightSum           = max(WeightSum - PickedNeighborW, CenterCanonicalW);
+            }
+            else
+            {
+                OutR.W = 0.0;
+                WeightSum = 0.0;
+                OutR.Valid = 0u;
+            }
         }
     }
 

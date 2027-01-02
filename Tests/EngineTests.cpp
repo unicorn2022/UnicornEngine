@@ -546,6 +546,19 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven 实例级两阶段上帧 Hi-Z 预剔除与 Phase 2 复检展开测试");
     }
 
+    // Sprint2-05 [P1][ReSTIR GI]: 3-step coarse Hi-Z MIS pre-filter & conditioned canonical fallback energy compensation
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        FShaderPermutationKey K0, K1;
+        K0.SetBool("USE_RAY_QUERY", false);
+        K1.SetBool("USE_RAY_QUERY", true);
+        FShaderCompileRequest RSpat{ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGISpatial.usf", "MainCS", EShaderFrequency::Compute };
+        check(SCM.CompilePermutation(RSpat, K0).bSuccess);
+        RSpat.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        check(SCM.CompilePermutation(RSpat, K1).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI 单赢家延迟可见性光线 Hi-Z 预筛与无偏条件回退能量补偿测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

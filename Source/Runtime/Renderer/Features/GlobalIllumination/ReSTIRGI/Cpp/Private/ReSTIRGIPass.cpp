@@ -51,6 +51,8 @@ namespace
         uint32 NearestSamplerIdx;
         uint32 SearchRadiusPx;
         uint32 PassSeed;
+        uint32 HiZIdx;
+        uint32 bHasHiZ;
     };
 
     struct FReSTIRResolvePC
@@ -559,11 +561,12 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         { CurrDNH,            ERHIAccess::SRVCompute },
         { GBuffer.SceneDepth, ERHIAccess::SRVCompute }
     };
+    if (bHasHiZ) SpatialReads.push_back({ HiZHandle, ERHIAccess::SRVCompute });
     const uint32 SpatialRadiusPx = std::clamp(20u / Div, 5u, 12u);
     Builder.AddPass("ReSTIRGI_SpatialReuse_0", SpatialReads, {},
         { { CurrResH, ERHIAccess::SRVCompute } },
         { { TempResH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, GBuffer, CurrResBuf, TempResBuf, CurrDNH, SpatialRadiusPx, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, GBuffer, HiZHandle, bHasHiZ, CurrResBuf, TempResBuf, CurrDNH, SpatialRadiusPx, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(SpatialPSO);
@@ -576,6 +579,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.NearestSamplerIdx = NearestClampSampler->GetBindlessIndex();
         PC.SearchRadiusPx    = SpatialRadiusPx;
         PC.PassSeed          = 1u;
+        PC.HiZIdx            = bHasHiZ ? Ctx.GetTexture(HiZHandle)->GetBindlessIndex() : PC.DepthIdx;
+        PC.bHasHiZ           = bHasHiZ ? 1u : 0u;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     }, /*bNeverCull=*/true);
@@ -589,7 +594,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         Builder.AddPass("ReSTIRGI_SpatialReuse_1", SpatialReads, {},
             { { TempResH, ERHIAccess::SRVCompute } },
             { { InitResH, ERHIAccess::UAVCompute } },
-            [this, ActiveViewBuf, GBuffer, TempResBuf, InitResBuf, CurrDNH, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+            [this, ActiveViewBuf, GBuffer, HiZHandle, bHasHiZ, TempResBuf, InitResBuf, CurrDNH, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             Cmd.SetComputePipeline(SpatialPSO);
@@ -602,6 +607,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
             PC.NearestSamplerIdx = NearestClampSampler->GetBindlessIndex();
             PC.SearchRadiusPx    = 6u;
             PC.PassSeed          = 2u;
+            PC.HiZIdx            = bHasHiZ ? Ctx.GetTexture(HiZHandle)->GetBindlessIndex() : PC.DepthIdx;
+            PC.bHasHiZ           = bHasHiZ ? 1u : 0u;
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.Dispatch(GroupsX, GroupsY, 1);
         }, /*bNeverCull=*/true);
