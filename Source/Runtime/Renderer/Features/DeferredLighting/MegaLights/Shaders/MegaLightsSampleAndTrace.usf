@@ -1,0 +1,212 @@
+// ============================================================================
+// UE 5.9 MegaLights Pass 1: Stochastic Direct Light RIS + Hardware RayQuery Shadow
+// - Evaluates hundreds of shadow-casting local & area lights at O(1) rays/pixel
+//   using target-BRDF-weighted Reservoir Importance Sampling (RIS).
+// - Traces exact hardware VK_KHR_ray_query soft spherical-light shadow rays for
+//   the winning RIS light (with CSM/PointAtlas fallback when RT is unavailable).
+// - Strictly uses SharedGpuTypes.h contracts (0 raw byte offsets).
+// ============================================================================
+#include "/Engine/Common/BRDF.ush"
+#include "/Engine/Common/Shadows.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+#if USE_RAY_QUERY
+#include "/Engine/Common/RayQueryAlphaMask.ush"
+#endif
+
+struct FMegaLightsTracePC
+{
+    uint UniformBufIdx;
+    uint GBufferAIdx;
+    uint GBufferBIdx;
+    uint DepthIdx;
+    uint SamplerIdx;
+    uint OutReservoirBufIdx;
+    uint OutStochasticLitUavIdx;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FMegaLightsTracePC> PC;
+
+uint MegaHash(uint X)
+{
+    X ^= X >> 16;
+    X *= 0x7feb352du;
+    X ^= X >> 15;
+    X *= 0x846ca68bu;
+    X ^= X >> 16;
+    return X;
+}
+
+float MegaRand01(inout uint State)
+{
+    State = MegaHash(State);
+    return float(State & 0x00FFFFFFu) / float(0x01000000u);
+}
+
+bool TraceMegaLightVisibility(in FMegaLightsUniformGPU U, float3 Origin, float3 Normal, float3 TargetLightPos)
+{
+#if USE_RAY_QUERY
+    if (U.bUseHardwareRayQuery != 0u)
+    {
+        float3 ToL = TargetLightPos - Origin;
+        float Dist = length(ToL);
+        if (Dist <= 0.5) return true;
+        float3 Dir = ToL / Dist;
+
+        ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTInstInfoBufIdx)];
+        ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTIndexBufIdx)];
+        ByteAddressBuffer VtxBuf    = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneVertexBufIdx)];
+        ByteAddressBuffer TriMatBuf = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTTriMatBufIdx)];
+        ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(U.GPUSceneMaterialBufIdx)];
+        SamplerState RepSamp        = BindlessSamplers[NonUniformResourceIndex(U.LinearRepeatSamplerIdx)];
+
+        RayDesc Desc;
+        Desc.Origin    = Origin + Normal * 0.45;
+        Desc.Direction = Dir;
+        Desc.TMin      = 0.25;
+        Desc.TMax      = max(Dist - 0.65, 0.3);
+
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
+        Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
+        while (Q.Proceed())
+        {
+            if (Q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                    Q.CandidateInstanceID(), Q.CandidatePrimitiveIndex(), Q.CandidateTriangleBarycentrics(),
+                    InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                    U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp))
+                {
+                    Q.CommitNonOpaqueTriangleHit();
+                }
+            }
+        }
+        return Q.CommittedStatus() == COMMITTED_NOTHING;
+    }
+#endif
+    return true;
+}
+
+[numthreads(8, 8, 1)]
+void SampleAndTraceMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FMegaLightsUniformGPU U = UBuf.Load<FMegaLightsUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    uint PixelFlat = DTid.y * U.ViewportW + DTid.x;
+    RWByteAddressBuffer OutResBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.OutReservoirBufIdx)];
+    RWTexture2D<float4> OutLit    = BindlessStorageImages[NonUniformResourceIndex(PC.OutStochasticLitUavIdx)];
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(U.ViewportW), float(U.ViewportH));
+    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(S, UV, 0).r;
+    if (Depth <= 1e-6)
+    {
+        FMegaLightsReservoirGPU EmptyR = { 0xFFFFFFFFu, 0.0, 0.0, 0u };
+        OutResBuf.Store<FMegaLightsReservoirGPU>(PixelFlat * sizeof(FMegaLightsReservoirGPU), EmptyR);
+        OutLit[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float4 GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferAIdx)].SampleLevel(S, UV, 0);
+    float4 GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].SampleLevel(S, UV, 0);
+    float3 BaseColor = GBA.rgb;
+    float  Metallic  = GBA.a;
+    float3 N         = DecodeOctNormal(GBB.xy);
+    float  Roughness = max(GBB.z, 0.05);
+    uint ShadingID = 0u;
+    float ClearCoat = 0.0, ClearCoatRough = 0.08;
+    UnpackGBufferShadingModelAndCoat(GBB.a, ShadingID, ClearCoat, ClearCoatRough);
+
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, UnpackMat4(U.InvViewProj));
+    float3 V = normalize(U.CameraPos - WorldPos);
+    if (dot(N, V) < 0.0) N = -N;
+
+    uint Rng = MegaHash(PixelFlat ^ (U.FrameIndex * 747796405u + 2891336453u));
+    uint SelectedIdx = 0xFFFFFFFFu;
+    float WSum = 0.0;
+    float SelectedTargetPdf = 0.0;
+    float3 SelectedLitUnshadowed = float3(0.0, 0.0, 0.0);
+    float3 SelectedSamplePos = WorldPos;
+    int SelectedShadowSlot = -1;
+    uint MCount = 0u;
+
+    if (U.LocalLightCount > 0u && U.LocalLightBufIdx != 0xFFFFFFFFu)
+    {
+        ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(U.LocalLightBufIdx)];
+        uint CandidateCount = min(U.LocalLightCount, 16u);
+        float InvSelectionProb = float(U.LocalLightCount) / float(CandidateCount);
+        uint StrideOffset = MegaHash(Rng) % U.LocalLightCount;
+
+        for (uint c = 0u; c < CandidateCount; ++c)
+        {
+            uint LightIdx = (StrideOffset + uint((float(c) + MegaRand01(Rng)) * InvSelectionProb)) % U.LocalLightCount;
+            FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(LightIdx * sizeof(FClusterLightGPU));
+            MCount++;
+
+            // Jitter point on spherical area light disk of radius SourceRadiusCm for soft ray-traced penumbra
+            float2 Xi = float2(MegaRand01(Rng), MegaRand01(Rng));
+            float3 CenterToLight = CL.PosRad.xyz - WorldPos;
+            float CenterDist = length(CenterToLight);
+            if (CenterDist >= CL.PosRad.w || CenterDist <= 1e-3) continue;
+
+            float3 LCenter = CenterToLight / CenterDist;
+            float3 UpRef = (abs(LCenter.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+            float3 T1 = normalize(cross(UpRef, LCenter));
+            float3 T2 = cross(LCenter, T1);
+            float DiskR = sqrt(Xi.x) * U.SourceRadiusCm;
+            float DiskPhi = Xi.y * 6.2831853;
+            float3 JitteredLightPos = CL.PosRad.xyz + (T1 * cos(DiskPhi) + T2 * sin(DiskPhi)) * DiskR;
+
+            float3 ToL = JitteredLightPos - WorldPos;
+            float Dist = length(ToL);
+            float3 L = ToL / max(Dist, 1e-4);
+            float Atten = EvaluateLocalLightFalloff(Dist, CL.PosRad.w, U.SourceRadiusCm);
+            float3 Eval = EvaluateShadingModelDirect(
+                ShadingID, N, V, L, BaseColor, Metallic, Roughness,
+                CL.ColInt.rgb * CL.ColInt.w * Atten, ClearCoat, ClearCoatRough);
+            float TargetPdf = dot(Eval, float3(0.2126, 0.7152, 0.0722));
+            if (TargetPdf <= 1e-6) continue;
+
+            float RisW = TargetPdf * InvSelectionProb;
+            WSum += RisW;
+            if (MegaRand01(Rng) * WSum < RisW)
+            {
+                SelectedIdx = LightIdx;
+                SelectedTargetPdf = TargetPdf;
+                SelectedLitUnshadowed = Eval;
+                SelectedSamplePos = JitteredLightPos;
+                SelectedShadowSlot = CL.ShadowSlot;
+            }
+        }
+    }
+
+    float3 FinalLocalDirect = float3(0.0, 0.0, 0.0);
+    float OutW = 0.0;
+    uint bVis = 0u;
+    if (SelectedIdx != 0xFFFFFFFFu && SelectedTargetPdf > 1e-6)
+    {
+        OutW = WSum / SelectedTargetPdf;
+        bool bUnoccluded = TraceMegaLightVisibility(U, WorldPos, N, SelectedSamplePos);
+        float VisFactor = bUnoccluded ? 1.0 : 0.0;
+        if (U.bUseHardwareRayQuery == 0u && SelectedShadowSlot >= 0)
+        {
+            VisFactor = SamplePointLightShadow(U.ShadowDataBufIdx, SelectedShadowSlot, WorldPos, SelectedSamplePos, N);
+        }
+        bVis = (VisFactor > 0.5) ? 1u : 0u;
+        FinalLocalDirect = SelectedLitUnshadowed * OutW * VisFactor;
+    }
+
+    FMegaLightsReservoirGPU OutR;
+    OutR.SelectedLightIdx = SelectedIdx;
+    OutR.WeightSum        = WSum;
+    OutR.ContributionW    = OutW;
+    OutR.PackedMAndVis    = (min(MCount, 0xFFFFu)) | (bVis << 16u);
+    OutResBuf.Store<FMegaLightsReservoirGPU>(PixelFlat * sizeof(FMegaLightsReservoirGPU), OutR);
+    OutLit[DTid.xy] = float4(FinalLocalDirect, 1.0);
+}

@@ -1,10 +1,15 @@
 // ============================================================================
-// Clustered Deferred Lighting - Parallel Sphere-AABB Light Culling
+// UE 5.9 Clustered Deferred Lighting - Cooperative groupshared Light Culling
+// - 64 threads cooperatively load & View-transform 64 lights per batch into LDS
+//   (64x fewer global light buffer loads & matrix multiplications!).
+// - Wave-aggregated global light index list reservation.
+// - Strictly uses SharedGpuTypes.h contracts (0 raw byte offsets).
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 
 static const uint MAX_LIGHTS_PER_CLUSTER = 64u;
+static const uint LIGHT_BATCH_SIZE = 64u;
 
 struct FClusterCullPC
 {
@@ -21,6 +26,8 @@ struct FClusterCullPC
 [[vk::push_constant]]
 ConstantBuffer<FClusterCullPC> PC;
 
+groupshared float4 gsViewLightSphere[LIGHT_BATCH_SIZE];
+
 bool SphereIntersectsAABB(float3 Center, float Radius, float3 AABBMin, float3 AABBMax)
 {
     float3 Closest = clamp(Center, AABBMin, AABBMax);
@@ -29,47 +36,77 @@ bool SphereIntersectsAABB(float3 Center, float Radius, float3 AABBMin, float3 AA
 }
 
 [numthreads(64, 1, 1)]
-void MainCS(uint3 DTid : SV_DispatchThreadID)
+void MainCS(uint3 GTid : SV_GroupThreadID, uint3 DTid : SV_DispatchThreadID)
 {
+    uint LocalLane  = GTid.x;
     uint ClusterIdx = DTid.x;
-    if (ClusterIdx >= PC.TotalClusters)
-    {
-        return;
-    }
+    bool bValidCluster = (ClusterIdx < PC.TotalClusters);
 
     ByteAddressBuffer ViewBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ClusterViewBufIdx)];
     ByteAddressBuffer AABBBuf  = BindlessBuffers[NonUniformResourceIndex(PC.ClusterAABBBufIdx)];
     ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(PC.PointLightBufIdx)];
-    RWByteAddressBuffer GridBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.LightGridBufIdx)];
-    RWByteAddressBuffer IdxBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.LightIndexListBufIdx)];
-    RWByteAddressBuffer CntBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.LightCounterBufIdx)];
+    RWByteAddressBuffer GridBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.LightGridBufIdx)];
+    RWByteAddressBuffer IdxBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.LightIndexListBufIdx)];
+    RWByteAddressBuffer CntBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.LightCounterBufIdx)];
 
     FClusterViewUniformGPU ViewU = ViewBuf.Load<FClusterViewUniformGPU>(0u);
     float4x4 ViewMat = UnpackMat4(ViewU.View);
     uint LightCount  = ViewU.LightCount;
 
-    FClusterAABBGPU AABB = AABBBuf.Load<FClusterAABBGPU>(ClusterIdx * sizeof(FClusterAABBGPU));
-    float3 AABBMin = AABB.MinAndPad.xyz;
-    float3 AABBMax = AABB.MaxAndPad.xyz;
+    float3 AABBMin = float3(0.0, 0.0, 0.0);
+    float3 AABBMax = float3(0.0, 0.0, 0.0);
+    if (bValidCluster)
+    {
+        FClusterAABBGPU AABB = AABBBuf.Load<FClusterAABBGPU>(ClusterIdx * sizeof(FClusterAABBGPU));
+        AABBMin = AABB.MinAndPad.xyz;
+        AABBMax = AABB.MaxAndPad.xyz;
+    }
 
     uint LocalIndices[MAX_LIGHTS_PER_CLUSTER];
     uint LocalCount = 0u;
 
-    for (uint i = 0u; i < LightCount && LocalCount < MAX_LIGHTS_PER_CLUSTER; ++i)
+    for (uint BatchBase = 0u; BatchBase < LightCount; BatchBase += LIGHT_BATCH_SIZE)
     {
-        FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(i * sizeof(FClusterLightGPU));
-        float4 PosRad = CL.PosRad;
-        float3 ViewPos = mul(ViewMat, float4(PosRad.xyz, 1.0)).xyz;
-        if (SphereIntersectsAABB(ViewPos, PosRad.w, AABBMin, AABBMax))
+        uint LoadIdx = BatchBase + LocalLane;
+        if (LoadIdx < LightCount)
         {
-            LocalIndices[LocalCount++] = i;
+            FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(LoadIdx * sizeof(FClusterLightGPU));
+            float3 ViewPos = mul(ViewMat, float4(CL.PosRad.xyz, 1.0)).xyz;
+            gsViewLightSphere[LocalLane] = float4(ViewPos, CL.PosRad.w);
         }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (bValidCluster && LocalCount < MAX_LIGHTS_PER_CLUSTER)
+        {
+            uint BatchCount = min(LIGHT_BATCH_SIZE, LightCount - BatchBase);
+            for (uint j = 0u; j < BatchCount && LocalCount < MAX_LIGHTS_PER_CLUSTER; ++j)
+            {
+                float4 Sph = gsViewLightSphere[j];
+                if (SphereIntersectsAABB(Sph.xyz, Sph.w, AABBMin, AABBMax))
+                {
+                    LocalIndices[LocalCount++] = BatchBase + j;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
 
-    uint BaseOffset = 0u;
+    if (!bValidCluster)
+    {
+        return;
+    }
+
+    uint WaveOffset = WavePrefixSum(LocalCount);
+    uint WaveTotal  = WaveActiveSum(LocalCount);
+    uint WaveBase   = 0u;
+    if (WaveIsFirstLane() && WaveTotal > 0u)
+    {
+        CntBuf.InterlockedAdd(0u, WaveTotal, WaveBase);
+    }
+    uint BaseOffset = WaveReadLaneFirst(WaveBase) + WaveOffset;
+
     if (LocalCount > 0u)
     {
-        CntBuf.InterlockedAdd(0u, LocalCount, BaseOffset);
         uint WriteCount = min(LocalCount, (BaseOffset < PC.MaxTotalIndices) ? (PC.MaxTotalIndices - BaseOffset) : 0u);
         for (uint k = 0u; k < WriteCount; ++k)
         {

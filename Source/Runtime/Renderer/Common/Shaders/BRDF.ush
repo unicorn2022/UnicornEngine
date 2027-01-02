@@ -7,6 +7,17 @@
 #include "/Engine/Common/Common.ush"
 #include "/Engine/Common/Substrate.ush"
 
+// UE5 Karis physical inverse-square falloff with smooth window & physical source radius (cm -> m)
+float EvaluateLocalLightFalloff(float DistCm, float RadiusCm, float SourceRadiusCm = 5.0)
+{
+    float NormD = DistCm / max(RadiusCm, 1.0);
+    float NormD2 = NormD * NormD;
+    float Window = saturate(1.0 - NormD2 * NormD2);
+    float DistM = DistCm * 0.01;
+    float SrcM  = max(SourceRadiusCm * 0.01, 0.01);
+    return (Window * Window) / max(DistM * DistM + SrcM * SrcM, 1e-4);
+}
+
 float DistributionGGX(float NdotH, float Roughness)
 {
     float A = Roughness * Roughness;

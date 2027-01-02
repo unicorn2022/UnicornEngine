@@ -136,9 +136,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             continue;
         }
         float3 L = ToLight / max(Dist, 1e-4);
-        float NormD = Dist / max(PosRad.w, 1.0);
-        float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
-        Atten = (Atten * Atten) / max((Dist * 0.01) * (Dist * 0.01) + 0.25, 0.1);
+        float Atten = EvaluateLocalLightFalloff(Dist, PosRad.w, 5.0);
         float PShadow = SamplePointLightShadow(ShadowDataIdx, ShadowSlot, WorldPos, PosRad.xyz, N);
         Color += EvaluateShadingModelDirect(ShadingID, N, V, L, BaseColor, Metallic, Roughness, ColInt.rgb * ColInt.w * Atten, ClearCoat, ClearCoatRoughness) * PShadow;
     }

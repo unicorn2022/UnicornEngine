@@ -1,0 +1,133 @@
+// ============================================================================
+// UE 5.9 MegaLights Pass 2: Spatio-Temporal Variance-Clamped Denoise & Direct Resolve
+// - Reprojects stochastic MegaLights direct radiance via GBuffer MotionVector,
+//   applies 3x3 YCoCg/luma moment variance clamping, and composites with key
+//   directional light + Substrate IBL + Emissive into SceneColorHDR.
+// ============================================================================
+#include "/Engine/Common/BRDF.ush"
+#include "/Engine/Common/Shadows.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FMegaLightsResolvePC
+{
+    uint UniformBufIdx;
+    uint GBufferAIdx;
+    uint GBufferBIdx;
+    uint GBufferCIdx;
+    uint DepthIdx;
+    uint MotionVecIdx;
+    uint RawStochasticTexIdx;
+    uint PrevHistoryTexIdx;
+    uint SamplerIdx;
+    uint OutHistoryUavIdx;
+    uint OutSceneHDRUavIdx;
+    uint bHasHistory;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FMegaLightsResolvePC> PC;
+
+[numthreads(8, 8, 1)]
+void DenoiseAndResolveMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FMegaLightsUniformGPU U = UBuf.Load<FMegaLightsUniformGPU>(0u);
+    if (DTid.x >= U.ViewportW || DTid.y >= U.ViewportH)
+    {
+        return;
+    }
+
+    float2 InvVP = 1.0 / float2(float(U.ViewportW), float(U.ViewportH));
+    float2 UV = (float2(DTid.xy) + 0.5) * InvVP;
+    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+
+    RWTexture2D<float4> OutHist = BindlessStorageImages[NonUniformResourceIndex(PC.OutHistoryUavIdx)];
+    RWTexture2D<float4> OutHDR  = BindlessStorageImages[NonUniformResourceIndex(PC.OutSceneHDRUavIdx)];
+
+    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(S, UV, 0).r;
+    if (Depth <= 1e-6)
+    {
+        float4x4 SkyInvVP = UnpackMat4(U.InvViewProj);
+        float3 WorldNear = ReconstructWorldPos(UV, 1.0, SkyInvVP);
+        float3 WorldMid  = ReconstructWorldPos(UV, 0.5, SkyInvVP);
+        float3 RayDir    = normalize(WorldMid - WorldNear);
+        float3 Sky = EvalPhysicalSky(RayDir, normalize(U.DirLightDir), U.DirLightColor, U.DirLightIntensity, false);
+        OutHist[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        OutHDR[DTid.xy]  = float4(Sky, 1.0);
+        return;
+    }
+
+    Texture2D RawTex = BindlessTextures[NonUniformResourceIndex(PC.RawStochasticTexIdx)];
+    float4 GBA = BindlessTextures[NonUniformResourceIndex(PC.GBufferAIdx)].SampleLevel(S, UV, 0);
+    float4 GBB = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].SampleLevel(S, UV, 0);
+    float4 GBC = BindlessTextures[NonUniformResourceIndex(PC.GBufferCIdx)].SampleLevel(S, UV, 0);
+    float3 CenterN = DecodeOctNormal(GBB.xy);
+
+    // 3x3 normal-aware bilateral spatial gather + 1st/2nd moment estimation for temporal variance box
+    float3 SpatialSum = float3(0.0, 0.0, 0.0);
+    float  WeightSum  = 0.0;
+    float3 M1 = float3(0.0, 0.0, 0.0);
+    float3 M2 = float3(0.0, 0.0, 0.0);
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            float2 NUV = clamp(UV + float2(float(dx), float(dy)) * InvVP, InvVP * 0.5, 1.0 - InvVP * 0.5);
+            float3 SampleC = RawTex.SampleLevel(S, NUV, 0).rgb;
+            float3 SampleN = DecodeOctNormal(BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)].SampleLevel(S, NUV, 0).xy);
+            float W = pow(saturate(dot(CenterN, SampleN)), 8.0) * ((dx == 0 && dy == 0) ? 2.0 : 1.0);
+            SpatialSum += SampleC * W;
+            WeightSum  += W;
+            M1 += SampleC;
+            M2 += SampleC * SampleC;
+        }
+    }
+    float3 FilteredLocal = (WeightSum > 1e-4) ? (SpatialSum / WeightSum) : RawTex.SampleLevel(S, UV, 0).rgb;
+    float3 Mean = M1 * (1.0 / 9.0);
+    float3 StdDev = sqrt(max(M2 * (1.0 / 9.0) - Mean * Mean, float3(0.0, 0.0, 0.0)));
+    float3 BoxMin = max(Mean - StdDev * 1.65, float3(0.0, 0.0, 0.0));
+    float3 BoxMax = Mean + StdDev * 1.65;
+
+    float HistFrames = 1.0;
+    if (PC.bHasHistory != 0u && PC.MotionVecIdx != 0xFFFFFFFFu)
+    {
+        float2 MV = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)].SampleLevel(S, UV, 0).xy;
+        float2 PrevUV = UV - MV;
+        if (all(PrevUV > 0.0) && all(PrevUV < 1.0))
+        {
+            float4 PrevH = BindlessTextures[NonUniformResourceIndex(PC.PrevHistoryTexIdx)].SampleLevel(S, PrevUV, 0);
+            float3 ClampedPrev = clamp(PrevH.rgb, BoxMin, BoxMax);
+            HistFrames = min(PrevH.a + 1.0, max(U.TemporalMaxFrames, 4.0));
+            FilteredLocal = lerp(ClampedPrev, FilteredLocal, 1.0 / HistFrames);
+        }
+    }
+    OutHist[DTid.xy] = float4(FilteredLocal, HistFrames);
+
+    // Combine denoised stochastic local lights with directional key light + Substrate IBL + Emissive
+    float3 BaseColor = GBA.rgb;
+    float  Metallic  = GBA.a;
+    float  Roughness = max(GBB.z, 0.05);
+    uint ShadingID = 0u;
+    float ClearCoat = 0.0, ClearCoatRough = 0.08;
+    UnpackGBufferShadingModelAndCoat(GBB.a, ShadingID, ClearCoat, ClearCoatRough);
+    if (ShadingID >= 8u) ShadingID = 0u;
+
+    float3 WorldPos = ReconstructWorldPos(UV, Depth, UnpackMat4(U.InvViewProj));
+    float3 V = normalize(U.CameraPos - WorldPos);
+    float3 N = (dot(CenterN, V) < 0.0) ? -CenterN : CenterN;
+    float ViewDepthCm = U.NearZ / max(Depth, 1e-6);
+
+    float Shadow = SampleCSMShadow(U.ShadowDataBufIdx, WorldPos, N, ViewDepthCm);
+    float3 KeyDirect = EvaluateShadingModelDirect(
+        ShadingID, N, V, normalize(U.DirLightDir),
+        BaseColor, Metallic, Roughness, U.DirLightColor * U.DirLightIntensity, ClearCoat, ClearCoatRough) * Shadow;
+
+    float SkyIBLScale = (U.DirLightIntensity > 1e-4) ? saturate(U.DirLightIntensity / 2.0) : 0.0;
+    float3 Ambient = (U.bSuppressDiffuseIBL == 0u)
+        ? (EvaluateShadingModelIBL(ShadingID, N, V, BaseColor, Metallic, Roughness, GBC.a, false) * SkyIBLScale)
+        : ((ShadingID == 3u) ? BaseColor : float3(0.0, 0.0, 0.0));
+
+    OutHDR[DTid.xy] = float4(KeyDirect + FilteredLocal + Ambient + GBC.rgb, 1.0);
+}

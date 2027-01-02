@@ -1,3 +1,4 @@
+#include "MegaLightsPass.h"
 #include "VirtualShadowMapPass.h"
 #include "CoreMinimal.h"
 #include "Logging/LogMacros.h"
@@ -375,6 +376,24 @@ int main()
         FVirtualShadowMapPass VSMPass;
         check(VSMPass.GetDesc().StageId == "Shadow");
         UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 Virtual Shadow Maps 16K页表分配、PCSS半影软化与屏幕空间接触阴影编译测试");
+    }
+
+    // UE5.9 MegaLights: Physical inverse-square falloff, cooperative ClusterLightCull & MegaLights shaders
+    {
+        static_assert(sizeof(FMegaLightsUniformGPU) == 336, "FMegaLightsUniformGPU must be 336 bytes");
+        static_assert(sizeof(FMegaLightsReservoirGPU) == 16, "FMegaLightsReservoirGPU must be 16 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Features/DeferredLighting/Clustered/ClusterLightCull.usf", "MainCS", EShaderFrequency::Compute }).bSuccess);
+        FShaderCompileRequest MLReq{ "/Features/DeferredLighting/MegaLights/MegaLightsSampleAndTrace.usf", "SampleAndTraceMegaLightsCS", EShaderFrequency::Compute };
+        MLReq.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        FShaderPermutationKey MLKey;
+        MLKey.SetBool("USE_RAY_QUERY", true);
+        check(SCM.CompilePermutation(MLReq, MLKey).bSuccess);
+        check(SCM.CompileShader({ "/Features/DeferredLighting/MegaLights/MegaLightsDenoiseAndResolve.usf", "DenoiseAndResolveMegaLightsCS", EShaderFrequency::Compute }).bSuccess);
+        FMegaLightsPass MLPass;
+        check(MLPass.GetDesc().StageId == "DeferredLighting");
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 MegaLights 随机直接光 RIS、光追软阴影降噪与协作式 LightCulling 编译测试");
     }
 
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering

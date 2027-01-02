@@ -217,7 +217,52 @@ struct FLightingCompositeUniformGPU
     UNICORN_UINT SkinnedRTInstCount;       // 280..283
     UNICORN_UINT Pad0;                     // 284..287
 };
+// 336-byte UE 5.9 MegaLights stochastic direct lighting & ray-traced shadow uniform
+struct FMegaLightsUniformGPU
+{
+    FShaderMat4       InvViewProj;              //   0..63
+    FShaderMat4       PrevViewProj;             //  64..127
+    UNICORN_FLOAT3 CameraPos;                // 128..139
+    float          NearZ;                    // 140..143
+    UNICORN_FLOAT3 DirLightDir;              // 144..155
+    float          DirLightIntensity;        // 156..159
+    UNICORN_FLOAT3 DirLightColor;            // 160..171
+    float          FarZ;                     // 172..175
+    UNICORN_UINT   ViewportW;                // 176..179
+    UNICORN_UINT   ViewportH;                // 180..183
+    UNICORN_UINT   FrameIndex;               // 184..187
+    UNICORN_UINT   LocalLightCount;          // 188..191
+    UNICORN_UINT   LocalLightBufIdx;         // 192..195
+    UNICORN_UINT   ShadowDataBufIdx;         // 196..199
+    UNICORN_UINT   bUseHardwareRayQuery;     // 200..203
+    UNICORN_UINT   TLASSlot;                 // 204..207
+    UNICORN_UINT   GPUSceneRTInstInfoBufIdx; // 208..211
+    UNICORN_UINT   GPUSceneRTIndexBufIdx;    // 212..215
+    UNICORN_UINT   GPUSceneVertexBufIdx;     // 216..219
+    UNICORN_UINT   GPUSceneRTTriMatBufIdx;   // 220..223
+    UNICORN_UINT   GPUSceneMaterialBufIdx;   // 224..227
+    UNICORN_UINT   SkinnedRTInstBufIdx;      // 228..231
+    UNICORN_UINT   SkinnedRTInstCount;       // 232..235
+    UNICORN_UINT   LinearRepeatSamplerIdx;   // 236..239
+    UNICORN_UINT   SamplesPerPixel;          // 240..243
+    float          SourceRadiusCm;           // 244..247
+    float          TemporalMaxFrames;        // 248..251
+    UNICORN_UINT   bSuppressDiffuseIBL;      // 252..255
+    UNICORN_FLOAT4 Reserved[5];              // 256..335
+};
+
+// 16-byte compact MegaLights per-pixel RIS direct-light reservoir
+struct FMegaLightsReservoirGPU
+{
+    UNICORN_UINT SelectedLightIdx; // 0..3  (0xFFFFFFFF = invalid, 0x7FFFFFFF = sun)
+    float        WeightSum;        // 4..7
+    float        ContributionW;    // 8..11
+    UNICORN_UINT PackedMAndVis;    // 12..15 (low16 = M, bit16 = unoccluded)
+};
+
 #ifdef __cplusplus
+static_assert(sizeof(FMegaLightsUniformGPU) == 336, "FMegaLightsUniformGPU must be 336 bytes");
+static_assert(sizeof(FMegaLightsReservoirGPU) == 16, "FMegaLightsReservoirGPU must be 16 bytes");
 static_assert(sizeof(FLightingCompositeUniformGPU) == 288, "FLightingCompositeUniformGPU must be 288 bytes");
 #endif
 
