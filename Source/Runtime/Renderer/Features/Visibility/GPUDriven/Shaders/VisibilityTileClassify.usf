@@ -88,6 +88,18 @@ uint ResolveWinningVisIDCS(
     ByteAddressBuffer VBuf,
     ByteAddressBuffer IBuf)
 {
+    // Unified 64-bit VisBuffer64 fast path: O(1) depth32f + VisID lookup with zero triangle re-projection
+    if (PC.VisBufferSrvIdx == 0xFFFFFFFFu)
+    {
+        if (PC.VisBuffer64Idx == 0xFFFFFFFFu)
+        {
+            return 0u;
+        }
+        uint FlatIdx = Px.y * PC.ViewportWidth + Px.x;
+        uint2 Entry2 = BindlessBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].Load<FUInt64ElemGPU>(FlatIdx * sizeof(FUInt64ElemGPU)).Value;
+        return ((Entry2.x | Entry2.y) != 0u) ? Entry2.x : 0u;
+    }
+
     uint HWPacked = BindlessUintTextures[NonUniformResourceIndex(PC.VisBufferSrvIdx)].Load(int3(int2(Px), 0));
     uint Packed = HWPacked;
     if (PC.VisBuffer64Idx != 0xFFFFFFFFu)

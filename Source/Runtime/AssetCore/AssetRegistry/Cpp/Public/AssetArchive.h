@@ -8,7 +8,7 @@ class FAssetArchive
 public:
     static constexpr uint32 Magic = 0x54534155;     // 'UAST'
     static constexpr uint32 PageTailMagic = 0x50345A4Cu; // 'LZ4P'
-    static constexpr uint32 Version = 14;
+    static constexpr uint32 Version = 15;
     static constexpr uint32 VirtualPageSizeBytes = 128u * 1024u;
 
     static uint64 ComputeSourceModelHash(const FString& SourceModelPath, FSceneImportProgress* Progress = nullptr);

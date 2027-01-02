@@ -4,6 +4,7 @@
 // - 2-bucket Opaque vs Alpha-Masked/Dithered Task filtering to preserve hardware Early-Z
 // - True Mesh-Shader per-triangle backface / frustum / micro-triangle culling
 // ============================================================================
+#define UNICORN_ENABLE_BINDLESS_U64_ATOMICS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 
@@ -22,6 +23,10 @@ struct FMeshVisPC
     uint VisibleCountIdx;
     uint OverrideBufferIdx;
     uint PackViewportWH;
+    uint VisBuffer64Idx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
 };
 
 [[vk::push_constant]]
@@ -303,14 +308,75 @@ struct FMeshOpaquePrimOutput
     [[vk::location(0)]] nointerpolation uint MeshletInstID : MESHLETINSTID;
 };
 
-// Pure-opaque fragment entry point: zero discard/OpKill -> preserves 100% hardware Early-Z
-uint MainOpaquePS(FMeshOpaquePrimOutput Input) : SV_TARGET0
+struct FMeshOpaquePSInput
+{
+    float4 Position : SV_POSITION;
+    [[vk::location(0)]] nointerpolation uint MeshletInstID : MESHLETINSTID;
+};
+
+void WriteUnifiedVisBuffer64(uint2 Px, float Depth32f, uint VisID)
+{
+    uint VPW = PC.PackViewportWH & 0xFFFFu;
+    uint VPH = PC.PackViewportWH >> 16u;
+    if (Px.x < VPW && Px.y < VPH && PC.VisBuffer64Idx != 0xFFFFFFFFu)
+    {
+        uint64_t Packed64 = (uint64_t(asuint(saturate(Depth32f))) << 32) | uint64_t(VisID);
+        uint FlatIdx = Px.y * VPW + Px.x;
+        InterlockedMax(BindlessRWUInt64Buffers[NonUniformResourceIndex(PC.VisBuffer64Idx)][FlatIdx], Packed64);
+    }
+}
+
+// Unified 64-bit atomicMax pure-opaque fragment entry point: zero discard -> preserves 100% hardware Early-Z
+[earlydepthstencil]
+void MainOpaquePS(FMeshOpaquePSInput Input, uint PrimID : SV_PrimitiveID)
+{
+    uint VisID = ((Input.MeshletInstID + 1u) << 7u) | (PrimID & 0x7Fu);
+    WriteUnifiedVisBuffer64(uint2(Input.Position.xy), Input.Position.z, VisID);
+}
+
+// Unified 64-bit atomicMax alpha-masked / dither-dissolved fragment entry point
+void MainPS(FMeshVSOutput Input, uint PrimID : SV_PrimitiveID)
+{
+    if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
+    {
+        ByteAddressBuffer OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
+        FInstanceMaterialOverrideGPU Ov = OvBuf.Load<FInstanceMaterialOverrideGPU>(Input.InstanceID * sizeof(FInstanceMaterialOverrideGPU));
+        float EffectiveOpacity = saturate(Ov.EffectParams[1] * (1.0 - Ov.EffectParams[0]));
+        if (EffectiveOpacity < 0.995 && EffectiveOpacity <= Bayer4x4(uint2(Input.Position.xy)))
+        {
+            discard;
+        }
+    }
+
+    ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+    FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(Input.MaterialIndex * sizeof(FGPUMaterialData));
+    uint Flags = Mat.Flags;
+    if ((Flags & 1u) != 0u)
+    {
+        uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+        if (AlbedoIdx != 0xFFFFu)
+        {
+            float Cutoff = float(Flags >> 16u) / 65535.0;
+            SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+            float Alpha = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].Sample(Samp, Input.UV).a;
+            if (Alpha < Cutoff)
+            {
+                discard;
+            }
+        }
+    }
+
+    uint VisID = ((Input.MeshletInstID + 1u) << 7u) | (PrimID & 0x7Fu);
+    WriteUnifiedVisBuffer64(uint2(Input.Position.xy), Input.Position.z, VisID);
+}
+
+// Legacy R32_UINT fallback entry points for devices without shaderBufferInt64Atomics
+uint MainOpaquePS_R32(FMeshOpaquePrimOutput Input) : SV_TARGET0
 {
     return ((Input.MeshletInstID + 1u) << 7u) | (Input.PrimID & 0x7Fu);
 }
 
-// Alpha-masked / dither-dissolved fragment entry point
-uint MainPS(FMeshVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
+uint MainPS_R32(FMeshVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
     if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
     {

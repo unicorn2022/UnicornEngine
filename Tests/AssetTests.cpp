@@ -783,6 +783,82 @@ int main()
         UNICORN_LOG(LogAssetCore, Display,
             "[PASS] 稀疏顶点区间 + 硬边/UV缝位置焊接 ClusterDAG 回归测试 (MaxVert<=255, Level0=%u -> Total=%zu, MaxLOD=%u)",
             RD.ClusterDAG.Level0ClusterCount, RD.ClusterDAG.Clusters.size(), RD.ClusterDAG.MaxLODLevel);
+
+        // 16. Watertight ClusterDAG cut regression test: every parent link matches Self/Parent LODBounds & Error,
+        // and along every Level 0 leaf-to-root lineage strictly 1 cluster is selected at every camera distance.
+        {
+            const auto& DAG = RD.ClusterDAG;
+            TMap<uint32, TArray<uint32>> GroupParents;
+            for (uint32 ci = 0; ci < static_cast<uint32>(DAG.Clusters.size()); ++ci)
+            {
+                const auto& Info = DAG.ClusterLODInfos[ci];
+                if (Info.LODLevel > 0u)
+                {
+                    GroupParents[Info.GroupID].push_back(ci);
+                }
+            }
+
+            // Build deterministic parent representative per cluster (matching GroupID, bounds, and error)
+            TArray<int32> ParentOf(DAG.Clusters.size(), -1);
+            for (uint32 ci = 0; ci < static_cast<uint32>(DAG.Clusters.size()); ++ci)
+            {
+                const auto& Child = DAG.ClusterLODInfos[ci];
+                if (Child.ParentLODError >= 1e20f) continue;
+                auto It = GroupParents.find(Child.GroupID);
+                check(It != GroupParents.end() && !It->second.empty());
+                for (uint32 PIdx : It->second)
+                {
+                    const auto& Parent = DAG.ClusterLODInfos[PIdx];
+                    check(Parent.LODLevel == Child.LODLevel + 1u);
+                    check(Parent.LODError == Child.ParentLODError);
+                    check(Parent.SelfLODBoundsRadius == Child.ParentLODBoundsRadius);
+                    check(Parent.SelfLODBoundsCenter[0] == Child.ParentLODBoundsCenter[0]);
+                    check(Parent.SelfLODBoundsCenter[1] == Child.ParentLODBoundsCenter[1]);
+                    check(Parent.SelfLODBoundsCenter[2] == Child.ParentLODBoundsCenter[2]);
+                }
+                ParentOf[ci] = static_cast<int32>(It->second[0]);
+            }
+
+            const float ProjScaleY = 600.0f;
+            const float NearZ = 10.0f;
+            const float Threshold = 1.0f;
+            const FVector TestCams[] = {
+                FVector(100.0f, 100.0f, 50.0f),
+                FVector(100.0f, 100.0f, 500.0f),
+                FVector(500.0f, -400.0f, 1500.0f),
+                FVector(0.0f, 0.0f, 5000.0f),
+                FVector(0.0f, 0.0f, 50000.0f)
+            };
+            auto ErrPx = [&](const float C[3], float Err, const FVector& Cam) -> float {
+                if (Err <= 0.0f) return 0.0f;
+                if (Err >= 1e20f) return 1e30f;
+                const float Dx = C[0] - Cam.X;
+                const float Dy = C[1] - Cam.Y;
+                const float Dz = C[2] - Cam.Z;
+                const float Dist = std::max(std::sqrt(Dx * Dx + Dy * Dy + Dz * Dz), NearZ);
+                return (Err / Dist) * ProjScaleY;
+            };
+            for (const FVector& Cam : TestCams)
+            {
+                for (uint32 Leaf = 0; Leaf < DAG.Level0ClusterCount; ++Leaf)
+                {
+                    uint32 Active = 0u;
+                    int32 Cur = static_cast<int32>(Leaf);
+                    uint32 Steps = 0u;
+                    while (Cur >= 0 && Steps++ <= 32u)
+                    {
+                        const auto& Info = DAG.ClusterLODInfos[static_cast<size_t>(Cur)];
+                        const float SelfPx = ErrPx(Info.SelfLODBoundsCenter, Info.LODError, Cam);
+                        const float ParentPx = ErrPx(Info.ParentLODBoundsCenter, Info.ParentLODError, Cam);
+                        if (SelfPx <= Threshold && ParentPx > Threshold) ++Active;
+                        Cur = ParentOf[static_cast<size_t>(Cur)];
+                    }
+                    check(Active == 1u);
+                }
+            }
+            UNICORN_LOG(LogAssetCore, Display,
+                "[PASS] 水密 ClusterDAG 裁剪回归测试 (5 组视距下所有 Level0 叶簇谱系严格命中 1 处切面，0 漏面 / 0 重叠)");
+        }
     }
 
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");

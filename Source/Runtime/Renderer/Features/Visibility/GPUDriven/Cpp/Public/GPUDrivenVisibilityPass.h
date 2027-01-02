@@ -114,6 +114,7 @@ private:
 
     bool bUseMeshShaderPath = false;
     bool bUseNaniteSWRaster = false;
+    bool bUnifiedVisBuffer64 = false;
     FRHISamplerRef NearestClampSampler;
     FRHISamplerRef LinearRepeatSampler;
     static constexpr uint32 MaxMipBiasSteps = 13; // 0.0 down to -3.0 in 0.25 LOD steps

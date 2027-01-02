@@ -715,8 +715,10 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
     {
         const FMeshlet& ML = DAG.Clusters[i];
         FGPUClusterLODInfo& Info = DAG.ClusterLODInfos[i];
-        std::memcpy(Info.LODBoundsCenter, ML.BoundsCenter, sizeof(Info.LODBoundsCenter));
-        Info.LODBoundsRadius = ML.BoundsRadius;
+        std::memcpy(Info.SelfLODBoundsCenter, ML.BoundsCenter, sizeof(Info.SelfLODBoundsCenter));
+        Info.SelfLODBoundsRadius = ML.BoundsRadius;
+        std::memcpy(Info.ParentLODBoundsCenter, ML.BoundsCenter, sizeof(Info.ParentLODBoundsCenter));
+        Info.ParentLODBoundsRadius = ML.BoundsRadius;
         Info.LODError = 0.0f;
         Info.ParentLODError = 1e30f; // Will be lowered when grouped into a parent
         Info.LODLevel = 0u;
@@ -1172,13 +1174,13 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
             const auto& Res = GroupResults[GIdx];
             if (Res.NewClusters.empty()) continue;
 
-            // Stamp ParentLODError & shared LODBounds onto children in this group
+            // Stamp ParentLODError & ParentLODBounds onto children WITHOUT overwriting SelfLODBounds
             for (uint32 CIdx : Groups[GIdx])
             {
                 FGPUClusterLODInfo& ChildInfo = DAG.ClusterLODInfos[CIdx];
                 ChildInfo.ParentLODError = Res.GroupError;
-                std::memcpy(ChildInfo.LODBoundsCenter, Res.GroupBoundsCenter, sizeof(ChildInfo.LODBoundsCenter));
-                ChildInfo.LODBoundsRadius = Res.GroupBoundsRadius;
+                std::memcpy(ChildInfo.ParentLODBoundsCenter, Res.GroupBoundsCenter, sizeof(ChildInfo.ParentLODBoundsCenter));
+                ChildInfo.ParentLODBoundsRadius = Res.GroupBoundsRadius;
                 ChildInfo.GroupID = Res.GroupID;
             }
 
@@ -1191,8 +1193,10 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                 DAG.Clusters.push_back(ML);
 
                 FGPUClusterLODInfo ParentInfo{};
-                std::memcpy(ParentInfo.LODBoundsCenter, Res.GroupBoundsCenter, sizeof(ParentInfo.LODBoundsCenter));
-                ParentInfo.LODBoundsRadius = Res.GroupBoundsRadius;
+                std::memcpy(ParentInfo.SelfLODBoundsCenter, Res.GroupBoundsCenter, sizeof(ParentInfo.SelfLODBoundsCenter));
+                ParentInfo.SelfLODBoundsRadius = Res.GroupBoundsRadius;
+                std::memcpy(ParentInfo.ParentLODBoundsCenter, Res.GroupBoundsCenter, sizeof(ParentInfo.ParentLODBoundsCenter));
+                ParentInfo.ParentLODBoundsRadius = Res.GroupBoundsRadius;
                 ParentInfo.LODError = Res.GroupError;
                 ParentInfo.ParentLODError = 1e30f; // Root sentinel until grouped in next level
                 ParentInfo.LODLevel = Level;
@@ -1235,8 +1239,10 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
             const FGPUClusterLODInfo& Info = DAG.ClusterLODInfos[i + k];
             Centers.emplace_back(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2]);
             Radii.push_back(ML.BoundsRadius);
-            LODCenters.emplace_back(Info.LODBoundsCenter[0], Info.LODBoundsCenter[1], Info.LODBoundsCenter[2]);
-            LODRadii.push_back(Info.LODBoundsRadius);
+            LODCenters.emplace_back(Info.SelfLODBoundsCenter[0], Info.SelfLODBoundsCenter[1], Info.SelfLODBoundsCenter[2]);
+            LODRadii.push_back(Info.SelfLODBoundsRadius);
+            LODCenters.emplace_back(Info.ParentLODBoundsCenter[0], Info.ParentLODBoundsCenter[1], Info.ParentLODBoundsCenter[2]);
+            LODRadii.push_back(Info.ParentLODBoundsRadius);
             MinErr = std::min(MinErr, Info.LODError);
             MaxParentErr = std::max(MaxParentErr, Info.ParentLODError);
         }

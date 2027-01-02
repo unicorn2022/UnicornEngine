@@ -4,6 +4,7 @@
 // - Writes 64-bit (depthBits << 32) | packedVisID via lock-free InterlockedMax
 // - Reverse-Z compatible: larger depthBits wins (closer to camera)
 // ============================================================================
+#define UNICORN_ENABLE_BINDLESS_U64_ATOMICS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 
@@ -131,7 +132,7 @@ void MainCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
     // Clamp overly large bbox defensively so a single thread cannot stall the wave
     int SpanX = MaxPx.x - MinPx.x + 1;
     int SpanY = MaxPx.y - MinPx.y + 1;
-    if (SpanX > 128 || SpanY > 128)
+    if (SpanX > 256 || SpanY > 256)
     {
         return;
     }
@@ -241,7 +242,7 @@ void MainCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
                             float Z = saturate(w0 * Z0 + w1 * Z1 + w2 * Z2);
                             uint64_t Packed64 = (uint64_t(asuint(Z)) << 32) | uint64_t(VisID);
                             uint FlatIdx = (uint)py * PC.ViewportWidth + (uint)px;
-                            BindlessRWBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].InterlockedMax64(FlatIdx * sizeof(FUInt64ElemGPU), Packed64);
+                            InterlockedMax(BindlessRWUInt64Buffers[NonUniformResourceIndex(PC.VisBuffer64Idx)][FlatIdx], Packed64);
                         }
                         E0 += StepX0;
                         E1 += StepX1;
@@ -271,7 +272,7 @@ void MainCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
                     float Z = saturate(w0 * Z0 + w1 * Z1 + w2 * Z2);
                     uint64_t Packed64 = (uint64_t(asuint(Z)) << 32) | uint64_t(VisID);
                     uint FlatIdx = (uint)py * PC.ViewportWidth + (uint)px;
-                    BindlessRWBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].InterlockedMax64(FlatIdx * sizeof(FUInt64ElemGPU), Packed64);
+                    InterlockedMax(BindlessRWUInt64Buffers[NonUniformResourceIndex(PC.VisBuffer64Idx)][FlatIdx], Packed64);
                 }
                 E0 += StepX0;
                 E1 += StepX1;

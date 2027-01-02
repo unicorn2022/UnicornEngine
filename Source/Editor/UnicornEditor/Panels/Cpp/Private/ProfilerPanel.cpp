@@ -1128,7 +1128,7 @@ namespace
             ImGui::Image(reinterpret_cast<ImTextureID>(TexId), ImVec2(DrawW, DrawH));
             if (ImGui::IsItemHovered())
             {
-                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) && OnDoubleClickTex)
+                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left) && OnDoubleClickTex)
                 {
                     OnDoubleClickTex(Res);
                 }
@@ -1143,7 +1143,7 @@ namespace
                 }
                 ImGui::BeginTooltip();
                 ImGui::Text("%s  (%s %ux%u Mips:%u)", Res.Name.c_str(), GetPixelFormatShort(Res.Format), Res.Width, Res.Height, Res.MipLevels);
-                ImGui::TextDisabled("大小: %s  |  生命周期: %s  |  左键双击全屏检视（支持像素查看与通道切换）", SizeBuf, LifeTag);
+                ImGui::TextDisabled("大小: %s  |  生命周期: %s  |  左键点击全屏检视（支持缩放、像素查看与通道切换）", SizeBuf, LifeTag);
                 ImGui::Image(reinterpret_cast<ImTextureID>(TexId), ImVec2(ZW, ZH));
                 ImGui::EndTooltip();
             }
@@ -1932,10 +1932,10 @@ void SProfilerPanel::DrawFullscreenTextureViewer(
             ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.95f, 1.0f),
                 "语义: 自发光 = (%.3f, %.3f, %.3f)  |  环境遮蔽 AO = %.3f", R, G, B, A);
         }
-        else if (ViewerRes.Format == EPixelFormat::R32_UINT || ViewerRes.Name.find("VisibilityBuffer") != FString::npos)
+        else if (ViewerRes.Format == EPixelFormat::R32_UINT || ViewerRes.Name.find("VisibilityBuffer") != FString::npos || ViewerRes.Name.find("VisBuffer64") != FString::npos)
         {
             ImGui::TextColored(ImVec4(0.55f, 0.85f, 0.95f, 1.0f),
-                "语义: VisID = %.0f  |  可见簇ID = %.0f  |  局部三角ID = %.0f  |  有效 = %s",
+                "语义: VisID = %.0f  |  可见簇ID (ClusterID) = %.0f  |  局部三角ID (TriID) = %.0f  |  有效 = %s",
                 R, G, B, A > 0.5f ? "是" : "否");
         }
         else if (ViewerRes.Format == EPixelFormat::D32_SFLOAT || ViewerRes.Name.find("HiZ") != FString::npos)

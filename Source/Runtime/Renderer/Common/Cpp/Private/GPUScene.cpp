@@ -36,6 +36,7 @@ namespace
         uint32 VertexCount = 0;
         uint32 MeshletOffset = 0;
         uint32 MeshletCount = 0;
+        uint32 TotalClusterCount = 0;
         uint32 MaterialBase = 0;
         uint32 RTOpaqueFirstTri = 0;
         uint32 RTOpaqueTriCount = 0;
@@ -287,6 +288,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 if (bUseDAG) ClusterLODInfos.push_back(DAG.ClusterLODInfos[ci]);
             }
             Range.MeshletCount = Level0Count;
+            Range.TotalClusterCount = static_cast<uint32>(SrcClusters.size());
 
             if (bUseDAG)
             {
@@ -527,9 +529,10 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
         for (const auto& MR : UniqueModelRanges)
         {
-            if (MR.MeshletCount == 0u) continue;
+            const uint32 SpanClusters = std::max(MR.MeshletCount, MR.TotalClusterCount);
+            if (SpanClusters == 0u) continue;
             uint32 CurOffset = MR.MeshletOffset;
-            const uint32 EndOffset = MR.MeshletOffset + MR.MeshletCount;
+            const uint32 EndOffset = MR.MeshletOffset + SpanClusters;
             while (CurOffset < EndOffset)
             {
                 RawPageScratch.clear();
@@ -591,10 +594,12 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
                 const uint32 VPageIdx = static_cast<uint32>(PageEntries.size());
                 const bool bIsTailRoot = ((CurOffset + PageClusters) == EndOffset) || bContainsCoarseRoot;
-                const bool bResident = bIsTailRoot || (ResidentPageCount < MaxResidentPages);
+                // All uploaded scene geometry is already 100% resident in VRAM (VertexPool/IndexPool/MeshletBuffer);
+                // keep every uploaded page marked resident so resident geometry is never falsely dropped/evicted.
+                const bool bResident = true;
 
                 FNanitePageTableEntryGPU PTE{};
-                PTE.PhysicalPageIndex    = bResident ? ResidentPageCount : 0xFFFFFFFFu;
+                PTE.PhysicalPageIndex    = VPageIdx;
                 PTE.FlagsAndHierarchyLvl = (bResident ? 1u : 0u) | (bIsTailRoot ? 2u : 0u);
                 PTE.ClusterOffset        = CurOffset;
                 PTE.ClusterCount         = PageClusters;
@@ -615,7 +620,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
         }
 
         VirtualPageCount = static_cast<uint32>(PageEntries.size());
-        MaxPhysicalPagesCapacity = static_cast<uint32>(std::max<uint64>(ResidentPageCount + 8ull, std::min<uint64>(MaxResidentPages, VirtualPageCount + 8ull)));
+        MaxPhysicalPagesCapacity = std::max<uint32>(VirtualPageCount + 8u, static_cast<uint32>(MaxResidentPages));
         HostPageTableEntries = PageEntries;
         HostPageLastTouchedFrame.assign(VirtualPageCount, 0ull);
         AsyncPageStreamer.Start(std::move(CompressedPages), 2u);

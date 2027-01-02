@@ -594,14 +594,33 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
         VkDescriptorSet ImGuiDescSet = nullptr;
     };
 
+    struct FPixelReadbackSlot
+    {
+        FRHIBufferRef StagingBuffer;
+        FString Key;
+        uint32 Width = 0;
+        uint32 Height = 0;
+        uint32 OrigWidth = 0;
+        uint32 OrigHeight = 0;
+        EPixelFormat OrigFormat = EPixelFormat::Unknown;
+        uint64 Gen = 0;
+        float NearZ = 10.0f;
+        bool bInFlight = false;
+    };
+
     FRHITextureRef InspectDisplayTex;
     FIntPoint InspectDisplaySize{ 0, 0 };
     ERHIAccess InspectDisplayAccess = ERHIAccess::Unknown;
     VkDescriptorSet InspectImGuiDescSet = nullptr;
+    FTextureInspectRequest PendingInspectReq{};
+    FString PendingPixelReadbackKey;
     FString LastInspectKey;
     uint32 LastInspectMode = 0;
     uint32 LastInspectMask = 0xFu;
     uint64 LastInspectGen = 0;
+    FString LastSubmittedPixelKey;
+    uint64 LastSubmittedPixelGen = 0;
+    FPixelReadbackSlot PixelReadbackSlots[GMaxFramesInFlight]{};
     FTexturePixelSnapshot PixelCache{};
     FString LastPixelKey;
     uint64 LastPixelGen = 0;
@@ -837,6 +856,7 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
 
                 FRHITextureDesc RD = PD;
                 RD.Format = EPixelFormat::R32G32B32A32_SFLOAT;
+                RD.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled | ETextureUsageFlags::TransferSrc;
                 RD.DebugName = "DevRaw_" + SnapshotKey;
                 Entry.RawTexture = RHI.CreateTexture2D(RD);
 
@@ -928,82 +948,301 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
         return It->second.ImGuiDescSet;
     }
 
-    void* GetOrCreateInspectImGuiTexId(const FTextureInspectRequest& Req, VkSampler Sampler)
+    bool HasPendingInspectOrReadback() const
     {
-        if (!Req.bActive || !Sampler) return nullptr;
-        FRHITextureRef RawTex;
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+        {
+            if (PixelReadbackSlots[s].bInFlight)
+            {
+                return true;
+            }
+        }
+        if (PendingInspectReq.bActive)
+        {
+            auto It = Entries.find(PendingInspectReq.SnapshotKey);
+            if (It != Entries.end() && It->second.RawTexture && It->second.RawAccess == ERHIAccess::SRVGraphics)
+            {
+                const bool bNeedRedraw = !InspectDisplayTex ||
+                    InspectDisplaySize.X != It->second.Size.X || InspectDisplaySize.Y != It->second.Size.Y ||
+                    LastInspectKey != PendingInspectReq.SnapshotKey || LastInspectMode != PendingInspectReq.InspectMode ||
+                    LastInspectMask != PendingInspectReq.ChannelMask || LastInspectGen != It->second.CaptureGen;
+                if (bNeedRedraw)
+                {
+                    return true;
+                }
+            }
+        }
+        if (!PendingPixelReadbackKey.empty())
+        {
+            auto It = Entries.find(PendingPixelReadbackKey);
+            if (It != Entries.end() && It->second.RawTexture && It->second.RawAccess == ERHIAccess::SRVGraphics)
+            {
+                if (LastSubmittedPixelKey != PendingPixelReadbackKey || LastSubmittedPixelGen != It->second.CaptureGen)
+                {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // Executed strictly on RenderThread inside RenderEditorFrame (zero GameThread RHI submit, zero ImmediateSubmit).
+    void RecordInspectAndReadbackOnRenderThread(FRHICommandList& Cmd, uint64 FrameIndex)
+    {
+        // 1. Inspect Display Redraw (for fullscreen zoom viewer mode/channel switching)
+        FTextureInspectRequest ReqCopy{};
+        FRHITextureRef InspectRawTex;
         FIntPoint RawSize{ 0, 0 };
-        uint64 Gen = 0;
+        uint64 InspectGen = 0;
         float NearZCopy = 10.0f;
         float ExpCopy = 1.25f;
+        bool bNeedRedraw = false;
         {
             std::lock_guard<std::mutex> Lock(MapMutex);
-            auto It = Entries.find(Req.SnapshotKey);
-            if (It == Entries.end() || !It->second.RawTexture || It->second.RawAccess != ERHIAccess::SRVGraphics)
+            ReqCopy = PendingInspectReq;
+            if (ReqCopy.bActive)
             {
-                return nullptr;
+                auto It = Entries.find(ReqCopy.SnapshotKey);
+                if (It != Entries.end() && It->second.RawTexture && It->second.RawAccess == ERHIAccess::SRVGraphics)
+                {
+                    RawSize = It->second.Size;
+                    InspectGen = It->second.CaptureGen;
+                    NearZCopy = NearZ;
+                    ExpCopy = Exposure;
+                    bNeedRedraw = !InspectDisplayTex ||
+                        InspectDisplaySize.X != RawSize.X || InspectDisplaySize.Y != RawSize.Y ||
+                        LastInspectKey != ReqCopy.SnapshotKey || LastInspectMode != ReqCopy.InspectMode ||
+                        LastInspectMask != ReqCopy.ChannelMask || LastInspectGen != InspectGen;
+                    if (bNeedRedraw)
+                    {
+                        InspectRawTex = It->second.RawTexture;
+                    }
+                }
             }
-            RawTex = It->second.RawTexture;
-            RawSize = It->second.Size;
-            Gen = It->second.CaptureGen;
-            NearZCopy = NearZ;
-            ExpCopy = Exposure;
         }
 
-        const bool bNeedRedraw = !InspectDisplayTex ||
-            InspectDisplaySize.X != RawSize.X || InspectDisplaySize.Y != RawSize.Y ||
-            LastInspectKey != Req.SnapshotKey || LastInspectMode != Req.InspectMode ||
-            LastInspectMask != Req.ChannelMask || LastInspectGen != Gen;
-        if (bNeedRedraw && RawSize.X > 0 && RawSize.Y > 0)
+        if (bNeedRedraw && InspectRawTex && RawSize.X > 0 && RawSize.Y > 0)
         {
-            if (!InspectDisplayTex || InspectDisplaySize.X != RawSize.X || InspectDisplaySize.Y != RawSize.Y)
+            FRHITextureRef TargetTex;
+            ERHIAccess PrevAccess = ERHIAccess::Unknown;
             {
-                if (InspectImGuiDescSet)
+                std::lock_guard<std::mutex> Lock(MapMutex);
+                if (!InspectDisplayTex || InspectDisplaySize.X != RawSize.X || InspectDisplaySize.Y != RawSize.Y)
                 {
-                    VkDescriptorSet OldSet = InspectImGuiDescSet;
-                    RHI.EnqueueNativeDeferredDeletion([OldSet]() { ImGui_ImplVulkan_RemoveTexture(OldSet); });
-                    InspectImGuiDescSet = nullptr;
+                    if (InspectImGuiDescSet)
+                    {
+                        VkDescriptorSet OldSet = InspectImGuiDescSet;
+                        RHI.EnqueueNativeDeferredDeletion([OldSet]() { ImGui_ImplVulkan_RemoveTexture(OldSet); });
+                        InspectImGuiDescSet = nullptr;
+                    }
+                    FRHITextureDesc PD{};
+                    PD.Width = static_cast<uint32>(RawSize.X);
+                    PD.Height = static_cast<uint32>(RawSize.Y);
+                    PD.Depth = 1;
+                    PD.MipLevels = 1;
+                    PD.Format = EPixelFormat::R8G8B8A8_UNORM;
+                    PD.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled;
+                    PD.DebugName = "DevInspectDisplay";
+                    InspectDisplayTex = RHI.CreateTexture2D(PD);
+                    InspectDisplaySize = RawSize;
+                    InspectDisplayAccess = ERHIAccess::Unknown;
                 }
-                FRHITextureDesc PD{};
-                PD.Width = static_cast<uint32>(RawSize.X);
-                PD.Height = static_cast<uint32>(RawSize.Y);
-                PD.Depth = 1;
-                PD.MipLevels = 1;
-                PD.Format = EPixelFormat::R8G8B8A8_UNORM;
-                PD.Usage = ETextureUsageFlags::RenderTarget | ETextureUsageFlags::Sampled;
-                PD.DebugName = "DevInspectDisplay";
-                InspectDisplayTex = RHI.CreateTexture2D(PD);
-                InspectDisplaySize = RawSize;
-                InspectDisplayAccess = ERHIAccess::Unknown;
+                TargetTex = InspectDisplayTex;
+                PrevAccess = InspectDisplayAccess;
             }
-            if (InspectDisplayTex)
+            if (TargetTex)
             {
-                FRHICommandList Cmd;
-                Cmd.BeginFrame(0);
                 FRHIBarrierBatch Pre;
-                Pre.TextureBarriers.push_back({ InspectDisplayTex, InspectDisplayAccess, ERHIAccess::RTV });
+                Pre.TextureBarriers.push_back({ TargetTex, PrevAccess, ERHIAccess::RTV });
                 Cmd.SubmitBarrierBatch(Pre);
+
                 // RawTexture already stores unpacked floats (and unpacked VisID in RG), so use float preview PSO
-                EPinInspectMode DrawMode = static_cast<EPinInspectMode>(Req.InspectMode);
+                EPinInspectMode DrawMode = static_cast<EPinInspectMode>(ReqCopy.InspectMode);
                 if (DrawMode == EPinInspectMode::UintHash || DrawMode == EPinInspectMode::UintClusterID ||
                     DrawMode == EPinInspectMode::UintPrimID || DrawMode == EPinInspectMode::UintMaterialDepth)
                 {
                     DrawMode = EPinInspectMode::RawPassthrough;
                 }
-                InspectPass.RecordPreviewDraw(Cmd, RawTex, InspectDisplayTex, RawSize, DrawMode, NearZCopy, ExpCopy, Req.ChannelMask);
+                InspectPass.RecordPreviewDraw(Cmd, InspectRawTex, TargetTex, RawSize, DrawMode, NearZCopy, ExpCopy, ReqCopy.ChannelMask);
+
                 FRHIBarrierBatch Post;
-                Post.TextureBarriers.push_back({ InspectDisplayTex, ERHIAccess::RTV, ERHIAccess::SRVGraphics });
+                Post.TextureBarriers.push_back({ TargetTex, ERHIAccess::RTV, ERHIAccess::SRVGraphics });
                 Cmd.SubmitBarrierBatch(Post);
-                RHI.SubmitCommandPacket(Cmd.ExtractPacket(), false);
-                RHI.FlushRHIThread();
+
+                std::lock_guard<std::mutex> Lock(MapMutex);
                 InspectDisplayAccess = ERHIAccess::SRVGraphics;
-                LastInspectKey = Req.SnapshotKey;
-                LastInspectMode = Req.InspectMode;
-                LastInspectMask = Req.ChannelMask;
-                LastInspectGen = Gen;
+                LastInspectKey = ReqCopy.SnapshotKey;
+                LastInspectMode = ReqCopy.InspectMode;
+                LastInspectMask = ReqCopy.ChannelMask;
+                LastInspectGen = InspectGen;
             }
         }
-        if (!InspectDisplayTex || InspectDisplayAccess != ERHIAccess::SRVGraphics) return nullptr;
+
+        // 2. Ring-buffered async staging pixel readback for hover inspector
+        const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+
+        // Harvest this slot FIRST inside ExecuteCustomNative: FrameSyncs[Slot] timeline wait has already completed!
+        bool bHasInFlightSlot = false;
+        FRHIBufferRef HarvestBuf;
+        FString HarvestKey;
+        uint32 HW = 0, HH = 0, HOrigW = 0, HOrigH = 0;
+        EPixelFormat HOrigFmt = EPixelFormat::Unknown;
+        uint64 HGen = 0;
+        float HNearZ = 10.0f;
+        {
+            std::lock_guard<std::mutex> Lock(MapMutex);
+            auto& RS = PixelReadbackSlots[Slot];
+            if (RS.bInFlight && RS.StagingBuffer)
+            {
+                bHasInFlightSlot = true;
+                HarvestBuf = RS.StagingBuffer;
+                HarvestKey = RS.Key;
+                HW = RS.Width;
+                HH = RS.Height;
+                HOrigW = RS.OrigWidth;
+                HOrigH = RS.OrigHeight;
+                HOrigFmt = RS.OrigFormat;
+                HGen = RS.Gen;
+                HNearZ = RS.NearZ;
+                RS.bInFlight = false;
+            }
+        }
+        if (bHasInFlightSlot && HarvestBuf)
+        {
+            Cmd.ExecuteCustomNative([this, HarvestBuf, HarvestKey, HW, HH, HOrigW, HOrigH, HOrigFmt, HGen, HNearZ](void*)
+            {
+                const size_t FloatCount = static_cast<size_t>(HW) * static_cast<size_t>(HH) * 4ull;
+                const uint64 BytesNeeded = static_cast<uint64>(FloatCount) * sizeof(float);
+                if (FloatCount == 0 || !HarvestBuf->GetMappedData() || HarvestBuf->GetSize() < BytesNeeded)
+                {
+                    return;
+                }
+                TArray<float> Buf(FloatCount);
+                std::memcpy(Buf.data(), HarvestBuf->GetMappedData(), static_cast<size_t>(BytesNeeded));
+                std::lock_guard<std::mutex> Lock(MapMutex);
+                if (HGen >= LastPixelGen || LastPixelKey != HarvestKey)
+                {
+                    PixelCache.Width = HW;
+                    PixelCache.Height = HH;
+                    PixelCache.OrigWidth = HOrigW;
+                    PixelCache.OrigHeight = HOrigH;
+                    PixelCache.OrigFormat = HOrigFmt;
+                    PixelCache.NearZ = HNearZ;
+                    PixelCache.Gen = HGen;
+                    PixelCache.RGBA32F = std::move(Buf);
+                    LastPixelKey = HarvestKey;
+                    LastPixelGen = HGen;
+                }
+            });
+        }
+
+        // Enqueue new async copy into this slot if requested key/gen changed
+        FString ReadKey;
+        FRHITextureRef ReadRawTex;
+        uint32 RW = 0, RH = 0, ROrigW = 0, ROrigH = 0;
+        EPixelFormat ROrigFmt = EPixelFormat::Unknown;
+        uint64 RGen = 0;
+        float RNearZ = 10.0f;
+        FRHIBufferRef CopyStaging;
+        {
+            std::lock_guard<std::mutex> Lock(MapMutex);
+            if (!PendingPixelReadbackKey.empty())
+            {
+                auto It = Entries.find(PendingPixelReadbackKey);
+                if (It != Entries.end() && It->second.RawTexture && It->second.RawAccess == ERHIAccess::SRVGraphics)
+                {
+                    if (LastSubmittedPixelKey != PendingPixelReadbackKey || LastSubmittedPixelGen != It->second.CaptureGen)
+                    {
+                        ReadKey = PendingPixelReadbackKey;
+                        ReadRawTex = It->second.RawTexture;
+                        RW = static_cast<uint32>(It->second.Size.X);
+                        RH = static_cast<uint32>(It->second.Size.Y);
+                        ROrigW = It->second.OrigWidth;
+                        ROrigH = It->second.OrigHeight;
+                        ROrigFmt = It->second.OrigFormat;
+                        RGen = It->second.CaptureGen;
+                        RNearZ = NearZ;
+
+                        const uint64 BytesNeeded = static_cast<uint64>(RW) * static_cast<uint64>(RH) * 4ull * sizeof(float);
+                        auto& RS = PixelReadbackSlots[Slot];
+                        if (!RS.StagingBuffer || RS.StagingBuffer->GetSize() < BytesNeeded)
+                        {
+                            FRHIBufferDesc SD{};
+                            SD.SizeBytes = std::max<uint64>(BytesNeeded, 64ull * 1024ull);
+                            SD.Usage = EBufferUsageFlags::TransferDst | EBufferUsageFlags::CpuVisible;
+                            SD.DebugName = FString("DevTexReadback_") + std::to_string(Slot);
+                            RS.StagingBuffer = RHI.CreateBuffer(SD, nullptr);
+                        }
+                        CopyStaging = RS.StagingBuffer;
+                        if (CopyStaging)
+                        {
+                            RS.Key = ReadKey;
+                            RS.Width = RW;
+                            RS.Height = RH;
+                            RS.OrigWidth = ROrigW;
+                            RS.OrigHeight = ROrigH;
+                            RS.OrigFormat = ROrigFmt;
+                            RS.Gen = RGen;
+                            RS.NearZ = RNearZ;
+                            RS.bInFlight = true;
+                            LastSubmittedPixelKey = ReadKey;
+                            LastSubmittedPixelGen = RGen;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (ReadRawTex && CopyStaging && RW > 0 && RH > 0)
+        {
+            FRHIBarrierBatch PreCopy;
+            PreCopy.TextureBarriers.push_back({ ReadRawTex, ERHIAccess::SRVGraphics, ERHIAccess::CopySrc });
+            Cmd.SubmitBarrierBatch(PreCopy);
+
+            auto VkTex = std::static_pointer_cast<FVulkanTexture>(ReadRawTex);
+            auto VkBuf = std::static_pointer_cast<FVulkanBuffer>(CopyStaging);
+            Cmd.ExecuteCustomNative([VkTex, VkBuf, RW, RH](void* NativeCmd)
+            {
+                if (!VkTex || VkTex->Image == VK_NULL_HANDLE || !VkBuf || VkBuf->Buffer == VK_NULL_HANDLE)
+                {
+                    return;
+                }
+                VkBufferImageCopy Region{};
+                Region.bufferOffset = 0;
+                Region.bufferRowLength = 0;
+                Region.bufferImageHeight = 0;
+                Region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                Region.imageSubresource.mipLevel = 0;
+                Region.imageSubresource.baseArrayLayer = 0;
+                Region.imageSubresource.layerCount = 1;
+                Region.imageOffset = { 0, 0, 0 };
+                Region.imageExtent = { RW, RH, 1 };
+                vkCmdCopyImageToBuffer(
+                    static_cast<VkCommandBuffer>(NativeCmd),
+                    VkTex->Image,
+                    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VkBuf->Buffer,
+                    1,
+                    &Region);
+            });
+
+            FRHIBarrierBatch PostCopy;
+            PostCopy.TextureBarriers.push_back({ ReadRawTex, ERHIAccess::CopySrc, ERHIAccess::SRVGraphics });
+            Cmd.SubmitBarrierBatch(PostCopy);
+        }
+    }
+
+    void* GetOrCreateInspectImGuiTexId(const FTextureInspectRequest& Req, VkSampler Sampler)
+    {
+        if (!Req.bActive || !Sampler) return nullptr;
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        PendingInspectReq = Req;
+
+        if (!InspectDisplayTex || InspectDisplayAccess != ERHIAccess::SRVGraphics || LastInspectKey != Req.SnapshotKey)
+        {
+            return nullptr;
+        }
         if (!InspectImGuiDescSet)
         {
             auto VkTex = std::static_pointer_cast<FVulkanTexture>(InspectDisplayTex);
@@ -1018,44 +1257,11 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
 
     bool ReadTexturePixels(const FString& SnapshotKey, FTexturePixelSnapshot& OutPixels)
     {
-        FRHITextureRef RawTex;
-        uint32 W = 0, H = 0, OrigW = 0, OrigH = 0;
-        EPixelFormat OrigFmt = EPixelFormat::Unknown;
-        uint64 Gen = 0;
-        float NearZCopy = 10.0f;
+        std::lock_guard<std::mutex> Lock(MapMutex);
+        PendingPixelReadbackKey = SnapshotKey;
+        if (LastPixelKey != SnapshotKey || PixelCache.Width == 0 || PixelCache.Height == 0 || PixelCache.RGBA32F.empty())
         {
-            std::lock_guard<std::mutex> Lock(MapMutex);
-            auto It = Entries.find(SnapshotKey);
-            if (It == Entries.end() || !It->second.RawTexture || It->second.RawAccess != ERHIAccess::SRVGraphics)
-            {
-                return false;
-            }
-            RawTex = It->second.RawTexture;
-            W = static_cast<uint32>(It->second.Size.X);
-            H = static_cast<uint32>(It->second.Size.Y);
-            OrigW = It->second.OrigWidth;
-            OrigH = It->second.OrigHeight;
-            OrigFmt = It->second.OrigFormat;
-            Gen = It->second.CaptureGen;
-            NearZCopy = NearZ;
-        }
-        if (LastPixelKey != SnapshotKey || LastPixelGen != Gen)
-        {
-            TArray<float> Buf;
-            if (!RHI.ReadbackTexture2DFloat4(RawTex, Buf, ERHIAccess::SRVGraphics))
-            {
-                return false;
-            }
-            PixelCache.Width = W;
-            PixelCache.Height = H;
-            PixelCache.OrigWidth = OrigW;
-            PixelCache.OrigHeight = OrigH;
-            PixelCache.OrigFormat = OrigFmt;
-            PixelCache.NearZ = NearZCopy;
-            PixelCache.Gen = Gen;
-            PixelCache.RGBA32F = std::move(Buf);
-            LastPixelKey = SnapshotKey;
-            LastPixelGen = Gen;
+            return false;
         }
         OutPixels = PixelCache;
         return true;
@@ -1073,9 +1279,19 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
         InspectDisplayTex.reset();
         InspectDisplaySize = { 0, 0 };
         InspectDisplayAccess = ERHIAccess::Unknown;
+        PendingInspectReq = {};
+        PendingPixelReadbackKey.clear();
         LastInspectKey.clear();
+        LastInspectGen = 0;
+        LastSubmittedPixelKey.clear();
+        LastSubmittedPixelGen = 0;
         LastPixelKey.clear();
+        LastPixelGen = 0;
         PixelCache = {};
+        for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+        {
+            PixelReadbackSlots[s] = {};
+        }
         for (auto& KV : Entries)
         {
             if (KV.second.ImGuiDescSet)
@@ -2594,6 +2810,19 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
 
                 {
                     FRDGBuilder::FRDGStageScope StageScope(Builder, "EditorUI");
+                    if (bDeveloperMode && PassSnapshotHook && PassSnapshotHook->HasPendingInspectOrReadback())
+                    {
+                        Builder.AddPass("EditorDevToolsInspectUpdate",
+                            {},
+                            {},
+                            [this, FrameIndex](FRDGPassExecuteContext& Ctx)
+                        {
+                            if (PassSnapshotHook)
+                            {
+                                PassSnapshotHook->RecordInspectAndReadbackOnRenderThread(Ctx.RHICmdList, FrameIndex);
+                            }
+                        }, /*bNeverCull=*/true);
+                    }
                     Builder.AddPass("EditorImGuiComposite",
                     {},
                     { { BackBufferHandle, ERHIAccess::RTV } },
@@ -2689,6 +2918,19 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
 
                 {
                     FRDGBuilder::FRDGStageScope StageScope(Builder, "EditorUI");
+                    if (bDeveloperMode && PassSnapshotHook && PassSnapshotHook->HasPendingInspectOrReadback())
+                    {
+                        Builder.AddPass("EditorDevToolsInspectUpdate",
+                            {},
+                            {},
+                            [this, FrameIndex](FRDGPassExecuteContext& Ctx)
+                        {
+                            if (PassSnapshotHook)
+                            {
+                                PassSnapshotHook->RecordInspectAndReadbackOnRenderThread(Ctx.RHICmdList, FrameIndex);
+                            }
+                        }, /*bNeverCull=*/true);
+                    }
                     Builder.AddPass("EditorImGuiComposite",
                     { { VPHandle, ERHIAccess::SRVGraphics } },
                     { { BackBufferHandle, ERHIAccess::RTV } },

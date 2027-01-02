@@ -1148,13 +1148,15 @@ struct FGPUBVHNode
     float LODBoundsRadius;
 };
 
-// 32-byte per-cluster LOD cut descriptor (1:1 parallel with MeshletBuffer)
+// 48-byte per-cluster LOD cut descriptor (1:1 parallel with MeshletBuffer)
 struct FGPUClusterLODInfo
 {
-    float LODBoundsCenter[3];
-    float LODBoundsRadius;
-    float LODError;
-    float ParentLODError;
+    float SelfLODBoundsCenter[3];   // Creation group sphere (immutable after creation, used for SelfErrPx)
+    float SelfLODBoundsRadius;
+    float ParentLODBoundsCenter[3]; // Parent group sphere (set when grouped into parent, used for ParentErrPx)
+    float ParentLODBoundsRadius;
+    float LODError;                 // 0.0 for Level 0; creation GroupError for Level >= 1
+    float ParentLODError;           // Parent GroupError; 1e30f for DAG roots
     UNICORN_UINT LODLevel;
     UNICORN_UINT GroupID;
 };
@@ -1168,7 +1170,7 @@ struct FGPUCandidateNode
 
 #ifdef __cplusplus
 static_assert(sizeof(FGPUBVHNode) == 64, "FGPUBVHNode must be 64 bytes");
-static_assert(sizeof(FGPUClusterLODInfo) == 32, "FGPUClusterLODInfo must be 32 bytes");
+static_assert(sizeof(FGPUClusterLODInfo) == 48, "FGPUClusterLODInfo must be 48 bytes");
 static_assert(sizeof(FGPUCandidateNode) == 8, "FGPUCandidateNode must be 8 bytes");
 #endif
 

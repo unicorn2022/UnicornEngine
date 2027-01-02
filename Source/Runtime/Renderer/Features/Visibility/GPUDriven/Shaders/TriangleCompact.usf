@@ -8,6 +8,7 @@
 //   - CompactVisRasterVS / PS: single-draw indirect rasterization matching
 //     VisibilityResolve.usf's packed R32_UINT encoding.
 // ============================================================================
+#define UNICORN_ENABLE_BINDLESS_U64_ATOMICS
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 
@@ -22,7 +23,7 @@ struct FCompactPC
     uint IndexPoolIdx;
     uint VisibleListIdx;
     uint VisibleCountIdx;
-    uint MeshTaskArgsIdx;
+    uint MeshTaskArgsOrVis64Idx;
     uint CompactedIndexBufIdx;
     uint CompactedMetaBufIdx;
     uint CompactedDrawArgsIdx;
@@ -40,7 +41,7 @@ ConstantBuffer<FCompactPC> PC;
 void BuildMeshTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
 {
     ByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
-    RWByteAddressBuffer TaskArgs  = BindlessRWBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
+    RWByteAddressBuffer TaskArgs  = BindlessRWBuffers[NonUniformResourceIndex(PC.MeshTaskArgsOrVis64Idx)];
     uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
     uint TotalGroups = (TotalVisible + 31u) / 32u;
     FGPUDrawMeshTasksIndirectCommand Cmd;
@@ -69,7 +70,7 @@ void BuildMeshTaskArgsCS(uint3 DTid : SV_DispatchThreadID)
 void BuildCompactDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
 {
     ByteAddressBuffer VisCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.VisibleCountIdx)];
-    RWByteAddressBuffer DispArgs  = BindlessRWBuffers[NonUniformResourceIndex(PC.MeshTaskArgsIdx)];
+    RWByteAddressBuffer DispArgs  = BindlessRWBuffers[NonUniformResourceIndex(PC.MeshTaskArgsOrVis64Idx)];
     uint TotalVisible = VisCntBuf.Load<FUIntElemGPU>(0u).Value;
     // Fold into 2D grid (ceil(N/64), 64, 1) to stay strictly below Vulkan's 65535 X limit
     FGPUDrawMeshTasksIndirectCommand Cmd;
@@ -300,7 +301,56 @@ float Bayer4x4(uint2 Pix)
     return Thresholds[(Pix.y & 3u) * 4u + (Pix.x & 3u)];
 }
 
-uint CompactVisRasterPS(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
+void WriteCompactVisBuffer64(uint2 Px, float Depth32f, uint VisID)
+{
+    uint VPW = PC.PackViewportWH & 0xFFFFu;
+    uint VPH = PC.PackViewportWH >> 16u;
+    if (Px.x < VPW && Px.y < VPH && PC.MeshTaskArgsOrVis64Idx != 0xFFFFFFFFu)
+    {
+        uint64_t Packed64 = (uint64_t(asuint(saturate(Depth32f))) << 32) | uint64_t(VisID);
+        uint FlatIdx = Px.y * VPW + Px.x;
+        InterlockedMax(BindlessRWUInt64Buffers[NonUniformResourceIndex(PC.MeshTaskArgsOrVis64Idx)][FlatIdx], Packed64);
+    }
+}
+
+void CompactVisRasterPS(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID)
+{
+    if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
+    {
+        ByteAddressBuffer OvBuf = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)];
+        FInstanceMaterialOverrideGPU Ov = OvBuf.Load<FInstanceMaterialOverrideGPU>(Input.InstanceID * sizeof(FInstanceMaterialOverrideGPU));
+        float EffectiveOpacity = saturate(Ov.EffectParams[1] * (1.0 - Ov.EffectParams[0]));
+        if (EffectiveOpacity < 0.995 && EffectiveOpacity <= Bayer4x4(uint2(Input.Position.xy)))
+        {
+            discard;
+        }
+    }
+
+    ByteAddressBuffer MetaBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    ByteAddressBuffer MatBuf  = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+
+    FCompactedTriMetaGPU Meta = MetaBuf.Load<FCompactedTriMetaGPU>(PrimID * sizeof(FCompactedTriMetaGPU));
+    FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(Meta.MaterialIndex * sizeof(FGPUMaterialData));
+    uint Flags = Mat.Flags;
+    if ((Flags & 1u) != 0u)
+    {
+        uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+        if (AlbedoIdx != 0xFFFFu)
+        {
+            float Cutoff = float(Flags >> 16u) / 65535.0;
+            SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+            float Alpha = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].Sample(Samp, Input.UV).a;
+            if (Alpha < Cutoff)
+            {
+                discard;
+            }
+        }
+    }
+
+    WriteCompactVisBuffer64(uint2(Input.Position.xy), Input.Position.z, Meta.PackedVisID);
+}
+
+uint CompactVisRasterPS_R32(FCompactVSOutput Input, uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
     if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
     {
@@ -365,7 +415,15 @@ FCompactOpaqueVSOutput CompactVisRasterOpaqueVS(uint VertexID : SV_VertexID)
     return Out;
 }
 
-uint CompactVisRasterOpaquePS(uint PrimID : SV_PrimitiveID) : SV_TARGET0
+[earlydepthstencil]
+void CompactVisRasterOpaquePS(FCompactOpaqueVSOutput Input, uint PrimID : SV_PrimitiveID)
+{
+    ByteAddressBuffer MetaBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
+    FCompactedTriMetaGPU Meta = MetaBuf.Load<FCompactedTriMetaGPU>(PrimID * sizeof(FCompactedTriMetaGPU));
+    WriteCompactVisBuffer64(uint2(Input.Position.xy), Input.Position.z, Meta.PackedVisID);
+}
+
+uint CompactVisRasterOpaquePS_R32(uint PrimID : SV_PrimitiveID) : SV_TARGET0
 {
     ByteAddressBuffer MetaBuf = BindlessBuffers[NonUniformResourceIndex(PC.CompactedMetaBufIdx)];
     FCompactedTriMetaGPU Meta = MetaBuf.Load<FCompactedTriMetaGPU>(PrimID * sizeof(FCompactedTriMetaGPU));

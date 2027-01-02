@@ -26,8 +26,19 @@ struct FHiZPushConstants
 [[vk::push_constant]]
 ConstantBuffer<FHiZPushConstants> PC;
 
-float SampleResolvedSceneDepth(Texture2D DepthTex, int2 Coord)
+float SampleResolvedSceneDepth(int2 Coord)
 {
+    if (PC.SrcIdx == 0xFFFFFFFFu)
+    {
+        if (PC.VisBuffer64Idx == 0xFFFFFFFFu)
+        {
+            return 0.0;
+        }
+        uint FlatIdx = uint(Coord.y) * PC.SrcWidth + uint(Coord.x);
+        uint2 Entry2 = BindlessBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].Load<FUInt64ElemGPU>(FlatIdx * sizeof(FUInt64ElemGPU)).Value;
+        return ((Entry2.x | Entry2.y) != 0u) ? asfloat(Entry2.y) : 0.0;
+    }
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.SrcIdx)];
     float D = DepthTex.Load(int3(Coord, 0)).r;
     if (PC.VisBuffer64Idx != 0xFFFFFFFFu)
     {
@@ -64,30 +75,29 @@ void HiZMip0CS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.SrcIdx)];
     int2 BaseCoord = int2(DTid.xy * 2);
     int2 MaxCoord = int2(PC.SrcWidth - 1, PC.SrcHeight - 1);
 
-    float D0 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(0, 0), int2(0, 0), MaxCoord));
-    float D1 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(1, 0), int2(0, 0), MaxCoord));
-    float D2 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(0, 1), int2(0, 0), MaxCoord));
-    float D3 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord));
+    float D0 = SampleResolvedSceneDepth(clamp(BaseCoord + int2(0, 0), int2(0, 0), MaxCoord));
+    float D1 = SampleResolvedSceneDepth(clamp(BaseCoord + int2(1, 0), int2(0, 0), MaxCoord));
+    float D2 = SampleResolvedSceneDepth(clamp(BaseCoord + int2(0, 1), int2(0, 0), MaxCoord));
+    float D3 = SampleResolvedSceneDepth(clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord));
 
     float MinDepth = min(min(D0, D1), min(D2, D3));
     if ((PC.SrcWidth & 1u) != 0u)
     {
-        float E0 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(2, 0), int2(0, 0), MaxCoord));
-        float E1 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(2, 1), int2(0, 0), MaxCoord));
+        float E0 = SampleResolvedSceneDepth(clamp(BaseCoord + int2(2, 0), int2(0, 0), MaxCoord));
+        float E1 = SampleResolvedSceneDepth(clamp(BaseCoord + int2(2, 1), int2(0, 0), MaxCoord));
         MinDepth = min(MinDepth, min(E0, E1));
     }
     if ((PC.SrcHeight & 1u) != 0u)
     {
-        float E2 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(0, 2), int2(0, 0), MaxCoord));
-        float E3 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(1, 2), int2(0, 0), MaxCoord));
+        float E2 = SampleResolvedSceneDepth(clamp(BaseCoord + int2(0, 2), int2(0, 0), MaxCoord));
+        float E3 = SampleResolvedSceneDepth(clamp(BaseCoord + int2(1, 2), int2(0, 0), MaxCoord));
         MinDepth = min(MinDepth, min(E2, E3));
         if ((PC.SrcWidth & 1u) != 0u)
         {
-            float E4 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(2, 2), int2(0, 0), MaxCoord));
+            float E4 = SampleResolvedSceneDepth(clamp(BaseCoord + int2(2, 2), int2(0, 0), MaxCoord));
             MinDepth = min(MinDepth, E4);
         }
     }

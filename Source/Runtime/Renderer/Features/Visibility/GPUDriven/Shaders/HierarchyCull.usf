@@ -861,11 +861,12 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
 
     float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
     float MaxScale = MaxAxisScale(WorldM);
-    float3 LODWorldC = mul(WorldM, float4(Info.LODBoundsCenter[0], Info.LODBoundsCenter[1], Info.LODBoundsCenter[2], 1.0)).xyz;
-
-    // Exact Nanite DAG cut: this cluster is coarse enough, and its parent is too coarse
-    float SelfErrPx = ComputeProjectedErrorPx(LODWorldC, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
-    float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(LODWorldC, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
+    // Exact watertight Nanite DAG cut: SelfErrPx uses immutable creation-group SelfLODBounds,
+    // ParentErrPx uses ParentLODBounds so Child.ParentErrPx == Parent.SelfErrPx bit-for-bit.
+    float3 SelfLODWorldC = mul(WorldM, float4(Info.SelfLODBoundsCenter[0], Info.SelfLODBoundsCenter[1], Info.SelfLODBoundsCenter[2], 1.0)).xyz;
+    float3 ParentLODWorldC = mul(WorldM, float4(Info.ParentLODBoundsCenter[0], Info.ParentLODBoundsCenter[1], Info.ParentLODBoundsCenter[2], 1.0)).xyz;
+    float SelfErrPx = (Info.LODError <= 0.0) ? 0.0 : ComputeProjectedErrorPx(SelfLODWorldC, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
+    float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(ParentLODWorldC, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
     if (!(SelfErrPx <= PC.PixelErrorThreshold && ParentErrPx > PC.PixelErrorThreshold))
     {
         return;
@@ -880,12 +881,16 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
 
     if ((PC.Flags & 8u) != 0u && ML.ConeCutoff < 0.999)
     {
-        float3 WorldAxis = normalize(mul((float3x3)WorldM, float3(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2])));
-        float3 WorldApex = mul(WorldM, float4(ML.ConeApex[0], ML.ConeApex[1], ML.ConeApex[2], 1.0)).xyz;
-        float3 ToCam = normalize(WorldApex - CamU.CameraPos);
-        if (dot(ToCam, WorldAxis) >= ML.ConeCutoff)
+        float3x3 M3 = (float3x3)WorldM;
+        if (determinant(M3) > 1e-6)
         {
-            return;
+            float3 WorldAxis = TransformLocalNormalToWorld(float3(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2]), WorldM);
+            float3 WorldApex = mul(WorldM, float4(ML.ConeApex[0], ML.ConeApex[1], ML.ConeApex[2], 1.0)).xyz;
+            float3 ToCam = normalize(WorldApex - CamU.CameraPos);
+            if (dot(ToCam, WorldAxis) >= ML.ConeCutoff)
+            {
+                return;
+            }
         }
     }
 
@@ -942,7 +947,8 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
             float EffectiveOpacity = saturate(Ov.EffectParams[1] * (1.0 - Ov.EffectParams[0]));
             bDithered = (EffectiveOpacity < 0.995);
         }
-        float ProjDiamPx = (2.0 * WorldR / max(VC.z, CamU.CurrNearZ)) * PC.ProjScaleY;
+        float NearestZ = max(VC.z - WorldR, CamU.CurrNearZ);
+        float ProjDiamPx = (2.0 * WorldR / NearestZ) * PC.ProjScaleY;
         bUseSW = !bNearClip && !bMasked && !bDithered && (ProjDiamPx <= PC.SWPixelThreshold);
     }
 
@@ -1002,9 +1008,10 @@ void Phase2ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
     {
         ByteAddressBuffer LODInfoBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterLODInfoBufIdx)];
         FGPUClusterLODInfo Info = LODInfoBuf.Load<FGPUClusterLODInfo>(Cand.GlobalMeshletID * sizeof(FGPUClusterLODInfo));
-        float3 LODWorldC = mul(WorldM, float4(Info.LODBoundsCenter[0], Info.LODBoundsCenter[1], Info.LODBoundsCenter[2], 1.0)).xyz;
-        float SelfErrPx = ComputeProjectedErrorPx(LODWorldC, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
-        float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(LODWorldC, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
+        float3 SelfLODWorldC = mul(WorldM, float4(Info.SelfLODBoundsCenter[0], Info.SelfLODBoundsCenter[1], Info.SelfLODBoundsCenter[2], 1.0)).xyz;
+        float3 ParentLODWorldC = mul(WorldM, float4(Info.ParentLODBoundsCenter[0], Info.ParentLODBoundsCenter[1], Info.ParentLODBoundsCenter[2], 1.0)).xyz;
+        float SelfErrPx = (Info.LODError <= 0.0) ? 0.0 : ComputeProjectedErrorPx(SelfLODWorldC, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
+        float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(ParentLODWorldC, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
         if (!(SelfErrPx <= PC.PixelErrorThreshold && ParentErrPx > PC.PixelErrorThreshold))
         {
             return;
@@ -1045,7 +1052,8 @@ void Phase2ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
             float EffectiveOpacity = saturate(Ov.EffectParams[1] * (1.0 - Ov.EffectParams[0]));
             bDithered = (EffectiveOpacity < 0.995);
         }
-        float ProjDiamPx = (2.0 * WorldR / max(VC.z, CamU.CurrNearZ)) * PC.ProjScaleY;
+        float NearestZ = max(VC.z - WorldR, CamU.CurrNearZ);
+        float ProjDiamPx = (2.0 * WorldR / NearestZ) * PC.ProjScaleY;
         bUseSW = !bNearClip && !bMasked && !bDithered && (ProjDiamPx <= PC.SWPixelThreshold);
     }
 

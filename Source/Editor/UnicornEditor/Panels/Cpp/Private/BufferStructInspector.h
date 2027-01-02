@@ -87,7 +87,7 @@ namespace BufferInspector
         if (Name.find("BVHNodes") != FString::npos)
             return "FGPUBVHNode (64B)：Nanite 4 叉 Cluster DAG 包围体层次节点（根节点位于偏移 0）";
         if (Name.find("ClusterLODInfos") != FString::npos)
-            return "FGPUClusterLODInfo (32B)：与全局簇表 1:1 对应的 LOD 误差裁剪与分组元数据";
+            return "FGPUClusterLODInfo (48B)：与全局簇表 1:1 对应的水密 LOD 误差裁剪与双包围球元数据";
         if (Name.find("CompactedTriMeta") != FString::npos)
             return "FCompactedTriMetaGPU (8B)：紧凑三角形元数据（打包 VisID 与材质索引）";
         if (Name.find("CompactedIndices") != FString::npos)
@@ -305,7 +305,7 @@ namespace BufferInspector
                     ImGui::TableSetColumnIndex(4); ImGui::Text("%.4f", Info.ParentLODError);
                 }
                 ImGui::TableSetColumnIndex(5); ImGui::Text("(%.1f, %.1f, %.1f) r=%.1f",
-                    Info.LODBoundsCenter[0], Info.LODBoundsCenter[1], Info.LODBoundsCenter[2], Info.LODBoundsRadius);
+                    Info.SelfLODBoundsCenter[0], Info.SelfLODBoundsCenter[1], Info.SelfLODBoundsCenter[2], Info.SelfLODBoundsRadius);
             }
             ImGui::EndTable();
         }
