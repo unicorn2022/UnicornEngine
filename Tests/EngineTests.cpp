@@ -609,6 +609,21 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven 128 KB 虚拟几何簇页表、PageFault 优先队列与粗层级父簇回退测试");
     }
 
+    // Sprint3-01 [P0][ReSTIR GI]: 32B Specular ReSTIR reservoir + shared 3-Cascade SHARC tail + Half-Vector Jacobian K=2 spatial reuse
+    {
+        static_assert(sizeof(FSpecReSTIRHotReservoirGPU) == 32, "FSpecReSTIRHotReservoirGPU must be 32 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        FShaderPermutationKey K0, K1;
+        K0.SetBool("USE_RAY_QUERY", false);
+        K1.SetBool("USE_RAY_QUERY", true);
+        FShaderCompileRequest RSpec{ "/Features/LightingComposite/SpecularReflection.usf", "MainCS", EShaderFrequency::Compute };
+        check(SCM.CompilePermutation(RSpec, K0).bSuccess);
+        RSpec.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        check(SCM.CompilePermutation(RSpec, K1).bSuccess);
+        check(SCM.CompileShader({ "/Features/LightingComposite/SpecularSpatialReuse.usf", "SpecSpatialReuseCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] Specular ReSTIR 32B 镜面蓄水池、共享 3 级联 SHARC 尾跳与半角雅可比 K=2 空间复用测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

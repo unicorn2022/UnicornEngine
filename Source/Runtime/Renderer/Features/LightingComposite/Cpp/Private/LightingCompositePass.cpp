@@ -1,4 +1,5 @@
 #include "LightingCompositePass.h"
+#include "UE59ExtendedGpuTypes.h"
 #include "DynamicRHI.h"
 #include "GPUScene.h"
 #include "ShaderCompiler.h"
@@ -66,7 +67,24 @@ namespace
         uint32 bHasSkyIBL;
         float SkyIBLScale;
         uint32 Pad0;
+        uint32 SHARCUniformBufIdx;
+        uint32 SHARCTableBufIdx;
+        uint32 OutSpecReservoirBufIdx;
+        uint32 PadSpec;
     };
+
+    struct FSpecSpatialReusePC
+    {
+        uint32 UniformBufIdx;
+        uint32 SpecReservoirBufIdx;
+        uint32 InReflTexIdx;
+        uint32 DepthIdx;
+        uint32 GBufferBIdx;
+        uint32 OutReflUavIdx;
+        uint32 ViewportWidth;
+        uint32 ViewportHeight;
+    };
+    static_assert(sizeof(FSpecSpatialReusePC) == 32, "FSpecSpatialReusePC must be 32 bytes");
 
     struct FSpecReflTemporalPC
     {
@@ -159,6 +177,12 @@ bool FLightingCompositePass::Initialize(FDynamicRHI& RHI)
         SpecReflPSO = RHI.CreateComputePipelineState(
             RHI.CreateShader(EShaderFrequency::Compute, SpecOut.SpirvBytes, "MainCS", "SpecularReflection_CS"), "SpecularReflection_PSO");
     }
+    const auto SpecSpOut = SCM.CompileShader({ "/Features/LightingComposite/SpecularSpatialReuse.usf", "SpecSpatialReuseCS", EShaderFrequency::Compute });
+    if (SpecSpOut.bSuccess)
+    {
+        SpecSpatialReusePSO = RHI.CreateComputePipelineState(
+            RHI.CreateShader(EShaderFrequency::Compute, SpecSpOut.SpirvBytes, "SpecSpatialReuseCS", "SpecSpatialReuse_CS"), "SpecSpatialReuse_PSO");
+    }
     const auto SpecTempOut = SCM.CompileShader({ "/Features/LightingComposite/SpecReflTemporal.usf", "MainCS", EShaderFrequency::Compute });
     if (SpecTempOut.bSuccess)
     {
@@ -228,6 +252,7 @@ void FLightingCompositePass::ResetHistoryResources()
         SpecReflDepthNormHistory[i].reset();
         bSpecHistoryValid[i] = false;
     }
+    SpecReservoirBuffer.reset();
     SpecHistoryIdx = 0;
     CachedSpecSize = { 0, 0 };
 }
@@ -259,6 +284,12 @@ void FLightingCompositePass::EnsureSpecHistoryResources(FDynamicRHI& RHI, uint32
         SpecReflDepthNormHistory[i] = RHI.CreateTexture2D(DND);
         bSpecHistoryValid[i] = false;
     }
+    SpecReservoirBuffer = RHI.CreateBuffer({
+        static_cast<uint64>(W) * static_cast<uint64>(H) * sizeof(FSpecReSTIRHotReservoirGPU),
+        sizeof(FSpecReSTIRHotReservoirGPU),
+        EBufferUsageFlags::StorageBuffer,
+        "SpecReSTIR_HotReservoir32B"
+    });
     CachedSpecSize = { static_cast<int32>(W), static_cast<int32>(H) };
     SpecHistoryIdx = 0;
 }
@@ -276,6 +307,7 @@ void FLightingCompositePass::Shutdown()
     BRDFLUTPSO.reset();
     SkyGGXPSO.reset();
     SkyMip0PSO.reset();
+    SpecSpatialReusePSO.reset();
     SpecReflTemporalPSO.reset();
     SpecReflPSO.reset();
     CompositePSO.reset();
@@ -301,7 +333,9 @@ void FLightingCompositePass::AddToRDG(
     const FScene* Scene,
     const FGPUScene* GPUScene,
     uint64 FrameIndex,
-    bool bEnableSpecTemporal)
+    bool bEnableSpecTemporal,
+    FRHIBufferRef SharedSHARCUniformBuf,
+    FRHIBufferRef SharedSHARCTableBuf)
 {
     if (!CompositePSO || !OutputCompositeHDR.IsValid())
     {
@@ -456,8 +490,19 @@ void FLightingCompositePass::AddToRDG(
         if (bHasPrev) SpecReads.push_back({ PrevCompositeHDR, ERHIAccess::SRVCompute });
         if (bHasSky)  SpecReads.push_back({ SkyH, ERHIAccess::SRVCompute });
 
+        if (GDynamicRHI) EnsureSpecHistoryResources(*GDynamicRHI, W, H);
+        FRDGBufferHandle SpecResH;
+        if (SpecReservoirBuffer)
+        {
+            SpecResH = Builder.RegisterExternalBuffer("SpecReSTIR_HotReservoir32B", SpecReservoirBuffer, ERHIAccess::UAVCompute);
+            Builder.QueueBufferExtraction(SpecResH, ERHIAccess::SRVCompute);
+        }
+        TArray<FRDGBufferUsage> SpecBufWrites;
+        if (SpecResH.IsValid()) SpecBufWrites.push_back({ SpecResH, ERHIAccess::UAVCompute });
+
         Builder.AddPass("SpecularReflectionPass", SpecReads, { { SpecReflH, ERHIAccess::UAVCompute } },
-            [this, ActiveUB, U, GBuffer, PrevCompositeHDR, SkyH, SpecReflH, W, H, SkyIBLScale, bHasPrev, bHasSky, bEnableSpecTemporal](FRDGPassExecuteContext& Ctx)
+            {}, SpecBufWrites,
+            [this, ActiveUB, U, GBuffer, PrevCompositeHDR, SkyH, SpecReflH, W, H, SkyIBLScale, bHasPrev, bHasSky, bEnableSpecTemporal, SharedSHARCUniformBuf, SharedSHARCTableBuf](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             if (ActiveUB)
@@ -481,10 +526,48 @@ void FLightingCompositePass::AddToRDG(
             SPC.bHasPrevHDR       = bHasPrev ? 1u : 0u;
             SPC.bHasSkyIBL        = bHasSky ? 1u : 0u;
             SPC.SkyIBLScale       = SkyIBLScale;
-            SPC.Pad0              = (bEnableSpecTemporal && SpecReflTemporalPSO && GBuffer.MotionVector.IsValid()) ? 1u : 0u;
+            SPC.Pad0                   = (bEnableSpecTemporal && SpecReflTemporalPSO && GBuffer.MotionVector.IsValid()) ? 1u : 0u;
+            SPC.SHARCUniformBufIdx     = SharedSHARCUniformBuf ? SharedSHARCUniformBuf->GetBindlessIndex() : UINT32_MAX;
+            SPC.SHARCTableBufIdx       = SharedSHARCTableBuf   ? SharedSHARCTableBuf->GetBindlessIndex()   : UINT32_MAX;
+            SPC.OutSpecReservoirBufIdx = SpecReservoirBuffer   ? SpecReservoirBuffer->GetBindlessIndex()   : UINT32_MAX;
+            SPC.PadSpec                = 0u;
             Cmd.SetPushConstants(&SPC, sizeof(SPC));
             Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
         });
+
+        // 2a. K=2 GGX Half-Vector Jacobian Specular ReSTIR Spatial Reuse (Roughness in [0.08, 0.65])
+        if (SpecSpatialReusePSO && SpecResH.IsValid() && SpecReservoirBuffer)
+        {
+            FRDGTextureHandle SpatialSpecH = Builder.CreateTexture("SpecularReSTIRSpatialHDR",
+                { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage });
+            Builder.AddPass(
+                "SpecularReSTIRSpatialPass",
+                {
+                    { SpecReflH,          ERHIAccess::SRVCompute },
+                    { GBuffer.SceneDepth, ERHIAccess::SRVCompute },
+                    { GBuffer.GBufferB,   ERHIAccess::SRVCompute }
+                },
+                { { SpatialSpecH, ERHIAccess::UAVCompute } },
+                { { SpecResH, ERHIAccess::SRVCompute } },
+                {},
+                [this, ActiveUB, SpecReflH, GBuffer, SpatialSpecH, W, H](FRDGPassExecuteContext& Ctx)
+                {
+                    auto& Cmd = Ctx.RHICmdList;
+                    Cmd.SetComputePipeline(SpecSpatialReusePSO);
+                    FSpecSpatialReusePC RSPC{};
+                    RSPC.UniformBufIdx       = ActiveUB ? ActiveUB->GetBindlessIndex() : UINT32_MAX;
+                    RSPC.SpecReservoirBufIdx = SpecReservoirBuffer->GetBindlessIndex();
+                    RSPC.InReflTexIdx        = Ctx.GetTexture(SpecReflH)->GetBindlessIndex();
+                    RSPC.DepthIdx            = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+                    RSPC.GBufferBIdx         = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
+                    RSPC.OutReflUavIdx       = Ctx.GetTexture(SpatialSpecH)->GetBindlessUAVIndex();
+                    RSPC.ViewportWidth       = W;
+                    RSPC.ViewportHeight      = H;
+                    Cmd.SetPushConstants(&RSPC, sizeof(RSPC));
+                    Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
+                });
+            SpecReflH = SpatialSpecH;
+        }
 
         // 2b. Temporal accumulation on 1-SPP stochastic GGX reflections (bypassed when unified DLRR runs)
         if (bEnableSpecTemporal && SpecReflTemporalPSO && GDynamicRHI && GBuffer.MotionVector.IsValid())

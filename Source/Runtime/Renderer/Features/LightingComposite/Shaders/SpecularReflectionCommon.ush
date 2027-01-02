@@ -7,6 +7,7 @@
 #define UNICORN_SPECULAR_REFLECTION_COMMON_USH
 
 #include "/Engine/Common/Common.ush"
+#include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
 
 float3 SampleHeitz2018GGXVNDF_UE59(float3 Ve, float AlphaX, float AlphaY, float U1, float U2)
 {
@@ -49,6 +50,70 @@ float2 ComputeSpecularVirtualHitParallaxPrevUV_UE59(
     float2 VirtualPrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
     float ParallaxWeight = saturate(1.0 - Roughness / 0.45);
     return lerp(SurfacePrevUV, VirtualPrevUV, ParallaxWeight * ParallaxWeight);
+}
+
+// Exact GGX Half-Vector Reflection Reconnection Jacobian |d(omega_o^q)/d(omega_o^i)|:
+// Combines surface-area-to-solid-angle geometry factor with half-vector reflection Jacobian (V_q.H_q)/(V_i.H_i)
+float ComputeSpecularHalfVectorJacobian_UE59(
+    float3 PosQ, float3 ViewDirQ,
+    float3 PosI, float3 ViewDirI,
+    float3 HitPosX2, float3 HitNormalN2)
+{
+    float3 DiffQ = HitPosX2 - PosQ;
+    float3 DiffI = HitPosX2 - PosI;
+    float DistSqQ = dot(DiffQ, DiffQ);
+    float DistSqI = dot(DiffI, DiffI);
+    if (min(DistSqQ, DistSqI) < 16.0)
+    {
+        return 1.0; // Near-field direction-copy fallback avoids 1/r^2 singularity
+    }
+    float3 WiQ = DiffQ * rsqrt(max(DistSqQ, 1e-4));
+    float3 WiI = DiffI * rsqrt(max(DistSqI, 1e-4));
+    float3 Hq  = normalize(ViewDirQ + WiQ);
+    float3 Hi  = normalize(ViewDirI + WiI);
+
+    float VdotHQ = max(dot(ViewDirQ, Hq), 1e-3);
+    float VdotHI = max(dot(ViewDirI, Hi), 1e-3);
+    float Cos2Q  = max(abs(dot(HitNormalN2, -WiQ)), 1e-3);
+    float Cos2I  = max(abs(dot(HitNormalN2, -WiI)), 1e-3);
+
+    float GeomJ     = (Cos2Q / Cos2I) * (DistSqI / max(DistSqQ, 1e-2));
+    float HalfVecJ  = VdotHQ / VdotHI;
+    float FullJ     = GeomJ * HalfVecJ;
+    return isfinite(FullJ) ? clamp(FullJ, 0.0, 1000.0) : 0.0;
+}
+
+float EvalSpecularGGXTargetPdf_UE59(float3 N, float3 V, float3 Wi, float Roughness, float3 Radiance)
+{
+    float Lum = dot(max(Radiance, 0.0), float3(0.2126, 0.7152, 0.0722));
+    float NdotL = dot(N, Wi);
+    if (Lum <= 1e-5 || NdotL <= 1e-4)
+    {
+        return 0.0;
+    }
+    float3 H = normalize(V + Wi);
+    float NdotH = max(dot(N, H), 1e-4);
+    float Alpha = max(Roughness * Roughness, 0.0025);
+    float Alpha2 = Alpha * Alpha;
+    float Denom = NdotH * NdotH * (Alpha2 - 1.0) + 1.0;
+    float D = Alpha2 / max(PI * Denom * Denom, 1e-6);
+    return Lum * min(D, 64.0) * NdotL;
+}
+
+void StoreSpecReservoir32B(
+    RWByteAddressBuffer Buf, uint PixelIdx,
+    float3 SamplePos, float3 SampleNorm, float3 Radiance,
+    float TargetPdf, float UCW, uint M, uint Valid, float Roughness)
+{
+    FSpecReSTIRHotReservoirGPU R;
+    uint QuantR = uint(round(saturate(Roughness) * 32767.0)) & 0x7FFFu;
+    R.WeightSum               = (Valid != 0u && isfinite(UCW)) ? max(UCW, 0.0) : 0.0;
+    R.TargetPdf               = (Valid != 0u && isfinite(TargetPdf)) ? max(TargetPdf, 0.0) : 0.0;
+    R.PackedMAndRough         = (Valid != 0u ? min(M, 0xFFFFu) : 0u) | ((Valid != 0u ? 1u : 0u) << 16u) | (QuantR << 17u);
+    R.PackedRadianceRGB9E5    = (Valid != 0u) ? ReSTIRNext_PackRGB9E5(Radiance) : 0u;
+    R.SamplePos               = (Valid != 0u) ? SamplePos : float3(0.0, 0.0, 0.0);
+    R.PackedSampleNormalOct16 = ReSTIRNext_PackOctNormal16x2(SampleNorm);
+    Buf.Store<FSpecReSTIRHotReservoirGPU>(PixelIdx * sizeof(FSpecReSTIRHotReservoirGPU), R);
 }
 
 #endif

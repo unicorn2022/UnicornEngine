@@ -26,6 +26,10 @@ struct FSpecularReflectionPC
     uint bHasSkyIBL;
     float SkyIBLScale;
     uint Pad0;
+    uint SHARCUniformBufIdx;
+    uint SHARCTableBufIdx;
+    uint OutSpecReservoirBufIdx;
+    uint PadSpec;
 };
 
 [[vk::push_constant]]
@@ -76,8 +80,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWTexture2D<float4> OutRefl = BindlessStorageImages[NonUniformResourceIndex(PC.OutReflUavIdx)];
     Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
     float Depth = DepthTex.Load(int3(DTid.xy, 0)).r;
+    uint FlatPixelIdx = DTid.y * PC.ViewportWidth + DTid.x;
     if (Depth <= 1e-6 || PC.UniformBufIdx == 0xFFFFFFFFu)
     {
+        if (PC.OutSpecReservoirBufIdx != 0xFFFFFFFFu)
+        {
+            StoreSpecReservoir32B(BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirBufIdx)], FlatPixelIdx,
+                float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 1.0), float3(0.0, 0.0, 0.0), 0.0, 0.0, 0u, 0u, 1.0);
+        }
         OutRefl[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -140,6 +150,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float RoughFade = saturate((0.65 - Roughness) / 0.35);
     if (RoughFade <= 1e-3)
     {
+        if (PC.OutSpecReservoirBufIdx != 0xFFFFFFFFu)
+        {
+            StoreSpecReservoir32B(BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirBufIdx)], FlatPixelIdx,
+                float3(0.0, 0.0, 0.0), N, float3(0.0, 0.0, 0.0), 0.0, 0.0, 0u, 0u, Roughness);
+        }
         OutRefl[DTid.xy] = float4(SkyRefl, 0.0);
         return;
     }
@@ -147,12 +162,20 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     // Half-resolution checkerboard tracing for medium/high roughness (> 0.25) when temporal reconstruction is active
     if (PC.Pad0 != 0u && Roughness > 0.25 && ((DTid.x ^ DTid.y ^ U.FrameIndex) & 1u) != 0u)
     {
+        if (PC.OutSpecReservoirBufIdx != 0xFFFFFFFFu)
+        {
+            StoreSpecReservoir32B(BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirBufIdx)], FlatPixelIdx,
+                float3(0.0, 0.0, 0.0), N, float3(0.0, 0.0, 0.0), 0.0, 0.0, 0u, 0u, Roughness);
+        }
         OutRefl[DTid.xy] = float4(0.0, 0.0, 0.0, -1.0);
         return;
     }
 
     float RayBias = max(0.25, ViewDist * 0.0005);
     float3 HitColor = float3(0.0, 0.0, 0.0);
+    float3 RecordedHitPos  = WorldPos + R * 500.0;
+    float3 RecordedHitNorm = -R;
+    uint   RecordedValid   = 0u;
     float HitConf = 0.0;
     bool bUsedRT = false;
 
@@ -317,13 +340,31 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     float SunVis = (SQ.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
                     HitColor += (HitAlbedo / PI) * U.DirLightColor * U.DirLightIntensity * NdotL * SunVis;
                 }
-                HitColor += HitAlbedo * (SkyRefl * 0.35);
+                // Shared 3-Cascade SHARC World-Space Radiance Cache tail bounce for off-screen glossy reflection hits!
+                bool bUsedSHARCTail = false;
+                if (PC.SHARCUniformBufIdx != 0xFFFFFFFFu && PC.SHARCTableBufIdx != 0xFFFFFFFFu)
+                {
+                    FSHARCUniformGPU SHARCU = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)].Load<FSHARCUniformGPU>(0u);
+                    float3 CachedWorldRad = float3(0.0, 0.0, 0.0);
+                    if (QuerySHARCWorldRadiance(BindlessBuffers[NonUniformResourceIndex(PC.SHARCTableBufIdx)], SHARCU, HitPos, HitNorm, CachedWorldRad))
+                    {
+                        HitColor += min(HitAlbedo, float3(0.95, 0.95, 0.95)) * max(CachedWorldRad, 0.0) * 0.90;
+                        bUsedSHARCTail = true;
+                    }
+                }
+                if (!bUsedSHARCTail)
+                {
+                    HitColor += HitAlbedo * (SkyRefl * 0.35);
+                }
             }
 
             if (!all(isfinite(HitColor)))
             {
                 HitColor = float3(0.0, 0.0, 0.0);
             }
+            RecordedHitPos  = HitPos;
+            RecordedHitNorm = HitNorm;
+            RecordedValid   = 1u;
             HitConf = RoughFade;
         }
     }
@@ -419,6 +460,22 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                                 Texture2D PrevHDRTex = BindlessTextures[NonUniformResourceIndex(PC.PrevHDRIdx)];
                                 HitColor = PrevHDRTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
                                 HitConf = EdgeFade * RoughFade;
+                                RecordedHitPos  = HitPos;
+                                RecordedHitNorm = HitSceneN;
+                                RecordedValid   = 1u;
+                            }
+                            else if (PC.SHARCUniformBufIdx != 0xFFFFFFFFu && PC.SHARCTableBufIdx != 0xFFFFFFFFu)
+                            {
+                                FSHARCUniformGPU SHARCU = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)].Load<FSHARCUniformGPU>(0u);
+                                float3 CachedRad = float3(0.0, 0.0, 0.0);
+                                if (QuerySHARCWorldRadiance(BindlessBuffers[NonUniformResourceIndex(PC.SHARCTableBufIdx)], SHARCU, HitPos, HitSceneN, CachedRad))
+                                {
+                                    HitColor = CachedRad;
+                                    HitConf = RoughFade;
+                                    RecordedHitPos  = HitPos;
+                                    RecordedHitNorm = HitSceneN;
+                                    RecordedValid   = 1u;
+                                }
                             }
                         }
                     }
@@ -431,6 +488,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
+    if (PC.OutSpecReservoirBufIdx != 0xFFFFFFFFu)
+    {
+        float3 Wi = normalize(RecordedHitPos - WorldPos);
+        float SpecPHat = (RecordedValid != 0u) ? EvalSpecularGGXTargetPdf_UE59(N, V, Wi, Roughness, HitColor) : 0.0;
+        StoreSpecReservoir32B(
+            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirBufIdx)],
+            FlatPixelIdx, RecordedHitPos, RecordedHitNorm, HitColor, SpecPHat, 1.0,
+            (RecordedValid != 0u) ? 1u : 0u, RecordedValid, Roughness);
+    }
     float3 FinalRefl = lerp(SkyRefl, HitColor, HitConf);
     OutRefl[DTid.xy] = float4(FinalRefl, HitConf);
 }

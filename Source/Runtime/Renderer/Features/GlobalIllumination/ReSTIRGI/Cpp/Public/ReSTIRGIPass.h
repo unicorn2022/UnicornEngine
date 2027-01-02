@@ -53,6 +53,8 @@ public:
     uint32 MaxBounces = 4;
     EReSTIRGIResMode ResolutionMode = EReSTIRGIResMode::Auto;
     bool IsUsingHardwareRayQuery() const { return bHardwareRayQueryAvailable; }
+    FRHIBufferRef GetSHARCTableBuffer() const { return SHARCTableBuffer; }
+    FRHIBufferRef GetActiveSHARCUniformBuffer(uint64 InFrameIdx) const { return SHARCUniformBuffers[InFrameIdx % GMaxFramesInFlight]; }
 
 private:
     bool EnsureHistoryResources(class FDynamicRHI& RHI, uint32 HalfW, uint32 HalfH);

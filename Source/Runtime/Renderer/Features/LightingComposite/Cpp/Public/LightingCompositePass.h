@@ -39,7 +39,9 @@ public:
         const FScene* Scene = nullptr,
         const class FGPUScene* GPUScene = nullptr,
         uint64 FrameIndex = 0,
-        bool bEnableSpecTemporal = true);
+        bool bEnableSpecTemporal = true,
+        FRHIBufferRef SharedSHARCUniformBuf = nullptr,
+        FRHIBufferRef SharedSHARCTableBuf = nullptr);
 
 private:
     void EnsureSpecHistoryResources(class FDynamicRHI& RHI, uint32 W, uint32 H);
@@ -54,7 +56,9 @@ private:
     FRHISamplerRef NearestClampSampler;
     FRHIComputePipelineStateRef CompositePSO;
     FRHIComputePipelineStateRef SpecReflPSO;
+    FRHIComputePipelineStateRef SpecSpatialReusePSO;
     FRHIComputePipelineStateRef SpecReflTemporalPSO;
+    FRHIBufferRef SpecReservoirBuffer;
     FRHIComputePipelineStateRef SkyMip0PSO;
     FRHIComputePipelineStateRef SkyGGXPSO;
     FRHIComputePipelineStateRef BRDFLUTPSO;

@@ -645,7 +645,9 @@ void FRenderPipeline::RegisterBuiltinExecutors()
                 : 0.0f;
             const bool bUnifiedDLRR = (Ctx.GetStageImpl("TemporalAA", "DLSSPass") == "DLRRDenoiserPass") &&
                                       DLRRPass.IsHardwareActive();
-            LightingCompositePass.AddToRDG(Ctx.Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, CurrCompositeHDR, Ctx.View, GIModeState.GIMode, GIIntensity, SkyIBLScale, PrevCompositeHDR, &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex, !bUnifiedDLRR);
+            FRHIBufferRef SharedSHARCUBuf = GIModeState.bUseReSTIR ? ReSTIRGIPass.GetActiveSHARCUniformBuffer(Ctx.FrameIndex) : nullptr;
+            FRHIBufferRef SharedSHARCTbl  = GIModeState.bUseReSTIR ? ReSTIRGIPass.GetSHARCTableBuffer() : nullptr;
+            LightingCompositePass.AddToRDG(Ctx.Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, CurrCompositeHDR, Ctx.View, GIModeState.GIMode, GIIntensity, SkyIBLScale, PrevCompositeHDR, &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex, !bUnifiedDLRR, SharedSHARCUBuf, SharedSHARCTbl);
             FinalHDR = CurrCompositeHDR;
         }
         Ctx.SetOutputTexture("CompositeHDR", FinalHDR);

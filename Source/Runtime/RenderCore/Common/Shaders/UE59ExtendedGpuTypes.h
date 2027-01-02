@@ -170,6 +170,17 @@ struct FNanitePageFaultRequestGPU
     UNICORN_UINT InstanceHint;         // 12..15
 };
 
+// 32-byte Next-Gen Glossy Specular ReSTIR Hot Reservoir (GGX Half-Vector Jacobian Spatial Reuse)
+struct FSpecReSTIRHotReservoirGPU
+{
+    float          WeightSum;              //  0..3  (unbiased contribution weight UCW)
+    float          TargetPdf;              //  4..7  (GGX NDF * L_lum * NdotL integrand at canonical pixel)
+    UNICORN_UINT   PackedMAndRough;        //  8..11 (low16=M, bit16=Valid, bits17..31=Roughness*32767)
+    UNICORN_UINT   PackedRadianceRGB9E5;   // 12..15 (incident glossy radiance L_i(x2 -> x1))
+    UNICORN_FLOAT3 SamplePos;              // 16..27 (secondary reflection hit world position x2)
+    UNICORN_UINT   PackedSampleNormalOct16;// 28..31 (Oct16x2 secondary surface normal n2)
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -189,6 +200,7 @@ static_assert(sizeof(FSHARCAccumCellGPU) == 16, "FSHARCAccumCellGPU must be 16 b
 static_assert(sizeof(FVisTileBinCountersGPU) == 16, "FVisTileBinCountersGPU must be 16 bytes");
 static_assert(sizeof(FNanitePageTableEntryGPU) == 16, "FNanitePageTableEntryGPU must be 16 bytes");
 static_assert(sizeof(FNanitePageFaultRequestGPU) == 16, "FNanitePageFaultRequestGPU must be 16 bytes");
+static_assert(sizeof(FSpecReSTIRHotReservoirGPU) == 32, "FSpecReSTIRHotReservoirGPU must be 32 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 
