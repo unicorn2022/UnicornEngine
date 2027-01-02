@@ -985,7 +985,8 @@ struct UEditorEngine::FEditorPassSnapshotHook final : public IRDGPassSnapshotHoo
                 Cmd.SubmitBarrierBatch(Pre);
                 // RawTexture already stores unpacked floats (and unpacked VisID in RG), so use float preview PSO
                 EPinInspectMode DrawMode = static_cast<EPinInspectMode>(Req.InspectMode);
-                if (DrawMode == EPinInspectMode::UintHash || DrawMode == EPinInspectMode::UintClusterID || DrawMode == EPinInspectMode::UintPrimID)
+                if (DrawMode == EPinInspectMode::UintHash || DrawMode == EPinInspectMode::UintClusterID ||
+                    DrawMode == EPinInspectMode::UintPrimID || DrawMode == EPinInspectMode::UintMaterialDepth)
                 {
                     DrawMode = EPinInspectMode::RawPassthrough;
                 }

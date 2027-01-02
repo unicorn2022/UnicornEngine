@@ -1,0 +1,146 @@
+// ============================================================================
+// GPU-Driven Visibility Debug Export (On-Demand RDG Culled When Unused)
+// Merges HW VisBuffer (R32_UINT) + SW VisBuffer64 into 3 R32_UINT debug views:
+//   - VisibilityBuffer_Merged : winning packed VisID ((VisClusterIdx+1)<<7 | PrimID)
+//   - Visibility_ClusterID    : temporally stable ((GlobalMeshletID+1)<<7 | PrimID)
+//   - Visibility_MaterialDepth: 1-based MaterialIndex + 1 (0 = sky/empty)
+// ============================================================================
+#define UNICORN_SKIP_DEFAULT_BINDLESS_TEX0
+#define UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+[[vk::binding(0, 0)]] Texture2D<uint>   BindlessUintTextures[];
+[[vk::binding(2, 0)]] RWTexture2D<uint> BindlessUintStorageImages[];
+
+struct FVisDebugExportPC
+{
+    uint CameraBufferIdx;
+    uint VisBufferSrvIdx;
+    uint VisBuffer64Idx;
+    uint InstanceBufferIdx;
+    uint MeshletBufferIdx;
+    uint MeshletInstanceBufferIdx;
+    uint VertexPoolIdx;
+    uint IndexPoolIdx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+    uint OutVisBufUavIdx;
+    uint OutClusterIDUavIdx;
+    uint OutMatDepthUavIdx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FVisDebugExportPC> PC;
+
+float3 ComputeClipBaryDbg(float2 NDC, float3 E0, float3 E1, float3 E2)
+{
+    float3 Ray = float3(NDC.x, NDC.y, 1.0);
+    float3 W = float3(dot(E0, Ray), dot(E1, Ray), dot(E2, Ray));
+    float Sum = W.x + W.y + W.z;
+    return (abs(Sum) > 1e-12) ? (W / Sum) : float3(1.0, 0.0, 0.0);
+}
+
+float EvalPackedDepthDbg(
+    uint PackedID,
+    float2 NDC,
+    float4x4 ViewProj,
+    ByteAddressBuffer MLInstBuf,
+    ByteAddressBuffer MLBuf,
+    ByteAddressBuffer InstBuf,
+    ByteAddressBuffer VBuf,
+    ByteAddressBuffer IBuf)
+{
+    uint MeshletInstID = (PackedID >> 7u) - 1u;
+    uint LocalPrimID   = PackedID & 0x7Fu;
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+    FTriangleIndicesGPU Tri  = IBuf.Load<FTriangleIndicesGPU>((ML.FirstDrawIndex + LocalPrimID * 3u) * sizeof(FUIntElemGPU));
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    FStaticMeshVertexGPU V0 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I0) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V1 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I1) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V2 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I2) * sizeof(FStaticMeshVertexGPU));
+    float4 C0 = mul(ViewProj, mul(WorldMat, float4(V0.Position, 1.0)));
+    float4 C1 = mul(ViewProj, mul(WorldMat, float4(V1.Position, 1.0)));
+    float4 C2 = mul(ViewProj, mul(WorldMat, float4(V2.Position, 1.0)));
+    float3 H0 = float3(C0.x, C0.y, C0.w);
+    float3 H1 = float3(C1.x, C1.y, C1.w);
+    float3 H2 = float3(C2.x, C2.y, C2.w);
+    float3 B = ComputeClipBaryDbg(NDC, cross(H1, H2), cross(H2, H0), cross(H0, H1));
+    return saturate((C0.z * B.x + C1.z * B.y + C2.z * B.z) / max(C0.w * B.x + C1.w * B.y + C2.w * B.z, 1e-7));
+}
+
+uint ResolveWinningVisIDDbg(
+    uint2 Px,
+    float2 NDC,
+    float4x4 ViewProj,
+    ByteAddressBuffer MLInstBuf,
+    ByteAddressBuffer MLBuf,
+    ByteAddressBuffer InstBuf,
+    ByteAddressBuffer VBuf,
+    ByteAddressBuffer IBuf)
+{
+    uint HWPacked = BindlessUintTextures[NonUniformResourceIndex(PC.VisBufferSrvIdx)].Load(int3(int2(Px), 0));
+    uint Packed = HWPacked;
+    if (PC.VisBuffer64Idx != 0xFFFFFFFFu)
+    {
+        uint FlatIdx = Px.y * PC.ViewportWidth + Px.x;
+        uint2 Entry2 = BindlessBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].Load<FUInt64ElemGPU>(FlatIdx * sizeof(FUInt64ElemGPU)).Value;
+        if ((Entry2.x | Entry2.y) != 0u)
+        {
+            float SWDepth = asfloat(Entry2.y);
+            if (HWPacked == 0u || SWDepth > EvalPackedDepthDbg(HWPacked, NDC, ViewProj, MLInstBuf, MLBuf, InstBuf, VBuf, IBuf))
+            {
+                Packed = Entry2.x;
+            }
+        }
+    }
+    return Packed;
+}
+
+[numthreads(8, 8, 1)]
+void MainCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.ViewportWidth || DTid.y >= PC.ViewportHeight)
+    {
+        return;
+    }
+
+    ByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer VBuf      = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    ByteAddressBuffer IBuf      = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
+
+    FVisResolveCameraGPU CamU = CamBuf.Load<FVisResolveCameraGPU>(0u);
+    float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
+    float2 NDC   = (float2(DTid.xy) + 0.5) * InvVP * 2.0 - 1.0;
+
+    uint Packed = ResolveWinningVisIDDbg(DTid.xy, NDC, UnpackMat4(CamU.ViewProj), MLInstBuf, MLBuf, InstBuf, VBuf, IBuf);
+
+    RWTexture2D<uint> OutVisBuf    = BindlessUintStorageImages[NonUniformResourceIndex(PC.OutVisBufUavIdx)];
+    RWTexture2D<uint> OutClusterID = BindlessUintStorageImages[NonUniformResourceIndex(PC.OutClusterIDUavIdx)];
+    RWTexture2D<uint> OutMatDepth  = BindlessUintStorageImages[NonUniformResourceIndex(PC.OutMatDepthUavIdx)];
+
+    if (Packed == 0u)
+    {
+        OutVisBuf[DTid.xy]    = 0u;
+        OutClusterID[DTid.xy] = 0u;
+        OutMatDepth[DTid.xy]  = 0u;
+        return;
+    }
+
+    uint MeshletInstID = (Packed >> 7u) - 1u;
+    uint LocalPrimID   = Packed & 0x7Fu;
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+
+    OutVisBuf[DTid.xy]    = Packed;
+    OutClusterID[DTid.xy] = ((Pair.GlobalMeshletID + 1u) << 7u) | LocalPrimID;
+    OutMatDepth[DTid.xy]  = ML.MaterialIndex + 1u;
+}

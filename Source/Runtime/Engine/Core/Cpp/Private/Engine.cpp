@@ -668,6 +668,26 @@ FEngineInitParams UEngine::ParseCommandLine(int Argc, char** Argv, bool bIsEdito
         else if (std::strcmp(Argv[i], "--pt-bounces") == 0) P.PTBounces = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 1, 16));
         else if (std::strcmp(Argv[i], "--pt-accum-frames") == 0) P.PTAccumFrames = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
         else if (std::strcmp(Argv[i], "--camera-preset") == 0) P.CameraPreset = std::atoi(Argv[++i]);
+        else if (std::strcmp(Argv[i], "--camera-pos") == 0)
+        {
+            float CX = 0.0f, CY = 0.0f, CZ = 0.0f;
+            if (std::sscanf(Argv[++i], "%f,%f,%f", &CX, &CY, &CZ) == 3)
+            {
+                P.bHasCameraOverride = true;
+                P.CameraPosOverride = FVector(CX, CY, CZ);
+            }
+        }
+        else if (std::strcmp(Argv[i], "--camera-rot") == 0)
+        {
+            float Yaw = 0.0f, Pitch = 0.0f;
+            if (std::sscanf(Argv[++i], "%f,%f", &Yaw, &Pitch) == 2)
+            {
+                P.bHasCameraRotOverride = true;
+                P.CameraYawOverride = Yaw;
+                P.CameraPitchOverride = Pitch;
+            }
+        }
+        else if (std::strcmp(Argv[i], "--inspect-pin") == 0) P.InspectPinOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--dump-frame") == 0) P.DumpFramePath = Argv[++i];
         else if (std::strcmp(Argv[i], "--width") == 0) P.InitialW = static_cast<uint32>(std::max(64, std::atoi(Argv[++i])));
         else if (std::strcmp(Argv[i], "--height") == 0) P.InitialH = static_cast<uint32>(std::max(64, std::atoi(Argv[++i])));
@@ -1076,6 +1096,20 @@ int32 UEngine::Run(const FEngineInitParams& Params)
     if (InitParams.CameraPreset >= 0)
     {
         ActiveWorld->ApplyCameraPreset(InitParams.CameraPreset);
+        ActiveWorld->UpdateSceneGraphAndSyncScene(0.0f, /*bAdvancePrevTransforms=*/false);
+    }
+    if (InitParams.bHasCameraOverride || InitParams.bHasCameraRotOverride)
+    {
+        if (InitParams.bHasCameraOverride)
+        {
+            ActiveWorld->Camera.Position = InitParams.CameraPosOverride;
+        }
+        if (InitParams.bHasCameraRotOverride)
+        {
+            ActiveWorld->Camera.YawDeg = InitParams.CameraYawOverride;
+            ActiveWorld->Camera.PitchDeg = InitParams.CameraPitchOverride;
+        }
+        ActiveWorld->SyncCameraToNode();
         ActiveWorld->UpdateSceneGraphAndSyncScene(0.0f, /*bAdvancePrevTransforms=*/false);
     }
 
@@ -1817,7 +1851,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
             Builder.QueueTextureExtraction(TargetHandle, ERHIAccess::Present);
         }
 
-        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, "", FrameIndex, &FrameStageImpls, FramePipelineMode, /*bUseAssetMode=*/false);
+        Pipeline.BuildFrame(Builder, FrameScene, GPUScene, View, TargetHandle, EPinInspectMode::RawPassthrough, InitParams.InspectPinOverride, FrameIndex, &FrameStageImpls, FramePipelineMode, /*bUseAssetMode=*/false);
         if (RawGameMode)
         {
             RawGameMode->OnEnqueueUIPass(Builder, TargetHandle, VPSize, UiSnapshot);

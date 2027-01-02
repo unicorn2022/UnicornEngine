@@ -26,7 +26,8 @@ enum class EPinInspectMode : uint32
     OctNormalRaw     = 18,
     UintClusterID    = 19,
     UintPrimID       = 20,
-    RawFloatDump     = 21
+    RawFloatDump     = 21,
+    UintMaterialDepth = 22
 };
 
 class FPinInspectPass final : public FRenderPass

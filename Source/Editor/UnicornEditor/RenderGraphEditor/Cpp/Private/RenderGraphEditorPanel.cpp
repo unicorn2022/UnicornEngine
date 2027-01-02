@@ -91,6 +91,9 @@ namespace
             Out.push_back({ "GBuffer: 粗糙度 (Roughness)", "Roughness", EPinInspectMode::Roughness });
             if (StageId == "Visibility")
             {
+                Out.push_back({ "可见性缓冲 (VBuffer)", "VisibilityBuffer", EPinInspectMode::UintHash });
+                Out.push_back({ "几何簇 ID (Cluster-ID)", "ClusterID", EPinInspectMode::UintClusterID });
+                Out.push_back({ "材质深度 (Material-Depth)", "MaterialDepth", EPinInspectMode::UintMaterialDepth });
                 Out.push_back({ "GBuffer: 自发光 (Emissive)", "Emissive", EPinInspectMode::HDRACES });
                 Out.push_back({ "GBuffer: 环境遮蔽 (AO)", "AmbientOcclusion", EPinInspectMode::AmbientOcclusion });
                 Out.push_back({ "场景深度 (SceneDepth)", "SceneDepth", EPinInspectMode::SceneDepth });
@@ -455,7 +458,7 @@ void SRenderGraphEditor::Draw(
     ImGui::SameLine();
     if (ViewMode == ERenderGraphViewMode::StageView)
     {
-        ImGui::TextDisabled("  右键节点切换实现 | Ctrl+右键切换输出预览 | Ctrl+悬停查看详情");
+        ImGui::TextDisabled("  右键节点切换实现/预览 | Ctrl+悬停查看详情");
     }
     else
     {
@@ -876,7 +879,7 @@ void SRenderGraphEditor::Draw(
                 IM_COL32(255, 255, 255, 255), "预览中");
         }
 
-        // Interaction: right-click switches impl, Ctrl+right-click switches output preview, left-drag moves node, Ctrl+hover tooltip
+        // Interaction: right-click opens unified impl & preview menu, left-drag moves node, Ctrl+hover tooltip
         if (bNodeHovered)
         {
             if (IO.KeyCtrl)
@@ -889,17 +892,9 @@ void SRenderGraphEditor::Draw(
             {
                 SelectedStageId = Slot.StageId;
                 bStageJustClicked = true;
-                bStageFocusDetailsRequested = false; // Do NOT steal focus from context/preview popup!
-                if (IO.KeyCtrl)
-                {
-                    PreviewMenuStageId = Slot.StageId;
-                    ImGui::OpenPopup("##StagePreviewMenu");
-                }
-                else
-                {
-                    ContextMenuStageId = Slot.StageId;
-                    ImGui::OpenPopup("##StageContextMenu");
-                }
+                bStageFocusDetailsRequested = false; // Do NOT steal focus from context popup!
+                ContextMenuStageId = Slot.StageId;
+                ImGui::OpenPopup("##StageContextMenu");
             }
             if (!IO.KeyAlt && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && DraggingStageId.empty())
             {
@@ -964,7 +959,7 @@ void SRenderGraphEditor::Draw(
 
     DL->PopClipRect();
 
-    // Right-click popup to hot-swap stage implementation or disable to NullRenderPass
+    // Unified right-click popup: hot-swap stage implementation AND switch intermediate output preview
     if (ImGui::BeginPopup("##StageContextMenu"))
     {
         const FRenderStageSlot* Slot = FRenderStageRegistry::Get().FindStageSlot(ContextMenuStageId);
@@ -1000,23 +995,14 @@ void SRenderGraphEditor::Draw(
                     StatusToastTimer = Hint.empty() ? 2.5f : 4.0f;
                 }
             }
-        }
-        ImGui::EndPopup();
-    }
 
-    // Ctrl+Right-click popup to switch intermediate output preview for this stage
-    if (ImGui::BeginPopup("##StagePreviewMenu"))
-    {
-        const FRenderStageSlot* Slot = FRenderStageRegistry::Get().FindStageSlot(PreviewMenuStageId);
-        if (Slot)
-        {
-            const FRenderPass* P = Pipeline.GetActivePass(Slot->StageId);
-            const bool bIsNull = !P || P->GetDesc().bIsNullImplementation;
-            const auto Opts = GetStagePreviewOptions(Slot->StageId, P);
+            const FRenderPass* ActivePass = Pipeline.GetActivePass(Slot->StageId);
+            const bool bIsNull = !ActivePass || ActivePass->GetDesc().bIsNullImplementation;
+            const auto Opts = GetStagePreviewOptions(Slot->StageId, ActivePass);
             const auto PublishedPins = Pipeline.GetPublishedPinNames();
 
-            ImGui::TextDisabled("%s — 切换输出预览", Slot->DisplayName.ToString().c_str());
             ImGui::Separator();
+            ImGui::TextDisabled("输出预览");
             if (ImGui::MenuItem("最终输出 (正常渲染)", nullptr, !InOutInspect.IsActive()))
             {
                 InOutInspect.Clear();
@@ -1025,17 +1011,14 @@ void SRenderGraphEditor::Draw(
             }
             if (bIsNull)
             {
-                ImGui::Separator();
                 ImGui::MenuItem("(当前阶段已关闭，无可用输出)", nullptr, false, false);
             }
             else if (Opts.empty())
             {
-                ImGui::Separator();
                 ImGui::MenuItem("(最终输出阶段)", nullptr, false, false);
             }
             else
             {
-                ImGui::Separator();
                 for (const auto& Opt : Opts)
                 {
                     const bool bAvailable = PublishedPins.empty() ||

@@ -102,6 +102,7 @@ void FReSTIRPTPass::ResetHistoryResources()
     CachedSize = { 0, 0 };
     HistoryReadIdx = 0;
     bHasPrevCamera = false;
+    bHasRenderedAnyFrame = false;
 }
 
 bool FReSTIRPTPass::Initialize(FDynamicRHI& RHI)
@@ -385,10 +386,14 @@ FRDGTextureHandle FReSTIRPTPass::AddToRDG(
     // Register all persistent buffers as first-class RDG resources for exact barriers
     FRDGBufferHandle CurrSurfH = Builder.RegisterExternalBuffer("RPT_CurrSurf",   CurrSurfBuf, bHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::UAVCompute);
     FRDGBufferHandle PrevSurfH = Builder.RegisterExternalBuffer("RPT_PrevSurf",   PrevSurfBuf, bHistoryValid[PrevIdx] ? ERHIAccess::SRVCompute : ERHIAccess::UAVCompute);
-    FRDGBufferHandle InitResH  = Builder.RegisterExternalBuffer("RPT_InitRes",    InitResBuf,  ERHIAccess::UAVCompute);
+    FRDGBufferHandle InitResH  = Builder.RegisterExternalBuffer("RPT_InitRes",    InitResBuf,  bHasRenderedAnyFrame ? ERHIAccess::SRVCompute : ERHIAccess::UAVCompute);
     FRDGBufferHandle CurrResH  = Builder.RegisterExternalBuffer("RPT_CurrRes",    CurrResBuf,  bHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::UAVCompute);
     FRDGBufferHandle PrevResH  = Builder.RegisterExternalBuffer("RPT_PrevRes",    PrevResBuf,  bHistoryValid[PrevIdx] ? ERHIAccess::SRVCompute : ERHIAccess::UAVCompute);
-    FRDGBufferHandle SpatResH  = Builder.RegisterExternalBuffer("RPT_SpatialRes", SpatResBuf,  ERHIAccess::UAVCompute);
+    FRDGBufferHandle SpatResH  = Builder.RegisterExternalBuffer("RPT_SpatialRes", SpatResBuf,  bHasRenderedAnyFrame ? ERHIAccess::SRVCompute : ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(CurrSurfH, ERHIAccess::SRVCompute);
+    Builder.QueueBufferExtraction(CurrResH,  ERHIAccess::SRVCompute);
+    Builder.QueueBufferExtraction(InitResH,  ERHIAccess::SRVCompute);
+    Builder.QueueBufferExtraction(SpatResH,  ERHIAccess::SRVCompute);
 
     const uint32 GroupsX = (W + 7u) / 8u;
     const uint32 GroupsY = (H + 7u) / 8u;
@@ -509,6 +514,7 @@ FRDGTextureHandle FReSTIRPTPass::AddToRDG(
     }
 
     bHistoryValid[CurrIdx] = true;
+    bHasRenderedAnyFrame = true;
     HistoryReadIdx = CurrIdx;
     PrevViewProjUnjit = View.ViewProjMatrixUnjittered;
     PrevCameraPos = View.CameraPosition;

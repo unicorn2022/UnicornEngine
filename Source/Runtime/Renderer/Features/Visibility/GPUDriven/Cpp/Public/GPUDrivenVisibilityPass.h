@@ -14,6 +14,13 @@ struct FGPUCullStats
     bool   bValid                = false;
 };
 
+struct FVisibilityDebugOutputs
+{
+    FRDGTextureHandle VisibilityBuffer;
+    FRDGTextureHandle ClusterID;
+    FRDGTextureHandle MaterialDepth;
+};
+
 class FGPUDrivenVisibilityPass final : public FRenderPass
 {
 public:
@@ -45,7 +52,8 @@ public:
         FRDGTextureHandle* OutHiZHandle = nullptr,
         uint64 FrameIndex = 0,
         const FScene* SceneForSync = nullptr,
-        FVirtualShadowMapPass* AsyncEarlyVSMPass = nullptr);
+        FVirtualShadowMapPass* AsyncEarlyVSMPass = nullptr,
+        FVisibilityDebugOutputs* OutDebugOutputs = nullptr);
 
     void RebuildHiZAfterDynamicDepth(
         FRDGBuilder& Builder,
@@ -89,6 +97,7 @@ private:
     FRHIComputePipelineStateRef VisTileRadixSortPSO;
     FRHIComputePipelineStateRef ResolveSimpleTilePSO;
     FRHIComputePipelineStateRef ResolveComplexTilePSO;
+    FRHIComputePipelineStateRef VisDebugExportPSO;
     FRHIBufferRef SimpleTileListBuffer;
     FRHIBufferRef ComplexTileListBuffer;
     FRHIBufferRef SortedSimpleTileListBuffer;

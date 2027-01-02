@@ -79,7 +79,7 @@ FVSOutput MainVS(FVSInput Input)
     return Out;
 }
 
-FGBufferOutput MainPS(FVSOutput Input)
+FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
 {
     FGBufferOutput Out;
     uint AlbedoTexIdx = PC.PackTexIndices & 0xFFFFu;
@@ -132,6 +132,10 @@ FGBufferOutput MainPS(FVSOutput Input)
     float ClearCoat      = float(Input.ExtraParams.w & 0xFFFFu) / 65535.0;
     float ClearCoatRough = float(Input.ExtraParams.w >> 16u) / 65535.0;
     float3 WorldN = normalize(Input.WorldNormal);
+    if (!bIsFrontFace)
+    {
+        WorldN = -WorldN;
+    }
     if (NormalTexIdx != 0xFFFFu)
     {
         float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].Sample(Samp, Input.UV).rgb * 2.0 - 1.0;

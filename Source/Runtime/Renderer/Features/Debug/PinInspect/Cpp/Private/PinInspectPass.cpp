@@ -21,7 +21,8 @@ namespace
     {
         return Mode == EPinInspectMode::UintHash ||
                Mode == EPinInspectMode::UintClusterID ||
-               Mode == EPinInspectMode::UintPrimID;
+               Mode == EPinInspectMode::UintPrimID ||
+               Mode == EPinInspectMode::UintMaterialDepth;
     }
 }
 

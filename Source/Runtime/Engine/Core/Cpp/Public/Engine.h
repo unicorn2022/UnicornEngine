@@ -53,6 +53,12 @@ struct FEngineInitParams
     uint32 PTBounces = 0;
     uint32 PTAccumFrames = 0;
     FString DumpFramePath;      // Optional PNG output path for visual regression
+    FString InspectPinOverride; // Optional published RDG pin preview override
+    bool bHasCameraOverride = false;
+    FVector CameraPosOverride = FVector::ZeroVector();
+    float CameraYawOverride = 0.0f;
+    float CameraPitchOverride = 0.0f;
+    bool bHasCameraRotOverride = false;
     int32 CameraPreset = -1;    // Optional camera preset index (0..3)
     uint32 InstanceCount = 1;
     uint32 LightCount = 16;

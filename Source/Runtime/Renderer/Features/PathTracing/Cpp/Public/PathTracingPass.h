@@ -134,6 +134,7 @@ private:
     FIntPoint CachedSize{ 0, 0 };
     uint32 HistoryReadIdx = 0;
     bool bHistoryValid[2]{ false, false };
+    bool bHasRenderedAnyFrame = false;
     FMatrix PrevViewProjUnjit = FMatrix::Identity();
     FVector PrevCameraPos = FVector::ZeroVector();
     bool bHasPrevCamera = false;

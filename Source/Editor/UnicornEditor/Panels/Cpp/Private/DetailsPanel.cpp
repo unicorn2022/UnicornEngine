@@ -82,7 +82,7 @@ namespace
         }
 
         // 1. Read-only current stage & active implementation header
-        // (left-click selects stage, right-click switches impl, Ctrl+right-click switches output preview)
+        // (left-click selects stage, right-click opens unified impl & output preview menu)
         const FString CurrentImpl = Graph.GetStageImpl(ActiveSlot->StageId, "NullRenderPass");
         const FRenderPass* ActivePass = Pipeline.GetPassByTypeName(ActiveSlot->StageId, CurrentImpl);
         {
@@ -105,7 +105,7 @@ namespace
             DL->AddText(nullptr, ImGui::GetFontSize() * 0.82f, ImVec2(CardP0.x + 25.0f * Scale, CardP0.y + 24.0f * Scale),
                 EditorUI::UiHexCol32(0xCBD5E1), ("当前实现: " + ImplLabel).c_str());
             DL->AddText(nullptr, ImGui::GetFontSize() * 0.76f, ImVec2(CardP0.x + 25.0f * Scale, CardP0.y + 40.0f * Scale),
-                EditorUI::UiHexCol32(0x7C889C), "右键特效图节点切换实现 · Ctrl+右键切换输出预览");
+                EditorUI::UiHexCol32(0x7C889C), "右键特效图节点切换实现与输出预览");
             ImGui::Dummy(ImVec2(CardW, CardH + 4.0f * Scale));
         }
 

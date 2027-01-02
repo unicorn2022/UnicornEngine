@@ -582,12 +582,16 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float3 WV0 = mul(WMat, float4(V0.Position, 1.0)).xyz;
                 float3 WV1 = mul(WMat, float4(V1.Position, 1.0)).xyz;
                 float3 WV2 = mul(WMat, float4(V2.Position, 1.0)).xyz;
-                TriArea = 0.5 * length(cross(WV1 - WV0, WV2 - WV0));
+                float3 EdgeCross = cross(WV1 - WV0, WV2 - WV0);
+                float EdgeLen = length(EdgeCross);
+                TriArea = 0.5 * EdgeLen;
                 float TriUVArea = 0.5 * abs((V1.UV.x - V0.UV.x) * (V2.UV.y - V0.UV.y) - (V2.UV.x - V0.UV.x) * (V1.UV.y - V0.UV.y));
                 ConeWidth += ConeSpreadAngle * Q.CommittedRayT();
 
                 HitN = TransformLocalNormalToWorld(LocalN, WMat);
                 if (dot(HitN, RayDir) > 0.0) HitN = -HitN;
+                float3 GeomN = (EdgeLen > 1e-6) ? (EdgeCross / EdgeLen) : HitN;
+                if (dot(GeomN, RayDir) > 0.0) GeomN = -GeomN;
                 float HitNdotV = max(abs(dot(HitN, RayDir)), 0.1);
                 float ConeLambda = 0.5 * log2(max(TriUVArea, 1e-10) / max(TriArea, 1e-6)) + log2(max(ConeWidth / HitNdotV, 1e-4));
 
@@ -658,6 +662,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                             float3 B = cross(HitN, T);
                             HitN = normalize(T * NMap.x + B * NMap.y + HitN * NMap.z);
                         }
+                    }
+                    float NdotVGuard = dot(HitN, -RayDir);
+                    if (NdotVGuard < 0.02)
+                    {
+                        HitN = normalize(HitN + (-RayDir) * (0.02 - NdotVGuard));
+                    }
+                    if (dot(HitN, GeomN) < 0.0)
+                    {
+                        HitN = normalize(lerp(HitN, GeomN, 0.5));
                     }
                 }
                 ConeSpreadAngle += Roughness * 0.25;

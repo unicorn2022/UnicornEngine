@@ -513,10 +513,12 @@ void FRenderPipeline::RegisterBuiltinExecutors()
     RegisterStageExecutor("Visibility", [this](FRenderStageBuildContext& Ctx)
     {
         FRDGTextureHandle HiZHandle;
+        FVisibilityDebugOutputs VisDebug;
         const bool bUseGPUDriven = (Ctx.ImplTypeName != "ForwardVisibilityPass") && Ctx.GPUScene.IsValid();
         FGBufferTargets GBuffer = bUseGPUDriven
             ? GPUDrivenVisPass.AddToRDG(Ctx.Builder, Ctx.GPUScene, Ctx.View, &HiZHandle, Ctx.FrameIndex, &Ctx.Scene,
-                (Ctx.GetStageImpl("Shadow", "CascadedShadowPass") == "VirtualShadowMapPass") ? &VirtualShadowMapPass : nullptr)
+                (Ctx.GetStageImpl("Shadow", "CascadedShadowPass") == "VirtualShadowMapPass") ? &VirtualShadowMapPass : nullptr,
+                &VisDebug)
             : ForwardVisPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
 
         const bool bDrewSkeletal = (Ctx.GetStageImpl("SkeletalSkinning", "SkeletalSkinningPass") == "SkeletalSkinningPass") &&
@@ -554,6 +556,18 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         if (HiZHandle.IsValid())
         {
             Ctx.Blackboard.PublishPin("HiZPyramid", HiZHandle, static_cast<uint32>(EPinInspectMode::HiZPyramid));
+        }
+        if (VisDebug.VisibilityBuffer.IsValid())
+        {
+            Ctx.Blackboard.PublishPin("VisibilityBuffer", VisDebug.VisibilityBuffer, static_cast<uint32>(EPinInspectMode::UintHash));
+        }
+        if (VisDebug.ClusterID.IsValid())
+        {
+            Ctx.Blackboard.PublishPin("ClusterID", VisDebug.ClusterID, static_cast<uint32>(EPinInspectMode::UintClusterID));
+        }
+        if (VisDebug.MaterialDepth.IsValid())
+        {
+            Ctx.Blackboard.PublishPin("MaterialDepth", VisDebug.MaterialDepth, static_cast<uint32>(EPinInspectMode::UintMaterialDepth));
         }
     });
 

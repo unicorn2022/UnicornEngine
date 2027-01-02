@@ -46,6 +46,17 @@ float3 HashUintToColor(uint V)
     return float3(R, G, B) * 0.8 + 0.15;
 }
 
+float3 MaterialIndexToColor(uint MatID1Based)
+{
+    if (MatID1Based == 0u) return float3(0.0, 0.0, 0.0);
+    // Golden-angle hue spacing gives adjacent material slots distinct high-contrast colors
+    float H = frac(float(MatID1Based) * 0.61803398875);
+    float S = 0.72;
+    float V = 0.88 - 0.16 * float(MatID1Based & 1u);
+    float3 P = abs(frac(H + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return V * lerp(float3(1.0, 1.0, 1.0), saturate(P - 1.0), S);
+}
+
 float4 MainPS(FVSOutput Input) : SV_TARGET
 {
     Texture2D<uint> Tex = BindlessUintTextures[NonUniformResourceIndex(PC.TexIdx)];
@@ -70,6 +81,10 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     if (PC.InspectMode == 20u) // UintPrimID
     {
         return float4(HashUintToColor((Val > 0u) ? ((Val & 0x7Fu) + 1u) : 0u), 1.0);
+    }
+    if (PC.InspectMode == 22u) // UintMaterialDepth (1-based MaterialIndex)
+    {
+        return float4(MaterialIndexToColor(Val), 1.0);
     }
     return float4(HashUintToColor(Val), 1.0);
 }

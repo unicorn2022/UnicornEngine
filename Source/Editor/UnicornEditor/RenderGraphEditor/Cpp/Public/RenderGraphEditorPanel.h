@@ -76,7 +76,6 @@ private:
     TMap<FString, FVec2> RayTracingNodePos;
     ERenderGraphViewMode ViewMode = ERenderGraphViewMode::StageView;
     FString ContextMenuStageId;
-    FString PreviewMenuStageId;
     FString DraggingStageId;
     FString SelectedStageId = "GlobalIllumination";
     bool bStageJustClicked = false;
