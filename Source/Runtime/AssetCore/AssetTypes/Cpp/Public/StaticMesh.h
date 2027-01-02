@@ -100,12 +100,21 @@ struct FMaterialAssetData
     }
 };
 
+struct FNaniteCompressedPageMeta
+{
+    uint32 ClusterOffset     = 0;
+    uint32 ClusterCount      = 0;
+    uint32 UncompressedBytes = 0;
+    uint32 CompressedBytes   = 0;
+};
+
 struct FClusterDAGData
 {
     TArray<FMeshlet> Clusters;                  // Level 0 clusters first, then Level 1..Root
     TArray<FGPUClusterLODInfo> ClusterLODInfos; // 1:1 parallel with Clusters
     TArray<uint32> ClusterDrawIndices;          // Flat vertex index stream (into LODs[0].Vertices)
     TArray<FGPUBVHNode> BVHNodes;               // Flat 4-ary BVH tree (Root always at index 0)
+    TArray<FNaniteCompressedPageMeta> VirtualPages; // Optional pre-sliced 128 KB LZ4 page metadata
     uint32 Level0ClusterCount = 0;
     uint32 MaxLODLevel = 0;
 

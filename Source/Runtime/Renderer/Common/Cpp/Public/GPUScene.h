@@ -3,6 +3,7 @@
 #include "Scene.h"
 #include "SharedGpuTypes.h"
 #include "RDGBuilder.h"
+#include "NanitePageStreaming.h"
 
 struct FSkinnedRTInstanceInput;
 
@@ -83,6 +84,10 @@ public:
     uint32 GetMaxBVHDepth() const { return MaxBVHDepth; }
     uint32 GetVirtualPageCount() const { return VirtualPageCount; }
     uint32 GetResidentPageCount() const { return ResidentPageCount; }
+    uint64 GetCompressedStreamingArchiveBytes() const { return AsyncPageStreamer.GetTotalCompressedBytes(); }
+    uint32 PumpVirtualPageStreaming(class FRHICommandList* OptionalCmd, uint64 FrameIndex);
+    FNaniteAsyncPageStreamer& GetAsyncPageStreamer() { return AsyncPageStreamer; }
+    const TArray<FNanitePageTableEntryGPU>& GetHostPageTableEntries() const { return HostPageTableEntries; }
     bool HasVirtualClusterPages() const
     {
         return ClusterPageTableBuffer && MeshletVirtualPageBuffer && PageFaultQueueBuffer && PageFaultCountBuffer && VirtualPageCount > 0;
@@ -108,11 +113,21 @@ public:
     FRHIBufferRef IndexPoolBuffer;
     FRHIBufferRef MeshletUniqueVerticesBuffer;
     FRHIBufferRef MeshletLocalTrianglesBuffer;
-    // UE 5.9 128 KB Virtual Geometry Cluster Page Streaming Pool
+    // UE 5.9 128 KB Virtual Geometry Cluster Page Streaming Pool + Background LZ4 & Ring Staging Queue
     FRHIBufferRef ClusterPageTableBuffer;
     FRHIBufferRef MeshletVirtualPageBuffer;
     FRHIBufferRef PageFaultQueueBuffer;
     FRHIBufferRef PageFaultCountBuffer;
+    FRHIBufferRef PageStreamingStagingRingBuffer;
+    FRHIBufferRef PageStreamingPhysicalPoolBuffer;
+    FRHIBufferRef PageFaultReadbackBuffers[GMaxFramesInFlight];
+    FRHIBufferRef PageFaultCountReadbackBuffers[GMaxFramesInFlight];
+    bool bPageFaultReadbackReady[GMaxFramesInFlight]{};
+    uint32 StagingRingCursor = 0;
+    uint32 MaxPhysicalPagesCapacity = 0;
+    FNaniteAsyncPageStreamer AsyncPageStreamer;
+    TArray<FNanitePageTableEntryGPU> HostPageTableEntries;
+    TArray<uint64> HostPageLastTouchedFrame;
     FRHIComputePipelineStateRef ClearPageFaultsPSO;
     FRHIComputePipelineStateRef ResolvePageFaultsPSO;
     uint32 StreamingPoolBudgetMB = 256;

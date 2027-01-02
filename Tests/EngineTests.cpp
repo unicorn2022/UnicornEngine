@@ -1,3 +1,4 @@
+#include "NanitePageStreaming.h"
 #include "SVGFDenoiserPass.h"
 #include "ReSTIRGIPass.h"
 #include "TSRPass.h"
@@ -701,6 +702,63 @@ int main()
         check(SCM.CompileShader(InitOn).bSuccess);
         check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf", "MainCS", EShaderFrequency::Compute }).bSuccess);
         UNICORN_LOG(LogTemp, Display, "[PASS] Sprint3-28 基于SVGF时域方差与二阶平面梯度的自适应0/1/2-SPP可变率ReSTIR编译与状态验证");
+    }
+
+    // Sprint3-Commit29: Self-Contained 128 KB RFC LZ4 Codec + Multi-Threaded Async Page Streamer & Staging Ring Queue
+    {
+        constexpr size_t kPageBytes = 128u * 1024u;
+        TArray<uint8> OrigPage(kPageBytes, 0u);
+        for (size_t i = 0; i < kPageBytes; ++i)
+        {
+            OrigPage[i] = static_cast<uint8>(((i / 16u) * 13u + (i % 16u)) & 0xFFu);
+            if ((i % 64u) < 24u) OrigPage[i] = static_cast<uint8>((i % 8u) * 7u);
+        }
+        const TArray<uint8> Compressed = FLZ4ClusterPageCodec::CompressBlock(OrigPage.data(), OrigPage.size());
+        check(!Compressed.empty() && Compressed.size() < (kPageBytes * 65u / 100u));
+
+        TArray<uint8> Decoded(kPageBytes, 0xAAu);
+        check(FLZ4ClusterPageCodec::DecompressBlock(Compressed.data(), Compressed.size(), Decoded.data(), kPageBytes));
+        check(std::memcmp(OrigPage.data(), Decoded.data(), kPageBytes) == 0);
+        check(!FLZ4ClusterPageCodec::DecompressBlock(Compressed.data(), Compressed.size() / 2u, Decoded.data(), kPageBytes));
+
+        TArray<FNaniteCompressedClusterPage> MockPages(6);
+        for (uint32 p = 0; p < 6u; ++p)
+        {
+            TArray<uint8> PageBuf(16384u, static_cast<uint8>(p + 1u));
+            for (size_t b = 0; b < PageBuf.size(); b += 37u) PageBuf[b] = static_cast<uint8>((b + p) & 0xFFu);
+            MockPages[p].VirtualPageIndex  = p;
+            MockPages[p].UncompressedSize  = static_cast<uint32>(PageBuf.size());
+            MockPages[p].ClusterOffset     = p * 16u;
+            MockPages[p].ClusterCount      = 16u;
+            MockPages[p].CompressedPayload = FLZ4ClusterPageCodec::CompressBlock(PageBuf.data(), PageBuf.size());
+        }
+        FNaniteAsyncPageStreamer Streamer;
+        Streamer.Start(MockPages, 2u);
+        check(Streamer.IsRunning());
+        check(Streamer.GetTotalCompressedBytes() < Streamer.GetTotalUncompressedBytes());
+
+        FNanitePageFaultRequestGPU Faults[5]{
+            { 1u, 100u,  1u, 0u },
+            { 3u, 9500u, 1u, 0u },
+            { 1u, 200u,  1u, 0u },
+            { 4u, 4200u, 1u, 0u },
+            { 2u, 800u,  1u, 0u }
+        };
+        const uint32 Enq = Streamer.EnqueueFaultRequests(Faults, 5u);
+        check(Enq == 4u);
+        Streamer.WaitUntilIdleForTests();
+
+        TArray<FNaniteDecodedPageUpload> Ready;
+        check(Streamer.PopCompletedUploads(8u, Ready) == 4u);
+        for (const auto& Up : Ready)
+        {
+            check(Up.DecompressedPayload.size() == 16384u);
+            check(Up.DecompressedPayload[1] == static_cast<uint8>(Up.VirtualPageIndex + 1u));
+        }
+        Streamer.Stop();
+        check(!Streamer.IsRunning());
+        UNICORN_LOG(LogTemp, Display, "[PASS] Sprint3-29 128KB虚拟几何簇页LZ4无损编解码(压缩后=%zuB/%.1f%%)与双线程异步Staging流式队列测试",
+            Compressed.size(), 100.0 * double(Compressed.size()) / double(kPageBytes));
     }
 
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering

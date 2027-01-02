@@ -506,15 +506,24 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
     InstanceCount = static_cast<uint32>(Instances.size());
     MeshletInstanceCount = static_cast<uint32>(MeshletInstances.size());
 
-    // Partition deduplicated meshlet clusters into fixed 128 KB Virtual Geometry Pages (Root Pages pinned + fine pages streamable)
+    // Partition deduplicated meshlet clusters into fixed 128 KB Virtual Geometry Pages,
+    // compress each 128 KB page via RFC LZ4, and launch multi-threaded FNaniteAsyncPageStreamer!
+    AsyncPageStreamer.Stop();
+    HostPageTableEntries.clear();
+    HostPageLastTouchedFrame.clear();
+    StagingRingCursor = 0;
     VirtualPageCount = 0;
     ResidentPageCount = 0;
     if (!Meshlets.empty())
     {
         TArray<FNanitePageTableEntryGPU> PageEntries;
+        TArray<FNaniteCompressedClusterPage> CompressedPages;
         TArray<uint32> MeshletToPage(Meshlets.size(), 0u);
         const uint64 MaxResidentPages = std::max<uint64>(
             1ull, (static_cast<uint64>(StreamingPoolBudgetMB) * 1024ull * 1024ull) / kNaniteVirtualPageSizeBytes);
+
+        TArray<uint8> RawPageScratch;
+        RawPageScratch.reserve(kNaniteVirtualPageSizeBytes);
 
         for (const auto& MR : UniqueModelRanges)
         {
@@ -523,7 +532,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             const uint32 EndOffset = MR.MeshletOffset + MR.MeshletCount;
             while (CurOffset < EndOffset)
             {
-                uint32 PageBytes = 0u;
+                RawPageScratch.clear();
                 uint32 PageClusters = 0u;
                 bool bContainsCoarseRoot = false;
                 while ((CurOffset + PageClusters) < EndOffset)
@@ -535,21 +544,55 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                         static_cast<uint32>(sizeof(FGPUMeshlet) + sizeof(FGPUClusterLODInfo)) +
                         VCnt * static_cast<uint32>(sizeof(FStaticMeshVertex)) +
                         ML.TriangleCount * 4u;
-                    if (PageClusters > 0u && (PageBytes + EstClusterBytes) > kNaniteVirtualPageSizeBytes)
+                    if (PageClusters > 0u && (RawPageScratch.size() + EstClusterBytes) > kNaniteVirtualPageSizeBytes)
                     {
                         break;
                     }
-                    PageBytes += EstClusterBytes;
-                    if (!ClusterLODInfos.empty() && MIdx < ClusterLODInfos.size() && ClusterLODInfos[MIdx].ParentLODError >= 1e20f)
+                    const uint8* MLPtr = reinterpret_cast<const uint8*>(&ML);
+                    RawPageScratch.insert(RawPageScratch.end(), MLPtr, MLPtr + sizeof(FGPUMeshlet));
+                    if (MIdx < ClusterLODInfos.size())
                     {
-                        bContainsCoarseRoot = true;
+                        const uint8* LODPtr = reinterpret_cast<const uint8*>(&ClusterLODInfos[MIdx]);
+                        RawPageScratch.insert(RawPageScratch.end(), LODPtr, LODPtr + sizeof(FGPUClusterLODInfo));
+                        if (ClusterLODInfos[MIdx].ParentLODError >= 1e20f)
+                        {
+                            bContainsCoarseRoot = true;
+                        }
                     }
+                    const uint32 UvOff = ML.FirstUniqueVertex;
+                    if ((UvOff + VCnt) <= MeshletUniqueVerts.size())
+                    {
+                        for (uint32 lv = 0; lv < VCnt; ++lv)
+                        {
+                            const uint32 GVertIdx = MR.BaseVertex + MeshletUniqueVerts[UvOff + lv];
+                            if (GVertIdx < Vertices.size() && (RawPageScratch.size() + sizeof(FStaticMeshVertex)) <= kNaniteVirtualPageSizeBytes)
+                            {
+                                const uint8* VPtr = reinterpret_cast<const uint8*>(&Vertices[GVertIdx]);
+                                RawPageScratch.insert(RawPageScratch.end(), VPtr, VPtr + sizeof(FStaticMeshVertex));
+                            }
+                        }
+                    }
+                    const uint32 LtWordOff = ML.FirstDrawIndex / 3u;
+                    const uint32 TriWords = ML.TriangleCount;
+                    if ((LtWordOff + TriWords) <= MeshletLocalTris.size() &&
+                        (RawPageScratch.size() + TriWords * sizeof(uint32)) <= kNaniteVirtualPageSizeBytes)
+                    {
+                        const uint8* TPtr = reinterpret_cast<const uint8*>(MeshletLocalTris.data() + LtWordOff);
+                        RawPageScratch.insert(RawPageScratch.end(), TPtr, TPtr + TriWords * sizeof(uint32));
+                    }
+
                     MeshletToPage[MIdx] = static_cast<uint32>(PageEntries.size());
                     ++PageClusters;
                 }
-                // Coarse tail / root clusters are always pinned resident; fine pages stay resident up to StreamingPoolBudgetMB
+                if (RawPageScratch.empty())
+                {
+                    RawPageScratch.resize(64u, 0u);
+                }
+
+                const uint32 VPageIdx = static_cast<uint32>(PageEntries.size());
                 const bool bIsTailRoot = ((CurOffset + PageClusters) == EndOffset) || bContainsCoarseRoot;
                 const bool bResident = bIsTailRoot || (ResidentPageCount < MaxResidentPages);
+
                 FNanitePageTableEntryGPU PTE{};
                 PTE.PhysicalPageIndex    = bResident ? ResidentPageCount : 0xFFFFFFFFu;
                 PTE.FlagsAndHierarchyLvl = (bResident ? 1u : 0u) | (bIsTailRoot ? 2u : 0u);
@@ -557,11 +600,26 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
                 PTE.ClusterCount         = PageClusters;
                 if (bResident) ++ResidentPageCount;
                 PageEntries.push_back(PTE);
+
+                FNaniteCompressedClusterPage CPage;
+                CPage.VirtualPageIndex  = VPageIdx;
+                CPage.UncompressedSize  = static_cast<uint32>(RawPageScratch.size());
+                CPage.ClusterOffset     = CurOffset;
+                CPage.ClusterCount      = PageClusters;
+                CPage.bRootPinned       = bIsTailRoot;
+                CPage.CompressedPayload = FLZ4ClusterPageCodec::CompressBlock(RawPageScratch.data(), RawPageScratch.size());
+                CompressedPages.push_back(std::move(CPage));
+
                 CurOffset += PageClusters;
             }
         }
 
         VirtualPageCount = static_cast<uint32>(PageEntries.size());
+        MaxPhysicalPagesCapacity = static_cast<uint32>(std::max<uint64>(ResidentPageCount + 8ull, std::min<uint64>(MaxResidentPages, VirtualPageCount + 8ull)));
+        HostPageTableEntries = PageEntries;
+        HostPageLastTouchedFrame.assign(VirtualPageCount, 0ull);
+        AsyncPageStreamer.Start(std::move(CompressedPages), 2u);
+
         ClusterPageTableBuffer = RHI.CreateBuffer(
             { static_cast<uint64>(VirtualPageCount) * sizeof(FNanitePageTableEntryGPU), sizeof(FNanitePageTableEntryGPU),
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "Nanite_128KB_ClusterPageTable" },
@@ -572,11 +630,35 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
             MeshletToPage.data());
         PageFaultQueueBuffer = RHI.CreateBuffer(
             { static_cast<uint64>(kMaxNanitePageFaultRequests) * sizeof(FNanitePageFaultRequestGPU), sizeof(FNanitePageFaultRequestGPU),
-              EBufferUsageFlags::StorageBuffer, "Nanite_PageFaultPriorityQueue" });
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferSrc, "Nanite_PageFaultPriorityQueue" });
         const uint32 ZeroFaultCnt = 0u;
         PageFaultCountBuffer = RHI.CreateBuffer(
-            { 16, 4, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "Nanite_PageFaultCount" },
+            { 16, 4, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst | EBufferUsageFlags::TransferSrc, "Nanite_PageFaultCount" },
             &ZeroFaultCnt);
+
+        // 8-slot x 128 KB Ring Staging Upload Queue (1 MB CpuVisible | TransferSrc) + Resident Physical Page Pool
+        PageStreamingStagingRingBuffer = RHI.CreateBuffer(
+            { static_cast<uint64>(FNaniteAsyncPageStreamer::kStagingRingSlots) * kNaniteVirtualPageSizeBytes, 16,
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible | EBufferUsageFlags::TransferSrc,
+              "Nanite_128KB_StagingUploadRing" });
+        const uint32 BoundedPhysPoolPages = std::min<uint32>(MaxPhysicalPagesCapacity, 64u);
+        PageStreamingPhysicalPoolBuffer = RHI.CreateBuffer(
+            { static_cast<uint64>(std::max(1u, BoundedPhysPoolPages)) * kNaniteVirtualPageSizeBytes, 16,
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
+              "Nanite_128KB_PhysicalPagePool" });
+
+        for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+        {
+            PageFaultReadbackBuffers[s] = RHI.CreateBuffer(
+                { 64ull * sizeof(FNanitePageFaultRequestGPU), sizeof(FNanitePageFaultRequestGPU),
+                  EBufferUsageFlags::TransferDst | EBufferUsageFlags::CpuVisible,
+                  FString("Nanite_PageFaultReadback_") + std::to_string(s) });
+            PageFaultCountReadbackBuffers[s] = RHI.CreateBuffer(
+                { 16, 4, EBufferUsageFlags::TransferDst | EBufferUsageFlags::CpuVisible,
+                  FString("Nanite_PageFaultCountReadback_") + std::to_string(s) },
+                &ZeroFaultCnt);
+            bPageFaultReadbackReady[s] = false;
+        }
 
         auto& SCM = FShaderCompilerManager::Get();
         const auto ClrPF = SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteClusterPageStreaming.usf", "ClearNanitePageFaultsCS", EShaderFrequency::Compute });
@@ -1305,6 +1387,7 @@ void FGPUScene::AddDynamicSyncToRDG(
         [this, &RHI, &Scene, InputsCopy = std::move(InputsCopy), Slot](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
+        PumpVirtualPageStreaming(&Cmd, Slot);
         bool bTLASDirty = false;
         bool bEmissiveDirty = false;
         SyncInstanceTransforms(Cmd, Scene, &bTLASDirty, &bEmissiveDirty, &RHI);
@@ -1490,8 +1573,128 @@ void FGPUScene::AddDynamicSyncToRDG(
     }, /*bNeverCull=*/true);
 }
 
+uint32 FGPUScene::PumpVirtualPageStreaming(FRHICommandList* OptionalCmd, uint64 FrameIndex)
+{
+    if (HostPageTableEntries.empty())
+    {
+        return 0u;
+    }
+
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    if (bPageFaultReadbackReady[Slot] &&
+        PageFaultCountReadbackBuffers[Slot] && PageFaultReadbackBuffers[Slot] &&
+        PageFaultCountReadbackBuffers[Slot]->GetMappedData() && PageFaultReadbackBuffers[Slot]->GetMappedData())
+    {
+        const uint32 FaultCnt = std::min<uint32>(
+            64u, *static_cast<const uint32*>(PageFaultCountReadbackBuffers[Slot]->GetMappedData()));
+        if (FaultCnt > 0u)
+        {
+            const auto* Reqs = static_cast<const FNanitePageFaultRequestGPU*>(PageFaultReadbackBuffers[Slot]->GetMappedData());
+            AsyncPageStreamer.EnqueueFaultRequests(Reqs, FaultCnt);
+        }
+        bPageFaultReadbackReady[Slot] = false;
+    }
+
+    TArray<FNaniteDecodedPageUpload> ReadyUploads;
+    const uint32 Uploaded = AsyncPageStreamer.PopCompletedUploads(FNaniteAsyncPageStreamer::kStagingRingSlots, ReadyUploads);
+    if (Uploaded > 0u)
+    {
+        uint8* MappedStaging = (PageStreamingStagingRingBuffer)
+            ? static_cast<uint8*>(PageStreamingStagingRingBuffer->GetMappedData())
+            : nullptr;
+        const uint32 PoolPhysCap = std::max(1u, std::min<uint32>(MaxPhysicalPagesCapacity, 64u));
+
+        for (const auto& Up : ReadyUploads)
+        {
+            if (Up.VirtualPageIndex >= HostPageTableEntries.size()) continue;
+            auto& PTE = HostPageTableEntries[Up.VirtualPageIndex];
+            uint32 PhysIdx = PTE.PhysicalPageIndex;
+
+            if ((PTE.FlagsAndHierarchyLvl & 1u) == 0u)
+            {
+                if (ResidentPageCount < MaxPhysicalPagesCapacity)
+                {
+                    PhysIdx = ResidentPageCount++;
+                }
+                else
+                {
+                    uint32 VictimVPage = UINT32_MAX;
+                    uint64 OldestTouch = UINT64_MAX;
+                    for (uint32 v = 0; v < static_cast<uint32>(HostPageTableEntries.size()); ++v)
+                    {
+                        const uint32 Flags = HostPageTableEntries[v].FlagsAndHierarchyLvl;
+                        if ((Flags & 1u) != 0u && (Flags & 2u) == 0u && v != Up.VirtualPageIndex)
+                        {
+                            if (HostPageLastTouchedFrame[v] < OldestTouch)
+                            {
+                                OldestTouch = HostPageLastTouchedFrame[v];
+                                VictimVPage = v;
+                            }
+                        }
+                    }
+                    if (VictimVPage != UINT32_MAX)
+                    {
+                        PhysIdx = HostPageTableEntries[VictimVPage].PhysicalPageIndex;
+                        HostPageTableEntries[VictimVPage].PhysicalPageIndex = 0xFFFFFFFFu;
+                        HostPageTableEntries[VictimVPage].FlagsAndHierarchyLvl &= ~1u;
+                    }
+                    else
+                    {
+                        PhysIdx = Up.VirtualPageIndex % PoolPhysCap;
+                    }
+                }
+                PTE.PhysicalPageIndex = PhysIdx;
+                PTE.FlagsAndHierarchyLvl |= 1u;
+            }
+            HostPageLastTouchedFrame[Up.VirtualPageIndex] = FrameIndex;
+
+            const uint32 RingSlot = (StagingRingCursor++) % FNaniteAsyncPageStreamer::kStagingRingSlots;
+            const uint64 StagingOffset = static_cast<uint64>(RingSlot) * kNaniteVirtualPageSizeBytes;
+            const uint64 CopyBytes = std::min<uint64>(Up.DecompressedPayload.size(), kNaniteVirtualPageSizeBytes);
+            if (MappedStaging && CopyBytes > 0u)
+            {
+                std::memcpy(MappedStaging + StagingOffset, Up.DecompressedPayload.data(), CopyBytes);
+            }
+            if (OptionalCmd && PageStreamingStagingRingBuffer && PageStreamingPhysicalPoolBuffer && CopyBytes > 0u)
+            {
+                const uint64 DstPhysOffset = static_cast<uint64>(PhysIdx % PoolPhysCap) * kNaniteVirtualPageSizeBytes;
+                OptionalCmd->CopyBuffer(PageStreamingStagingRingBuffer, StagingOffset, PageStreamingPhysicalPoolBuffer, DstPhysOffset, CopyBytes);
+            }
+        }
+
+        if (OptionalCmd && ClusterPageTableBuffer)
+        {
+            OptionalCmd->UpdateBuffer(
+                ClusterPageTableBuffer,
+                HostPageTableEntries.data(),
+                static_cast<uint64>(HostPageTableEntries.size()) * sizeof(FNanitePageTableEntryGPU));
+        }
+    }
+
+    if (OptionalCmd && PageFaultCountBuffer && PageFaultQueueBuffer &&
+        PageFaultCountReadbackBuffers[Slot] && PageFaultReadbackBuffers[Slot])
+    {
+        OptionalCmd->CopyBuffer(PageFaultCountBuffer, 0, PageFaultCountReadbackBuffers[Slot], 0, sizeof(uint32));
+        OptionalCmd->CopyBuffer(PageFaultQueueBuffer, 0, PageFaultReadbackBuffers[Slot], 0, 64ull * sizeof(FNanitePageFaultRequestGPU));
+        bPageFaultReadbackReady[Slot] = true;
+    }
+
+    return Uploaded;
+}
+
 void FGPUScene::Shutdown()
 {
+    AsyncPageStreamer.Stop();
+    HostPageTableEntries.clear();
+    HostPageLastTouchedFrame.clear();
+    PageStreamingStagingRingBuffer.reset();
+    PageStreamingPhysicalPoolBuffer.reset();
+    for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
+    {
+        PageFaultReadbackBuffers[s].reset();
+        PageFaultCountReadbackBuffers[s].reset();
+        bPageFaultReadbackReady[s] = false;
+    }
     EmissiveNormalizePSO.reset();
     EmissiveGlobalScanPSO.reset();
     EmissiveBlockScanPSO.reset();
