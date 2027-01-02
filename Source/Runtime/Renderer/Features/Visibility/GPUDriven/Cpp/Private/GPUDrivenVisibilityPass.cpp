@@ -35,8 +35,12 @@ namespace
         uint32 VisibleClusterCountBufIdx;
         float SWPixelThreshold;
         uint32 OverrideBufferIdx;
+        uint32 ClusterPageTableBufIdx;
+        uint32 MeshletPageMapBufIdx;
+        uint32 PageFaultQueueBufIdx;
+        uint32 PageFaultCountBufIdx;
     };
-    static_assert(sizeof(FHierarchyCullPC) == 112, "FHierarchyCullPC must be 112 bytes");
+    static_assert(sizeof(FHierarchyCullPC) == 128, "FHierarchyCullPC must be 128 bytes");
 
     struct FNaniteSWRasterPC
     {
@@ -1080,6 +1084,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.FillBuffer(DrawCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(OccludedCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(OccludedInstanceCountBuffer, 0, 4, 0);
+        if (GPUScene.HasVirtualClusterPages()) Cmd.FillBuffer(GPUScene.PageFaultCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(VisibleClusterCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(SWClusterCountBuffer, 0, 4, 0);
         Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
@@ -1154,8 +1159,12 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             PersPC.DrawArgsBufIdx      = CandidateClusterBuffer->GetBindlessIndex();
             PersPC.DrawCountBufIdx     = CandidateClusterCountBuffer->GetBindlessIndex();
             PersPC.MaxQueueCapacity    = HierarchyQueueCapacity;
-            PersPC.PixelErrorThreshold = 1.0f;
-            PersPC.ProjScaleY          = ProjScaleY;
+            PersPC.PixelErrorThreshold    = 1.0f;
+            PersPC.ProjScaleY             = ProjScaleY;
+            PersPC.ClusterPageTableBufIdx = GPUScene.HasVirtualClusterPages() ? GPUScene.ClusterPageTableBuffer->GetBindlessIndex()   : 0xFFFFFFFFu;
+            PersPC.MeshletPageMapBufIdx   = GPUScene.HasVirtualClusterPages() ? GPUScene.MeshletVirtualPageBuffer->GetBindlessIndex() : 0xFFFFFFFFu;
+            PersPC.PageFaultQueueBufIdx   = GPUScene.HasVirtualClusterPages() ? GPUScene.PageFaultQueueBuffer->GetBindlessIndex()     : 0xFFFFFFFFu;
+            PersPC.PageFaultCountBufIdx   = GPUScene.HasVirtualClusterPages() ? GPUScene.PageFaultCountBuffer->GetBindlessIndex()     : 0xFFFFFFFFu;
             Cmd.SetComputePipeline(PersistentHierarchyCullPSO);
             Cmd.SetPushConstants(&PersPC, sizeof(PersPC));
             const uint32 PersistentGroups = std::clamp((SceneInstCount + 15u) / 16u, 4u, 64u);
@@ -1627,8 +1636,12 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                     PersPC.DrawArgsBufIdx      = OccludedListBuffer->GetBindlessIndex();
                     PersPC.DrawCountBufIdx     = OccludedCountBuffer->GetBindlessIndex();
                     PersPC.MaxQueueCapacity    = HierarchyQueueCapacity;
-                    PersPC.PixelErrorThreshold = 1.0f;
-                    PersPC.ProjScaleY          = ProjScaleY;
+                    PersPC.PixelErrorThreshold    = 1.0f;
+                    PersPC.ProjScaleY             = ProjScaleY;
+                    PersPC.ClusterPageTableBufIdx = GPUScene.HasVirtualClusterPages() ? GPUScene.ClusterPageTableBuffer->GetBindlessIndex()   : 0xFFFFFFFFu;
+                    PersPC.MeshletPageMapBufIdx   = GPUScene.HasVirtualClusterPages() ? GPUScene.MeshletVirtualPageBuffer->GetBindlessIndex() : 0xFFFFFFFFu;
+                    PersPC.PageFaultQueueBufIdx   = GPUScene.HasVirtualClusterPages() ? GPUScene.PageFaultQueueBuffer->GetBindlessIndex()     : 0xFFFFFFFFu;
+                    PersPC.PageFaultCountBufIdx   = GPUScene.HasVirtualClusterPages() ? GPUScene.PageFaultCountBuffer->GetBindlessIndex()     : 0xFFFFFFFFu;
                     Cmd.SetComputePipeline(PersistentHierarchyCullPSO);
                     Cmd.SetPushConstants(&PersPC, sizeof(PersPC));
                     Cmd.Dispatch(std::clamp((SceneInstCount + 31u) / 32u, 2u, 32u), 1u, 1u);
@@ -2182,6 +2195,46 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.EndRendering();
     });
     } // end fallback graphics VisResolve
+
+    if (GPUScene.HasVirtualClusterPages() && GPUScene.ResolvePageFaultsPSO)
+    {
+        FRDGBufferHandle PageTblH = Builder.RegisterExternalBuffer("Nanite_ClusterPageTable", GPUScene.ClusterPageTableBuffer, ERHIAccess::UAVCompute);
+        FRDGBufferHandle FaultQH  = Builder.RegisterExternalBuffer("Nanite_PageFaultQueue",   GPUScene.PageFaultQueueBuffer,   ERHIAccess::UAVCompute);
+        FRDGBufferHandle FaultCntH= Builder.RegisterExternalBuffer("Nanite_PageFaultCount",   GPUScene.PageFaultCountBuffer,   ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(PageTblH,  ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(FaultQH,   ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(FaultCntH, ERHIAccess::UAVCompute);
+
+        Builder.AddPass("GPUDriven_NanitePageStreamingResolve",
+            {}, {},
+            { { FaultQH, ERHIAccess::SRVCompute }, { FaultCntH, ERHIAccess::SRVCompute } },
+            { { PageTblH, ERHIAccess::UAVCompute } },
+            [&GPUScene, FrameIndex](FRDGPassExecuteContext& Ctx)
+        {
+            struct FNanitePageStreamPC
+            {
+                uint32 PageTableBufIdx;
+                uint32 PageFaultQueueBufIdx;
+                uint32 PageFaultCountBufIdx;
+                uint32 MaxFaultRequests;
+                uint32 VirtualPageCount;
+                uint32 FrameIndex;
+                uint32 AutoPromoteBudget;
+                uint32 Pad0;
+            } SPC{};
+            SPC.PageTableBufIdx      = GPUScene.ClusterPageTableBuffer->GetBindlessIndex();
+            SPC.PageFaultQueueBufIdx = GPUScene.PageFaultQueueBuffer->GetBindlessIndex();
+            SPC.PageFaultCountBufIdx = GPUScene.PageFaultCountBuffer->GetBindlessIndex();
+            SPC.MaxFaultRequests     = FGPUScene::kMaxNanitePageFaultRequests;
+            SPC.VirtualPageCount     = GPUScene.GetVirtualPageCount();
+            SPC.FrameIndex           = static_cast<uint32>(FrameIndex);
+            SPC.AutoPromoteBudget    = 16u; // Stream up to 16 x 128 KB (2 MB/frame) virtual cluster pages smoothly
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.SetComputePipeline(GPUScene.ResolvePageFaultsPSO);
+            Cmd.SetPushConstants(&SPC, sizeof(SPC));
+            Cmd.Dispatch((FGPUScene::kMaxNanitePageFaultRequests + 63u) / 64u, 1u, 1u);
+        });
+    }
 
     // Advance Hi-Z ping-pong state for next frame
     HiZReadIdx = WriteIdx;

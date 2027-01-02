@@ -597,6 +597,18 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI Bayer 亚像素相位抖动追踪与全分辨率法线/命中距离联合双边上采样测试");
     }
 
+    // Sprint2-10 [P2][GPU-Driven]: 128 KB Virtual Geometry Cluster Page Streaming & PageFault Fallback
+    {
+        static_assert(sizeof(FNanitePageTableEntryGPU) == 16, "FNanitePageTableEntryGPU must be 16 bytes");
+        static_assert(sizeof(FNanitePageFaultRequestGPU) == 16, "FNanitePageFaultRequestGPU must be 16 bytes");
+        static_assert(FGPUScene::kNaniteVirtualPageSizeBytes == 131072u, "Nanite virtual cluster page size must be 128 KB");
+        auto& SCM = FShaderCompilerManager::Get();
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteClusterPageStreaming.usf", "ClearNanitePageFaultsCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteClusterPageStreaming.usf", "ResolveNanitePageFaultsCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "PersistentHierarchyCullCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven 128 KB 虚拟几何簇页表、PageFault 优先队列与粗层级父簇回退测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

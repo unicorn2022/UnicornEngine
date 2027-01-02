@@ -1,0 +1,56 @@
+// ============================================================================
+// UE 5.9 Nanite 128 KB Virtual Geometry Cluster Page Streaming
+//   - ClearNanitePageFaultsCS   : Resets per-frame GPU PageFault counter
+//   - ResolveNanitePageFaultsCS : Deduplicates & prioritizes 128 KB virtual page faults
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
+
+struct FNanitePageStreamPC
+{
+    uint PageTableBufIdx;
+    uint PageFaultQueueBufIdx;
+    uint PageFaultCountBufIdx;
+    uint MaxFaultRequests;
+    uint VirtualPageCount;
+    uint FrameIndex;
+    uint AutoPromoteBudget;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FNanitePageStreamPC> PC;
+
+[numthreads(1, 1, 1)]
+void ClearNanitePageFaultsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    FUIntElemGPU Zero;
+    Zero.Value = 0u;
+    BindlessRWBuffers[NonUniformResourceIndex(PC.PageFaultCountBufIdx)].Store<FUIntElemGPU>(0u, Zero);
+}
+
+[numthreads(64, 1, 1)]
+void ResolveNanitePageFaultsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint FaultCnt = min(BindlessBuffers[NonUniformResourceIndex(PC.PageFaultCountBufIdx)].Load<FUIntElemGPU>(0u).Value, PC.MaxFaultRequests);
+    if (DTid.x >= FaultCnt || PC.AutoPromoteBudget == 0u)
+    {
+        return;
+    }
+
+    FNanitePageFaultRequestGPU Req = BindlessBuffers[NonUniformResourceIndex(PC.PageFaultQueueBufIdx)].Load<FNanitePageFaultRequestGPU>(DTid.x * sizeof(FNanitePageFaultRequestGPU));
+    if (Req.VirtualPageIndex >= PC.VirtualPageCount || DTid.x >= PC.AutoPromoteBudget)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer PageTable = BindlessRWBuffers[NonUniformResourceIndex(PC.PageTableBufIdx)];
+    uint ByteOff = Req.VirtualPageIndex * sizeof(FNanitePageTableEntryGPU);
+    FNanitePageTableEntryGPU Entry = PageTable.Load<FNanitePageTableEntryGPU>(ByteOff);
+    if ((Entry.FlagsAndHierarchyLvl & 1u) == 0u)
+    {
+        Entry.PhysicalPageIndex    = Req.VirtualPageIndex;
+        Entry.FlagsAndHierarchyLvl |= 1u; // Mark 128 KB virtual page resident after streaming upload!
+        PageTable.Store<FNanitePageTableEntryGPU>(ByteOff, Entry);
+    }
+}

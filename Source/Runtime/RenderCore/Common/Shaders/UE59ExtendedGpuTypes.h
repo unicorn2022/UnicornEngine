@@ -152,6 +152,24 @@ struct FVisTileBinCountersGPU
     UNICORN_UINT TotalTiles;       // 12..15
 };
 
+// 16-byte Nanite 128 KB Virtual Geometry Cluster Page Table Entry
+struct FNanitePageTableEntryGPU
+{
+    UNICORN_UINT PhysicalPageIndex;    //  0..3  (0xFFFFFFFF = paged out / non-resident)
+    UNICORN_UINT FlagsAndHierarchyLvl; //  4..7  (bit0=bResident, bit1=bRootPinned, bits8..15=HierarchyDepth)
+    UNICORN_UINT ClusterOffset;        //  8..11 (first global meshlet in this 128 KB virtual page)
+    UNICORN_UINT ClusterCount;         // 12..15 (clusters packed into this 128 KB virtual page)
+};
+
+// 16-byte GPU -> Host Nanite Streaming Page-Fault Priority Queue Request
+struct FNanitePageFaultRequestGPU
+{
+    UNICORN_UINT VirtualPageIndex;     //  0..3
+    UNICORN_UINT PriorityKey;          //  4..7  (quantized projected screen error * 1024 for max-priority streaming)
+    UNICORN_UINT FrameIndex;           //  8..11
+    UNICORN_UINT InstanceHint;         // 12..15
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -169,6 +187,8 @@ static_assert(sizeof(FReSTIRPrevCameraGPU) == 80, "FReSTIRPrevCameraGPU must be 
 static_assert(sizeof(FPersistentHierarchyQueueStateGPU) == 16, "FPersistentHierarchyQueueStateGPU must be 16 bytes");
 static_assert(sizeof(FSHARCAccumCellGPU) == 16, "FSHARCAccumCellGPU must be 16 bytes");
 static_assert(sizeof(FVisTileBinCountersGPU) == 16, "FVisTileBinCountersGPU must be 16 bytes");
+static_assert(sizeof(FNanitePageTableEntryGPU) == 16, "FNanitePageTableEntryGPU must be 16 bytes");
+static_assert(sizeof(FNanitePageFaultRequestGPU) == 16, "FNanitePageFaultRequestGPU must be 16 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 

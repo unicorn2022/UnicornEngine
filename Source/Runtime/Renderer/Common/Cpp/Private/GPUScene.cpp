@@ -4,6 +4,7 @@
 #include "ShaderCompiler.h"
 #include "SkeletalSkinningPass.h"
 #include "MeshProcessor.h"
+#include "UE59ExtendedGpuTypes.h"
 
 static_assert(sizeof(FStaticMeshVertex) == 48, "FStaticMeshVertex must be 48 bytes for VisibilityResolve");
 
@@ -504,6 +505,89 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
     UniqueMeshletCount = static_cast<uint32>(Meshlets.size());
     InstanceCount = static_cast<uint32>(Instances.size());
     MeshletInstanceCount = static_cast<uint32>(MeshletInstances.size());
+
+    // Partition deduplicated meshlet clusters into fixed 128 KB Virtual Geometry Pages (Root Pages pinned + fine pages streamable)
+    VirtualPageCount = 0;
+    ResidentPageCount = 0;
+    if (!Meshlets.empty())
+    {
+        TArray<FNanitePageTableEntryGPU> PageEntries;
+        TArray<uint32> MeshletToPage(Meshlets.size(), 0u);
+        const uint64 MaxResidentPages = std::max<uint64>(
+            1ull, (static_cast<uint64>(StreamingPoolBudgetMB) * 1024ull * 1024ull) / kNaniteVirtualPageSizeBytes);
+
+        for (const auto& MR : UniqueModelRanges)
+        {
+            if (MR.MeshletCount == 0u) continue;
+            uint32 CurOffset = MR.MeshletOffset;
+            const uint32 EndOffset = MR.MeshletOffset + MR.MeshletCount;
+            while (CurOffset < EndOffset)
+            {
+                uint32 PageBytes = 0u;
+                uint32 PageClusters = 0u;
+                bool bContainsCoarseRoot = false;
+                while ((CurOffset + PageClusters) < EndOffset)
+                {
+                    const uint32 MIdx = CurOffset + PageClusters;
+                    const auto& ML = Meshlets[MIdx];
+                    const uint32 VCnt = (ML.VertexCount & 0xFFFFu);
+                    const uint32 EstClusterBytes =
+                        static_cast<uint32>(sizeof(FGPUMeshlet) + sizeof(FGPUClusterLODInfo)) +
+                        VCnt * static_cast<uint32>(sizeof(FStaticMeshVertex)) +
+                        ML.TriangleCount * 4u;
+                    if (PageClusters > 0u && (PageBytes + EstClusterBytes) > kNaniteVirtualPageSizeBytes)
+                    {
+                        break;
+                    }
+                    PageBytes += EstClusterBytes;
+                    if (!ClusterLODInfos.empty() && MIdx < ClusterLODInfos.size() && ClusterLODInfos[MIdx].ParentLODError >= 1e20f)
+                    {
+                        bContainsCoarseRoot = true;
+                    }
+                    MeshletToPage[MIdx] = static_cast<uint32>(PageEntries.size());
+                    ++PageClusters;
+                }
+                // Coarse tail / root clusters are always pinned resident; fine pages stay resident up to StreamingPoolBudgetMB
+                const bool bIsTailRoot = ((CurOffset + PageClusters) == EndOffset) || bContainsCoarseRoot;
+                const bool bResident = bIsTailRoot || (ResidentPageCount < MaxResidentPages);
+                FNanitePageTableEntryGPU PTE{};
+                PTE.PhysicalPageIndex    = bResident ? ResidentPageCount : 0xFFFFFFFFu;
+                PTE.FlagsAndHierarchyLvl = (bResident ? 1u : 0u) | (bIsTailRoot ? 2u : 0u);
+                PTE.ClusterOffset        = CurOffset;
+                PTE.ClusterCount         = PageClusters;
+                if (bResident) ++ResidentPageCount;
+                PageEntries.push_back(PTE);
+                CurOffset += PageClusters;
+            }
+        }
+
+        VirtualPageCount = static_cast<uint32>(PageEntries.size());
+        ClusterPageTableBuffer = RHI.CreateBuffer(
+            { static_cast<uint64>(VirtualPageCount) * sizeof(FNanitePageTableEntryGPU), sizeof(FNanitePageTableEntryGPU),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "Nanite_128KB_ClusterPageTable" },
+            PageEntries.data());
+        MeshletVirtualPageBuffer = RHI.CreateBuffer(
+            { static_cast<uint64>(MeshletToPage.size()) * sizeof(uint32), sizeof(uint32),
+              EBufferUsageFlags::StorageBuffer, "Nanite_MeshletVirtualPageMap" },
+            MeshletToPage.data());
+        PageFaultQueueBuffer = RHI.CreateBuffer(
+            { static_cast<uint64>(kMaxNanitePageFaultRequests) * sizeof(FNanitePageFaultRequestGPU), sizeof(FNanitePageFaultRequestGPU),
+              EBufferUsageFlags::StorageBuffer, "Nanite_PageFaultPriorityQueue" });
+        const uint32 ZeroFaultCnt = 0u;
+        PageFaultCountBuffer = RHI.CreateBuffer(
+            { 16, 4, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "Nanite_PageFaultCount" },
+            &ZeroFaultCnt);
+
+        auto& SCM = FShaderCompilerManager::Get();
+        const auto ClrPF = SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteClusterPageStreaming.usf", "ClearNanitePageFaultsCS", EShaderFrequency::Compute });
+        const auto ResPF = SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteClusterPageStreaming.usf", "ResolveNanitePageFaultsCS", EShaderFrequency::Compute });
+        if (ClrPF.bSuccess && ResPF.bSuccess)
+        {
+            ClearPageFaultsPSO   = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, ClrPF.SpirvBytes, "ClearNanitePageFaultsCS",   "Nanite_ClearPageFaultsCS"),   "Nanite_ClearPageFaultsPSO");
+            ResolvePageFaultsPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, ResPF.SpirvBytes, "ResolveNanitePageFaultsCS", "Nanite_ResolvePageFaultsCS"), "Nanite_ResolvePageFaultsPSO");
+        }
+    }
+
     GpuPersistentBytes = VBBytes + IBBytes + UVBytes + LTBytes + MLBytes + InstBytes + MLInstBytes + MatBytes +
                          OvBytes * static_cast<uint64>(GMaxFramesInFlight);
 
@@ -1460,6 +1544,14 @@ void FGPUScene::Shutdown()
     MaterialBuffer.reset();
     VertexPoolBuffer.reset();
     IndexPoolBuffer.reset();
+    ClearPageFaultsPSO.reset();
+    ResolvePageFaultsPSO.reset();
+    PageFaultCountBuffer.reset();
+    PageFaultQueueBuffer.reset();
+    MeshletVirtualPageBuffer.reset();
+    ClusterPageTableBuffer.reset();
+    VirtualPageCount = 0;
+    ResidentPageCount = 0;
     MeshletUniqueVerticesBuffer.reset();
     MeshletLocalTrianglesBuffer.reset();
     InstanceCount = 0;

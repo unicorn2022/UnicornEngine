@@ -17,6 +17,8 @@ public:
     static constexpr uint32 VoxelGridDimY = 16;
     static constexpr uint32 VoxelGridDimZ = 32;
     static constexpr uint32 MaxSkinnedRTInstances = 32;
+    static constexpr uint32 kNaniteVirtualPageSizeBytes = 128u * 1024u; // 128 KB fixed virtual cluster page
+    static constexpr uint32 kMaxNanitePageFaultRequests = 4096u;
 
     void UploadFromScene(FDynamicRHI& RHI, const FScene& Scene);
     bool SyncInstanceTransforms(class FRHICommandList& Cmd, const FScene& Scene, bool* OutTLASDirty = nullptr, bool* OutEmissiveDirty = nullptr, FDynamicRHI* OptionalRHI = nullptr);
@@ -79,6 +81,12 @@ public:
     uint32 GetTotalMeshletInstances() const { return MeshletInstanceCount; }
     uint32 GetTotalBVHNodeCount() const { return TotalBVHNodeCount; }
     uint32 GetMaxBVHDepth() const { return MaxBVHDepth; }
+    uint32 GetVirtualPageCount() const { return VirtualPageCount; }
+    uint32 GetResidentPageCount() const { return ResidentPageCount; }
+    bool HasVirtualClusterPages() const
+    {
+        return ClusterPageTableBuffer && MeshletVirtualPageBuffer && PageFaultQueueBuffer && PageFaultCountBuffer && VirtualPageCount > 0;
+    }
     bool HasClusterDAG() const
     {
         return ClusterLODInfoBuffer && BVHNodeBuffer && InstanceBVHRootBuffer && TotalBVHNodeCount > 0;
@@ -100,6 +108,14 @@ public:
     FRHIBufferRef IndexPoolBuffer;
     FRHIBufferRef MeshletUniqueVerticesBuffer;
     FRHIBufferRef MeshletLocalTrianglesBuffer;
+    // UE 5.9 128 KB Virtual Geometry Cluster Page Streaming Pool
+    FRHIBufferRef ClusterPageTableBuffer;
+    FRHIBufferRef MeshletVirtualPageBuffer;
+    FRHIBufferRef PageFaultQueueBuffer;
+    FRHIBufferRef PageFaultCountBuffer;
+    FRHIComputePipelineStateRef ClearPageFaultsPSO;
+    FRHIComputePipelineStateRef ResolvePageFaultsPSO;
+    uint32 StreamingPoolBudgetMB = 256;
 
     // Hardware RayQuery lookup buffers & acceleration structures
     FRHIBufferRef RTIndexBuffer;
@@ -134,6 +150,8 @@ private:
     uint32 MeshletInstanceCount = 0;
     uint32 TotalBVHNodeCount = 0;
     uint32 MaxBVHDepth = 0;
+    uint32 VirtualPageCount = 0;
+    uint32 ResidentPageCount = 0;
     uint32 EmissiveTriangleCount = 0;
     uint64 GpuPersistentBytes = 0;
     uint32 ActiveTLASSlot = 0;

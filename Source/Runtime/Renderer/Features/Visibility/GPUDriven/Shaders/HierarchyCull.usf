@@ -35,8 +35,12 @@ struct FHierarchyCullPC
     uint OccludedCountBufIdx;
     uint VisibleClustersBufIdx;
     uint VisibleClusterCountBufIdx;
-    float SWPixelThreshold;
-    uint OverrideBufferIdx;
+    float SWPixelThreshold;        // Max projected cluster diameter in pixels for Compute SW rasterizer (e.g. 64 px)
+    uint OverrideBufferIdx;        // Per-instance FInstanceMaterialOverrideGPU buffer for early dither routing
+    uint ClusterPageTableBufIdx;   // FNanitePageTableEntryGPU 128 KB virtual geometry page table
+    uint MeshletPageMapBufIdx;     // Per-meshlet virtual page index lookup
+    uint PageFaultQueueBufIdx;     // FNanitePageFaultRequestGPU streaming request queue
+    uint PageFaultCountBufIdx;     // Atomic streaming page-fault counter
 };
 
 [[vk::push_constant]]
@@ -385,6 +389,39 @@ void HierarchyCullCS(uint3 DTid : SV_DispatchThreadID)
 // Stage 2b (UE 5.9): Single-Dispatch Persistent Threads MPMP BVH/DAG Traversal Queue
 // Eliminates per-depth BuildDispatchArgsCS + global UAV->IndirectArgs barriers!
 // ----------------------------------------------------------------------------
+// Check if target cluster's 128 KB virtual geometry page is resident; if paged out, enqueue prioritized GPU PageFault!
+bool CheckOrRequestNaniteClusterPage(uint GlobalMeshletID, uint InstanceID, float ProjectedErrPx)
+{
+    if (PC.ClusterPageTableBufIdx == 0xFFFFFFFFu || PC.MeshletPageMapBufIdx == 0xFFFFFFFFu ||
+        PC.ClusterPageTableBufIdx == 0u || PC.MeshletPageMapBufIdx == 0u)
+    {
+        return true;
+    }
+    uint VPageIdx = BindlessBuffers[NonUniformResourceIndex(PC.MeshletPageMapBufIdx)].Load<FUIntElemGPU>(GlobalMeshletID * sizeof(FUIntElemGPU)).Value;
+    FNanitePageTableEntryGPU PTE = BindlessBuffers[NonUniformResourceIndex(PC.ClusterPageTableBufIdx)].Load<FNanitePageTableEntryGPU>(VPageIdx * sizeof(FNanitePageTableEntryGPU));
+    if ((PTE.FlagsAndHierarchyLvl & 1u) != 0u)
+    {
+        return true;
+    }
+
+    if (PC.PageFaultQueueBufIdx != 0xFFFFFFFFu && PC.PageFaultCountBufIdx != 0xFFFFFFFFu &&
+        PC.PageFaultQueueBufIdx != 0u && PC.PageFaultCountBufIdx != 0u)
+    {
+        uint FaultSlot = 0u;
+        BindlessRWBuffers[NonUniformResourceIndex(PC.PageFaultCountBufIdx)].InterlockedAdd(0u, 1u, FaultSlot);
+        if (FaultSlot < 4096u)
+        {
+            FNanitePageFaultRequestGPU Req;
+            Req.VirtualPageIndex = VPageIdx;
+            Req.PriorityKey      = uint(clamp(ProjectedErrPx * 1024.0, 1.0, 1e9));
+            Req.FrameIndex       = 0u;
+            Req.InstanceHint     = InstanceID;
+            BindlessRWBuffers[NonUniformResourceIndex(PC.PageFaultQueueBufIdx)].Store<FNanitePageFaultRequestGPU>(FaultSlot * sizeof(FNanitePageFaultRequestGPU), Req);
+        }
+    }
+    return false;
+}
+
 [numthreads(1, 1, 1)]
 void InitPersistentHierarchyQueueCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -498,8 +535,25 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
             if (bKeep)
             {
                 uint Count = Node.ChildCount & 0x7FFFFFFFu;
-                if ((Node.ChildCount & 0x80000000u) != 0u) SpawnLeaf = Count;
-                else                                       SpawnInternal = Count;
+                if ((Node.ChildCount & 0x80000000u) != 0u)
+                {
+                    float LeafPri = ComputeProjectedErrorPx(WorldC, max(Node.MinLODError, 0.01) * MaxScale, CamU, max(PC.ProjScaleY, 1.0));
+                    if (Count > 0u && CheckOrRequestNaniteClusterPage(Node.ChildOffset, Entry.InstanceID, LeafPri))
+                    {
+                        SpawnLeaf = Count;
+                    }
+                    else if (Entry.InstanceID < Cap && Inst.MeshletCount > 0u)
+                    {
+                        // Coarse Root Page fallback: emit resident coarse cluster at end of model's DAG while fine 128KB page streams in!
+                        uint FallbackCluster = Inst.MeshletOffset + Inst.MeshletCount - 1u;
+                        Node.ChildOffset = FallbackCluster;
+                        SpawnLeaf = 1u;
+                    }
+                }
+                else
+                {
+                    SpawnInternal = Count;
+                }
             }
         }
 
