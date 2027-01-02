@@ -1,3 +1,4 @@
+#include "AssetArchive.h"
 #include "NanitePageStreaming.h"
 #include "SVGFDenoiserPass.h"
 #include "ReSTIRGIPass.h"
@@ -859,6 +860,68 @@ int main()
         check(std::abs(EvalSH1(1.0f, 1.0f) - 1.0f) < 1e-5f);
         check(EvalSH1(0.95f, 0.8f) > EvalSH1(0.10f, 0.8f));
         UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-35 SHARC 32B SH1一阶球谐方向梯度模式编译与平坦面能量守恒/凹凸增益测试");
+    }
+
+    // Sprint4-Commit36: AssetArchive (.uasset v13) Native Persistent 128 KB LZ4 Page Offset Table & Lazy pread() Streaming
+    {
+        static_assert(sizeof(FNaniteCompressedPageMeta) == 32, "FNaniteCompressedPageMeta must be 32 bytes");
+        const FString SampleObj = FPaths::ContentDir() + "/Samples/SampleScene.obj";
+        if (std::filesystem::exists(SampleObj))
+        {
+            FAssetImportOptions Opts;
+            Opts.bConvertToUECoords = true;
+            Opts.UniformScale = 100.0f;
+            Opts.bGenerateLODs = true;
+            Opts.bBuildMeshlets = true;
+
+            const FString TestUAsset = FPaths::CacheDir() + "/Tests/Sprint4_LZ4PageStreamTest.uasset";
+            TSharedPtr<UStaticMesh> Cooked = FAssetArchive::LoadOrCookStaticMesh(SampleObj, Opts, FPaths::CacheDir() + "/Tests");
+            check(Cooked && Cooked->IsValid());
+            check(FAssetArchive::SaveStaticMesh(*Cooked, TestUAsset, 0xABCD1234ull, 0x5678EF01ull));
+
+            // 1. Verify zero-full-RAM Root-Only streaming header & page offset directory load
+            TSharedPtr<UStaticMesh> RootOnly = FAssetArchive::LoadStaticMeshStreamingRootOnly(TestUAsset, 0xABCD1234ull, 0x5678EF01ull);
+            check(RootOnly != nullptr);
+            check(RootOnly->RenderData.LODs.empty()); // Zero full LOD geometry loaded into host RAM!
+            check(!RootOnly->RenderData.ClusterDAG.VirtualPages.empty());
+
+            // 2. Verify worker-thread pread() + LZ4 decompression directly from .uasset byte offsets (0 resident CompressedPayload!)
+            TArray<FNaniteCompressedClusterPage> DiskPages;
+            for (uint32 i = 0; i < static_cast<uint32>(RootOnly->RenderData.ClusterDAG.VirtualPages.size()); ++i)
+            {
+                const auto& Meta = RootOnly->RenderData.ClusterDAG.VirtualPages[i];
+                check(Meta.FileByteOffset > 0ull && Meta.CompressedBytes > 0u && Meta.UncompressedBytes > 0u);
+                FNaniteCompressedClusterPage P;
+                P.VirtualPageIndex      = i;
+                P.UncompressedSize      = Meta.UncompressedBytes;
+                P.ClusterOffset         = Meta.ClusterOffset;
+                P.ClusterCount          = Meta.ClusterCount;
+                P.bRootPinned           = (Meta.bRootPinned != 0u);
+                P.ArchiveFilePath       = TestUAsset;
+                P.ArchiveByteOffset     = Meta.FileByteOffset;
+                P.ArchiveCompressedSize = Meta.CompressedBytes;
+                DiskPages.push_back(std::move(P));
+            }
+
+            FNaniteAsyncPageStreamer DiskStreamer;
+            DiskStreamer.Start(DiskPages, 2u);
+            check(DiskStreamer.GetResidentCompressedHostRAMBytes() == 0ull); // 100% disk-backed via pread!
+            check(DiskStreamer.GetTotalCompressedBytes() > 0ull);
+
+            FNanitePageFaultRequestGPU Req{ 0u, 8192u, 1u, 0u };
+            check(DiskStreamer.EnqueueFaultRequests(&Req, 1u) == 1u);
+            DiskStreamer.WaitUntilIdleForTests();
+
+            TArray<FNaniteDecodedPageUpload> Ready;
+            check(DiskStreamer.PopCompletedUploads(4u, Ready) == 1u);
+            check(Ready[0].DecompressedPayload.size() == RootOnly->RenderData.ClusterDAG.VirtualPages[0].UncompressedBytes);
+            DiskStreamer.Stop();
+
+            std::error_code RmEc;
+            std::filesystem::remove(TestUAsset, RmEc);
+            UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-36 .uasset v13 原生128KB LZ4页偏移索引表持久化、零全量内存RootOnly加载与pread异步流式解压测试 (虚拟页=%zu)",
+                RootOnly->RenderData.ClusterDAG.VirtualPages.size());
+        }
     }
 
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering

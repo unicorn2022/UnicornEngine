@@ -106,7 +106,11 @@ struct FNaniteCompressedPageMeta
     uint32 ClusterCount      = 0;
     uint32 UncompressedBytes = 0;
     uint32 CompressedBytes   = 0;
+    uint64 FileByteOffset    = 0; // Exact byte offset inside cooked .uasset LZ4 tail section for pread()
+    uint32 bRootPinned       = 0; // 1 = Root/Coarse page kept resident, 0 = Fine page lazy-streamed on demand
+    uint32 Pad0              = 0;
 };
+static_assert(sizeof(FNaniteCompressedPageMeta) == 32, "FNaniteCompressedPageMeta must be 32 bytes");
 
 struct FClusterDAGData
 {
@@ -135,6 +139,7 @@ class UStaticMesh
 public:
     FString Name;
     FString SourcePath;
+    FString CookedArchivePath;
     FStaticMeshRenderData RenderData;
 
     // Runtime GPU handles (created lazily on demand via UploadToGPU)

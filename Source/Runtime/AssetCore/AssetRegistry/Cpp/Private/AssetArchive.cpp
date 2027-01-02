@@ -1,4 +1,5 @@
 #include "AssetArchive.h"
+#include "LZ4ClusterPageCodec.h"
 #include "HAL/TaskGraph.h"
 #include "Misc/Paths.h"
 
@@ -437,6 +438,108 @@ bool FAssetArchive::SaveStaticMesh(
         }
     }
 
+    // v13: Persist ClusterDAG + 128 KB LZ4 Compressed Virtual Cluster Page Tail Section & Offset Directory!
+    const auto& DAG = Mesh.RenderData.ClusterDAG;
+    const uint8 HasDAG = DAG.IsValid() ? 1u : 0u;
+    WritePOD(Out, HasDAG);
+    if (HasDAG)
+    {
+        WritePOD(Out, DAG.Level0ClusterCount);
+        WritePOD(Out, DAG.MaxLODLevel);
+        WriteArrayChunked(Out, DAG.Clusters, WrittenBytes, TotalBytes, nullptr);
+        WriteArrayChunked(Out, DAG.ClusterLODInfos, WrittenBytes, TotalBytes, nullptr);
+        WriteArrayChunked(Out, DAG.ClusterDrawIndices, WrittenBytes, TotalBytes, nullptr);
+        WriteArrayChunked(Out, DAG.BVHNodes, WrittenBytes, TotalBytes, nullptr);
+    }
+
+    TArray<FNaniteCompressedPageMeta> PageDir;
+    const TArray<FMeshlet>* PageClustersSrc = HasDAG ? &DAG.Clusters
+        : (!Mesh.RenderData.LODs.empty() ? &Mesh.RenderData.LODs[0].Meshlets : nullptr);
+    const TArray<uint32>* PageDrawIdxSrc = HasDAG ? &DAG.ClusterDrawIndices
+        : (!Mesh.RenderData.LODs.empty() ? &Mesh.RenderData.LODs[0].MeshletDrawIndices : nullptr);
+    const TArray<FStaticMeshVertex>* BaseVertsSrc = !Mesh.RenderData.LODs.empty()
+        ? &Mesh.RenderData.LODs[0].Vertices : nullptr;
+
+    if (PageClustersSrc && !PageClustersSrc->empty() && BaseVertsSrc && !BaseVertsSrc->empty())
+    {
+        TArray<uint8> RawScratch;
+        RawScratch.reserve(VirtualPageSizeBytes);
+        uint32 Cur = 0u;
+        const uint32 End = static_cast<uint32>(PageClustersSrc->size());
+        while (Cur < End)
+        {
+            RawScratch.clear();
+            uint32 Cnt = 0u;
+            bool bHasRoot = false;
+            while ((Cur + Cnt) < End)
+            {
+                const uint32 Idx = Cur + Cnt;
+                const FMeshlet& ML = (*PageClustersSrc)[Idx];
+                const uint32 EstBytes = static_cast<uint32>(sizeof(FMeshlet) + sizeof(FGPUClusterLODInfo)) +
+                                        std::min(ML.VertexCount, 256u) * static_cast<uint32>(sizeof(FStaticMeshVertex)) +
+                                        ML.TriangleCount * 12u;
+                if (Cnt > 0u && (RawScratch.size() + EstBytes) > VirtualPageSizeBytes)
+                {
+                    break;
+                }
+                const uint8* MPtr = reinterpret_cast<const uint8*>(&ML);
+                RawScratch.insert(RawScratch.end(), MPtr, MPtr + sizeof(FMeshlet));
+                if (HasDAG && Idx < DAG.ClusterLODInfos.size())
+                {
+                    const auto& LInfo = DAG.ClusterLODInfos[Idx];
+                    const uint8* LPtr = reinterpret_cast<const uint8*>(&LInfo);
+                    RawScratch.insert(RawScratch.end(), LPtr, LPtr + sizeof(FGPUClusterLODInfo));
+                    if (LInfo.ParentLODError >= 1e20f) bHasRoot = true;
+                }
+                if (PageDrawIdxSrc && (ML.FirstDrawIndex + ML.TriangleCount * 3u) <= PageDrawIdxSrc->size())
+                {
+                    const uint32 TriIdxCnt = ML.TriangleCount * 3u;
+                    for (uint32 k = 0; k < TriIdxCnt; ++k)
+                    {
+                        const uint32 VIdx = (*PageDrawIdxSrc)[ML.FirstDrawIndex + k];
+                        if (VIdx < BaseVertsSrc->size() && (RawScratch.size() + sizeof(FStaticMeshVertex)) <= VirtualPageSizeBytes)
+                        {
+                            const uint8* VPtr = reinterpret_cast<const uint8*>(&(*BaseVertsSrc)[VIdx]);
+                            RawScratch.insert(RawScratch.end(), VPtr, VPtr + sizeof(FStaticMeshVertex));
+                        }
+                    }
+                }
+                ++Cnt;
+            }
+            if (RawScratch.empty()) RawScratch.resize(64u, 0u);
+
+            const bool bRootPinned = ((Cur + Cnt) == End) || bHasRoot;
+            TArray<uint8> LZ4Bytes = FLZ4ClusterPageCodec::CompressBlock(RawScratch.data(), RawScratch.size());
+            const uint64 PageFileOff = static_cast<uint64>(Out.tellp());
+            if (!LZ4Bytes.empty())
+            {
+                Out.write(reinterpret_cast<const char*>(LZ4Bytes.data()), static_cast<std::streamsize>(LZ4Bytes.size()));
+                WrittenBytes += LZ4Bytes.size();
+            }
+
+            FNaniteCompressedPageMeta Meta{};
+            Meta.ClusterOffset     = Cur;
+            Meta.ClusterCount      = Cnt;
+            Meta.UncompressedBytes = static_cast<uint32>(RawScratch.size());
+            Meta.CompressedBytes   = static_cast<uint32>(LZ4Bytes.size());
+            Meta.FileByteOffset    = PageFileOff;
+            Meta.bRootPinned       = bRootPinned ? 1u : 0u;
+            PageDir.push_back(Meta);
+            Cur += Cnt;
+        }
+    }
+
+    // Write fixed-position footer directory at end of .uasset so LoadStaticMeshStreamingRootOnly can jump straight to it!
+    const uint64 DirectoryFileOffset = static_cast<uint64>(Out.tellp());
+    const uint32 PageDirCount = static_cast<uint32>(PageDir.size());
+    WritePOD(Out, PageDirCount);
+    if (PageDirCount > 0u)
+    {
+        Out.write(reinterpret_cast<const char*>(PageDir.data()), static_cast<std::streamsize>(PageDirCount * sizeof(FNaniteCompressedPageMeta)));
+    }
+    WritePOD(Out, DirectoryFileOffset);
+    WritePOD(Out, PageTailMagic);
+
     Out.flush();
     const bool bGood = Out.good();
     Out.close();
@@ -618,11 +721,136 @@ TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMesh(const FString& FilePath, u
         }
     }
 
-    UNICORN_LOG(LogAssetCore, Display, "命中分模型 .uasset 缓存: %s (LOD=%u, 顶点=%zu, Meshlets=%zu, 展开索引=%zu)",
+    Mesh->CookedArchivePath = FilePath;
+    uint8 HasDAG = 0u;
+    if (ReadPOD(In, HasDAG))
+    {
+        if (HasDAG)
+        {
+            auto& DAG = Mesh->RenderData.ClusterDAG;
+            if (!ReadPOD(In, DAG.Level0ClusterCount) ||
+                !ReadPOD(In, DAG.MaxLODLevel) ||
+                !ReadArray(In, DAG.Clusters) ||
+                !ReadArray(In, DAG.ClusterLODInfos) ||
+                !ReadArray(In, DAG.ClusterDrawIndices) ||
+                !ReadArray(In, DAG.BVHNodes))
+            {
+                return nullptr;
+            }
+        }
+
+        // Jump directly via fixed 12-byte tail footer (uint64 DirectoryFileOffset + uint32 PageTailMagic)
+        In.seekg(-static_cast<std::streamoff>(sizeof(uint64) + sizeof(uint32)), std::ios::end);
+        uint64 DirOff = 0ull;
+        uint32 TailTag = 0u;
+        if (ReadPOD(In, DirOff) && ReadPOD(In, TailTag) && TailTag == PageTailMagic)
+        {
+            In.seekg(static_cast<std::streamoff>(DirOff), std::ios::beg);
+            uint32 DirCnt = 0u;
+            if (ReadPOD(In, DirCnt) && DirCnt <= 1048576u)
+            {
+                Mesh->RenderData.ClusterDAG.VirtualPages.resize(DirCnt);
+                if (DirCnt > 0u && !In.read(
+                    reinterpret_cast<char*>(Mesh->RenderData.ClusterDAG.VirtualPages.data()),
+                    static_cast<std::streamsize>(DirCnt * sizeof(FNaniteCompressedPageMeta))))
+                {
+                    Mesh->RenderData.ClusterDAG.VirtualPages.clear();
+                }
+            }
+        }
+    }
+
+    UNICORN_LOG(LogAssetCore, Display, "命中分模型 .uasset 缓存: %s (LOD=%u, 顶点=%zu, Meshlets=%zu, LZ4虚拟页=%zu)",
         FilePath.c_str(), LodCount,
         LodCount > 0 ? Mesh->RenderData.LODs[0].Vertices.size() : 0,
         LodCount > 0 ? Mesh->RenderData.LODs[0].Meshlets.size() : 0,
-        LodCount > 0 ? Mesh->RenderData.LODs[0].MeshletDrawIndices.size() : 0);
+        Mesh->RenderData.ClusterDAG.VirtualPages.size());
+    return Mesh;
+}
+
+bool FAssetArchive::ReadCompressedPageSlice(
+    const FString& FilePath,
+    uint64 FileByteOffset,
+    uint32 CompressedBytes,
+    TArray<uint8>& OutCompressed)
+{
+    return FLZ4ClusterPageCodec::PReadFileSlice(FilePath, FileByteOffset, CompressedBytes, OutCompressed);
+}
+
+TSharedPtr<UStaticMesh> FAssetArchive::LoadStaticMeshStreamingRootOnly(
+    const FString& FilePath,
+    uint64 ExpectedSourceHash,
+    uint64 ExpectedOptionsHash)
+{
+    std::ifstream In(FilePath, std::ios::binary);
+    if (!In.is_open()) return nullptr;
+
+    uint32 FileMagic = 0, FileVer = 0;
+    uint64 FileSourceHash = 0, FileOptionsHash = 0;
+    if (!ReadPOD(In, FileMagic) || !ReadPOD(In, FileVer) || FileMagic != Magic || FileVer != Version)
+    {
+        return nullptr;
+    }
+    if (!ReadPOD(In, FileSourceHash) || !ReadPOD(In, FileOptionsHash)) return nullptr;
+    if (ExpectedSourceHash != 0 && FileSourceHash != ExpectedSourceHash) return nullptr;
+    if (ExpectedOptionsHash != 0 && FileOptionsHash != ExpectedOptionsHash) return nullptr;
+
+    auto Mesh = std::make_shared<UStaticMesh>();
+    Mesh->CookedArchivePath = FilePath;
+    if (!ReadString(In, Mesh->Name) || !ReadString(In, Mesh->SourcePath) || !ReadPOD(In, Mesh->RenderData.LocalBounds))
+    {
+        return nullptr;
+    }
+
+    uint32 MatCount = 0;
+    if (!ReadPOD(In, MatCount)) return nullptr;
+    Mesh->RenderData.Materials.resize(MatCount);
+    for (uint32 i = 0; i < MatCount; ++i)
+    {
+        auto& M = Mesh->RenderData.Materials[i];
+        uint8 AlphaMaskByte = 0u, ShadingByte = 0u, BlendByte = 0u;
+        if (!ReadString(In, M.Name) || !ReadPOD(In, M.BaseColor) || !ReadPOD(In, M.Metallic) ||
+            !ReadPOD(In, M.Roughness) || !ReadPOD(In, M.EmissiveColor) ||
+            !ReadString(In, M.AlbedoTexturePath) || !ReadString(In, M.OpacityTexturePath) ||
+            !ReadString(In, M.MetallicRoughnessTexturePath) || !ReadString(In, M.NormalTexturePath) ||
+            !ReadString(In, M.EmissiveTexturePath) || !ReadString(In, M.TransmissionTexturePath) ||
+            !ReadString(In, M.ThicknessTexturePath) || !ReadPOD(In, AlphaMaskByte) ||
+            !ReadPOD(In, M.AlphaCutoff) || !ReadPOD(In, ShadingByte) || !ReadPOD(In, BlendByte) ||
+            !ReadPOD(In, M.TransmissionFactor) || !ReadPOD(In, M.IOR) ||
+            !ReadPOD(In, M.ThicknessFactor) || !ReadPOD(In, M.AttenuationDistance) ||
+            !ReadPOD(In, M.AttenuationColor) || !ReadPOD(In, M.ClearCoatFactor) ||
+            !ReadPOD(In, M.ClearCoatRoughness))
+        {
+            return nullptr;
+        }
+        M.bAlphaMasked = (AlphaMaskByte & 1u) != 0u;
+        M.bDoubleSided = (AlphaMaskByte & 2u) != 0u;
+        M.ShadingModel = static_cast<EShadingModelID>(ShadingByte);
+        M.BlendMode    = static_cast<EMaterialBlendMode>(BlendByte);
+    }
+
+    // Jump straight to 12-byte footer at EOF -> read ONLY the 128 KB LZ4 page offset directory & pinned Root slices!
+    In.seekg(-static_cast<std::streamoff>(sizeof(uint64) + sizeof(uint32)), std::ios::end);
+    uint64 DirOff = 0ull;
+    uint32 TailTag = 0u;
+    if (!ReadPOD(In, DirOff) || !ReadPOD(In, TailTag) || TailTag != PageTailMagic)
+    {
+        return nullptr;
+    }
+    In.seekg(static_cast<std::streamoff>(DirOff), std::ios::beg);
+    uint32 DirCnt = 0u;
+    if (!ReadPOD(In, DirCnt) || DirCnt > 1048576u)
+    {
+        return nullptr;
+    }
+    auto& VPages = Mesh->RenderData.ClusterDAG.VirtualPages;
+    VPages.resize(DirCnt);
+    if (DirCnt > 0u && !In.read(
+        reinterpret_cast<char*>(VPages.data()),
+        static_cast<std::streamsize>(DirCnt * sizeof(FNaniteCompressedPageMeta))))
+    {
+        return nullptr;
+    }
     return Mesh;
 }
 

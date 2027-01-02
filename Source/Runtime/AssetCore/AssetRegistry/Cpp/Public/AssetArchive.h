@@ -6,8 +6,10 @@
 class FAssetArchive
 {
 public:
-    static constexpr uint32 Magic = 0x54534155; // 'UAST'
-    static constexpr uint32 Version = 12;
+    static constexpr uint32 Magic = 0x54534155;     // 'UAST'
+    static constexpr uint32 PageTailMagic = 0x50345A4Cu; // 'LZ4P'
+    static constexpr uint32 Version = 13;
+    static constexpr uint32 VirtualPageSizeBytes = 128u * 1024u;
 
     static uint64 ComputeSourceModelHash(const FString& SourceModelPath, FSceneImportProgress* Progress = nullptr);
     static uint64 ComputeImportOptionsHash(const FAssetImportOptions& Options);
@@ -23,6 +25,19 @@ public:
         const FString& FilePath,
         uint64 ExpectedSourceHash = 0,
         uint64 ExpectedOptionsHash = 0);
+
+    // Zero-Full-RAM Streaming Loader: reads only Materials, Skeleton, BVHNodes, pinned coarse Root clusters,
+    // and the 128 KB LZ4 VirtualPages byte-offset directory (leaving fine LZ4 page blocks on disk for pread!)
+    static TSharedPtr<UStaticMesh> LoadStaticMeshStreamingRootOnly(
+        const FString& FilePath,
+        uint64 ExpectedSourceHash = 0,
+        uint64 ExpectedOptionsHash = 0);
+
+    static bool ReadCompressedPageSlice(
+        const FString& FilePath,
+        uint64 FileByteOffset,
+        uint32 CompressedBytes,
+        TArray<uint8>& OutCompressed);
 
     // One-stop per-model cache loader: hits <CacheDir>/<Stem>_<PathHash>.uasset (scene Cache/Assets/ when provided,
     // otherwise engine cache/Assets/) when source & options match, otherwise imports (parallel OBJ or Assimp),
