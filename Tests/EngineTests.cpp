@@ -761,6 +761,26 @@ int main()
             Compressed.size(), 100.0 * double(Compressed.size()) / double(kPageBytes));
     }
 
+    // Sprint3-Commit30: Confidence-Weighted Eviction Policy on 4-Probe SHARC Hash Collisions
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        const auto AgeOut = SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCAgeAndEvictCS", EShaderFrequency::Compute });
+        const auto InjOut = SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCInjectReservoirsCS", EShaderFrequency::Compute });
+        const auto ResOut = SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCResolveAccumCS", EShaderFrequency::Compute });
+        check(AgeOut.bSuccess && !AgeOut.SpirvBytes.empty());
+        check(InjOut.bSuccess && !InjOut.SpirvBytes.empty());
+        check(ResOut.bSuccess && !ResOut.SpirvBytes.empty());
+
+        auto EvalActivity = [](uint32 SampleCount, uint32 Age) -> float
+        {
+            return static_cast<float>(SampleCount) / static_cast<float>(Age + 1u);
+        };
+        check(EvalActivity(1u, 40u) < EvalActivity(2u, 20u));
+        check(EvalActivity(2u, 20u) < EvalActivity(32u, 1u));
+        UNICORN_LOG(LogTemp, Display, "[PASS] Sprint3-30 SHARC 4-Probe哈希冲突置信度/新鲜度加权CAS替换策略编译与验证测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

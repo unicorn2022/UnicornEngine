@@ -88,7 +88,11 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
 
     uint3 QuantRad = uint3(round(ClampedRad * kSHARCFixedPointScale));
 
-    uint MatchedSlot = 0xFFFFFFFFu;
+    uint  MatchedSlot     = 0xFFFFFFFFu;
+    uint  VictimSlot      = 0xFFFFFFFFu;
+    uint  VictimOldHigh   = 0u;
+    float MinVictimScore  = 1e30;
+
     [unroll]
     for (uint probe = 0u; probe < 4u; ++probe)
     {
@@ -98,6 +102,9 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
         uint PrevHigh = 0u;
         Table.InterlockedCompareExchange(CellByteOff + sizeof(FUIntElemGPU), 0u, KeyHigh, PrevHigh);
         bool bSlotMatched = false;
+        FSHARCCellGPU Existing = (FSHARCCellGPU)0;
+        bool bLoadedExisting = false;
+
         if (PrevHigh == 0u)
         {
             uint DummyLow = 0u;
@@ -106,7 +113,8 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
         }
         else if (PrevHigh == KeyHigh)
         {
-            FSHARCCellGPU Existing = Table.Load<FSHARCCellGPU>(CellByteOff);
+            Existing = Table.Load<FSHARCCellGPU>(CellByteOff);
+            bLoadedExisting = true;
             bSlotMatched = (Existing.HashKeyLow == KeyLow || Existing.HashKeyLow == 0u);
         }
 
@@ -114,6 +122,49 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
         {
             MatchedSlot = Slot;
             break;
+        }
+
+        // Track lowest confidence-freshness candidate (SampleCount / (Age + 1)) across colliding slots
+        if (!bLoadedExisting)
+        {
+            Existing = Table.Load<FSHARCCellGPU>(CellByteOff);
+        }
+        uint ExCount = Existing.SampleCountAndAge & 0xFFFFu;
+        uint ExAge   = (Existing.SampleCountAndAge >> 16u) & 0xFFFFu;
+        bool bReplaceableStale = ((ExAge >= 16u && ExCount <= 4u) || ExAge >= 48u || ExCount == 0u);
+        if (bReplaceableStale && Existing.HashKeyHigh != 0u)
+        {
+            float ActivityScore = float(ExCount) / float(ExAge + 1u);
+            if (ActivityScore < MinVictimScore)
+            {
+                MinVictimScore = ActivityScore;
+                VictimSlot     = Slot;
+                VictimOldHigh  = Existing.HashKeyHigh;
+            }
+        }
+    }
+
+    // Confidence-Weighted Collision Eviction: reclaim stale low-sample edge voxel instead of dropping fresh GI!
+    if (MatchedSlot == 0xFFFFFFFFu && VictimSlot != 0xFFFFFFFFu && VictimOldHigh != 0u)
+    {
+        uint VictimByteOff = VictimSlot * sizeof(FSHARCCellGPU);
+        uint ObservedHigh = 0u;
+        Table.InterlockedCompareExchange(VictimByteOff + sizeof(FUIntElemGPU), VictimOldHigh, KeyHigh, ObservedHigh);
+        if (ObservedHigh == VictimOldHigh)
+        {
+            uint DummyPrev = 0u;
+            Table.InterlockedExchange(VictimByteOff, KeyLow, DummyPrev);
+            Table.InterlockedExchange(VictimByteOff + sizeof(FUInt64ElemGPU), 0u, DummyPrev);
+            Table.InterlockedExchange(VictimByteOff + sizeof(FUIntElemGPU) * 3u, 0u, DummyPrev);
+            MatchedSlot = VictimSlot;
+        }
+        else if (ObservedHigh == KeyHigh)
+        {
+            FSHARCCellGPU ReCheck = Table.Load<FSHARCCellGPU>(VictimByteOff);
+            if (ReCheck.HashKeyLow == KeyLow || ReCheck.HashKeyLow == 0u)
+            {
+                MatchedSlot = VictimSlot;
+            }
         }
     }
 
