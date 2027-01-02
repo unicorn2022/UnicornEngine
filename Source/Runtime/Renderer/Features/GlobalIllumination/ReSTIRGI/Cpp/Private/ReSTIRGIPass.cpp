@@ -43,8 +43,13 @@ namespace
         uint32 bHasHistory;
         uint32 DepthIdx;
         uint32 PrevCamBufIdx;
+        uint32 SHARCUniformBufIdx;
+        uint32 SHARCTableBufIdx;
+        uint32 Pad0;
+        uint32 Pad1;
         uint32 Pad2;
     };
+    static_assert(sizeof(FReSTIRTemporalPC) == 64, "FReSTIRTemporalPC must be 64 bytes");
 
     struct FReSTIRSpatialPC
     {
@@ -566,18 +571,27 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     });
 
-    // 2. Temporal reuse writes pure temporal history to CurrResBuf (never polluted by spatial reuse)
+    // 2. Temporal reuse + 1/4 Checkerboard Sparse Reactive Radiance Validation & Dynamic M-Clamp!
     TArray<FRDGTextureUsage> TempReads = {
         { GBuffer.MotionVector, ERHIAccess::SRVCompute },
         { CurrDNH,              ERHIAccess::SRVCompute },
         { GBuffer.SceneDepth,   ERHIAccess::SRVCompute }
     };
     if (bCanUseHist) TempReads.push_back({ PrevDNH, ERHIAccess::SRVCompute });
+    if (ShadowData && ShadowData->ShadowAtlas.IsValid())
+    {
+        TempReads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVCompute });
+    }
+    TArray<FRDGBufferUsage> TempBufReads = {
+        { InitResH, ERHIAccess::SRVCompute },
+        { PrevResH, ERHIAccess::SRVCompute }
+    };
+    if (bSHARCReady) TempBufReads.push_back({ SHARCTableH, ERHIAccess::SRVCompute });
 
     Builder.AddPass("ReSTIRGI_TemporalReuse", TempReads, {},
-        { { InitResH, ERHIAccess::SRVCompute }, { PrevResH, ERHIAccess::SRVCompute } },
+        TempBufReads,
         { { CurrResH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, View, ViewData, GBuffer, InitResBuf, PrevResBuf, CurrResBuf, CurrDNH, PrevDNH, bCanUseHist, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, View, ViewData, GBuffer, InitResBuf, PrevResBuf, CurrResBuf, CurrDNH, PrevDNH, SHARCUBuf, bSHARCReady, bCanUseHist, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(TemporalPSO);
@@ -609,6 +623,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         {
             PC.PrevCamBufIdx = UINT32_MAX;
         }
+        PC.SHARCUniformBufIdx = (bSHARCReady && SHARCUBuf) ? SHARCUBuf->GetBindlessIndex() : UINT32_MAX;
+        PC.SHARCTableBufIdx   = (bSHARCReady && SHARCTableBuffer) ? SHARCTableBuffer->GetBindlessIndex() : UINT32_MAX;
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);

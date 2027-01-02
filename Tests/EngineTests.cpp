@@ -797,6 +797,22 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-31 VSM物理阴影页间接/32-bit原子软光栅管线 (VSMPhysicalPageRaster.usf 4入口) 编译与契约测试");
     }
 
+    // Sprint4-Commit32: Sparse 1/4 Checkerboard Reactive Radiance Validation & Dynamic M-Clamp (ReSTIRGITemporal.usf)
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        FShaderCompileRequest TempOff{ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf", "MainCS", EShaderFrequency::Compute };
+        const auto OutOff = SCM.CompileShader(TempOff);
+        check(OutOff.bSuccess && !OutOff.SpirvBytes.empty());
+
+        FShaderCompileRequest TempOn = TempOff;
+        TempOn.Defines.push_back({ "USE_RAY_QUERY", "1" });
+        TempOn.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        const auto OutOn = SCM.CompileShader(TempOn);
+        check(OutOn.bSuccess && !OutOn.SpirvBytes.empty());
+        UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-32 时域蓄水池1/4棋盘格稀疏辐射度重验证与>35%%动态M-Clamp双变体编译测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

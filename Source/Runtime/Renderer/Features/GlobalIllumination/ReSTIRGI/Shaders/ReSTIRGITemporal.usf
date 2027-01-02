@@ -2,6 +2,7 @@
 // ReSTIR GI Pass 2: Temporal Reservoir Reuse (with Geometry Jacobian)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/Engine/Common/Shadows.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 #include "/Engine/Common/RayQueryAlphaMask.ush"
 #include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
@@ -19,6 +20,10 @@ struct FReSTIRTemporalPC
     uint bHasHistory;
     uint DepthIdx;
     uint PrevCamBufIdx;
+    uint SHARCUniformBufIdx;
+    uint SHARCTableBufIdx;
+    uint Pad0;
+    uint Pad1;
     uint Pad2;
 };
 
@@ -211,6 +216,97 @@ bool CheckTemporalVisibility(
     return CheckScreenVisibility(StartPos, EndPos, UnpackMat4(View.ViewProj), View.NearZ, DepthTex, NearSamp);
 }
 
+// 1/4 Checkerboard Sparse Reactive Radiance Validation at secondary hit x2:
+// Re-evaluates SHARC world cache & dynamic local/sun lighting for high-confidence (M >= 8) temporal reservoirs.
+// Whenever relative luminance shifts by > 35% (e.g. toggled flashlight / door / dynamic light),
+// clamps M <- min(M, 4) and updates SampleRadiance immediately to eliminate multi-frame GI lag!
+void SparseValidateTemporalReservoirAtX2(
+    in FReSTIRViewUniformGPU View,
+    uint2 TraceCoord,
+    inout FReservoir Hist)
+{
+    if (Hist.Valid == 0u || Hist.M < 8u)
+    {
+        return;
+    }
+    uint CheckerPhase = ((TraceCoord.x & 1u) + ((TraceCoord.y & 1u) << 1u)) & 3u;
+    if (CheckerPhase != (View.FrameIdx & 3u))
+    {
+        return;
+    }
+
+    float OldLum = Luminance(Hist.SampleRadiance);
+    bool bSHARCHit = false;
+    float3 CachedWorldRad = float3(0.0, 0.0, 0.0);
+    if (PC.SHARCUniformBufIdx != 0xFFFFFFFFu && PC.SHARCTableBufIdx != 0xFFFFFFFFu)
+    {
+        FSHARCUniformGPU SHARCU = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)].Load<FSHARCUniformGPU>(0u);
+        bSHARCHit = QuerySHARCWorldRadiance(
+            BindlessBuffers[NonUniformResourceIndex(PC.SHARCTableBufIdx)],
+            SHARCU, Hist.SamplePos, Hist.SampleNormal, CachedWorldRad);
+    }
+
+    // Evaluate dynamic direct irradiance at x2 (sun + dynamic point lights / flashlights)
+    float3 DirectIrr = float3(0.0, 0.0, 0.0);
+    float3 SunDir = normalize(View.DirLightDir);
+    float SunNdotL = max(dot(Hist.SampleNormal, SunDir), 0.0);
+    if (SunNdotL > 0.0 && View.DirLightIntensity > 1e-4)
+    {
+        float ViewDepthCm = max(length(Hist.SamplePos - View.CameraPos), View.NearZ);
+        float SunVis = SampleCSMShadow(View.ShadowDataBufIdx, Hist.SamplePos, Hist.SampleNormal, ViewDepthCm);
+        DirectIrr += View.DirLightColor * View.DirLightIntensity * SunNdotL * SunVis;
+    }
+    if (View.PointLightBufIdx != 0xFFFFFFFFu && View.PointLightCount > 0u)
+    {
+        ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(View.PointLightBufIdx)];
+        uint CappedLights = min(View.PointLightCount, 16u);
+        for (uint l = 0u; l < CappedLights; ++l)
+        {
+            FDDGIPointLightGPU L = LightBuf.Load<FDDGIPointLightGPU>(l * sizeof(FDDGIPointLightGPU));
+            float3 ToL = L.Position - Hist.SamplePos;
+            float DistSq = dot(ToL, ToL);
+            float R2 = max(L.Radius * L.Radius, 1.0);
+            if (DistSq > 1e-2 && DistSq < R2)
+            {
+                float Dist = sqrt(DistSq);
+                float NL = max(dot(Hist.SampleNormal, ToL / Dist), 0.0);
+                if (NL > 0.0)
+                {
+                    float Ratio2 = DistSq / R2;
+                    float Win = saturate(1.0 - Ratio2 * Ratio2);
+                    float Atten = (Win * Win) / (DistSq + 25.0);
+                    DirectIrr += L.Color * (L.Intensity * 2500.0 * Atten * NL);
+                }
+            }
+        }
+    }
+
+    if (bSHARCHit)
+    {
+        float NewLum = Luminance(CachedWorldRad);
+        float RelDelta = abs(NewLum - OldLum) / max(max(OldLum, NewLum), 1e-3);
+        if (RelDelta > 0.35)
+        {
+            Hist.M = min(Hist.M, 4u);
+            Hist.SampleRadiance = lerp(Hist.SampleRadiance, max(CachedWorldRad, 0.0), 0.75);
+        }
+    }
+    else
+    {
+        float EstDiffuseRadLum = Luminance(DirectIrr * (0.5 / PI));
+        if (EstDiffuseRadLum > OldLum * 1.35 + 0.02)
+        {
+            Hist.M = min(Hist.M, 4u);
+            Hist.SampleRadiance = lerp(Hist.SampleRadiance, DirectIrr * (0.5 / PI), 0.65);
+        }
+        else if (OldLum > 0.06 && EstDiffuseRadLum < OldLum * 0.15)
+        {
+            Hist.M = min(Hist.M, 4u);
+            Hist.SampleRadiance *= 0.5;
+        }
+    }
+}
+
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -313,6 +409,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 FReservoir Hist = LoadReservoir(PrevBuf, PrevIdx, ReconstructedHistPos);
                 if (Hist.Valid != 0u && Hist.M > 0u)
                 {
+                    SparseValidateTemporalReservoirAtX2(ViewU, DTid.xy, Hist);
                     // Pre-clamp HistM BEFORE accumulating HistWeight & verify occlusion
                     uint RawHistM = (CurrM == 0u && Hist.M > 1u) ? (Hist.M - 1u) : Hist.M;
                     HistM = min(RawHistM, MaxM - CurrM);
