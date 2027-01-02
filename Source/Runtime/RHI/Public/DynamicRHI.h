@@ -91,6 +91,16 @@ public:
     virtual bool GetNativeVulkanTextureView(const FRHITextureRef& /*Texture*/, void*& /*OutImageView*/) const { return false; }
     virtual bool GetNativeVulkanTextureInfo(const FRHITextureRef& /*Texture*/, FRHINativeVulkanTextureInfo& /*OutInfo*/) const { return false; }
     virtual void EnqueueNativeDeferredDeletion(std::function<void()> Fn) { if (Fn) Fn(); }
+
+    struct FRHIStagingSlice
+    {
+        FRHIBufferRef StagingBuffer;
+        uint64 Offset = 0;
+        void* MappedPtr = nullptr;
+    };
+    virtual FRHIStagingSlice AllocateFrameStaging(uint64 /*SizeBytes*/, uint32 /*Alignment*/ = 16u) { return {}; }
+    virtual void DumpResourceSnapshotOnOOM(const char* /*ContextTag*/, uint64 /*FailedAllocBytes*/) const {}
+    virtual bool HasDedicatedAsyncComputeQueue() const { return false; }
 };
 
 extern FDynamicRHI* GDynamicRHI;

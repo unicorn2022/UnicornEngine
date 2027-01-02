@@ -134,7 +134,7 @@ namespace
                 BDesc.size = (InDesc.SizeBytes + 3ull) & ~3ull;
                 BDesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_CopySrc |
                               WGPUBufferUsage_Uniform | WGPUBufferUsage_Storage |
-                              WGPUBufferUsage_Vertex | WGPUBufferUsage_Index;
+                              WGPUBufferUsage_Vertex | WGPUBufferUsage_Index | WGPUBufferUsage_Indirect;
                 BDesc.mappedAtCreation = false;
                 NativeBuf = wgpuDeviceCreateBuffer(static_cast<WGPUDevice>(InDevice), &BDesc);
                 if (NativeBuf && InitialData && QueueHandle)
@@ -170,12 +170,13 @@ namespace
             if (!Data || Offset + SizeBytes > Storage.size()) return;
             std::memcpy(Storage.data() + Offset, Data, static_cast<size_t>(SizeBytes));
 #if UNICORN_WGPU_API_ACTIVE
-            if (NativeBuf && QueueHandle && (Offset % 4ull == 0ull))
+            if (NativeBuf && QueueHandle)
             {
-                const size_t AlignedSz = static_cast<size_t>((SizeBytes + 3ull) & ~3ull);
-                if (Offset + AlignedSz <= Storage.size())
+                const uint64 AlignedOff = Offset & ~3ull;
+                const uint64 EndOff     = std::min<uint64>((Offset + SizeBytes + 3ull) & ~3ull, Storage.size() & ~3ull);
+                if (EndOff > AlignedOff)
                 {
-                    wgpuQueueWriteBuffer(static_cast<WGPUQueue>(QueueHandle), static_cast<WGPUBuffer>(NativeBuf), Offset, Storage.data() + Offset, AlignedSz);
+                    wgpuQueueWriteBuffer(static_cast<WGPUQueue>(QueueHandle), static_cast<WGPUBuffer>(NativeBuf), AlignedOff, Storage.data() + AlignedOff, static_cast<size_t>(EndOff - AlignedOff));
                 }
             }
 #endif

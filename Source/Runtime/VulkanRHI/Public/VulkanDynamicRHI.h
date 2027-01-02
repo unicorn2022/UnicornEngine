@@ -261,6 +261,9 @@ public:
     uint64 GetSteadyStateBufferCreateCount() const override { return SteadyStateBufferCreateCount.load(std::memory_order_relaxed); }
     uint64 GetSteadyStateASCreateCount() const override { return SteadyStateASCreateCount.load(std::memory_order_relaxed); }
 
+    void DumpResourceSnapshotOnOOM(const char* ContextTag, uint64 FailedAllocBytes) const override;
+    bool HasDedicatedAsyncComputeQueue() const override { return AsyncComputeQueue != VK_NULL_HANDLE && AsyncComputeQueueFamily != GraphicsQueueFamily; }
+    void UpdateBindlessStorageBufferUsage(uint32 Slot, VkBuffer Buffer, uint64 Range, EBufferUsageFlags Usage);
     void EnqueueDeferredDeletion(std::function<void()> DestroyFunc);
     void FlushDeferredDeletions(bool bForceAll = false);
 
@@ -271,6 +274,9 @@ public:
     VkDevice Device = VK_NULL_HANDLE;
     VkQueue GraphicsQueue = VK_NULL_HANDLE;
     uint32 GraphicsQueueFamily = 0;
+    VkQueue AsyncComputeQueue = VK_NULL_HANDLE;
+    uint32 AsyncComputeQueueFamily = UINT32_MAX;
+    VkSemaphore AsyncComputeTimelineSemaphore = VK_NULL_HANDLE;
     VmaAllocator Allocator = VK_NULL_HANDLE;
     VkDescriptorSetLayout BindlessSetLayout = VK_NULL_HANDLE;
     VkDescriptorPool BindlessDescriptorPool = VK_NULL_HANDLE;

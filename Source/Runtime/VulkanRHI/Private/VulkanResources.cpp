@@ -243,7 +243,13 @@ FRHIBufferRef FVulkanDynamicRHI::CreateBuffer(const FRHIBufferDesc& Desc, const 
     Out->DebugName = Desc.DebugName;
 
     VmaAllocationInfo ResultInfo{};
-    check(vmaCreateBuffer(Allocator, &BufInfo, &VmaInfo, &Out->Buffer, &Out->Allocation, &ResultInfo) == VK_SUCCESS);
+    const VkResult BufAllocRes = vmaCreateBuffer(Allocator, &BufInfo, &VmaInfo, &Out->Buffer, &Out->Allocation, &ResultInfo);
+    if (BufAllocRes == VK_ERROR_OUT_OF_DEVICE_MEMORY || BufAllocRes == VK_ERROR_OUT_OF_HOST_MEMORY)
+    {
+        DumpResourceSnapshotOnOOM(Desc.DebugName.c_str(), Desc.SizeBytes);
+        return nullptr;
+    }
+    check(BufAllocRes == VK_SUCCESS);
     Out->VmaAllocSizeBytes = ResultInfo.size;
     LiveBufferAllocBytes.fetch_add(ResultInfo.size, std::memory_order_relaxed);
     if (CompletedFrames.load(std::memory_order_relaxed) >= 5)
@@ -350,7 +356,13 @@ FRHITextureRef FVulkanDynamicRHI::CreateTexture2D(const FRHITextureDesc& Desc, c
     Out->bOwnsImage = true;
 
     VmaAllocationInfo ResultInfo{};
-    check(vmaCreateImage(Allocator, &ImgInfo, &VmaInfo, &Out->Image, &Out->Allocation, &ResultInfo) == VK_SUCCESS);
+    const VkResult ImgAllocRes = vmaCreateImage(Allocator, &ImgInfo, &VmaInfo, &Out->Image, &Out->Allocation, &ResultInfo);
+    if (ImgAllocRes == VK_ERROR_OUT_OF_DEVICE_MEMORY || ImgAllocRes == VK_ERROR_OUT_OF_HOST_MEMORY)
+    {
+        DumpResourceSnapshotOnOOM(Desc.DebugName.c_str(), static_cast<uint64>(Desc.Width) * Desc.Height * 8ull);
+        return nullptr;
+    }
+    check(ImgAllocRes == VK_SUCCESS);
     Out->VmaAllocSizeBytes = ResultInfo.size;
     LiveTextureAllocBytes.fetch_add(ResultInfo.size, std::memory_order_relaxed);
 
@@ -583,14 +595,23 @@ bool FVulkanDynamicRHI::GetTextureMemoryRequirements(const FRHITextureDesc& Desc
     ImgInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ImgInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 
-    VkImage TempImg = VK_NULL_HANDLE;
-    if (vkCreateImage(Device, &ImgInfo, nullptr, &TempImg) != VK_SUCCESS)
-    {
-        return false;
-    }
     VkMemoryRequirements Reqs{};
-    vkGetImageMemoryRequirements(Device, TempImg, &Reqs);
-    vkDestroyImage(Device, TempImg, nullptr);
+    if (vkGetDeviceImageMemoryRequirements != nullptr)
+    {
+        VkDeviceImageMemoryRequirements DevImgReq{ VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS };
+        DevImgReq.pCreateInfo = &ImgInfo;
+        DevImgReq.planeAspect = VK_IMAGE_ASPECT_NONE;
+        VkMemoryRequirements2 MemReq2{ VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+        vkGetDeviceImageMemoryRequirements(Device, &DevImgReq, &MemReq2);
+        Reqs = MemReq2.memoryRequirements;
+    }
+    else
+    {
+        VkImage TempImg = VK_NULL_HANDLE;
+        if (vkCreateImage(Device, &ImgInfo, nullptr, &TempImg) != VK_SUCCESS) return false;
+        vkGetImageMemoryRequirements(Device, TempImg, &Reqs);
+        vkDestroyImage(Device, TempImg, nullptr);
+    }
 
     OutSize = Reqs.size;
     OutAlignment = Reqs.alignment;
@@ -710,14 +731,22 @@ bool FVulkanDynamicRHI::GetBufferMemoryRequirements(const FRHIBufferDesc& Desc, 
     BufInfo.usage = VkUsage;
     BufInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
 
-    VkBuffer TempBuf = VK_NULL_HANDLE;
-    if (vkCreateBuffer(Device, &BufInfo, nullptr, &TempBuf) != VK_SUCCESS)
-    {
-        return false;
-    }
     VkMemoryRequirements Reqs{};
-    vkGetBufferMemoryRequirements(Device, TempBuf, &Reqs);
-    vkDestroyBuffer(Device, TempBuf, nullptr);
+    if (vkGetDeviceBufferMemoryRequirements != nullptr)
+    {
+        VkDeviceBufferMemoryRequirements DevBufReq{ VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS };
+        DevBufReq.pCreateInfo = &BufInfo;
+        VkMemoryRequirements2 MemReq2{ VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+        vkGetDeviceBufferMemoryRequirements(Device, &DevBufReq, &MemReq2);
+        Reqs = MemReq2.memoryRequirements;
+    }
+    else
+    {
+        VkBuffer TempBuf = VK_NULL_HANDLE;
+        if (vkCreateBuffer(Device, &BufInfo, nullptr, &TempBuf) != VK_SUCCESS) return false;
+        vkGetBufferMemoryRequirements(Device, TempBuf, &Reqs);
+        vkDestroyBuffer(Device, TempBuf, nullptr);
+    }
 
     OutSize = Reqs.size;
     OutAlignment = Reqs.alignment;
@@ -915,7 +944,7 @@ bool FVulkanDynamicRHI::ReadbackTexture2D(const FRHITextureRef& Texture, TArray<
     ImmediateSubmit([&](VkCommandBuffer Cmd) {
         VkImageMemoryBarrier2 ToSrc{};
         ToSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ToSrc.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ToSrc.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         ToSrc.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
         ToSrc.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         ToSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
@@ -939,7 +968,7 @@ bool FVulkanDynamicRHI::ReadbackTexture2D(const FRHITextureRef& Texture, TArray<
         Restore.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         Restore.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         Restore.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-        Restore.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        Restore.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         Restore.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
         Restore.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         Restore.newLayout = OldLayout;
@@ -988,7 +1017,7 @@ bool FVulkanDynamicRHI::ReadbackTexture2DFloat4(const FRHITextureRef& Texture, T
     ImmediateSubmit([&](VkCommandBuffer Cmd) {
         VkImageMemoryBarrier2 ToSrc{};
         ToSrc.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-        ToSrc.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        ToSrc.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         ToSrc.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_MEMORY_READ_BIT;
         ToSrc.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         ToSrc.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
@@ -1012,7 +1041,7 @@ bool FVulkanDynamicRHI::ReadbackTexture2DFloat4(const FRHITextureRef& Texture, T
         Restore.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
         Restore.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
         Restore.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-        Restore.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        Restore.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
         Restore.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
         Restore.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         Restore.newLayout = OldLayout;
@@ -1127,4 +1156,21 @@ FRHIShaderRef FVulkanDynamicRHI::CreateShader(EShaderFrequency Frequency, TSpan<
 
     SetObjectDebugName(reinterpret_cast<uint64>(Out->Module), VK_OBJECT_TYPE_SHADER_MODULE, Out->DebugName);
     return Out;
+}
+
+
+void FVulkanDynamicRHI::DumpResourceSnapshotOnOOM(const char* ContextTag, uint64 FailedAllocBytes) const
+{
+    uint64 AllocB = 0, UsageB = 0;
+    GetGpuMemoryHeapBudget(AllocB, UsageB);
+    UNICORN_LOG(LogVulkanRHI, Error,
+        "[UE5.9 OOM Resource Snapshot] Allocation '%s' (%llu bytes) failed! LiveTextures=%llu MB, LiveBuffers=%llu MB, AliasedHeaps=%llu MB, AS=%llu MB, HeapUsage=%llu/%llu MB",
+        ContextTag ? ContextTag : "Unknown",
+        static_cast<unsigned long long>(FailedAllocBytes),
+        static_cast<unsigned long long>(LiveTextureAllocBytes.load() / (1024ull * 1024ull)),
+        static_cast<unsigned long long>(LiveBufferAllocBytes.load() / (1024ull * 1024ull)),
+        static_cast<unsigned long long>(LiveAliasedHeapAllocBytes.load() / (1024ull * 1024ull)),
+        static_cast<unsigned long long>(LiveASStorageBytes.load() / (1024ull * 1024ull)),
+        static_cast<unsigned long long>(UsageB / (1024ull * 1024ull)),
+        static_cast<unsigned long long>(AllocB / (1024ull * 1024ull)));
 }

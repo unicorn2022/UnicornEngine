@@ -319,3 +319,33 @@ void FVulkanDynamicRHI::UpdateBindlessStorageBuffer(uint32 Slot, VkBuffer Buffer
     Writes[1].pBufferInfo = &BufInfo;
     vkUpdateDescriptorSets(Device, 2, Writes, 0, nullptr);
 }
+
+void FVulkanDynamicRHI::UpdateBindlessStorageBufferUsage(uint32 Slot, VkBuffer Buffer, uint64 Range, EBufferUsageFlags Usage)
+{
+    std::lock_guard Lock(BindlessDescriptorMutex);
+    VkDescriptorBufferInfo BufInfo{ Buffer, 0, Range };
+    VkWriteDescriptorSet Writes[2]{};
+    uint32 Count = 0;
+
+    Writes[Count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    Writes[Count].dstSet = BindlessDescriptorSet;
+    Writes[Count].dstBinding = 3; // RO ByteAddressBuffer
+    Writes[Count].dstArrayElement = Slot;
+    Writes[Count].descriptorCount = 1;
+    Writes[Count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    Writes[Count].pBufferInfo = &BufInfo;
+    ++Count;
+
+    if (EnumHasAnyFlags(Usage, EBufferUsageFlags::StorageBuffer))
+    {
+        Writes[Count].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        Writes[Count].dstSet = BindlessDescriptorSet;
+        Writes[Count].dstBinding = 4; // RW RWByteAddressBuffer
+        Writes[Count].dstArrayElement = Slot;
+        Writes[Count].descriptorCount = 1;
+        Writes[Count].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        Writes[Count].pBufferInfo = &BufInfo;
+        ++Count;
+    }
+    vkUpdateDescriptorSets(Device, Count, Writes, 0, nullptr);
+}

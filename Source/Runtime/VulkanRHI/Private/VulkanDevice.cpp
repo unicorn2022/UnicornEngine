@@ -504,12 +504,29 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
         bDedicatedComputeFound ? "检测到独立 Compute Queue Family" : "无独立 Compute Queue Family",
         ProbedComputeFamily);
 
-    float Priority = 1.0f;
-    VkDeviceQueueCreateInfo QueueInfo{};
-    QueueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
-    QueueInfo.queueFamilyIndex = GraphicsQueueFamily;
-    QueueInfo.queueCount = 1;
-    QueueInfo.pQueuePriorities = &Priority;
+    const float QueuePriorities[2] = { 1.0f, 0.8f };
+    TArray<VkDeviceQueueCreateInfo> QueueCreateInfos;
+    VkDeviceQueueCreateInfo GfxQueueInfo{};
+    GfxQueueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    GfxQueueInfo.queueFamilyIndex = GraphicsQueueFamily;
+    GfxQueueInfo.queueCount = 1;
+    GfxQueueInfo.pQueuePriorities = &QueuePriorities[0];
+    QueueCreateInfos.push_back(GfxQueueInfo);
+
+    if (bDedicatedComputeFound && ProbedComputeFamily != GraphicsQueueFamily)
+    {
+        VkDeviceQueueCreateInfo CompQueueInfo{};
+        CompQueueInfo.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        CompQueueInfo.queueFamilyIndex = ProbedComputeFamily;
+        CompQueueInfo.queueCount = 1;
+        CompQueueInfo.pQueuePriorities = &QueuePriorities[1];
+        QueueCreateInfos.push_back(CompQueueInfo);
+        AsyncComputeQueueFamily = ProbedComputeFamily;
+    }
+    else
+    {
+        AsyncComputeQueueFamily = GraphicsQueueFamily;
+    }
 
     VkPhysicalDeviceVulkan13Features Feat13{};
     Feat13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
@@ -657,8 +674,8 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
     VkDeviceCreateInfo DevInfo{};
     DevInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     DevInfo.pNext = &Feat2;
-    DevInfo.queueCreateInfoCount = 1;
-    DevInfo.pQueueCreateInfos = &QueueInfo;
+    DevInfo.queueCreateInfoCount = static_cast<uint32>(QueueCreateInfos.size());
+    DevInfo.pQueueCreateInfos = QueueCreateInfos.data();
     DevInfo.enabledExtensionCount = static_cast<uint32>(DeviceExtensions.size());
     DevInfo.ppEnabledExtensionNames = DeviceExtensions.data();
 
@@ -670,6 +687,14 @@ bool FVulkanDynamicRHI::CreateLogicalDevice()
 
     volkLoadDevice(Device);
     vkGetDeviceQueue(Device, GraphicsQueueFamily, 0, &GraphicsQueue);
+    if (bDedicatedComputeFound && AsyncComputeQueueFamily != GraphicsQueueFamily)
+    {
+        vkGetDeviceQueue(Device, AsyncComputeQueueFamily, 0, &AsyncComputeQueue);
+    }
+    else
+    {
+        AsyncComputeQueue = GraphicsQueue;
+    }
 
     Capabilities.bDynamicRendering = true;
     Capabilities.bSynchronization2 = true;

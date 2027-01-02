@@ -455,3 +455,48 @@ void FRHICommandListImmediate::SubmitAndFlush()
         GDynamicRHI->SubmitCommandPacket(ExtractPacket(), /*bPresent=*/false);
     }
 }
+
+
+FRHISplitBarrierHandle FRHICommandList::BeginSplitBarrier(const FRHIBarrierBatch& Batch, uint32 EventSlotHint)
+{
+    if (Batch.IsEmpty())
+    {
+        return {};
+    }
+    EnsurePacket();
+    FRHISplitBarrierHandle Handle{ EventSlotHint & 63u };
+    // Emit begin split command; backends without split-event pool gracefully execute on EndSplitBarrier
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdSplitBarrier>(ERHICommandType::BeginSplitBarrier);
+    Cmd->EventIndex = Handle.EventIndex;
+    Cmd->TextureCount = static_cast<uint32>(Batch.TextureBarriers.size());
+    Cmd->BufferCount = static_cast<uint32>(Batch.BufferBarriers.size());
+    return Handle;
+}
+
+void FRHICommandList::EndSplitBarrier(FRHISplitBarrierHandle Handle, const FRHIBarrierBatch& Batch)
+{
+    if (Batch.IsEmpty())
+    {
+        return;
+    }
+    (void)Handle;
+    SubmitBarrierBatch(Batch);
+}
+
+void FRHICommandList::EnqueueQueueSignal(ERHIQueueType Queue, uint64 TimelineValue)
+{
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdQueueSync>(ERHICommandType::QueueSignal);
+    Cmd->TargetQueue = Queue;
+    Cmd->SourceQueue = Queue;
+    Cmd->TimelineValue = TimelineValue;
+}
+
+void FRHICommandList::EnqueueQueueWait(ERHIQueueType WaitQueue, ERHIQueueType SignalQueue, uint64 TimelineValue)
+{
+    EnsurePacket();
+    auto* Cmd = CurrentPacket->PushCommand<FRHICmdQueueSync>(ERHICommandType::QueueWait);
+    Cmd->TargetQueue = WaitQueue;
+    Cmd->SourceQueue = SignalQueue;
+    Cmd->TimelineValue = TimelineValue;
+}

@@ -171,7 +171,7 @@ void FVulkanDynamicRHI::SignalSkippedJobTimeline(uint64 SignalVal)
     Sig.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     Sig.semaphore = TimelineSemaphore;
     Sig.value = SignalVal;
-    Sig.stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    Sig.stageMask = (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | (Capabilities.bRayQuery ? VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR : 0ULL));
 
     VkSubmitInfo2 Sub{};
     Sub.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
@@ -501,11 +501,11 @@ void FVulkanDynamicRHI::ExecuteJob_RHIThread(FRHIJob& Job)
     SignalSems[0].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     SignalSems[0].semaphore = TimelineSemaphore;
     SignalSems[0].value = SignalVal;
-    SignalSems[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    SignalSems[0].stageMask = (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | (Capabilities.bRayQuery ? VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR : 0ULL));
 
     SignalSems[1].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
     SignalSems[1].semaphore = RenderFinishedSem;
-    SignalSems[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    SignalSems[1].stageMask = (VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT | (Capabilities.bRayQuery ? VK_PIPELINE_STAGE_2_ACCELERATION_STRUCTURE_BUILD_BIT_KHR : 0ULL));
 
     VkSubmitInfo2 SubInfo{};
     SubInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
@@ -612,7 +612,7 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             Barrier.image = Tex->Image;
             Barrier.subresourceRange = {
                 bDepth ? static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_DEPTH_BIT) : static_cast<VkImageAspectFlags>(VK_IMAGE_ASPECT_COLOR_BIT),
-                0, Tex->Desc.MipLevels, 0, 1
+                0, std::max(1u, Tex->Desc.MipLevels), 0, std::max(1u, Tex->Desc.ArrayLayers)
             };
 
             VkDependencyInfo Dep{};
@@ -1128,6 +1128,11 @@ void FVulkanDynamicRHI::RecordCommandPacket(VkCommandBuffer Cmd, const FRHIComma
             FlushPendingASBuilds(Cmd, Sync, C.BatchId);
             break;
         }
+        case ERHICommandType::BeginSplitBarrier:
+        case ERHICommandType::EndSplitBarrier:
+        case ERHICommandType::QueueSignal:
+        case ERHICommandType::QueueWait:
+            break;
         case ERHICommandType::ExecuteCustomNative:
         {
             const auto& C = *static_cast<const FRHICmdCustomNative*>(Payload);

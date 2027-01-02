@@ -4,10 +4,10 @@
 #include "Math/UnicornMath.h"
 
 constexpr uint32 GMaxFramesInFlight = 2;
-constexpr uint32 GMaxBindlessTextures = 4096;
-constexpr uint32 GMaxBindlessSamplers = 64;
-constexpr uint32 GMaxBindlessStorageImages = 4096;
-constexpr uint32 GMaxBindlessStorageBuffers = 4096;
+constexpr uint32 GMaxBindlessTextures = 16384;
+constexpr uint32 GMaxBindlessSamplers = 256;
+constexpr uint32 GMaxBindlessStorageImages = 8192;
+constexpr uint32 GMaxBindlessStorageBuffers = 16384;
 constexpr uint32 GMaxPushConstantSize = 128;
 
 enum class EPixelFormat : uint8
@@ -36,7 +36,24 @@ enum class EShaderFrequency : uint8
     Compute,
     Task,
     Mesh,
+    RayGen,
+    ClosestHit,
+    AnyHit,
+    Miss,
     Count
+};
+
+enum class ERHIQueueType : uint8
+{
+    Graphics = 0,
+    AsyncCompute = 1,
+    Transfer = 2
+};
+
+struct FRHISplitBarrierHandle
+{
+    uint32 EventIndex = UINT32_MAX;
+    bool IsValid() const { return EventIndex != UINT32_MAX; }
 };
 
 enum class ERHIAccess : uint32
@@ -56,7 +73,11 @@ enum class ERHIAccess : uint32
     IndexBuffer     = 1 << 11,
     IndirectArgs     = 1 << 12,
     SRVTaskMesh      = 1 << 13,
-    SwapchainAcquire = 1 << 14
+    SwapchainAcquire = 1 << 14,
+    BVHRead          = 1 << 15,
+    BVHWrite         = 1 << 16,
+    RayTracingShader = 1 << 17,
+    SBTRead          = 1 << 18
 };
 
 inline ERHIAccess operator|(ERHIAccess A, ERHIAccess B)

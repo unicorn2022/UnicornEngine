@@ -83,7 +83,11 @@ enum class ERHICommandType : uint8
     EndTimestamp,
     BindTopLevelAS,
     FlushPendingASBuilds,
-    ExecuteCustomNative
+    ExecuteCustomNative,
+    BeginSplitBarrier,
+    EndSplitBarrier,
+    QueueSignal,
+    QueueWait
 };
 
 // ============================================================================
@@ -590,6 +594,20 @@ struct FRHISubOpRecord
 };
 
 // Backend-agnostic command list recorded on Render Thread and executed on RHI Thread
+struct FRHICmdSplitBarrier
+{
+    uint32 EventIndex = UINT32_MAX;
+    uint32 TextureCount = 0;
+    uint32 BufferCount = 0;
+};
+
+struct FRHICmdQueueSync
+{
+    ERHIQueueType TargetQueue = ERHIQueueType::Graphics;
+    ERHIQueueType SourceQueue = ERHIQueueType::Graphics;
+    uint64 TimelineValue = 0;
+};
+
 class FRHICommandList
 {
 public:
@@ -597,6 +615,10 @@ public:
     void TransitionTexture(const FRHITextureRef& Texture, ERHIAccess Before, ERHIAccess After);
     void TransitionBuffer(const FRHIBufferRef& Buffer, ERHIAccess Before, ERHIAccess After);
     void SubmitBarrierBatch(const FRHIBarrierBatch& Batch);
+    FRHISplitBarrierHandle BeginSplitBarrier(const FRHIBarrierBatch& Batch, uint32 EventSlotHint = 0);
+    void EndSplitBarrier(FRHISplitBarrierHandle Handle, const FRHIBarrierBatch& Batch);
+    void EnqueueQueueSignal(ERHIQueueType Queue, uint64 TimelineValue);
+    void EnqueueQueueWait(ERHIQueueType WaitQueue, ERHIQueueType SignalQueue, uint64 TimelineValue);
     void RHIMemoryBarrier(ERHIAccess Before = ERHIAccess::UAVCompute, ERHIAccess After = ERHIAccess::UAVCompute);
     void BeginRendering(const FRHIRenderingInfo& Info);
     void EndRendering();
