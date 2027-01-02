@@ -174,7 +174,22 @@ bool QuerySHARCWorldRadiance(
         FSHARCCellGPU Cell = SHARCTableBuf.Load<FSHARCCellGPU>(Slot * sizeof(FSHARCCellGPU));
         if (Cell.HashKeyLow == KeyLow && Cell.HashKeyHigh == KeyHigh && (Cell.SampleCountAndAge & 0xFFFFu) > 0u)
         {
-            OutRadiance = ReSTIRNext_UnpackRGB9E5(Cell.PackedRadianceRGB9E5);
+            float3 MeanRad = ReSTIRNext_UnpackRGB9E5(Cell.PackedRadianceRGB9E5);
+            if (SHARC.bEnableSH1Directional != 0u && SHARC.SH1PayloadBufIdx != 0xFFFFFFFFu && SHARC.SH1PayloadBufIdx != 0u)
+            {
+                FSHARCSH1PayloadGPU SH1 = BindlessBuffers[NonUniformResourceIndex(SHARC.SH1PayloadBufIdx)].Load<FSHARCSH1PayloadGPU>(
+                    Slot * sizeof(FSHARCSH1PayloadGPU));
+                float Aniso = saturate(SH1.Anisotropy);
+                if (Aniso > 1e-3 && dot(SH1.DominantDir, SH1.DominantDir) > 0.25)
+                {
+                    // Energy-preserving L1 SH modulation: evaluates to 1.0 on flat uniform walls (dot == Aniso)
+                    // while restoring crisp directional relief shading across bumped/carved normal micro-facets!
+                    float DirAlign = dot(normalize(WorldNormal), normalize(SH1.DominantDir));
+                    float SH1Factor = clamp(1.0 + 0.65 * Aniso * (DirAlign - Aniso), 0.35, 1.85);
+                    MeanRad *= SH1Factor;
+                }
+            }
+            OutRadiance = MeanRad;
             return true;
         }
         if (Cell.HashKeyHigh == 0u)

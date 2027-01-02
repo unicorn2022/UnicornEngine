@@ -53,6 +53,7 @@ public:
     uint32 RaySteps = 20;
     uint32 MaxBounces = 4;
     bool bEnableVarianceGuidedVRS = true;
+    bool bEnableSHARCSH1Directional = true;
     EReSTIRGIResMode ResolutionMode = EReSTIRGIResMode::Auto;
     bool IsUsingHardwareRayQuery() const { return bHardwareRayQueryAvailable; }
     FRHIBufferRef GetSHARCTableBuffer() const { return SHARCTableBuffer; }
@@ -67,6 +68,8 @@ private:
     FRHIComputePipelineStateRef SHARCResolvePSO;
     FRHIBufferRef SHARCTableBuffer;
     FRHIBufferRef SHARCAccumBuffer;
+    FRHIBufferRef SHARCSH1PayloadBuffer;
+    FRHIBufferRef SHARCSH1AccumBuffer;
     FRHIBufferRef SHARCUniformBuffers[GMaxFramesInFlight];
     FRHIBufferRef PrevCameraBuffers[GMaxFramesInFlight];
     FMatrix PrevFrameInvViewProj = FMatrix::Identity();

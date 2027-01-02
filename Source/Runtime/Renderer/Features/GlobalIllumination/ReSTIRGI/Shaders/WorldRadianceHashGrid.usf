@@ -12,10 +12,10 @@ struct FSHARCPushConstants
     uint SHARCTableUavBufIdx;
     uint SrcReservoirBufIdx;
     uint SHARCAccumUavBufIdx;
-    uint OutColdSampleUavIdx;
+    uint SHARCSH1PayloadUavIdx;
     uint ReservoirCount;
     uint SampleStride;
-    uint Pad0;
+    uint SHARCSH1AccumUavIdx;
 };
 
 [[vk::push_constant]]
@@ -47,6 +47,12 @@ void SHARCAgeAndEvictCS(uint3 DTid : SV_DispatchThreadID)
     {
         FSHARCCellGPU EmptyCell = (FSHARCCellGPU)0;
         Table.Store<FSHARCCellGPU>(Slot * sizeof(FSHARCCellGPU), EmptyCell);
+        if (PC.SHARCSH1PayloadUavIdx != 0xFFFFFFFFu && PC.SHARCSH1PayloadUavIdx != 0u)
+        {
+            FSHARCSH1PayloadGPU EmptySH1 = (FSHARCSH1PayloadGPU)0;
+            BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCSH1PayloadUavIdx)].Store<FSHARCSH1PayloadGPU>(
+                Slot * sizeof(FSHARCSH1PayloadGPU), EmptySH1);
+        }
         return;
     }
 
@@ -87,6 +93,13 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
     uint BaseSlot = (KeyLow ^ (KeyHigh * 0x9E3779B9u)) & Mask;
 
     uint3 QuantRad = uint3(round(ClampedRad * kSHARCFixedPointScale));
+    float LumaW    = clamp(dot(ClampedRad, float3(0.2126, 0.7152, 0.0722)), 0.01, 64.0);
+    float3 UnitN2  = normalize(HotU.SampleNormal);
+    uint4 QuantSH1 = uint4(
+        uint(round(saturate(UnitN2.x * 0.5 + 0.5) * LumaW * 256.0)),
+        uint(round(saturate(UnitN2.y * 0.5 + 0.5) * LumaW * 256.0)),
+        uint(round(saturate(UnitN2.z * 0.5 + 0.5) * LumaW * 256.0)),
+        max(1u, uint(round(LumaW * 256.0))));
 
     uint  MatchedSlot     = 0xFFFFFFFFu;
     uint  VictimSlot      = 0xFFFFFFFFu;
@@ -156,6 +169,12 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
             Table.InterlockedExchange(VictimByteOff, KeyLow, DummyPrev);
             Table.InterlockedExchange(VictimByteOff + sizeof(FUInt64ElemGPU), 0u, DummyPrev);
             Table.InterlockedExchange(VictimByteOff + sizeof(FUIntElemGPU) * 3u, 0u, DummyPrev);
+            if (PC.SHARCSH1PayloadUavIdx != 0xFFFFFFFFu && PC.SHARCSH1PayloadUavIdx != 0u)
+            {
+                FSHARCSH1PayloadGPU ZeroSH1 = (FSHARCSH1PayloadGPU)0;
+                BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCSH1PayloadUavIdx)].Store<FSHARCSH1PayloadGPU>(
+                    VictimSlot * sizeof(FSHARCSH1PayloadGPU), ZeroSH1);
+            }
             MatchedSlot = VictimSlot;
         }
         else if (ObservedHigh == KeyHigh)
@@ -186,6 +205,11 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
             WaveActiveSum(bSameVoxel ? QuantRad.x : 0u),
             WaveActiveSum(bSameVoxel ? QuantRad.y : 0u),
             WaveActiveSum(bSameVoxel ? QuantRad.z : 0u));
+        uint4 WaveSH1Sum = uint4(
+            WaveActiveSum(bSameVoxel ? QuantSH1.x : 0u),
+            WaveActiveSum(bSameVoxel ? QuantSH1.y : 0u),
+            WaveActiveSum(bSameVoxel ? QuantSH1.z : 0u),
+            WaveActiveSum(bSameVoxel ? QuantSH1.w : 0u));
         uint WaveHitCount = WaveActiveCountBits(bSameVoxel);
 
         if (bSameVoxel && WavePrefixCountBits(bSameVoxel) == 0u)
@@ -196,6 +220,15 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
             AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUIntElemGPU),      WaveRadSum.y, OldVal);
             AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUInt64ElemGPU),    WaveRadSum.z, OldVal);
             AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUIntElemGPU) * 3u, WaveHitCount, OldVal);
+            if (PC.SHARCSH1AccumUavIdx != 0xFFFFFFFFu && PC.SHARCSH1AccumUavIdx != 0u)
+            {
+                RWByteAddressBuffer SH1AccumRW = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCSH1AccumUavIdx)];
+                uint SH1Off = ElectedSlot * sizeof(FSHARCSH1AccumCellGPU);
+                SH1AccumRW.InterlockedAdd(SH1Off,                             WaveSH1Sum.x, OldVal);
+                SH1AccumRW.InterlockedAdd(SH1Off + sizeof(FUIntElemGPU),      WaveSH1Sum.y, OldVal);
+                SH1AccumRW.InterlockedAdd(SH1Off + sizeof(FUInt64ElemGPU),    WaveSH1Sum.z, OldVal);
+                SH1AccumRW.InterlockedAdd(SH1Off + sizeof(FUIntElemGPU) * 3u, WaveSH1Sum.w, OldVal);
+            }
         }
         if (bSameVoxel)
         {
@@ -256,4 +289,39 @@ void SHARCResolveAccumCS(uint3 DTid : SV_DispatchThreadID)
     Cell.PackedRadianceRGB9E5 = ReSTIRNext_PackRGB9E5(Blended);
     Cell.SampleCountAndAge    = min(OldCount + Accum.SampleCount, 64u); // Age reset to 0 on fresh hit!
     Table.Store<FSHARCCellGPU>(CellByteOff, Cell);
+
+    // Resolve companion 16B L1 Spherical Harmonics Directional Gradient Payload (32B SH1 Cell Mode)
+    if (SHARC.bEnableSH1Directional != 0u &&
+        PC.SHARCSH1AccumUavIdx != 0xFFFFFFFFu && PC.SHARCSH1AccumUavIdx != 0u &&
+        PC.SHARCSH1PayloadUavIdx != 0xFFFFFFFFu && PC.SHARCSH1PayloadUavIdx != 0u)
+    {
+        RWByteAddressBuffer SH1AccumRW   = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCSH1AccumUavIdx)];
+        RWByteAddressBuffer SH1PayloadRW = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCSH1PayloadUavIdx)];
+        uint SH1Off = Slot * sizeof(FSHARCSH1AccumCellGPU);
+        FSHARCSH1AccumCellGPU DirAcc = SH1AccumRW.Load<FSHARCSH1AccumCellGPU>(SH1Off);
+        FSHARCSH1AccumCellGPU ZeroDir = (FSHARCSH1AccumCellGPU)0;
+        SH1AccumRW.Store<FSHARCSH1AccumCellGPU>(SH1Off, ZeroDir);
+
+        if (DirAcc.LumaWeightFixed > 0u)
+        {
+            float InvLW = 1.0 / float(DirAcc.LumaWeightFixed);
+            float3 MeanUnit = float3(DirAcc.BiasedDirFixedX, DirAcc.BiasedDirFixedY, DirAcc.BiasedDirFixedZ) * InvLW;
+            float3 FrameVec = clamp(MeanUnit * 2.0 - 1.0, -1.0, 1.0);
+
+            uint PayOff = Slot * sizeof(FSHARCSH1PayloadGPU);
+            FSHARCSH1PayloadGPU OldSH1 = SH1PayloadRW.Load<FSHARCSH1PayloadGPU>(PayOff);
+            float3 BlendedVec = FrameVec;
+            if (OldCount > 0u && OldSH1.Anisotropy > 1e-3)
+            {
+                float3 OldVec = OldSH1.DominantDir * saturate(OldSH1.Anisotropy);
+                float AlphaSH1 = clamp(float(Accum.SampleCount) / float(OldCount + Accum.SampleCount), 0.10, 1.0);
+                BlendedVec = lerp(OldVec, FrameVec, AlphaSH1);
+            }
+            float VecLen = length(BlendedVec);
+            FSHARCSH1PayloadGPU OutSH1;
+            OutSH1.DominantDir = (VecLen > 1e-4) ? (BlendedVec / VecLen) : float3(0.0, 0.0, 1.0);
+            OutSH1.Anisotropy  = saturate(VecLen);
+            SH1PayloadRW.Store<FSHARCSH1PayloadGPU>(PayOff, OutSH1);
+        }
+    }
 }

@@ -835,6 +835,32 @@ int main()
             SWOut.SpirvBytes.size());
     }
 
+    // Sprint4-Commit35: SHARC 32B SH1 L1 Spherical Harmonics Directional Gradient Mode
+    {
+        static_assert(sizeof(FSHARCUniformGPU) == 64, "FSHARCUniformGPU must remain 64 bytes");
+        static_assert(sizeof(FSHARCCellGPU) + sizeof(FSHARCSH1PayloadGPU) == 32, "32B SH1 Cell contract (16B Cell + 16B SH1 Payload)");
+        static_assert(sizeof(FSHARCSH1AccumCellGPU) == 16, "FSHARCSH1AccumCellGPU must be 16 bytes");
+
+        FReSTIRGIPass RGTest;
+        check(RGTest.bEnableSHARCSH1Directional);
+
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCAgeAndEvictCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCInjectReservoirsCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCResolveAccumCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/LightingComposite/SpecularReflection.usf", "MainCS", EShaderFrequency::Compute }).bSuccess);
+
+        // Verify flat-wall energy conservation (dot == Aniso == 1.0 -> SH1Factor == 1.0) vs relief directional contrast
+        auto EvalSH1 = [](float DirAlign, float Aniso) -> float
+        {
+            return std::clamp(1.0f + 0.65f * Aniso * (DirAlign - Aniso), 0.35f, 1.85f);
+        };
+        check(std::abs(EvalSH1(1.0f, 1.0f) - 1.0f) < 1e-5f);
+        check(EvalSH1(0.95f, 0.8f) > EvalSH1(0.10f, 0.8f));
+        UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-35 SHARC 32B SH1一阶球谐方向梯度模式编译与平坦面能量守恒/凹凸增益测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

@@ -72,7 +72,9 @@ struct FSHARCUniformGPU
     float          TemporalHysteresis;     // 24..27
     UNICORN_UINT   MaxStaleFrames;         // 28..31
     UNICORN_FLOAT4 SkyFallbackRadiance;    // 32..47
-    UNICORN_UINT   Reserved[4];            // 48..63
+    UNICORN_UINT   bEnableSH1Directional;  // 48..51 (1 = optional 32B SH1 L1 directional gradient mode active)
+    UNICORN_UINT   SH1PayloadBufIdx;       // 52..55 (Bindless index of companion 16B FSHARCSH1PayloadGPU table)
+    UNICORN_UINT   Reserved[2];            // 56..63
 };
 
 // 64-byte UE 5.9 Hillaire Physical Sky Atmosphere Multi-LUT parameters
@@ -218,6 +220,22 @@ struct FSpecTemporalUniformGPU
     float          NearZ;          // 140..143
 };
 
+// 16-byte Companion L1 Spherical Harmonics Directional Gradient Payload (forms 32B SH1 World Cell with FSHARCCellGPU)
+struct FSHARCSH1PayloadGPU
+{
+    UNICORN_FLOAT3 DominantDir; //  0..11 (Normalized L1 radiant hemisphere dominant axis)
+    float          Anisotropy;  // 12..15 (Directional concentration in [0, 1]; 0 = isotropic, 1 = unidirectional)
+};
+
+// 16-byte Unsigned-Biased Fixed-Point Atomic L1 Direction Accumulator for Race-Free Wave-Coalesced SHARC Injection
+struct FSHARCSH1AccumCellGPU
+{
+    UNICORN_UINT BiasedDirFixedX; //  0..3  (round((N.x * 0.5 + 0.5) * LumaWeight * 256))
+    UNICORN_UINT BiasedDirFixedY; //  4..7
+    UNICORN_UINT BiasedDirFixedZ; //  8..11
+    UNICORN_UINT LumaWeightFixed; // 12..15 (round(LumaWeight * 256))
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -241,6 +259,8 @@ static_assert(sizeof(FSpecReSTIRHotReservoirGPU) == 32, "FSpecReSTIRHotReservoir
 static_assert(sizeof(FMultiViewShadowCullUniformGPU) == 96, "FMultiViewShadowCullUniformGPU must be 96 bytes");
 static_assert(sizeof(FVSMPhysicalPageRasterUniformGPU) == 96, "FVSMPhysicalPageRasterUniformGPU must be 96 bytes");
 static_assert(sizeof(FSpecTemporalUniformGPU) == 144, "FSpecTemporalUniformGPU must be 144 bytes");
+static_assert(sizeof(FSHARCSH1PayloadGPU) == 16, "FSHARCSH1PayloadGPU must be 16 bytes");
+static_assert(sizeof(FSHARCSH1AccumCellGPU) == 16, "FSHARCSH1AccumCellGPU must be 16 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 
