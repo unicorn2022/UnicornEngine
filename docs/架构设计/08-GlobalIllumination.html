@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>08 GlobalIllumination 全局光照（深度剖析与优化清单）· UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>08 GlobalIllumination 32B Hot ReSTIR GI 与闭环 32B SH1 SHARC · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,156 +11,231 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>08 · GlobalIllumination 全局光照阶段（深度剖析与优化清单）</h1>
-      <p>默认启用 <b><code>ReSTIRGIPass</code></b>（自适应 1/2~1/4 追踪分辨率 + 硬件 <code>VK_KHR_ray_query</code> + 自发光三角形 CDF NEE+MIS + 对称 Pairwise MIS），支持热切换 <code>DDGIPass</code>（<b>2,048 探针 × 128 射线</b>）、<code>SSGIPass</code> 与 <code>HybridGIPass</code>。本章提供精确数据结构、每 Pass 射线预算以及可直接落地的 <b>瓶颈与潜在 Bug 清单</b>。</p>
-      <div class="badges"><span class="badge blue">ReSTIR GI (默认)</span><span class="badge">DDGI 2048×128</span><span class="badge">SSGI 8×16</span><span class="badge warn">含射线预算与瓶颈表</span></div>
+      <h1>08 · GlobalIllumination：全链路 32B Hot ReSTIR GI 与闭环 3 级联 32B SH1 SHARC</h1>
+      <p><b>彻底摒弃 Lumen</b>，默认构建于次世代 <b>全链路原生 32B Hot 压缩蓄水池（零 16B Cold 缓冲）+ 闭环 3 级联 Wave 归约 <code>32B SH1</code> 一阶球谐方向梯度 SHARC 世界空间哈希辐射缓存</b>：集成 <b>SVGF 时域方差与二阶平面梯度引导的 <code>0 / 1 / 2-SPP</code> 自适应可变率初始追踪</b>、<b>时域 1/4 棋盘格稀疏异步辐射度重验证与动态 M-Clamp</b>、<b>空间单赢家 3 步粗 Hi-Z 延迟可见性预筛与无偏中心回退</b>、<b>4-Probe 满载置信度加权无锁 CAS 替换</b>以及 <b>Bayer 亚像素相位全分辨率联合双边上采样器</b>；同时支持热切换 <code>DDGIPass</code>（2048×128）、<code>SSGIPass</code> 与 <code>HybridGIPass</code>。</p>
+      <div class="badges">
+        <span class="badge blue">32B Hot 蓄水池 · 零 Cold (128 B/px)</span>
+        <span class="badge purple">3-Cascade Wave + CAS + 32B SH1 SHARC</span>
+        <span class="badge">0/1/2-SPP 方差可变率 + 1/4 棋盘格重验证</span>
+        <span class="badge warn">单赢家 3 步 Hi-Z 预筛 (空间射线 ≤1/px)</span>
+      </div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#restir">1. ReSTIRGIPass 精确布局与逐 Pass 详解</a>
-      <a href="#ddgi">2. DDGIPass 精确参数与逐 Pass 详解</a>
-      <a href="#ssgi">3. SSGIPass 与 HybridGIPass</a>
-      <a href="#hotspots">4. 射线预算、瓶颈与潜在 Bug 清单</a>
+      <a href="#memory">1. 32B Hot 零 Cold 显存革命与结构契约</a>
+      <a href="#sharc">2. 闭环 3 级联 Wave 归约 + CAS + 32B SH1 SHARC</a>
+      <a href="#passes">3. ReSTIR GI 逐 Pass 核心算法详解</a>
+      <a href="#ddgi-ssgi">4. DDGI (2048×128) / SSGI / Hybrid 备选路线</a>
       <a href="#files">5. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="restir">
-      <h2>1. <code>ReSTIRGIPass</code>（默认路线）</h2>
-      <h3>1.1 自适应追踪分辨率（<code>EReSTIRGIResMode</code>）与持久化显存</h3>
-      <table>
-        <thead><tr><th>模式 / 枚举</th><th>除数 <code>Div</code></th><th>像素占比</th><th>说明</th></tr></thead>
-        <tbody>
-          <tr><td><code>Auto</code>（<code>0</code>，默认）</td><td>普通：<code>≤1080P→2, 2K→3, 4K→4</code><br>统一 DLRR：<code>≤1080P→1, ≥2K→2</code></td><td><code>1/1 ~ 1/16</code></td><td>1080p→960×540，1440p→853×480，4K→960×540</td></tr>
-          <tr><td><code>Half / Third / Quarter / Full</code></td><td><code>2 / 3 / 4 / 1</code></td><td><code>1/4 / 1/9 / 1/16 / 1/1</code></td><td>可在编辑器属性检视器实时切换</td></tr>
-        </tbody>
-      </table>
-      <p><b>持久化显存 = <code>288 B/追踪像素</code></b>：4 份 <code>64 B</code> 蓄水池（<code>Init / Temp / History[2]</code> = 256 B）+ <code>DepthNormalHistory[2]</code>（<code>RGBA32F</code> = 32 B）。960×540 下约 <b>142 MiB</b>；1080p 1:1（<code>TemporalAA = DLRRDenoiserPass</code>）下约 <b>571 MiB</b>。另有 <code>FReSTIRViewUniformGPU</code>（352 B ×2）与 <code>PointLightBuffers</code>（64×32 B ×2）。<i>注：已清理永不启用的内部 <code>FinalHistory[2]</code> 与 <code>ReSTIRGIAtrous.usf</code>。</i></p>
-      <p><b>64 B <code>FReSTIRReservoirGPU</code> 字段</b>：<code>0..11 SamplePos</code>(float3) | <code>12..15 WeightSum</code> | <code>16..27 SampleNormal</code> | <code>28..31 M</code> | <code>32..43 SampleRadiance</code> | <code>44..47 W</code> | <code>48..59 VisiblePos</code> | <code>60..63 Valid</code>。</p>
+    <section class="card prose" id="memory">
+      <h2>1. 全链路原生 32B Hot 蓄水池与零 Cold 寄存器重构（带宽立降 50%+）</h2>
+      <p>Commit 13 彻底淘汰了过渡期 64B `FReSTIRReservoirGPU`（原 4 份缓冲 = `256 B/追踪像素`）与 16B Cold 缓冲，全管线（`Initial → Temporal → Spatial → Resolve`）原生直接读写 **32B `FReSTIRGIHotReservoirGPU`**（4 份缓冲仅 **`128 B/追踪像素`**，960×540 下仅 ~63 MiB）：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>结构体</th><th>字节</th><th>精确位域与无损/低损压缩策略</th></tr></thead>
+          <tbody>
+            <tr><td><code>FReSTIRGIHotReservoirGPU</code></td><td><b>32 B</b></td><td><code>0..3 WeightSum / UCW (float)</code> | <code>4..7 TargetPdf (float)</code> | <code>8..11 PackedMAndFlags (uint32: low16=M, bit16=bValid, bit17=bCanonicalFallback)</code> | <code>12..15 PackedRadianceRGB9E5 (uint32 共享指数 HDR L_i(x₂→x₁))</code> | <code>16..27 SamplePos x₂ (float3 cm)</code> | <code>28..31 PackedSampleNormalOct16 (uint32 Oct16x2 n₂)</code></td></tr>
+            <tr><td><code>FReSTIRPrevCameraGPU</code></td><td><b>80 B</b></td><td><code>PrevInvViewProj</code>(64B) + <code>PrevCameraPos</code>(12B) + <code>PrevNearZ</code>(4B)：结合 <code>CurrDN / PrevDN</code> 中的线性深度，在寄存器内 `O(1)` 即时重构当前与上一帧主表面世界坐标 $x_1, x_1^{\text{prev}}$，**彻底省掉 16B Cold 缓冲**！</td></tr>
+            <tr><td><code>FSHARCCellGPU</code> + <code>FSHARCSH1PayloadGPU</code></td><td><b>16 B + 16 B = 32 B</b></td><td><code>FSHARCCellGPU</code>（64-bit 空间键 `HashKeyLow/High` + `PackedRadianceRGB9E5` + `SampleCountAndAge`）+ 可选 `FSHARCSH1PayloadGPU`（12B 归一化主导方向 `DominantDir` + 4B 各向异性强度 `Anisotropy`）。</td></tr>
+            <tr><td><code>FSHARCAccumCellGPU</code> + <code>FSHARCSH1AccumCellGPU</code></td><td><b>16 B + 16 B</b></td><td>无竞态定点量化帧内累加缓冲：`QuantRGB (×256)` + `SampleCount`，以及无符号偏置亮度加权法线方向定点累加 `round((N*0.5+0.5)*Luma*256)`。</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
 
-      <h3>1.2 逐 Pass 精确执行链（全部 Compute <code>[8,8,1]</code>）</h3>
+    <section class="card prose" id="sharc">
+      <h2>2. 闭环 3 级联 SHARC 世界辐射缓存（Wave 归约 + 置信度 CAS + 32B SH1 方向梯度）</h2>
+      <p>取代重型 Lumen Surface Cache，以极轻量 `65,536` 槽开放寻址哈希表（基础 `1.0 MB` + SH1 `1.0 MB`）实现视角无关的无限次多弹射世界空间能量闭环（Commits 10, 14, 19, 24, 30, 35）：</p>
+      <ul>
+        <li><b>相机中心 3 级联空间哈希</b>：按距相机距离自动选择 `Cascade 0 (20 cm)`、`Cascade 1 (80 cm)`、`Cascade 2 (320 cm)` 体素粒度与 6 面主轴法线桶生成 64-bit 空间键，4 步线性探测（4-Probe Open Addressing）。</li>
+        <li><b>Subgroup Wave 级同体素寄存器归约（Commit 24）+ 双阶段无竞态定点融合（Commit 19）</b>：`SHARCInjectReservoirsCS` 先通过 `WaveActiveMin` 选举同 Wave 最小活跃槽位，用 `WaveActiveSum / WaveActiveCountBits` 将落入同一世界体素的所有线程定点 RGB、SH1 方向与样本数在寄存器内合并，**每个唯一体素每 Wave 仅发出 1 组全局 `InterlockedAdd`**（近景原子争用直降 `4×~12×`）；随后 `SHARCResolveAccumCS` 单线程无竞态地将帧均值按时间滞后率（`TemporalHysteresis = 0.90`）融合回 `RGB9E5` 与 `SH1Payload`。</li>
+        <li><b>4-Probe 满载置信度/新鲜度加权无锁 CAS 替换（Commit 30）</b>：当 4 个探测槽全满碰撞时，按活跃度得分 $\text{Score} = \text{SampleCount} / (\text{Age} + 1)$ 锁定陈旧低样本边缘槽，执行 `InterlockedCompareExchange` 原子夺取并立即清零旧辐射度与 SH1 载荷，彻底根除穿行多房间时的缓存黑洞与串色。</li>
+        <li><b>能量守恒 32B SH1 一阶球谐微法线立体感调制（Commit 35）</b>：`QuerySHARCWorldRadiance()`（同时服务于漫反射次级命中点与粗糙镜面离屏尾跳！）读取 `FSHARCSH1PayloadGPU` 并计算：</li>
+      </ul>
+      <div class="math-block">
+        <div class="math-title">Energy-Preserving L1 Spherical Harmonics Directional Modulation</div>
+        SH1Factor = clamp(1.0 + 0.65 · Anisotropy · (dot(WorldNormal, DominantDir) - Anisotropy), 0.35, 1.85)<br>
+        L_out(x₂, n₂) = UnpackRGB9E5(Cell.PackedRadianceRGB9E5) · SH1Factor
+      </div>
+      <p>当平坦墙面各处微法线一致（$\text{dot}(N, \text{DominantDir}) = \text{Anisotropy} = 1$）时 `SH1Factor ≡ 1.0`（100% 能量守恒无漂移）；而在单侧窗光照射的浮雕或法线贴图凹凸面上则呈现出清晰的迎光/背光体积层次！</p>
+
+      <div class="demo-box">
+        <canvas id="restirCanvas" width="900" height="210"></canvas>
+        <div class="controls">
+          <button type="button" id="toggleFlashlightBtn" class="active">🔦 模拟开关手电筒突变 (触发 1/4 棋盘格 M-Clamp≤4)</button>
+          <button type="button" id="toggleSH1Btn" class="active">32B SH1 球谐方向梯度: 开启</button>
+          <span class="stat-pill" id="restirStat"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="card prose" id="passes">
+      <h2>3. <code>ReSTIRGIPass</code> 逐 Pass 核心算法详解</h2>
 
       <div class="pass-card rayquery">
-        <div class="pass-header"><h3>ReSTIRGI_InitialSample</h3><span class="pass-badge rayquery">Compute [8,8,1] · RayQuery / SS 回退</span></div>
+        <div class="pass-header"><h3>ReSTIRGI_InitialSample (SVGF 方差引导 0/1/2-SPP VRS + O(1) SHARC 闭环)</h3><span class="pass-badge rayquery">Compute [8,8,1] · Tier 7 AsyncCompute</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>HiZPyramid</code>、<code>PrevCompositeHDR</code>、<code>ShadowAtlas</code>、<code>BindlessTLAS</code>、<code>EmissiveTriangleBuffer</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>InitReservoirBuf</code>（64B/px）、<code>CurrDN</code>（<code>RGBA32F</code>：<code>x=LinCm, yzw=N</code>）</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>HiZPyramid</code>、<code>SVGF_PrevMoments</code>、<code>SHARCTable + SH1Payload</code>、<code>PrevCompositeHDR</code>、<code>BindlessTLAS</code>、<code>EmissiveCDF</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>32B <code>InitReservoirBuf</code>（含 `Div×Div` Bayer 亚像素采样偏移）、<code>CurrDN</code></li></ul></div>
         </div>
-        <p><b>目标 PDF</b>：<code>p_hat = Luminance(Lo) * max(dot(N, Dir), 0)</code>。</p>
         <ul>
-          <li><b>策略 1（自发光三角形 NEE）</b>：<code>NumNEE = 1</code> 流 × <code>NEELocalRIS = 8</code> 个局部 ALU 候选（16 步二分查找 CDF）→ 仅对胜出者发射 <b>1 条阴影射线</b>（<code>RAY_FLAG_NONE</code> + Alpha-Mask 裁切，接受阈值 <code>Lum&gt;=0.08</code>）并与余弦 BRDF 做 Balance MIS。</li>
-          <li><b>策略 2（余弦半球 BRDF）</b>：<code>1</code> 条主射线（静态纹理采样 Mip 2.0，蒙皮 Mip 0.0）。命中着色 <code>ShadeRTHit</code>：
-            <ul>
-              <li><code>MaxBounces &gt;= 3</code> 且命中非自发光表面重投影至 <code>PrevCompositeHDR</code> 成功（<code>Rough &gt;= 0.25</code>、<code>RelZ &lt; 0.04</code>、<code>dot &gt; 0.75</code>）→ <b>0 额外射线直接复用</b>。</li>
-              <li>否则：太阳 1 条硬件阴影射线 + <b>线性循环 ≤64 盏点光逐盏发 1 条阴影射线</b> + 2 候选 Hit-NEE（1 射线）+ Russian Roulette 最多 1 次额外硬件弹射。</li>
-            </ul>
-          </li>
-          <li><b>最终权重</b>：<code>M = 1</code>，<code>W = min(WeightSum / (M * SelPHat), 128.0)</code>；无硬光追时回退至 4 射线 × 20 步二次方步进 SS-ReSTIR。</li>
+          <li><b>三档可变率光线预算（Commit 28）</b>：消费上一帧 `SVGFDenoiserPass` 输出的 `HistoryMoments` 方差 $\sigma^2 = \mu_2 - \mu_1^2$ 与十字二阶线性深度平面梯度：① 对已高度收敛平坦表面（$M_{\text{prev}} \ge 24, \sigma^2 &lt; 0.004$，每 4 帧相位轮转保底刷新）执行 **0-SPP 快速跳过**（写空候选交由 Temporal 无偏继承）；② 常规区域发射 **1-SPP**；③ 新暴露遮挡边缘（$M_{\text{prev}} &lt; 4$）、高方差（$\sigma^2 &gt; 0.08$）或几何折痕激增至 **2-SPP**（`InvNumBRDF = 0.5, M = 2`）倍速收敛！</li>
+          <li><b>闭环 SHARC 多弹射查询（Commit 14）+ 24 步单面屏幕自发光搜索</b>：当次级命中点 $x_2$ 落在屏幕外或发生深度遮挡失配时，直接 `O(1)` 调用 `QuerySHARCWorldRadiance()` 补齐视角无关的无限次多弹射能量，彻底消除相机快速甩头与走廊拐角暗部跌落。</li>
         </ul>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Cpp/Private/ReSTIRGIPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIInitial.usf</span>
-        </div>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIInitial.usf</span></div>
       </div>
 
       <div class="pass-card rayquery">
-        <div class="pass-header"><h3>ReSTIRGI_TemporalReuse</h3><span class="pass-badge rayquery">Compute [8,8,1] · 1~2 射线/px</span></div>
+        <div class="pass-header"><h3>ReSTIRGI_TemporalReuse (零 Cold 重构 + 1/4 棋盘格稀疏异步重验证与 M-Clamp)</h3><span class="pass-badge rayquery">Compute [8,8,1] · Tier 8 AsyncCompute</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>InitReservoirBuf</code>、<code>PrevReservoirHist</code>、<code>MotionVector</code>、<code>PrevDN</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>CurrResBuf</code>（纯时域历史，永不被空域改写）</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>32B <code>InitReservoirBuf</code>、32B <code>PrevReservoirHist</code>、<code>MotionVector</code>、<code>CurrDN / PrevDN</code>、<code>FReSTIRPrevCameraGPU</code>、<code>SHARCTable</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>32B <code>CurrTemporalReservoirBuf</code>（纯时域历史，绝不被空域污染）</li></ul></div>
         </div>
-        <p>表面门控 <code>RelZ &lt; 0.12 &amp;&amp; dot(N) &gt; 0.80</code>。<b>前置限幅 <code>HistM = min(Hist.M, 32 - CurrM)</code></b>。无 <code>abs()</code> 有符号雅可比门控 <code>J ∈ [1/3, 3]</code>。发射 <b>前向 1 条可见性射线</b>；若与历史表面距离 ≥0.05 cm 再发 <b>反向 1 条可见性射线</b>。采用对称 2 样本 Balance Heuristic 融合。</p>
+        <ul>
+          <li><b>1/4 棋盘格稀疏异步辐射度重验证（Commit 32）</b>：每帧按旋转 `2×2` 棋盘格相位（`((x&amp;1) + ((y&amp;1)&lt;&lt;1) + FrameIdx) &amp; 3 == 0`，平均仅 `0.25` 验证开销/像素）对 $M \ge 8$ 的存活历史蓄水池在次级命中点 $x_2$ 重新查询最新 SHARC 与屏幕光辐射度；一旦新旧亮度相对偏差 $|L_{\text{new}} - L_{\text{old}}| / \max(L_{\text{new}}, L_{\text{old}}, 0.02) &gt; 35\%$，立即刷新 `SampleRadiance` 并将历史置信度动态收紧为 **`Hist.M = min(Hist.M, 4u)`**，瞬间消除开关手电筒或推门时的多帧 GI 残影！</li>
+          <li><b>精确有符号几何雅可比与对称 Pairwise MIS</b>：验证重连立体角雅可比行列式 $J(x_1^{\text{prev}} \to x_1^{\text{curr}}) \in [1/3, 3]$，无偏融合 0/1/2-SPP 初值与时域历史（$M \le 32$）。</li>
+        </ul>
         <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGITemporal.usf</span></div>
       </div>
 
       <div class="pass-card rayquery">
-        <div class="pass-header"><h3>ReSTIRGI_SpatialReuse_0（及统一 DLRR 1:1 下的 SpatialReuse_1）</h3><span class="pass-badge rayquery">Compute [8,8,1] · 最多 8 射线/px</span></div>
+        <div class="pass-header"><h3>ReSTIRGI_SpatialReuse_0 (单赢家延迟可见性 + 3 步粗 Hi-Z 预筛与无偏中心回退)</h3><span class="pass-badge rayquery">Compute [8,8,1] · ≤1 硬件射线/px</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>CurrResBuf</code>、<code>CurrDN</code>、<code>SceneDepth</code>、<code>BindlessTLAS</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>TempResBuf</code>（<code>SpatialReuse_1</code> 仅在 <code>bFullResolution &amp;&amp; Div==1</code> 时复用 <code>InitResH</code> 输出）</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>32B <code>CurrTemporalReservoirBuf</code>、<code>CurrDN</code>、<code>HiZPyramid</code>、<code>BindlessTLAS</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>32B <code>SpatialReservoirBuf</code>（同时供 `SHARCInject` 抽样写回世界缓存！）</li></ul></div>
         </div>
-        <p>圆盘采样 <code>NumNeighbors = 4</code> 个邻居（<code>SpatialReuse_0</code> 半径 <code>clamp(20/Div, 5, 12)</code>，<code>SpatialReuse_1</code> 半径 6）。对称平面距离门控（<code>PlaneDist &lt;= max(minZ*0.015, 2.5)</code>，<code>dot &gt;= 0.85</code>）。对每个有效邻居执行 <b>正反向 Pairwise MIS（各 1 条可见性射线，单轮最多 8 条/追踪像素，双轮 16 条/px）</b>，最终 <code>M ≤ 48</code>、<code>W ≤ 2048</code>。</p>
+        <ul>
+          <li><b>空间可见性射线削减 87%（Commits 10, 17）</b>：不再对 $K=4$ 个圆盘邻居逐一发射正反向硬件光线（旧版高达 8~16 条/px），而是先在流式 RIS 阶段用 **3 步粗 Hi-Z 屏幕线段遮挡预筛**压低跨墙不可见邻居被选中的概率，待全部邻居在寄存器内完成 Pairwise MIS 选出**唯一最终赢家**后，若赢家来自邻居才发射 **至多 1 条** 硬件 `RayQuery` 验证可见性！</li>
+          <li><b>无偏条件中心回退</b>：当唯一空间邻居赢家被该条延迟可见性射线判定遮挡时，并非粗暴清零导致墙角变黑，而是回退至已知可见的中心时域样本并除以条件存活率补偿能量。</li>
+        </ul>
         <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGISpatial.usf</span></div>
       </div>
 
       <div class="pass-card compute">
-        <div class="pass-header"><h3>ReSTIRGI_Resolve</h3><span class="pass-badge compute">Compute [8,8,1] · groupshared 10×10</span></div>
-        <p>协作加载 <code>10×10</code> 共享内存瓦片并直接输出至 RDG 瞬态 <code>ReSTIRGIIrradiance</code>（<code>SampleRadiance * (NdotL * W / PI)</code>）。已移除死代码内部 À-Trous 与内部 EMA/Clamp，降噪统一交由 <code>GIDenoiser</code> 或 <code>TemporalAA = DLRRDenoiserPass</code> 处理。</p>
+        <div class="pass-header"><h3>ReSTIRGI_Resolve &amp; ReSTIRGI_BilateralUpsample (Bayer 相位联合双边上采样)</h3><span class="pass-badge compute">Compute [8,8,1]</span></div>
+        <p>当追踪除数 `Div > 1` 时，`Initial` 按 `Div×Div` Bayer 循环相位精确对齐全分辨率子像素；`ReSTIRGIBilateralUpsample.usf`（Commit 21）综合**全分辨率法线夹角、共面平面距离以及蓄水池次级命中距离 `HitDist = ||x₂ - x₁||`（接触阴影锐化因子）**执行联合双边上采样，消除薄桌腿与墙角半分辨率漏光光晕。</p>
         <div class="file-list">
           <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIDenoise.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIBilateralUpsample.usf</span>
         </div>
       </div>
     </section>
 
-    <section class="card prose" id="ddgi">
-      <h2>2. <code>DDGIPass</code>（动态漫反射探针体积）</h2>
-      <table>
-        <thead><tr><th>参数</th><th>精确实现值</th><th>备注</th></tr></thead>
-        <tbody>
-          <tr><td>探针网格</td><td><code>16 × 8 × 16 = 2,048</code> 探针</td><td>包围盒各边内缩 3%，最小间距 10 cm</td></tr>
-          <tr><td>射线数 / 探针</td><td><b>128 条/帧</b>（<code>262,144</code> 主射线/帧）</td><td>Spherical Fibonacci + 逐帧确定性正交旋转</td></tr>
-          <tr><td>Irradiance 图集 [2]</td><td><code>640 × 320 RGBA16F</code>（<code>1.64 MB × 2</code>）</td><td><code>10×10</code> 块 = <code>8×8</code> 内部 + 1px 镜像边框；<code>.a = ProbeValidity</code></td></tr>
-          <tr><td>Visibility 图集 [2]</td><td><code>1152 × 576 RG32F</code>（<code>5.31 MB × 2</code>）</td><td><code>18×18</code> 块 = <code>16×16</code> 内部 + 1px 镜像边框</td></tr>
-          <tr><td><code>RayRadianceBuffer</code></td><td><code>4.0 MiB</code>（<code>2048×128×16B</code>）</td><td>⚠️ 未登记为 RDG 缓冲依赖，手动过渡屏障（已清理未使用的 <code>ProbeDataBuffer</code>）</td></tr>
-        </tbody>
-      </table>
+    <section class="card prose" id="ddgi-ssgi">
+      <h2>4. 可热切换备选方案：<code>DDGIPass</code>（2048 探针）、<code>SSGIPass</code> 与 <code>HybridGIPass</code></h2>
       <ul>
-        <li><b><code>DDGI_RayTrace [128,1,1] × (2048,1,1)</code></b>：硬件 RayQuery（或 <code>32×16×32</code> 体素回退）。命中着色包含：固定 <code>ViewDepthCm = 400.0</code> 的 CSM 采样、4 候选自发光 NEE（<b>+1 阴影射线</b>，最高 <code>524,288</code> 射线/帧）、≤64 盏点光无影循环、以及 16-tap 上一帧探针多反弹反馈。单面背面命中记录负距离 <code>-HitDist*0.2</code>。</li>
-        <li><b><code>DDGI_UpdateIrradiance [8,8,1]</code> &amp; <code>DDGI_UpdateVisibility [16,16,1]</code></b>：<code>groupshared</code> 协作加载 128 射线，仅卷积内部像素并镜像填充 1px 边框；背面命中占比 &gt;25% 时置 <code>ProbeValidity = 0</code>；滞后权重 <code>min(0.97, Frame/(Frame+1))</code>。</li>
-        <li><b><code>DDGI_Evaluate [8,8,1]</code></b>：八面体 UV 映射 <code>1.0 + Oct * Interior</code>，三线性采样 8 探针并施加 <code>Backface² + 0.0002</code>、Chebyshev 立方权重与 RTXGI <code>&lt;0.2</code> 压暗防漏光。</li>
+        <li><b><code>DDGIPass</code></b>：<code>16×8×16 = 2,048</code> 探针 × 每帧 128 条 Spherical Fibonacci 硬件 RayQuery（或体素回退），双缓冲 `640×320 RGBA16F` 辐照度图集 + `1152×576 RG32F` Chebyshev 可见性图集，背面占比 &gt;25% 自动标记 `ProbeValidity = 0` 防穿墙漏光。</li>
+        <li><b><code>SSGIPass / HybridGIPass</code></b>：半分辨率 8 射线 × 16 步 Hi-Z 加速屏幕空间步进，或近场 SSGI + 远场 DDGI 混合。</li>
       </ul>
-      <div class="file-list">
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Cpp/Private/DDGIPass.cpp</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIRayTrace.usf</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGICommon.ush</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIUpdateIrradiance.usf</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIUpdateVisibility.usf</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Shaders/DDGIEvaluate.usf</span>
-      </div>
-    </section>
-
-    <section class="card prose" id="ssgi">
-      <h2>3. <code>SSGIPass</code> 与 <code>HybridGIPass</code></h2>
-      <p><b><code>SSGI_RayMarch [8,8,1]</code></b>：固定半分辨率，每像素 <b>8 条</b>余弦半球射线 × <b>16 步</b>（4..32）二次方世界步进；第 4 步后若存在 Hi-Z 则采样 Mip 1 粗跳过，否则逐步骤查全分辨率深度 Mip 0。已移除永不启用的内部 <code>SSGITemporal / SSGISpatialDenoise</code> 与 6 张持久化历史贴图，并统一使用 352B <code>FReSTIRViewUniformGPU</code>（修复此前 256B 缓冲 96B 越界读取），原始辐照度直接交由 <code>GIDenoiser</code> 处理。<b><code>HybridGIPass</code></b> 串联近场 SSGI 与远场 DDGI。</p>
-      <div class="file-list">
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/SSGI/Cpp/Private/SSGIPass.cpp</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/SSGI/Shaders/SSGIRayMarch.usf</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/Hybrid/Cpp/Private/HybridGIPass.cpp</span>
-      </div>
-    </section>
-
-    <section class="card prose" id="hotspots">
-      <h2>4. 单帧射线预算与远期演进</h2>
-      <table>
-        <thead><tr><th>子系统</th><th>分辨率</th><th>常规在屏射线/像素</th><th>最坏情况（离屏/移动）</th></tr></thead>
-        <tbody>
-          <tr><td><b>ReSTIR GI Initial</b></td><td><code>1/Div</code></td><td><code>1~2</code>（复用 <code>PrevHDR</code>）</td><td><code>6 + ~1.5×K_pts</code>（K≤64）</td></tr>
-          <tr><td><b>ReSTIR GI Temporal</b></td><td><code>1/Div</code></td><td><code>1</code>（静止跳过反向）</td><td><code>2</code>（正+反可见性）</td></tr>
-          <tr><td><b>ReSTIR GI Spatial_0(/1)</b></td><td><code>1/Div</code></td><td><code>6~8</code></td><td><b><code>8</code>（1:1 双轮可达 <code>16</code>）</b></td></tr>
-          <tr><td><b>DDGI</b></td><td>固定 2048 探针</td><td colspan="2"><b>262,144 主射线 + 最多 262,144 NEE 阴影 = 524,288 射线/帧</b></td></tr>
-        </tbody>
-      </table>
-      <table>
-        <thead><tr><th>优先级</th><th>远期方向</th><th>说明</th></tr></thead>
-        <tbody>
-          <tr><td><b>P1</b></td><td>RayQuery 射线排序 / SER</td><td>混合分支在同一 wave 内存在发散，远期可接入硬件 SER（<code>VK_NV_ray_tracing_invocation_reorder</code>）。</td></tr>
-        </tbody>
-      </table>
     </section>
 
     <section class="card" id="files">
       <h2>5. 对应源码文件</h2>
       <div class="file-list">
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Cpp/Public/ReSTIRGIPass.h</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Cpp/Private/ReSTIRGIPass.cpp</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/DDGI/Cpp/Private/DDGIPass.cpp</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/SSGI/Cpp/Private/SSGIPass.cpp</span>
-        <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/RayQueryAlphaMask.ush</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGICommon.ush</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/WorldRadianceHashGrid.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIInitial.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGITemporal.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGISpatial.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIDenoise.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/GlobalIllumination/ReSTIRGI/Shaders/ReSTIRGIBilateralUpsample.usf</span>
       </div>
     </section>
 
-    <div class="page-nav"><a href="07-DeferredLighting.html">← 07 DeferredLighting</a><a href="09-GIDenoiser.html">09 GIDenoiser →</a></div>
+    <div class="page-nav"><a href="07-DeferredLighting.html">← 07 DeferredLighting · MegaLights</a><a href="09-GIDenoiser.html">09 GIDenoiser · SVGF 方差闭环 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("restirCanvas", 900, 210);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  let lightOn = true, sh1On = true, mCap = 28;
+  const fBtn = document.getElementById("toggleFlashlightBtn");
+  const sBtn = document.getElementById("toggleSH1Btn");
+
+  fBtn.addEventListener("click", () => {
+    lightOn = !lightOn;
+    mCap = 4; // Instant M-Clamp <= 4 on >35% luma delta!
+    draw();
+  });
+  sBtn.addEventListener("click", () => {
+    sh1On = !sh1On;
+    sBtn.classList.toggle("active", sh1On);
+    sBtn.textContent = `32B SH1 球谐方向梯度: ${sh1On ? "开启" : "关闭"}`;
+    draw();
+  });
+
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    // Left: 3-Cascade SHARC + SH1 relief cells
+    ctx.fillStyle = "#e6edf7"; ctx.font = "600 11.5px Segoe UI, Microsoft YaHei, sans-serif";
+    ctx.fillText("3 级联 SHARC (20cm / 80cm / 320cm) + 32B SH1 方向梯度立体感", 18, 22);
+    const cascades = [
+      { label: "C0: 20cm 近场", r: 38, col: "#3dd5b0" },
+      { label: "C1: 80cm 中场", r: 66, col: "#4fa8ff" },
+      { label: "C2: 320cm 远场", r: 92, col: "#a78bfa" }
+    ];
+    const cx = 145, cy = 122;
+    for (let i = 2; i >= 0; i--) {
+      const c = cascades[i];
+      ctx.strokeStyle = c.col; ctx.lineWidth = 1.6;
+      ctx.fillStyle = c.col + "16";
+      ctx.beginPath(); ctx.arc(cx, cy, c.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    }
+    if (sh1On) {
+      for (let a = 0; a < 6; a++) {
+        const ang = -0.6 + a * 0.24;
+        ctx.strokeStyle = lightOn ? "#fbbf24" : "#64748b";
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(ang) * 24, cy + Math.sin(ang) * 24);
+        ctx.lineTo(cx + Math.cos(ang) * 56, cy + Math.sin(ang) * 56);
+        ctx.stroke();
+      }
+    }
+
+    // Center: Relief normal bumps showing SH1 directional contrast
+    const rx0 = 295, ry0 = 46;
+    ctx.fillStyle = "#9aa7bd"; ctx.font = "600 11px Segoe UI, Microsoft YaHei, sans-serif";
+    ctx.fillText(sh1On ? "浮雕微法线求值 (SH1 L1 迎光/背光梯度清晰)" : "传统标量体素均值 (凹凸表面无方向层次)", rx0, 36);
+    for (let i = 0; i < 8; i++) {
+      const nz = (i % 2 === 0) ? 0.85 : -0.45;
+      const baseLum = lightOn ? 0.62 : 0.18;
+      const sh1Mul = sh1On ? Math.max(0.35, Math.min(1.85, 1.0 + 0.65 * 0.78 * (nz - 0.35))) : 1.0;
+      const v = Math.round(Math.min(255, baseLum * sh1Mul * 235));
+      ctx.fillStyle = `rgb(${v}, ${Math.round(v*0.88)}, ${Math.round(v*0.68)})`;
+      ctx.beginPath(); ctx.roundRect(rx0 + i * 32, ry0, 28, 126, 5); ctx.fill();
+    }
+
+    // Right: 1/4 Checkerboard Reactive Validation & Dynamic M-Clamp
+    const mx0 = 590;
+    ctx.fillStyle = "#e6edf7"; ctx.font = "600 11.5px Segoe UI, Microsoft YaHei, sans-serif";
+    ctx.fillText("1/4 棋盘格异步辐射度重验证 (Sparse Reactive M-Clamp)", mx0, 22);
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 6; c++) {
+        const isVal = ((r & 1) + ((c & 1) << 1)) === 0;
+        const mNow = (mCap <= 4 && isVal) ? 4 : mCap;
+        ctx.fillStyle = isVal ? "rgba(251,191,36,0.22)" : "rgba(79,168,255,0.14)";
+        ctx.strokeStyle = isVal ? "#fbbf24" : "#3b82f6";
+        ctx.lineWidth = 1.3;
+        ctx.beginPath(); ctx.roundRect(mx0 + c * 46, 38 + r * 38, 41, 33, 5); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = "#e6edf7"; ctx.font = "700 10px Consolas, monospace";
+        ctx.fillText(`M=${mNow}`, mx0 + c * 46 + 6, 38 + r * 38 + 20);
+      }
+    }
+    document.getElementById("restirStat").textContent =
+      `手电筒: ${lightOn ? "开启 (强光)" : "关闭 (突变>35%)"} · 存活历史置信度 M=${mCap} (0.25 Ray/px 零拖影响应)`;
+    if (mCap < 28) mCap = Math.min(28, mCap + 8);
+  }
+  draw();
+})();
+</script>
 </body>
 </html>

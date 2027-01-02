@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>04 AssetCore 资产与 GPUScene · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>04 AssetCore 资产管线、.uasset v13 LZ4 流式加载与 FGPUScene · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,87 +11,199 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>04 · AssetCore 资产导入、Meshlet 与 FGPUScene</h1>
-      <p>负责 10 阶段异步模型/场景导入（Assimp + <code>FParallelObjImporter</code> 零拷贝分块）、<code>meshoptimizer</code> 绕序统一与 Meshlet 法线锥切分、原生 DDS（BC1~BC5）解码、<code>.uasset v9</code> 分场景私有缓存、<code>FProceduralMeshBuilder</code>，以及每帧驱动双管线的 <b><code>GPUScene_DynamicSync</code></b> Pass。</p>
-      <div class="badges"><span class="badge blue">10 阶段异步导入</span><span class="badge">64B 材质 + ClearCoat</span><span class="badge">Opaque/Masked 双 BLAS</span><span class="badge">Emissive CDF</span></div>
+      <h1>04 · AssetCore：UV/法线加权 DAG、<code>.uasset v13</code> LZ4 <code>pread</code> 流式与 <code>FGPUScene</code></h1>
+      <p>负责 10 阶段多线程资产导入、<b>UV 接缝与法线曲率加权的 4 叉 Nanite Cluster DAG 构建</b>、<b><code>.uasset v13</code> 二进制尾部原生固化 128 KB LZ4 压缩页块与 32B 偏移目录（支撑 <code>LoadStaticMeshStreamingRootOnly</code> 零全量内存加载与后台双线程 POSIX <code>::pread()</code> 按需解压）</b>，以及全 GPU <code>DEVICE_LOCAL</code> 增量 Scatter 与双屏障 WavePrefixSum 自发光 CDF 扫描。</p>
+      <div class="badges">
+        <span class="badge blue">.uasset v13 'LZ4P' 页偏移目录</span>
+        <span class="badge blue">POSIX ::pread() 零全量内存流式</span>
+        <span class="badge">2× 后台线程 + 1 MB 环形 Staging</span>
+        <span class="badge">GPUSceneUpdateScatter + Wave 自发光 CDF</span>
+      </div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#import">1. 异步导入、Meshlet 与缓存分层</a>
-      <a href="#gpuscene">2. FGPUScene 核心缓冲与双 BLAS</a>
-      <a href="#pass">3. 每帧 Pass 详解：GPUScene_DynamicSync</a>
-      <a href="#files">4. 对应源码文件</a>
+      <a href="#dag-uasset">1. 属性加权 Cluster DAG 与 .uasset v13 二进制布局</a>
+      <a href="#streaming">2. 双线程异步 pread + LZ4 解压与 1 MB 环形 Staging</a>
+      <a href="#gpuscene">3. FGPUScene 持久化结构与契约表</a>
+      <a href="#pass">4. GPUScene_DynamicSync 每帧增量同步详解</a>
+      <a href="#files">5. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="import">
-      <h2>1. 10 阶段异步导入、绕序统一与缓存分层</h2>
+    <section class="card prose" id="dag-uasset">
+      <h2>1. UV/法线属性加权 Cluster DAG 与 <code>.uasset v13</code> 持久化 LZ4 页目录</h2>
       <ul>
-        <li><b>多线程分块 OBJ（<code>FParallelObjImporter</code>）</b>：Windows 使用文件映射、POSIX 使用 <code>mmap</code> 并行解析超大单 OBJ 模型。</li>
-        <li><b>Assimp 扩展与原生 DDS</b>：提取 glTF/FBX 骨骼动画、稀疏 MorphTarget、透射/折射材质、ClearCoat 与贴花元数据；直接解码 BC1~BC5 DDS 纹理避免无谓重压缩。</li>
-        <li><b><code>meshoptimizer</code> 处理与绕序修复（M38-1 / M38-2）</b>：统一三角面叉积与顶点法线绕序（恢复硬件背面剔除），生成 Meshlet 拓扑与法线锥（Cone Cutoff），保留切线手性符号供 <code>VisibilityResolve</code> 直接消费。</li>
-        <li><b>缓存分层</b>：展开后的 <code>.uasset v9</code> / LOD / Meshlet 写入场景私有 <code>&lt;SceneDir&gt;/Cache/Assets/</code>，保持 Git 仓库轻量。</li>
-        <li><b><code>FProceduralMeshBuilder</code></b>：轻量程序化 PBR 几何体工厂（从上层玩法下沉至 AssetCore），供测试与运行时构造基础碰撞/演示几何。</li>
+        <li><b>10 阶段并行导入与属性加权 DAG 简化</b>：<code>FParallelObjImporter</code>（<code>mmap</code> 零拷贝分块）与 Assimp + 原生 BC1~BC5 DDS 解码完成后，<code>MeshProcessor.cpp</code> 在构建 ≤64 顶 / ≤124 三角 Meshlet 与多层 4 叉 BVH（64B <code>FGPUBVHNode</code> + 32B <code>FGPUClusterLODInfo</code>）时，显式向简化二次误差度量注入 <b>UV 接缝惩罚权重与法线曲率保护权重</b>，确保父子簇连续切换（单调 <code>ParentMaxError &gt; MaxSiblingError</code>）不拉裂贴图边界。</li>
+        <li><b><code>.uasset v13</code> 原生 128 KB LZ4 尾部段与 <code>'LZ4P'</code> 尾标（Commit 36）</b>：<code>AssetArchive.cpp</code> 在写出 <code>ClusterDAG</code> 后，使用下沉至 <code>AssetCore</code> 的零外部依赖字节精确编解码器 <code>FLZ4ClusterPageCodec</code>（16K 哈希表原始块压缩率 &lt;65%）将每 128 KB 虚拟几何簇页压缩写入归档末尾，随后写入紧凑的 <b>32B <code>FNaniteCompressedPageMeta</code> 偏移目录数组</b>与 12 字节 <code>'LZ4P'</code> 尾标（<code>uint64 DirectoryFileOffset + uint32 PageTailMagic = 0x50345A4C</code>）。</li>
+        <li><b><code>LoadStaticMeshStreamingRootOnly</code> 零全量内存冷启动</b>：渲染流式加载时直接跳过传统全量 LOD 三角网格与细簇压缩块，仅将材质槽、4 叉 BVH 树、常驻锁定的粗粒度 <code>bRootPinned</code> 根页以及 32B 页偏移目录读入 RAM，<b>细簇在主机侧常驻压缩内存严格为 <code>0 Bytes</code></b>！</li>
       </ul>
+      <span class="pseudo-label">.uasset v13 二进制归档尾部结构</span>
+      <pre class="pseudo">[Header v13: SourceHash | OptionsHash | Materials | Bounds | Skeleton]
+[Optional Full LODs (LoadStaticMeshStreamingRootOnly 直接 seek 跳过)]
+[ClusterDAG: 64B FGPUBVHNode[] + 32B FGPUClusterLODInfo[] + Pinned Coarse Root Clusters]
+[Page 0 LZ4 Block] [Page 1 LZ4 Block] ... [Page K-1 LZ4 Block]    &lt;-- 留驻磁盘，按需 ::pread()
+[DirectoryFileOffset] -&gt; uint32 PageCount + FNaniteCompressedPageMeta[PageCount] (32B × K)
+[12B Footer]          -&gt; uint64 DirectoryFileOffset + uint32 Magic('LZ4P' = 0x50345A4C)</pre>
+    </section>
+
+    <section class="card prose" id="streaming">
+      <h2>2. <code>FNaniteAsyncPageStreamer</code> 异步 <code>pread</code> 解压与 1 MB 环形 Staging 队列</h2>
+      <p>运行时几何流式驻留由 GPU 缺页请求驱动形成全自动闭环（Commits 22, 29, 36）：</p>
+      <ol class="algo-steps">
+        <li><b>GPU 缺页反馈与粗父簇无缝兜底</b>：<code>PersistentHierarchyCullCS</code> 访问未驻留细页时，自动回退渲染始终锁定的粗父簇（绝对零破洞），同时将带屏幕投影误差优先级的 16B <code>FNanitePageFaultRequestGPU</code> 压入 GPU 缺页队列。</li>
+        <li><b>双后台工作线程优先级 <code>::pread()</code> + LZ4 解压</b>：2 个后台 <code>std::thread</code> 从最大堆弹出最高优先级缺页请求，调用线程安全无锁 <code>FLZ4ClusterPageCodec::PReadFileSlice()</code> 直接按 <code>FileByteOffset</code> 随机读取磁盘 `.uasset` 内的压缩切片并解压为 128 KB 簇载荷。</li>
+        <li><b><code>8 × 128 KB</code>（1 MB）环形 Staging 无阻塞上卡与 LRU 淘汰</b>：每帧在 <code>GPUScene_DynamicSync</code> 最多弹出 8 个已解压页写入 `PageStreamingStagingRingBuffer` 对应环槽，若超出物理池预算则按 `HostPageLastTouchedFrame` 淘汰最久未访问的非 Root 细页，通过 `Cmd.CopyBuffer` 上卡并更新 16B `FNanitePageTableEntryGPU`。</li>
+      </ol>
+      <div class="demo-box">
+        <canvas id="streamCanvas" width="880" height="190"></canvas>
+        <div class="controls">
+          <button type="button" id="trigFaultBtn" class="active">⚡ 模拟相机推进触发 4 个细簇 PageFault</button>
+          <button type="button" id="resetStreamBtn">重置物理池</button>
+          <span class="stat-pill" id="streamStat">Root 页常驻锁定 · 细簇主机常驻压缩内存 = 0 B (100% 磁盘 pread)</span>
+        </div>
+      </div>
     </section>
 
     <section class="card prose" id="gpuscene">
-      <h2>2. <code>FGPUScene</code> 持久化 GPU 布局</h2>
-      <table>
-        <thead><tr><th>GPU 结构 / 缓冲</th><th>关键字段与设计目的</th></tr></thead>
-        <tbody>
-          <tr><td><code>FGPUMaterialData</code>（64B）</td><td>Albedo / Roughness / Metallic / Normal / Emissive 纹理索引、AlphaCutoff、<code>ClearCoat</code> 与 <code>ClearCoatRoughness</code>、<code>ShadingModelID</code>。</td></tr>
-          <tr><td><code>InstanceBuffer</code> &amp; <code>MeshletBuffer</code></td><td>去重静态几何顶点/索引池、Meshlet 包围球与法线锥、实例化世界矩阵与 <code>PrevWorldMatrix</code>（急停首帧同步归零消除幽灵 MV）。</td></tr>
-          <tr><td><code>InstanceOverrideBuffers[2]</code>（M37-4）</td><td>按帧槽位增量同步的每实例动态材质覆写缓冲（如高亮/溶解/变色），避免多帧竞争。</td></tr>
-          <tr><td><code>ModelBLASList</code> / <code>ModelMaskedBLASList</code></td><td>按材质是否 Alpha-Masked 拆分为两套独立 BLAS；Opaque 路径跳过 Any-Hit 显著提升光追吞吐。</td></tr>
-          <tr><td><code>EmissiveTriangleBuffer</code>（CDF）</td><td>世界空间功率加权自发光三角形数组与归一化累计分布函数，供 ReSTIR GI 与纯光追执行 O(log N) 二分查找 NEE+MIS。</td></tr>
-        </tbody>
-      </table>
+      <h2>3. <code>FGPUScene</code> 与流式页表精确字节契约</h2>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>结构体</th><th>字节</th><th>核心字段与工程职责</th></tr></thead>
+          <tbody>
+            <tr><td><code>FGPUSceneInstance</code></td><td><b>160 B</b></td><td><code>WorldMatrix[16]</code>、<code>PrevWorldMatrix[16]</code>、<code>WorldBoundsSphere[4]</code>、<code>BaseVertex / MeshletOffset / MeshletCount / MaterialBase</code>（常驻纯 <code>DEVICE_LOCAL</code> 显存）</td></tr>
+            <tr><td><code>FGPUSceneDirtyInstanceGPU</code></td><td><b>176 B</b></td><td><code>TargetInstanceIndex</code> + <code>bFirstAppearance</code>（首次显现强制令 <code>PrevWorld = World</code> 消除瞬移幽灵 MV）+ 160B 新实例载荷</td></tr>
+            <tr><td><code>FNaniteCompressedPageMeta</code></td><td><b>32 B</b></td><td><code>ClusterOffset / ClusterCount</code>(8B)、<code>UncompressedBytes / CompressedBytes</code>(8B)、<code>FileByteOffset</code>(8B <code>uint64</code>)、<code>bRootPinned + Pad</code>(8B)</td></tr>
+            <tr><td><code>FNanitePageTableEntryGPU</code></td><td><b>16 B</b></td><td><code>PhysicalByteOffset</code>、<code>ResidentClusterOffset</code>、<code>ClusterCountAndFlags</code>（bit0 Resident, bit1 RootPinned）、<code>LastTouchedFrame</code></td></tr>
+            <tr><td><code>FNanitePageFaultRequestGPU</code></td><td><b>16 B</b></td><td><code>VirtualPageIndex</code>、<code>PriorityKey</code>（量化投影误差）、<code>InstanceID</code>、<code>FrameIndex</code></td></tr>
+            <tr><td><code>FSkinnedRTInstanceGPU</code></td><td><b>112 B</b></td><td>动态蒙皮光追实例描述（<code>GPUScene</code> 同步时自动清零尾部未使用槽位防止越界读取陈旧指针）</td></tr>
+            <tr><td><code>FGPUEmissiveTriangle</code></td><td><b>64 B</b></td><td>世界空间三顶点、法线、辐射功率与归一化累积分布 <code>CDF</code>（供 ReSTIR GI / PT 执行 <code>O(log N)</code> 二分采样）</td></tr>
+          </tbody>
+        </table>
+      </div>
     </section>
 
     <section class="card prose" id="pass">
-      <h2>3. 每帧同步 Pass 详解</h2>
-
+      <h2>4. <code>GPUScene_DynamicSync</code> 逐子步骤详解</h2>
       <div class="pass-card compute">
-        <div class="pass-header"><h3>GPUScene_DynamicSync</h3><span class="pass-badge compute">Compute + AS Build/Refit</span></div>
+        <div class="pass-header"><h3>GPUScene_DynamicSync (Scatter + PageRingUpload + DualBLAS/TLAS + WaveEmissiveCDF)</h3><span class="pass-badge compute">Compute + Transfer + AS Build</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>场景本帧变换、显隐与蒙皮输出 <code>SkinnedVertexBuffer</code></li><li><code>InstanceOverrideBuffers[slot]</code> 脏区间</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>更新后的 <code>InstanceBuffer</code>、<code>EmissiveTriangleBuffer</code></li><li>增量 Refit 的动态 BLAS 与当帧 <code>BindlessTLAS</code>（Set 1）</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>脏实例 Staging 列表（<code>FGPUSceneDirtyInstanceGPU[]</code>）、1 MB 环形解压页槽、动态蒙皮顶点缓冲</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>DEVICE_LOCAL InstanceBuffer</code>、<code>PageStreamingPhysicalPool</code> &amp; <code>PageTable</code>、动态 BLAS/TLAS、<code>EmissiveTriangleBuffer</code></li></ul></div>
         </div>
-        <p>在光栅化 <code>Visibility</code> 或纯光追 <code>RayTracingCore</code> 之前运行，将动态变换、蒙皮网格与自发光表面同步至 GPU 与光追加速结构，全程在当前帧主 <code>VkCommandBuffer</code> 内完成，<b>零 <code>ImmediateSubmit</code> 阻塞</b>。</p>
-        <span class="pseudo-label">核心伪代码</span>
-        <pre class="pseudo">if any_instance_override_dirty(slot):
-    stage_copy_dirty_overrides(slot)
-if any_dynamic_or_skinned_dirty:
-    refit_dynamic_blas_in_cmd_buffer(skinned_rt_inputs)
-    dispatch("EmissiveTableUpdate.usf", dynamic_emissive_instances)
-rebuild_or_update_tlas(opaque_blas, masked_blas, dynamic_blas)
-bind_tlas_to_per_frame_set1(slot)</pre>
+        <ul>
+          <li><b>增量 GPU Scatter（<code>GPUSceneUpdateScatter.usf</code>）</b>：仅上传本帧发生移动或显隐变化的脏实例并通过 Compute Scatter 写入纯 <code>DEVICE_LOCAL</code> 的 `InstanceBuffer`，首次出现物体自动对齐 `PrevWorldMatrix` 根除首帧伪影。</li>
+          <li><b>双屏障 WavePrefixSum 自发光 CDF 构建（<code>EmissiveTableUpdate.usf</code>）</b>：利用硬件 `WaveActiveSum / WavePrefixSum` + 共享内存两级归约，仅需 <b>2 次全局屏障</b>即可在线重算全场动态自发光三角形功率 CDF 表。</li>
+        </ul>
         <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Common/Cpp/Public/GPUScene.h</span>
-          <span class="file-tag">Source/Runtime/Renderer/Common/Cpp/Private/GPUScene.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/GPUSceneUpdateScatter.usf</span>
           <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/EmissiveTableUpdate.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Common/Cpp/Private/GPUScene.cpp</span>
         </div>
       </div>
     </section>
 
     <section class="card" id="files">
-      <h2>4. 对应源码文件</h2>
+      <h2>5. 对应源码文件</h2>
       <div class="file-list">
+        <span class="file-tag">Source/Runtime/AssetCore/AssetTypes/Cpp/Public/LZ4ClusterPageCodec.h</span>
+        <span class="file-tag">Source/Runtime/AssetCore/AssetTypes/Cpp/Public/StaticMesh.h</span>
+        <span class="file-tag">Source/Runtime/AssetCore/AssetRegistry/Cpp/Public/AssetArchive.h</span>
         <span class="file-tag">Source/Runtime/AssetCore/AssetRegistry/Cpp/Private/AssetArchive.cpp</span>
-        <span class="file-tag">Source/Runtime/AssetCore/AssetTypes/Cpp/Private/StaticMesh.cpp</span>
-        <span class="file-tag">Source/Runtime/AssetCore/AssetTypes/Cpp/Private/SkeletonAsset.cpp</span>
-        <span class="file-tag">Source/Runtime/AssetCore/Importers/Cpp/Private/AssetImporter.cpp</span>
-        <span class="file-tag">Source/Runtime/AssetCore/Importers/Cpp/Private/ParallelObjImporter.cpp</span>
         <span class="file-tag">Source/Runtime/AssetCore/MeshProcessing/Cpp/Private/MeshProcessor.cpp</span>
-        <span class="file-tag">Source/Runtime/AssetCore/MeshProcessing/Cpp/Private/ProceduralMeshBuilder.cpp</span>
-        <span class="file-tag">Source/Runtime/Renderer/Common/Cpp/Public/Scene.h</span>
+        <span class="file-tag">Source/Runtime/AssetCore/Importers/Cpp/Private/ParallelObjImporter.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Common/Cpp/Public/NanitePageStreaming.h</span>
+        <span class="file-tag">Source/Runtime/Renderer/Common/Cpp/Public/GPUScene.h</span>
       </div>
     </section>
 
-    <div class="page-nav"><a href="03-RenderCore.html">← 03 RenderCore 双/三线程与 RDG v2</a><a href="05-Visibility.html">05 Visibility 可见性 →</a></div>
+    <div class="page-nav"><a href="03-RenderCore.html">← 03 RenderCore · 双队列 RDG v2</a><a href="05-Visibility.html">05 Visibility · 多视图持久 Nanite →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
+<script>
+(() => {
+  const s = UnicornDoc.setupCanvas("streamCanvas", 880, 190);
+  if (!s) return;
+  const { ctx, w, h } = s;
+  let slots = [
+    { name: "Page#0 Root", state: "pinned", frame: 1 },
+    { name: "Page#1 Root", state: "pinned", frame: 1 },
+    { name: "Fine#2", state: "resident", frame: 10 },
+    { name: "Fine#3", state: "resident", frame: 12 },
+    { name: "Empty", state: "free", frame: 0 },
+    { name: "Empty", state: "free", frame: 0 },
+    { name: "Empty", state: "free", frame: 0 },
+    { name: "Empty", state: "free", frame: 0 }
+  ];
+  let ringCursor = 0, nextPageId = 4, tick = 15;
+
+  function draw() {
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#9aa7bd"; ctx.font = "600 12px Segoe UI, Microsoft YaHei, sans-serif";
+    ctx.fillText(".uasset v13 磁盘 LZ4 段 (::pread)  ──►  2× 后台线程 LZ4 解压  ──►  8×128KB (1MB) Staging Ring  ──►  GPU 物理页池 (LRU)", 16, 24);
+
+    for (let i = 0; i < 8; i++) {
+      const rx = 16 + i * 106, ry = 44;
+      const activeRing = (i === (ringCursor + 7) % 8 && tick > 15);
+      ctx.fillStyle = activeRing ? "rgba(79,168,255,0.22)" : "#131a26";
+      ctx.strokeStyle = activeRing ? "#4fa8ff" : "#263248";
+      ctx.lineWidth = activeRing ? 2 : 1.2;
+      ctx.beginPath(); ctx.roundRect(rx, ry, 98, 46, 6); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = "#e6edf7"; ctx.font = "600 10.5px Consolas, monospace";
+      ctx.fillText(`Ring[${i}] 128K`, rx + 8, ry + 20);
+      ctx.fillStyle = activeRing ? "#3dd5b0" : "#9aa7bd";
+      ctx.fillText(activeRing ? "CopyBuffer↑" : "Idle", rx + 8, ry + 36);
+    }
+
+    for (let i = 0; i < 8; i++) {
+      const px = 16 + i * 106, py = 112;
+      const sl = slots[i];
+      const col = sl.state === "pinned" ? "#a78bfa" : (sl.state === "resident" ? "#3dd5b0" : "#475569");
+      ctx.fillStyle = "#141c2a"; ctx.strokeStyle = col; ctx.lineWidth = 1.6;
+      ctx.beginPath(); ctx.roundRect(px, py, 98, 60, 7); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = col; ctx.font = "700 10.5px Consolas, monospace";
+      ctx.fillText(sl.name, px + 8, py + 22);
+      ctx.fillStyle = "#9aa7bd"; ctx.font = "9.5px Consolas, monospace";
+      ctx.fillText(sl.state === "pinned" ? "PINNED ROOT" : (sl.state === "resident" ? `LRU f=${sl.frame}` : "FREE SLOT"), px + 8, py + 40);
+    }
+  }
+
+  document.getElementById("trigFaultBtn").addEventListener("click", () => {
+    let evicted = 0;
+    for (let k = 0; k < 4; k++) {
+      tick++;
+      let target = slots.findIndex(x => x.state === "free");
+      if (target < 0) {
+        let bestIdx = -1, oldest = 1e9;
+        slots.forEach((x, idx) => { if (x.state === "resident" && x.frame < oldest) { oldest = x.frame; bestIdx = idx; } });
+        target = bestIdx; evicted++;
+      }
+      if (target >= 0) {
+        slots[target] = { name: `Fine#${nextPageId++}`, state: "resident", frame: tick };
+        ringCursor = (ringCursor + 1) % 8;
+      }
+    }
+    document.getElementById("streamStat").textContent = `pread+LZ4 异步上卡 4 页 (RingSlot=${ringCursor} · LRU 替换旧细页=${evicted} · Root 页始终锁定)`;
+    draw();
+  });
+
+  document.getElementById("resetStreamBtn").addEventListener("click", () => {
+    nextPageId = 4; tick = 15; ringCursor = 0;
+    slots = [
+      { name: "Page#0 Root", state: "pinned", frame: 1 },
+      { name: "Page#1 Root", state: "pinned", frame: 1 },
+      { name: "Fine#2", state: "resident", frame: 10 },
+      { name: "Fine#3", state: "resident", frame: 12 },
+      { name: "Empty", state: "free", frame: 0 },
+      { name: "Empty", state: "free", frame: 0 },
+      { name: "Empty", state: "free", frame: 0 },
+      { name: "Empty", state: "free", frame: 0 }
+    ];
+    document.getElementById("streamStat").textContent = "物理池已重置 · 细簇主机常驻压缩内存 = 0 B";
+    draw();
+  });
+  draw();
+})();
+</script>
 </body>
 </html>

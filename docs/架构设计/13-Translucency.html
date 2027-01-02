@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>13 Translucency 半透明阶段 · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>13 Translucency Beer-Lambert 前向半透明阶段 · UnicornEngine 架构设计</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -11,35 +12,31 @@
   <main class="main">
     <div class="hero">
       <h1>13 · Translucency 半透明阶段（SortedForward）</h1>
-      <p>延迟 G-Buffer 仅记录最近一层不透明表面，无法表达玻璃、水面与水晶等透明叠加。本阶段将半透明物体按相机距离<b>从远到近排序</b>执行前向 PBR 绘制，支持 IOR 菲涅尔反射与 Beer-Lambert 指数体积吸收。</p>
-      <div class="badges"><span class="badge blue">SortedForward</span><span class="badge">IOR 菲涅尔</span><span class="badge">Beer-Lambert 吸收</span></div>
+      <p>针对延迟 VisBuffer/G-Buffer 无法单像素承载的多层玻璃、水面与彩色水晶介质，在天空大气完成后（Tier 13 Graphics）按相机距离<b>从远到近严格排序</b>执行前向 PBR 混合绘制，支持物理折射率 IOR 菲涅尔反射与 Beer-Lambert 指数体积吸收。</p>
+      <div class="badges">
+        <span class="badge blue">Back-to-Front SortedForward</span>
+        <span class="badge">368B FTranslucentViewFullGPU</span>
+        <span class="badge">IOR Schlick Fresnel + Beer-Lambert</span>
+      </div>
     </div>
 
     <section class="card prose">
-      <h2>1. 流程原理与 Pass 详解</h2>
+      <h2>1. <code>TranslucencyPass</code> 职责与契约细节</h2>
       <div class="pass-card graphics">
-        <div class="pass-header"><h3>TranslucencyPass</h3><span class="pass-badge">Graphics · Alpha Blend</span></div>
+        <div class="pass-header"><h3>TranslucencyPass</h3><span class="pass-badge">Graphics · DepthTest GreaterEqual (ReadOnly) + AlphaBlend</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SceneDepth</code>（只读深度测试，不写深度）、<code>ShadowAtlas</code></li><li>半透明材质描述（Assimp 透射/折射/IOR）、<code>SkyAndCloudHDR</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>就地 Alpha 混合写入 <code>TranslucentHDR</code></li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SceneDepth</code>（只读深度遮挡测试，禁止写深度）、<code>ShadowAtlas</code>、<code>SkyAndCloudHDR</code></li><li>368B <code>FTranslucentViewFullGPU</code>、128B <code>FTranslucentAssetGPU</code> / 96B <code>FTranslucentProcGPU</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>Alpha 混合写入 <code>TranslucentHDR (RGBA16F)</code></li></ul></div>
         </div>
-        <p>CPU 侧按距离降序排序半透明物体后逐个前向绘制；着色器内部使用 <code>UNICORN_READONLY_BINDLESS_BUFFERS</code> 保障顶点阶段 SSBO 只读合规，依据法线与视线计算 Schlick 菲涅尔高光及 Beer-Lambert 透射吸收。</p>
-        <span class="pseudo-label">核心伪代码</span>
-        <pre class="pseudo">sort_back_to_front(translucent_items, cam_pos)
-for item in translucent_items:
-    F = fresnel_schlick(NdotV, ior_to_f0(item.ior))
-    T = exp(-item.absorption * thickness)            // Beer-Lambert
-    alpha = saturate(lerp(item.opacity, 1.0, F))
-    blend_over(scene_hdr, direct_spec + tint * T, alpha)</pre>
+        <p>顶点着色器严格经只读 `UNICORN_READONLY_BINDLESS_BUFFERS` 读取几何池，片元着色器依据材质 IOR 推导基础反射率 $F_0 = ((n-1)/(n+1))^2$ 计算 Schlick 菲涅尔高光及太阳软阴影，并对透射分量施加 Beer-Lambert 定律 $T = \exp(-\sigma_a \cdot d)$ 体积吸收染色。</p>
         <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Translucency/SortedForward/Cpp/Public/TranslucencyPass.h</span>
           <span class="file-tag">Source/Runtime/Renderer/Features/Translucency/SortedForward/Cpp/Private/TranslucencyPass.cpp</span>
           <span class="file-tag">Source/Runtime/Renderer/Features/Translucency/SortedForward/Shaders/TranslucentPBR.usf</span>
         </div>
       </div>
     </section>
 
-    <div class="page-nav"><a href="12-SkyAndCloud.html">← 12 SkyAndCloud</a><a href="14-ParticleAndBillboard.html">14 ParticleAndBillboard →</a></div>
+    <div class="page-nav"><a href="12-SkyAndCloud.html">← 12 SkyAndCloud · Hillaire 双 LUT</a><a href="14-ParticleAndBillboard.html">14 ParticleAndBillboard · 异步粒子 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>

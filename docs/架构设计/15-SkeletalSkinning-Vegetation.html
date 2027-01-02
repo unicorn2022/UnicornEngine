@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>15 骨骼蒙皮、稀疏 MorphTarget 与风场植被 · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>15 骨骼蒙皮、半边 1-Ring 无原子切线重算与 AsyncCompute 物理风场 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,70 +11,65 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>15 · 骨骼蒙皮、稀疏 MorphTarget 与风场植被</h1>
-      <p>光栅化与纯光追<b>共享前置阶段</b>：GPU Compute 4-Bone 线性混合蒙皮（LBS）+ <b>M30-4 GPU 稀疏 MorphTarget 变形管道</b>，严格按实例（Per-Instance）隔离 <code>BoneBuffer</code> / <code>SkinnedVertexBuffer</code> 并注册为 <code>FRDGBufferHandle</code>，驱动 G-Buffer、阴影与光追 BLAS Refit。</p>
-      <div class="badges"><span class="badge blue">4-Bone LBS + Morph</span><span class="badge">Per-Instance RDG 隔离</span><span class="badge">Montage / Notify / Socket</span><span class="badge">双面风场植被</span></div>
+      <h1>15 · 骨骼蒙皮、半边 1-Ring 切线重算与独立 <code>AsyncCompute</code> 物理风场</h1>
+      <p>作为光栅化与纯光追共享的 Tier 1 前置几何变形层：<code>FSkeletalSkinningPass</code> 在完成 4-Bone 线性混合蒙皮（LBS）与 GPU 稀疏 MorphTarget 变形后，引入 <b>UE 5.9 半边 1-Ring 邻接表无原子切线重算（<code>ComputeTangentRecompute.usf</code>）</b>消除大角度关节扭曲法线贴图失真；同时独立解耦出运行于 <b>Tier 1 <code>AsyncCompute</code> 队列的闭式阻尼谐振子物理风场 <code>FDynamicWindPass</code></b>，零等待驱动风场植被与动态网格摆动。</p>
+      <div class="badges">
+        <span class="badge blue">4-Bone LBS + 稀疏 MorphTarget</span>
+        <span class="badge purple">半边 1-Ring 零原子切线重算 (16B Adj)</span>
+        <span class="badge warn">Tier 1 AsyncCompute 阻尼弹簧物理风场</span>
+        <span class="badge">Per-Instance RDG 缓冲隔离</span>
+      </div>
     </div>
 
-    <section class="card prose">
-      <h2>1. 动画求值与逐 Pass 详解</h2>
-      <ul>
-        <li><b>双模式驱动</b>：支持 <code>SSequencerPanel</code> 骨骼轨道片段混合（Cross-Fade）与 <code>FAnimStateMachine</code> 状态机切换；并支持 <code>Montage / Notify / Socket</code> 扩展（M30）。</li>
-        <li><b>稀疏 MorphTarget</b>：CPU 按帧求值表情/形变权重，GPU 仅遍历当前顶点的非零稀疏增量表 <code>[Offset, Count] + FMorphDeltaGPU</code>，避免全量顶点浪费。</li>
-      </ul>
+    <nav class="toc">
+      <span class="toc-label">本章目录</span>
+      <a href="#skinning">1. LBS + 稀疏 Morph + 半边 1-Ring 无原子切线重算</a>
+      <a href="#wind">2. 独立 AsyncCompute 闭式阻尼谐振子物理风场</a>
+      <a href="#files">3. 对应源码文件</a>
+    </nav>
 
-      <div class="pass-card copy">
-        <div class="pass-header"><h3>Skeletal_RestUpload</h3><span class="pass-badge copy">Transfer · 首次初始化</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>静态绑定姿势顶点、稀疏 Morph 增量表</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>GPU 持久化 <code>RestVB</code> 与 <code>MorphDataBuffer</code></li></ul></div>
-        </div>
-        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Cpp/Private/SkeletalSkinningPass.cpp</span></div>
-      </div>
-
+    <section class="card prose" id="skinning">
+      <h2>1. 4-Bone LBS、稀疏 MorphTarget 与半边 1-Ring 切线重算</h2>
       <div class="pass-card compute">
-        <div class="pass-header"><h3>Skeletal_AssetSkinning_&lt;i&gt;</h3><span class="pass-badge compute">Compute · Per-Instance</span></div>
+        <div class="pass-header"><h3>Skeletal_RestUpload → Skeletal_AssetSkinning_&lt;i&gt; → ComputeTangentRecompute → Skeletal_GBufferDraw</h3><span class="pass-badge compute">Compute + Graphics · Per-Instance Isolated</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>RestVB</code>、<code>MorphDataBuffer</code>、当实例 <code>BoneBuffer[slot]</code> &amp; <code>MorphWeightBuffer[slot]</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>当实例 <code>SkinnedVertexBuffer</code>（同时保留上一帧位置供运动向量与光追 BLAS Refit）</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>64B <code>FSkinRestVertexGPU</code>、8B <code>FMorphRangeGPU</code> + 32B <code>FMorphDeltaGPU</code>、16B <code>FHalfEdgeTangentAdjGPU[]</code>、骨骼矩阵缓冲</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>32B <code>FSkinnedOutVertexGPU</code>（当帧 + 上帧位置、正交重算切线框架）→ G-Buffer + 精确蒙皮 MV + 动态 BLAS Refit</li></ul></div>
         </div>
-        <span class="pseudo-label">核心伪代码</span>
-        <pre class="pseudo">pos, norm = load_rest_vertex(vid)
-for delta in sparse_morph_deltas[vid]:               // M30-4 GPU 稀疏形变
-    pos  += delta.dpos  * morph_weights[delta.target]
-    norm += delta.dnorm * morph_weights[delta.target]
-mat = sum(w[k] * bones[idx[k]] for k in 0..3)        // 4-Bone LBS
-skinned[vid] = transform(pos, norm, mat)</pre>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Shaders/ComputeSkinning.usf</span>
-          <span class="file-tag">Source/Runtime/AssetCore/AssetTypes/Cpp/Private/SkeletonAsset.cpp</span>
-          <span class="file-tag">Source/Runtime/Engine/World/Cpp/Private/AnimStateMachine.cpp</span>
-        </div>
-      </div>
-
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>Skeletal_GBufferDraw</h3><span class="pass-badge">Graphics · G-Buffer</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>当实例 <code>SkinnedVertexBuffer</code>（当前帧 + 上一帧位置）、材质与纹理</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>合并写入 G-Buffer、<code>SceneDepth</code> 与精确蒙皮 <code>MotionVector</code></li></ul></div>
-        </div>
-        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Shaders/SkeletalGBuffer.usf</span></div>
-      </div>
-
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>Vegetation_GBufferDraw</h3><span class="pass-badge">Graphics · Instanced Wind</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>植被簇实例缓冲、时间与风场参数</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>合并写入 G-Buffer 与 <code>SceneDepth</code>（双面渲染 + 根尖渐变着色）</li></ul></div>
-        </div>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Vegetation/Cpp/Private/VegetationPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Vegetation/Shaders/VegetationGBuffer.usf</span>
-        </div>
+        <ul>
+          <li><b>GPU 稀疏形变 + 4-Bone LBS（<code>ComputeSkinning.usf</code>）</b>：支持 `Sequencer` 片段交叉淡入淡出与 `FAnimStateMachine`（含 Montage / Notify / Socket）；GPU 仅遍历每顶点的非零 Morph 增量区间再乘以 4 骨骼蒙皮矩阵。</li>
+          <li><b>UE 5.9 半边 1-Ring 无原子切线重算（Commit 09，`ComputeTangentRecompute.usf`）</b>：传统蒙皮重算顶点法线/切线需对每个三角形向三顶点做浮点原子累加（高争用且非确定性）；本实现离线预构建每顶点的紧凑 1-Ring 邻接表（16B `FHalfEdgeTangentAdjGPU`），使每个顶点线程独立、零原子争用地遍历自身 1-Ring 变形后邻接面叉积与 UV 梯度，Gram-Schmidt 正交化并恢复切线手性符号！</li>
+        </ul>
       </div>
     </section>
 
-    <div class="page-nav"><a href="14-ParticleAndBillboard.html">← 14 ParticleAndBillboard</a><a href="16-PostProcess-Engine-Editor.html">16 DLSS/TAA · 后处理 · 运行时 · 编辑器 →</a></div>
+    <section class="card prose" id="wind">
+      <h2>2. 独立 <code>AsyncCompute</code> 物理风场阶段（<code>FDynamicWindPass</code>）</h2>
+      <div class="pass-card async">
+        <div class="pass-header"><h3>DynamicWind_SpringIntegrate → Vegetation_GBufferDraw</h3><span class="pass-badge async">Tier 1 AsyncCompute · 32B Field + 32B SpringState</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>32B <code>FDynamicWindFieldGPU</code>（主风向、阵风频率/湍流相位、阻尼比 $\zeta$ 与固有角频率 $\omega_0$）、上一帧 32B <code>FWindSpringStateGPU</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>更新后的 <code>WindSpringBuffer</code>（位移 + 速度向量，跨队列喂给 `Visibility / VegetationPass`）</li></ul></div>
+        </div>
+        <p>在 `DynamicWindIntegrate.usf` 中对每簇植被/枝干弹簧实例求解二阶阻尼谐振子方程 $\ddot{x} + 2\zeta\omega_0\dot{x} + \omega_0^2 x = F_{\text{wind}}(t)/m$ 的无条件稳定闭式指数解析步进（大帧间隔下绝不发散爆炸），并在 Tier 1 `AsyncCompute` 上与 Graphics 队列的 `GPUSceneUpdate + SkeletalSkinning` 完全并行运行。</p>
+      </div>
+    </section>
+
+    <section class="card" id="files">
+      <h2>3. 对应源码文件</h2>
+      <div class="file-list">
+        <span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Cpp/Private/SkeletalSkinningPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Shaders/ComputeSkinning.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Shaders/ComputeTangentRecompute.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/SkeletalSkinning/Shaders/SkeletalGBuffer.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/DynamicWind/Cpp/Public/DynamicWindPass.h</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/DynamicWind/Cpp/Private/DynamicWindPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/DynamicWind/Shaders/DynamicWindIntegrate.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Vegetation/Cpp/Private/VegetationPass.cpp</span>
+      </div>
+    </section>
+
+    <div class="page-nav"><a href="14-ParticleAndBillboard.html">← 14 ParticleAndBillboard · 异步粒子</a><a href="16-PostProcess-Engine-Editor.html">16 AlphaGuide TSR · SPD/DoF · 编辑器 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>

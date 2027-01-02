@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>01 Core 核心基础模块 · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>01 Core 核心基础模块 · UnicornEngine 架构设计</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -11,62 +12,79 @@
   <main class="main">
     <div class="hero">
       <h1>01 · Core 核心基础模块</h1>
-      <p>为全引擎提供零图形 API 依赖的数学底座、并发任务图、确定性随机数、自适应 3/4 泳道时间轴剖析器、跨平台路径分层（含独立打包运行根目录与 <code>Content/Games</code>）与中英双语本地化系统。</p>
-      <div class="badges"><span class="badge blue">左手 Z-Up · 1u = 1cm</span><span class="badge">Reversed-Z</span><span class="badge">FTaskGraph</span><span class="badge warn">QPC / CLOCK_MONOTONIC_RAW</span></div>
+      <p>为全引擎提供零图形 API 依赖的跨平台类型契约（Windows LLP64 / Linux POSIX LP64 严格字节一致）、左手 Z-Up 厘米制数学底座、Reversed-Z 投影与动态周期 Halton(2,3) 亚像素抖动、防嵌套死锁 <code>FTaskGraph</code>、确定性 RNG、支持双硬件队列的自适应时间轴剖析器 <code>FThreadTimelineProfiler</code> 以及中英双语本地化系统。</p>
+      <div class="badges">
+        <span class="badge blue">左手 Z-Up · 1u = 1cm</span>
+        <span class="badge">Reversed-Z (Near=1, Far=0)</span>
+        <span class="badge">LP64 / LLP64 固定宽度类型契约</span>
+        <span class="badge warn">QPC / CLOCK_MONOTONIC_RAW</span>
+      </div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#math">1. 坐标系、Reversed-Z 与抖动</a>
-      <a href="#taskgraph">2. FTaskGraph 并发任务图</a>
-      <a href="#rng-profiler">3. 确定性 RNG 与时间轴剖析器</a>
-      <a href="#paths-loc">4. 路径分层与本地化</a>
-      <a href="#files">5. 对应源码文件</a>
+      <a href="#types">1. 跨平台 LP64/LLP64 类型契约</a>
+      <a href="#math">2. 坐标系、Reversed-Z 与动态 Halton 抖动</a>
+      <a href="#taskgraph">3. FTaskGraph 并发任务图</a>
+      <a href="#rng-profiler">4. 确定性 RNG 与多泳道时间轴剖析</a>
+      <a href="#paths-loc">5. 路径分层与本地化</a>
+      <a href="#files">6. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="math">
-      <h2>1. 坐标系约定、Reversed-Z 与 Halton(2,3) 抖动</h2>
+    <section class="card prose" id="types">
+      <h2>1. 跨平台固定宽度类型与 Win32/POSIX 宏隔离</h2>
       <ul>
-        <li><b>右手 Y-Up → 左手 Z-Up（1u = 1cm）</b>：Assimp 导入的 glTF/OBJ/FBX 资产统一执行轴系置换与比例放大（1m → 100cm），保证物理、阴影、相机与骨骼运动学语义一致；绕序统一后在光栅化与 Meshlet 阶段恢复硬件背面剔除。</li>
-        <li><b>Reversed-Z 浮点深度（Near = 1, Far = 0）</b>：利用 IEEE 754 浮点数在 <code>0</code> 附近指数分布最密的特性抵消透视除法 <code>1/z</code> 的远端精度压缩，大幅根治 <code>Bistro / SanMiguel</code> 等大场景 Z-Fighting。</li>
-        <li><b>Halton(2,3) 低差异序列</b>：按帧向投影矩阵 <code>M[2][0], M[2][1]</code> 注入亚像素偏移供 TAA / DLSS-SR / 统一 DLRR 复用；启用双分辨率超分时自动按比例放大 Halton 相位周期（<code>ceil(8 * invScale²)</code>）。</li>
+        <li><b><code>uint64 / int64</code> 严格绑定 <code>&lt;cstdint&gt;</code>（<code>uint64_t / int64_t</code>）</b>：消除 Windows MSVC（LLP64 下 <code>unsigned long long</code>）与 Linux GCC/Clang（LP64 下 <code>unsigned long</code>）在 64 位原子重载、格式化串及 C++/HLSL 共享头 <code>static_assert(sizeof(...))</code> 中的跨平台歧义。</li>
+        <li><b>平台头文件洁净化</b>：集中屏蔽 Win32 头文件污染宏（如 <code>min/max</code>、<code>near/far</code>、<code>MemoryBarrier</code>、<code>CreateWindow</code>），确保 <code>CoreTests / RDGTests / AssetTests / EngineTests</code> 在 Windows 与 Linux 上以完全一致的二进制布局编译通过。</li>
       </ul>
-      <span class="pseudo-label">矩阵与投影核心逻辑（伪代码）</span>
-      <pre class="pseudo">// 列主序 4x4 矩阵直接对齐 HLSL / Slang SPIR-V 内存布局
-proj = PerspectiveReversedZ(fovY, aspect, nearZ)     // Near -> 1.0, Far -> 0.0
-halton_xy = (EvalHalton(idx, 2) - 0.5, EvalHalton(idx, 3) - 0.5)
-proj[2][0] += (2 * halton_xy.x) / renderWidth
-proj[2][1] += (2 * halton_xy.y) / renderHeight
-unjittered_vp = base_proj * view                     // 专供 Motion Vector 与射线重建</pre>
+    </section>
+
+    <section class="card prose" id="math">
+      <h2>2. 左手 Z-Up 坐标系、Reversed-Z 与动态 Halton(2,3) 抖动</h2>
+      <ul>
+        <li><b>右手 Y-Up → 左手 Z-Up（<code>1u = 1cm</code>）</b>：所有导入的 glTF/OBJ/FBX 资产统一执行轴系置换与米到厘米缩放（<code>1m → 100cm</code>），确保物理碰撞、SHARC 20cm/80cm/320cm 世界体素网格、VSM 纹素吸附与相机视锥单位完全统一。</li>
+        <li><b>Reversed-Z 浮点深度（<code>Near = 1.0, Far = 0.0</code>，比较算子 <code>ECompareOp::Greater</code>）</b>：利用 IEEE-754 单精度浮点数在 <code>0.0</code> 附近尾数间隔指数级加密的数学特性抵消透视 <code>1/z</code> 非线性，同时天然令 <code>0.0</code> 代表天空远平面，使 64-bit <code>VisBuffer64 = (uint64(asuint(Depth)) &lt;&lt; 32) | VisID</code> 可直接用单条无符号 <code>InterlockedMax64</code> 完成精确亚像素深度测试！</li>
+        <li><b>动态周期 Halton(2,3) 亚像素序列</b>：向 <code>ViewProjMatrix</code> 注入当前帧亚像素偏移，同时维护完全未抖动的 <code>ViewProjMatrixUnjittered / InvViewProjMatrixUnjittered / PrevViewProjMatrixUnjittered</code> 供 G-Buffer 运动向量、ReSTIR GI 主表面寄存器重构与镜面虚拟反射点 <code>x_virt</code> 重投影使用。当启用 <code>TSRPass</code> 或 <code>DLSSPass</code> 超分（缩放比 <code>s = RenderWidth / DisplayWidth</code>）时，相位周期自动扩展为 <code>ceil(8 / s²)</code>。</li>
+      </ul>
+      <span class="pseudo-label">矩阵与亚像素抖动解耦逻辑</span>
+      <pre class="pseudo">base_proj = PerspectiveReversedZ(fovY, aspect, nearZ)   // Near -> 1.0, Far -> 0.0
+ViewProjMatrixUnjittered     = base_proj * view
+InvViewProjMatrixUnjittered  = inverse(ViewProjMatrixUnjittered)
+
+phase_len = max(8, ceil(8.0 * (displayW / renderW)^2))
+jitter_ndc = ((Halton(frame % phase_len, 2) - 0.5) * 2.0 / renderW,
+              (Halton(frame % phase_len, 3) - 0.5) * 2.0 / renderH)
+jittered_proj = base_proj; jittered_proj[2][0] += jitter_ndc.x; jittered_proj[2][1] += jitter_ndc.y
+ViewProjMatrix = jittered_proj * view</pre>
     </section>
 
     <section class="card prose" id="taskgraph">
-      <h2>2. <code>FTaskGraph</code> 并发任务图</h2>
-      <p>提供线程池调度与 <code>ParallelFor</code> 数据并行原语，用于 10 阶段异步资产导入、Meshlet 构建与并行纹理处理。</p>
+      <h2>3. <code>FTaskGraph</code> 无死锁并发任务图</h2>
+      <p>提供工作窃取风格线程池与 <code>ParallelFor</code> 数据并行原语，驱动 10 阶段资产导入、UV/法线属性加权 DAG 简化、4 MB 分块并行哈希与离线纹理解码：</p>
       <ul>
-        <li><b>防嵌套死锁</b>：在 <code>ParallelFor</code> 内部检测到当前线程已是 Worker 线程时，避免阻塞等待子任务队列，而是原地协作执行（或直接串行分片），防止线程池满载死锁。</li>
-        <li><b>协作式取消</b>：通过原子取消标记供导入弹窗安全中断大场景加载。</li>
+        <li><b>嵌套调用原地协作</b>：当 Worker 线程在执行任务内部再次触发嵌套 <code>ParallelFor</code> 时，自动切换为当前线程内联分片协作消费，彻底杜绝线程池饥饿死锁。</li>
+        <li><b>原子取消令牌</b>：支持大场景导入中途即时响应取消请求并安全回收局部缓冲。</li>
       </ul>
     </section>
 
     <section class="card prose" id="rng-profiler">
-      <h2>3. <code>FDeterministicRng</code> 与 <code>FThreadTimelineProfiler</code></h2>
+      <h2>4. <code>FDeterministicRng</code> 与 <code>FThreadTimelineProfiler</code></h2>
       <ul>
-        <li><b><code>FDeterministicRng</code></b>：从上层玩法下沉至 Core 的零依赖确定性随机数生成器，供跨端状态机、回放校验与测试用例稳定复现。</li>
-        <li><b><code>FThreadTimelineProfiler</code></b>：维护 256 帧环形缓冲、每帧 64 个 Span 与 12 类 <code>ESpanCategory</code>，按运行模式自适应显示 3/4 泳道（默认双线程：<code>GameThread</code>、<code>RenderThread</code>、<code>GPUQueue</code>；启用独立 RHIThread 时显示第 4 条 <code>RHIThread</code> 泳道）。Windows 使用 QPC，Linux 使用 <code>CLOCK_MONOTONIC_RAW</code>；GPU 泳道严格区分“已校准硬件时间戳”与“上一已完成帧相对耗时分布”，绝不伪造实时耗时。</li>
+        <li><b><code>FDeterministicRng</code></b>：跨编译器比特级一致的确定性伪随机发生器，用于程序化网格生成、回归测试固定采样序列与网络帧校验。</li>
+        <li><b><code>FThreadTimelineProfiler</code></b>：维护 256 帧无锁环形缓冲（每帧最多 64 个 Span、12 类 <code>ESpanCategory</code>）。Windows 采集 QPC，Linux 采集 <code>CLOCK_MONOTONIC_RAW</code>；结合 Vulkan <code>VK_KHR/EXT_calibrated_timestamps</code> 将 CPU 线程（<code>GameThread</code>、<code>RenderThread</code>、可选 <code>RHIThread</code>）与 GPU 双硬件队列（<code>Graphics</code> + <code>AsyncCompute</code>）对齐至同一微秒时钟域。</li>
       </ul>
     </section>
 
     <section class="card prose" id="paths-loc">
-      <h2>4. 跨平台路径分层、日志与双语本地化</h2>
+      <h2>5. 路径分层与双语本地化</h2>
       <ul>
-        <li><b><code>FPaths</code></b>：统一探测源码工程目录与打包独立运行根目录（<code>IsPackagedBuild()</code>），提供 <code>ContentDir()</code>、<code>ScenesDir()</code>、<code>GamesDir()</code>（挂载可选子模块 <code>Content/Games</code>）与 <code>CacheDir()</code>。</li>
-        <li><b><code>LocalizationManager</code></b>：加载 <code>Content/Engine/Localization/{zh-CN,en-US}.json</code>，通过 <code>LOCTEXT()</code> 为编辑器面板、渲染阶段名与属性检视器提供中英实时切换。</li>
+        <li><b><code>FPaths</code></b>：自动识别开发态源码树与独立导出包（<code>IsPackagedBuild()</code>），统一管理 <code>ContentDir()</code>、<code>ScenesDir()</code>、<code>GamesDir()</code> 与 <code>CacheDir()</code>。</li>
+        <li><b><code>FLocalizationManager</code></b>：基于 <code>Content/Engine/Localization/{zh-CN,en-US}.json</code> 与 <code>LOCTEXT()</code> 宏为所有渲染 Pass 引脚说明和 Suzu UI 编辑器提供零重启中英切换。</li>
       </ul>
     </section>
 
     <section class="card" id="files">
-      <h2>5. 对应源码文件</h2>
+      <h2>6. 对应源码文件</h2>
       <div class="file-list">
         <span class="file-tag">Source/Runtime/Core/Public/CoreMinimal.h</span>
         <span class="file-tag">Source/Runtime/Core/Public/Math/UnicornMath.h</span>
@@ -77,13 +95,10 @@ unjittered_vp = base_proj * view                     // 专供 Motion Vector 与
         <span class="file-tag">Source/Runtime/Core/Public/Profiling/ThreadTimelineProfiler.h</span>
         <span class="file-tag">Source/Runtime/Core/Private/Profiling/ThreadTimelineProfiler.cpp</span>
         <span class="file-tag">Source/Runtime/Core/Public/Localization/LocalizationManager.h</span>
-        <span class="file-tag">Source/Runtime/Core/Private/Localization/LocalizationManager.cpp</span>
-        <span class="file-tag">Source/Runtime/Core/Public/Logging/LogMacros.h</span>
-        <span class="file-tag">Source/Runtime/Core/Private/Logging/LogMacros.cpp</span>
       </div>
     </section>
 
-    <div class="page-nav"><a href="index.html">← 00 架构总览</a><a href="02-RHI-VulkanRHI.html">02 RHI &amp; VulkanRHI 1.3 →</a></div>
+    <div class="page-nav"><a href="index.html">← 00 架构总览</a><a href="02-RHI-VulkanRHI.html">02 RHI &amp; Vulkan 1.3 双队列后端 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>

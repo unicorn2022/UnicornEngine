@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>UnicornEngine 模块交互式架构文档</title>
+  <title>UnicornEngine 模块交互式架构设计文档 (UE 5.9 + Next-Gen ReSTIR GI)</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -11,151 +11,232 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>UnicornEngine 模块交互式架构文档</h1>
-      <p>基于当前代码实现（<code>HEAD 9cbd9fc</code>）编写，共 <b>19 页</b>离线可交互 HTML：覆盖全部核心运行时模块、<b>双顶层有向边特效图</b>（光栅化 13 阶段 <code>Default.ugraph</code> + 纯光追 5 阶段 <code>PathTracing.ugraph</code>，合计 16 个注册阶段）以及剖析/导出/质量门禁体系。全站采用<b>「流程原理 → 逐 Pass 职责与输入/输出 → 少量精炼伪代码 → 对应源码文件」</b>体例，不堆砌原始源码。</p>
+      <h1>UnicornEngine 模块交互式架构设计文档</h1>
+      <p>基于当前代码库最新实现（分支 <code>feat/ue59-restir-gi-pipeline</code> · <b>36 个原子提交</b>）编写，共 <b>19 页</b>零外部依赖离线可交互 HTML：完整覆盖 <b>UE 5.9 双硬件队列（<code>Graphics</code> + <code>AsyncCompute</code>）16 层 × 26 阶段次世代主线渲染图</b>（<code>UE59_ReSTIRGI_26Stage.ugraph</code>）、<b>14 阶段模块化光栅图</b>（<code>Default.ugraph</code>）与<b>5 阶段零光栅化纯光追图</b>（<code>PathTracing.ugraph</code>）。严格坚守<b>不含 Lumen、不含 3DGS、94 个 Shader 零裸字节偏移违规、4/4 CTest 全绿</b>四大工程契约。</p>
       <div class="badges">
-        <span class="badge blue">C++20 · Vulkan 1.3+</span>
-        <span class="badge blue">RayQuery · Mesh Shader</span>
-        <span class="badge">NGX DLSS-SR / DLRR</span>
-        <span class="badge">真 VMA 显存别名</span>
-        <span class="badge">HLSL/DXC + Slang</span>
-        <span class="badge warn">71 Shaders · 0 违规</span>
-        <span class="badge purple">左手 Z-Up · 1u = 1cm</span>
+        <span class="badge blue">C++20 · Vulkan 1.3 双队列</span>
+        <span class="badge blue">Multi-View Persistent Nanite + LZ4 pread</span>
+        <span class="badge purple">32B Diffuse &amp; Specular ReSTIR GI + 32B SH1 SHARC</span>
+        <span class="badge">16K VSM 物理光栅 + MegaLights + Substrate</span>
+        <span class="badge">AlphaGuide TSR · NGX DLSS 4 / DLRR</span>
+        <span class="badge warn">94 Shaders (82 .usf + 11 .ush + 1 .slang) · 0 违规</span>
       </div>
     </div>
 
     <section class="card">
-      <h2>双顶层有向边特效图（<code>GraphVersion = 2</code> · 点击任意阶段直达详解）</h2>
-      <p>引擎通过 <code>FRenderStageRegistry</code> + <code>FRDGBlackboard</code> + 有向边 <code>FRenderGraphEdge</code> 动态拓扑排序编排管线，支持顶部实时切换<b>光栅化管线</b>与<b>纯光追管线</b>（共享 <code>SkeletalSkinning</code> 与 <code>PostProcess</code>），并允许对可选阶段右键切换实现或置空为 <code>FNullRenderPass</code> 直通。</p>
+      <h2>三套有向边渲染图交互总览（<code>GraphVersion = 2</code> · 点击任意节点直达章节）</h2>
+      <p>引擎通过 <code>FRenderStageRegistry</code> + <code>FRDGBlackboard</code> + 跨队列 <code>FRDGBuilder</code> Timeline Semaphore 自动推导编排管线。下方画布支持实时切换 <b>UE 5.9 双队列 16 层 × 26 阶段并发视图</b>、<b>14 阶段有向边光栅视图</b>与<b>5 阶段独立纯光追视图</b>：</p>
       <div class="demo-box">
-        <canvas id="graphCanvas" width="1020" height="310"></canvas>
+        <canvas id="graphCanvas" width="1060" height="390"></canvas>
         <div class="controls">
-          <button type="button" id="modeRasterBtn" class="active">光栅化管线 (Default.ugraph · 13 阶段)</button>
-          <button type="button" id="modePTBtn">纯光追管线 (PathTracing.ugraph · 5 阶段)</button>
-          <button type="button" id="toggleNullBtn">高亮可置空阶段</button>
-          <span class="stat-pill" id="graphInfo">鼠标悬停阶段查看数据流，点击直接跳转到对应章节</span>
+          <button type="button" id="modeUE59Btn" class="active">UE 5.9 双队列主线 (16 Tier × 26 Stage)</button>
+          <button type="button" id="modeRasterBtn">模块化光栅有向图 (14 注册阶段)</button>
+          <button type="button" id="modePTBtn">独立纯光追管线 (PathTracing.ugraph · 5 阶段)</button>
+          <span class="stat-pill" id="graphInfo">蓝色 = Graphics 队列 · 琥珀色 = AsyncCompute 异步计算队列（点击任意阶段跳转详解）</span>
         </div>
       </div>
     </section>
 
     <section class="card">
-      <h2>全引擎 RDG Pass 总索引表（双管线全部 16 阶段）</h2>
-      <p>下表按执行顺序完整列出引擎全部注册阶段、可选实现类名与内部提交的精确 RDG Pass 名称：</p>
-      <table>
-        <thead><tr><th>管线域</th><th>StageId</th><th>可选实现类名</th><th>内部 RDG Pass 名称</th><th>详解章节</th></tr></thead>
-        <tbody>
-          <tr><td>共享</td><td><code>SkeletalSkinning</code></td><td><code>SkeletalSkinningPass</code>（默认）</td><td><code>Skeletal_RestUpload</code>、<code>Skeletal_AssetSkinning_&lt;i&gt;</code>、<code>Skeletal_GBufferDraw</code>、<code>Vegetation_GBufferDraw</code></td><td><a href="15-SkeletalSkinning-Vegetation.html">15</a></td></tr>
-          <tr><td>共享前置</td><td><i>GPUScene</i></td><td><code>FGPUScene::AddDynamicSyncToRDG</code></td><td><code>GPUScene_DynamicSync</code>（BLAS Refit / TLAS / 实例覆写 / 自发光表更新）</td><td><a href="04-AssetCore.html">04</a></td></tr>
-          <tr><td>光栅化</td><td><code>Visibility</code></td><td><code>GPUDrivenVisibilityPass</code>（默认）<br><code>ForwardVisibilityPass</code></td><td><code>GPUDriven_Phase1_Cull</code>、<code>GPUDriven_Phase1_Readback</code>、<code>GPUDriven_Phase1_BuildMeshArgs</code> / <code>ResetCompactArgs + Compact</code>、<code>GPUDriven_Phase1_Raster</code>、<code>GPUDriven_BuildHiZ_Phase1</code>、<code>GPUDriven_Phase2_Cull</code>、<code>GPUDriven_Phase2_Readback</code>、<code>GPUDriven_Phase2_BuildMeshArgs</code> / <code>ResetCompactArgs + Compact</code>、<code>GPUDriven_Phase2_Disocclusion</code>、<code>GPUDriven_BuildHiZ_Final</code>、<code>GPUDriven_VisibilityResolve</code>、<code>GPUDriven_RebuildHiZ_PostDynamic</code>；或 <code>ForwardVisibilityPass</code></td><td><a href="05-Visibility.html">05</a></td></tr>
-          <tr><td>共享</td><td><code>DeferredDecal</code></td><td><code>DeferredDecalPass</code>（默认）</td><td><code>DeferredDecalPass</code>（纯光追模式下改为着色器内直接评估）</td><td><a href="11-DeferredDecal.html">11</a></td></tr>
-          <tr><td>光栅化</td><td><code>Shadow</code></td><td><code>CascadedShadowPass</code>（默认）</td><td><code>Shadow_ParallelCull</code>、<code>Shadow_CSM_Clear</code>、<code>Shadow_CSM_Cascade0..3</code>、<code>Shadow_PointLight_0..7</code></td><td><a href="06-Shadows.html">06</a></td></tr>
-          <tr><td>光栅化</td><td><code>DeferredLighting</code></td><td><code>ClusteredDeferredLightingPass</code>（默认）<br><code>StandardDeferredLightingPass</code></td><td><code>Clustered_BuildAABB</code>、<code>Clustered_LightCull</code>、<code>Clustered_DeferredLighting</code>；或 <code>StandardDeferredLightingPass</code></td><td><a href="07-DeferredLighting.html">07</a></td></tr>
-          <tr><td>光栅化</td><td><code>GlobalIllumination</code></td><td><code>ReSTIRGIPass</code>（默认）<br><code>HybridGIPass</code> / <code>SSGIPass</code> / <code>DDGIPass</code></td><td><code>ReSTIRGI_InitialSample</code>、<code>ReSTIRGI_TemporalReuse</code>、<code>ReSTIRGI_SpatialReuse_0/1</code>、<code>ReSTIRGI_Resolve</code>；<code>DDGI_RayTrace</code>、<code>DDGI_UpdateIrradiance</code>、<code>DDGI_UpdateVisibility</code>、<code>DDGI_Evaluate</code>；<code>SSGI_RayMarch</code></td><td><a href="08-GlobalIllumination.html">08</a></td></tr>
-          <tr><td>光栅化</td><td><code>GIDenoiser</code></td><td><code>SVGFDenoiserPass</code>（默认）<br><code>ReLAXDenoiserPass</code> / <code>BilateralDenoiserPass</code></td><td><code>SVGF_Temporal</code>、<code>SVGF_Atrous_0..3</code>；<code>ReLAX_Temporal</code>、<code>ReLAX_Atrous_0..2</code>；<code>Bilateral_Pass0/1</code>（统一 DLRR 已归属 <code>TemporalAA</code> 并自动置空本阶段）</td><td><a href="09-GIDenoiser.html">09</a></td></tr>
-          <tr><td>光栅化</td><td><code>LightingComposite</code></td><td><code>LightingCompositePass</code>（默认）</td><td><code>IBL_IntegrateBRDFLUT</code>、<code>IBL_GenerateSkyMip0</code>、<code>IBL_PrefilterSkyGGX</code>、<code>SpecularReflectionPass</code>、<code>SpecReflTemporalPass</code>（<code>TemporalAA=DLRR</code> 时跳过）、<code>LightingCompositePass</code></td><td><a href="10-LightingComposite.html">10</a></td></tr>
-          <tr><td>共享</td><td><code>SkyAndCloud</code></td><td><code>SkyAndCloudPass</code>（默认）</td><td><code>SkyAndCloudPass</code></td><td><a href="12-SkyAndCloud.html">12</a></td></tr>
-          <tr><td>共享</td><td><code>Translucency</code></td><td><code>TranslucencyPass</code>（默认）</td><td><code>TranslucencyPass</code></td><td><a href="13-Translucency.html">13</a></td></tr>
-          <tr><td>共享</td><td><code>ParticleAndBillboard</code></td><td><code>ParticleAndBillboardPass</code>（默认）</td><td><code>Particle_Simulate</code>、<code>Particle_RenderBillboards</code>、<code>Billboard_Render</code></td><td><a href="14-ParticleAndBillboard.html">14</a></td></tr>
-          <tr><td>光栅化</td><td><code>TemporalAA</code></td><td><code>DLSSPass</code>（默认，不支持回退 TAA）<br><code>DLRRDenoiserPass</code> / <code>TAAPass</code></td><td><code>NVIDIA_DLSS_SR_Evaluate</code>；<code>DLRR_GuidePack</code>、<code>NVIDIA_DLRR_UnifiedEvaluate</code>（自动置空独立 <code>GIDenoiser</code>）；<code>TAA_Resolve</code>、<code>TAA_RCAS</code></td><td><a href="16-PostProcess-Engine-Editor.html#taa">16</a></td></tr>
-          <tr><td>纯光追</td><td><code>RayTracingCore</code></td><td><code>ReSTIRPTPass</code>（默认）<br><code>UnbiasedPathTracerPass</code> / <code>DirectRayTracingPass</code></td><td><code>ReSTIRPT_InitialTrace</code>、<code>ReSTIRPT_TemporalReuse</code>、<code>ReSTIRPT_SpatialReuse</code>、<code>ReSTIRPT_Resolve</code>、<code>ReSTIRPT_DepthBlit</code>；或 <code>PurePathTracingPass</code>、<code>PurePathTracing_DepthBlit</code></td><td><a href="18-PathTracing.html">18</a></td></tr>
-          <tr><td>纯光追</td><td><code>RayTracingAccumulation</code></td><td><code>ProgressiveAccumulationPass</code>（默认）</td><td><code>PurePathTracing_Accumulate</code></td><td><a href="18-PathTracing.html">18</a></td></tr>
-          <tr><td>纯光追</td><td><code>RayTracingDenoiser</code></td><td><code>RayTracingSVGFDenoiserPass</code>（默认）<br><code>RayTracingReBLURDenoiserPass</code> / <code>RayTracingDLRRDenoiserPass</code></td><td><code>RayTracingSVGF_Temporal</code>、<code>RayTracingSVGF_Atrous_0..4</code>；<code>ReBLUR_PrePass</code>、<code>ReBLUR_Temporal</code>、<code>ReBLUR_HistoryFix</code>、<code>ReBLUR_MainBlur</code>、<code>ReBLUR_PostBlur</code>；<code>RT_DLRR_GuidePack</code>、<code>NVIDIA_RT_DLRR_Evaluate</code></td><td><a href="18-PathTracing.html">18</a></td></tr>
-          <tr><td>共享</td><td><code>PostProcess</code></td><td><code>ToneMappingPass</code>（默认）</td><td><code>Bloom_Extract</code>、<code>Bloom_Downsample_1..4</code>、<code>Bloom_Upsample_3..0</code>、<code>ToneMappingPass</code>（及调试 <code>PinInspectPass</code>）</td><td><a href="16-PostProcess-Engine-Editor.html">16</a></td></tr>
-          <tr><td>运行态叠加</td><td><i>RuntimeUI</i></td><td><code>FUIOverlayPass</code></td><td><code>RuntimeUIOverlayPass</code>（开机动画 / ESC 菜单 / 游戏 HUD）</td><td><a href="16-PostProcess-Engine-Editor.html">16</a></td></tr>
-        </tbody>
-      </table>
-    </section>
-
-    <section class="card">
-      <h2>核心模块导航</h2>
-      <div class="grid-2">
-        <a class="mini-card" href="01-Core.html"><h4>01 · Core 核心基础</h4><p>左手 Z-Up 数学库、Reversed-Z、Halton(2,3) 抖动、<code>FTaskGraph</code>、<code>FDeterministicRng</code>、<code>FThreadTimelineProfiler</code> 与打包路径分层。</p></a>
-        <a class="mini-card" href="02-RHI-VulkanRHI.html"><h4>02 · RHI &amp; VulkanRHI 1.3</h4><p>Dynamic Rendering、Sync2（零 <code>ALL_COMMANDS_BIT</code>）、Staging Ring、Bindless Set 0/1、SPIR-V 反射布局、真 VMA 别名、双 BLAS + Refit 与 <code>WebGPURHI</code> 现状。</p></a>
-        <a class="mini-card" href="03-RenderCore.html"><h4>03 · RenderCore 双/三线程与 RDG v2</h4><p>双线程默认流水线（可选 RHIThread）、Chunked FIFO Arena、Kahn 拓扑排序、Subresource 屏障合批、<code>GraphVersion = 2</code> 有向边与 71 个契约化 Shader。</p></a>
-        <a class="mini-card" href="04-AssetCore.html"><h4>04 · AssetCore 资产与 GPUScene</h4><p>10 阶段异步导入、<code>FParallelObjImporter</code>、<code>meshoptimizer</code>、DDS、<code>.uasset v9</code>、<code>FProceduralMeshBuilder</code> 与 <code>GPUScene_DynamicSync</code>。</p></a>
-        <a class="mini-card" href="18-PathTracing.html"><h4>18 · 独立纯光追管线</h4><p>零光栅化 <code>PathTracing.ugraph</code>：<code>ReSTIR PT</code>（GRIS + PSR）、单向 PT、FP32 渐进累积、全分辨率 SVGF / ReBLUR / DLRR。</p></a>
-        <a class="mini-card" href="17-Export-Profiler-QA.html"><h4>17 · 剖析 · 跨平台导出 · 门禁</h4><p>自适应 3/4 泳道硬件校准时间轴、<code>VK_EXT_memory_budget</code> 真实显存统计、Windows <code>.exe</code> ✅ 与 Android/Web/Linux/WebGPU 诚实状态矩阵、71 Shader 契约门禁与视觉回归套件。</p></a>
-      </div>
-      <div class="callout tip">
-        <b>开发里程碑已独立归档：</b>完整 M1 ~ M40+ 演进记录与状态矩阵已迁移至 <a href="../开发计划/00-里程碑总览.md">docs/开发计划/00-里程碑总览.md</a>。
+      <h2>全引擎注册阶段与 RDG Pass 总索引表（双队列 + 双管线全覆盖）</h2>
+      <p>下表按 <code>UE59_ReSTIRGI_26Stage.ugraph</code> 的 16 层拓扑顺序及纯光追管线完整列出各 StageId、执行队列、可选实现类与内部提交的精确 RDG Pass 名称：</p>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>拓扑层级 / 域</th><th>StageId / 子系统</th><th>队列归属</th><th>核心实现类</th><th>内部精确 RDG Pass 名称</th><th>章节</th></tr></thead>
+          <tbody>
+            <tr><td>Tier 1 · 共享前置</td><td><code>GPUScene</code></td><td>Graphics + Async</td><td><code>FGPUScene::AddDynamicSyncToRDG</code></td><td><code>GPUScene_DynamicSync</code>（<code>GPUSceneUpdateScatterCS</code> 增量 Scatter、1 MB 环形 Staging 虚拟几何页上传、双 BLAS Refit、TLAS 构建、双屏障 WavePrefixSum <code>EmissiveTableUpdate</code>）</td><td><a href="04-AssetCore.html">04</a></td></tr>
+            <tr><td>Tier 1 · 共享</td><td><code>SkeletalSkinning</code></td><td>Graphics</td><td><code>FSkeletalSkinningPass</code></td><td><code>Skeletal_RestUpload</code>、<code>Skeletal_AssetSkinning_&lt;i&gt;</code>（4-Bone LBS + 稀疏 Morph + 半边 1-Ring 无原子切线重算 <code>ComputeTangentRecompute.usf</code>）、<code>Skeletal_GBufferDraw</code>、<code>Vegetation_GBufferDraw</code></td><td><a href="15-SkeletalSkinning-Vegetation.html">15</a></td></tr>
+            <tr><td>Tier 1 · 光栅/共享</td><td><code>DynamicWind</code></td><td><b>AsyncCompute</b></td><td><code>FDynamicWindPass</code></td><td><code>DynamicWind_SpringIntegrate</code>（闭式阻尼谐振子物理风场积分，零等待喂给植被与动态网格）</td><td><a href="15-SkeletalSkinning-Vegetation.html#wind">15</a></td></tr>
+            <tr><td>Tier 2~4 · 光栅化</td><td><code>Visibility</code></td><td>Graphics (+ Async VSM 分叉)</td><td><code>FGPUDrivenVisibilityPass</code>（默认）<br><code>FForwardVisibilityPass</code></td><td><code>GPUDriven_Phase1_InstanceCull</code>、<code>GPUDriven_PersistentHierarchyCull</code>（主视图+VSM 脏页单遍多视图 MPMP 持久线程 DAG + 128KB 虚拟页回退）、<code>GPUDriven_Phase1_Raster</code> + <code>GPUDriven_Phase1_SWRaster</code>、<code>GPUDriven_BuildHiZ_Phase1</code>（直融 64-bit <code>VisBuffer64</code> + SPD 尾层）→ 分叉 <code>VSM_AsyncEarlyMarkPages_Phase1HiZ</code>（AsyncCompute）与 <code>GPUDriven_Phase2_Disocclusion</code> + <code>GPUDriven_Phase2_SWRaster</code>（含 4×4 Sub-Tile Early-Hi-Z）、<code>GPUDriven_VisTileClassify</code> + <code>RadixSortVisibilityTilesCS</code>（8×8 Substrate 分桶 + 8-bit 材质基数排序）、<code>GPUDriven_VisibilityResolve</code></td><td><a href="05-Visibility.html">05</a></td></tr>
+            <tr><td>Tier 5 · 共享</td><td><code>DeferredDecal</code></td><td>Graphics</td><td><code>FDeferredDecalPass</code></td><td><code>DeferredDecalPass</code>（OBB 反投影就地混合 GBufferA/B；纯光追模式下原位求值）</td><td><a href="11-DeferredDecal.html">11</a></td></tr>
+            <tr><td>Tier 5~7 · 光栅化</td><td><code>Shadow</code></td><td><b>AsyncCompute</b> + Graphics</td><td><code>FVirtualShadowMapPass</code>（UE5.9 默认）<br><code>FCascadedShadowPass</code></td><td><code>VSM_AsyncEarlyMarkPages_Phase1HiZ</code>（AsyncCompute）、<code>VSM_MarkAndAllocPages</code>、<code>VSM_ClearDirtyPhysicalPages</code>、<code>VSM_ClassifyDirtyShadowClusters</code>、<code>VSM_BuildPhysicalRasterArgs</code>、<code>VSM_RasterMicroShadowClustersSW</code>（32-bit 原子微簇软光栅）、<code>VSM_ContactShadow</code>；以及 <code>Shadow_ParallelCull</code>、<code>Shadow_CSM_Clear</code>、<code>Shadow_CSM_Cascade0..3</code>、<code>Shadow_PointLight_0..7</code></td><td><a href="06-Shadows.html">06</a></td></tr>
+            <tr><td>Tier 5, 8 · 光栅化</td><td><code>DeferredLighting</code></td><td><b>AsyncCompute</b> + Graphics</td><td><code>FMegaLightsPass</code>（UE5.9 默认）<br><code>FClusteredDeferredLightingPass</code><br><code>FStandardDeferredLightingPass</code></td><td><code>MegaLights_SampleAndTrace</code>（随机多光源 RIS + RayQuery/阴影可见性）、<code>MegaLights_DenoiseAndResolve</code>；或 <code>Clustered_BuildAABB</code>、<code>Clustered_LightCull</code>（groupshared 协作裁剪）、<code>Clustered_DeferredLighting</code>（完整评估 3-bit Substrate Slab 算子）</td><td><a href="07-DeferredLighting.html">07</a></td></tr>
+            <tr><td>Tier 6~9 · 光栅化</td><td><code>GlobalIllumination</code></td><td><b>AsyncCompute</b> / Graphics</td><td><code>FReSTIRGIPass</code>（默认）<br><code>FDDGIPass</code> / <code>FSSGIPass</code> / <code>FHybridGIPass</code></td><td><code>ReSTIRGI_SHARCAgeAndEvict</code>、<code>ReSTIRGI_InitialSample</code>（纯 32B Hot + SVGF 方差引导 0/1/2-SPP + O(1) 32B SH1 SHARC 闭环查询）、<code>ReSTIRGI_TemporalReuse</code>（零 Cold 矩阵重构 x₁ + 1/4 棋盘格异步重验证与动态 M-Clamp）、<code>ReSTIRGI_SpatialReuse_0</code>（单赢家 3 步粗 Hi-Z 延迟可见性预筛 + 无偏中心回退）、<code>ReSTIRGI_SHARCInject</code>（Wave 级同体素归约 + 4-Probe 置信度 CAS 替换）+ <code>ReSTIRGI_SHARCResolve</code>、<code>ReSTIRGI_Resolve</code>、<code>ReSTIRGI_BilateralUpsample</code>（Bayer 相位联合双边上采样）</td><td><a href="08-GlobalIllumination.html">08</a></td></tr>
+            <tr><td>Tier 10 · 光栅化</td><td><code>GIDenoiser</code></td><td><b>AsyncCompute</b> / Graphics</td><td><code>FSVGFDenoiserPass</code>（默认）<br><code>FReLAXDenoiserPass</code> / <code>FBilateralDenoiserPass</code></td><td><code>SVGF_Temporal</code>（向下一帧 ReSTIR Initial 反馈 <code>HistoryMoments</code> 方差）+ <code>SVGF_Atrous_0..3</code>；<code>ReLAX_Temporal + Atrous_0..2</code>；<code>Bilateral_Pass0/1</code>（<code>TemporalAA=DLRR</code> 时自动置空）</td><td><a href="09-GIDenoiser.html">09</a></td></tr>
+            <tr><td>Tier 9~11 · 光栅化</td><td><code>LightingComposite</code></td><td>Graphics</td><td><code>FLightingCompositePass</code></td><td><code>IBL_IntegrateBRDFLUT</code>、<code>IBL_GenerateSkyMip0</code>、<code>IBL_PrefilterSkyGGX</code>、<code>SpecularReflectionPass</code>（写 32B 镜面蓄水池 + 离屏共享 32B SH1 SHARC）、<code>SpecularReSTIRSpatialPass</code>（K=2 GGX 半角雅可比空间复用）、<code>SpecReflTemporalPass</code>（虚拟反射点 <code>x_virt</code> 曲率自适应双 MV + 跨帧 32B 镜面蓄水池复用）、<code>LightingCompositePass</code></td><td><a href="10-LightingComposite.html">10</a></td></tr>
+            <tr><td>Tier 6, 12 · 共享</td><td><code>SkyAndCloud</code></td><td><b>AsyncCompute</b> + Graphics</td><td><code>FSkyAndCloudPass</code></td><td><code>SkyAtmosphere_TransmittanceLUT</code>、<code>SkyAtmosphere_SkyViewLUT</code>（Hillaire 物理大气双 LUT 异步预计算）、<code>SkyAndCloudPass</code>（24 步 Beer-Powder FBM 体积云 + 空气透视雾）</td><td><a href="12-SkyAndCloud.html">12</a></td></tr>
+            <tr><td>Tier 13 · 共享</td><td><code>Translucency</code></td><td>Graphics</td><td><code>FTranslucencyPass</code></td><td><code>TranslucencyPass</code>（从远到近排序前向透明 PBR + IOR 菲涅尔 + Beer-Lambert 吸收）</td><td><a href="13-Translucency.html">13</a></td></tr>
+            <tr><td>Tier 12, 14 · 共享</td><td><code>ParticleAndBillboard</code></td><td><b>AsyncCompute</b> + Graphics</td><td><code>FParticleAndBillboardPass</code></td><td><code>Particle_Simulate</code>（RDG 全追踪异步粒子积分 + Burst/Ribbon）、<code>Particle_RenderBillboards</code>、<code>Billboard_Render</code></td><td><a href="14-ParticleAndBillboard.html">14</a></td></tr>
+            <tr><td>Tier 15 · 光栅化</td><td><code>TemporalAA</code></td><td>Graphics</td><td><code>FTSRPass</code>（UE5.9 默认）<br><code>FDLSSPass</code> / <code>FDLRRDenoiserPass</code> / <code>FTAAPass</code></td><td><code>TSR_HistoryReconstructAndUpsample</code>（紧凑线性 AlphaGuide 超分）；<code>NVIDIA_DLSS_SR_Evaluate</code>（DLSS 4 Preset K/M/L）；<code>DLRR_GuidePack + NVIDIA_DLRR_UnifiedEvaluate</code>；<code>TAA_Resolve + TAA_RCAS</code></td><td><a href="16-PostProcess-Engine-Editor.html#taa">16</a></td></tr>
+            <tr><td>纯光追独立管线</td><td><code>RayTracingCore</code><br><code>RayTracingAccumulation</code><br><code>RayTracingDenoiser</code></td><td>Graphics / Compute</td><td><code>FReSTIRPTPass</code> / <code>FUnbiasedPathTracerPass</code><br><code>FProgressiveAccumulationPass</code><br><code>FRayTracingSVGF / ReBLUR / DLRR</code></td><td><code>ReSTIRPT_InitialTrace / TemporalReuse / SpatialReuse / Resolve / DepthBlit</code>（32B 压缩命中载荷 + GRIS + PSR）；<code>PurePathTracing_Accumulate</code>；<code>ReBLUR_PrePass / Temporal / HistoryFix / MainBlur / PostBlur</code></td><td><a href="18-PathTracing.html">18</a></td></tr>
+            <tr><td>Tier 14, 16 · 共享</td><td><code>PostProcess</code> &amp; <i>RuntimeUI</i></td><td><b>AsyncCompute</b> + Graphics</td><td><code>FToneMappingPass</code> + <code>FUIOverlayPass</code></td><td><code>PostProcess_AutoExposureHist</code> + <code>Adapt</code>（256 桶对数亮度直方图）、<code>PostProcess_ThinLensDoF</code>、<code>PostProcess_SPDBloom</code> / 5-Lv Bloom、<code>ToneMappingPass</code>（一等 <code>ToneMappingACES.slang</code>）、<code>PinInspectPass</code>、<code>RuntimeUIOverlayPass</code></td><td><a href="16-PostProcess-Engine-Editor.html#pp">16</a></td></tr>
+          </tbody>
+        </table>
       </div>
     </section>
 
     <section class="card">
-      <h2>工程目录结构</h2>
+      <h2>核心模块快速导航</h2>
+      <div class="grid-3">
+        <a class="mini-card" href="01-Core.html"><h4>01 · Core 核心基础</h4><p>LP64/POSIX 统一类型、左手 Z-Up (`1u=1cm`)、Reversed-Z、动态 Halton(2,3)、防嵌套死锁 <code>FTaskGraph</code> 与多泳道硬件校准时间轴。</p></a>
+        <a class="mini-card" href="02-RHI-VulkanRHI.html"><h4>02 · RHI &amp; Vulkan 1.3 双队列</h4><p>独立 <code>AsyncCompute</code> 队列 + Timeline 同步、池化 Split Barrier、1.3 免句柄内存查询、OOM 诊断快照、Bindless Set 0/1 与真 VMA 别名。</p></a>
+        <a class="mini-card" href="03-RenderCore.html"><h4>03 · RenderCore &amp; 双队列 RDG v2</h4><p><code>O(E)</code> 稀疏屏障规划器、跨队列 Timeline Fork-Join 自动合成、零分配环栅栏、确定性工具链缓存与 <b>94-Shader</b> 零裸偏移契约。</p></a>
+        <a class="mini-card" href="04-AssetCore.html"><h4>04 · AssetCore &amp; .uasset v13 流式</h4><p>UV/法线加权 DAG 简化、<code>.uasset v13</code> 尾部固化 128 KB LZ4 页目录 + 后台双线程 <code>pread</code> 零全量内存流式上卡、<code>GPUSceneUpdateScatter</code>。</p></a>
+        <a class="mini-card" href="05-Visibility.html"><h4>05 · 多视图持久线程 Nanite</h4><p>单遍多视图（主相机+VSM 脏页）MPMP 持久线程 DAG、64-bit <code>VisBuffer64</code> 零 MergeSW、4×4 Sub-Tile Early-Hi-Z 软光栅、8×8 Substrate + 8-bit 材质基数排序。</p></a>
+        <a class="mini-card" href="06-Shadows.html"><h4>06 · 16K VSM 物理光栅 &amp; CSM</h4><p>Phase 1 Hi-Z 后 <code>AsyncCompute</code> 提前标记阴影页、<code>VSMPhysicalPageRaster</code> 32-bit 原子微簇软光栅 + 大簇间接绘制、PCSS 与 4 级 CSM。</p></a>
+        <a class="mini-card" href="07-DeferredLighting.html"><h4>07 · MegaLights &amp; Substrate 材质</h4><p>UE 5.9 随机多光源 Talbot RIS + 时空降噪、3-bit GBuffer Substrate 分层材质算子（各向异性/绒毛/清漆/虹彩）与 <code>groupshared</code> 分簇光照。</p></a>
+        <a class="mini-card" href="08-GlobalIllumination.html"><h4>08 · 32B ReSTIR GI + 32B SH1 SHARC</h4><p>零 Lumen 次世代方案：纯 32B Hot 零 Cold、3 级联 Wave 归约 + CAS 替换 + 32B SH1 方向梯度世界缓存、SVGF 方差可变率追踪、1/4 棋盘格重验证与单赢家 Hi-Z 预筛。</p></a>
+        <a class="mini-card" href="10-LightingComposite.html"><h4>10 · 镜面 ReSTIR 虚拟反射点双 MV</h4><p>32B 镜面蓄水池共享 SH1 SHARC 尾跳、<code>K=2</code> GGX 半角雅可比空间复用、虚拟反射点 <code>x_virt</code> 曲率自适应双运动向量跨帧时域复用。</p></a>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>工程源码目录树（对齐当前真实代码树）</h2>
       <pre class="tree">Source/
 ├── Runtime/
-│   ├── Core/                  # 数学(Z-Up/Reversed-Z)、FTaskGraph、DeterministicRng、ThreadTimelineProfiler、Paths
-│   ├── RHI/                   # 后端无关 RHI 接口、Linear Arena 命令流、FRHIAccelerationStructure
-│   ├── VulkanRHI/             # Loader/Device/Swapchain/Bindless/Resources/Pipelines/CommandRecorder/RayTracing
-│   ├── WebGPURHI/             # [Device/Resource + Clear/Copy Replay Only — 完整绘制/计算回放待实现]
-│   ├── RenderCore/            # RenderGraph(v2有向边/Blackboard/VMA别名) / RenderingThread / ShaderSystem / SharedGpuTypes.h
-│   ├── AssetCore/             # AssetTypes(.uasset v9) / Importers(Assimp+ParallelObj+DDS) / MeshProcessing(+ProceduralMeshBuilder)
+│   ├── Core/                  # 左手Z-Up/Reversed-Z数学、LP64类型契约、FTaskGraph、FDeterministicRng、FThreadTimelineProfiler
+│   ├── RHI/                   # Graphics+AsyncCompute双队列抽象、SplitBarrier接口、Linear Arena命令流、256B对齐常量
+│   ├── VulkanRHI/             # Vulkan 1.3双队列Timeline调度、VkEvent池、免句柄内存查询、OOM快照、Bindless Set0/1、VMA别名、双BLAS+Refit
+│   ├── WebGPURHI/             # wgpu-native v27.0.4.1 (256B Uniform对齐 + 基础资源与Clear/Copy回放)
+│   ├── RenderCore/            # O(E)稀疏屏障双队列FRDGBuilder、FRDGBlackboard、DXC+Slang确定性缓存、SharedGpuTypes.h + UE59ExtendedGpuTypes.h
+│   ├── AssetCore/             # .uasset v13 (尾部128KB LZ4页目录+pread流式)、LZ4ClusterPageCodec.h、UV/法线加权ClusterDAG、Assimp+ParallelObj+DDS
 │   ├── Renderer/
-│   │   ├── Common/            # FGPUScene(双BLAS/Refit/Override/EmissiveCDF) / Scene.h / BRDF.ush / Shadows.ush / RayQueryAlphaMask.ush
-│   │   └── Features/          # 16 特性目录（含 PathTracing、Upscaling/DLSS、LightingComposite、Debug/PinInspect 等）
-│   ├── Engine/                # Core(IGameMode) / Input / Physics / Pipeline / World / Samples
-│   ├── UI/                    # FUIOverlayPass / FEngineSplashScreen / FEngineEscMenu / DefaultRuntimeGameMode
-│   ├── Audio/                 # miniaudio 3D 音频系统
-│   └── Networking/            # 通用 ENet 传输层与帧头校验协议
-├── Export/                    # Common / Windows(✅) / Android([模板]) / Web([静态预览页])
-├── Editor/UnicornEditor/      # Suzu UI 黑曜石编辑器、Gizmo、Sequencer、AnimStateMachine、正交有向边特效图
-└── Programs/                  # UnicornGame 与 UnicornEditorApp
-Content/Games/                 # 可选游戏子模块（无子模块时主仓可独立编译）
-Tests/ &amp; scripts/tools/        # CoreTests / RDGTests / AssetTests / EngineTests / check_shader_contracts.py / verify_regression.py</pre>
+│   │   ├── Common/            # FGPUScene(GPUSceneUpdateScatter/双屏障Wave自发光CDF)、NanitePageStreaming.h(双线程LZ4+1MB环形Staging)、Substrate.ush
+│   │   └── Features/
+│   │       ├── Visibility/GPUDriven/    # PersistentHierarchyCull(Multi-View)、NaniteSWRaster(4x4 Early-HiZ)、VisBuffer64、VisibilityTileClassify(RadixSort)
+│   │       ├── Shadows/                 # VirtualShadowMapPass(AsyncMark + VSMPhysicalPageRaster + ContactShadow) &amp; CascadedShadowPass
+│   │       ├── DeferredLighting/        # MegaLightsPass(RIS+Denoise)、ClusteredDeferredLightingPass(groupshared)、Standard
+│   │       ├── GlobalIllumination/      # ReSTIRGIPass(32B Hot + 32B SH1 Wave/CAS SHARC + VRS + Reactive + BilateralUpsample)、DDGI、SSGI、Hybrid
+│   │       ├── Denoiser/                # SVGF(含Moments方差反馈)、ReLAX、Bilateral、DLRR(GuidePack)
+│   │       ├── LightingComposite/       # SpecularReflection + SpecularSpatialReuse(半角雅可比) + SpecReflTemporal(x_virt双MV) + SkyIBL + Composite
+│   │       ├── SkeletalSkinning/ &amp; DynamicWind/ &amp; Vegetation/  # 4-Bone LBS + Morph + 半边1-Ring切线 + AsyncCompute物理弹簧风场
+│   │       ├── SkyAndCloud/ &amp; DeferredDecal/ &amp; Translucency/ &amp; ParticleAndBillboard/ # Hillaire大气双LUT + FBM云 + OBB贴花 + 异步粒子
+│   │       ├── Upscaling/ &amp; TemporalAA/ &amp; PostProcess/         # AlphaGuide TSR、NGX DLSS 4、256桶曝光、SPD Bloom、薄透镜DoF、ToneMappingACES.slang
+│   │       └── PathTracing/             # 零光栅化 ReSTIR PT (GRIS+PSR) / 单向PT / 渐进累积 / ReBLUR &amp; SVGF &amp; DLRR
+│   ├── Engine/ &amp; UI/ &amp; Audio/ &amp; Networking/ # RenderPipeline(耦合联动)、RuntimeUIOverlay、ESC显存监控、miniaudio、ENet
+├── Export/                    # Windows(.exe ✅) / Android([Gradle模板]) / Web([静态预览页])
+├── Editor/UnicornEditor/      # Suzu UI黑曜石编辑器、正交有向边RenderGraph编辑器、剖析器面板、Sequencer、PIE
+└── Programs/ &amp; Tests/         # UnicornGame、UnicornEditorApp、CoreTests / RDGTests / AssetTests / EngineTests (4/4 全绿)</pre>
     </section>
   </main>
 </div>
 <script src="assets/common.js"></script>
 <script>
 (() => {
-  const s = UnicornDoc.setupCanvas("graphCanvas", 1020, 310);
+  const s = UnicornDoc.setupCanvas("graphCanvas", 1060, 390);
   if (!s) return;
   const { canvas, ctx, w, h } = s;
 
+  const ue59Tiers = [
+    { t: 1,  g: ["GPUSceneUpdate", "04-AssetCore.html"], g2: ["SkeletalSkinning", "15-SkeletalSkinning-Vegetation.html"], a: ["DynamicWind (Async)", "15-SkeletalSkinning-Vegetation.html#wind"] },
+    { t: 2,  g: ["NanitePhase1 (MPMP)", "05-Visibility.html"], a: ["Static/Dyn BLAS Refit", "02-RHI-VulkanRHI.html#rt"] },
+    { t: 3,  g: ["NanitePhase2 + HiZ", "05-Visibility.html"], a: ["TLASBuild + EarlyVSM", "06-Shadows.html"] },
+    { t: 4,  g: ["VisTileRadix+Resolve", "05-Visibility.html#resolve"], a: ["EmissiveCDF WaveScan", "04-AssetCore.html#pass"] },
+    { t: 5,  g: ["DeferredDecal", "11-DeferredDecal.html"], a: ["VSMAlloc + LightCull", "06-Shadows.html"] },
+    { t: 6,  g: ["VSMPhysShadowRaster", "06-Shadows.html#phys"], a: ["SHARCEvict + SkyLUT", "08-GlobalIllumination.html#sharc"] },
+    { t: 7,  g: ["ContactShadow", "06-Shadows.html"], a: ["ReSTIRInitial (VRS)", "08-GlobalIllumination.html#passes"] },
+    { t: 8,  g: ["MegaLights Direct", "07-DeferredLighting.html"], a: ["ReSTIRTemporal (1/4Val)", "08-GlobalIllumination.html#passes"] },
+    { t: 9,  g: ["SpecRefl + Spatial K=2", "10-LightingComposite.html"], a: ["ReSTIRSpatial + SH1", "08-GlobalIllumination.html#sharc"] },
+    { t: 10, g: ["SpecTemporal (x_virt)", "10-LightingComposite.html#temporal"], a: ["GIDenoiser SVGF", "09-GIDenoiser.html"] },
+    { t: 11, g: ["LightingComposite", "10-LightingComposite.html#comp"], a: null },
+    { t: 12, g: ["SkyAndVolumetricCloud", "12-SkyAndCloud.html"], a: ["ParticleSim (Async)", "14-ParticleAndBillboard.html"] },
+    { t: 13, g: ["SortedTranslucency", "13-Translucency.html"], a: null },
+    { t: 14, g: ["ParticleBillboards", "14-ParticleAndBillboard.html"], a: ["AutoExposure 256-Bin", "16-PostProcess-Engine-Editor.html#pp"] },
+    { t: 15, g: ["AlphaGuide TSR / DLSS", "16-PostProcess-Engine-Editor.html#taa"], a: null },
+    { t: 16, g: ["DoF + SPD Bloom + ACES", "16-PostProcess-Engine-Editor.html#pp"], a: null }
+  ];
+
   const rasterNodes = [
-    { id: "skin", name: "骨骼蒙皮", sub: "LBS+Morph", x: 14, y: 126, ww: 84, hh: 46, col: "#c65c52", opt: true, href: "15-SkeletalSkinning-Vegetation.html" },
-    { id: "vis",  name: "可见性",   sub: "GPU-Drv/Fwd", x: 112, y: 126, ww: 88, hh: 46, col: "#2a6ca8", opt: false, href: "05-Visibility.html" },
-    { id: "decal",name: "延迟贴花", sub: "OBB Decal", x: 214, y: 162, ww: 84, hh: 46, col: "#9e4286", opt: true, href: "11-DeferredDecal.html" },
-    { id: "shd",  name: "阴影",     sub: "CSM+DynPt", x: 214, y: 52,  ww: 84, hh: 46, col: "#8a682a", opt: true, href: "06-Shadows.html" },
-    { id: "lit",  name: "延迟光照", sub: "Cluster/Std", x: 314, y: 82, ww: 88, hh: 46, col: "#a85c30", opt: false, href: "07-DeferredLighting.html" },
-    { id: "gi",   name: "全局光照", sub: "ReSTIR/DDGI", x: 314, y: 196, ww: 92, hh: 46, col: "#2c9280", opt: true, href: "08-GlobalIllumination.html" },
-    { id: "den",  name: "GI 降噪",  sub: "SVGF/ReLAX/Bilat", x: 422, y: 196, ww: 88, hh: 46, col: "#4098a8", opt: true, href: "09-GIDenoiser.html" },
-    { id: "comp", name: "光照合成", sub: "IBL+Refl", x: 526, y: 126, ww: 84, hh: 46, col: "#488658", opt: true, href: "10-LightingComposite.html" },
-    { id: "sky",  name: "大气体积云", sub: "Rayleigh/FBM", x: 626, y: 46, ww: 90, hh: 46, col: "#3a80c6", opt: true, href: "12-SkyAndCloud.html" },
-    { id: "tran", name: "半透明",   sub: "Beer-Lambert", x: 626, y: 126, ww: 90, hh: 46, col: "#34a8b2", opt: true, href: "13-Translucency.html" },
-    { id: "part", name: "粒子公告牌", sub: "GPU Particle", x: 626, y: 206, ww: 90, hh: 46, col: "#c07634", opt: true, href: "14-ParticleAndBillboard.html" },
-    { id: "taa",  name: "时域重建", sub: "DLSS/DLRR/TAA", x: 736, y: 126, ww: 92, hh: 46, col: "#3b82f6", opt: true, href: "16-PostProcess-Engine-Editor.html#taa" },
-    { id: "pp",   name: "后处理链", sub: "Bloom+ACES", x: 848, y: 126, ww: 96, hh: 46, col: "#764a9e", opt: true, href: "16-PostProcess-Engine-Editor.html" }
+    { id: "skin", name: "骨骼蒙皮", sub: "1-Ring切线", x: 16, y: 80, ww: 88, hh: 48, col: "#c65c52", href: "15-SkeletalSkinning-Vegetation.html" },
+    { id: "wind", name: "物理风场", sub: "AsyncSpring", x: 16, y: 190, ww: 88, hh: 48, col: "#d97706", href: "15-SkeletalSkinning-Vegetation.html#wind" },
+    { id: "vis",  name: "多视图可见性", sub: "MPMP+Vis64", x: 122, y: 135, ww: 96, hh: 48, col: "#2a6ca8", href: "05-Visibility.html" },
+    { id: "decal",name: "延迟贴花", sub: "OBB Decal", x: 236, y: 195, ww: 84, hh: 48, col: "#9e4286", href: "11-DeferredDecal.html" },
+    { id: "shd",  name: "16K VSM阴影", sub: "PhysSW+CSM", x: 236, y: 68, ww: 92, hh: 48, col: "#b47b24", href: "06-Shadows.html" },
+    { id: "lit",  name: "MegaLights", sub: "RIS+Substrate", x: 346, y: 92, ww: 94, hh: 48, col: "#a85c30", href: "07-DeferredLighting.html" },
+    { id: "gi",   name: "32B ReSTIR GI", sub: "32B SH1 SHARC", x: 346, y: 222, ww: 102, hh: 48, col: "#1f9d84", href: "08-GlobalIllumination.html" },
+    { id: "den",  name: "GI 降噪", sub: "SVGF Moments", x: 464, y: 222, ww: 90, hh: 48, col: "#4098a8", href: "09-GIDenoiser.html" },
+    { id: "comp", name: "光照与镜面合成", sub: "SpecReSTIR双MV", x: 572, y: 135, ww: 104, hh: 48, col: "#488658", href: "10-LightingComposite.html" },
+    { id: "sky",  name: "Hillaire大气云", sub: "双LUT+FBM", x: 694, y: 55, ww: 96, hh: 48, col: "#3a80c6", href: "12-SkyAndCloud.html" },
+    { id: "tran", name: "半透明", sub: "Beer-Lambert", x: 694, y: 135, ww: 96, hh: 48, col: "#34a8b2", href: "13-Translucency.html" },
+    { id: "part", name: "异步粒子", sub: "Sim+SoftBill", x: 694, y: 215, ww: 96, hh: 48, col: "#c07634", href: "14-ParticleAndBillboard.html" },
+    { id: "taa",  name: "超分重建", sub: "TSR/DLSS/DLRR", x: 810, y: 135, ww: 102, hh: 48, col: "#3b82f6", href: "16-PostProcess-Engine-Editor.html#taa" },
+    { id: "pp",   name: "后处理链", sub: "DoF+SPD+ACES", x: 930, y: 135, ww: 112, hh: 48, col: "#764a9e", href: "16-PostProcess-Engine-Editor.html#pp" }
   ];
   const rasterEdges = [
-    ["skin","vis",0],["vis","decal",0],["vis","gi",1],["decal","lit",0],["shd","lit",0],
-    ["shd","gi",1],["lit","gi",1],["lit","comp",0],["gi","den",0],["den","comp",0],
-    ["gi","comp",1],["comp","sky",0],["sky","tran",0],["tran","part",0],["part","taa",0],["taa","pp",0]
+    ["skin","vis",0],["wind","vis",0],["vis","decal",0],["vis","shd",1],["vis","gi",1],
+    ["decal","lit",0],["shd","lit",0],["shd","gi",1],["lit","gi",1],["lit","comp",0],
+    ["gi","den",0],["den","comp",0],["comp","sky",0],["sky","tran",0],["tran","part",0],
+    ["part","taa",0],["taa","pp",0]
   ];
 
   const ptNodes = [
-    { id: "skin", name: "骨骼蒙皮", sub: "LBS+Morph", x: 60, y: 126, ww: 132, hh: 54, col: "#c65c52", opt: true, href: "15-SkeletalSkinning-Vegetation.html" },
-    { id: "core", name: "光追核心", sub: "ReSTIR PT / PT", x: 248, y: 126, ww: 148, hh: 54, col: "#a78bfa", opt: false, href: "18-PathTracing.html" },
-    { id: "acc",  name: "光追累积", sub: "FP32 Accum", x: 452, y: 126, ww: 138, hh: 54, col: "#3dd5b0", opt: true, href: "18-PathTracing.html#accum" },
-    { id: "dn",   name: "光追降噪", sub: "SVGF/ReBLUR/DLRR", x: 646, y: 126, ww: 152, hh: 54, col: "#4098a8", opt: true, href: "18-PathTracing.html#denoiser" },
-    { id: "pp",   name: "后处理链", sub: "Bloom+ACES", x: 854, y: 126, ww: 120, hh: 54, col: "#764a9e", opt: true, href: "16-PostProcess-Engine-Editor.html" }
+    { id: "skin", name: "骨骼蒙皮+切线", sub: "1-Ring LBS+Morph", x: 54, y: 162, ww: 150, hh: 58, col: "#c65c52", href: "15-SkeletalSkinning-Vegetation.html" },
+    { id: "core", name: "光追核心 (32B载荷)", sub: "ReSTIR PT (GRIS+PSR)", x: 254, y: 162, ww: 172, hh: 58, col: "#a78bfa", href: "18-PathTracing.html" },
+    { id: "acc",  name: "渐进在线累积", sub: "FP32 StateHash", x: 476, y: 162, ww: 154, hh: 58, col: "#3dd5b0", href: "18-PathTracing.html#pt" },
+    { id: "dn",   name: "光追降噪", sub: "SVGF / ReBLUR / DLRR", x: 680, y: 162, ww: 168, hh: 58, col: "#4098a8", href: "18-PathTracing.html#denoiser" },
+    { id: "pp",   name: "后处理与Slang呈色", sub: "SPD Bloom + ACES", x: 892, y: 162, ww: 138, hh: 58, col: "#764a9e", href: "16-PostProcess-Engine-Editor.html#pp" }
   ];
   const ptEdges = [["skin","core",0],["core","acc",0],["acc","dn",0],["dn","pp",0]];
 
-  let mode = "raster";
+  let mode = "ue59";
+  let boxes = [];
   let hovered = null;
-  let showOpt = false;
+
+  function buildUE59Boxes() {
+    const out = [];
+    const cols = 8;
+    const cellW = 126, gapX = 5;
+    for (let i = 0; i < ue59Tiers.length; i++) {
+      const item = ue59Tiers[i];
+      const rowBand = Math.floor(i / cols);
+      const col = i % cols;
+      const bx = 14 + col * (cellW + gapX);
+      const baseY = rowBand === 0 ? 32 : 216;
+      out.push({
+        label: `T${String(item.t).padStart(2,"0")} ${item.g[0]}`,
+        sub: item.g2 ? `+ ${item.g2[0]}` : "Graphics Queue",
+        x: bx, y: baseY, ww: cellW, hh: 64,
+        col: "#2563eb", queue: "Graphics", href: item.g[1]
+      });
+      if (item.a) {
+        out.push({
+          label: item.a[0],
+          sub: "AsyncCompute Fork",
+          x: bx, y: baseY + 72, ww: cellW, hh: 54,
+          col: "#d97706", queue: "AsyncCompute", href: item.a[1]
+        });
+      }
+    }
+    return out;
+  }
 
   function draw() {
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = "rgba(255,255,255,0.035)";
+    for (let gx = 0; gx < w; gx += 26) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke(); }
+    for (let gy = 0; gy < h; gy += 26) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke(); }
+
+    if (mode === "ue59") {
+      boxes = buildUE59Boxes();
+      ctx.fillStyle = "#9aa7bd";
+      ctx.font = "600 11.5px Segoe UI, Microsoft YaHei, sans-serif";
+      ctx.fillText("上半区 Tier 01 ~ Tier 08 (上=Graphics 主队列 · 下=AsyncCompute 跨队列 Timeline 并行重叠)", 16, 20);
+      ctx.fillText("下半区 Tier 09 ~ Tier 16 (Specular/Diffuse ReSTIR GI + SH1 SHARC → 合成 → TSR → DoF/SPD/ACES)", 16, 204);
+
+      for (const b of boxes) {
+        const isH = hovered && hovered.x === b.x && hovered.y === b.y;
+        ctx.save();
+        ctx.fillStyle = "#141b28";
+        ctx.strokeStyle = isH ? "#ffffff" : b.col;
+        ctx.lineWidth = isH ? 2.4 : 1.5;
+        ctx.beginPath(); ctx.roundRect(b.x, b.y, b.ww, b.hh, 7); ctx.fill(); ctx.stroke();
+        ctx.fillStyle = b.col;
+        ctx.beginPath(); ctx.roundRect(b.x, b.y, b.ww, 8, [7,7,0,0]); ctx.fill();
+        ctx.fillStyle = "#e6edf7";
+        ctx.font = "600 10.5px Consolas, Microsoft YaHei, sans-serif";
+        ctx.fillText(b.label.slice(0, 18), b.x + 6, b.y + 26);
+        ctx.fillStyle = b.queue === "AsyncCompute" ? "#fbbf24" : "#93c5fd";
+        ctx.font = "9.5px Consolas, monospace";
+        ctx.fillText(b.sub.slice(0, 19), b.x + 6, b.y + 44);
+        ctx.restore();
+      }
+      return;
+    }
+
     const nodes = mode === "raster" ? rasterNodes : ptNodes;
     const edges = mode === "raster" ? rasterEdges : ptEdges;
+    boxes = nodes.map(n => ({ ...n, label: n.name }));
     const map = Object.fromEntries(nodes.map(n => [n.id, n]));
-
-    ctx.clearRect(0, 0, w, h);
-    ctx.strokeStyle = "rgba(255,255,255,0.04)";
-    for (let gx = 0; gx < w; gx += 24) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, h); ctx.stroke(); }
-    for (let gy = 0; gy < h; gy += 24) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(w, gy); ctx.stroke(); }
 
     for (const [aId, bId, dashed] of edges) {
       const a = map[aId], b = map[bId];
@@ -166,59 +247,61 @@ Tests/ &amp; scripts/tools/        # CoreTests / RDGTests / AssetTests / EngineT
       ctx.save();
       ctx.setLineDash(dashed ? [5, 4] : []);
       const hi = hovered && (hovered.id === aId || hovered.id === bId);
-      ctx.strokeStyle = hi ? "#4fa8ff" : (dashed ? "rgba(154,167,189,0.45)" : "rgba(154,167,189,0.8)");
+      ctx.strokeStyle = hi ? "#4fa8ff" : (dashed ? "rgba(154,167,189,0.42)" : "rgba(154,167,189,0.78)");
       ctx.lineWidth = hi ? 2.4 : 1.5;
-      ctx.beginPath();
-      ctx.moveTo(x0, y0);
-      ctx.lineTo(midX, y0);
-      ctx.lineTo(midX, y3);
-      ctx.lineTo(x3, y3);
-      ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(midX, y0); ctx.lineTo(midX, y3); ctx.lineTo(x3, y3); ctx.stroke();
       ctx.restore();
     }
 
     for (const n of nodes) {
       const isH = hovered && hovered.id === n.id;
       ctx.save();
-      ctx.fillStyle = "#18202d";
-      ctx.strokeStyle = isH ? "#ffffff" : (showOpt && n.opt ? "#f5b642" : n.col);
-      ctx.lineWidth = isH ? 2.5 : (showOpt && n.opt ? 2.2 : 1.5);
+      ctx.fillStyle = "#161e2c";
+      ctx.strokeStyle = isH ? "#ffffff" : n.col;
+      ctx.lineWidth = isH ? 2.5 : 1.6;
       ctx.beginPath(); ctx.roundRect(n.x, n.y, n.ww, n.hh, 8); ctx.fill(); ctx.stroke();
       ctx.fillStyle = n.col;
-      ctx.beginPath(); ctx.roundRect(n.x, n.y, n.ww, 10, [8,8,0,0]); ctx.fill();
+      ctx.beginPath(); ctx.roundRect(n.x, n.y, n.ww, 9, [8,8,0,0]); ctx.fill();
       ctx.fillStyle = "#e6edf7";
       ctx.font = "600 11.5px Segoe UI, Microsoft YaHei, sans-serif";
-      ctx.fillText(n.name, n.x + 8, n.y + 27);
+      ctx.fillText(n.name, n.x + 7, n.y + 27);
       ctx.fillStyle = "#9aa7bd";
       ctx.font = "9.5px Consolas, monospace";
-      ctx.fillText(n.sub, n.x + 8, n.y + 42);
+      ctx.fillText(n.sub, n.x + 7, n.y + 42);
       ctx.restore();
     }
   }
 
   function pick(ev) {
-    const nodes = mode === "raster" ? rasterNodes : ptNodes;
     const r = canvas.getBoundingClientRect();
     const mx = (ev.clientX - r.left) * (w / r.width);
     const my = (ev.clientY - r.top) * (h / r.height);
-    return nodes.find(n => mx >= n.x && mx <= n.x + n.ww && my >= n.y && my <= n.y + n.hh) || null;
+    return boxes.find(n => mx >= n.x && mx <= n.x + n.ww && my >= n.y && my <= n.y + n.hh) || null;
   }
 
   canvas.addEventListener("mousemove", ev => {
     hovered = pick(ev);
     canvas.style.cursor = hovered ? "pointer" : "default";
     document.getElementById("graphInfo").textContent = hovered
-      ? `${hovered.name} (${hovered.sub}) · ${hovered.opt ? "可置空直通" : "核心必选阶段"} · 点击进入详解`
-      : "鼠标悬停阶段查看数据流，点击直接跳转到对应章节";
+      ? `${hovered.label} (${hovered.sub}) → 点击进入对应架构章节`
+      : "蓝色 = Graphics 队列 · 琥珀色 = AsyncCompute 异步计算队列（点击任意阶段跳转详解）";
     draw();
   });
-  canvas.addEventListener("click", ev => { const n = pick(ev); if (n) location.href = n.href; });
+  canvas.addEventListener("click", ev => { const n = pick(ev); if (n && n.href) location.href = n.href; });
 
-  const rasterBtn = document.getElementById("modeRasterBtn");
-  const ptBtn = document.getElementById("modePTBtn");
-  rasterBtn.onclick = () => { mode = "raster"; rasterBtn.classList.add("active"); ptBtn.classList.remove("active"); hovered = null; draw(); };
-  ptBtn.onclick = () => { mode = "pt"; ptBtn.classList.add("active"); rasterBtn.classList.remove("active"); hovered = null; draw(); };
-  document.getElementById("toggleNullBtn").onclick = () => { showOpt = !showOpt; draw(); };
+  const bUE59 = document.getElementById("modeUE59Btn");
+  const bRas  = document.getElementById("modeRasterBtn");
+  const bPT   = document.getElementById("modePTBtn");
+  function setMode(m) {
+    mode = m; hovered = null;
+    bUE59.classList.toggle("active", m === "ue59");
+    bRas.classList.toggle("active", m === "raster");
+    bPT.classList.toggle("active", m === "pt");
+    draw();
+  }
+  bUE59.addEventListener("click", () => setMode("ue59"));
+  bRas.addEventListener("click", () => setMode("raster"));
+  bPT.addEventListener("click", () => setMode("pt"));
   draw();
 })();
 </script>

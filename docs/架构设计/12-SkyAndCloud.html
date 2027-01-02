@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>12 SkyAndCloud 大气散射与体积云 · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>12 SkyAndCloud Hillaire 物理大气双 LUT 与 FBM 体积云 · UnicornEngine 架构设计</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,37 +11,44 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>12 · SkyAndCloud 大气散射与体积云阶段</h1>
-      <p>对背景天空像素渲染 Rayleigh / Mie 物理大气散射（<code>EvalPhysicalSky</code>，与纯光追及动态 IBL 同源对齐）与 24 步 FBM 体积云光线步进（Beer-Powder 银边效应），并对前景几何体叠加平滑空气透视雾。</p>
-      <div class="badges"><span class="badge blue">Rayleigh / Mie</span><span class="badge">24 步 FBM 体积云</span><span class="badge">空气透视雾</span></div>
+      <h1>12 · SkyAndCloud：UE 5.9 Hillaire 物理大气双 LUT 与 FBM 体积云</h1>
+      <p>引入 UE 5.9 同款 <b>Sébastien Hillaire (2020) 可扩展实时大气预计算双查找表管线</b>（<code>SkyAtmosphereLUT.usf</code>：<code>TransmittanceLUT 256×64</code> + 地平线非线性加密 <code>SkyViewLUT 192×108</code>，在 Tier 6 <code>AsyncCompute</code> 异步生成），驱动 Tier 12 <code>SkyAndCloudPass</code> 完成高空瑞利/米氏散射、臭氧吸收、24 步 Beer-Powder 银边 FBM 体积云步进与前景几何指数空气透视雾合成。</p>
+      <div class="badges">
+        <span class="badge warn">AsyncCompute Hillaire 双大气 LUT</span>
+        <span class="badge blue">Transmittance 256×64 + SkyView 192×108</span>
+        <span class="badge">24 步 Beer-Powder 体积云</span>
+        <span class="badge">连续地平线空气透视雾</span>
+      </div>
     </div>
 
     <section class="card prose">
-      <h2>1. 流程原理与 Pass 详解</h2>
-      <div class="pass-card compute">
-        <div class="pass-header"><h3>SkyAndCloudPass</h3><span class="pass-badge compute">Compute</span></div>
+      <h2>1. 逐 Pass 执行链详解（64B <code>FSkyAtmosphereLUTUniformGPU</code> + 128B <code>FSkyCloudUniformGPU</code>）</h2>
+
+      <div class="pass-card async">
+        <div class="pass-header"><h3>SkyAtmosphere_TransmittanceLUT &amp; SkyAtmosphere_SkyViewLUT</h3><span class="pass-badge async">Compute · Tier 6 AsyncCompute</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>CompositeHDR</code>、<code>SceneDepth</code>、太阳方向与大气参数</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SkyAndCloudHDR</code>（RGBA16F，保留前景光照并填充天空与雾效）</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>64B <code>FSkyAtmosphereLUTUniformGPU</code>（行星半径 6360km、大气顶 6460km、Rayleigh/Mie/Ozone 标高与散射截面、太阳高度角）</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>TransmittanceLUT (256×64 RGBA16F)</code> → <code>SkyViewLUT (192×108 RGBA16F)</code></li></ul></div>
         </div>
-        <p>利用 Reversed-Z 判定 <code>depth == 0</code> 的远平面天空像素，计算物理散射与太阳盘，沿云层壳体执行 24 步 FBM 光线步进与 Beer-Powder 透射率累积；对有限深度前景像素执行基于距离与高度的指数空气透视雾融合，修复了地平线雾断层。</p>
-        <span class="pseudo-label">核心伪代码</span>
-        <pre class="pseudo">if depth == 0:
-    sky = eval_physical_sky(view_dir, sun_dir)       // Rayleigh + Mie + Solar Disk
-    clouds = march_fbm_clouds_24steps(view_dir)      // Beer-Powder 银边
-    out_hdr = sky * clouds.transmittance + clouds.scatter
-else:
-    fog = eval_aerial_perspective_fog(world_pos, sun_dir)
-    out_hdr = lerp(scene_hdr, fog.color, fog.factor)</pre>
+        <p>先按海拔与天顶角参数化积分大气光学厚度生成透射率表 `TransmittanceLUT`，再以相机当前海拔为中心、对地平线附近仰角施加平方非线性加密映射积分单次+多重散射近似写入 `SkyViewLUT`，将全屏逐像素数十步大气射线积分压缩为 `O(1)` 双线性查表！</p>
+        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/SkyAndCloud/Shaders/SkyAtmosphereLUT.usf</span></div>
+      </div>
+
+      <div class="pass-card compute">
+        <div class="pass-header"><h3>SkyAndCloudPass</h3><span class="pass-badge compute">Compute [8,8,1] · Tier 12 Graphics</span></div>
+        <div class="pass-io">
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>CompositeHDR</code>、<code>SceneDepth</code>、<code>TransmittanceLUT</code>、<code>SkyViewLUT</code>、128B <code>FSkyCloudUniformGPU</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SkyAndCloudHDR (RGBA16F)</code></li></ul></div>
+        </div>
+        <p>对 Reversed-Z `Depth == 0.0` 的远平面天空像素采样 `SkyViewLUT + TransmittanceLUT` 叠加太阳圆盘，并沿大气云壳执行 24 步三维 FBM 噪声光线步进与 Beer-Powder 透射银边积分；对前景几何体按真实世界距离与海拔高度施加与大气色温一致的空气透视雾。</p>
         <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/SkyAndCloud/Cpp/Public/SkyAndCloudPass.h</span>
           <span class="file-tag">Source/Runtime/Renderer/Features/SkyAndCloud/Cpp/Private/SkyAndCloudPass.cpp</span>
           <span class="file-tag">Source/Runtime/Renderer/Features/SkyAndCloud/Shaders/SkyAndCloud.usf</span>
         </div>
       </div>
     </section>
 
-    <div class="page-nav"><a href="11-DeferredDecal.html">← 11 DeferredDecal</a><a href="13-Translucency.html">13 Translucency →</a></div>
+    <div class="page-nav"><a href="11-DeferredDecal.html">← 11 DeferredDecal · OBB 贴花</a><a href="13-Translucency.html">13 Translucency · Beer-Lambert 半透明 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>

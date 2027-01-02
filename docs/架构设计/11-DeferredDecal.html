@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>11 DeferredDecal 延迟贴花阶段 · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>11 DeferredDecal OBB 延迟贴花阶段 · UnicornEngine 架构设计</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -11,26 +12,23 @@
   <main class="main">
     <div class="hero">
       <h1>11 · DeferredDecal 延迟贴花阶段</h1>
-      <p>利用 OBB 投影体积反投影屏幕深度至贴花局部空间，就地修改 <code>GBuffer_AlbedoMetallic</code> 与 <code>GBuffer_NormalRoughness</code>，支持 4 种混合模式与生命周期淡出；在纯光追模式下无 G-Buffer，由光追着色器在命中点直接评估。</p>
-      <div class="badges"><span class="badge blue">OBB 反投影</span><span class="badge">数据驱动 Bindless</span><span class="badge">纯光追原位评估</span></div>
+      <p>位于可见性 G-Buffer 解算之后、直接光与 GI 之前（Tier 5 Graphics，与 `AsyncCompute` 上的 VSM 页分配及分簇光源剔除并行）：利用 128B <code>FDecalEntryGPU</code> OBB 投影盒将屏幕深度反投影至贴花局部体空间，就地混合更新 <code>GBuffer_AlbedoMetallic</code> 与 <code>GBuffer_NormalRoughness</code>；在零光栅化纯光追管线中则由命中着色器原位解析求值。</p>
+      <div class="badges">
+        <span class="badge blue">OBB 局部体反投影</span>
+        <span class="badge">80B ViewUniform + 128B DecalEntry</span>
+        <span class="badge">Albedo / Normal / Wetness / Stain 4 模式</span>
+      </div>
     </div>
 
     <section class="card prose">
-      <h2>1. 流程原理与 Pass 详解</h2>
+      <h2>1. 流程原理与 <code>DeferredDecalPass</code> 详解</h2>
       <div class="pass-card compute">
-        <div class="pass-header"><h3>DeferredDecalPass</h3><span class="pass-badge compute">Compute · Read-Modify-Write</span></div>
+        <div class="pass-header"><h3>DeferredDecalPass</h3><span class="pass-badge compute">Compute [8,8,1] · In-Place GBuffer Read-Modify-Write</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SceneDepth</code>、贴花 OBB 描述符缓冲（<code>FDecalEntryGPU</code>）、Bindless 贴花纹理</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SceneDepth</code>、<code>FDecalViewUniformGPU (80B)</code>、<code>FDecalEntryGPU[] (128B)</code>、Bindless 贴花纹理集</li></ul></div>
           <div class="pass-io-box"><strong>Writes</strong><ul><li>就地更新 <code>GBuffer_AlbedoMetallic</code>、<code>GBuffer_NormalRoughness</code></li></ul></div>
         </div>
-        <p>依据像素深度重建世界坐标，转换至贴花包围盒局部坐标 <code>[-0.5, 0.5]</code>，结合表面法线夹角衰减防止悬崖/垂直墙面拉伸，并按 <code>BlendMode</code>（Albedo / Normal / Wetness / Stain）与生命周期淡出系数混合写入。</p>
-        <span class="pseudo-label">核心伪代码</span>
-        <pre class="pseudo">world_pos = reconstruct_world_pos(uv, depth, inv_vp)
-for decal in active_decals:
-    local = decal.inv_world * world_pos
-    if any(abs(local) &gt; 0.5): continue
-    angle_fade = smoothstep(0.1, 0.4, dot(surface_N, decal.forward))
-    blend_gbuffer(decal.sample(local.xy + 0.5), angle_fade * decal.opacity)</pre>
+        <p>由像素深度与 `InvViewProj` 重建世界坐标，乘以贴花逆变换矩阵落入 `[-0.5, 0.5]³` 单位立方体；根据几何表面法线与贴花投影轴夹角 `smoothstep(0.1, 0.4, dot(N, DecalForward))` 自动衰减侧面防止垂直墙壁纹理拉丝，并支持污渍、潮湿压暗粗糙度（自动触发下游粗糙镜面 Specular ReSTIR 水渍倒影！）与生命周期平滑淡出。</p>
         <div class="file-list">
           <span class="file-tag">Source/Runtime/Renderer/Features/DeferredDecal/Cpp/Public/DeferredDecalPass.h</span>
           <span class="file-tag">Source/Runtime/Renderer/Features/DeferredDecal/Cpp/Private/DeferredDecalPass.cpp</span>
@@ -39,7 +37,7 @@ for decal in active_decals:
       </div>
     </section>
 
-    <div class="page-nav"><a href="10-LightingComposite.html">← 10 LightingComposite</a><a href="12-SkyAndCloud.html">12 SkyAndCloud →</a></div>
+    <div class="page-nav"><a href="10-LightingComposite.html">← 10 LightingComposite · 镜面 ReSTIR</a><a href="12-SkyAndCloud.html">12 SkyAndCloud · Hillaire 双 LUT &amp; 体积云 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>

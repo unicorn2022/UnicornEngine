@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>06 Shadows 阴影阶段 · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>06 Shadows 16K 虚拟阴影图 (VSM) 物理光栅与 4 级 CSM · UnicornEngine 架构设计</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,94 +11,86 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>06 · Shadows 阴影阶段（4 级 CSM + 8 盏动态点光阴影）</h1>
-      <p>统一渲染至单一 <b><code>4096×4096</code> <code>D32_SFLOAT</code> <code>ShadowAtlas</code></b>：4 级 PSSM 级联太阳阴影（带 Texel Snapping 防游泳）与按需分配的 360° 六面体局部点光源阴影图集，并落地 <b>M38-3 Opaque 纯深度无 PS / Alpha-Masked 分流绘制</b>。</p>
-      <div class="badges"><span class="badge blue">4 级 CSM</span><span class="badge">最多 8 盏点光 6 面</span><span class="badge">纯深度 / Masked 分流</span><span class="badge">8-Tap Vogel + IGN</span></div>
+      <h1>06 · Shadows：16K 虚拟阴影图 (VSM) 跨队列异步标记、物理页软硬光栅与 4 级 CSM</h1>
+      <p>提供双层互补阴影架构：次世代主线启用 <b>UE 5.9 <code>FVirtualShadowMapPass</code></b>（<code>16384×16384</code> 虚拟阴影分辨率、<b>Phase 1 Hi-Z 完成后分叉至 <code>AsyncCompute</code> 提前并发标记阴影页</b>、<b>直接消费多视图 <code>VSMDirtyShadowClusters</code> 执行 128×128 物理阴影页 32-bit 原子微簇软光栅与大簇间接光栅</b>、PCSS 半影软化与屏幕空间接触阴影）；同时完整保留 GPU-Driven <b><code>FCascadedShadowPass</code></b>（4 级 PSSM + 8 盏 6 面动态点光源图集，Opaque 纯深度无 PS / Masked 分流）。</p>
+      <div class="badges">
+        <span class="badge blue">16K VSM (128² 页 × 128² px)</span>
+        <span class="badge warn">AsyncCompute 跨队列提前标记</span>
+        <span class="badge purple">VSMPhysicalPageRaster 32-Bit 原子软光栅</span>
+        <span class="badge">PCSS + ScreenSpaceContactShadow + 4-Cascade CSM</span>
+      </div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#principle">1. 流程原理与图集布局</a>
-      <a href="#passes">2. 逐 Pass 详解</a>
-      <a href="#sampling">3. 采样滤波（Shadows.ush）</a>
-      <a href="#files">4. 对应源码文件</a>
+      <a href="#vsm-arch">1. 16K VSM 虚拟页表与跨队列 AsyncCompute 提前标记</a>
+      <a href="#phys">2. VSMPhysicalPageRaster 脏页物理池软硬混合光栅</a>
+      <a href="#contact-pcss">3. 屏幕空间接触阴影与 PCSS 半影采样</a>
+      <a href="#csm">4. CascadedShadowPass (4 级 CSM + 8 盏 6 面点光图集)</a>
+      <a href="#files">5. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="principle">
-      <h2>1. 流程原理与图集布局</h2>
+    <section class="card prose" id="vsm-arch">
+      <h2>1. 16K 虚拟阴影页表与跨队列 <code>AsyncCompute</code> 深度重叠</h2>
       <ul>
-        <li><b>PSSM 对数/线性混合切分 + Texel Snapping</b>：将视锥沿深度切分为 4 个级联，把光源正交相机中心吸附至世界纹素网格整数倍，消除相机平移时的阴影边缘闪烁（Shadow Swimming）。</li>
-        <li><b>Opaque / Masked 分流绘制（M38-3）</b>：剔除阶段直接将 Meshlet 分为不透明与 Alpha-Masked 两条队列；不透明队列绑定<b>纯深度无 Pixel Shader</b> 管线，恢复 GPU 双倍纯深度光栅速率。</li>
-        <li><b>按需点光源阴影</b>：每盏开启阴影的局部点光源占 6 个透视面（最多 8 盏同时投射），按需写入图集子区域。</li>
+        <li><b>16K 虚拟空间与紧凑页表契约</b>：虚拟阴影域划分为 <code>128 × 128 = 16,384</code> 个虚拟页（每项 4B <code>FVSMVirtualPageEntryGPU</code>：<code>bit0 Requested</code>、<code>bit1 AllocatedDirty</code>、<code>bit2 CachedResident</code>、<code>bits16..31 PhysicalPageIndex</code>），单页分辨率 <code>128 × 128</code>，映射至最大 1,024 页（<code>4096 × 4096</code> 32-bit 深度纹素）的按需物理页池 <code>VSM_PhysicalDepthPool32</code>。</li>
+        <li><b>跨队列 Timeline Fork 提前标记（Commit 25）</b>：在 <code>GPUDriven_BuildHiZ_Phase1</code> 生成半分辨率 Hi-Z 金字塔的瞬间，RDG 立即将 <code>VSM_AsyncEarlyMarkPages_Phase1HiZ</code>（<code>MarkEarlyVSMPagesFromHiZCS</code>）分叉至独立 <code>AsyncCompute</code> 队列——与 Graphics 队列的 Phase 2 遮挡复检光栅**100% 并行重叠**，利用 Wave 内同页去重提前标记全屏 85%+ 可见像素所需的虚拟阴影页！随后全屏 `MarkAndAllocPages` 仅需补齐剩余新暴露缝隙并完成物理页池原子分配。</li>
       </ul>
     </section>
 
-    <section class="card prose" id="passes">
-      <h2>2. <code>CascadedShadowPass</code> 逐 Pass 详解</h2>
+    <section class="card prose" id="phys">
+      <h2>2. <code>VSMPhysicalPageRaster.usf</code>：消费多视图脏页阴影簇驱动物理池光栅</h2>
+      <p>Commit 31 将 Commit 27 单遍多视图持久线程 DAG 零额外 BVH 带宽产出的 <code>VSMDirtyShadowClusters</code> 直接闭环接入物理阴影页光栅（96B <code>FVSMPhysicalPageRasterUniformGPU</code> + 64B <code>FVSMPhysicalRasterPC</code>）：</p>
 
       <div class="pass-card compute">
-        <div class="pass-header"><h3>Shadow_ParallelCull</h3><span class="pass-badge compute">Compute [64,1,1] · 双模式</span></div>
+        <div class="pass-header"><h3>VSM_ClearDirtyPhysicalPages → Classify → BuildArgs → RasterMicroSWCS</h3><span class="pass-badge compute">4-Kernel GPU-Driven Physical Shadow Raster</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>FGPUScene</code> 实例/Meshlet 缓冲</li><li><code>FShadowCullViewGPU</code>（<b>192 B/视图</b>，含 6 个预归一化 Reverse-Z 平面与可选点光球裁剪半径）</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VisibleListOrArgs</code>（不透明）与 <code>MaskedListOrArgs</code>（镂空/双面）</li><li><code>MeshTaskArgs</code> / 计数器 &amp; 异步回读缓冲（最多 4 CSM + 48 点光面 = 52 视图）</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>VSM_VirtualPageTable</code>、<code>GPUDriven_VSMDirtyShadowClusters</code> + <code>Count</code>、<code>Instance / Meshlet / VertexPool</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>VSM_PhysicalDepthPool32</code>（32-bit Reversed-Z 原子最大深度池）、<code>VSM_LargeShadowDrawArgs</code></li></ul></div>
         </div>
-        <p>支持 <code>SharedSequential</code>（单上下文复用）与 <code>PerPassParallel</code>（单次 2D <code>Dispatch(ceil(N/64), NumCullViews, 1)</code>）。按 <code>WorldBoundsSphere.w &lt; 0</code>、<code>bNoCastShadow</code>（<code>MaterialBase</code> bit31）、点光半径与 6 个预归一化平面剔除后，直接按 <code>ML.VertexCount &amp; (3&lt;&lt;16)</code> 分流至 Opaque（纯深度）与 Masked/Double-Sided 两队列（<b>当前无背面法线锥剔除</b>）。</p>
+        <ol class="algo-steps">
+          <li><b><code>ClearDirtyVSMPhysicalPagesCS [8,8,1]</code></b>：仅将本帧带 <code>kVSMFlagAllocatedDirty (bit1)</code> 的物理页 `128×128` 纹素块清零为 `0u`，已缓存静态物理页零触碰保留！</li>
+          <li><b><code>ClassifyVSMDirtyShadowClustersCS [64,1,1]</code></b>：将多视图存活阴影簇投影至 16K 虚拟阴影空间，检查包围盒覆盖页是否含脏页；若纹素跨度 `≤ 32 px` 且落在同一页内则路由至软光栅队列 `SWShadowClusterList`，跨页或大跨度簇路由至硬件间接队列 `LargeShadowClusterList`。</li>
+          <li><b><code>BuildVSMPhysicalRasterArgsCS [1,1,1]</code></b>：单线程构建 2D 折叠防溢出 `SWShadowDispatchArgs`（`GroupCountX ≤ 65535`）与单次硬件 `LargeShadowDrawArgs`。</li>
+          <li><b><code>RasterVSMMicroClustersSWCS [64,1,1]</code></b>：1 线程处理 1 个微阴影三角形，执行 `24.8` 定点边缘测试，通过页表高 16 位 `PhysPage` 将虚拟阴影坐标 `(vx, vy)` O(1) 翻译为物理池纹素坐标并对 `VSM_PhysicalDepthPool32` 发出 32-bit 无符号 `InterlockedMax(..., asuint(Z))`！</li>
+        </ol>
         <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Private/CascadedShadowPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ShadowCull.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/VSMPhysicalPageRaster.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/VSMPageMarkAndAlloc.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Private/VirtualShadowMapPass.cpp</span>
         </div>
-      </div>
-
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>Shadow_CSM_Clear</h3><span class="pass-badge">Graphics · Clear</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>—</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ShadowAtlas</code>（清零为 Reversed-Z <code>0.0</code>）</li></ul></div>
-        </div>
-      </div>
-
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>Shadow_CSM_Cascade0 .. 3</h3><span class="pass-badge">Graphics · Opaque纯深度 + Masked</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>VisibleListOrArgs</code> / <code>MaskedListOrArgs</code></li><li>动态骨骼阴影绘制项（<code>SkinnedShadowItems</code>）</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ShadowAtlas</code> 对应象限（Reversed-Z 深度）</li></ul></div>
-        </div>
-        <p>按级联分别渲染不透明纯深度队列（无 PS）、Alpha-Masked 镂空队列与动态骨骼网格阴影。</p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ShadowDepthGPUDriven.usf</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/CSMDepth.usf</span>
-        </div>
-      </div>
-
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>Shadow_PointLight_0 .. 7</h3><span class="pass-badge">Graphics · 6-Face Atlas</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>点光对应 6 个 90° FOV 视锥剔除列表</li><li>动态骨骼阴影绘制项</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ShadowAtlas</code> 点光 6 面子槽位</li></ul></div>
-        </div>
-        <p>每盏开启阴影的点光源逐面绘制 6 个方向的深度图，与 CSM 共享同一套 Opaque 纯深度/Masked 分流管线。</p>
       </div>
     </section>
 
-    <section class="card prose" id="sampling">
-      <h2>3. 统一软阴影采样（<code>Shadows.ush</code>）</h2>
-      <p>延迟光照、半透明与 DDGI/ReSTIR GI 统一调用 <code>Shadows.ush</code>：依据级联世界纹素尺寸执行自适应法线/坡度偏移防止 Shadow Acne 与 Peter-Panning，并使用 <b>8-Tap Vogel Disk + Interleaved Gradient Noise (IGN)</b> 旋转 PCF 生成自然软阴影边缘。</p>
-      <p>GPU-Driven 阴影链已支持 <code>MainMS</code> 逐三角剔除、<code>ShadowCullCS</code> 法线锥背面剔除、<code>ShadowBuildTaskArgsCS</code> / <code>MainAS</code> 2D 网格折叠（避免超过 <code>GroupCountX &gt; 65535</code>），并将 Masked 缓冲完整注册进 RDG 依赖追踪。</p>
+    <section class="card prose" id="contact-pcss">
+      <h2>3. 屏幕空间接触阴影与 PCSS 自适应半影滤波</h2>
+      <ul>
+        <li><b><code>ScreenSpaceContactShadow.usf</code></b>：针对微米级衣褶、草根与桌面接触缝隙执行短距屏幕深度步进（Tier 7），弥补阴影贴图纹素离散极限。</li>
+        <li><b><code>Shadows.ush</code> PCSS（Percentage-Closer Soft Shadows）</b>：先以旋转 Vogel 盘搜索平均遮挡物深度 $z_{\text{blocker}}$，按相似三角形半影公式 $w_{\text{penumbra}} = (z_{\text{receiver}} - z_{\text{blocker}}) \cdot w_{\text{light}} / z_{\text{blocker}}$ 动态缩放 8~16 Tap Vogel + IGN 滤波核半径，实现接触处锐利、远投处柔和的物理半影。</li>
+      </ul>
+    </section>
+
+    <section class="card prose" id="csm">
+      <h2>4. <code>CascadedShadowPass</code>（4 级 PSSM + 8 盏 6 面点光图集）</h2>
+      <p>提供经典高兼容图集路径（单一 <code>4096×4096 D32_SFLOAT ShadowAtlas</code>）：<code>Shadow_ParallelCull</code>（192B <code>FShadowCullViewGPU</code>，单次 2D Dispatch 同时裁剪 4 级 CSM + 最多 48 个点光面，支持法线锥剔除与 2D Task 网格折叠）将几何拆分为 <b>Opaque 纯深度无 PS 队列</b>（双倍光栅吞吐）与 <b>Alpha-Masked 队列</b>分别写入对应图集象限。</p>
     </section>
 
     <section class="card" id="files">
-      <h2>4. 对应源码文件</h2>
+      <h2>5. 对应源码文件</h2>
       <div class="file-list">
-        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Public/CascadedShadowPass.h</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Public/VirtualShadowMapPass.h</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Private/VirtualShadowMapPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/VSMPageMarkAndAlloc.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/VSMPhysicalPageRaster.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ScreenSpaceContactShadow.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Cpp/Private/CascadedShadowPass.cpp</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ShadowCull.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/ShadowDepthGPUDriven.usf</span>
-        <span class="file-tag">Source/Runtime/Renderer/Features/Shadows/Shaders/CSMDepth.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/Shadows.ush</span>
       </div>
     </section>
 
-    <div class="page-nav"><a href="05-Visibility.html">← 05 Visibility</a><a href="07-DeferredLighting.html">07 DeferredLighting →</a></div>
+    <div class="page-nav"><a href="05-Visibility.html">← 05 Visibility · 多视图持久 Nanite</a><a href="07-DeferredLighting.html">07 DeferredLighting · MegaLights &amp; Substrate →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>

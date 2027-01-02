@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>03 RenderCore 双/三线程与 RDG v2 · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>03 RenderCore 双队列 RDG v2 与 94-Shader 契约系统 · UnicornEngine 架构设计</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,65 +11,61 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>03 · RenderCore：双/三线程模型、RDG v2 与 Shader 系统</h1>
-      <p>负责默认<b>双线程流水线</b>（<code>GameThread</code> + <code>RenderThread</code> 内联 RHI 提交，保留可选独立 <code>RHIThread</code> 三线程模式）与不可变帧快照隔离、<code>FRDGBuilder</code> 渲染依赖图编译（Kahn 拓扑、死 Pass 裁剪、Subresource 屏障合批、TTL 池与 VMA 别名）、<b><code>GraphVersion = 2</code> 有向边特效图</b>、以及覆盖全仓 <b>74 个 Shader</b> 的双语言编译与静态契约体系。</p>
-      <div class="badges"><span class="badge blue">双线程默认 / 可选三线程</span><span class="badge">RDG v2 有向边</span><span class="badge">SharedGpuTypes.h</span><span class="badge warn">74 Shaders · 0 违规</span></div>
+      <h1>03 · RenderCore：多线程流水线、双队列 RDG v2 与 94-Shader 契约系统</h1>
+      <p>承载不可变帧快照驱动的<b>双/三线程渲染流水线</b>（零堆分配环形栅栏 <code>FenceRing</code> + 分页命令池）、具备 <b><code>O(E)</code> 稀疏屏障规划与自动 SplitBarrier / Timeline Fork-Join 推导的 <code>FRDGBuilder</code></b>、<b><code>GraphVersion = 2</code> 有向边特效图</b>，以及覆盖全仓 <b>94 个着色器（82 <code>.usf</code> + 11 <code>.ush</code> + 1 <code>.slang</code>）</b>的确定性缓存与零裸偏移静态契约体系。</p>
+      <div class="badges">
+        <span class="badge blue">O(E) 稀疏屏障 RDG</span>
+        <span class="badge blue">跨队列 Timeline Fork-Join 自动合成</span>
+        <span class="badge">SharedGpuTypes.h + UE59ExtendedGpuTypes.h</span>
+        <span class="badge warn">94 Shaders · 0 裸字节偏移违规</span>
+      </div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#threads">1. 双/三线程重叠流水线与帧快照</a>
-      <a href="#rdg">2. FRDGBuilder 编译流程</a>
-      <a href="#graphv2">3. GraphVersion = 2 有向边特效图</a>
-      <a href="#shader">4. 双语言 Shader 系统与契约门禁</a>
+      <a href="#threads">1. 多线程流水线与零分配 FenceRing</a>
+      <a href="#rdg">2. FRDGBuilder O(E) 双队列编译算法</a>
+      <a href="#graphv2">3. GraphVersion = 2 三套 .ugraph 拓扑资产</a>
+      <a href="#shader">4. DXC+Slang 确定性缓存与 94-Shader 强类型契约</a>
       <a href="#files">5. 对应源码文件</a>
     </nav>
 
     <section class="card prose" id="threads">
-      <h2>1. 双/三线程重叠流水线与帧快照隔离</h2>
+      <h2>1. 双/三线程重叠流水线与零分配 <code>FenceRing</code></h2>
       <ul>
-        <li><b><code>GameThread</code></b>：执行场景逻辑、动画序列/状态机求值与 UI 交互，每帧打包不可变的 <code>FSceneFrameSnapshot</code> 与阶段实现/有向边快照通过 <code>ENQUEUE_RENDER_COMMAND</code> 提交给渲染线程，<b>严禁跨线程裸读写 <code>FRenderGraphAsset</code> 或场景容器</b>。</li>
-        <li><b><code>RenderThread</code>（默认内联 RHI 提交）</b>：基于双缓冲 Chunked FIFO <code>FRenderCommandArena</code> 与 <code>FenceRing</code> 无锁批量消费命令，构建并编译 <code>FRDGBuilder</code>；当前 <code>Engine.cpp</code> 默认以 <code>bEnableRHIThread = false</code> 运行，由 <code>RenderThread</code> 直接调用 Vulkan 后端录制真实 <code>VkCommandBuffer</code>、管理 Staging Ring 上传与 Timeline Semaphore 提交呈现，显著降低帧提交延迟与多余线程切换开销。</li>
-        <li><b>可选 <code>RHIThread</code>（三线程模式）</b>：当开启 <code>bEnableRHIThread = true</code> 时，RHI 命令录制与提交剥离至独立线程并行回放，时间轴剖析器自动展开第 4 条泳道。</li>
+        <li><b><code>GameThread</code> 不可变快照</b>：每帧将相机、光源、变换脏列表与有向边快照打包为只读 <code>FSceneFrameSnapshot</code> 投递至 <code>ENQUEUE_RENDER_COMMAND</code>，渲染期零锁竞争。</li>
+        <li><b><code>RenderThread</code>（默认内联录制）与可选 <code>RHIThread</code></b>：基于 Chunked FIFO <code>FRenderCommandArena</code> 与固定容量无堆分配环形栅栏 <code>FenceRing</code> 批量消费渲染命令；默认由 <code>RenderThread</code> 直接向 <code>Graphics / AsyncCompute</code> 双队列提交以最小化输入延迟，开启 <code>bEnableRHIThread</code> 时无缝展开独立 RHI 回放线程。</li>
       </ul>
     </section>
 
     <section class="card prose" id="rdg">
-      <h2>2. <code>FRDGBuilder</code> 编译算法（6 步闭环）</h2>
+      <h2>2. <code>FRDGBuilder</code> <code>O(E)</code> 双队列编译与 Split/Timeline 自动合成</h2>
+      <p>任何 Pass 只需通过 <code>FRDGBuilder::FRDGStageScope(Builder, StageId, ERHIQueueType::AsyncCompute)</code> 声明目标队列并登记 <code>FRDGTextureUsage / FRDGBufferUsage</code>，编译器即在 6 步内自动完成双队列调度：</p>
       <ol class="algo-steps">
-        <li><b>声明式建图</b>：每个 Pass 通过 <code>Builder.AddPass(name, texReads, texWrites, bufReads, bufWrites, lambda)</code> 显式声明依赖（严禁空依赖绕过拓扑）。</li>
-        <li><b>一等资源追踪与 WAR/UAV 依赖推导</b>：同时追踪 <code>FRDGTextureHandle</code> 与 <code>FRDGBufferHandle</code> 的读写序列，自动识别 Read-After-Write、Write-After-Read 与连续 Compute UAV 读写冲突。</li>
-        <li><b>Kahn 拓扑排序与死 Pass 裁剪</b>：从最终输出（<code>OutputTarget</code> 与 <code>QueueTextureExtraction</code> 外部导出目标）反向可达性分析，裁剪无用 Pass 后执行 Kahn 稳定排序。</li>
-        <li><b>瞬态显存池 TTL 回收与 VMA 别名</b>：计算每个瞬态纹理的首用/末用 Pass 区间 <code>[first, last]</code>，对非重叠区间复用物理显存块（<code>vmaCreateAliasingImage2</code>），过期缓冲按 TTL 自动回收。</li>
-        <li><b>Subresource 屏障合批</b>：在相邻 Pass 间生成精确的 Sync2 内存与布局转换屏障，并合并同批次屏障提交。</li>
-        <li><b>实时快照发布</b>：将编译后的节点/边/内存区间导出为 <code>FRDGCompiledGraphSnapshot</code>，供编辑器实时查看 Live RDG DAG。</li>
+        <li><b><code>O(E)</code> 稀疏最后写入者/读者边构建</b>：按资源子范围（Mip/Slice）维护稀疏读写链，仅在真实 RAW / WAR / WAW 边界建边，彻底避免 <code>O(V²)</code> 稠密邻接扫描。</li>
+        <li><b>反向可达性死 Pass 裁剪与 Kahn 稳定拓扑排序</b>：从 <code>OutputTarget</code> 及所有 <code>QueueTextureExtraction / QueueBufferExtraction</code> 跨帧持久化句柄反向标记存活节点并按拓扑序线性化。</li>
+        <li><b>跨队列 Timeline Semaphore Fork-Join 自动合成</b>：当生产者 Pass 与消费者 Pass 归属不同队列（如 Graphics <code>GPUDriven_BuildHiZ_Phase1</code> → AsyncCompute <code>VSM_AsyncEarlyMarkPages_Phase1HiZ</code>，或 AsyncCompute <code>DynamicWind</code> → Graphics <code>Visibility</code>），RDG 自动生成最小集合的 Timeline Signal/Wait 同步点。</li>
+        <li><b>同队列非相邻依赖 Split Barrier 提升</b>：当同一队列内生产者 `P_i` 与消费者 `P_j` 间隔 `j - i ≥ 2` 个无关 Pass 时，自动升级为 `BeginSplitBarrier` / `EndSplitBarrier` 隐藏转换延迟；紧邻依赖则合批为单次紧凑 Sync2 屏障。</li>
+        <li><b>免句柄生命周期规划与 VMA 瞬态物理别名</b>：按存活区间 `[firstPass, lastPass]` 贪心复用非重叠 VMA 显存块并插入别名转换。</li>
+        <li><b>Live DAG 快照发布</b>：输出包含队列归属、Split/Timeline 边与显存别名区间的 `FRDGCompiledGraphSnapshot` 供编辑器可视化。</li>
       </ol>
-      <span class="pseudo-label">FRDGBuilder::Execute() 精炼伪代码</span>
-      <pre class="pseudo">refs = build_dependency_edges(passes)           // RAW / WAR / WAW / Compute UAV
-live_passes = cull_dead_passes(passes, roots)   // 从 FinalHDR / 提取目标反向 BFS
-ordered = kahn_topological_sort(live_passes)
-lifetime = compute_resource_lifetimes(ordered)  // 瞬态池复用 + VMA Alias 区间规划
-for pass in ordered:
-    emit_batched_sync2_barriers(pass.transitions)
-    pass.execute(rhi_cmd_list)</pre>
     </section>
 
     <section class="card prose" id="graphv2">
-      <h2>3. <code>GraphVersion = 2</code> 有向边特效图与 <code>FRDGBlackboard</code></h2>
-      <p>M40-1 彻底移除了硬编码结构体 <code>FFramePipelineState</code>：全部 16 个注册阶段均通过 <code>FRenderGraphAsset</code> 中显式的有向边 <code>(FromStage.FromPin → ToStage.ToPin)</code> 驱动拓扑排序，并通过 <code>FRDGBlackboard</code> 在运行时解耦传递句柄与可预览输出引脚（<code>PublishPin</code>）。</p>
+      <h2>3. <code>GraphVersion = 2</code> 有向边渲染图资产与 <code>FRDGBlackboard</code></h2>
       <ul>
-        <li><b><code>Default.ugraph</code></b>：光栅化域（<code>Rasterization</code> + <code>Shared</code>），共 13 个激活阶段。</li>
-        <li><b><code>PathTracing.ugraph</code></b>：纯光追域（<code>RayTracing</code> + <code>Shared</code>），共 5 个激活阶段。</li>
-        <li><b>线程安全快照</b>：GT 修改图配置走内部互斥锁，RT 每帧获取不可变 <code>StageImplsSnapshot</code> 与 <code>EdgesSnapshot</code>。</li>
+        <li><b><code>UE59_ReSTIRGI_26Stage.ugraph</code></b>：16 层串行（从上到下）× 26 阶段双队列（<code>Graphics + AsyncCompute</code>）次世代默认主线配置（启用 <code>VirtualShadowMapPass</code>、<code>MegaLightsPass</code>、<code>ReSTIRGIPass</code>、<code>DynamicWindPass</code> 与 <code>TSRPass</code>）。</li>
+        <li><b><code>Default.ugraph</code></b>：模块化光栅有向边图，支持在编辑器右键热切换各阶段实现（如切换 <code>ReSTIRGI / DDGI / SSGI</code>、<code>TSR / DLSS / DLRR / TAA</code>）或置空为 <code>FNullRenderPass</code>。</li>
+        <li><b><code>PathTracing.ugraph</code></b>：5 阶段零光栅化独立纯光追管线（<code>SkeletalSkinning → RayTracingCore → RayTracingAccumulation → RayTracingDenoiser → PostProcess</code>）。</li>
       </ul>
     </section>
 
     <section class="card prose" id="shader">
-      <h2>4. 双语言 Shader 系统与静态契约门禁</h2>
+      <h2>4. DXC + Slang 确定性工具链缓存与 94-Shader 零裸偏移契约</h2>
       <ul>
-        <li><b>DXC + Slang 双前端</b>：支持 <code>.usf / .ush</code>（HLSL SM6.6+）与一等 <code>.slang</code>（如 <code>ToneMappingACES.slang</code>）统一编译为 SPIR-V；M40-2 接入进程内编译 API 并支持虚拟 <code>#include</code> 展开。</li>
-        <li><b>同源契约 <code>SharedGpuTypes.h</code></b>：全部 C++/HLSL/Slang 共享 GPU 结构体均在单一头文件定义，由 <code>scripts/tools/check_shader_contracts.py</code> 扫描全仓 <b>74 个着色器（65 <code>.usf</code> + 8 <code>.ush</code> + 1 <code>.slang</code>）</b>，强制 0 裸字节偏移违规。</li>
-        <li><b>三级缓存与离线导出</b>：支持引擎级 <code>cache/Shaders/</code> 持久化缓存与 M18 打包离线预编译 <code>Shaders/Compiled/*.spv</code>。</li>
+        <li><b>确定性编译器指纹缓存</b>：<code>ShaderCompiler.cpp</code> 将 DXC / Slang 工具链版本号、编译宏排列组合、<code>-fvk-use-scalar-layout</code> 标志以及递归展开的所有虚拟 <code>#include</code> 内容共同纳入 64 位哈希键，杜绝头文件修改后陈旧 SPIR-V 缓存误命中。</li>
+        <li><b>双同源头文件契约（<code>SharedGpuTypes.h</code> + <code>UE59ExtendedGpuTypes.h</code>）</b>：全引擎 60+ 个 C++/HLSL/Slang 跨界结构体均配有编译期 <code>static_assert(sizeof(...))</code> 校验（例如 32B <code>FReSTIRGIHotReservoirGPU</code>、32B <code>FSpecReSTIRHotReservoirGPU</code>、32B <code>FPackedMaterialClosestHitPayload</code>、16B <code>FSHARCCellGPU</code> + 16B <code>FSHARCSH1PayloadGPU</code>）。</li>
+        <li><b><code>check_shader_contracts.py</code> 强制门禁</b>：静态扫描全仓全部 <b>94 个着色器（82 <code>.usf</code> + 11 <code>.ush</code> + 1 <code>.slang</code>）</b>，禁止任何 `.Load / .Store / .Interlocked*` 使用裸字节字面量魔数，必须统一使用 `Idx * sizeof(FStructType)` 强类型步长，当前违规数严格为 **0**。</li>
       </ul>
     </section>
 
@@ -78,19 +75,17 @@ for pass in ordered:
         <span class="file-tag">Source/Runtime/RenderCore/RenderGraph/Cpp/Public/RDGBuilder.h</span>
         <span class="file-tag">Source/Runtime/RenderCore/RenderGraph/Cpp/Private/RDGBuilder.cpp</span>
         <span class="file-tag">Source/Runtime/RenderCore/RenderGraph/Cpp/Public/RDGBlackboard.h</span>
-        <span class="file-tag">Source/Runtime/RenderCore/RenderGraph/Cpp/Public/RenderPass.h</span>
-        <span class="file-tag">Source/Runtime/RenderCore/RenderGraph/Cpp/Private/RenderPass.cpp</span>
-        <span class="file-tag">Source/Runtime/RenderCore/RenderingThread/Cpp/Public/RenderingThread.h</span>
         <span class="file-tag">Source/Runtime/RenderCore/RenderingThread/Cpp/Private/RenderingThread.cpp</span>
-        <span class="file-tag">Source/Runtime/RenderCore/ShaderSystem/Cpp/Public/ShaderCompiler.h</span>
         <span class="file-tag">Source/Runtime/RenderCore/ShaderSystem/Cpp/Private/ShaderCompiler.cpp</span>
         <span class="file-tag">Source/Runtime/RenderCore/Common/Shaders/SharedGpuTypes.h</span>
+        <span class="file-tag">Source/Runtime/RenderCore/Common/Shaders/UE59ExtendedGpuTypes.h</span>
+        <span class="file-tag">Content/Engine/RenderGraphs/UE59_ReSTIRGI_26Stage.ugraph</span>
         <span class="file-tag">Content/Engine/RenderGraphs/Default.ugraph</span>
         <span class="file-tag">Content/Engine/RenderGraphs/PathTracing.ugraph</span>
       </div>
     </section>
 
-    <div class="page-nav"><a href="02-RHI-VulkanRHI.html">← 02 RHI &amp; VulkanRHI 1.3</a><a href="04-AssetCore.html">04 AssetCore 资产与 GPUScene →</a></div>
+    <div class="page-nav"><a href="02-RHI-VulkanRHI.html">← 02 RHI &amp; Vulkan 1.3 双队列后端</a><a href="04-AssetCore.html">04 AssetCore · .uasset v13 LZ4 流式 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>

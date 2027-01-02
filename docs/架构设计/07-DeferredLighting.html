@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>07 DeferredLighting 延迟光照 · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>07 DeferredLighting MegaLights 随机直接光与 Substrate 材质 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,104 +11,76 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>07 · DeferredLighting 延迟光照阶段（Clustered / Standard）</h1>
-      <p>消费 G-Buffer 与 <code>ShadowAtlas</code>，执行 Cook-Torrance 微表面 PBR、多散射能量补偿与 <b>M39-3 <code>ClearCoat</code> 双层菲涅尔能量守恒</b>。默认使用 <b><code>ClusteredDeferredLightingPass</code>（<code>16×9×24 = 3,456</code> 簇，支持最多 1,024 动态点光源）</b>，可热切换 <code>StandardDeferredLightingPass</code>。</p>
-      <div class="badges"><span class="badge blue">Clustered 16×9×24</span><span class="badge">最多 1,024 点光源</span><span class="badge">ClearCoat 双层守恒</span><span class="badge">多散射补偿</span></div>
+      <h1>07 · DeferredLighting：UE 5.9 MegaLights 随机直接光、Substrate Slab 与 Clustered 光照</h1>
+      <p>提供三套可热切换的延迟直接光照管线：UE 5.9 主线默认启用 <b><code>FMegaLightsPass</code></b>（基于 16B 蓄水池的百/千光源随机重要性采样 Talbot RIS + 硬件 RayQuery/阴影可见性 + 时空引导降噪）；同时完整支持 <b><code>groupshared</code> 协作加速的 <code>FClusteredDeferredLightingPass</code>（<code>16×9×24 = 3,456</code> 视锥簇，最多 1,024 动态点光）</b>与 <code>FStandardDeferredLightingPass</code>。全路径统一评估 <b>UE 5.9 3-bit <code>Substrate</code> 分层材质算子</b>与多散射能量补偿。</p>
+      <div class="badges">
+        <span class="badge blue">MegaLights RIS (16B Reservoir)</span>
+        <span class="badge purple">3-Bit Substrate Layered Slab</span>
+        <span class="badge">groupshared Clustered 16×9×24</span>
+        <span class="badge">物理反平方衰减 + 多散射能量守恒</span>
+      </div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#pbr">1. 光照原理与 ClearCoat 双层能量守恒</a>
-      <a href="#clustered">2. ClusteredDeferredLightingPass 逐 Pass 详解</a>
-      <a href="#standard">3. StandardDeferredLightingPass</a>
+      <a href="#substrate">1. Substrate 3-Bit 分层材质算子与能量守恒</a>
+      <a href="#megalights">2. MegaLightsPass 随机直接光与时空降噪</a>
+      <a href="#clustered">3. groupshared 协作 ClusteredDeferredLightingPass</a>
       <a href="#files">4. 对应源码文件</a>
     </nav>
 
-    <section class="card prose" id="pbr">
-      <h2>1. 流程原理与 <code>BRDF.ush</code> 物理模型</h2>
+    <section class="card prose" id="substrate">
+      <h2>1. UE 5.9 <code>Substrate</code> 分层材质 Slab 算子体系（<code>Substrate.ush</code>）</h2>
       <ul>
-        <li><b>直接光解耦</b>：当激活 GI + <code>LightingComposite</code> 时，延迟光照阶段抑制漫反射 IBL（<code>bSuppressDiffuseIBL = true</code>），仅输出直接光与自发光 <code>SceneColorHDR</code>，避免与下游 GI 重复累加。</li>
-        <li><b>多散射 BRDF 补偿</b>：高粗糙度金属通过单散射/多散射比例补偿修正暗边能量损失。</li>
-        <li><b><code>ClearCoat</code> 双层能量守恒（M39-3）</b>：从 G-Buffer 还原清漆强度与粗糙度，先计算清漆层镜面反射 <code>F_coat</code>，再将基底漫反射与高光统一乘以透射衰减 <code>(1 - F_coat)</code>。</li>
+        <li><b>GBufferB 3-Bit 拓扑扩展</b>：在 <code>GBuffer_NormalRoughness (RGBA16_UNORM)</code> 的第 4 通道 16 位掩码中编码 3-bit 材质拓扑类型（<code>0=StandardSingleSlab</code>、<code>1=ClearCoatDualSlab</code>、<code>2=AnisotropicGGX</code>、<code>3=ClothSheenFuzz</code>、<code>4=SubsurfaceWrap</code>、<code>5=IridescentThinFilm</code>）以及 6-bit 次层强度/各向异性与 6-bit 次层粗糙度。</li>
+        <li><b>严格垂直分层透射守恒</b>：顶层界面（如清漆层或薄层绒毛）先评估镜面反射能量 $F_{\text{top}}$，底层漫反射与金属微表面自动乘以能量透射因子 $(1 - F_{\text{top}})$，并叠加多散射 GGX 能量补偿，杜绝高粗糙金属暗边与双层高光过曝。</li>
+        <li><b>直接光/间接光解耦</b>：当下游启用 `ReSTIRGIPass` + `LightingCompositePass` 时，本阶段仅输出直接光与自发光 `SceneColorHDR`（`bSuppressDiffuseIBL = true`），防止环境漫反射双重叠加。</li>
       </ul>
     </section>
 
-    <section class="card prose" id="clustered">
-      <h2>2. <code>ClusteredDeferredLightingPass</code> 逐 Pass 详解</h2>
+    <section class="card prose" id="megalights">
+      <h2>2. <code>FMegaLightsPass</code>（随机多光源 RIS + 时空降噪）</h2>
+      <p>面向数百盏开启物理反平方衰减与软阴影的动态局部光源场景，将阴影追踪复杂度从 $O(N_{\text{lights}})$ 降至恒定 $O(1)$ 光线预算（336B <code>FMegaLightsUniformGPU</code> + 16B <code>FMegaLightsReservoirGPU</code>）：</p>
 
-      <div class="pass-card compute">
-        <div class="pass-header"><h3>Clustered_BuildAABB</h3><span class="pass-badge compute">Compute</span></div>
+      <div class="pass-card rayquery">
+        <div class="pass-header"><h3>MegaLights_SampleAndTrace → MegaLights_DenoiseAndResolve</h3><span class="pass-badge rayquery">Compute [8,8,1] · Talbot RIS + Spatio-Temporal Resolve</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>相机投影与逆投影参数（<code>NearZ / FarZ</code>）</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ClusterAABBBuffer</code>（<code>16×9×24</code> 视图空间包围盒）</li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer 全部通道、<code>SceneDepth</code>、<code>MotionVector</code>、<code>ShadowAtlas / VSM</code>、<code>BindlessTLAS</code>、动态光源表</li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>FMegaLightsReservoirGPU[]</code>（16B/px）→ 时空降噪并调制后的 <code>SceneColorHDR</code></li></ul></div>
         </div>
-        <p>按对数深度切片划分 3,456 个屏幕空间视锥簇，为每个簇生成紧致的视图空间 AABB。</p>
+        <ol class="algo-steps">
+          <li><b>候选流流式 RIS（<code>MegaLightsSampleAndTrace.usf</code>）</b>：对有效覆盖当前像素的太阳与局部点光评估未遮挡目标被积函数 $\hat{p}_i = \text{Luminance}(f_r \cdot L_i / d^2) \cdot \max(N\cdot L, 0)$，通过单遍加权蓄水池抽样选出胜出光源并仅对该胜出光源发射 **1 条** 硬件 `RayQuery`（含 `RayQueryAlphaMask.ush` 镂空测试）或阴影图查询。</li>
+          <li><b>时空邻域重投影与双边解算（<code>MegaLightsDenoiseAndResolve.usf</code>）</b>：利用 `MotionVector` 融合上一帧直接光历史矩，执行法线/深度引导的邻域方差夹取与空域滤波，输出无噪点软阴影直接光 `SceneColorHDR`。</li>
+        </ol>
         <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Cpp/Private/ClusteredDeferredLightingPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Shaders/ClusterBuildAABB.usf</span>
-        </div>
-      </div>
-
-      <div class="pass-card compute">
-        <div class="pass-header"><h3>Clustered_LightCull</h3><span class="pass-badge compute">Compute</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>ClusterAABBBuffer</code>、动态点光缓冲（≤1,024 盏）</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>ClusterLightGrid</code>（偏移/数量）、<code>ClusterLightIndices</code></li></ul></div>
-        </div>
-        <p>并行执行点光源包围球与簇 AABB 的相交测试，仅将覆盖该簇的光源索引写入紧凑列表。</p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Shaders/ClusterLightCull.usf</span>
-        </div>
-      </div>
-
-      <div class="pass-card compute">
-        <div class="pass-header"><h3>Clustered_DeferredLighting</h3><span class="pass-badge compute">Compute</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer 全部通道、<code>SceneDepth</code>、<code>ShadowAtlas</code></li><li><code>ClusterLightGrid</code>、<code>ClusterLightIndices</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SceneColorHDR</code>（RGBA16F 直接光 HDR）</li></ul></div>
-        </div>
-        <p>定位像素所属簇后仅遍历局部有效点光源与太阳平行光，调用 <code>BRDF.ush</code> 与 <code>Shadows.ush</code> 计算直接照明与自发光。</p>
-        <span class="pseudo-label">核心伪代码</span>
-        <pre class="pseudo">cluster_id = compute_cluster_id(pixel, view_z)
-L = emissive + eval_sun_pbr_csm(gbuf, shadow_atlas)
-for light_idx in ClusterLightIndices[grid[cluster_id]]:
-    vis = sample_point_shadow_if_enabled(light_idx, world_pos)
-    L += vis * eval_point_pbr_clearcoat(gbuf, lights[light_idx])
-SceneColorHDR[pixel] = L</pre>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Shaders/ClusteredDeferredLighting.usf</span>
-          <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/BRDF.ush</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/MegaLights/Cpp/Private/MegaLightsPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/MegaLights/Shaders/MegaLightsSampleAndTrace.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/MegaLights/Shaders/MegaLightsDenoiseAndResolve.usf</span>
         </div>
       </div>
     </section>
 
-    <section class="card prose" id="standard">
-      <h2>3. 传统对照：<code>StandardDeferredLightingPass</code></h2>
-      <div class="pass-card compute">
-        <div class="pass-header"><h3>StandardDeferredLightingPass</h3><span class="pass-badge compute">Compute / Fullscreen</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>G-Buffer、<code>SceneDepth</code>、<code>ShadowAtlas</code>、点光缓冲</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>SceneColorHDR</code></li></ul></div>
-        </div>
-        <p>不做分簇剔除，直接逐像素遍历激活光源，用于少量光源场景或与 Clustered 性能对照。</p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Standard/Cpp/Private/StandardDeferredLightingPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Standard/Shaders/StandardDeferredLighting.usf</span>
-        </div>
-      </div>
+    <section class="card prose" id="clustered">
+      <h2>3. <code>groupshared</code> 协作加速 <code>ClusteredDeferredLightingPass</code> 与 <code>Standard</code></h2>
+      <ul>
+        <li><b><code>Clustered_BuildAABB</code> + <code>Clustered_LightCull</code>（Tier 5 `AsyncCompute`）</b>：按对数深度将视锥切分为 `16×9×24 = 3,456` 个 32B `FClusterAABBGPU`；`ClusterLightCull.usf` 使用 `groupshared` 共享内存分批预取 48B `FClusterLightGPU` 光源球，大幅削减全局显存重复读取带宽。</li>
+        <li><b><code>Clustered_DeferredLighting</code> / <code>StandardDeferredLightingPass</code></b>：定位像素所属三维簇后遍历紧凑光源索引列表，调用 `Substrate.ush + BRDF.ush + Shadows.ush` 完成确定性直接光着色。</li>
+      </ul>
     </section>
 
     <section class="card" id="files">
       <h2>4. 对应源码文件</h2>
       <div class="file-list">
+        <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/Substrate.ush</span>
         <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/BRDF.ush</span>
-        <span class="file-tag">Source/Runtime/Renderer/Common/Shaders/Shadows.ush</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/MegaLights/Cpp/Public/MegaLightsPass.h</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Cpp/Private/ClusteredDeferredLightingPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Clustered/Shaders/ClusterLightCull.usf</span>
         <span class="file-tag">Source/Runtime/Renderer/Features/DeferredLighting/Standard/Cpp/Private/StandardDeferredLightingPass.cpp</span>
       </div>
     </section>
 
-    <div class="page-nav"><a href="06-Shadows.html">← 06 Shadows</a><a href="08-GlobalIllumination.html">08 GlobalIllumination →</a></div>
+    <div class="page-nav"><a href="06-Shadows.html">← 06 Shadows · 16K VSM 物理光栅</a><a href="08-GlobalIllumination.html">08 GlobalIllumination · 32B ReSTIR &amp; SH1 SHARC →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>

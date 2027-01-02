@@ -1,8 +1,9 @@
 <!doctype html>
 <html lang="zh-CN">
 <head>
-  <meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>16 DLSS/TAA · 后处理 · 通用运行时 · 编辑器 · UnicornEngine</title>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>16 AlphaGuide TSR / DLSS 超分、SPD/DoF 后处理、运行时与编辑器 · UnicornEngine</title>
   <link rel="stylesheet" href="assets/common.css" />
 </head>
 <body>
@@ -10,144 +11,99 @@
   <aside class="sidebar"></aside>
   <main class="main">
     <div class="hero">
-      <h1>16 · DLSS/TAA、后处理链、通用运行时与编辑器</h1>
-      <p>覆盖光栅化抗锯齿/超分（<b>默认真实硬件 NVIDIA NGX <code>DLSSPass</code>，不支持自动回退 <code>TAAPass</code></b>）、双管线共享的 <code>ToneMappingPass</code>（5 级 Karis Bloom + 一等 <code>ToneMappingACES.slang</code>）、引脚调试 <code>PinInspectPass</code>、运行态 UI 叠加 <code>RuntimeUIOverlayPass</code>，以及主仓解耦后的通用运行时与 <b>Suzu UI 黑曜石风格编辑器</b>。</p>
-      <div class="badges"><span class="badge blue">NGX DLSS-SR (默认)</span><span class="badge">TAA + RCAS 回退</span><span class="badge purple">5-Lv Bloom + Slang ACES</span><span class="badge">Suzu UI 编辑器</span></div>
+      <h1>16 · AlphaGuide TSR / DLSS 4 超分、256 桶曝光、SPD 泛光、薄透镜 DoF、运行时与编辑器</h1>
+      <p>收束整条渲染管线：<code>TemporalAA</code> 阶段提供 <b>UE 5.9 紧凑线性 <code>AlphaGuide</code> 时域超分 <code>FTSRPass</code></b>（跨厂商全显卡通用超分）、硬件 <b>NVIDIA NGX <code>DLSSPass</code>（DLSS 4 Transformer Preset K/M/L）</b>、<b><code>DLRRDenoiserPass</code> 统一神经光线重建</b>与 <code>TAAPass + RCAS</code>；<code>PostProcess</code> 阶段集成 <b>Tier 14 <code>AsyncCompute</code> 256 桶对数亮度直方图自动曝光</b>、<b>物理薄透镜弥散圆聚散景深（DoF）</b>、<b>AMD SPD 单遍共享内存泛光</b>与<b>一等 Slang <code>ToneMappingACES.slang</code></b>，并配套纯净通用运行时与 <b>Suzu UI 黑曜石编辑器</b>。</p>
+      <div class="badges">
+        <span class="badge blue">UE 5.9 AlphaGuide TSR (160B Uniform)</span>
+        <span class="badge ngx">NGX DLSS 4 / DLRR</span>
+        <span class="badge warn">AsyncCompute 256-Bin AutoExposure</span>
+        <span class="badge purple">Thin-Lens DoF + SPD Bloom + Slang ACES</span>
+      </div>
     </div>
 
     <nav class="toc">
       <span class="toc-label">本章目录</span>
-      <a href="#taa">1. TemporalAA / DLSS 阶段逐 Pass 详解</a>
-      <a href="#pp">2. PostProcess 与 PinInspect 逐 Pass 详解</a>
-      <a href="#runtime">3. 通用运行时与 UI 叠加（Engine / UI / Audio / Net）</a>
-      <a href="#editor">4. Suzu UI 黑曜石编辑器与有向边特效图</a>
+      <a href="#taa">1. TemporalAA：AlphaGuide TSR、NGX DLSS 4 / DLRR 与 TAA</a>
+      <a href="#pp">2. PostProcess：256 桶曝光、薄透镜 DoF、SPD 泛光与 Slang ACES</a>
+      <a href="#runtime">3. 通用运行时与 RuntimeUIOverlayPass</a>
+      <a href="#editor">4. Suzu UI 黑曜石编辑器与正交有向边特效图</a>
       <a href="#files">5. 对应源码文件</a>
     </nav>
 
     <section class="card prose" id="taa">
-      <h2>1. <code>TemporalAA</code> 阶段：<code>DLSS-SR</code>（默认）、<code>DLSS-RR (DLRR 统一重建)</code> 与 <code>TAA</code></h2>
-
-      <div class="pass-card ngx">
-        <div class="pass-header"><h3>NVIDIA_DLSS_SR_Evaluate</h3><span class="pass-badge ngx">NVIDIA NGX · 默认</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>ParticleHDR</code>（渲染分辨率）、<code>SceneDepth</code>、<code>MotionVector</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li><code>TemporalAAHDR</code>（目标显示分辨率 <code>DisplaySize</code>，含 <code>TransferDst</code> 同步屏障）</li></ul></div>
-        </div>
-        <p>调用 <code>NVIDIA NGX SDK v310.5.3</code>（<code>NGX_VULKAN_EVALUATE_DLSS_EXT</code>），默认 <b><code>DLAA (1.0×)</code></b> 并配置 <b>NVIDIA DLSS 4 Transformer 渲染预设</b>（<code>DLAA / Quality / Balanced → Preset K</code>，<code>Performance → Preset M</code>，<code>UltraPerformance → Preset L</code>），支持负 MipLodBias、动态 Halton 周期与正号像素抖动偏移修复；在非 RTX / 无 NGX 环境自动无缝回退至 <code>TAAPass</code>。</p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSContext.cpp</span>
-        </div>
-      </div>
-
-      <div class="pass-card ngx">
-        <div class="pass-header"><h3>DLRR_GuidePack &amp; NVIDIA_DLRR_UnifiedEvaluate</h3><span class="pass-badge ngx">NVIDIA NGX · 降噪+超分二合一</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>ParticleHDR</code>（含未降噪 GI 与高光反射）、<code>GBufferA/B</code>、<code>SceneDepth</code>、<code>MotionVector</code></li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>物理引导纹理（<code>DiffuseAlbedo / SpecularAlbedo / NormalRoughness / LinearDepth / SpecHitDist</code>）</li><li><code>DLRR_UnifiedOutputHDR</code>（目标显示分辨率 <code>DisplaySize</code>）</li></ul></div>
-        </div>
-        <p>正式归属 <code>TemporalAA</code> 阶段。调用 <code>NGX_VULKAN_EVALUATE_DLSSD_EXT</code> 单次完成 GI/反射神经降噪 + 抗锯齿/超分，并经 <code>FRenderPipeline::ApplyStageImplWithCoupling()</code> <b>自动置空独立 <code>GIDenoiser</code> 与跳过 <code>SpecReflTemporalPass</code></b>。非 RTX 设备自动回退至 <code>SVGF + DLSS-SR/TAA</code>。<i>注：已清理未使用的 <code>FDLRRDenoiserPass::AddToRDG</code> 与 <code>ModeFlags &amp; 2</code> 死分支。</i></p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Cpp/Private/DLRRDenoiserPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Shaders/DLRRGuidePack.usf</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSContext.cpp</span>
-        </div>
-      </div>
+      <h2>1. <code>TemporalAA</code> 阶段四大抗锯齿与超分重建器</h2>
 
       <div class="pass-card compute">
-        <div class="pass-header"><h3>TAA_Resolve &amp; TAA_RCAS</h3><span class="pass-badge compute">Compute · 通用回退</span></div>
+        <div class="pass-header"><h3>TSR_HistoryReconstructAndUpsample (UE 5.9 Compact Linear AlphaGuide TSR)</h3><span class="pass-badge compute">Compute [8,8,1] · Tier 15 默认跨平台超分</span></div>
         <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>SceneHDR</code>、<code>SceneDepth</code>、<code>MotionVector</code>、上一帧未锐化历史</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>未锐化历史（供下一帧复用）→ RCAS 锐化后的 <code>TemporalAAHDR</code></li></ul></div>
+          <div class="pass-io-box"><strong>Reads</strong><ul><li>渲染分辨率 <code>ParticleHDR</code>、<code>SceneDepth</code>、<code>MotionVector</code>、上一帧目标分辨率历史缓冲、160B <code>FTSRUniformGPU</code></li></ul></div>
+          <div class="pass-io-box"><strong>Writes</strong><ul><li>目标显示分辨率 <code>SceneColorTAA / TSRHistory[curr]</code></li></ul></div>
         </div>
-        <p>核心五步：① 3×3 最近深度速度膨胀；② 5-Tap Catmull-Rom 历史采样；③ 可逆 Karis 色调映射防 Firefly；④ YCoCg 方差盒射线 AABB 裁切去拖影；⑤ 历史与 RCAS 锐化分离避免振铃爆炸。</p>
+        <p>实现 UE 5.9 紧凑线性 `AlphaGuide` 时域超分辨率（`TemporalSuperResolution.usf`）：通过 `3×3` 最近深度速度膨胀消除前景边缘锯齿，将低分辨率当前帧样本按逆 Halton 亚像素核散射投影至目标高分辨率网格，利用紧凑线性透明/响应式引导通道（`AlphaGuide`）动态检测粒子/半透明扰动与遮挡剥离（Disocclusion），在可逆色调映射 YCoCg 空间执行自适应方差盒历史拒绝后输出高锐度超分画面。</p>
         <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/TemporalAA/Cpp/Private/TAAPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/TemporalAA/Shaders/TAAResolve.usf</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/TemporalAA/Shaders/TAASharpen.usf</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/TSR/Cpp/Public/TSRPass.h</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/TSR/Cpp/Private/TSRPass.cpp</span>
+          <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/TSR/Shaders/TemporalSuperResolution.usf</span>
         </div>
+      </div>
+
+      <div class="pass-card ngx">
+        <div class="pass-header"><h3>NVIDIA_DLSS_SR_Evaluate &amp; DLRR_GuidePack + NVIDIA_DLRR_UnifiedEvaluate</h3><span class="pass-badge ngx">NVIDIA NGX SDK v310.5.3 · RTX 硬件加速</span></div>
+        <p>链接真实 NGX SDK：`DLSSPass` 默认启用 DLSS 4 Transformer 预设（Preset K/M/L）；`DLRRDenoiserPass` 通过修复后的 `DLRRGuidePack.usf` 精确解包漫反射/镜面反照率、粗糙度法线与命中距离，单次推理完成 GI/镜面神经降噪 + 超分（非 RTX 设备自动无缝回退 `TSR / TAA + SVGF`）。`TAAPass`（5-Tap Catmull-Rom + YCoCg AABB + 分离式 `TAA_RCAS`）亦随时可热切换。</p>
       </div>
     </section>
 
     <section class="card prose" id="pp">
-      <h2>2. <code>PostProcess</code> 阶段与引脚检视</h2>
+      <h2>2. <code>PostProcess</code> 阶段：256 桶曝光、薄透镜 DoF、SPD 泛光与一等 Slang ACES</h2>
+
+      <div class="pass-card async">
+        <div class="pass-header"><h3>PostProcess_AutoExposureHist &amp; Adapt</h3><span class="pass-badge async">Compute · Tier 14 AsyncCompute · 32B FAutoExposureStateGPU</span></div>
+        <p>`AutoExposureHistogram.usf` 利用 `groupshared uint Histogram[256]` 并行统计全屏对数亮度分布，剔除暗部/高光极端离群分位数后按人眼明适应/暗适应不对称速率曲线平滑更新 GPU 常驻 32B `FAutoExposureStateGPU`（零 CPU 回读停顿）。</p>
+      </div>
 
       <div class="pass-card compute">
-        <div class="pass-header"><h3>Bloom_Extract → Bloom_Downsample_1..4 → Bloom_Upsample_3..0</h3><span class="pass-badge compute">Compute · 5-Lv Pyramid</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>FinalHDR</code>（来自 <code>TemporalAA</code> 或 <code>RayTracingDenoiser</code>）</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>5 级渐进下/上采样泛光纹理金字塔 <code>Bloom_Up0</code></li></ul></div>
-        </div>
-        <p><code>BloomExtractCS</code> 执行 13-tap Jimenez 降采样 + Karis 权重 <code>1/(1+Luma)</code> 抑制闪烁；随后 4 级下采样与 4 级 3×3 圆形 Tent 上采样混合回顶层。</p>
-        <div class="file-list"><span class="file-tag">Source/Runtime/Renderer/Features/PostProcess/Shaders/Bloom.usf</span></div>
-      </div>
-
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>ToneMappingPass</h3><span class="pass-badge">Graphics · Slang 一等着色器</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li><code>FinalHDR</code>、<code>Bloom_Up0</code>、曝光参数</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>最终呈色目标（<code>B8G8R8A8_SRGB</code> / Swapchain）</li></ul></div>
-        </div>
-        <p>优先使用一等 Slang 着色器 <code>ToneMappingACES.slang</code>（回退 <code>ToneMappingACES.usf</code>），执行 Narkowicz ACES Filmic 色调映射与 <code>isnan/isinf</code> 哨兵标记（品红 + <code>alpha = 0</code> 供回归门禁自动拦截）。</p>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/PostProcess/Cpp/Private/ToneMappingPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/PostProcess/Shaders/ToneMappingACES.slang</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/PostProcess/Shaders/ToneMappingACES.usf</span>
-        </div>
-      </div>
-
-      <div class="pass-card graphics">
-        <div class="pass-header"><h3>PinInspectPass</h3><span class="pass-badge">Graphics · 调试输出预览</span></div>
-        <div class="pass-io">
-          <div class="pass-io-box"><strong>Reads</strong><ul><li>任意 <code>Blackboard.PublishPin()</code> 中间纹理</li></ul></div>
-          <div class="pass-io-box"><strong>Writes</strong><ul><li>可视化后的 <code>OutputTarget</code>（支持 Albedo / 法线 / 深度 / Hi-Z / MV / 阴影图集等模式）</li></ul></div>
-        </div>
-        <div class="file-list">
-          <span class="file-tag">Source/Runtime/Renderer/Features/Debug/PinInspect/Cpp/Private/PinInspectPass.cpp</span>
-          <span class="file-tag">Source/Runtime/Renderer/Features/Debug/PinInspect/Shaders/PinInspect.usf</span>
-        </div>
+        <div class="pass-header"><h3>PostProcess_ThinLensDoF → PostProcess_SPDBloom → ToneMappingPass (Slang)</h3><span class="pass-badge compute">Tier 16 Graphics · DoF + SPD + ToneMappingACES.slang</span></div>
+        <ul>
+          <li><b>物理薄透镜景深（<code>AccumulationDoF.usf</code>）</b>：按焦距、光圈 $f$-Stop 与对焦平面距离计算有符号弥散圆半径（CoC），采用黄金角旋转圆盘前后景分层聚散核消除前景锐利物体向背景焦外渗色。</li>
+          <li><b>AMD SPD 单遍泛光（<code>SinglePassBloomSPD.usf</code>）与 5 级金字塔泛光（<code>Bloom.usf</code>）</b>：利用共享内存与全局原子计数器在**单次 Compute Dispatch** 内完成多级 Jimenez + Karis 防闪烁下采样链，省去逐 Mip 屏障开销。</li>
+          <li><b>一等 Slang 色调映射（<code>ToneMappingACES.slang</code>）</b>：消费 GPU 曝光状态与泛光贴图执行 Narkowicz ACES Filmic 曲线映射，内置 `isnan/isinf` 品红 `alpha = 0` 哨兵供自动化回归测试零漏检拦截异常像素；另配 `PinInspect.usf / PinInspectUint.usf` 支持一键检视任意浮点或整数（如 `VisibilityBuffer`）黑板引脚。</li>
+        </ul>
       </div>
     </section>
 
     <section class="card prose" id="runtime">
-      <h2>3. 通用运行时子系统与 <code>RuntimeUIOverlayPass</code></h2>
-      <p>M32~M35 将具体游戏玩法与专用服务端剥离至可选子模块 <code>Content/Games/</code>，主仓保持纯净通用引擎：</p>
+      <h2>3. 纯净通用运行时（<code>Engine / UI / Audio / Networking</code>）</h2>
       <ul>
-        <li><b><code>RuntimeUIOverlayPass</code></b>（<code>Source/Runtime/UI/</code>）：独立的 ImGui/运行态 UI 叠加 Pass，加载全 CJK 字体范围（<code>GetGlyphRangesChineseFull()</code>）避免动态场景/曲目名称乱码，承载 <code>FEngineSplashScreen</code> 开机动画、统一四列表 <b><code>FEngineEscMenu</code></b>（渲染配置 / 游戏配置含游戏扩展钩子 / 当前资源实时 <code>VK_EXT_memory_budget</code> 显存与 RDG 统计 / 退出游戏）、场景驱动快捷键、<code>DefaultRuntimeGameMode</code> 与游戏 HUD。</li>
-        <li><b><code>Source/Runtime/Engine/</code></b>：<code>IGameMode</code> 宿主接口、<code>FInputActionMap</code>、<code>FTacticalOrbitCamera</code>、<code>FGeometricPhysicsScene</code>、<code>UWorld</code> 与 <code>.uscene</code> 序列化。</li>
-        <li><b><code>Source/Runtime/Audio/</code> &amp; <code>Source/Runtime/Networking/</code></b>：<code>miniaudio</code> 3D 音频系统与通用 <b>ENet</b> 传输/帧头校验协议。</li>
+        <li><b><code>RuntimeUIOverlayPass</code> &amp; <code>FEngineEscMenu</code></b>：全 CJK 字库运行态叠加层，内置开机 Splash、渲染/游戏配置热切换、基于 `VK_EXT_memory_budget` 的实时显存分类面板与 `IGameMode` 宿主扩展。</li>
+        <li><b>跨模块能力</b>：`FTacticalOrbitCamera`、`FGeometricPhysicsScene`、`miniaudio` 3D 空间音频以及 `ENet` 可靠 UDP 帧校验网络层（具体游戏玩法完全解耦至可选 `Content/Games`）。</li>
       </ul>
     </section>
 
     <section class="card prose" id="editor">
       <h2>4. Suzu UI 黑曜石编辑器与正交有向边特效图</h2>
       <ul>
-        <li><b>模块化面板拆分（M28）</b>：将原单文件拆分为 <code>OutlinerPanel.cpp</code>、<code>DetailsPanel.cpp</code>、<code>ProfilerPanel.cpp</code>、<code>SceneImportModal.cpp</code>、<code>SequencerPanel.cpp</code>、<code>AnimStateMachinePanel.cpp</code> 与 <code>RenderGraphEditorPanel.cpp</code>。</li>
-        <li><b>Suzu UI 黑曜石视觉体系与分辨率预设</b>：统一的 <code>EditorUiStyle.{h,cpp}</code> 与 <code>EditorUiWidgets.{h,cpp}</code>，支持高分屏 DPI 缩放与中英实时切换；顶部工具栏新增<b>五档渲染分辨率预设（适应视口 / 720P / 1080P / 2K / 4K）</b>，属性检视器同步暴露 <code>ReSTIR GI</code> 追踪分辨率模式与当前追踪尺寸 readout。</li>
-        <li><b>特效图编辑器升级</b>：横平竖直正交布线与按并行拓扑自动分列；右键切换实现/置空并触发 <code>ApplyStageImplWithCoupling()</code> 自动联动（切至 <code>DLRR</code> 时 <code>GIDenoiser</code> 节点显示「已由 DLRR 统一重建接管 / RawGI 直通合成」并绘制虚线直通边），<b><code>Ctrl + 右键</code> 统一弹出输出预览菜单</b>，<code>Ctrl + 悬停</code> 查看资源与 RAM/VRAM；右侧属性检视器<b>仅显示当前激活算法参数</b>。</li>
-        <li><b>独立进程 PIE</b>：序列化临时场景至 <code>cache/PIE/PIE_Session.uscene</code>（复用同一份 <code>.uasset</code> 缓存）并拉起独立 <code>UnicornGame.exe --pie</code>。</li>
+        <li>模块化 `Outliner / Details / Profiler / Sequencer / AnimStateMachine / RenderGraphEditor` 六大面板，顶部支持五档渲染分辨率预设（适应视口 / 720P / 1080P / 2K / 4K）。</li>
+        <li>正交布线 `RenderGraphEditorPanel` 支持右键热切换各阶段实现（自动触发 `ApplyStageImplWithCoupling`）、`Ctrl + 右键` 实时预览任意中间引脚输出、`Ctrl + 悬停` 查看每阶段持久/瞬态 RAM &amp; VRAM 占用，以及复用 `.uasset v13` 缓存秒开独立进程 `--pie`。</li>
       </ul>
     </section>
 
     <section class="card" id="files">
       <h2>5. 对应源码文件</h2>
       <div class="file-list">
-        <span class="file-tag">Source/Runtime/Engine/Pipeline/Cpp/Private/RenderPipeline.cpp</span>
-        <span class="file-tag">Source/Runtime/UI/Private/UIOverlayPass.cpp</span>
-        <span class="file-tag">Source/Runtime/UI/Private/EngineSplashScreen.cpp</span>
-        <span class="file-tag">Source/Runtime/UI/Private/EngineEscMenu.cpp</span>
-        <span class="file-tag">Source/Runtime/UI/Private/DefaultRuntimeGameMode.cpp</span>
-        <span class="file-tag">Source/Runtime/Engine/Input/Cpp/Private/TacticalOrbitCamera.cpp</span>
-        <span class="file-tag">Source/Runtime/Engine/Physics/Cpp/Private/GeometricPhysicsScene.cpp</span>
-        <span class="file-tag">Source/Runtime/Audio/Private/AudioSystem.cpp</span>
-        <span class="file-tag">Source/Runtime/Networking/Private/ENetTransport.cpp</span>
-        <span class="file-tag">Source/Editor/UnicornEditor/UI/Cpp/Private/EditorUiStyle.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/TSR/Cpp/Private/TSRPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/TSR/Shaders/TemporalSuperResolution.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Upscaling/DLSS/Cpp/Private/DLSSPass.cpp</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/Denoiser/DLRR/Shaders/DLRRGuidePack.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/PostProcess/Shaders/AutoExposureHistogram.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/PostProcess/Shaders/AccumulationDoF.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/PostProcess/Shaders/SinglePassBloomSPD.usf</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/PostProcess/Shaders/ToneMappingACES.slang</span>
+        <span class="file-tag">Source/Runtime/Renderer/Features/PostProcess/Cpp/Private/ToneMappingPass.cpp</span>
         <span class="file-tag">Source/Editor/UnicornEditor/RenderGraphEditor/Cpp/Private/RenderGraphEditorPanel.cpp</span>
-        <span class="file-tag">Source/Editor/UnicornEditor/Panels/Cpp/Private/DetailsPanel.cpp</span>
       </div>
     </section>
 
-    <div class="page-nav"><a href="15-SkeletalSkinning-Vegetation.html">← 15 骨骼蒙皮 · Morph · 植被</a><a href="18-PathTracing.html">18 纯光追管线 →</a></div>
+    <div class="page-nav"><a href="15-SkeletalSkinning-Vegetation.html">← 15 蒙皮 · 切线 · 物理风场</a><a href="18-PathTracing.html">18 独立纯光追管线 →</a></div>
   </main>
 </div>
 <script src="assets/common.js"></script>
