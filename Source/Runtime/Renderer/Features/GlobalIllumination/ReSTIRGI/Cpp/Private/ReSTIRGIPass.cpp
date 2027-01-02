@@ -160,6 +160,7 @@ bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
     ResolvePSO       = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIDenoise.usf",  "ResolveCS", "ReSTIRGI_ResolvePSO");
     SHARCAgeEvictPSO = LoadCS("/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCAgeAndEvictCS",      "ReSTIRGI_SHARCAgePSO");
     SHARCInjectPSO   = LoadCS("/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCInjectReservoirsCS", "ReSTIRGI_SHARCInjectPSO");
+    SHARCResolvePSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCResolveAccumCS",     "ReSTIRGI_SHARCResolvePSO");
     {
         constexpr uint32 kSHARCCapacity = 65536u;
         TArray<FSHARCCellGPU> ZeroCells(kSHARCCapacity, FSHARCCellGPU{});
@@ -168,6 +169,12 @@ bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
               "ReSTIRGI_SHARC_3CascadeHashGrid" },
             ZeroCells.data());
+        TArray<FSHARCAccumCellGPU> ZeroAccum(kSHARCCapacity, FSHARCAccumCellGPU{});
+        SHARCAccumBuffer = RHI.CreateBuffer(
+            { kSHARCCapacity * sizeof(FSHARCAccumCellGPU), sizeof(FSHARCAccumCellGPU),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
+              "ReSTIRGI_SHARC_FixedPointAccum" },
+            ZeroAccum.data());
         for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
         {
             PrevCameraBuffers[s] = RHI.CreateBuffer({
@@ -221,7 +228,9 @@ void FReSTIRGIPass::ResetHistoryResources()
 void FReSTIRGIPass::Shutdown()
 {
     SHARCAgeEvictPSO.reset();
+    SHARCResolvePSO.reset();
     SHARCInjectPSO.reset();
+    SHARCAccumBuffer.reset();
     SHARCTableBuffer.reset();
     for (auto& B : PrevCameraBuffers) B.reset();
     for (auto& B : SHARCUniformBuffers) B.reset();
@@ -422,13 +431,16 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         ? CurrResH
         : Builder.RegisterExternalBuffer("ReSTIRGI_PrevRes", PrevResBuf, ERHIAccess::SRVCompute);
 
-    const bool bSHARCReady = SHARCAgeEvictPSO && SHARCInjectPSO && SHARCTableBuffer && SHARCUniformBuffers[Slot];
+    const bool bSHARCReady = SHARCAgeEvictPSO && SHARCInjectPSO && SHARCResolvePSO && SHARCTableBuffer && SHARCAccumBuffer && SHARCUniformBuffers[Slot];
     FRDGBufferHandle SHARCTableH;
+    FRDGBufferHandle SHARCAccumH;
     FRHIBufferRef SHARCUBuf = bSHARCReady ? SHARCUniformBuffers[Slot] : nullptr;
     if (bSHARCReady)
     {
         SHARCTableH = Builder.RegisterExternalBuffer("ReSTIRGI_SHARCTable", SHARCTableBuffer, ERHIAccess::UAVCompute);
+        SHARCAccumH = Builder.RegisterExternalBuffer("ReSTIRGI_SHARCAccum", SHARCAccumBuffer, ERHIAccess::UAVCompute);
         Builder.QueueBufferExtraction(SHARCTableH, ERHIAccess::SRVCompute);
+        Builder.QueueBufferExtraction(SHARCAccumH, ERHIAccess::UAVCompute);
 
         FSHARCUniformGPU SHARCU{};
         SHARCU.CameraCenter        = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
@@ -644,7 +656,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
             "ReSTIRGI_SHARCInject",
             {}, {},
             { { FinalResH, ERHIAccess::SRVCompute } },
-            { { SHARCTableH, ERHIAccess::UAVCompute } },
+            { { SHARCTableH, ERHIAccess::UAVCompute }, { SHARCAccumH, ERHIAccess::UAVCompute } },
             [this, SHARCUBuf, FinalResBuf, TotalHalfPx](FRDGPassExecuteContext& Ctx)
             {
                 auto& Cmd = Ctx.RHICmdList;
@@ -653,23 +665,30 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
                     uint32 SHARCUniformBufIdx;
                     uint32 SHARCTableUavBufIdx;
                     uint32 SrcReservoirBufIdx;
-                    uint32 OutHotReservoirUavIdx;
+                    uint32 SHARCAccumUavBufIdx;
                     uint32 OutColdSampleUavIdx;
                     uint32 ReservoirCount;
                     uint32 SampleStride;
                     uint32 Pad0;
                 } SPC{};
-                SPC.SHARCUniformBufIdx    = SHARCUBuf->GetBindlessIndex();
-                SPC.SHARCTableUavBufIdx   = SHARCTableBuffer->GetBindlessIndex();
-                SPC.SrcReservoirBufIdx    = FinalResBuf->GetBindlessIndex();
-                SPC.OutHotReservoirUavIdx = UINT32_MAX;
-                SPC.OutColdSampleUavIdx   = UINT32_MAX;
-                SPC.ReservoirCount        = TotalHalfPx;
-                SPC.SampleStride          = 4u;
+                SPC.SHARCUniformBufIdx  = SHARCUBuf->GetBindlessIndex();
+                SPC.SHARCTableUavBufIdx = SHARCTableBuffer->GetBindlessIndex();
+                SPC.SrcReservoirBufIdx  = FinalResBuf->GetBindlessIndex();
+                SPC.SHARCAccumUavBufIdx = SHARCAccumBuffer->GetBindlessIndex();
+                SPC.OutColdSampleUavIdx = UINT32_MAX;
+                SPC.ReservoirCount      = TotalHalfPx;
+                SPC.SampleStride        = 4u;
 
+                // Stage 1: Race-free 4x InterlockedAdd fixed-point radiance + sample count accumulation
                 Cmd.SetComputePipeline(SHARCInjectPSO);
                 Cmd.SetPushConstants(&SPC, sizeof(SPC));
                 Cmd.Dispatch((TotalHalfPx + 63u) / 64u, 1u, 1u);
+
+                // Stage 2: Deterministic RGB9E5 packing & temporal hysteresis resolve over 65,536 world slots
+                Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+                Cmd.SetComputePipeline(SHARCResolvePSO);
+                Cmd.SetPushConstants(&SPC, sizeof(SPC));
+                Cmd.Dispatch(65536u / 64u, 1u, 1u);
             });
     }
 

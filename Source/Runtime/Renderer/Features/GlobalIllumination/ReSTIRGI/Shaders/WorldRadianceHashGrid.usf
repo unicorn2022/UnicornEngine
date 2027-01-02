@@ -1,8 +1,8 @@
 // ============================================================================
 // Next-Gen ReSTIR GI: 3-Cascade SHARC World-Space Spatial Hash Radiance Cache
 //   1. SHARCAgeAndEvictCS     : Ages cached world cells & evicts stale hashes
-//   2. SHARCInjectReservoirsCS: Compresses validated reservoirs into 32B Hot +
-//      16B Cold split layout AND injects radiance into 3-cascade SHARC world grid!
+//   2. SHARCInjectReservoirsCS: Race-free fixed-point atomic accumulation (4x InterlockedAdd)
+//   3. SHARCResolveAccumCS    : Deterministic RGB9E5 packing + temporal EMA hysteresis blend
 // ============================================================================
 #include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
 
@@ -11,7 +11,7 @@ struct FSHARCPushConstants
     uint SHARCUniformBufIdx;
     uint SHARCTableUavBufIdx;
     uint SrcReservoirBufIdx;
-    uint OutHotReservoirUavIdx;
+    uint SHARCAccumUavBufIdx;
     uint OutColdSampleUavIdx;
     uint ReservoirCount;
     uint SampleStride;
@@ -20,6 +20,8 @@ struct FSHARCPushConstants
 
 [[vk::push_constant]]
 ConstantBuffer<FSHARCPushConstants> PC;
+
+static const float kSHARCFixedPointScale = 1024.0;
 
 [numthreads(64, 1, 1)]
 void SHARCAgeAndEvictCS(uint3 DTid : SV_DispatchThreadID)
@@ -56,71 +58,121 @@ void SHARCAgeAndEvictCS(uint3 DTid : SV_DispatchThreadID)
 void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
 {
     uint ResIdx = DTid.x;
-    if (ResIdx >= PC.ReservoirCount)
+    if (ResIdx >= PC.ReservoirCount || PC.SHARCAccumUavBufIdx == 0xFFFFFFFFu)
     {
         return;
     }
 
-    ByteAddressBuffer UBuf    = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)];
-    ByteAddressBuffer SrcBuf  = BindlessBuffers[NonUniformResourceIndex(PC.SrcReservoirBufIdx)];
-    RWByteAddressBuffer Table = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCTableUavBufIdx)];
+    ByteAddressBuffer UBuf      = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)];
+    ByteAddressBuffer SrcBuf    = BindlessBuffers[NonUniformResourceIndex(PC.SrcReservoirBufIdx)];
+    RWByteAddressBuffer Table   = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCTableUavBufIdx)];
+    RWByteAddressBuffer AccumRW = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCAccumUavBufIdx)];
 
-    // Native 32B FReSTIRGIHotReservoirGPU direct read (legacy 64B & ColdSampleBuffer completely eliminated!)
     FReSTIRHotUnpacked HotU = ReSTIR_LoadHot32B(SrcBuf, ResIdx, float3(0.0, 0.0, 0.0));
-    float3 SamplePos      = HotU.SamplePos;
-    float3 SampleNormal   = HotU.SampleNormal;
-    uint   M              = HotU.M;
-    float3 SampleRadiance = HotU.SampleRadiance;
-    uint   Valid          = HotU.Valid;
-
-    if (Valid == 0u || M == 0u || (ResIdx % max(PC.SampleStride, 1u)) != 0u)
+    if (HotU.Valid == 0u || HotU.M == 0u || (ResIdx % max(PC.SampleStride, 1u)) != 0u)
     {
         return;
     }
 
     FSHARCUniformGPU SHARC = UBuf.Load<FSHARCUniformGPU>(0u);
-    if (SHARC.TableCapacity == 0u || dot(SampleRadiance, SampleRadiance) <= 1e-8)
+    float3 ClampedRad = clamp(HotU.SampleRadiance, float3(0.0, 0.0, 0.0), float3(512.0, 512.0, 512.0));
+    if (SHARC.TableCapacity == 0u || dot(ClampedRad, ClampedRad) <= 1e-8)
     {
         return;
     }
 
     uint KeyLow, KeyHigh;
-    ComputeSHARCKey64(SamplePos, SampleNormal, SHARC.CameraCenter, SHARC.BaseVoxelSizeCm, KeyLow, KeyHigh);
+    ComputeSHARCKey64(HotU.SamplePos, HotU.SampleNormal, SHARC.CameraCenter, SHARC.BaseVoxelSizeCm, KeyLow, KeyHigh);
     uint Mask = SHARC.TableCapacity - 1u;
     uint BaseSlot = (KeyLow ^ (KeyHigh * 0x9E3779B9u)) & Mask;
+
+    uint3 QuantRad = uint3(round(ClampedRad * kSHARCFixedPointScale));
 
     [unroll]
     for (uint probe = 0u; probe < 4u; ++probe)
     {
         uint Slot = (BaseSlot + probe) & Mask;
-        uint ByteOff = Slot * sizeof(FSHARCCellGPU);
+        uint CellByteOff  = Slot * sizeof(FSHARCCellGPU);
+        uint AccumByteOff = Slot * sizeof(FSHARCAccumCellGPU);
 
         uint PrevHigh = 0u;
-        Table.InterlockedCompareExchange(ByteOff + sizeof(FUIntElemGPU), 0u, KeyHigh, PrevHigh);
+        Table.InterlockedCompareExchange(CellByteOff + sizeof(FUIntElemGPU), 0u, KeyHigh, PrevHigh);
+        bool bSlotMatched = false;
         if (PrevHigh == 0u)
         {
-            FSHARCCellGPU NewCell;
-            NewCell.HashKeyLow = KeyLow;
-            NewCell.HashKeyHigh = KeyHigh;
-            NewCell.PackedRadianceRGB9E5 = ReSTIRNext_PackRGB9E5(SampleRadiance);
-            NewCell.SampleCountAndAge = 1u;
-            Table.Store<FSHARCCellGPU>(ByteOff, NewCell);
-            break;
+            // Newly claimed slot: publish 64-bit spatial-directional key (SampleCount finalized in SHARCResolveAccumCS)
+            uint DummyLow = 0u;
+            Table.InterlockedExchange(CellByteOff, KeyLow, DummyLow);
+            bSlotMatched = true;
         }
         else if (PrevHigh == KeyHigh)
         {
-            FSHARCCellGPU Existing = Table.Load<FSHARCCellGPU>(ByteOff);
-            if (Existing.HashKeyLow == KeyLow)
-            {
-                uint OldCount = Existing.SampleCountAndAge & 0xFFFFu;
-                float3 OldRad = ReSTIRNext_UnpackRGB9E5(Existing.PackedRadianceRGB9E5);
-                float Alpha   = max(1.0 / float(OldCount + 1u), 1.0 - saturate(SHARC.TemporalHysteresis));
-                float3 Blended = lerp(OldRad, SampleRadiance, Alpha);
-                Existing.PackedRadianceRGB9E5 = ReSTIRNext_PackRGB9E5(Blended);
-                Existing.SampleCountAndAge    = min(OldCount + 1u, 64u);
-                Table.Store<FSHARCCellGPU>(ByteOff, Existing);
-                break;
-            }
+            FSHARCCellGPU Existing = Table.Load<FSHARCCellGPU>(CellByteOff);
+            bSlotMatched = (Existing.HashKeyLow == KeyLow || Existing.HashKeyLow == 0u);
+        }
+
+        if (bSlotMatched)
+        {
+            uint OldVal = 0u;
+            AccumRW.InterlockedAdd(AccumByteOff,                           QuantRad.x, OldVal);
+            AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUIntElemGPU),    QuantRad.y, OldVal);
+            AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUInt64ElemGPU),  QuantRad.z, OldVal);
+            AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUIntElemGPU) * 3u, 1u,       OldVal);
+            break;
         }
     }
+}
+
+[numthreads(64, 1, 1)]
+void SHARCResolveAccumCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (PC.SHARCAccumUavBufIdx == 0xFFFFFFFFu)
+    {
+        return;
+    }
+    ByteAddressBuffer UBuf      = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)];
+    FSHARCUniformGPU SHARC      = UBuf.Load<FSHARCUniformGPU>(0u);
+    uint Slot = DTid.x;
+    if (Slot >= SHARC.TableCapacity)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer AccumRW = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCAccumUavBufIdx)];
+    uint AccumByteOff = Slot * sizeof(FSHARCAccumCellGPU);
+    FSHARCAccumCellGPU Accum = AccumRW.Load<FSHARCAccumCellGPU>(AccumByteOff);
+    if (Accum.SampleCount == 0u)
+    {
+        return;
+    }
+
+    // Clear per-frame fixed-point accumulator slot immediately for next frame
+    FSHARCAccumCellGPU ZeroAccum = (FSHARCAccumCellGPU)0;
+    AccumRW.Store<FSHARCAccumCellGPU>(AccumByteOff, ZeroAccum);
+
+    RWByteAddressBuffer Table = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCTableUavBufIdx)];
+    uint CellByteOff = Slot * sizeof(FSHARCCellGPU);
+    FSHARCCellGPU Cell = Table.Load<FSHARCCellGPU>(CellByteOff);
+    if (Cell.HashKeyHigh == 0u)
+    {
+        return;
+    }
+
+    float InvScale = 1.0 / (kSHARCFixedPointScale * float(Accum.SampleCount));
+    float3 FrameMeanRad = float3(Accum.RadFixedR, Accum.RadFixedG, Accum.RadFixedB) * InvScale;
+
+    uint OldCount = Cell.SampleCountAndAge & 0xFFFFu;
+    float3 Blended = FrameMeanRad;
+    if (OldCount > 0u && Cell.PackedRadianceRGB9E5 != 0u)
+    {
+        float3 OldRad = ReSTIRNext_UnpackRGB9E5(Cell.PackedRadianceRGB9E5);
+        float EffectiveWeight = float(Accum.SampleCount) / float(OldCount + Accum.SampleCount);
+        float MinAlpha = 1.0 - saturate(SHARC.TemporalHysteresis);
+        float Alpha = clamp(max(EffectiveWeight, MinAlpha), 0.02, 1.0);
+        Blended = lerp(OldRad, FrameMeanRad, Alpha);
+    }
+
+    Cell.PackedRadianceRGB9E5 = ReSTIRNext_PackRGB9E5(Blended);
+    Cell.SampleCountAndAge    = min(OldCount + Accum.SampleCount, 64u); // Age reset to 0 on fresh hit!
+    Table.Store<FSHARCCellGPU>(CellByteOff, Cell);
 }

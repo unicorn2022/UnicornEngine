@@ -60,7 +60,9 @@ private:
     FRenderPassDesc Desc;
     FRHIComputePipelineStateRef SHARCAgeEvictPSO;
     FRHIComputePipelineStateRef SHARCInjectPSO;
+    FRHIComputePipelineStateRef SHARCResolvePSO;
     FRHIBufferRef SHARCTableBuffer;
+    FRHIBufferRef SHARCAccumBuffer;
     FRHIBufferRef SHARCUniformBuffers[GMaxFramesInFlight];
     FRHIBufferRef PrevCameraBuffers[GMaxFramesInFlight];
     FMatrix PrevFrameInvViewProj = FMatrix::Identity();

@@ -134,6 +134,15 @@ struct FPersistentHierarchyQueueStateGPU
     UNICORN_UINT ReadyTail;    // 12..15 (committed written tail visible to poppers)
 };
 
+// 16-byte Race-Free Fixed-Point Atomic Radiance Accumulator Cell for 3-Cascade SHARC
+struct FSHARCAccumCellGPU
+{
+    UNICORN_UINT RadFixedR;   //  0..3  (quantized fixed-point radiance * 1024)
+    UNICORN_UINT RadFixedG;   //  4..7
+    UNICORN_UINT RadFixedB;   //  8..11
+    UNICORN_UINT SampleCount; // 12..15 (atomic concurrent hit counter)
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -149,6 +158,7 @@ static_assert(sizeof(FTSRUniformGPU) == 160, "FTSRUniformGPU must be 160 bytes")
 static_assert(sizeof(FAutoExposureStateGPU) == 32, "FAutoExposureStateGPU must be 32 bytes");
 static_assert(sizeof(FReSTIRPrevCameraGPU) == 80, "FReSTIRPrevCameraGPU must be 80 bytes");
 static_assert(sizeof(FPersistentHierarchyQueueStateGPU) == 16, "FPersistentHierarchyQueueStateGPU must be 16 bytes");
+static_assert(sizeof(FSHARCAccumCellGPU) == 16, "FSHARCAccumCellGPU must be 16 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 

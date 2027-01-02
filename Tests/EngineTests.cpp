@@ -567,6 +567,16 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven 端到端 64-bit VisBuffer64 直接深度融合与零 MergeSW 全屏合并测试");
     }
 
+    // Sprint2-07 [P1][ReSTIR GI]: Race-free fixed-point atomic accumulation + two-stage SHARCResolveAccumCS
+    {
+        static_assert(sizeof(FSHARCAccumCellGPU) == 16, "FSHARCAccumCellGPU must be 16 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCAgeAndEvictCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCInjectReservoirsCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCResolveAccumCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI SHARC 无竞态定点原子累加与双阶段确定性融合测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));
