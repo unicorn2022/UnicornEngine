@@ -6,7 +6,8 @@
 
 namespace
 {
-    constexpr uint32 GReservoirStrideBytes = 64u;
+    constexpr uint32 GReservoirStrideBytes = sizeof(FReSTIRGIHotReservoirGPU);
+    static_assert(GReservoirStrideBytes == 32u, "Native ReSTIR GI reservoir stride must be 32 bytes");
 
     struct FReSTIRInitialPC
     {
@@ -36,7 +37,7 @@ namespace
         uint32 OutResBufIdx;
         uint32 bHasHistory;
         uint32 DepthIdx;
-        uint32 Pad1;
+        uint32 PrevCamBufIdx;
         uint32 Pad2;
     };
 
@@ -80,7 +81,7 @@ FReSTIRGIPass::FReSTIRGIPass()
         { "ReSTIRGIIrradiance", LOCTEXT("Pin_ReSTIRGI", "ReSTIR GI 间接辐照度"), LOCTEXT("Pin_ReSTIRGI_D", "RGB=间接辐照度, A=置信度"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT, 0.5f }
     };
     Desc.PrivateResources = {
-        { "ReservoirHistory[2]",   LOCTEXT("Res_ReSTIR_Res", "乒乓历史蓄水池"),   EPassResourceKind::Buffer,    "追踪分辨率 64B/px ×2",  0, 16 * 1024 * 1024, true },
+        { "ReservoirHistory[2]",   LOCTEXT("Res_ReSTIR_Res", "乒乓32B热压缩蓄水池"), EPassResourceKind::Buffer, "追踪分辨率 32B/px ×2 (省50%带宽)", 0, 8 * 1024 * 1024, true },
         { "DepthNormalHistory[2]", LOCTEXT("Res_ReSTIR_DN",  "乒乓历史深度法线"), EPassResourceKind::Texture2D, "追踪分辨率 RGBA32F ×2", 0, 16 * 1024 * 1024, true }
     };
 }
@@ -167,6 +168,10 @@ bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
             ZeroCells.data());
         for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
         {
+            PrevCameraBuffers[s] = RHI.CreateBuffer({
+                sizeof(FReSTIRPrevCameraGPU), 16, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+                FString("ReSTIRGI_PrevCamera_") + std::to_string(s)
+            });
             SHARCUniformBuffers[s] = RHI.CreateBuffer({
                 sizeof(FSHARCUniformGPU), 16, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
                 FString("ReSTIRGI_SHARCUniform_") + std::to_string(s)
@@ -216,8 +221,7 @@ void FReSTIRGIPass::Shutdown()
     SHARCAgeEvictPSO.reset();
     SHARCInjectPSO.reset();
     SHARCTableBuffer.reset();
-    HotReservoirBuffer.reset();
-    ColdSampleBuffer.reset();
+    for (auto& B : PrevCameraBuffers) B.reset();
     for (auto& B : SHARCUniformBuffers) B.reset();
     ResetHistoryResources();
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
@@ -279,8 +283,7 @@ bool FReSTIRGIPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, uint3
         bHistoryInitialized[i] = false;
     }
 
-    HotReservoirBuffer = RHI.CreateBuffer({ static_cast<uint64>(HalfW) * HalfH * sizeof(FReSTIRGIHotReservoirGPU), sizeof(FReSTIRGIHotReservoirGPU), EBufferUsageFlags::StorageBuffer, "ReSTIRGI_HotReservoirs32B" });
-    ColdSampleBuffer   = RHI.CreateBuffer({ static_cast<uint64>(HalfW) * HalfH * sizeof(FReSTIRGIColdSampleGPU),   sizeof(FReSTIRGIColdSampleGPU),   EBufferUsageFlags::StorageBuffer, "ReSTIRGI_ColdSamples16B" });
+    // Native 32B FReSTIRGIHotReservoirGPU used directly for Init/Temp/ReservoirHistory[2] (0 redundant ColdSampleBuffer)
     CachedHalfSize = { static_cast<int32>(HalfW), static_cast<int32>(HalfH) };
     HistoryReadIdx = 0;
     bHasHistory = false;
@@ -467,7 +470,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     Builder.AddPass("ReSTIRGI_TemporalReuse", TempReads, {},
         { { InitResH, ERHIAccess::SRVCompute }, { PrevResH, ERHIAccess::SRVCompute } },
         { { CurrResH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, GBuffer, InitResBuf, PrevResBuf, CurrResBuf, CurrDNH, PrevDNH, bCanUseHist, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, View, ViewData, GBuffer, InitResBuf, PrevResBuf, CurrResBuf, CurrDNH, PrevDNH, bCanUseHist, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(TemporalPSO);
@@ -483,6 +486,21 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.OutResBufIdx      = CurrResBuf->GetBindlessIndex();
         PC.bHasHistory       = bCanUseHist ? 1u : 0u;
         PC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+        FRHIBufferRef PrevCamBuf = PrevCameraBuffers[FrameSlot];
+        if (PrevCamBuf)
+        {
+            FReSTIRPrevCameraGPU PrevCam{};
+            PrevCam.PrevInvViewProj.StoreFrom(bCanUseHist ? PrevFrameInvViewProj : View.InvViewProjMatrixUnjittered);
+            PrevCam.PrevNearZ = bCanUseHist ? PrevFrameNearZ : View.NearZ;
+            PrevCam.PrevFullW = bCanUseHist ? PrevFrameFullW : ViewData.FullW;
+            PrevCam.PrevFullH = bCanUseHist ? PrevFrameFullH : ViewData.FullH;
+            Cmd.UpdateBuffer(PrevCamBuf, &PrevCam, sizeof(PrevCam));
+            PC.PrevCamBufIdx = PrevCamBuf->GetBindlessIndex();
+        }
+        else
+        {
+            PC.PrevCamBufIdx = UINT32_MAX;
+        }
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
@@ -564,11 +582,9 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     });
 
-    if (SHARCAgeEvictPSO && SHARCInjectPSO && SHARCTableBuffer && SHARCUniformBuffers[Slot] && HotReservoirBuffer && ColdSampleBuffer)
+    if (SHARCAgeEvictPSO && SHARCInjectPSO && SHARCTableBuffer && SHARCUniformBuffers[Slot])
     {
         FRDGBufferHandle SHARCTableH = Builder.RegisterExternalBuffer("ReSTIRGI_SHARCTable", SHARCTableBuffer, ERHIAccess::UAVCompute);
-        FRDGBufferHandle HotResH     = Builder.RegisterExternalBuffer("ReSTIRGI_HotRes32B", HotReservoirBuffer, ERHIAccess::UAVCompute);
-        FRDGBufferHandle ColdSampleH = Builder.RegisterExternalBuffer("ReSTIRGI_ColdSample16B", ColdSampleBuffer, ERHIAccess::UAVCompute);
         Builder.QueueBufferExtraction(SHARCTableH, ERHIAccess::SRVCompute);
 
         FSHARCUniformGPU SHARCU{};
@@ -586,7 +602,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
             "ReSTIRGI_SHARCWorldCacheAndHotColdPack",
             {}, {},
             { { TempResH, ERHIAccess::SRVCompute } },
-            { { SHARCTableH, ERHIAccess::UAVCompute }, { HotResH, ERHIAccess::UAVCompute }, { ColdSampleH, ERHIAccess::UAVCompute } },
+            { { SHARCTableH, ERHIAccess::UAVCompute } },
             [this, SHARCUBuf, SHARCU, TempResBuf, TotalHalfPx](FRDGPassExecuteContext& Ctx)
             {
                 auto& Cmd = Ctx.RHICmdList;
@@ -605,8 +621,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
                 SPC.SHARCUniformBufIdx    = SHARCUBuf->GetBindlessIndex();
                 SPC.SHARCTableUavBufIdx   = SHARCTableBuffer->GetBindlessIndex();
                 SPC.SrcReservoirBufIdx    = TempResBuf->GetBindlessIndex();
-                SPC.OutHotReservoirUavIdx = HotReservoirBuffer->GetBindlessIndex();
-                SPC.OutColdSampleUavIdx   = ColdSampleBuffer->GetBindlessIndex();
+                SPC.OutHotReservoirUavIdx = UINT32_MAX;
+                SPC.OutColdSampleUavIdx   = UINT32_MAX;
                 SPC.ReservoirCount        = TotalHalfPx;
                 SPC.SampleStride          = 4u;
 
@@ -621,6 +637,10 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
             });
     }
 
+    PrevFrameInvViewProj = View.InvViewProjMatrixUnjittered;
+    PrevFrameNearZ       = View.NearZ;
+    PrevFrameFullW       = FullW;
+    PrevFrameFullH       = FullH;
     HistoryReadIdx = CurrIdx;
     bHasHistory = true;
     return OutputTex;

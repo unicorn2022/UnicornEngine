@@ -115,6 +115,16 @@ struct FAutoExposureStateGPU
     UNICORN_UINT TotalWeightedPixels;        // 28..31
 };
 
+// 80-byte ReSTIR GI previous-frame inverse camera matrix contract for 0-Cold-Buffer x1 reconstruction
+struct FReSTIRPrevCameraGPU
+{
+    FShaderMat4 PrevInvViewProj; //  0..63
+    float       PrevNearZ;       // 64..67
+    UNICORN_UINT PrevFullW;      // 68..71
+    UNICORN_UINT PrevFullH;      // 72..75
+    UNICORN_UINT Pad0;           // 76..79
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -128,6 +138,7 @@ static_assert(sizeof(FSHARCUniformGPU) == 64, "FSHARCUniformGPU must be 64 bytes
 static_assert(sizeof(FSkyAtmosphereLUTUniformGPU) == 64, "FSkyAtmosphereLUTUniformGPU must be 64 bytes");
 static_assert(sizeof(FTSRUniformGPU) == 160, "FTSRUniformGPU must be 160 bytes");
 static_assert(sizeof(FAutoExposureStateGPU) == 32, "FAutoExposureStateGPU must be 32 bytes");
+static_assert(sizeof(FReSTIRPrevCameraGPU) == 80, "FReSTIRPrevCameraGPU must be 80 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 

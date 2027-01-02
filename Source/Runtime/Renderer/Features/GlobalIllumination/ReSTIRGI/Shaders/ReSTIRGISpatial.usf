@@ -56,37 +56,24 @@ float Rand01(inout uint State)
     return float(State & 0x00FFFFFFu) / float(0x01000000u);
 }
 
-FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index)
+FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index, float3 ReconstructedVisPos)
 {
-    FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU));
-    uint4 A = uint4(Raw.A[0], Raw.A[1], Raw.A[2], Raw.A[3]);
-    uint4 B = uint4(Raw.B[0], Raw.B[1], Raw.B[2], Raw.B[3]);
-    uint4 C = uint4(Raw.C[0], Raw.C[1], Raw.C[2], Raw.C[3]);
-    uint4 D = uint4(Raw.D[0], Raw.D[1], Raw.D[2], Raw.D[3]);
+    FReSTIRHotUnpacked H = ReSTIR_LoadHot32B(Buf, Index, ReconstructedVisPos);
     FReservoir R;
-    R.SamplePos = asfloat(A.xyz);
-    R.WeightSum = asfloat(A.w);
-    R.SampleNormal = asfloat(B.xyz);
-    R.M = B.w;
-    R.SampleRadiance = asfloat(C.xyz);
-    R.W = asfloat(C.w);
-    R.VisiblePos = asfloat(D.xyz);
-    R.Valid = D.w;
+    R.SamplePos      = H.SamplePos;
+    R.WeightSum      = H.WeightSum;
+    R.SampleNormal   = H.SampleNormal;
+    R.M              = H.M;
+    R.SampleRadiance = H.SampleRadiance;
+    R.W              = H.W;
+    R.VisiblePos     = H.VisiblePos;
+    R.Valid          = H.Valid;
     return R;
 }
 
-void StoreReservoir(RWByteAddressBuffer Buf, uint Index, FReservoir R)
+void StoreReservoir(RWByteAddressBuffer Buf, uint Index, FReservoir R, float TargetPdf)
 {
-    FReSTIRReservoirGPU Raw;
-    uint4 A = asuint(float4(R.SamplePos, R.WeightSum));
-    uint4 B = uint4(asuint(R.SampleNormal), R.M);
-    uint4 C = asuint(float4(R.SampleRadiance, R.W));
-    uint4 D = uint4(asuint(R.VisiblePos), R.Valid);
-    Raw.A[0] = A.x; Raw.A[1] = A.y; Raw.A[2] = A.z; Raw.A[3] = A.w;
-    Raw.B[0] = B.x; Raw.B[1] = B.y; Raw.B[2] = B.z; Raw.B[3] = B.w;
-    Raw.C[0] = C.x; Raw.C[1] = C.y; Raw.C[2] = C.z; Raw.C[3] = C.w;
-    Raw.D[0] = D.x; Raw.D[1] = D.y; Raw.D[2] = D.z; Raw.D[3] = D.w;
-    Buf.Store<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU), Raw);
+    ReSTIR_StoreHot32B(Buf, Index, R.SamplePos, TargetPdf, R.SampleNormal, R.M, R.SampleRadiance, R.W, R.Valid, 0u);
 }
 
 float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)
@@ -223,11 +210,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer DstBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.DstResBufIdx)];
     Texture2D CurrDN = BindlessTextures[NonUniformResourceIndex(PC.CurrDNIdx)];
 
-    FReservoir Center = LoadReservoir(SrcBuf, PixelIdx);
     float4 DN = CurrDN.Load(int3(DTid.xy, 0));
     if (DN.x <= 1e-4)
     {
-        StoreReservoir(DstBuf, PixelIdx, Center);
+        FReservoir EmptyR = (FReservoir)0;
+        StoreReservoir(DstBuf, PixelIdx, EmptyR, 0.0);
         return;
     }
 
@@ -236,7 +223,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
 
-    float3 CurrPos = Center.VisiblePos;
+    float3 CurrPos = ReSTIR_ReconstructTraceWorldPos(
+        DTid.xy, uint2(HalfW, HalfH), uint2(View.FullW, View.FullH), DN.x, View.NearZ, InvViewProj);
+    FReservoir Center = LoadReservoir(SrcBuf, PixelIdx, CurrPos);
     float3 CurrNorm = DN.yzw;
     uint Rng = HashU32(DTid.x * 4999u + DTid.y * 8191u + FrameIdx * 31337u + PC.PassSeed * 977u);
 
@@ -274,7 +263,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     if (ValidK == 0u)
     {
-        StoreReservoir(DstBuf, PixelIdx, Center);
+        StoreReservoir(DstBuf, PixelIdx, Center, ComputeTargetPdf(Center, CurrPos, CurrNorm));
         return;
     }
 
@@ -294,13 +283,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         int2 NPx = ValidNPx[i];
         float4 NDN = ValidNDN[i];
         uint NIdx = uint(NPx.y) * HalfW + uint(NPx.x);
-        FReservoir NR = LoadReservoir(SrcBuf, NIdx);
-        float Mi = float(min(NR.M, 16u));
-
         uint2 NFullPx = min(uint2(NPx) * Scale, FullSize - 1u);
         float2 NUV = (float2(NFullPx) + 0.5) / float2(FullSize);
-        float NDepth = View.NearZ / max(NDN.x, 1e-4);
-        float3 NPos = (NR.Valid != 0u) ? NR.VisiblePos : ReconstructWorldPos(NUV, NDepth, InvViewProj);
+        float NDepth = clamp(View.NearZ / max(NDN.x, 1e-4), 1e-6, 1.0);
+        float3 NPos = ReconstructWorldPos(NUV, NDepth, InvViewProj);
+        FReservoir NR = LoadReservoir(SrcBuf, NIdx, NPos);
+        float Mi = float(min(NR.M, 16u));
         float3 NNorm = NDN.yzw;
 
         // Evaluate neighbor sample shifted to center pixel via Exact Hybrid Shift Jacobian
@@ -379,5 +367,5 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     OutR.W *= ComputeWaveBoilingSuppressionFactor(OutR.W * max(FinalPHat, 1e-4), 8.0);
     OutR.WeightSum = WeightSum;
     OutR.VisiblePos = CurrPos;
-    StoreReservoir(DstBuf, PixelIdx, OutR);
+    StoreReservoir(DstBuf, PixelIdx, OutR, FinalPHat);
 }

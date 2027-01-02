@@ -1,3 +1,4 @@
+#include "ReSTIRGIPass.h"
 #include "TSRPass.h"
 #include "UE59ExtendedGpuTypes.h"
 #include "DynamicWindPass.h"
@@ -482,6 +483,36 @@ int main()
         check(UE59Graph.GetStageImpl("GlobalIllumination") == "ReSTIRGIPass");
         check(UE59Graph.GetStageImpl("TemporalAA") == "TSRPass");
         UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 TSR紧凑线性AlphaGuide、256桶直方图曝光、SPD单遍Bloom、薄透镜DoF与16层26阶段双队列渲染图测试");
+    }
+
+    // Sprint2-01 [P0][ReSTIR GI]: Native 32B Hot Reservoir full-pipeline cutover & 0-Cold-Buffer x1 reconstruction
+    {
+        static_assert(sizeof(FReSTIRGIHotReservoirGPU) == 32, "FReSTIRGIHotReservoirGPU must be 32 bytes");
+        static_assert(sizeof(FReSTIRPrevCameraGPU) == 80, "FReSTIRPrevCameraGPU must be 80 bytes");
+        FReSTIRGIPass Pass;
+        const FPassMemoryFootprint FP = Pass.GetMemoryFootprint(FIntPoint(1920, 1080));
+        // Half-res 960x540 = 518,400 px: 4 x 32B reservoirs (128 B/px) + 2 x 16B DN (32 B/px) = 160 B/px (~82.9 MB vs legacy 256+32=288 B/px ~149.3 MB!)
+        check(FP.GpuPersistentBytes < 90ull * 1024ull * 1024ull);
+
+        auto& SCM = FShaderCompilerManager::Get();
+        FShaderPermutationKey K0, K1;
+        K0.SetBool("USE_RAY_QUERY", false);
+        K1.SetBool("USE_RAY_QUERY", true);
+        FShaderCompileRequest RInit{ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIInitial.usf", "MainCS", EShaderFrequency::Compute };
+        FShaderCompileRequest RTemp{ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf", "MainCS", EShaderFrequency::Compute };
+        FShaderCompileRequest RSpat{ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGISpatial.usf", "MainCS", EShaderFrequency::Compute };
+        check(SCM.CompilePermutation(RInit, K0).bSuccess);
+        check(SCM.CompilePermutation(RTemp, K0).bSuccess);
+        check(SCM.CompilePermutation(RSpat, K0).bSuccess);
+        RInit.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        RTemp.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        RSpat.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        check(SCM.CompilePermutation(RInit, K1).bSuccess);
+        check(SCM.CompilePermutation(RTemp, K1).bSuccess);
+        check(SCM.CompilePermutation(RSpat, K1).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIDenoise.usf", "ResolveCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCInjectReservoirsCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI 全链路原生 32B Hot 压缩蓄水池与零 Cold 缓冲寄存器坐标重构测试");
     }
 
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering

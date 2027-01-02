@@ -185,4 +185,79 @@ bool QuerySHARCWorldRadiance(
     return false;
 }
 
+// Unified unpacked register representation backed strictly by 32-byte FReSTIRGIHotReservoirGPU
+struct FReSTIRHotUnpacked
+{
+    float3 SamplePos;
+    float  WeightSum;
+    float3 SampleNormal;
+    uint   M;
+    float3 SampleRadiance;
+    float  W;
+    float3 VisiblePos;
+    uint   Valid;
+    uint   Age;
+};
+
+float3 ReSTIR_ReconstructTraceWorldPos(
+    uint2 TracePx,
+    uint2 TraceSize,
+    uint2 FullSize,
+    float LinearDepthCm,
+    float NearZ,
+    float4x4 InvViewProjMat)
+{
+    if (LinearDepthCm <= 1e-4)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    uint2 SafeFull  = max(FullSize, uint2(1u, 1u));
+    uint2 SafeTrace = max(TraceSize, uint2(1u, 1u));
+    uint2 Scale     = uint2(max(1u, SafeFull.x / SafeTrace.x), max(1u, SafeFull.y / SafeTrace.y));
+    uint2 FullPx    = min(TracePx * Scale, SafeFull - uint2(1u, 1u));
+    float2 UV       = (float2(FullPx) + 0.5) / float2(SafeFull);
+    float RevZ      = clamp(NearZ / max(LinearDepthCm, 1e-4), 1e-6, 1.0);
+    return ReconstructWorldPos(UV, RevZ, InvViewProjMat);
+}
+
+FReSTIRHotUnpacked ReSTIR_LoadHot32B(ByteAddressBuffer Buf, uint Index, float3 ReconstructedVisiblePos)
+{
+    FReSTIRGIHotReservoirGPU Hot = Buf.Load<FReSTIRGIHotReservoirGPU>(Index * sizeof(FReSTIRGIHotReservoirGPU));
+    FReSTIRHotUnpacked R;
+    R.SamplePos      = Hot.SamplePos;
+    R.SampleNormal   = ReSTIRNext_UnpackOctNormal16x2(Hot.PackedSampleNormalOct16);
+    R.SampleRadiance = ReSTIRNext_UnpackRGB9E5(Hot.PackedRadianceRGB9E5);
+    R.M              = Hot.PackedMAndAge & 0xFFFFu;
+    R.Valid          = (Hot.PackedMAndAge >> 16u) & 0x1u;
+    R.Age            = (Hot.PackedMAndAge >> 17u) & 0x7FFFu;
+    R.W              = (R.Valid != 0u) ? max(Hot.WeightSum, 0.0) : 0.0;
+    R.WeightSum      = R.W * max(Hot.TargetPdf, 0.0) * float(max(R.M, 1u));
+    R.VisiblePos     = ReconstructedVisiblePos;
+    return R;
+}
+
+void ReSTIR_StoreHot32B(
+    RWByteAddressBuffer Buf,
+    uint Index,
+    float3 SamplePos,
+    float  TargetPdf,
+    float3 SampleNormal,
+    uint   M,
+    float3 SampleRadiance,
+    float  UCW,
+    uint   Valid,
+    uint   Age = 0u)
+{
+    FReSTIRGIHotReservoirGPU Hot;
+    uint ClampedM   = (Valid != 0u) ? min(M, 0xFFFFu) : 0u;
+    uint ClampedAge = (Valid != 0u) ? min(Age, 0x7FFFu) : 0u;
+    Hot.WeightSum               = (Valid != 0u && isfinite(UCW)) ? max(UCW, 0.0) : 0.0;
+    Hot.TargetPdf               = (Valid != 0u && isfinite(TargetPdf)) ? max(TargetPdf, 0.0) : 0.0;
+    Hot.PackedMAndAge           = ClampedM | (((Valid != 0u) ? 1u : 0u) << 16u) | (ClampedAge << 17u);
+    Hot.PackedRadianceRGB9E5    = (Valid != 0u) ? ReSTIRNext_PackRGB9E5(SampleRadiance) : 0u;
+    Hot.SamplePos               = (Valid != 0u) ? SamplePos : float3(0.0, 0.0, 0.0);
+    Hot.PackedSampleNormalOct16 = ReSTIRNext_PackOctNormal16x2(SampleNormal);
+    Buf.Store<FReSTIRGIHotReservoirGPU>(Index * sizeof(FReSTIRGIHotReservoirGPU), Hot);
+}
+
 #endif

@@ -78,21 +78,12 @@ float3 CosineSampleHemisphere(float2 U, float3 N)
 
 void StoreReservoir(
     RWByteAddressBuffer Buf, uint Index,
-    float3 SamplePos, float WeightSum,
+    float3 SamplePos, float TargetPdf,
     float3 SampleNormal, uint M,
     float3 SampleRad, float W,
-    float3 VisiblePos, uint Valid)
+    float3 /*VisiblePos*/, uint Valid)
 {
-    FReSTIRReservoirGPU Raw;
-    uint4 A = asuint(float4(SamplePos, WeightSum));
-    uint4 B = uint4(asuint(SampleNormal), M);
-    uint4 C = asuint(float4(SampleRad, W));
-    uint4 D = uint4(asuint(VisiblePos), Valid);
-    Raw.A[0] = A.x; Raw.A[1] = A.y; Raw.A[2] = A.z; Raw.A[3] = A.w;
-    Raw.B[0] = B.x; Raw.B[1] = B.y; Raw.B[2] = B.z; Raw.B[3] = B.w;
-    Raw.C[0] = C.x; Raw.C[1] = C.y; Raw.C[2] = C.z; Raw.C[3] = C.w;
-    Raw.D[0] = D.x; Raw.D[1] = D.y; Raw.D[2] = D.z; Raw.D[3] = D.w;
-    Buf.Store<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU), Raw);
+    ReSTIR_StoreHot32B(Buf, Index, SamplePos, TargetPdf, SampleNormal, M, SampleRad, W, Valid, 0u);
 }
 
 float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity)
@@ -969,5 +960,5 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float W = (Valid != 0u && M > 0u && SelPHat > 1e-5) ? (WeightSum / (float(M) * SelPHat)) : 0.0;
     W = min(W, 128.0);
-    StoreReservoir(OutRes, PixelIdx, SelPos, WeightSum, SelNorm, M, SelRad, W, WorldPos, Valid);
+    StoreReservoir(OutRes, PixelIdx, SelPos, SelPHat, SelNorm, M, SelRad, W, WorldPos, Valid);
 }

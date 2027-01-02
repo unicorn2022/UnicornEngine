@@ -18,7 +18,7 @@ struct FReSTIRTemporalPC
     uint OutResBufIdx;
     uint bHasHistory;
     uint DepthIdx;
-    uint Pad1;
+    uint PrevCamBufIdx;
     uint Pad2;
 };
 
@@ -58,37 +58,24 @@ float Rand01(inout uint State)
     return float(State & 0x00FFFFFFu) / float(0x01000000u);
 }
 
-FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index)
+FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index, float3 ReconstructedVisPos)
 {
-    FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU));
-    uint4 A = uint4(Raw.A[0], Raw.A[1], Raw.A[2], Raw.A[3]);
-    uint4 B = uint4(Raw.B[0], Raw.B[1], Raw.B[2], Raw.B[3]);
-    uint4 C = uint4(Raw.C[0], Raw.C[1], Raw.C[2], Raw.C[3]);
-    uint4 D = uint4(Raw.D[0], Raw.D[1], Raw.D[2], Raw.D[3]);
+    FReSTIRHotUnpacked H = ReSTIR_LoadHot32B(Buf, Index, ReconstructedVisPos);
     FReservoir R;
-    R.SamplePos = asfloat(A.xyz);
-    R.WeightSum = asfloat(A.w);
-    R.SampleNormal = asfloat(B.xyz);
-    R.M = B.w;
-    R.SampleRadiance = asfloat(C.xyz);
-    R.W = asfloat(C.w);
-    R.VisiblePos = asfloat(D.xyz);
-    R.Valid = D.w;
+    R.SamplePos      = H.SamplePos;
+    R.WeightSum      = H.WeightSum;
+    R.SampleNormal   = H.SampleNormal;
+    R.M              = H.M;
+    R.SampleRadiance = H.SampleRadiance;
+    R.W              = H.W;
+    R.VisiblePos     = H.VisiblePos;
+    R.Valid          = H.Valid;
     return R;
 }
 
-void StoreReservoir(RWByteAddressBuffer Buf, uint Index, FReservoir R)
+void StoreReservoir(RWByteAddressBuffer Buf, uint Index, FReservoir R, float TargetPdf)
 {
-    FReSTIRReservoirGPU Raw;
-    uint4 A = asuint(float4(R.SamplePos, R.WeightSum));
-    uint4 B = uint4(asuint(R.SampleNormal), R.M);
-    uint4 C = asuint(float4(R.SampleRadiance, R.W));
-    uint4 D = uint4(asuint(R.VisiblePos), R.Valid);
-    Raw.A[0] = A.x; Raw.A[1] = A.y; Raw.A[2] = A.z; Raw.A[3] = A.w;
-    Raw.B[0] = B.x; Raw.B[1] = B.y; Raw.B[2] = B.z; Raw.B[3] = B.w;
-    Raw.C[0] = C.x; Raw.C[1] = C.y; Raw.C[2] = C.z; Raw.C[3] = C.w;
-    Raw.D[0] = D.x; Raw.D[1] = D.y; Raw.D[2] = D.z; Raw.D[3] = D.w;
-    Buf.Store<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU), Raw);
+    ReSTIR_StoreHot32B(Buf, Index, R.SamplePos, TargetPdf, R.SampleNormal, R.M, R.SampleRadiance, R.W, R.Valid, 0u);
 }
 
 float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)
@@ -245,14 +232,17 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     Texture2D CurrDN = BindlessTextures[NonUniformResourceIndex(PC.CurrDNIdx)];
     float4 DN = CurrDN.Load(int3(DTid.xy, 0));
-    FReservoir Curr = LoadReservoir(CurrBuf, PixelIdx);
     if (DN.x <= 1e-4)
     {
-        StoreReservoir(OutBuf, PixelIdx, Curr);
+        FReservoir EmptyR = (FReservoir)0;
+        StoreReservoir(OutBuf, PixelIdx, EmptyR, 0.0);
         return;
     }
 
-    float3 CurrPos = Curr.VisiblePos;
+    float4x4 CurrInvVP = UnpackMat4(ViewU.InvViewProj);
+    float3 CurrPos = ReSTIR_ReconstructTraceWorldPos(
+        DTid.xy, uint2(HalfW, HalfH), uint2(ViewU.FullW, ViewU.FullH), DN.x, ViewU.NearZ, CurrInvVP);
+    FReservoir Curr = LoadReservoir(CurrBuf, PixelIdx, CurrPos);
     float3 CurrNorm = DN.yzw;
     uint Rng = HashU32(DTid.x * 3571u + DTid.y * 7919u + FrameIdx * 104729u + 17u);
 
@@ -306,7 +296,21 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             if (PDN.x > 1e-4 && DepthDiff < 0.12 && NormDot > 0.80)
             {
                 uint PrevIdx = uint(PrevPx.y) * HalfW + uint(PrevPx.x);
-                FReservoir Hist = LoadReservoir(PrevBuf, PrevIdx);
+                float3 ReconstructedHistPos = CurrPos;
+                if (PC.PrevCamBufIdx != 0xFFFFFFFFu)
+                {
+                    FReSTIRPrevCameraGPU PrevCam = BindlessBuffers[NonUniformResourceIndex(PC.PrevCamBufIdx)].Load<FReSTIRPrevCameraGPU>(0u);
+                    ReconstructedHistPos = ReSTIR_ReconstructTraceWorldPos(
+                        uint2(PrevPx), uint2(HalfW, HalfH), uint2(PrevCam.PrevFullW, PrevCam.PrevFullH),
+                        PDN.x, PrevCam.PrevNearZ, UnpackMat4(PrevCam.PrevInvViewProj));
+                }
+                else
+                {
+                    ReconstructedHistPos = ReSTIR_ReconstructTraceWorldPos(
+                        uint2(PrevPx), uint2(HalfW, HalfH), uint2(ViewU.FullW, ViewU.FullH),
+                        PDN.x, ViewU.NearZ, CurrInvVP);
+                }
+                FReservoir Hist = LoadReservoir(PrevBuf, PrevIdx, ReconstructedHistPos);
                 if (Hist.Valid != 0u && Hist.M > 0u)
                 {
                     // Pre-clamp HistM BEFORE accumulating HistWeight & verify occlusion
@@ -369,5 +373,5 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
     if (!isfinite(OutR.W)) OutR.W = 0.0;
     OutR.W *= ComputeWaveBoilingSuppressionFactor(OutR.W * max(FinalPHat, 1e-4), 10.0);
-    StoreReservoir(OutBuf, PixelIdx, OutR);
+    StoreReservoir(OutBuf, PixelIdx, OutR, FinalPHat);
 }

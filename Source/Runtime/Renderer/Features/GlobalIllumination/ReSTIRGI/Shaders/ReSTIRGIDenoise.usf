@@ -29,22 +29,18 @@ struct FReservoir
     uint   Valid;
 };
 
-FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index)
+FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index, float3 ReconstructedVisPos)
 {
-    FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU));
-    uint4 A = uint4(Raw.A[0], Raw.A[1], Raw.A[2], Raw.A[3]);
-    uint4 B = uint4(Raw.B[0], Raw.B[1], Raw.B[2], Raw.B[3]);
-    uint4 C = uint4(Raw.C[0], Raw.C[1], Raw.C[2], Raw.C[3]);
-    uint4 D = uint4(Raw.D[0], Raw.D[1], Raw.D[2], Raw.D[3]);
+    FReSTIRHotUnpacked H = ReSTIR_LoadHot32B(Buf, Index, ReconstructedVisPos);
     FReservoir R;
-    R.SamplePos      = asfloat(A.xyz);
-    R.WeightSum      = asfloat(A.w);
-    R.SampleNormal   = asfloat(B.xyz);
-    R.M              = B.w;
-    R.SampleRadiance = asfloat(C.xyz);
-    R.W              = asfloat(C.w);
-    R.VisiblePos     = asfloat(D.xyz);
-    R.Valid          = D.w;
+    R.SamplePos      = H.SamplePos;
+    R.WeightSum      = H.WeightSum;
+    R.SampleNormal   = H.SampleNormal;
+    R.M              = H.M;
+    R.SampleRadiance = H.SampleRadiance;
+    R.W              = H.W;
+    R.VisiblePos     = H.VisiblePos;
+    R.Valid          = H.Valid;
     return R;
 }
 
@@ -70,7 +66,10 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     uint PixelIdx = DTid.y * ViewU.HalfW + DTid.x;
-    FReservoir R = LoadReservoir(ResBuf, PixelIdx);
+    float3 VisPos = ReSTIR_ReconstructTraceWorldPos(
+        DTid.xy, uint2(ViewU.HalfW, ViewU.HalfH), uint2(ViewU.FullW, ViewU.FullH),
+        DN.x, ViewU.NearZ, UnpackMat4(ViewU.InvViewProj));
+    FReservoir R = LoadReservoir(ResBuf, PixelIdx, VisPos);
     float3 OutIrr = float3(0.0, 0.0, 0.0);
     float  DiffHitDistCm = 1000.0;
 

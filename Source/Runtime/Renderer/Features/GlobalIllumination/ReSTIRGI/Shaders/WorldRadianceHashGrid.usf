@@ -65,36 +65,13 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
     ByteAddressBuffer SrcBuf  = BindlessBuffers[NonUniformResourceIndex(PC.SrcReservoirBufIdx)];
     RWByteAddressBuffer Table = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCTableUavBufIdx)];
 
-    FReSTIRReservoirGPU Raw = SrcBuf.Load<FReSTIRReservoirGPU>(ResIdx * sizeof(FReSTIRReservoirGPU));
-    float3 SamplePos      = asfloat(uint3(Raw.A[0], Raw.A[1], Raw.A[2]));
-    float  WeightSum      = asfloat(Raw.A[3]);
-    float3 SampleNormal   = asfloat(uint3(Raw.B[0], Raw.B[1], Raw.B[2]));
-    uint   M              = Raw.B[3];
-    float3 SampleRadiance = asfloat(uint3(Raw.C[0], Raw.C[1], Raw.C[2]));
-    float  W              = asfloat(Raw.C[3]);
-    float3 VisiblePos     = asfloat(uint3(Raw.D[0], Raw.D[1], Raw.D[2]));
-    uint   Valid          = Raw.D[3];
-
-    // Materialize 32B Hot + 16B Cold split reservoir buffers
-    if (PC.OutHotReservoirUavIdx != 0xFFFFFFFFu && PC.OutColdSampleUavIdx != 0xFFFFFFFFu)
-    {
-        RWByteAddressBuffer HotOut  = BindlessRWBuffers[NonUniformResourceIndex(PC.OutHotReservoirUavIdx)];
-        RWByteAddressBuffer ColdOut = BindlessRWBuffers[NonUniformResourceIndex(PC.OutColdSampleUavIdx)];
-
-        FReSTIRGIHotReservoirGPU Hot;
-        Hot.WeightSum               = WeightSum;
-        Hot.TargetPdf               = dot(SampleRadiance, float3(0.2126, 0.7152, 0.0722));
-        Hot.PackedMAndAge           = (Valid != 0u) ? min(M, 0xFFFFu) : 0u;
-        Hot.PackedRadianceRGB9E5    = ReSTIRNext_PackRGB9E5(SampleRadiance * max(W, 0.0));
-        Hot.SamplePos               = SamplePos;
-        Hot.PackedSampleNormalOct16 = ReSTIRNext_PackOctNormal16x2(SampleNormal);
-        HotOut.Store<FReSTIRGIHotReservoirGPU>(ResIdx * sizeof(FReSTIRGIHotReservoirGPU), Hot);
-
-        FReSTIRGIColdSampleGPU Cold;
-        Cold.VisiblePos              = VisiblePos;
-        Cold.PackedVisNormalAndFlags = Valid & 0xFFu;
-        ColdOut.Store<FReSTIRGIColdSampleGPU>(ResIdx * sizeof(FReSTIRGIColdSampleGPU), Cold);
-    }
+    // Native 32B FReSTIRGIHotReservoirGPU direct read (legacy 64B & ColdSampleBuffer completely eliminated!)
+    FReSTIRHotUnpacked HotU = ReSTIR_LoadHot32B(SrcBuf, ResIdx, float3(0.0, 0.0, 0.0));
+    float3 SamplePos      = HotU.SamplePos;
+    float3 SampleNormal   = HotU.SampleNormal;
+    uint   M              = HotU.M;
+    float3 SampleRadiance = HotU.SampleRadiance;
+    uint   Valid          = HotU.Valid;
 
     if (Valid == 0u || M == 0u || (ResIdx % max(PC.SampleStride, 1u)) != 0u)
     {

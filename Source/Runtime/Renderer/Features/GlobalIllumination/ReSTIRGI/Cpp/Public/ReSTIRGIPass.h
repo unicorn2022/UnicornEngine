@@ -62,8 +62,11 @@ private:
     FRHIComputePipelineStateRef SHARCInjectPSO;
     FRHIBufferRef SHARCTableBuffer;
     FRHIBufferRef SHARCUniformBuffers[GMaxFramesInFlight];
-    FRHIBufferRef HotReservoirBuffer;
-    FRHIBufferRef ColdSampleBuffer;
+    FRHIBufferRef PrevCameraBuffers[GMaxFramesInFlight];
+    FMatrix PrevFrameInvViewProj = FMatrix::Identity();
+    float   PrevFrameNearZ = 10.0f;
+    uint32  PrevFrameFullW = 1u;
+    uint32  PrevFrameFullH = 1u;
     FRHISamplerRef LinearClampSampler;
     FRHISamplerRef LinearRepeatSampler;
     FRHISamplerRef NearestClampSampler;
