@@ -117,6 +117,23 @@ void FVirtualShadowMapPass::Shutdown()
     for (auto& B : UniformBuffers) B.reset();
 }
 
+FRDGBufferHandle FVirtualShadowMapPass::EnsureFramePageTableRDG(FRDGBuilder& Builder, uint64 FrameIndex)
+{
+    if (!VirtualPageTableBuffer)
+    {
+        return {};
+    }
+    if (LastAsyncEarlyMarkedFrame == FrameIndex && FrameEarlyPageTableHandle.IsValid())
+    {
+        return FrameEarlyPageTableHandle;
+    }
+    FRDGBufferHandle PageTableH = Builder.RegisterExternalBuffer("VSM_PageTable", VirtualPageTableBuffer, ERHIAccess::SRVCompute);
+    Builder.QueueBufferExtraction(PageTableH, ERHIAccess::SRVCompute);
+    FrameEarlyPageTableHandle = PageTableH;
+    LastAsyncEarlyMarkedFrame = FrameIndex;
+    return PageTableH;
+}
+
 void FVirtualShadowMapPass::AddAsyncEarlyHiZPageMarkToRDG(
     FRDGBuilder& Builder,
     FRDGTextureHandle Phase1HiZHandle,
@@ -124,9 +141,9 @@ void FVirtualShadowMapPass::AddAsyncEarlyHiZPageMarkToRDG(
     const FSceneView& View,
     uint64 FrameIndex)
 {
-    FrameEarlyPageTableHandle = {};
     if (!MarkEarlyHiZPagesPSO || !VirtualPageTableBuffer || !Phase1HiZHandle.IsValid())
     {
+        FrameEarlyPageTableHandle = {};
         return;
     }
 
@@ -151,10 +168,7 @@ void FVirtualShadowMapPass::AddAsyncEarlyHiZPageMarkToRDG(
     UData.MaxPhysicalPages = MaxPhysicalPages;
     UData.FrameIndex = static_cast<uint32>(FrameIndex);
 
-    FRDGBufferHandle PageTableH = Builder.RegisterExternalBuffer("VSM_PageTable", VirtualPageTableBuffer, ERHIAccess::UAVCompute);
-    Builder.QueueBufferExtraction(PageTableH, ERHIAccess::SRVCompute);
-    FrameEarlyPageTableHandle = PageTableH;
-    LastAsyncEarlyMarkedFrame = FrameIndex;
+    FRDGBufferHandle PageTableH = EnsureFramePageTableRDG(Builder, FrameIndex);
 
     FRHIBufferRef UBuf = UniformBuffers[Slot];
     // Fork onto AsyncCompute immediately after Phase 1 Hi-Z completes, running concurrently with Graphics Phase 2!

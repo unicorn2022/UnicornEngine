@@ -43,6 +43,8 @@ public:
         uint64 FrameIndex = 0);
 
     float ContactShadowLengthCm = 24.0f;
+    FRHIBufferRef GetVirtualPageTableBuffer() const { return VirtualPageTableBuffer; }
+    FRDGBufferHandle EnsureFramePageTableRDG(FRDGBuilder& Builder, uint64 FrameIndex);
 
 private:
     FRenderPassDesc Desc;

@@ -29,7 +29,7 @@ namespace
         uint32 HiZWidth;
         uint32 HiZHeight;
         uint32 HiZMipCount;
-        uint32 Flags; // bit0=bUseHiZ, bit1=bUsePrevVP, bit2=bResetOutCount, bit3=bEnableConeCull, bit4=bEnableSWRaster, bit5=bOneGroupPerItem
+        uint32 Flags; // bit0=bUseHiZ, bit1=bUsePrevVP, bit2=bResetOutCount, bit3=bEnableConeCull, bit4=bEnableSWRaster, bit5=bOneGroupPerItem, bit6=bEnableMultiViewVSM
         uint32 OccludedBufIdx;
         uint32 OccludedCountBufIdx;
         uint32 VisibleClustersBufIdx;
@@ -346,6 +346,11 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
               FString("GPUDriven_CameraMatrices_") + std::to_string(i) });
 
+        MultiViewShadowUniformBuffers[i] = RHI.CreateBuffer(
+            { sizeof(FMultiViewShadowCullUniformGPU), 16,
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+              FString("GPUDriven_MultiViewVSMUniform_") + std::to_string(i) });
+
         CullReadbackBuffers[i] = RHI.CreateBuffer(
             { sizeof(ZeroCull), 4,
               EBufferUsageFlags::TransferDst | EBufferUsageFlags::CpuVisible,
@@ -536,6 +541,7 @@ void FGPUDrivenVisibilityPass::Shutdown()
     HierarchyQueueCapacity = 0;
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
+        MultiViewShadowUniformBuffers[i].reset();
         CameraMatrixBuffers[i].reset();
         CullReadbackBuffers[i].reset();
         ReadbackSlotTotal[i] = 0;
@@ -572,6 +578,8 @@ void FGPUDrivenVisibilityPass::Shutdown()
     HiZMip0PSO.reset();
     Phase2ClusterCullPSO.reset();
     Phase1ClusterCullPSO.reset();
+    VSMShadowClusterCountBuffer.reset();
+    VSMShadowClusterBuffer.reset();
     PersistentQueueStateBuffer.reset();
     PersistentHierarchyCullPSO.reset();
     InitPersistentQueuePSO.reset();
@@ -742,6 +750,15 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
         { 16, 4,
           EBufferUsageFlags::StorageBuffer,
           "GPUDriven_CandidateClusterCount" });
+
+    VSMShadowClusterBuffer = RHI.CreateBuffer(
+        { static_cast<uint64>(QueueCap) * sizeof(FGPUMeshletInstance), sizeof(FGPUMeshletInstance),
+          EBufferUsageFlags::StorageBuffer,
+          "GPUDriven_VSMDirtyShadowClusters" });
+    VSMShadowClusterCountBuffer = RHI.CreateBuffer(
+        { 16, 4,
+          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferSrc,
+          "GPUDriven_VSMDirtyShadowClusterCount" });
 
     if (!PersistentQueueStateBuffer)
     {
@@ -1041,11 +1058,45 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     }
 
     // ------------------------------------------------------------------------
-    // Stage 1: Instance Culling -> Emit candidate BVH root nodes
+    // Stage 1: Instance Culling -> Emit candidate BVH root nodes (Main View + VSM Dirty Shadow ViewMask)
     // ------------------------------------------------------------------------
     const uint32 SceneInstCount = GPUScene.GetInstanceCount();
     const uint32 BVHDepth = std::clamp(GPUScene.GetMaxBVHDepth(), 1u, 12u);
     const float ProjScaleY = std::abs(View.ProjMatrix.M[1][1]) * static_cast<float>(H) * 0.5f;
+
+    const bool bEnableMultiViewVSM = (AsyncEarlyVSMPass != nullptr) &&
+                                     (AsyncEarlyVSMPass->GetVirtualPageTableBuffer() != nullptr) &&
+                                     (VSMShadowClusterBuffer != nullptr) &&
+                                     (VSMShadowClusterCountBuffer != nullptr) &&
+                                     (MultiViewShadowUniformBuffers[CamSlot] != nullptr);
+    FRHIBufferRef ActiveMVShadowUBuf = bEnableMultiViewVSM ? MultiViewShadowUniformBuffers[CamSlot] : nullptr;
+    FMultiViewShadowCullUniformGPU MVShadowU{};
+    FRDGBufferHandle VSMPageTableForCullH;
+    FRDGBufferHandle VSMShadowClusterH;
+    FRDGBufferHandle VSMShadowClusterCntH;
+    TArray<FRDGBufferUsage> MultiViewCullBufReads = CullBufReads;
+    if (bEnableMultiViewVSM)
+    {
+        VSMPageTableForCullH = AsyncEarlyVSMPass->EnsureFramePageTableRDG(Builder, FrameIndex);
+        if (VSMPageTableForCullH.IsValid())
+        {
+            MultiViewCullBufReads.push_back({ VSMPageTableForCullH, ERHIAccess::SRVCompute });
+        }
+        VSMShadowClusterH    = Builder.RegisterExternalBuffer("GPUDriven_VSMDirtyShadowClusters", VSMShadowClusterBuffer, ERHIAccess::UAVCompute);
+        VSMShadowClusterCntH = Builder.RegisterExternalBuffer("GPUDriven_VSMDirtyShadowClusterCount", VSMShadowClusterCountBuffer, ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(VSMShadowClusterH, ERHIAccess::SRVCompute);
+        Builder.QueueBufferExtraction(VSMShadowClusterCntH, ERHIAccess::SRVCompute);
+
+        MVShadowU.LightViewProj0.StoreFrom(View.ViewProjMatrixUnjittered);
+        MVShadowU.VSMPageTableBufIdx       = AsyncEarlyVSMPass->GetVirtualPageTableBuffer()->GetBindlessIndex();
+        MVShadowU.ShadowClusterOutBufIdx   = VSMShadowClusterBuffer->GetBindlessIndex();
+        MVShadowU.ShadowClusterCountBufIdx = VSMShadowClusterCountBuffer->GetBindlessIndex();
+        MVShadowU.VirtualPageDim           = FVirtualShadowMapPass::VirtualPageDim;
+        MVShadowU.ShadowErrorScalePx       = static_cast<float>(FVirtualShadowMapPass::VirtualPageDim * 64u);
+        MVShadowU.ShadowMaxPixelError      = 2.0f;
+        MVShadowU.MaxShadowClusters        = HierarchyQueueCapacity;
+        MVShadowU.bHasActiveVSMView        = 1u;
+    }
 
     TArray<FRDGTextureUsage> InstCullTexReads;
     FRDGTextureHandle SharedPrevHiZH;
@@ -1054,20 +1105,25 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         SharedPrevHiZH = Builder.RegisterExternalTexture("HiZPyramid_Prev", PrevHiZTex, ERHIAccess::SRVCompute);
         InstCullTexReads.push_back({ SharedPrevHiZH, ERHIAccess::SRVCompute });
     }
+    TArray<FRDGBufferUsage> InstCullWrites = {
+        { NodeQueue0H,     ERHIAccess::UAVCompute },
+        { NodeCount0H,     ERHIAccess::UAVCompute },
+        { CandClusterCntH, ERHIAccess::UAVCompute },
+        { DrawCountH,      ERHIAccess::UAVCompute },
+        { OccCntH,         ERHIAccess::UAVCompute },
+        { OccInstListH,    ERHIAccess::UAVCompute },
+        { OccInstCntH,     ERHIAccess::UAVCompute },
+        { VisClusterCntH,  ERHIAccess::UAVCompute },
+        { SWCntH,          ERHIAccess::UAVCompute }
+    };
+    if (VSMShadowClusterCntH.IsValid())
+    {
+        InstCullWrites.push_back({ VSMShadowClusterCntH, ERHIAccess::UAVCompute });
+    }
     Builder.AddPass("GPUDriven_InstanceCull", InstCullTexReads, {},
-        CullBufReads,
-        {
-            { NodeQueue0H,     ERHIAccess::UAVCompute },
-            { NodeCount0H,     ERHIAccess::UAVCompute },
-            { CandClusterCntH, ERHIAccess::UAVCompute },
-            { DrawCountH,      ERHIAccess::UAVCompute },
-            { OccCntH,         ERHIAccess::UAVCompute },
-            { OccInstListH,    ERHIAccess::UAVCompute },
-            { OccInstCntH,     ERHIAccess::UAVCompute },
-            { VisClusterCntH,  ERHIAccess::UAVCompute },
-            { SWCntH,          ERHIAccess::UAVCompute }
-        },
-        [this, &GPUScene, ActiveCamBuf, ActiveReadbackBuf, ReadbackSlot, CamData, InstCount, SceneInstCount, PrevHiZTex, bUsePrevHiZ, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
+        MultiViewCullBufReads,
+        InstCullWrites,
+        [this, &GPUScene, ActiveCamBuf, ActiveMVShadowUBuf, MVShadowU, bEnableMultiViewVSM, ActiveReadbackBuf, ReadbackSlot, CamData, InstCount, SceneInstCount, PrevHiZTex, bUsePrevHiZ, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
@@ -1089,6 +1145,11 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         }
 
         Cmd.UpdateBuffer(ActiveCamBuf, &CamData, sizeof(CamData));
+        if (bEnableMultiViewVSM && ActiveMVShadowUBuf)
+        {
+            Cmd.UpdateBuffer(ActiveMVShadowUBuf, &MVShadowU, sizeof(MVShadowU));
+            Cmd.FillBuffer(VSMShadowClusterCountBuffer, 0, 4, 0);
+        }
         Cmd.FillBuffer(CandidateNodeCountBuffers[0], 0, 4, 0);
         Cmd.FillBuffer(CandidateClusterCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(DrawCountBuffer, 0, 4, 0);
@@ -1103,6 +1164,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         PC.CameraBufferIdx    = ActiveCamBuf->GetBindlessIndex();
         PC.InstanceBufferIdx  = GPUScene.InstanceBuffer->GetBindlessIndex();
         PC.InstanceRootBufIdx = GPUScene.InstanceBVHRootBuffer->GetBindlessIndex();
+        PC.CountInBufIdx      = (bEnableMultiViewVSM && ActiveMVShadowUBuf) ? ActiveMVShadowUBuf->GetBindlessIndex() : 0xFFFFFFFFu;
         PC.QueueOutBufIdx     = CandidateNodeQueueBuffers[0]->GetBindlessIndex();
         PC.CountOutBufIdx     = CandidateNodeCountBuffers[0]->GetBindlessIndex();
         PC.ItemCount          = SceneInstCount;
@@ -1112,7 +1174,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         PC.HiZWidth           = HiZW;
         PC.HiZHeight          = HiZH;
         PC.HiZMipCount        = MipCount;
-        PC.Flags              = (bUsePrevHiZ && PrevHiZTex) ? 1u : 0u;
+        PC.Flags              = ((bUsePrevHiZ && PrevHiZTex) ? 1u : 0u) | ((bEnableMultiViewVSM && ActiveMVShadowUBuf) ? 64u : 0u);
         PC.OccludedBufIdx     = OccludedInstanceListBuffer->GetBindlessIndex();
         PC.OccludedCountBufIdx= OccludedInstanceCountBuffer->GetBindlessIndex();
 
@@ -1141,11 +1203,13 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         { DispatchArgsH,   ERHIAccess::UAVCompute }
     };
     if (PersQueueStateH.IsValid()) HierWrites.push_back({ PersQueueStateH, ERHIAccess::UAVCompute });
+    if (VSMShadowClusterH.IsValid()) HierWrites.push_back({ VSMShadowClusterH, ERHIAccess::UAVCompute });
+    if (VSMShadowClusterCntH.IsValid()) HierWrites.push_back({ VSMShadowClusterCntH, ERHIAccess::UAVCompute });
 
     Builder.AddPass("GPUDriven_HierarchyCull", {}, {},
-        CullBufReads,
+        MultiViewCullBufReads,
         HierWrites,
-        [this, &GPUScene, ActiveCamBuf, BVHDepth, ProjScaleY, SceneInstCount](FRDGPassExecuteContext& Ctx)
+        [this, &GPUScene, ActiveCamBuf, ActiveMVShadowUBuf, bEnableMultiViewVSM, BVHDepth, ProjScaleY, SceneInstCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         if (InitPersistentQueuePSO && PersistentHierarchyCullPSO && PersistentQueueStateBuffer)
@@ -1165,7 +1229,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             PersPC.InstanceBufferIdx   = GPUScene.InstanceBuffer->GetBindlessIndex();
             PersPC.BVHNodeBufferIdx    = GPUScene.BVHNodeBuffer->GetBindlessIndex();
             PersPC.QueueInBufIdx       = CandidateNodeQueueBuffers[0]->GetBindlessIndex();
+            PersPC.CountInBufIdx       = (bEnableMultiViewVSM && ActiveMVShadowUBuf) ? ActiveMVShadowUBuf->GetBindlessIndex() : 0xFFFFFFFFu;
             PersPC.CountOutBufIdx      = PersistentQueueStateBuffer->GetBindlessIndex();
+            PersPC.Flags               = (bEnableMultiViewVSM && ActiveMVShadowUBuf) ? 64u : 0u;
             PersPC.DrawArgsBufIdx      = CandidateClusterBuffer->GetBindlessIndex();
             PersPC.DrawCountBufIdx     = CandidateClusterCountBuffer->GetBindlessIndex();
             PersPC.MaxQueueCapacity    = HierarchyQueueCapacity;

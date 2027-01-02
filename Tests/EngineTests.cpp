@@ -668,6 +668,20 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] VisibilityTileClassify 8-bit MaterialIndex 基数桶排序纹理相干性优化测试");
     }
 
+    // Sprint3-Commit27: Multi-View Persistent Hierarchy Cull (Main Camera + Active VSM Dirty Frustum ViewMask)
+    {
+        static_assert(sizeof(FMultiViewShadowCullUniformGPU) == 96, "FMultiViewShadowCullUniformGPU must be 96 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        const auto InstOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "InstanceCullCS", EShaderFrequency::Compute });
+        const auto PersOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "PersistentHierarchyCullCS", EShaderFrequency::Compute });
+        const auto VSMAllocOut = SCM.CompileShader({ "/Features/Shadows/VSMPageMarkAndAlloc.usf", "AllocatePhysicalVSMPagesCS", EShaderFrequency::Compute });
+        check(InstOut.bSuccess && !InstOut.SpirvBytes.empty());
+        check(PersOut.bSuccess && !PersOut.SpirvBytes.empty());
+        check(VSMAllocOut.bSuccess && !VSMAllocOut.SpirvBytes.empty());
+        UNICORN_LOG(LogTemp, Display, "[PASS] Sprint3-27 主视图与VSM脏页视锥共享单遍PersistentHierarchyCullCS (ViewMask) 编译与契约测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

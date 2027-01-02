@@ -156,8 +156,8 @@ void AllocatePhysicalVSMPagesCS(uint3 DTid : SV_DispatchThreadID)
     {
         if (bAlreadyCached)
         {
-            // Retain cached physical page across static frames (UE 5.9 VSM static page caching)
-            OutPacked = Entry.PackedEntry | 3u;
+            // Retain cached physical page across static frames (clear bit0 request & bit2 dirty; keep bit1 cached + PhysPage)
+            OutPacked = (Entry.PackedEntry & 0xFFFF0000u) | 2u;
         }
         else
         {
@@ -171,7 +171,8 @@ void AllocatePhysicalVSMPagesCS(uint3 DTid : SV_DispatchThreadID)
             uint PhysPage = WaveReadLaneFirst(WaveBase) + WaveSlot;
             if (PhysPage < U.MaxPhysicalPages)
             {
-                OutPacked = 3u | (PhysPage << 16u);
+                // bit1=CachedPhysicalPage, bit2=FreshDirtyNeedsShadowRaster
+                OutPacked = 6u | (PhysPage << 16u);
             }
         }
     }

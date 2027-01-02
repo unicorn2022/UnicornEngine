@@ -27,6 +27,8 @@ public:
     FGPUCullStats GetLastCullStats() const;
     static bool GForceDisableMeshShader;
     bool IsUsingMeshShader() const { return bUseMeshShaderPath; }
+    FRHIBufferRef GetVSMShadowClusterBuffer() const { return VSMShadowClusterBuffer; }
+    FRHIBufferRef GetVSMShadowClusterCountBuffer() const { return VSMShadowClusterCountBuffer; }
 
     // Orchestrates 5 RDG passes:
     //   1. Phase1 Cull & Raster (Frustum + Prev-frame Hi-Z -> VisibilityBuffer + SceneDepth)
@@ -64,6 +66,9 @@ private:
     FRHIComputePipelineStateRef InitPersistentQueuePSO;
     FRHIComputePipelineStateRef PersistentHierarchyCullPSO;
     FRHIBufferRef PersistentQueueStateBuffer;
+    FRHIBufferRef VSMShadowClusterBuffer;
+    FRHIBufferRef VSMShadowClusterCountBuffer;
+    FRHIBufferRef MultiViewShadowUniformBuffers[GMaxFramesInFlight];
     FRHIComputePipelineStateRef Phase1ClusterCullPSO;
     FRHIComputePipelineStateRef Phase2ClusterCullPSO;
     FRHIComputePipelineStateRef HiZMip0PSO;

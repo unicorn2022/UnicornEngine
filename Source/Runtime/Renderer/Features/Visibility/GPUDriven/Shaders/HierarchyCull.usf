@@ -30,7 +30,7 @@ struct FHierarchyCullPC
     uint HiZWidth;
     uint HiZHeight;
     uint HiZMipCount;
-    uint Flags; // bit0=bUseHiZ, bit1=bUsePrevVP, bit2=bResetOutCount, bit3=bEnableConeCull, bit4=bEnableSWRaster, bit5=bOneGroupPerItem
+    uint Flags; // bit0=bUseHiZ, bit1=bUsePrevVP, bit2=bResetOutCount, bit3=bEnableConeCull, bit4=bEnableSWRaster, bit5=bOneGroupPerItem, bit6=bEnableMultiViewVSM
     uint OccludedBufIdx;
     uint OccludedCountBufIdx;
     uint VisibleClustersBufIdx;
@@ -66,6 +66,85 @@ bool TestSphereFrustum(in FVisCullCameraGPU CamU, float3 Center, float Radius)
         }
     }
     return true;
+}
+
+static const uint kCandidateNodeShadowOnlyFlag = 0x40000000u;
+
+bool HasInstanceMovedSincePrevFrame(float4x4 CurrM, float4x4 PrevM)
+{
+    float3 TD = float3(CurrM._14 - PrevM._14, CurrM._24 - PrevM._24, CurrM._34 - PrevM._34);
+    float3 R0 = float3(CurrM._11 - PrevM._11, CurrM._21 - PrevM._21, CurrM._31 - PrevM._31);
+    return (dot(TD, TD) > 1e-4) || (dot(R0, R0) > 1e-5);
+}
+
+bool TestSphereVSMDirtyPages(
+    in FMultiViewShadowCullUniformGPU MVU,
+    float3 WorldCenter,
+    float WorldRadius,
+    bool bDynamicMoved)
+{
+    if (MVU.bHasActiveVSMView == 0u || MVU.VSMPageTableBufIdx == 0xFFFFFFFFu || MVU.VirtualPageDim == 0u)
+    {
+        return false;
+    }
+    if (WorldRadius < 0.0)
+    {
+        return false;
+    }
+
+    float4x4 LightVP = UnpackMat4(MVU.LightViewProj0);
+    float4 LClip = mul(LightVP, float4(WorldCenter, 1.0));
+    float WSpan = WorldRadius * length(float3(LightVP._41, LightVP._42, LightVP._43));
+    float MinW = LClip.w - WSpan;
+    if (LClip.w + WSpan <= 1e-4)
+    {
+        return false;
+    }
+
+    float2 UVMin = float2(0.0, 0.0);
+    float2 UVMax = float2(1.0, 1.0);
+    if (MinW > 1e-3)
+    {
+        float InvW = 1.0 / MinW;
+        float RadNDCX = WorldRadius * length(float3(LightVP._11, LightVP._12, LightVP._13)) * InvW;
+        float RadNDCY = WorldRadius * length(float3(LightVP._21, LightVP._22, LightVP._23)) * InvW;
+        float2 CenterNDC = LClip.xy / max(LClip.w, 1e-3);
+        float2 NDCMin = CenterNDC - float2(RadNDCX, RadNDCY);
+        float2 NDCMax = CenterNDC + float2(RadNDCX, RadNDCY);
+        if (NDCMax.x < -1.0 || NDCMin.x > 1.0 || NDCMax.y < -1.0 || NDCMin.y > 1.0)
+        {
+            return false;
+        }
+        UVMin = clamp(NDCMin * 0.5 + 0.5, 0.0, 1.0);
+        UVMax = clamp(NDCMax * 0.5 + 0.5, 0.0, 1.0);
+    }
+
+    uint MaxDimIdx = MVU.VirtualPageDim - 1u;
+    uint2 PMin = min(uint2(UVMin * float(MVU.VirtualPageDim)), uint2(MaxDimIdx, MaxDimIdx));
+    uint2 PMax = min(uint2(UVMax * float(MVU.VirtualPageDim)), uint2(MaxDimIdx, MaxDimIdx));
+    uint SpanX = PMax.x - PMin.x + 1u;
+    uint SpanY = PMax.y - PMin.y + 1u;
+    uint StepX = max(1u, (SpanX + 3u) / 4u);
+    uint StepY = max(1u, (SpanY + 3u) / 4u);
+
+    ByteAddressBuffer PageTable = BindlessBuffers[NonUniformResourceIndex(MVU.VSMPageTableBufIdx)];
+    // Static geometry only needs shadow clusters on uncached/dirty VSM pages (bit2=4u or requested-uncached);
+    // moving dynamic instances cast into any active/cached VSM page (bits 0..2 = 7u).
+    uint ActiveMask = bDynamicMoved ? 7u : 4u;
+    for (uint py = PMin.y; py <= PMax.y; py += StepY)
+    {
+        for (uint px = PMin.x; px <= PMax.x; px += StepX)
+        {
+            uint FlatPage = py * MVU.VirtualPageDim + px;
+            uint Packed = PageTable.Load<FVSMVirtualPageEntryGPU>(FlatPage * sizeof(FVSMVirtualPageEntryGPU)).PackedEntry;
+            bool bUncachedReq = ((Packed & 1u) != 0u) && ((Packed & 2u) == 0u);
+            if (bUncachedReq || ((Packed & ActiveMask) != 0u))
+            {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 float ComputeProjectedErrorPx(float3 WorldCenter, float ErrorWorld, in FVisCullCameraGPU CamU, float ProjScaleY)
@@ -184,17 +263,30 @@ void InstanceCullCS(uint3 DTid : SV_DispatchThreadID)
     FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstID * sizeof(FGPUSceneInstance));
     float3 Center = float3(Inst.WorldBoundsSphere[0], Inst.WorldBoundsSphere[1], Inst.WorldBoundsSphere[2]);
     float Radius = Inst.WorldBoundsSphere[3];
-
-    if (!TestSphereFrustum(CamU, Center, Radius))
+    if (Radius < 0.0)
     {
         return;
     }
 
-    // UE 5.9 Instance-Level Two-Phase Prev-Hi-Z Pre-Cull: skip entire 4-ary BVH traversal for occluded buildings/props!
-    if ((PC.Flags & 1u) != 0u && PC.OccludedBufIdx != 0xFFFFFFFFu && PC.OccludedCountBufIdx != 0xFFFFFFFFu)
+    float4x4 CurrM = UnpackMat4FromArray(Inst.WorldMatrix);
+    float4x4 PrevM = UnpackMat4FromArray(Inst.PrevWorldMatrix);
+    bool bMainFrustum = TestSphereFrustum(CamU, Center, Radius);
+    bool bShadowView  = false;
+    if ((PC.Flags & 64u) != 0u && PC.CountInBufIdx != 0xFFFFFFFFu)
     {
-        float4x4 CurrM = UnpackMat4FromArray(Inst.WorldMatrix);
-        float4x4 PrevM = UnpackMat4FromArray(Inst.PrevWorldMatrix);
+        FMultiViewShadowCullUniformGPU MVU = BindlessBuffers[NonUniformResourceIndex(PC.CountInBufIdx)].Load<FMultiViewShadowCullUniformGPU>(0u);
+        bShadowView = TestSphereVSMDirtyPages(MVU, Center, Radius, HasInstanceMovedSincePrevFrame(CurrM, PrevM));
+    }
+
+    if (!bMainFrustum && !bShadowView)
+    {
+        return;
+    }
+
+    bool bMainDeferredToPhase2 = false;
+    // UE 5.9 Instance-Level Two-Phase Prev-Hi-Z Pre-Cull: skip main-view BVH traversal for occluded buildings/props!
+    if (bMainFrustum && (PC.Flags & 1u) != 0u && PC.OccludedBufIdx != 0xFFFFFFFFu && PC.OccludedCountBufIdx != 0xFFFFFFFFu)
+    {
         float CurrScale = MaxAxisScale(CurrM);
         float PrevScale = MaxAxisScale(PrevM);
         float3 TransDelta = float3(PrevM._14 - CurrM._14, PrevM._24 - CurrM._24, PrevM._34 - CurrM._34);
@@ -221,12 +313,17 @@ void InstanceCullCS(uint3 DTid : SV_DispatchThreadID)
                 OccElem.Value = InstID;
                 OccInstOut.Store<FUIntElemGPU>(OutSlot * sizeof(FUIntElemGPU), OccElem);
             }
-            return;
+            if (!bShadowView)
+            {
+                return;
+            }
+            bMainDeferredToPhase2 = true;
         }
     }
 
     FUIntElemGPU RootElem = RootBuf.Load<FUIntElemGPU>(InstID * sizeof(FUIntElemGPU));
-    uint RootNodeIdx = RootElem.Value;
+    bool bShadowOnlyRoot = (!bMainFrustum) || bMainDeferredToPhase2;
+    uint RootNodeIdx = (RootElem.Value & 0x3FFFFFFFu) | (bShadowOnlyRoot ? kCandidateNodeShadowOnlyFlag : 0u);
     uint WriteIdx = 0u;
     CountOut.InterlockedAdd(0u, 1u, WriteIdx);
     if (WriteIdx < PC.MaxQueueCapacity)
@@ -453,6 +550,12 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
     RWByteAddressBuffer ClusterCountOut = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawCountBufIdx)];
 
     FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
+    const bool bMultiViewVSM = ((PC.Flags & 64u) != 0u) && (PC.CountInBufIdx != 0xFFFFFFFFu);
+    FMultiViewShadowCullUniformGPU MVU = (FMultiViewShadowCullUniformGPU)0;
+    if (bMultiViewVSM)
+    {
+        MVU = BindlessBuffers[NonUniformResourceIndex(PC.CountInBufIdx)].Load<FMultiViewShadowCullUniformGPU>(0u);
+    }
     const uint Cap = max(PC.MaxQueueCapacity, 1u);
 
     // Bounded persistent work-stealing loop (drains arbitrary-depth 4-ary DAG in a single dispatch)
@@ -500,8 +603,10 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
         }
 
         bool bHasNode = (GTid.x < PoppedCount);
-        uint SpawnInternal = 0u;
-        uint SpawnLeaf     = 0u;
+        uint SpawnInternal   = 0u;
+        uint SpawnLeaf       = 0u;
+        uint SpawnShadowLeaf = 0u;
+        uint ChildNodeFlags  = 0u;
         FGPUCandidateNode Entry = (FGPUCandidateNode)0;
         FGPUBVHNode Node = (FGPUBVHNode)0;
 
@@ -509,55 +614,95 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
         {
             uint RingSlot = (gsBatchHead + GTid.x) % Cap;
             Entry = RingQ.Load<FGPUCandidateNode>(RingSlot * sizeof(FGPUCandidateNode));
+            bool bShadowOnlySubtree = (Entry.NodeIndex & kCandidateNodeShadowOnlyFlag) != 0u;
+            uint CleanNodeIdx = Entry.NodeIndex & (~kCandidateNodeShadowOnlyFlag);
+
+            // Single shared BVH node & instance fetch serves BOTH Main Camera (bit0) and VSM Dirty Shadow Views (bit1..31)!
             FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Entry.InstanceID * sizeof(FGPUSceneInstance));
-            Node = BVHBuf.Load<FGPUBVHNode>(Entry.NodeIndex * sizeof(FGPUBVHNode));
+            Node = BVHBuf.Load<FGPUBVHNode>(CleanNodeIdx * sizeof(FGPUBVHNode));
 
             float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
             float MaxScale  = MaxAxisScale(WorldM);
             float3 LocalC   = float3(Node.BoundsCenter[0], Node.BoundsCenter[1], Node.BoundsCenter[2]);
             float3 WorldC   = mul(WorldM, float4(LocalC, 1.0)).xyz;
             float  WorldR   = Node.BoundsRadius * MaxScale;
+            float3 LODWorldC = mul(WorldM, float4(Node.LODBoundsCenter[0], Node.LODBoundsCenter[1], Node.LODBoundsCenter[2], 1.0)).xyz;
 
-            bool bKeep = TestSphereFrustum(CamU, WorldC, WorldR);
-            if (bKeep && PC.ProjScaleY > 0.0 && PC.PixelErrorThreshold > 0.0)
+            uint ViewMask = 0u;
+            if (!bShadowOnlySubtree && TestSphereFrustum(CamU, WorldC, WorldR))
             {
-                float3 LODWorldC = mul(WorldM, float4(Node.LODBoundsCenter[0], Node.LODBoundsCenter[1], Node.LODBoundsCenter[2], 1.0)).xyz;
-                float MinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY);
-                float MaxParentErrPx = (Node.MaxParentLODError >= 1e20)
-                    ? 1e30
-                    : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY);
-                if (MinErrPx > PC.PixelErrorThreshold || MaxParentErrPx <= PC.PixelErrorThreshold)
+                bool bMainLODKeep = true;
+                if (PC.ProjScaleY > 0.0 && PC.PixelErrorThreshold > 0.0)
                 {
-                    bKeep = false;
+                    float MinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY);
+                    float MaxParentErrPx = (Node.MaxParentLODError >= 1e20)
+                        ? 1e30
+                        : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY);
+                    if (MinErrPx > PC.PixelErrorThreshold || MaxParentErrPx <= PC.PixelErrorThreshold)
+                    {
+                        bMainLODKeep = false;
+                    }
+                }
+                if (bMainLODKeep)
+                {
+                    ViewMask |= 1u;
                 }
             }
 
-            if (bKeep)
+            if (bMultiViewVSM)
+            {
+                float4x4 PrevM = UnpackMat4FromArray(Inst.PrevWorldMatrix);
+                if (TestSphereVSMDirtyPages(MVU, WorldC, WorldR, HasInstanceMovedSincePrevFrame(WorldM, PrevM)))
+                {
+                    bool bShadowLODKeep = true;
+                    if (MVU.ShadowErrorScalePx > 0.0 && MVU.ShadowMaxPixelError > 0.0)
+                    {
+                        float ShMinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, MVU.ShadowErrorScalePx);
+                        float ShMaxParentErrPx = (Node.MaxParentLODError >= 1e20)
+                            ? 1e30
+                            : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, MVU.ShadowErrorScalePx);
+                        if (ShMinErrPx > MVU.ShadowMaxPixelError || ShMaxParentErrPx <= MVU.ShadowMaxPixelError)
+                        {
+                            bShadowLODKeep = false;
+                        }
+                    }
+                    if (bShadowLODKeep)
+                    {
+                        ViewMask |= 2u;
+                    }
+                }
+            }
+
+            if (ViewMask != 0u)
             {
                 uint Count = Node.ChildCount & 0x7FFFFFFFu;
                 if ((Node.ChildCount & 0x80000000u) != 0u)
                 {
                     float LeafPri = ComputeProjectedErrorPx(WorldC, max(Node.MinLODError, 0.01) * MaxScale, CamU, max(PC.ProjScaleY, 1.0));
+                    uint ResolvedCount = 0u;
                     if (Count > 0u && CheckOrRequestNaniteClusterPage(Node.ChildOffset, Entry.InstanceID, LeafPri))
                     {
-                        SpawnLeaf = Count;
+                        ResolvedCount = Count;
                     }
                     else if (Entry.InstanceID < Cap && Inst.MeshletCount > 0u)
                     {
                         // Coarse Root Page fallback: emit resident coarse cluster at end of model's DAG while fine 128KB page streams in!
                         uint FallbackCluster = Inst.MeshletOffset + Inst.MeshletCount - 1u;
                         Node.ChildOffset = FallbackCluster;
-                        SpawnLeaf = 1u;
+                        ResolvedCount = 1u;
                     }
+                    if ((ViewMask & 1u) != 0u) SpawnLeaf = ResolvedCount;
+                    if ((ViewMask & 2u) != 0u) SpawnShadowLeaf = ResolvedCount;
                 }
                 else
                 {
                     SpawnInternal = Count;
+                    ChildNodeFlags = ((ViewMask & 1u) == 0u) ? kCandidateNodeShadowOnlyFlag : 0u;
                 }
             }
         }
 
-        // 1. Coalesce leaf cluster emissions across wave
+        // 1a. Coalesce Main-View leaf cluster emissions across wave
         uint LeafWaveOff = WavePrefixSum(SpawnLeaf);
         uint LeafWaveTot = WaveActiveSum(SpawnLeaf);
         uint LeafBase    = 0u;
@@ -578,6 +723,34 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
             }
         }
 
+        // 1b. Coalesce VSM Dirty-Page Shadow leaf cluster emissions across wave (single shared DAG pass!)
+        uint ShWaveOff = WavePrefixSum(SpawnShadowLeaf);
+        uint ShWaveTot = WaveActiveSum(SpawnShadowLeaf);
+        if (bMultiViewVSM && ShWaveTot > 0u &&
+            MVU.ShadowClusterOutBufIdx != 0xFFFFFFFFu && MVU.ShadowClusterCountBufIdx != 0xFFFFFFFFu)
+        {
+            RWByteAddressBuffer ShadowOutBuf = BindlessRWBuffers[NonUniformResourceIndex(MVU.ShadowClusterOutBufIdx)];
+            RWByteAddressBuffer ShadowCntBuf = BindlessRWBuffers[NonUniformResourceIndex(MVU.ShadowClusterCountBufIdx)];
+            uint ShBase = 0u;
+            if (WaveIsFirstLane())
+            {
+                ShadowCntBuf.InterlockedAdd(0u, ShWaveTot, ShBase);
+            }
+            uint MyShBase = WaveReadLaneFirst(ShBase) + ShWaveOff;
+            uint MaxShCap = max(MVU.MaxShadowClusters, 1u);
+            for (uint ks = 0u; ks < SpawnShadowLeaf; ++ks)
+            {
+                uint ShSlot = MyShBase + ks;
+                if (ShSlot < MaxShCap)
+                {
+                    FGPUMeshletInstance ShCand;
+                    ShCand.InstanceID      = Entry.InstanceID;
+                    ShCand.GlobalMeshletID = Node.ChildOffset + ks;
+                    ShadowOutBuf.Store<FGPUMeshletInstance>(ShSlot * sizeof(FGPUMeshletInstance), ShCand);
+                }
+            }
+        }
+
         // 2. Coalesce internal child BVH node pushes back into MPMP ring queue
         uint ChildWaveOff = WavePrefixSum(SpawnInternal);
         uint ChildWaveTot = WaveActiveSum(SpawnInternal);
@@ -595,7 +768,7 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
             uint RingOut = (MyChildBase + kc) % Cap;
             FGPUCandidateNode Child;
             Child.InstanceID = Entry.InstanceID;
-            Child.NodeIndex  = Node.ChildOffset + kc;
+            Child.NodeIndex  = ((Node.ChildOffset + kc) & (~kCandidateNodeShadowOnlyFlag)) | ChildNodeFlags;
             RingQ.Store<FGPUCandidateNode>(RingOut * sizeof(FGPUCandidateNode), Child);
         }
 

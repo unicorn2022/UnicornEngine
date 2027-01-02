@@ -181,6 +181,20 @@ struct FSpecReSTIRHotReservoirGPU
     UNICORN_UINT   PackedSampleNormalOct16;// 28..31 (Oct16x2 secondary surface normal n2)
 };
 
+// 96-byte Multi-View Persistent Hierarchy Cull VSM Dirty Shadow Frustum Contract
+struct FMultiViewShadowCullUniformGPU
+{
+    FShaderMat4  LightViewProj0;           //  0..63  (Directional VSM 16K virtual shadow projection)
+    UNICORN_UINT VSMPageTableBufIdx;       // 64..67  (FVSMVirtualPageEntryGPU 128x128 page table)
+    UNICORN_UINT ShadowClusterOutBufIdx;   // 68..71  (Output FGPUMeshletInstance shadow clusters hitting dirty VSM pages)
+    UNICORN_UINT ShadowClusterCountBufIdx; // 72..75  (Atomic surviving VSM shadow cluster counter)
+    UNICORN_UINT VirtualPageDim;           // 76..79  (128 -> 16,384^2 virtual shadow map)
+    float        ShadowErrorScalePx;       // 80..83  (Texels per clip unit for shadow LOD cut)
+    float        ShadowMaxPixelError;      // 84..87  (Shadow cluster LOD error threshold, e.g. 2.0 px)
+    UNICORN_UINT MaxShadowClusters;        // 88..91  (Buffer capacity)
+    UNICORN_UINT bHasActiveVSMView;        // 92..95  (1 = Multi-View VSM dirty page culling enabled)
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -201,6 +215,7 @@ static_assert(sizeof(FVisTileBinCountersGPU) == 16, "FVisTileBinCountersGPU must
 static_assert(sizeof(FNanitePageTableEntryGPU) == 16, "FNanitePageTableEntryGPU must be 16 bytes");
 static_assert(sizeof(FNanitePageFaultRequestGPU) == 16, "FNanitePageFaultRequestGPU must be 16 bytes");
 static_assert(sizeof(FSpecReSTIRHotReservoirGPU) == 32, "FSpecReSTIRHotReservoirGPU must be 32 bytes");
+static_assert(sizeof(FMultiViewShadowCullUniformGPU) == 96, "FMultiViewShadowCullUniformGPU must be 96 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 
