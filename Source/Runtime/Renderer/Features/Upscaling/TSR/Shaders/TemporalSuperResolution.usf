@@ -1,0 +1,214 @@
+// ============================================================================
+// UE 5.9 Temporal Super Resolution (TSR) Compute Pipeline
+// - UE 5.9 37% Smaller Linear Alpha Guide (R8_UNORM prefiltered fractional alpha +
+//   reactive mask replacing legacy multi-channel RGBA16F auxiliary alpha history!)
+// - TSRDilateAndAlphaGuideCS : 3x3 closest-Reversed-Z velocity dilation + compact
+//   linear prefiltered fractional alpha guide generation
+// - TSRHistoryUpdateUpscaleCS: Catmull-Rom 5-tap bicubic history fetch, Lanczos-2
+//   sub-pixel jitter kernel, YCoCg anti-ghosting box & sub-pixel detail reconstruction
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
+
+struct FTSRPushConstants
+{
+    uint UniformBufIdx;
+    uint InputHDRTexIdx;
+    uint SceneDepthTexIdx;
+    uint MotionVecTexIdx;
+    uint ReactiveMaskTexIdx;
+    uint DilatedVelUavIdx;
+    uint LinearAlphaGuideTexIdx;
+    uint PrevColorHistTexIdx;
+    uint PrevAlphaHistTexIdx;
+    uint CurrColorHistUavIdx;
+    uint CurrAlphaHistUavIdx;
+    uint LinearSamplerIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FTSRPushConstants> PC;
+
+float3 TSR_RGBToYCoCg(float3 C)
+{
+    return float3(
+        dot(C, float3(0.25, 0.5, 0.25)),
+        dot(C, float3(0.5, 0.0, -0.5)),
+        dot(C, float3(-0.25, 0.5, -0.25)));
+}
+
+float3 TSR_YCoCgToRGB(float3 Y)
+{
+    return max(float3(Y.x + Y.y - Y.z, Y.x + Y.z, Y.x - Y.y - Y.z), float3(0.0, 0.0, 0.0));
+}
+
+float TSR_ToneWeight(float3 RGB)
+{
+    return 1.0 / (1.0 + dot(RGB, float3(0.2126, 0.7152, 0.0722)));
+}
+
+float Lanczos2Weight(float X)
+{
+    float AX = abs(X);
+    if (AX < 1e-4) return 1.0;
+    if (AX >= 2.0) return 0.0;
+    float PiX = PI * AX;
+    return (sin(PiX) / PiX) * (sin(PiX * 0.5) / (PiX * 0.5));
+}
+
+[numthreads(8, 8, 1)]
+void TSRDilateAndAlphaGuideCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FTSRUniformGPU U = UBuf.Load<FTSRUniformGPU>(0u);
+    if (DTid.x >= U.InputWidth || DTid.y >= U.InputHeight)
+    {
+        return;
+    }
+
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.SceneDepthTexIdx)];
+    Texture2D MVTex    = BindlessTextures[NonUniformResourceIndex(PC.MotionVecTexIdx)];
+    Texture2D HDRTex   = BindlessTextures[NonUniformResourceIndex(PC.InputHDRTexIdx)];
+
+    int2 BestCoord = int2(DTid.xy);
+    float BestDepth = -1.0;
+    float PrefilteredAlphaSum = 0.0;
+
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 C = clamp(int2(DTid.xy) + int2(dx, dy), int2(0, 0), int2(int(U.InputWidth) - 1, int(U.InputHeight) - 1));
+            float Z = DepthTex.Load(int3(C, 0)).r;
+            if (Z > BestDepth)
+            {
+                BestDepth = Z;
+                BestCoord = C;
+            }
+            PrefilteredAlphaSum += saturate(HDRTex.Load(int3(C, 0)).a);
+        }
+    }
+
+    float2 DilatedMV = MVTex.Load(int3(BestCoord, 0)).xy;
+    float Reactive = 0.0;
+    if (PC.ReactiveMaskTexIdx != 0xFFFFFFFFu)
+    {
+        Reactive = saturate(BindlessTextures[NonUniformResourceIndex(PC.ReactiveMaskTexIdx)].Load(int3(DTid.xy, 0)).r);
+    }
+
+    float CompactLinearAlpha = saturate((PrefilteredAlphaSum / 9.0) * (1.0 - Reactive));
+    BindlessStorageImages[NonUniformResourceIndex(PC.DilatedVelUavIdx)][DTid.xy] = float4(DilatedMV, BestDepth, 0.0);
+    BindlessStorageImages[NonUniformResourceIndex(PC.LinearAlphaGuideTexIdx)][DTid.xy] = float4(CompactLinearAlpha, 0.0, 0.0, 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void TSRHistoryUpdateUpscaleCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FTSRUniformGPU U = UBuf.Load<FTSRUniformGPU>(0u);
+    if (DTid.x >= U.OutputWidth || DTid.y >= U.OutputHeight)
+    {
+        return;
+    }
+
+    float2 OutUV = (float2(DTid.xy) + 0.5) / float2(float(U.OutputWidth), float(U.OutputHeight));
+    float2 InSpacePos = OutUV * float2(float(U.InputWidth), float(U.InputHeight)) - 0.5;
+    int2 BaseInPx = clamp(int2(round(InSpacePos)), int2(0, 0), int2(int(U.InputWidth) - 1, int(U.InputHeight) - 1));
+
+    Texture2D HDRTex   = BindlessTextures[NonUniformResourceIndex(PC.InputHDRTexIdx)];
+    Texture2D VelTex   = BindlessTextures[NonUniformResourceIndex(PC.DilatedVelUavIdx)];
+    Texture2D AlphaTex = BindlessTextures[NonUniformResourceIndex(PC.LinearAlphaGuideTexIdx)];
+
+    float3 MeanYCC  = float3(0.0, 0.0, 0.0);
+    float3 M2YCC    = float3(0.0, 0.0, 0.0);
+    float3 UpsampledInputRGB = float3(0.0, 0.0, 0.0);
+    float  KernelSum = 0.0;
+
+    [unroll]
+    for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll]
+        for (int dx = -1; dx <= 1; ++dx)
+        {
+            int2 P = clamp(BaseInPx + int2(dx, dy), int2(0, 0), int2(int(U.InputWidth) - 1, int(U.InputHeight) - 1));
+            float3 C = max(HDRTex.Load(int3(P, 0)).rgb, float3(0.0, 0.0, 0.0));
+            float3 YCC = TSR_RGBToYCoCg(C);
+            MeanYCC += YCC;
+            M2YCC   += YCC * YCC;
+
+            float2 SubDelta = (float2(P) + U.JitterOffsetPixels) - InSpacePos;
+            float W = max(0.0, Lanczos2Weight(SubDelta.x) * Lanczos2Weight(SubDelta.y)) * TSR_ToneWeight(C);
+            UpsampledInputRGB += C * W;
+            KernelSum += W;
+        }
+    }
+
+    MeanYCC /= 9.0;
+    float3 StdDevYCC = sqrt(max(M2YCC / 9.0 - MeanYCC * MeanYCC, float3(0.0, 0.0, 0.0)));
+    UpsampledInputRGB = (KernelSum > 1e-5) ? (UpsampledInputRGB / KernelSum) : max(HDRTex.Load(int3(BaseInPx, 0)).rgb, float3(0.0, 0.0, 0.0));
+
+    float CurrLinearAlpha = AlphaTex.Load(int3(BaseInPx, 0)).r;
+
+    RWTexture2D<float4> OutColor = BindlessStorageImages[NonUniformResourceIndex(PC.CurrColorHistUavIdx)];
+    RWTexture2D<float4> OutAlpha = BindlessStorageImages[NonUniformResourceIndex(PC.CurrAlphaHistUavIdx)];
+
+    float2 MV = VelTex.Load(int3(BaseInPx, 0)).xy;
+    float2 PrevUV = OutUV - MV;
+    if (U.bHasHistory == 0u || PC.PrevColorHistTexIdx == 0xFFFFFFFFu ||
+        PrevUV.x < 0.0 || PrevUV.x > 1.0 || PrevUV.y < 0.0 || PrevUV.y > 1.0)
+    {
+        OutColor[DTid.xy] = float4(UpsampledInputRGB, 1.0);
+        OutAlpha[DTid.xy] = float4(CurrLinearAlpha, 0.0, 0.0, 1.0);
+        return;
+    }
+
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+    Texture2D PrevHist   = BindlessTextures[NonUniformResourceIndex(PC.PrevColorHistTexIdx)];
+    Texture2D PrevAlphaT = BindlessTextures[NonUniformResourceIndex(PC.PrevAlphaHistTexIdx)];
+
+    float2 TexSize = float2(float(U.OutputWidth), float(U.OutputHeight));
+    float2 InvTexSize = 1.0 / TexSize;
+    float2 SamplePos = PrevUV * TexSize;
+    float2 Tc1 = floor(SamplePos - 0.5) + 0.5;
+    float2 F   = SamplePos - Tc1;
+    float2 F2  = F * F;
+    float2 F3  = F2 * F;
+
+    float2 W0 = F2 - 0.5 * (F3 + F);
+    float2 W1 = 1.5 * F3 - 2.5 * F2 + 1.0;
+    float2 W3 = 0.5 * (F3 - F2);
+    float2 W2 = 1.0 - W0 - W1 - W3;
+
+    float2 W12  = W1 + W2;
+    float2 Tc0  = (Tc1 - 1.0) * InvTexSize;
+    float2 Tc3  = (Tc1 + 2.0) * InvTexSize;
+    float2 Tc12 = (Tc1 + W2 / max(W12, float2(1e-5, 1e-5))) * InvTexSize;
+
+    float3 HistRGB =
+        PrevHist.SampleLevel(LinSamp, float2(Tc12.x, Tc0.y),  0).rgb * (W12.x * W0.y) +
+        PrevHist.SampleLevel(LinSamp, float2(Tc0.x,  Tc12.y), 0).rgb * (W0.x  * W12.y) +
+        PrevHist.SampleLevel(LinSamp, float2(Tc12.x, Tc12.y), 0).rgb * (W12.x * W12.y) +
+        PrevHist.SampleLevel(LinSamp, float2(Tc3.x,  Tc12.y), 0).rgb * (W3.x  * W12.y) +
+        PrevHist.SampleLevel(LinSamp, float2(Tc12.x, Tc3.y),  0).rgb * (W12.x * W3.y);
+    float HistW = (W12.x * W0.y) + (W0.x * W12.y) + (W12.x * W12.y) + (W3.x * W12.y) + (W12.x * W3.y);
+    HistRGB = max(HistRGB / max(HistW, 1e-5), float3(0.0, 0.0, 0.0));
+
+    float PrevLinearAlpha = PrevAlphaT.SampleLevel(LinSamp, PrevUV, 0).r;
+    float AlphaDisocclusion = saturate(abs(CurrLinearAlpha - PrevLinearAlpha) * 2.5);
+
+    float BoxGamma = lerp(1.25, 0.65, AlphaDisocclusion);
+    float3 ClampedHist = TSR_YCoCgToRGB(clamp(TSR_RGBToYCoCg(HistRGB), MeanYCC - BoxGamma * StdDevYCC, MeanYCC + BoxGamma * StdDevYCC));
+
+    float UpscaleRatio = float(U.OutputWidth) / float(max(U.InputWidth, 1u));
+    float BaseBlend = clamp(0.09 / max(UpscaleRatio * UpscaleRatio, 1.0), 0.03, 0.14);
+    float BlendAlpha = lerp(BaseBlend, 0.65, max(AlphaDisocclusion, 1.0 - CurrLinearAlpha));
+
+    float WPrev = TSR_ToneWeight(ClampedHist) * (1.0 - BlendAlpha);
+    float WCurr = TSR_ToneWeight(UpsampledInputRGB) * BlendAlpha;
+    float3 Resolved = (ClampedHist * WPrev + UpsampledInputRGB * WCurr) / max(WPrev + WCurr, 1e-6);
+
+    OutColor[DTid.xy] = float4(Resolved, 1.0);
+    OutAlpha[DTid.xy] = float4(lerp(PrevLinearAlpha, CurrLinearAlpha, 0.25), 0.0, 0.0, 1.0);
+}

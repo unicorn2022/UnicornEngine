@@ -1,0 +1,111 @@
+// ============================================================================
+// UE 5.9 Single-Pass Downsample (SPD) Karis-Weighted Energy-Preserving Bloom
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FBloomSPDPC
+{
+    uint SrcHDRTexIdx;
+    uint Mip0UavIdx;
+    uint Mip1UavIdx;
+    uint Mip2UavIdx;
+    uint Mip3UavIdx;
+    uint LinearSamplerIdx;
+    uint Mip0Width;
+    uint Mip0Height;
+    float BloomThreshold;
+    float SoftKnee;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FBloomSPDPC> PC;
+
+groupshared float3 gsBloomTile[16][16];
+
+float3 SoftThresholdKaris(float3 C, float Threshold, float Knee)
+{
+    C = float3(
+        (C.r >= 0.0 && C.r <= 65504.0) ? C.r : 0.0,
+        (C.g >= 0.0 && C.g <= 65504.0) ? C.g : 0.0,
+        (C.b >= 0.0 && C.b <= 65504.0) ? C.b : 0.0);
+    C = clamp(C, float3(0.0, 0.0, 0.0), float3(256.0, 256.0, 256.0));
+    float Brightness = max(C.r, max(C.g, C.b));
+    float Soft = clamp(Brightness - Threshold + Knee, 0.0, 2.0 * Knee);
+    Soft = (Soft * Soft) / max(4.0 * Knee, 1e-4);
+    float Contrib = max(Soft, Brightness - Threshold) / max(Brightness, 1e-4);
+    float3 Bright = C * max(Contrib, 0.0);
+    float KarisW = 1.0 / (1.0 + dot(Bright, float3(0.2126, 0.7152, 0.0722)));
+    return Bright * KarisW;
+}
+
+[numthreads(16, 16, 1)]
+void SinglePassBloomDownsampleCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint3 DTid : SV_DispatchThreadID)
+{
+    Texture2D SrcTex     = BindlessTextures[NonUniformResourceIndex(PC.SrcHDRTexIdx)];
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    uint2 M0Coord = min(DTid.xy, uint2(max(PC.Mip0Width, 1u) - 1u, max(PC.Mip0Height, 1u) - 1u));
+    float2 UV = (float2(M0Coord) + 0.5) / float2(float(max(PC.Mip0Width, 1u)), float(max(PC.Mip0Height, 1u)));
+    float2 Texel = 0.5 / float2(float(max(PC.Mip0Width, 1u)), float(max(PC.Mip0Height, 1u)));
+
+    float3 A = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV + float2(-Texel.x, -Texel.y), 0).rgb, PC.BloomThreshold, PC.SoftKnee);
+    float3 B = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV + float2( Texel.x, -Texel.y), 0).rgb, PC.BloomThreshold, PC.SoftKnee);
+    float3 C = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV + float2(-Texel.x,  Texel.y), 0).rgb, PC.BloomThreshold, PC.SoftKnee);
+    float3 D = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV + float2( Texel.x,  Texel.y), 0).rgb, PC.BloomThreshold, PC.SoftKnee);
+    float3 E = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV, 0).rgb, PC.BloomThreshold, PC.SoftKnee);
+
+    float3 M0 = (A + B + C + D) * 0.125 + E * 0.5;
+    gsBloomTile[GTid.y][GTid.x] = M0;
+
+    if (DTid.x < PC.Mip0Width && DTid.y < PC.Mip0Height)
+    {
+        BindlessStorageImages[NonUniformResourceIndex(PC.Mip0UavIdx)][DTid.xy] = float4(M0, 1.0);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (GTid.x < 8u && GTid.y < 8u)
+    {
+        float3 M1 = 0.25 * (
+            gsBloomTile[GTid.y * 2u][GTid.x * 2u] +
+            gsBloomTile[GTid.y * 2u][GTid.x * 2u + 1u] +
+            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u] +
+            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u + 1u]);
+        gsBloomTile[GTid.y][GTid.x] = M1;
+        uint2 C1 = Gid.xy * 8u + GTid.xy;
+        if (C1.x < max(PC.Mip0Width >> 1u, 1u) && C1.y < max(PC.Mip0Height >> 1u, 1u))
+        {
+            BindlessStorageImages[NonUniformResourceIndex(PC.Mip1UavIdx)][C1] = float4(M1, 1.0);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (GTid.x < 4u && GTid.y < 4u)
+    {
+        float3 M2 = 0.25 * (
+            gsBloomTile[GTid.y * 2u][GTid.x * 2u] +
+            gsBloomTile[GTid.y * 2u][GTid.x * 2u + 1u] +
+            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u] +
+            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u + 1u]);
+        gsBloomTile[GTid.y][GTid.x] = M2;
+        uint2 C2 = Gid.xy * 4u + GTid.xy;
+        if (C2.x < max(PC.Mip0Width >> 2u, 1u) && C2.y < max(PC.Mip0Height >> 2u, 1u))
+        {
+            BindlessStorageImages[NonUniformResourceIndex(PC.Mip2UavIdx)][C2] = float4(M2, 1.0);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (GTid.x < 2u && GTid.y < 2u)
+    {
+        float3 M3 = 0.25 * (
+            gsBloomTile[GTid.y * 2u][GTid.x * 2u] +
+            gsBloomTile[GTid.y * 2u][GTid.x * 2u + 1u] +
+            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u] +
+            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u + 1u]);
+        uint2 C3 = Gid.xy * 2u + GTid.xy;
+        if (C3.x < max(PC.Mip0Width >> 3u, 1u) && C3.y < max(PC.Mip0Height >> 3u, 1u))
+        {
+            BindlessStorageImages[NonUniformResourceIndex(PC.Mip3UavIdx)][C3] = float4(M3, 1.0);
+        }
+    }
+}

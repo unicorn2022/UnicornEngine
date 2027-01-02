@@ -88,6 +88,33 @@ struct FSkyAtmosphereLUTUniformGPU
     float          CameraAltitudeKm;       // 60..63 (0.05 km)
 };
 
+// 160-byte UE 5.9 Temporal Super Resolution (TSR) uniform buffer
+struct FTSRUniformGPU
+{
+    FShaderMat4    InvViewProj;              //   0..63
+    FShaderMat4    PrevViewProj;             //  64..127
+    UNICORN_FLOAT2 JitterOffsetPixels;       // 128..135 (sub-pixel Halton jitter in [-0.5, 0.5])
+    UNICORN_UINT   InputWidth;               // 136..139
+    UNICORN_UINT   InputHeight;              // 140..143
+    UNICORN_UINT   OutputWidth;              // 144..147
+    UNICORN_UINT   OutputHeight;             // 148..151
+    float          HistorySharpness;         // 152..155
+    UNICORN_UINT   bHasHistory;              // 156..159
+};
+
+// 32-byte UE 5.9 256-Bin EV100 Luminance Histogram Auto-Exposure state
+struct FAutoExposureStateGPU
+{
+    float        CurrentExposureScale;       //  0..3
+    float        TargetEV100;                //  4..7
+    float        MinLogLum;                  //  8..11
+    float        InvLogLumRange;             // 12..15
+    float        AdaptationSpeedUp;          // 16..19
+    float        AdaptationSpeedDown;        // 20..23
+    float        DeltaTimeSec;               // 24..27
+    UNICORN_UINT TotalWeightedPixels;        // 28..31
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -99,6 +126,8 @@ static_assert(sizeof(FReSTIRGIColdSampleGPU) == 16, "FReSTIRGIColdSampleGPU must
 static_assert(sizeof(FSHARCCellGPU) == 16, "FSHARCCellGPU must be 16 bytes");
 static_assert(sizeof(FSHARCUniformGPU) == 64, "FSHARCUniformGPU must be 64 bytes");
 static_assert(sizeof(FSkyAtmosphereLUTUniformGPU) == 64, "FSkyAtmosphereLUTUniformGPU must be 64 bytes");
+static_assert(sizeof(FTSRUniformGPU) == 160, "FTSRUniformGPU must be 160 bytes");
+static_assert(sizeof(FAutoExposureStateGPU) == 32, "FAutoExposureStateGPU must be 32 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 

@@ -9,6 +9,10 @@
 #include "GPUDrivenVisibilityPass.h"
 #include "DeferredDecalPass.h"
 #include "CascadedShadowPass.h"
+#include "VirtualShadowMapPass.h"
+#include "MegaLightsPass.h"
+#include "DynamicWindPass.h"
+#include "TSRPass.h"
 #include "StandardDeferredLightingPass.h"
 #include "ClusteredDeferredLightingPass.h"
 #include "ToneMappingPass.h"
@@ -229,6 +233,10 @@ public:
     FGPUDrivenVisibilityPass GPUDrivenVisPass;
     FDeferredDecalPass DeferredDecalPass;
     FCascadedShadowPass CascadedShadowPass;
+    FVirtualShadowMapPass VirtualShadowMapPass;
+    FMegaLightsPass MegaLightsPass;
+    FDynamicWindPass DynamicWindPass;
+    FTSRPass TSRPass;
     FStandardDeferredLightingPass StdDeferredPass;
     FClusteredDeferredLightingPass ClusteredDeferredPass;
     FSSGIPass SSGIPass;

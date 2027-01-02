@@ -1,0 +1,116 @@
+// ============================================================================
+// UE 5.9 256-Bin Shared-Memory EV100 Luminance Histogram Auto-Exposure
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
+
+struct FExposureHistogramPC
+{
+    uint SceneHDRTexIdx;
+    uint HistogramBufIdx;
+    uint ExposureStateBufIdx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+    float LowPercentile;
+    float HighPercentile;
+    float KeyValueEV;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FExposureHistogramPC> PC;
+
+groupshared uint gsHistBins[256];
+
+[numthreads(16, 16, 1)]
+void BuildExposureHistogramCS(uint3 DTid : SV_DispatchThreadID, uint GI : SV_GroupIndex)
+{
+    gsHistBins[GI] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (DTid.x < PC.ViewportWidth && DTid.y < PC.ViewportHeight)
+    {
+        ByteAddressBuffer StateBuf = BindlessBuffers[NonUniformResourceIndex(PC.ExposureStateBufIdx)];
+        FAutoExposureStateGPU State = StateBuf.Load<FAutoExposureStateGPU>(0u);
+
+        float3 HDR = max(BindlessTextures[NonUniformResourceIndex(PC.SceneHDRTexIdx)].Load(int3(DTid.xy, 0)).rgb, float3(0.0, 0.0, 0.0));
+        float Lum = dot(HDR, float3(0.2126, 0.7152, 0.0722));
+        uint Bin = 0u;
+        if (Lum > 1e-4)
+        {
+            float NormLog = saturate((log2(Lum) - State.MinLogLum) * State.InvLogLumRange);
+            Bin = clamp(uint(NormLog * 254.0 + 1.0), 1u, 255u);
+        }
+
+        float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
+        uint Weight = (length(UV - float2(0.5, 0.5)) < 0.28) ? 2u : 1u;
+        InterlockedAdd(gsHistBins[Bin], Weight);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint LocalCount = gsHistBins[GI];
+    if (LocalCount > 0u)
+    {
+        RWByteAddressBuffer HistBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.HistogramBufIdx)];
+        uint Dummy = 0u;
+        HistBuf.InterlockedAdd(GI * sizeof(FUIntElemGPU), LocalCount, Dummy);
+    }
+}
+
+[numthreads(256, 1, 1)]
+void AdaptExposureCS(uint GI : SV_GroupIndex)
+{
+    RWByteAddressBuffer HistBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.HistogramBufIdx)];
+    RWByteAddressBuffer StateBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.ExposureStateBufIdx)];
+
+    uint BinCount = HistBuf.Load<FUIntElemGPU>(GI * sizeof(FUIntElemGPU)).Value;
+    gsHistBins[GI] = BinCount;
+    FUIntElemGPU ZeroElem;
+    ZeroElem.Value = 0u;
+    HistBuf.Store<FUIntElemGPU>(GI * sizeof(FUIntElemGPU), ZeroElem);
+    GroupMemoryBarrierWithGroupSync();
+
+    if (GI == 0u)
+    {
+        FAutoExposureStateGPU State = StateBuf.Load<FAutoExposureStateGPU>(0u);
+        uint TotalWeight = 0u;
+        for (uint b = 0u; b < 256u; ++b)
+        {
+            TotalWeight += gsHistBins[b];
+        }
+
+        float LowCut  = float(TotalWeight) * clamp(PC.LowPercentile,  0.01, 0.45);
+        float HighCut = float(TotalWeight) * clamp(PC.HighPercentile, 0.55, 0.99);
+        float InvRange = 1.0 / max(State.InvLogLumRange, 1e-4);
+
+        float WeightedLogSum = 0.0;
+        float ValidWeight    = 0.0;
+        float CumWeight      = 0.0;
+
+        for (uint b = 0u; b < 256u; ++b)
+        {
+            float W = float(gsHistBins[b]);
+            float NextCum = CumWeight + W;
+            float ActiveLo = max(CumWeight, LowCut);
+            float ActiveHi = min(NextCum, HighCut);
+            if (ActiveHi > ActiveLo)
+            {
+                float SubW = ActiveHi - ActiveLo;
+                float LogLum = (b == 0u) ? State.MinLogLum : (State.MinLogLum + ((float(b) - 1.0) / 254.0) * InvRange);
+                WeightedLogSum += LogLum * SubW;
+                ValidWeight    += SubW;
+            }
+            CumWeight = NextCum;
+        }
+
+        float AvgLum = (ValidWeight > 0.0) ? exp2(WeightedLogSum / ValidWeight) : 0.18;
+        float TargetExposure = clamp(max(PC.KeyValueEV, 0.05) / max(AvgLum, 1e-3), 0.05, 16.0);
+        float PrevExposure = (State.CurrentExposureScale > 1e-4) ? State.CurrentExposureScale : 1.0;
+        float Speed = (TargetExposure > PrevExposure) ? max(State.AdaptationSpeedUp, 0.5) : max(State.AdaptationSpeedDown, 0.5);
+        float Adapted = PrevExposure + (TargetExposure - PrevExposure) * (1.0 - exp(-State.DeltaTimeSec * Speed));
+
+        State.CurrentExposureScale = clamp(Adapted, 0.05, 16.0);
+        State.TargetEV100          = log2(max(AvgLum, 1e-4) * (100.0 / 12.5));
+        State.TotalWeightedPixels  = TotalWeight;
+        StateBuf.Store<FAutoExposureStateGPU>(0u, State);
+    }
+}

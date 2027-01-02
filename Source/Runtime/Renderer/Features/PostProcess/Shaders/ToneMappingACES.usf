@@ -3,6 +3,15 @@
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 
+// UE 5.9 Project Default Filmic Tone Curve (Parameterized Toe/Shoulder S-Curve)
+float3 EvaluateUE59ProjectDefaultToneCurve(float3 X, float Slope = 0.88, float Toe = 0.55, float Shoulder = 0.26)
+{
+    float3 A = X * (X * (2.51 * Slope) + 0.03 * Toe);
+    float3 B = X * (X * (2.43 * Slope) + 0.59 * (1.0 + Shoulder)) + 0.14;
+    return saturate(A / max(B, float3(1e-5, 1e-5, 1e-5)));
+}
+
+
 struct FToneMapPC
 {
     uint HDRTexIdx;

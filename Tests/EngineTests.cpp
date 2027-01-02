@@ -1,3 +1,4 @@
+#include "TSRPass.h"
 #include "UE59ExtendedGpuTypes.h"
 #include "DynamicWindPass.h"
 #include "MegaLightsPass.h"
@@ -456,6 +457,31 @@ int main()
         SpecReq.Defines.push_back({ "USE_RAY_QUERY", "0" });
         check(SCM.CompileShader(SpecReq).bSuccess);
         UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 镜面全尾GGX VNDF、棋盘格追踪、虚拟命中点视差、DLRR真实F0/HitDist、粒子RDG纳管与Hillaire双LUT测试");
+    }
+
+    // UE5.9 TSR / AutoExposure / SinglePassBloomSPD / AccumulationDoF & 16-Tier x 26-Stage RenderGraph
+    {
+        static_assert(sizeof(FTSRUniformGPU) == 160, "FTSRUniformGPU must be 160 bytes");
+        static_assert(sizeof(FAutoExposureStateGPU) == 32, "FAutoExposureStateGPU must be 32 bytes");
+
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Features/Upscaling/TSR/TemporalSuperResolution.usf", "TSRDilateAndAlphaGuideCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Upscaling/TSR/TemporalSuperResolution.usf", "TSRHistoryUpdateUpscaleCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/PostProcess/AutoExposureHistogram.usf", "BuildExposureHistogramCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/PostProcess/AutoExposureHistogram.usf", "AdaptExposureCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/PostProcess/SinglePassBloomSPD.usf", "SinglePassBloomDownsampleCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/PostProcess/AccumulationDoF.usf", "GatherBokehDoFCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.usf", "MainPS", EShaderFrequency::Pixel }).bSuccess);
+
+        FRenderGraphAsset UE59Graph;
+        check(UE59Graph.LoadFromFile(FPaths::ContentDir() + "/Engine/RenderGraphs/UE59_ReSTIRGI_26Stage.ugraph"));
+        check(UE59Graph.GetStageImpl("DynamicWind") == "DynamicWindPass");
+        check(UE59Graph.GetStageImpl("Shadow") == "VirtualShadowMapPass");
+        check(UE59Graph.GetStageImpl("DeferredLighting") == "MegaLightsPass");
+        check(UE59Graph.GetStageImpl("GlobalIllumination") == "ReSTIRGIPass");
+        check(UE59Graph.GetStageImpl("TemporalAA") == "TSRPass");
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 TSR紧凑线性AlphaGuide、256桶直方图曝光、SPD单遍Bloom、薄透镜DoF与16层26阶段双队列渲染图测试");
     }
 
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering

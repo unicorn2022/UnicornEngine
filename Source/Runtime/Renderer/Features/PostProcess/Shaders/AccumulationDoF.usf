@@ -1,0 +1,65 @@
+// ============================================================================
+// UE 5.9 Physical Circle-of-Confusion (CoC) Bokeh Depth-of-Field Gather Shader
+// - Evaluates thin-lens physical CoC radius from Reversed-Z SceneDepth and performs
+//   foreground/background separated Vogel-disk bokeh gather.
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+
+struct FDoFGatherPC
+{
+    uint SceneHDRTexIdx;
+    uint SceneDepthTexIdx;
+    uint OutDoFUavIdx;
+    uint LinearSamplerIdx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+    float FocusDistanceCm;
+    float MaxCoCRadiusPx;
+    float NearZ;
+    float ApertureScale;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FDoFGatherPC> PC;
+
+float ComputeThinLensCoC(float DepthRevZ)
+{
+    if (DepthRevZ <= 1e-6) return PC.MaxCoCRadiusPx;
+    float LinCm = PC.NearZ / DepthRevZ;
+    return clamp(((LinCm - PC.FocusDistanceCm) / max(LinCm, 1.0)) * PC.ApertureScale, -PC.MaxCoCRadiusPx, PC.MaxCoCRadiusPx);
+}
+
+[numthreads(8, 8, 1)]
+void GatherBokehDoFCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.ViewportWidth || DTid.y >= PC.ViewportHeight) return;
+
+    float2 InvVP = 1.0 / float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
+    float2 UV = (float2(DTid.xy) + 0.5) * InvVP;
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+    Texture2D HDRTex   = BindlessTextures[NonUniformResourceIndex(PC.SceneHDRTexIdx)];
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.SceneDepthTexIdx)];
+
+    float CenterCoC = ComputeThinLensCoC(DepthTex.SampleLevel(LinSamp, UV, 0).r);
+    float AbsCenter = abs(CenterCoC);
+    if (AbsCenter < 0.5)
+    {
+        BindlessStorageImages[NonUniformResourceIndex(PC.OutDoFUavIdx)][DTid.xy] = HDRTex.SampleLevel(LinSamp, UV, 0);
+        return;
+    }
+
+    float3 AccumRGB = HDRTex.SampleLevel(LinSamp, UV, 0).rgb;
+    float  AccumW   = 1.0;
+    [unroll]
+    for (int i = 0; i < 16; ++i)
+    {
+        float R = sqrt((float(i) + 0.5) / 16.0) * AbsCenter;
+        float Theta = float(i) * 2.39996323;
+        float2 TapUV = clamp(UV + float2(cos(Theta), sin(Theta)) * R * InvVP, InvVP * 0.5, 1.0 - InvVP * 0.5);
+        float TapCoC = ComputeThinLensCoC(DepthTex.SampleLevel(LinSamp, TapUV, 0).r);
+        float W = (TapCoC < 0.0) ? saturate(abs(TapCoC) / max(R, 0.5)) : saturate(abs(TapCoC) - R + 1.0);
+        AccumRGB += HDRTex.SampleLevel(LinSamp, TapUV, 0).rgb * W;
+        AccumW   += W;
+    }
+    BindlessStorageImages[NonUniformResourceIndex(PC.OutDoFUavIdx)][DTid.xy] = float4(AccumRGB / max(AccumW, 1e-4), 1.0);
+}

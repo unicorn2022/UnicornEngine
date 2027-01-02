@@ -48,6 +48,10 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !GPUDrivenVisPass.Initialize(RHI) ||
         !DeferredDecalPass.Initialize(RHI) ||
         !CascadedShadowPass.Initialize(RHI) ||
+        !VirtualShadowMapPass.Initialize(RHI) ||
+        !MegaLightsPass.Initialize(RHI) ||
+        !DynamicWindPass.Initialize(RHI) ||
+        !TSRPass.Initialize(RHI) ||
         !StdDeferredPass.Initialize(RHI) ||
         !ClusteredDeferredPass.Initialize(RHI) ||
         !SSGIPass.Initialize(RHI) ||
@@ -147,6 +151,10 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
 void FRenderPipeline::ResetHistoryResources()
 {
     SkeletalSkinningPass.ResetHistoryResources();
+    DynamicWindPass.ResetHistoryResources();
+    VirtualShadowMapPass.ResetHistoryResources();
+    MegaLightsPass.ResetHistoryResources();
+    TSRPass.ResetHistoryResources();
     ReSTIRGIPass.ResetHistoryResources();
     SVGFDenoiserPass.ResetHistoryResources();
     ReLAXDenoiserPass.ResetHistoryResources();
@@ -189,6 +197,10 @@ void FRenderPipeline::Shutdown()
     SSGIPass.Shutdown();
     ClusteredDeferredPass.Shutdown();
     StdDeferredPass.Shutdown();
+    TSRPass.Shutdown();
+    DynamicWindPass.Shutdown();
+    MegaLightsPass.Shutdown();
+    VirtualShadowMapPass.Shutdown();
     CascadedShadowPass.Shutdown();
     DeferredDecalPass.Shutdown();
     GPUDrivenVisPass.Shutdown();
@@ -262,10 +274,11 @@ void FRenderPipeline::RegisterAllStages()
     };
 
     AddStage("SkeletalSkinning",       LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  EPipelineDomain::Shared,        "SkeletalSkinningPass",         { "SkeletalSkinningPass" });
+    AddStage("DynamicWind",            LOCTEXT("Stage_DynamicWind", "物理风场阶段"),        true,  EPipelineDomain::Shared,        "DynamicWindPass",              { "DynamicWindPass" });
     AddStage("Visibility",             LOCTEXT("Stage_Visibility", "可见性阶段"),           false, EPipelineDomain::Rasterization, "GPUDrivenVisibilityPass",      { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" });
     AddStage("DeferredDecal",          LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  EPipelineDomain::Shared,        "DeferredDecalPass",            { "DeferredDecalPass" });
-    AddStage("Shadow",                 LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  EPipelineDomain::Rasterization, "CascadedShadowPass",           { "CascadedShadowPass" });
-    AddStage("DeferredLighting",       LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, EPipelineDomain::Rasterization, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" });
+    AddStage("Shadow",                 LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  EPipelineDomain::Rasterization, "CascadedShadowPass",           { "CascadedShadowPass", "VirtualShadowMapPass" });
+    AddStage("DeferredLighting",       LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, EPipelineDomain::Rasterization, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "MegaLightsPass", "StandardDeferredLightingPass" });
     AddStage("GlobalIllumination",     LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  EPipelineDomain::Rasterization, "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
     AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass" });
     AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
@@ -275,7 +288,7 @@ void FRenderPipeline::RegisterAllStages()
     AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
     AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" });
     AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Shared,        "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
-    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域重建与超分阶段"),   true,  EPipelineDomain::Rasterization, DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", { "DLSSPass", "DLRRDenoiserPass", "TAAPass" });
+    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域重建与超分阶段"),   true,  EPipelineDomain::Rasterization, DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", { "DLSSPass", "TSRPass", "DLRRDenoiserPass", "TAAPass" });
     AddStage("PostProcess",            LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  EPipelineDomain::Shared,        "ToneMappingPass",              { "ToneMappingPass" });
 }
 
@@ -329,6 +342,14 @@ void FRenderPipeline::RegisterBuiltinPasses()
         { "TranslucencyPass" });
     RegisterPassInstance("ParticleAndBillboardPass", &ParticleAndBillboardPass,
         { "Particle_Simulate", "Particle_RenderBillboards", "Billboard_Render" });
+    RegisterPassInstance("DynamicWindPass", &DynamicWindPass,
+        { "DynamicWind_IntegrateSprings" });
+    RegisterPassInstance("VirtualShadowMapPass", &VirtualShadowMapPass,
+        { "VSM_MarkAndAllocPages", "Shadow_ScreenSpaceContact" });
+    RegisterPassInstance("MegaLightsPass", &MegaLightsPass,
+        { "MegaLights_SampleAndTrace", "MegaLights_DenoiseAndResolve" });
+    RegisterPassInstance("TSRPass", &TSRPass,
+        { "TSR_DilateVelocityAndLinearAlphaGuide", "TSR_HistoryUpdateAndUpscale" });
     RegisterPassInstance("TAAPass", &TAAPass,
         { "TAA_Resolve", "TAA_RCAS" });
     RegisterPassInstance("DLSSPass", &DLSSPass,
@@ -363,6 +384,15 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         if (Ctx.ImplTypeName == "SkeletalSkinningPass")
         {
             SkeletalSkinningPass.AddSkinningComputeToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+        }
+    });
+
+    RegisterStageExecutor("DynamicWind", [this](FRenderStageBuildContext& Ctx)
+    {
+        if (Ctx.ImplTypeName == "DynamicWindPass")
+        {
+            const float Dt = std::max(0.0f, Ctx.View.TimeSeconds - Ctx.View.PrevTimeSeconds);
+            DynamicWindPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View.TimeSeconds, Dt, Ctx.FrameIndex, ERHIQueueType::AsyncCompute);
         }
     });
 
@@ -433,7 +463,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
 
     RegisterStageExecutor("Shadow", [this](FRenderStageBuildContext& Ctx)
     {
-        if (Ctx.ImplTypeName == "CascadedShadowPass")
+        if (Ctx.ImplTypeName == "CascadedShadowPass" || Ctx.ImplTypeName == "VirtualShadowMapPass")
         {
             FCascadedShadowData ShadowData = CascadedShadowPass.AddToRDG(
                 Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex,
@@ -444,6 +474,15 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             {
                 Ctx.SetOutputTexture("ShadowAtlas", ShadowAtlas);
                 Ctx.Blackboard.PublishPin("ShadowAtlas", ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));
+            }
+            if (Ctx.ImplTypeName == "VirtualShadowMapPass")
+            {
+                if (const FGBufferTargets* GBuffer = Ctx.Blackboard.Find<FGBufferTargets>())
+                {
+                    FRDGTextureHandle ContactMask = VirtualShadowMapPass.AddContactAndPageManagementToRDG(
+                        Ctx.Builder, *GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+                    Ctx.SetOutputTexture("ContactShadowMask", ContactMask);
+                }
             }
         }
     });
@@ -468,9 +507,11 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         const FCascadedShadowData* ShadowPtr = Ctx.Blackboard.Find<FCascadedShadowData>();
         FGBufferTargets GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
 
-        FRDGTextureHandle DirectHDR = bUseClustered
-            ? ClusteredDeferredPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL, Ctx.FrameIndex)
-            : StdDeferredPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL);
+        FRDGTextureHandle DirectHDR = (Ctx.ImplTypeName == "MegaLightsPass")
+            ? MegaLightsPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex, ShadowPtr, &Ctx.GPUScene, bSuppressDiffuseIBL)
+            : (bUseClustered
+                ? ClusteredDeferredPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL, Ctx.FrameIndex)
+                : StdDeferredPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, ShadowPtr, bSuppressDiffuseIBL));
 
         Ctx.SetOutputTexture("SceneColorHDR", DirectHDR);
         Ctx.Blackboard.SetTexture("FinalHDR", DirectHDR);
@@ -659,7 +700,11 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         const FIntPoint* DisplaySizePtr = Ctx.Blackboard.Find<FIntPoint>();
         const FIntPoint DisplaySize = DisplaySizePtr ? *DisplaySizePtr : Ctx.View.ViewportSize;
 
-        if (Ctx.ImplTypeName == "DLRRDenoiserPass")
+        if (Ctx.ImplTypeName == "TSRPass")
+        {
+            FinalHDR = TSRPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer.SceneDepth, GBuffer.MotionVector, Ctx.View, DisplaySize, {}, Ctx.FrameIndex);
+        }
+        else if (Ctx.ImplTypeName == "DLRRDenoiserPass")
         {
             if (DLRRPass.IsHardwareActive())
             {
