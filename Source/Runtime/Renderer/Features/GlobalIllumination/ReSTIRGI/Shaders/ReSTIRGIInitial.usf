@@ -36,6 +36,10 @@ struct FReSTIRInitialPC
     uint PrevDNIdx;
     uint MotionVecIdx;
     uint bEnableVarianceVRS;
+    uint OutRawSHARCResBufIdx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
 };
 
 [[vk::push_constant]]
@@ -365,9 +369,7 @@ float3 EvalDirectAndSun(in FReSTIRViewUniformGPU View, float3 HitPos, float3 Hit
 #endif
                 if (PVis > 0.0)
                 {
-                    float NormD = D / max(L.Radius, 1.0);
-                    float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
-                    Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.25, 0.1);
+                    float Atten = EvaluateLocalLightFalloff(D, L.Radius, 50.0);
                     Radiance += (Albedo / PI) * L.Color * L.Intensity * Atten * LN * PVis;
                 }
             }
@@ -382,6 +384,7 @@ float3 ShadeRTHit(
     float3 HitN,
     float3 Albedo,
     float3 Emissive,
+    float4x4 ViewProj,
     float4x4 PrevViewProj,
     float NearZ,
     uint bHasPrevColor,
@@ -402,25 +405,28 @@ float3 ShadeRTHit(
         return all(isfinite(R1)) ? R1 : float3(0.0, 0.0, 0.0);
     }
 
-    // Bounce >= 3: for visible non-emissive surfaces, reuse previous frame's full outgoing radiance
-    // (Direct + Multi-Bounce) scaled by bounce-count gain.
+    // Bounce >= 3: validate screen visibility against CURRENT-frame Depth/GBuffer at CurrHitUV,
+    // then fetch previous frame's outgoing radiance at reprojected PrevUV.
     if (MaxBounces >= 3u && bHasPrevColor != 0u && EmLum <= 1e-3)
     {
+        float4 CurrClip = mul(ViewProj, float4(HitPos, 1.0));
         float4 PrevClip = mul(PrevViewProj, float4(HitPos, 1.0));
-        if (PrevClip.w > 1e-4)
+        if (CurrClip.w > 1e-4 && PrevClip.w > 1e-4)
         {
-            float2 PrevUV = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
-            if (all(PrevUV >= 0.002) && all(PrevUV <= 0.998))
+            float2 CurrHitUV = (CurrClip.xy / CurrClip.w) * 0.5 + 0.5;
+            float2 PrevUV    = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+            if (all(CurrHitUV >= 0.002) && all(CurrHitUV <= 0.998) &&
+                all(PrevUV >= 0.002) && all(PrevUV <= 0.998))
             {
-                float SceneD = DepthTex.SampleLevel(NearSamp, PrevUV, 0).r;
+                float SceneD = DepthTex.SampleLevel(NearSamp, CurrHitUV, 0).r;
                 if (SceneD > 1e-6)
                 {
-                    float HitLinZ   = NearZ / max(PrevClip.z / PrevClip.w, 1e-6);
+                    float HitLinZ   = NearZ / max(CurrClip.z / CurrClip.w, 1e-6);
                     float SceneLinZ = NearZ / max(SceneD, 1e-6);
-                    float4 PrevGBB = GBBTex.SampleLevel(NearSamp, PrevUV, 0);
-                    float3 SceneN  = DecodeOctNormal(PrevGBB.xy);
-                    float SceneRough = PrevGBB.z;
-                    float3 ToCam   = normalize(View.CameraPos - HitPos);
+                    float4 CurrGBB  = GBBTex.SampleLevel(NearSamp, CurrHitUV, 0);
+                    float3 SceneN   = DecodeOctNormal(CurrGBB.xy);
+                    float SceneRough = CurrGBB.z;
+                    float3 ToCam    = normalize(View.CameraPos - HitPos);
                     if (dot(SceneN, ToCam) < 0.0) SceneN = -SceneN;
                     // Skip feeding sharp specular / wet-puddle reflections back into diffuse GI
                     if (SceneRough >= 0.25 && abs(HitLinZ - SceneLinZ) / max(HitLinZ, 10.0) < 0.04 && dot(HitN, SceneN) > 0.75)
@@ -453,7 +459,8 @@ float3 ShadeRTHit(
             uint ExtraBounces = min(MaxBounces - 2u, 1u);
             float3 CurrPos = HitPos;
             float3 CurrN   = HitN;
-            float3 Throughput = min(Albedo, float3(0.95, 0.95, 0.95));
+            // Exact physical dielectric diffuse reflectance (no RR division amplification on white surfaces!)
+            float3 Throughput = min(Albedo, float3(0.95, 0.95, 0.95)) * 0.96;
             float3 SunDir = normalize(View.DirLightDir);
             float MaxContT = 1e7;
 
@@ -465,10 +472,8 @@ float3 ShadeRTHit(
             ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
             SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
 
-            float SurviveProb = clamp(max(Throughput.x, max(Throughput.y, Throughput.z)), 0.15, 0.85);
-            if (Rand01(Rng) < SurviveProb)
+            if (max(Throughput.x, max(Throughput.y, Throughput.z)) > 0.02)
             {
-                Throughput /= SurviveProb;
                 [loop]
                 for (uint b = 0u; b < ExtraBounces; ++b)
                 {
@@ -617,6 +622,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     {
         OutDN[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
         StoreReservoir(OutRes, PixelIdx, 0, 0, 0, 0, 0, 0, 0, 0);
+        if (PC.OutRawSHARCResBufIdx != 0xFFFFFFFFu)
+        {
+            StoreReservoir(BindlessRWBuffers[NonUniformResourceIndex(PC.OutRawSHARCResBufIdx)], PixelIdx, 0, 0, 0, 0, 0, 0, 0, 0);
+        }
         return;
     }
 
@@ -730,6 +739,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint Valid = 0u;
     uint SelFlags = 0u;
     bool bUsedRT = false;
+    bool bCapturedRawSHARC = false;
+    float3 RawSHARCPos  = float3(0.0, 0.0, 0.0);
+    float3 RawSHARCNorm = float3(0.0, 0.0, 1.0);
+    float3 RawSHARCRad  = float3(0.0, 0.0, 0.0);
 
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
     if (View.bUseHardwareRayQuery != 0u &&
@@ -934,8 +947,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
                 HitRad = ShadeRTHit(
                     View, HitPos, HitNorm, Albedo, Emissive,
-                    PrevViewProj, NearZ, bHasPrevColor,
+                    ViewProj, PrevViewProj, NearZ, bHasPrevColor,
                     PrevColorTex, DepthTex, GBBTex, LinSamp, NearSamp, Rng);
+                if (c == 0u && EmLumHit <= 1e-3 && all(isfinite(HitRad)))
+                {
+                    bCapturedRawSHARC = true;
+                    RawSHARCPos  = HitPos;
+                    RawSHARCNorm = HitNorm;
+                    RawSHARCRad  = HitRad;
+                }
             }
 
             float NdotL = max(dot(N, RayDir), 1e-4);
@@ -979,6 +999,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         if (bHasPrevColor == 0u)
         {
             StoreReservoir(OutRes, PixelIdx, 0, 0, 0, 0, 0, 0, WorldPos, 0);
+            if (PC.OutRawSHARCResBufIdx != 0xFFFFFFFFu)
+            {
+                StoreReservoir(BindlessRWBuffers[NonUniformResourceIndex(PC.OutRawSHARCResBufIdx)], PixelIdx, 0, 0, 0, 0, 0, 0, WorldPos, 0);
+            }
             return;
         }
 
@@ -1077,4 +1101,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     // In RT path InvNumBRDF already averaged NumBRDF samples into WeightSum, so W uses M=1 while Temporal sees TargetInitialSPP!
     uint StoredM = bUsedRT ? TargetInitialSPP : M;
     StoreReservoir(OutRes, PixelIdx, SelPos, SelPHat, SelNorm, StoredM, SelRad, W, WorldPos, Valid, SelFlags);
+    if (PC.OutRawSHARCResBufIdx != 0xFFFFFFFFu)
+    {
+        RWByteAddressBuffer OutRawSHARC = BindlessRWBuffers[NonUniformResourceIndex(PC.OutRawSHARCResBufIdx)];
+        StoreReservoir(OutRawSHARC, PixelIdx, RawSHARCPos, 0.0, RawSHARCNorm,
+            bCapturedRawSHARC ? 1u : 0u, RawSHARCRad, bCapturedRawSHARC ? 1.0 : 0.0,
+            WorldPos, bCapturedRawSHARC ? 1u : 0u, 0u);
+    }
 }

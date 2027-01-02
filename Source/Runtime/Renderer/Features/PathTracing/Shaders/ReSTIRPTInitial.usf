@@ -495,9 +495,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
                         HitPos + HitGeomN * RayBias, LDir, D, RayBias))
                 {
-                    float NormD = D / max(L.Radius, 1.0);
-                    float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
-                    Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.25, 0.1);
+                    float Atten = EvaluateLocalLightFalloff(D, L.Radius, 50.0);
                     float DummyS, DummyD;
                     float3 BSDF = RPT_EvalPBR_BSDF_Cos(HitN, V, LDir, BaseColor, Metallic, Roughness, DummyS, DummyD, ClearCoat, ClearCoatRoughness);
                     DirectRad += BSDF * (L.Color * L.Intensity * Atten);
@@ -761,9 +759,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                                             RPT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
                                                 BPos + BGeomN * BBias, LDir, D, BBias))
                                         {
-                                            float NormD = D / max(L.Radius, 1.0);
-                                            float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
-                                            Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.25, 0.1);
+                                            float Atten = EvaluateLocalLightFalloff(D, L.Radius, 50.0);
                                             float DS, DD;
                                             float3 BSDF = RPT_EvalPBR_BSDF_Cos(BN, BV, LDir, BAlb, BMet, BRgh, DS, DD, BCC, BCCR);
                                             SuffixRad += SuffixTP * BSDF * (L.Color * L.Intensity * Atten);

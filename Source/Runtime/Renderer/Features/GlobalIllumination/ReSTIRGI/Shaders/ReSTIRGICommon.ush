@@ -74,19 +74,21 @@ float ComputeExactHybridShiftJacobian(
 {
     float3 OffsetTarget = SampleHitPos - TargetVisPos;
     float3 OffsetSource = SampleHitPos - SourceVisPos;
-    float DistSqTarget = max(dot(OffsetTarget, OffsetTarget), 1e-2);
-    float DistSqSource = max(dot(OffsetSource, OffsetSource), 1e-2);
+    float DistSqTarget = dot(OffsetTarget, OffsetTarget);
+    float DistSqSource = dot(OffsetSource, OffsetSource);
+    if (min(DistSqTarget, DistSqSource) < 16.0)
+    {
+        return 0.0;
+    }
     float3 DirTarget = OffsetTarget * rsqrt(DistSqTarget);
     float3 DirSource = OffsetSource * rsqrt(DistSqSource);
     float RawTarget = dot(SampleHitNormal, -DirTarget);
     float RawSource = dot(SampleHitNormal, -DirSource);
-    if (RawSource <= 0.0 || RawTarget <= 0.0)
+    if (RawSource <= 0.05 || RawTarget <= 0.05)
     {
         return 0.0;
     }
-    float CosTarget = max(RawTarget, 0.05);
-    float CosSource = max(RawSource, 0.05);
-    return (CosTarget / CosSource) * (DistSqSource / DistSqTarget);
+    return (RawTarget / RawSource) * (DistSqSource / DistSqTarget);
 }
 
 // Subgroup Wave Boiling Filter: suppresses isolated outlier firefly reservoirs
@@ -170,10 +172,9 @@ bool QuerySHARCWorldRadiance(
                 float Aniso = saturate(SH1.Anisotropy);
                 if (Aniso > 1e-3 && dot(SH1.DominantDir, SH1.DominantDir) > 0.25)
                 {
-                    // Energy-preserving L1 SH modulation: evaluates to 1.0 on flat uniform walls (dot == Aniso)
-                    // while restoring crisp directional relief shading across bumped/carved normal micro-facets!
+                    // Energy-preserving L1 SH modulation: never exceeds 1.0 so recursive SHARC queries cannot amplify energy
                     float DirAlign = dot(normalize(WorldNormal), normalize(SH1.DominantDir));
-                    float SH1Factor = clamp(1.0 + 0.65 * Aniso * (DirAlign - Aniso), 0.35, 1.85);
+                    float SH1Factor = clamp(1.0 + 0.65 * Aniso * (DirAlign - Aniso), 0.35, 1.0);
                     MeanRad *= SH1Factor;
                 }
             }

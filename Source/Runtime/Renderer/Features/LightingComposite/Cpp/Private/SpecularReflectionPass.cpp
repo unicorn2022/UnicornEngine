@@ -315,7 +315,9 @@ FSpecularReflectionOutput FSpecularReflectionPass::AddToRDG(
     uint64 FrameIndex,
     bool bEnableSpecTemporal,
     FRHIBufferRef SharedSHARCUniformBuf,
-    FRHIBufferRef SharedSHARCTableBuf)
+    FRHIBufferRef SharedSHARCTableBuf,
+    FRDGBufferHandle SharedSHARCTableHandle,
+    FRDGBufferHandle SharedSHARCSH1Handle)
 {
     FSpecularReflectionOutput Out{};
     if (!SpecReflPSO || !GBuffer.GBufferA.IsValid() || !GBuffer.GBufferB.IsValid() || !GBuffer.SceneDepth.IsValid())
@@ -475,11 +477,14 @@ FSpecularReflectionOutput FSpecularReflectionPass::AddToRDG(
         SpecResH = Builder.RegisterExternalBuffer("SpecReSTIR_HotReservoir32B", SpecReservoirBuffer, ERHIAccess::UAVCompute);
         Builder.QueueBufferExtraction(SpecResH, ERHIAccess::SRVCompute);
     }
+    TArray<FRDGBufferUsage> SpecBufReads;
+    if (SharedSHARCTableHandle.IsValid()) SpecBufReads.push_back({ SharedSHARCTableHandle, ERHIAccess::SRVCompute });
+    if (SharedSHARCSH1Handle.IsValid())   SpecBufReads.push_back({ SharedSHARCSH1Handle, ERHIAccess::SRVCompute });
     TArray<FRDGBufferUsage> SpecBufWrites;
     if (SpecResH.IsValid()) SpecBufWrites.push_back({ SpecResH, ERHIAccess::UAVCompute });
 
     Builder.AddPass("SpecularReflectionPass", SpecReads, { { SpecReflH, ERHIAccess::UAVCompute } },
-        {}, SpecBufWrites,
+        SpecBufReads, SpecBufWrites,
         [this, ActiveUB, U, GBuffer, PrevCompositeHDR, SkyH, SpecReflH, W, H, SkyIBLScale, bHasPrev, bHasSky, bEnableSpecTemporal, SharedSHARCUniformBuf, SharedSHARCTableBuf](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;

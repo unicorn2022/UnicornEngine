@@ -79,16 +79,24 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
     int2 MaxPx = int2(int(PC.ViewportWidth) - 1, int(PC.ViewportHeight) - 1);
 
     float  WeightSum   = 0.0;
-    float3 ChosenRad   = BaseRefl.rgb;
+    float3 ChosenRad   = float3(0.0, 0.0, 0.0);
     float3 ChosenPosX2 = CenterHot.SamplePos;
     float3 ChosenN2    = CenterN2;
     float  ChosenPHat  = (CenterValid != 0u) ? max(CenterHot.TargetPdf, 0.0) : 0.0;
     uint   AccumM      = CenterM;
     bool   bPickedAny  = false;
     float  CenterPHat  = ChosenPHat;
-    float CenterMis  = 0.0;
+    float  CenterMis   = 0.0;
 
-    // K = 2 Golden-Angle low-discrepancy glossy spatial neighbors
+    // 1. Gather geometrically consistent neighbors with valid reservoirs (strict unbiased pairwise MIS)
+    int2 ValidNPx[2];
+    float3 ValidPosI[2];
+    float3 ValidVi[2];
+    float3 ValidNi[2];
+    float  ValidNRough[2];
+    uint   ValidNIdx[2];
+    uint   ValidK = 0u;
+
     [unroll]
     for (uint k = 0u; k < 2u; ++k)
     {
@@ -96,79 +104,111 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
         float Angle = (float(Rng & 0xFFFFu) / 65535.0) * (2.0 * PI) + float(k) * 2.3999632;
         float RadPx = max(1.5, SearchRadius * sqrt((float((Rng >> 16u) & 0xFFFFu) + 0.5) / 65536.0));
         int2 NPx = clamp(int2(round(float2(DTid.xy) + float2(cos(Angle), sin(Angle)) * RadPx)), int2(0, 0), MaxPx);
-        if (NPx.x == int(DTid.x) && NPx.y == int(DTid.y))
-        {
-            CenterMis += 0.5;
-            continue;
-        }
+        if (NPx.x == int(DTid.x) && NPx.y == int(DTid.y)) continue;
 
         float ND = DepthTex.Load(int3(NPx, 0)).r;
-        if (ND <= 1e-6)
-        {
-            CenterMis += 0.5;
-            continue;
-        }
+        if (ND <= 1e-6) continue;
         float NLinZ = U.NearZ / max(ND, 1e-6);
         float4 NGBB = GBBTex.Load(int3(NPx, 0));
         float3 Ni   = DecodeOctNormal(NGBB.xy);
         float  NRough = clamp(NGBB.z, 0.05, 1.0);
-        if (abs(NLinZ - CurrLinZ) / max(CurrLinZ, 10.0) > 0.05 || dot(Ni, Nq) < 0.88 || abs(NRough - Roughness) > 0.18)
+        if (abs(NLinZ - CurrLinZ) / max(CurrLinZ, 10.0) > 0.035 || dot(Ni, Nq) < 0.90 || abs(NRough - Roughness) > 0.14)
         {
-            CenterMis += 0.5;
             continue;
         }
+
+        uint NIdx = uint(NPx.y) * PC.ViewportWidth + uint(NPx.x);
+        FSpecReSTIRHotReservoirGPU NHotCheck = ResBuf.Load<FSpecReSTIRHotReservoirGPU>(NIdx * sizeof(FSpecReSTIRHotReservoirGPU));
+        uint NValid = (NHotCheck.PackedMAndRough >> 16u) & 1u;
+        uint NM     = NHotCheck.PackedMAndRough & 0xFFFFu;
+        if (NValid == 0u || NM == 0u) continue;
 
         float2 NUV  = (float2(NPx) + 0.5) * InvVP;
         float3 PosI = ReconstructWorldPos(NUV, ND, InvVPMat);
         float3 Vi   = normalize(U.CameraPos - PosI);
         if (dot(Ni, Vi) < 0.0) Ni = -Ni;
 
-        uint NIdx = uint(NPx.y) * PC.ViewportWidth + uint(NPx.x);
-        FSpecReSTIRHotReservoirGPU NHot = ResBuf.Load<FSpecReSTIRHotReservoirGPU>(NIdx * sizeof(FSpecReSTIRHotReservoirGPU));
-        uint NValid = (NHot.PackedMAndRough >> 16u) & 1u;
-        uint NM     = min(NHot.PackedMAndRough & 0xFFFFu, 8u);
+        ValidNPx[ValidK]    = NPx;
+        ValidPosI[ValidK]   = PosI;
+        ValidVi[ValidK]     = Vi;
+        ValidNi[ValidK]     = Ni;
+        ValidNRough[ValidK] = NRough;
+        ValidNIdx[ValidK]   = NIdx;
+        ValidK += 1u;
+    }
 
-        if (NValid != 0u && NM > 0u)
+    if (ValidK == 0u)
+    {
+        if (PC.OutSpecReservoirUavIdx != 0xFFFFFFFFu)
         {
-            float3 NRad = ReSTIRNext_UnpackRGB9E5(NHot.PackedRadianceRGB9E5);
-            float3 NN2  = ReSTIRNext_UnpackOctNormal16x2(NHot.PackedSampleNormalOct16);
-            float3 WiQ  = normalize(NHot.SamplePos - CurrPos);
-            float J_i_to_q = ComputeSpecularHalfVectorJacobian_UE59(CurrPos, Vq, PosI, Vi, NHot.SamplePos, NN2);
-            float p_q = (J_i_to_q >= 0.03125 && J_i_to_q <= 32.0)
-                ? EvalSpecularGGXTargetPdf_UE59(Nq, Vq, WiQ, Roughness, NRad)
-                : 0.0;
-            float p_i = max(NHot.TargetPdf, 1e-5);
-            float DenomN = float(NM) * p_i + 0.5 * float(max(CenterM, 1u)) * p_q * J_i_to_q;
-            float MisN   = (DenomN > 1e-6) ? ((float(NM) * p_i) / DenomN) : 0.0;
-            float w_n    = MisN * p_q * max(NHot.WeightSum, 0.0) * J_i_to_q;
+            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)].Store<FSpecReSTIRHotReservoirGPU>(
+                CenterIdx * sizeof(FSpecReSTIRHotReservoirGPU), CenterHot);
+        }
+        OutRefl[DTid.xy] = (BaseRefl.a < 0.0) ? float4(0.0, 0.0, 0.0, 0.0) : BaseRefl;
+        return;
+    }
 
-            WeightSum += w_n;
-            AccumM += NM;
-            Rng ^= Rng >> 16u; Rng *= 0x846ca68bu;
-            float U01 = float(Rng & 0x00FFFFFFu) / float(0x01000000u);
-            if (w_n > 0.0 && U01 * WeightSum <= w_n)
-            {
-                ChosenRad   = NRad;
-                ChosenPosX2 = NHot.SamplePos;
-                ChosenN2    = NN2;
-                ChosenPHat  = p_q;
-                bPickedAny  = true;
-            }
+    float InvK = 1.0 / float(ValidK);
+    bool bHasCenter = (CenterValid != 0u && CenterM > 0u);
+    float Mc = bHasCenter ? float(CenterM) : 0.0;
+
+    // 2. Strictly symmetric Pairwise MIS over valid neighbors
+    for (uint i = 0u; i < ValidK; ++i)
+    {
+        float3 PosI   = ValidPosI[i];
+        float3 Vi     = ValidVi[i];
+        float3 Ni     = ValidNi[i];
+        float  NRough = ValidNRough[i];
+        uint   NIdx   = ValidNIdx[i];
+
+        FSpecReSTIRHotReservoirGPU NHot = ResBuf.Load<FSpecReSTIRHotReservoirGPU>(NIdx * sizeof(FSpecReSTIRHotReservoirGPU));
+        uint   NM   = min(NHot.PackedMAndRough & 0xFFFFu, 8u);
+        float3 NRad = ReSTIRNext_UnpackRGB9E5(NHot.PackedRadianceRGB9E5);
+        float3 NN2  = ReSTIRNext_UnpackOctNormal16x2(NHot.PackedSampleNormalOct16);
+        float3 WiQ  = normalize(NHot.SamplePos - CurrPos);
+        float J_i_to_q = ComputeSpecularHalfVectorJacobian_UE59(CurrPos, Vq, PosI, Vi, NHot.SamplePos, NN2);
+        float p_q = (J_i_to_q >= 0.2 && J_i_to_q <= 5.0)
+            ? EvalSpecularGGXTargetPdf_UE59(Nq, Vq, WiQ, Roughness, NRad)
+            : 0.0;
+        float p_i = max(NHot.TargetPdf, 0.0);
+        float MisN = 0.0;
+        if (bHasCenter)
+        {
+            float DenomN = float(NM) * p_i + (Mc * InvK) * p_q * J_i_to_q;
+            MisN = (DenomN > 1e-6) ? (InvK * (float(NM) * p_i) / DenomN) : 0.0;
+        }
+        else
+        {
+            MisN = InvK;
+        }
+        float w_n = MisN * p_q * max(NHot.WeightSum, 0.0) * J_i_to_q;
+
+        WeightSum += w_n;
+        AccumM += NM;
+        Rng ^= Rng >> 16u; Rng *= 0x846ca68bu;
+        float U01 = float(Rng & 0x00FFFFFFu) / float(0x01000000u);
+        if (w_n > 0.0 && U01 * WeightSum <= w_n)
+        {
+            ChosenRad   = NRad;
+            ChosenPosX2 = NHot.SamplePos;
+            ChosenN2    = NN2;
+            ChosenPHat  = p_q;
+            bPickedAny  = true;
         }
 
-        if (CenterValid != 0u && CenterPHat > 1e-5)
+        if (bHasCenter && CenterPHat > 1e-6)
         {
             float3 WiI = normalize(CenterHot.SamplePos - PosI);
             float J_q_to_i = ComputeSpecularHalfVectorJacobian_UE59(PosI, Vi, CurrPos, Vq, CenterHot.SamplePos, CenterN2);
-            float p_i_c = (J_q_to_i >= 0.03125 && J_q_to_i <= 32.0)
+            float p_i_c = (J_q_to_i >= 0.2 && J_q_to_i <= 5.0)
                 ? EvalSpecularGGXTargetPdf_UE59(Ni, Vi, WiI, NRough, CenterRad)
                 : 0.0;
-            float DenomC = 0.5 * float(max(CenterM, 1u)) * CenterPHat + float(max(NM, 1u)) * p_i_c * J_q_to_i;
-            CenterMis += (DenomC > 1e-6) ? (0.5 * (0.5 * float(max(CenterM, 1u)) * CenterPHat) / DenomC) : 0.5;
+            float DenomC = (Mc * InvK) * CenterPHat + float(NM) * p_i_c * J_q_to_i;
+            CenterMis += (DenomC > 1e-6) ? (InvK * ((Mc * InvK) * CenterPHat) / DenomC) : InvK;
         }
     }
 
-    if (CenterValid != 0u && CenterPHat > 1e-5)
+    if (bHasCenter && CenterPHat > 1e-6)
     {
         float w_c = CenterMis * CenterPHat * max(CenterHot.WeightSum, 0.0);
         WeightSum += w_c;
@@ -184,27 +224,34 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    if (!bPickedAny)
+    if (!bPickedAny || ChosenPHat <= 1e-6)
     {
-        if (PC.OutSpecReservoirUavIdx != 0xFFFFFFFFu)
-        {
-            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)].Store<FSpecReSTIRHotReservoirGPU>(
-                CenterIdx * sizeof(FSpecReSTIRHotReservoirGPU), CenterHot);
-        }
-        OutRefl[DTid.xy] = BaseRefl;
+        StoreSpecReservoir32B(
+            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)],
+            CenterIdx, float3(0.0, 0.0, 0.0), Nq, float3(0.0, 0.0, 0.0), 0.0, 0.0, min(AccumM, 12u), 0u, Roughness);
+        OutRefl[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
         return;
     }
 
+    float OutUCW = WeightSum / ChosenPHat;
+    OutUCW = isfinite(OutUCW) ? max(OutUCW, 0.0) : 0.0;
+    OutUCW *= ComputeWaveBoilingSuppressionFactor(OutUCW * max(ChosenPHat, 1e-4), 10.0);
     if (PC.OutSpecReservoirUavIdx != 0xFFFFFFFFu)
     {
-        float OutUCW = (ChosenPHat > 1e-5) ? clamp(WeightSum / ChosenPHat, 0.0, 32.0) : 1.0;
         StoreSpecReservoir32B(
             BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)],
             CenterIdx, ChosenPosX2, ChosenN2, ChosenRad, ChosenPHat, OutUCW, min(AccumM, 12u), 1u, Roughness);
     }
 
-    float RoughFade = saturate((0.65 - Roughness) / 0.35);
-    float OutConf   = (BaseRefl.a < 0.0) ? RoughFade : max(BaseRefl.a, RoughFade * 0.85);
-    float3 Blended  = (BaseRefl.a < 0.0) ? ChosenRad : lerp(BaseRefl.rgb, ChosenRad, saturate((Roughness - 0.08) / 0.35) * 0.65);
-    OutRefl[DTid.xy] = float4(max(Blended, 0.0), OutConf);
+    // Unbiased radiance resolve: multiply by p_VNDF * OutUCW to divide out Luminance selection bias!
+    float3 ChosenWi = normalize(ChosenPosX2 - CurrPos);
+    float ChosenVNDFPdf = EvalSpecularVNDFPdf_UE59(Nq, Vq, ChosenWi, Roughness);
+    float3 ResolvedRad = (ChosenVNDFPdf > 1e-6)
+        ? (ChosenRad * (ChosenVNDFPdf * OutUCW))
+        : float3(0.0, 0.0, 0.0);
+    if (!all(isfinite(ResolvedRad)))
+    {
+        ResolvedRad = float3(0.0, 0.0, 0.0);
+    }
+    OutRefl[DTid.xy] = float4(max(ResolvedRad, 0.0), 1.0);
 }

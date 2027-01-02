@@ -52,11 +52,11 @@ float2 ComputeSpecularVirtualHitParallaxPrevUV_UE59(
     return lerp(SurfacePrevUV, VirtualPrevUV, ParallaxWeight * ParallaxWeight);
 }
 
-// Exact GGX Half-Vector Reflection Reconnection Jacobian |d(omega_o^q)/d(omega_o^i)|:
-// Combines surface-area-to-solid-angle geometry factor with half-vector reflection Jacobian (V_q.H_q)/(V_i.H_i)
+// Exact reciprocal solid-angle reconnection Jacobian |d(omega_o^q)/d(omega_o^i)|
+// matching EvalSpecularVNDFPdf_UE59 solid-angle measure (strictly reciprocal: J_q->i * J_i->q == 1)
 float ComputeSpecularHalfVectorJacobian_UE59(
-    float3 PosQ, float3 ViewDirQ,
-    float3 PosI, float3 ViewDirI,
+    float3 PosQ, float3 /*ViewDirQ*/,
+    float3 PosI, float3 /*ViewDirI*/,
     float3 HitPosX2, float3 HitNormalN2)
 {
     float3 DiffQ = HitPosX2 - PosQ;
@@ -65,29 +65,31 @@ float ComputeSpecularHalfVectorJacobian_UE59(
     float DistSqI = dot(DiffI, DiffI);
     if (min(DistSqQ, DistSqI) < 16.0)
     {
-        return 1.0; // Near-field direction-copy fallback avoids 1/r^2 singularity
+        return 0.0; // Reject near-field 1/r^2 singularities symmetrically
     }
-    float3 WiQ = DiffQ * rsqrt(max(DistSqQ, 1e-4));
-    float3 WiI = DiffI * rsqrt(max(DistSqI, 1e-4));
-    float3 Hq  = normalize(ViewDirQ + WiQ);
-    float3 Hi  = normalize(ViewDirI + WiI);
+    if (min(DistSqQ, DistSqI) > 1e8)
+    {
+        return 1.0; // Distant sky/environment directional shift
+    }
+    float3 WiQ = DiffQ * rsqrt(DistSqQ);
+    float3 WiI = DiffI * rsqrt(DistSqI);
 
-    float VdotHQ = max(dot(ViewDirQ, Hq), 1e-3);
-    float VdotHI = max(dot(ViewDirI, Hi), 1e-3);
-    float Cos2Q  = max(abs(dot(HitNormalN2, -WiQ)), 1e-3);
-    float Cos2I  = max(abs(dot(HitNormalN2, -WiI)), 1e-3);
+    float Cos2Q = dot(HitNormalN2, -WiQ);
+    float Cos2I = dot(HitNormalN2, -WiI);
+    if (Cos2Q <= 0.05 || Cos2I <= 0.05)
+    {
+        return 0.0;
+    }
 
-    float GeomJ     = (Cos2Q / Cos2I) * (DistSqI / max(DistSqQ, 1e-2));
-    float HalfVecJ  = VdotHQ / VdotHI;
-    float FullJ     = GeomJ * HalfVecJ;
-    return isfinite(FullJ) ? clamp(FullJ, 0.0, 1000.0) : 0.0;
+    float GeomJ = (Cos2Q / Cos2I) * (DistSqI / DistSqQ);
+    return isfinite(GeomJ) ? GeomJ : 0.0;
 }
 
-float EvalSpecularGGXTargetPdf_UE59(float3 N, float3 V, float3 Wi, float Roughness, float3 Radiance)
+float EvalSpecularVNDFPdf_UE59(float3 N, float3 V, float3 Wi, float Roughness)
 {
-    float Lum = dot(max(Radiance, 0.0), float3(0.2126, 0.7152, 0.0722));
+    float NdotV = dot(N, V);
     float NdotL = dot(N, Wi);
-    if (Lum <= 1e-5 || NdotL <= 1e-4)
+    if (NdotV <= 1e-4 || NdotL <= 1e-4)
     {
         return 0.0;
     }
@@ -97,7 +99,18 @@ float EvalSpecularGGXTargetPdf_UE59(float3 N, float3 V, float3 Wi, float Roughne
     float Alpha2 = Alpha * Alpha;
     float Denom = NdotH * NdotH * (Alpha2 - 1.0) + 1.0;
     float D = Alpha2 / max(PI * Denom * Denom, 1e-6);
-    return Lum * min(D, 64.0) * NdotL;
+    float G1V = (2.0 * NdotV) / max(NdotV + sqrt(Alpha2 + (1.0 - Alpha2) * NdotV * NdotV), 1e-5);
+    return (D * G1V) / max(4.0 * NdotV, 1e-5);
+}
+
+float EvalSpecularGGXTargetPdf_UE59(float3 N, float3 V, float3 Wi, float Roughness, float3 Radiance)
+{
+    float Lum = dot(max(Radiance, 0.0), float3(0.2126, 0.7152, 0.0722));
+    if (Lum <= 1e-5)
+    {
+        return 0.0;
+    }
+    return Lum * EvalSpecularVNDFPdf_UE59(N, V, Wi, Roughness);
 }
 
 void StoreSpecReservoir32B(

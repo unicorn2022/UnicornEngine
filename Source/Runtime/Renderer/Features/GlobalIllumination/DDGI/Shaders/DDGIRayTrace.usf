@@ -229,8 +229,13 @@ float3 ShadeSurfaceHit(
     Radiance += (Albedo / PI) * Vol.DirLightColor * Vol.DirLightIntensity * NdotL * SunVis;
 
 #ifdef UNICORN_ENABLE_RAY_QUERY
-    // 1b. Explicit Emissive Triangle NEE (4-candidate Talbot RIS) for accurate area-light diffuse bounce
-    Radiance += DDGIEvalEmissiveNEE(Vol, HitPos, HitN, Albedo, Rng);
+    // 1b. Explicit Emissive Triangle NEE only on 1-bounce or cold-start before PrevIrrAtlas exists:
+    // once PrevIrrAtlas is populated, primary probe rays already hit emissive triangles directly
+    // and store them in PrevIrrAtlas, so evaluating NEE alongside MultiBounce would double-count!
+    if (Vol.bHasPrevAtlas == 0u || Vol.MaxBounces <= 1u)
+    {
+        Radiance += DDGIEvalEmissiveNEE(Vol, HitPos, HitN, Albedo, Rng);
+    }
 #endif
 
     // 2. Dynamic point lights lighting the hit surface (attenuation matched to ClusteredDeferredLighting)
@@ -245,9 +250,7 @@ float3 ShadeSurfaceHit(
             float D = length(ToL);
             if (D < L.Radius)
             {
-                float NormD = D / max(L.Radius, 1.0);
-                float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
-                Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.25, 0.1);
+                float Atten = EvaluateLocalLightFalloff(D, L.Radius, 50.0);
                 float LN = max(dot(HitN, ToL / max(D, 1e-4)), 0.0);
                 Radiance += (Albedo / PI) * L.Color * L.Intensity * Atten * LN;
             }

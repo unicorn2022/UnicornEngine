@@ -166,7 +166,7 @@ void SampleAndTraceMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
             float3 ToL = JitteredLightPos - WorldPos;
             float Dist = length(ToL);
             float3 L = ToL / max(Dist, 1e-4);
-            float Atten = EvaluateLocalLightFalloff(Dist, CL.PosRad.w, U.SourceRadiusCm);
+            float Atten = EvaluateLocalLightFalloff(Dist, CL.PosRad.w, 50.0);
             float3 Eval = EvaluateShadingModelDirect(
                 ShadingID, N, V, L, BaseColor, Metallic, Roughness,
                 CL.ColInt.rgb * CL.ColInt.w * Atten, ClearCoat, ClearCoatRough);

@@ -146,18 +146,18 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         SkyRefl = lerp(float3(0.08, 0.08, 0.09), float3(0.28, 0.36, 0.48), HemiR) * PC.SkyIBLScale;
     }
 
-    // Smooth glossy fade: full sharpness for <= 0.30, skip tracing entirely for matte >= 0.65
-    float RoughFade = saturate((0.65 - Roughness) / 0.35);
-    if (RoughFade <= 1e-3)
+    // Skip tracing for matte surfaces >= 0.65 (zero unoccluded sky leak; LightingComposite blends to occluded indirect)
+    if (Roughness >= 0.65)
     {
         if (PC.OutSpecReservoirBufIdx != 0xFFFFFFFFu)
         {
             StoreSpecReservoir32B(BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirBufIdx)], FlatPixelIdx,
                 float3(0.0, 0.0, 0.0), N, float3(0.0, 0.0, 0.0), 0.0, 0.0, 0u, 0u, Roughness);
         }
-        OutRefl[DTid.xy] = float4(SkyRefl, 0.0);
+        OutRefl[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
+    float RoughFade = saturate((0.65 - Roughness) / 0.35);
 
     // Half-resolution checkerboard tracing for medium/high roughness (> 0.25) when temporal reconstruction is active
     if (PC.Pad0 != 0u && Roughness > 0.25 && ((DTid.x ^ DTid.y ^ U.FrameIndex) & 1u) != 0u)
@@ -357,7 +357,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                         float SunVis = (SQ.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
                         HitColor += (HitAlbedo / PI) * U.DirLightColor * U.DirLightIntensity * NdotL * SunVis;
                     }
-                    HitColor += HitAlbedo * (SkyRefl * 0.35);
                 }
             }
 
@@ -368,7 +367,20 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             RecordedHitPos  = HitPos;
             RecordedHitNorm = HitNorm;
             RecordedValid   = 1u;
-            HitConf = RoughFade;
+            HitConf = 1.0;
+        }
+        else
+        {
+            // True sky visibility miss: evaluate exact physical sky (matching PathTracing.usf)
+            HitColor = EvalPhysicalSky(R, normalize(U.DirLightDir), U.DirLightColor, U.DirLightIntensity, false);
+            if (!all(isfinite(HitColor)))
+            {
+                HitColor = float3(0.0, 0.0, 0.0);
+            }
+            RecordedHitPos  = WorldPos + R * 100000.0;
+            RecordedHitNorm = -R;
+            RecordedValid   = 1u;
+            HitConf = 1.0;
         }
     }
 #endif
@@ -493,13 +505,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     if (PC.OutSpecReservoirBufIdx != 0xFFFFFFFFu)
     {
-        float3 Wi = normalize(RecordedHitPos - WorldPos);
-        float SpecPHat = (RecordedValid != 0u) ? EvalSpecularGGXTargetPdf_UE59(N, V, Wi, Roughness, HitColor) : 0.0;
+        float p_VNDF = (RecordedValid != 0u) ? EvalSpecularVNDFPdf_UE59(N, V, R, Roughness) : 0.0;
+        float SpecPHat = (RecordedValid != 0u) ? (ReflLuminance(HitColor) * p_VNDF) : 0.0;
+        float InitUCW = (RecordedValid != 0u && p_VNDF > 1e-6) ? (1.0 / p_VNDF) : 0.0;
         StoreSpecReservoir32B(
             BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirBufIdx)],
-            FlatPixelIdx, RecordedHitPos, RecordedHitNorm, HitColor, SpecPHat, 1.0,
+            FlatPixelIdx, RecordedHitPos, RecordedHitNorm, HitColor, SpecPHat, InitUCW,
             (RecordedValid != 0u) ? 1u : 0u, RecordedValid, Roughness);
     }
-    float3 FinalRefl = lerp(SkyRefl, HitColor, HitConf);
+    float3 FinalRefl = bUsedRT ? HitColor : lerp(SkyRefl, HitColor, HitConf);
     OutRefl[DTid.xy] = float4(FinalRefl, HitConf);
 }

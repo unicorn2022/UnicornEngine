@@ -35,7 +35,9 @@ public:
         uint64 FrameIndex = 0,
         bool bEnableSpecTemporal = true,
         FRHIBufferRef SharedSHARCUniformBuf = nullptr,
-        FRHIBufferRef SharedSHARCTableBuf = nullptr);
+        FRHIBufferRef SharedSHARCTableBuf = nullptr,
+        FRDGBufferHandle SharedSHARCTableHandle = {},
+        FRDGBufferHandle SharedSHARCSH1Handle = {});
 
     bool IsHardwareRayQueryAvailable() const { return bHardwareRayQueryAvailable; }
 

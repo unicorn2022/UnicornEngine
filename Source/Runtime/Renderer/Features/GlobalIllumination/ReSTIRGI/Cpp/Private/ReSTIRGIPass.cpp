@@ -27,8 +27,12 @@ namespace
         uint32 PrevDNIdx;
         uint32 MotionVecIdx;
         uint32 bEnableVarianceVRS;
+        uint32 OutRawSHARCResBufIdx;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
     };
-    static_assert(sizeof(FReSTIRInitialPC) == 64, "FReSTIRInitialPC must be 64 bytes");
+    static_assert(sizeof(FReSTIRInitialPC) == 80, "FReSTIRInitialPC must be 80 bytes");
 
     struct FReSTIRTemporalPC
     {
@@ -255,6 +259,7 @@ void FReSTIRGIPass::ResetHistoryResources()
     }
     InitReservoirBuf.reset();
     TempReservoirBuf.reset();
+    RawSHARCReservoirBuf.reset();
     CachedHalfSize = { 0, 0 };
     HistoryReadIdx = 0;
     bHasHistory = false;
@@ -294,7 +299,7 @@ bool FReSTIRGIPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, uint3
 {
     if (CachedHalfSize.X == static_cast<int32>(HalfW) &&
         CachedHalfSize.Y == static_cast<int32>(HalfH) &&
-        ReservoirHistory[0] && InitReservoirBuf && TempReservoirBuf && DepthNormalHistory[0])
+        ReservoirHistory[0] && InitReservoirBuf && TempReservoirBuf && RawSHARCReservoirBuf && DepthNormalHistory[0])
     {
         return true;
     }
@@ -311,6 +316,8 @@ bool FReSTIRGIPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, uint3
     InitReservoirBuf = RHI.CreateBuffer(ScratchDesc, nullptr);
     ScratchDesc.DebugName = "ReSTIRGI_TempReservoir";
     TempReservoirBuf = RHI.CreateBuffer(ScratchDesc, nullptr);
+    ScratchDesc.DebugName = "ReSTIRGI_RawSHARCReservoir";
+    RawSHARCReservoirBuf = RHI.CreateBuffer(ScratchDesc, nullptr);
 
     for (uint32 i = 0; i < 2; ++i)
     {
@@ -339,7 +346,7 @@ bool FReSTIRGIPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, uint3
     CachedHalfSize = { static_cast<int32>(HalfW), static_cast<int32>(HalfH) };
     HistoryReadIdx = 0;
     bHasHistory = false;
-    return ReservoirHistory[0] && InitReservoirBuf && TempReservoirBuf && DepthNormalHistory[0];
+    return ReservoirHistory[0] && InitReservoirBuf && TempReservoirBuf && RawSHARCReservoirBuf && DepthNormalHistory[0];
 }
 
 FRDGTextureHandle FReSTIRGIPass::AddToRDG(
@@ -353,7 +360,9 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     const FCascadedShadowData* ShadowData,
     const FGPUScene* GPUScene,
     bool bFullResolution,
-    FRHITextureRef PrevSVGFMomentsTex)
+    FRHITextureRef PrevSVGFMomentsTex,
+    FRDGBufferHandle* OutSHARCTableHandle,
+    FRDGBufferHandle* OutSHARCSH1Handle)
 {
     const uint32 FullW = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 FullH = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -470,6 +479,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     // Register ReSTIR reservoir buffers as first-class RDG resources for automatic RAW/WAW/WAR barriers
     FRDGBufferHandle InitResH = Builder.RegisterExternalBuffer("ReSTIRGI_InitRes", InitResBuf, ERHIAccess::UAVCompute);
     FRDGBufferHandle TempResH = Builder.RegisterExternalBuffer("ReSTIRGI_TempRes", TempResBuf, ERHIAccess::UAVCompute);
+    FRDGBufferHandle RawSHARCH = Builder.RegisterExternalBuffer("ReSTIRGI_RawSHARC", RawSHARCReservoirBuf, ERHIAccess::UAVCompute);
     FRDGBufferHandle CurrResH = Builder.RegisterExternalBuffer("ReSTIRGI_CurrRes", CurrResBuf, ERHIAccess::UAVCompute);
     FRDGBufferHandle PrevResH = (PrevResBuf == CurrResBuf)
         ? CurrResH
@@ -488,12 +498,14 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         SHARCAccumH = Builder.RegisterExternalBuffer("ReSTIRGI_SHARCAccum", SHARCAccumBuffer, ERHIAccess::UAVCompute);
         Builder.QueueBufferExtraction(SHARCTableH, ERHIAccess::SRVCompute);
         Builder.QueueBufferExtraction(SHARCAccumH, ERHIAccess::UAVCompute);
+        if (OutSHARCTableHandle) *OutSHARCTableHandle = SHARCTableH;
         if (bSH1Active)
         {
             SHARCSH1PayH = Builder.RegisterExternalBuffer("ReSTIRGI_SHARCSH1Payload", SHARCSH1PayloadBuffer, ERHIAccess::UAVCompute);
             SHARCSH1AccH = Builder.RegisterExternalBuffer("ReSTIRGI_SHARCSH1Accum", SHARCSH1AccumBuffer, ERHIAccess::UAVCompute);
             Builder.QueueBufferExtraction(SHARCSH1PayH, ERHIAccess::SRVCompute);
             Builder.QueueBufferExtraction(SHARCSH1AccH, ERHIAccess::UAVCompute);
+            if (OutSHARCSH1Handle) *OutSHARCSH1Handle = SHARCSH1PayH;
         }
 
         FSHARCUniformGPU SHARCU{};
@@ -594,7 +606,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     if (bUseVRS)     InitBufReads.push_back({ PrevResH, ERHIAccess::SRVCompute });
 
     Builder.AddPass("ReSTIRGI_InitialSample", InitReads, { { CurrDNH, ERHIAccess::UAVCompute } },
-        InitBufReads, { { InitResH, ERHIAccess::UAVCompute } },
+        InitBufReads, { { InitResH, ERHIAccess::UAVCompute }, { RawSHARCH, ERHIAccess::UAVCompute } },
         [this, ActiveViewBuf, ViewData, ActiveLightBuf, PackedLights = std::move(PackedLights), GBuffer, HiZHandle, PrevSceneColorHDR, PrevDNH, PrevSVGFMomH, PrevResBuf, InitResBuf, CurrDNH, SHARCUBuf, bSHARCReady, bHasHiZ, bHasPrevColor, bUseVRS, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -620,8 +632,9 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.PrevMomentsIdx     = (bUseVRS && PrevSVGFMomH.IsValid()) ? Ctx.GetTexture(PrevSVGFMomH)->GetBindlessIndex() : UINT32_MAX;
         PC.PrevResBufIdx      = (bUseVRS && PrevResBuf) ? PrevResBuf->GetBindlessIndex() : UINT32_MAX;
         PC.PrevDNIdx          = (bUseVRS && PrevDNH.IsValid()) ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : UINT32_MAX;
-        PC.MotionVecIdx       = bUseVRS ? Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex() : UINT32_MAX;
-        PC.bEnableVarianceVRS = bUseVRS ? 1u : 0u;
+        PC.MotionVecIdx         = bUseVRS ? Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex() : UINT32_MAX;
+        PC.bEnableVarianceVRS   = bUseVRS ? 1u : 0u;
+        PC.OutRawSHARCResBufIdx = RawSHARCReservoirBuf ? RawSHARCReservoirBuf->GetBindlessIndex() : UINT32_MAX;
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
@@ -814,9 +827,9 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         Builder.AddPass(
             "ReSTIRGI_SHARCInject",
             {}, {},
-            { { FinalResH, ERHIAccess::SRVCompute } },
+            { { RawSHARCH, ERHIAccess::SRVCompute } },
             InjectWrites,
-            [this, SHARCUBuf, FinalResBuf, TotalHalfPx, bSH1Active](FRDGPassExecuteContext& Ctx)
+            [this, SHARCUBuf, TotalHalfPx, bSH1Active](FRDGPassExecuteContext& Ctx)
             {
                 auto& Cmd = Ctx.RHICmdList;
                 struct FSHARCPC
@@ -832,7 +845,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
                 } SPC{};
                 SPC.SHARCUniformBufIdx    = SHARCUBuf->GetBindlessIndex();
                 SPC.SHARCTableUavBufIdx   = SHARCTableBuffer->GetBindlessIndex();
-                SPC.SrcReservoirBufIdx    = FinalResBuf->GetBindlessIndex();
+                SPC.SrcReservoirBufIdx    = RawSHARCReservoirBuf->GetBindlessIndex();
                 SPC.SHARCAccumUavBufIdx   = SHARCAccumBuffer->GetBindlessIndex();
                 SPC.SHARCSH1PayloadUavIdx = bSH1Active ? SHARCSH1PayloadBuffer->GetBindlessIndex() : UINT32_MAX;
                 SPC.ReservoirCount        = TotalHalfPx;

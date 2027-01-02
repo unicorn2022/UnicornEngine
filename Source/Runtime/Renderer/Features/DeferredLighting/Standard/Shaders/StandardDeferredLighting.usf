@@ -109,7 +109,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
             return float4(0.0, 0.0, 0.0, 0.0);
         }
         float3 L = ToLight / max(Dist, 1e-4);
-        float Atten = EvaluateLocalLightFalloff(Dist, PC.Radius, 5.0);
+        float Atten = EvaluateLocalLightFalloff(Dist, PC.Radius, 50.0);
         float3 Direct = EvaluateShadingModelDirect(ShadingID, N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity * Atten, ClearCoat, ClearCoatRoughness);
         float PShadow = SamplePointLightShadow(PC.ShadowDataBufIdx, ShadowSlot, WorldPos, PC.LightPosOrDir, N);
         return float4(Direct * PShadow, 0.0);

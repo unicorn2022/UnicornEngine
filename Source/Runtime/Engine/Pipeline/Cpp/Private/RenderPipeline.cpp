@@ -686,7 +686,11 @@ void FRenderPipeline::RegisterBuiltinExecutors()
                                          DLRRPass.IsHardwareActive();
             const bool bSVGFActive = !bUseUnifiedDLRR && (Ctx.GetStageImpl("GIDenoiser", "SVGFDenoiserPass") == "SVGFDenoiserPass");
             FRHITextureRef PrevSVGFMom = bSVGFActive ? SVGFDenoiserPass.GetLatestMomentsTexture() : nullptr;
-            RawGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene, bUseUnifiedDLRR, PrevSVGFMom);
+            FRDGBufferHandle SHARCTableH;
+            FRDGBufferHandle SHARCSH1PayH;
+            RawGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene, bUseUnifiedDLRR, PrevSVGFMom, &SHARCTableH, &SHARCSH1PayH);
+            if (SHARCTableH.IsValid())  Ctx.Blackboard.SetBuffer("SHARCTable", SHARCTableH);
+            if (SHARCSH1PayH.IsValid()) Ctx.Blackboard.SetBuffer("SHARCSH1Payload", SHARCSH1PayH);
         }
         Ctx.SetOutputTexture("RawGI", RawGIHandle);
 
@@ -762,10 +766,13 @@ void FRenderPipeline::RegisterBuiltinExecutors()
                                   DLRRPass.IsHardwareActive();
         FRHIBufferRef SharedSHARCUBuf = GIModeState.bUseReSTIR ? ReSTIRGIPass.GetActiveSHARCUniformBuffer(Ctx.FrameIndex) : nullptr;
         FRHIBufferRef SharedSHARCTbl  = GIModeState.bUseReSTIR ? ReSTIRGIPass.GetSHARCTableBuffer() : nullptr;
+        FRDGBufferHandle SharedSHARCTblH = GIModeState.bUseReSTIR ? Ctx.Blackboard.GetBuffer("SHARCTable") : FRDGBufferHandle{};
+        FRDGBufferHandle SharedSHARCSH1H = GIModeState.bUseReSTIR ? Ctx.Blackboard.GetBuffer("SHARCSH1Payload") : FRDGBufferHandle{};
 
         const FSpecularReflectionOutput SpecOut = SpecularReflectionPass.AddToRDG(
             Ctx.Builder, GBuffer, Hist.PrevCompositeHDR, Ctx.View, SkyIBLScale,
-            &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex, !bUnifiedDLRR, SharedSHARCUBuf, SharedSHARCTbl);
+            &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex, !bUnifiedDLRR, SharedSHARCUBuf, SharedSHARCTbl,
+            SharedSHARCTblH, SharedSHARCSH1H);
         if (SpecOut.SpecularHDR.IsValid())
         {
             Ctx.SetOutputTexture("SpecularReflectionHDR", SpecOut.SpecularHDR);

@@ -1461,7 +1461,8 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                     if (bUseMeshNow) RastBufReads.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
 
                     Builder.AddPass(BaseName + "_Raster", FaceReads, TexWrites, RastBufReads, {},
-                        [this, l, f, FlatIdx, ViewIdx, LoadOp, LocalAtlasHandle, TileAllocs, LocalFaceVPs, RecordSharedSequentialRaster](FRDGPassExecuteContext& Ctx)
+                        [this, l, f, FlatIdx, ViewIdx, LoadOp, LocalAtlasHandle, TileAllocs, LocalFaceVPs,
+                         SkinnedCopy, DrawSkinnedShadowItems, RecordSharedSequentialRaster](FRDGPassExecuteContext& Ctx)
                     {
                         auto LocalTex = Ctx.GetTexture(LocalAtlasHandle);
                         if (!LocalTex || !DepthPSO) return;
@@ -1469,8 +1470,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                         const FIntPoint Area{ static_cast<int32>(LocalAtlasResolution), static_cast<int32>(LocalAtlasResolution) };
                         RecordSharedSequentialRaster(
                             Ctx.RHICmdList, ViewIdx, Area, Alloc.FaceX[f], Alloc.FaceY[f], Alloc.TileSizePx, Alloc.TileSizePx,
-                            LoadOp, LocalTex, LocalFaceVPs[FlatIdx], nullptr,
-                            [](FRHICommandList&, const FMatrix&, const TArray<FSkinnedShadowDrawItem>&) {});
+                            LoadOp, LocalTex, LocalFaceVPs[FlatIdx], &SkinnedCopy, DrawSkinnedShadowItems);
                     });
                 }
                 continue;
@@ -1478,7 +1478,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
 
             Builder.AddPass(GPointLightPassNames[l], TexReads, TexWrites, BufReads, BufWrites,
                 [this, l, LocalAtlasHandle, TileAllocs, LocalFaceVPs, RecordDrawCulledView,
-                 DrawShadowProxyFallback, bParallelMode, &Scene](FRDGPassExecuteContext& Ctx)
+                 DrawShadowProxyFallback, SkinnedCopy, DrawSkinnedShadowItems, bParallelMode, &Scene](FRDGPassExecuteContext& Ctx)
             {
                 auto LocalTex = Ctx.GetTexture(LocalAtlasHandle);
                 if (!LocalTex || !DepthPSO) return;
@@ -1496,6 +1496,10 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                     {
                         const uint32 ViewIdx = CascadeCount + l * 6u + f;
                         RecordDrawCulledView(Cmd, ViewIdx, ViewIdx, Alloc.FaceX[f], Alloc.FaceY[f], Alloc.TileSizePx, Alloc.TileSizePx);
+                        if (!SkinnedCopy.empty())
+                        {
+                            DrawSkinnedShadowItems(Cmd, LocalFaceVPs[l * 6u + f], SkinnedCopy);
+                        }
                     }
                     Cmd.EndRendering();
                     return;
@@ -1519,6 +1523,10 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                         for (const auto& Proxy : Scene.Primitives)
                         {
                             DrawShadowProxyFallback(Cmd, LocalFaceVPs[FlatIdx], Proxy.get());
+                        }
+                        if (!SkinnedCopy.empty())
+                        {
+                            DrawSkinnedShadowItems(Cmd, LocalFaceVPs[FlatIdx], SkinnedCopy);
                         }
                         Cmd.EndRendering();
                     }

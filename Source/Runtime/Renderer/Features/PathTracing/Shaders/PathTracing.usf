@@ -807,9 +807,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                             if (PT_TraceShadow(U, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp,
                                 HitPos + HitN * RayBias, LDir, D, RayBias))
                             {
-                                float NormD = D / max(L.Radius, 1.0);
-                                float Atten = saturate(1.0 - NormD * NormD * NormD * NormD);
-                                Atten = (Atten * Atten) / max((D * 0.01) * (D * 0.01) + 0.25, 0.1);
+                                float Atten = EvaluateLocalLightFalloff(D, L.Radius, 50.0);
                                 float DummyS, DummyD;
                                 float3 BSDF = PT_EvalPBR_BSDF_Cos(HitN, V, LDir, BaseColor, Metallic, Roughness, DummyS, DummyD, ClearCoat, ClearCoatRoughness);
                                 Radiance += Throughput * BSDF * (L.Color * L.Intensity * Atten);

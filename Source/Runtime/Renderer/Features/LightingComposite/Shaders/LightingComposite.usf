@@ -237,7 +237,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float2 EnvBRDF = BindlessTextures[NonUniformResourceIndex(PC.BRDFLUTIdx)].SampleLevel(LinSamp, float2(saturate(NdotV), Roughness), 0).rg;
         Texture2D SpecReflTex = BindlessTextures[NonUniformResourceIndex(PC.SpecReflIdx)];
         float3 SpecReflRadiance = SpecReflTex.Load(int3(DTid.xy, 0)).rgb;
-        if (Roughness >= 0.10)
+        if (Roughness >= 0.10 && Roughness < 0.65)
         {
             static const float2 SpecDisk8[8] = {
                 float2(-0.7071, -0.7071), float2( 0.0000, -0.5500),
@@ -260,7 +260,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 int2 P = clamp(int2(round(float2(DTid.xy) + Rot)), int2(0, 0), MaxPx);
                 float TapD = DepthTex.Load(int3(P, 0)).r;
                 if (TapD <= 1e-6) continue;
-                float3 TapN = DecodeOctNormal(GBBTex.Load(int3(P, 0)).xy);
+                float4 TapGBB = GBBTex.Load(int3(P, 0));
+                if (clamp(TapGBB.z, 0.05, 1.0) >= 0.65) continue;
+                float3 TapN = DecodeOctNormal(TapGBB.xy);
                 float TapInvZ = 1.0 / max(TapD, 1e-6);
                 float RelD = abs(TapInvZ - FullInvZ) / max(FullInvZ, 1e-4);
                 float NDot = dot(TapN, N);
@@ -273,6 +275,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             }
             SpecReflRadiance = SumR / max(WSumR, 1e-5);
         }
+        // Smooth transition to occluded diffuse indirect radiance as Roughness -> matte cutoff (zero unoccluded sky leak)
+        float MatteBlend = smoothstep(0.50, 0.65, Roughness);
+        float3 MatteSpecEnv = IndirectIrr * PC.GIIntensity;
+        SpecReflRadiance = lerp(SpecReflRadiance, MatteSpecEnv, MatteBlend);
         SpecIndirect = SpecReflRadiance * (F0 * EnvBRDF.x + EnvBRDF.y) * AO;
     }
     float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity + SpecIndirect;

@@ -42,7 +42,9 @@ public:
         const FCascadedShadowData* ShadowData = nullptr,
         const FGPUScene* GPUScene = nullptr,
         bool bFullResolution = false,
-        FRHITextureRef PrevSVGFMomentsTex = nullptr);
+        FRHITextureRef PrevSVGFMomentsTex = nullptr,
+        FRDGBufferHandle* OutSHARCTableHandle = nullptr,
+        FRDGBufferHandle* OutSHARCSH1Handle = nullptr);
 
     uint32 ResolveTraceDivisor(uint32 FullW, bool bFullResolution) const;
     FIntPoint GetLastTraceSize() const { return CachedHalfSize; }
@@ -90,6 +92,7 @@ private:
     FRHIBufferRef ReservoirHistory[2];
     FRHIBufferRef InitReservoirBuf;
     FRHIBufferRef TempReservoirBuf;
+    FRHIBufferRef RawSHARCReservoirBuf;
     FRHITextureRef DepthNormalHistory[2];
     FRHIBufferRef ViewBuffers[GMaxFramesInFlight];
     FRHIBufferRef PointLightBuffers[GMaxFramesInFlight];
