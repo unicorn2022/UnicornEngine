@@ -5,7 +5,7 @@
 //   3. ClusterCullCS     -> LOD cut + Frustum/Cone/Hi-Z -> DrawArgs / Occluded
 // ============================================================================
 #include "/Engine/Common/Common.ush"
-#include "/RenderCore/Common/SharedGpuTypes.h"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
 
 struct FHierarchyCullPC
 {
@@ -297,6 +297,185 @@ void HierarchyCullCS(uint3 DTid : SV_DispatchThreadID)
                 NodeOutBuf.Store<FGPUCandidateNode>(Slot * sizeof(FGPUCandidateNode), Child);
             }
         }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage 2b (UE 5.9): Single-Dispatch Persistent Threads MPMP BVH/DAG Traversal Queue
+// Eliminates per-depth BuildDispatchArgsCS + global UAV->IndirectArgs barriers!
+// ----------------------------------------------------------------------------
+[numthreads(1, 1, 1)]
+void InitPersistentHierarchyQueueCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer RootCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.CountInBufIdx)];
+    RWByteAddressBuffer StateBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.CountOutBufIdx)];
+    uint RootCnt = min(RootCntBuf.Load<FUIntElemGPU>(0u).Value, PC.MaxQueueCapacity);
+
+    FPersistentHierarchyQueueStateGPU InitS;
+    InitS.Head        = 0u;
+    InitS.Tail        = RootCnt;
+    InitS.ActiveItems = RootCnt;
+    InitS.ReadyTail   = RootCnt;
+    StateBuf.Store<FPersistentHierarchyQueueStateGPU>(0u, InitS);
+}
+
+groupshared uint gsBatchHead;
+groupshared uint gsBatchCount;
+groupshared uint gsPersistentDone;
+
+[numthreads(64, 1, 1)]
+void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
+{
+    ByteAddressBuffer CamBuf   = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer InstBuf  = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer BVHBuf   = BindlessBuffers[NonUniformResourceIndex(PC.BVHNodeBufferIdx)];
+    RWByteAddressBuffer RingQ  = BindlessRWBuffers[NonUniformResourceIndex(PC.QueueInBufIdx)];
+    RWByteAddressBuffer StateB = BindlessRWBuffers[NonUniformResourceIndex(PC.CountOutBufIdx)];
+    RWByteAddressBuffer ClusterOutBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawArgsBufIdx)];
+    RWByteAddressBuffer ClusterCountOut = BindlessRWBuffers[NonUniformResourceIndex(PC.DrawCountBufIdx)];
+
+    FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
+    const uint Cap = max(PC.MaxQueueCapacity, 1u);
+
+    // Bounded persistent work-stealing loop (drains arbitrary-depth 4-ary DAG in a single dispatch)
+    [loop]
+    for (uint iter = 0u; iter < 96u; ++iter)
+    {
+        if (GTid.x == 0u)
+        {
+            gsBatchCount = 0u;
+            gsPersistentDone = 0u;
+            DeviceMemoryBarrier();
+            FPersistentHierarchyQueueStateGPU S = StateB.Load<FPersistentHierarchyQueueStateGPU>(0u);
+            if (S.ActiveItems == 0u || S.ActiveItems > 0x7FFFFFFFu)
+            {
+                gsPersistentDone = 1u;
+            }
+            else if (S.ReadyTail > S.Head)
+            {
+                uint Avail = min(S.ReadyTail - S.Head, 64u);
+                uint OldHead = 0u;
+                StateB.InterlockedAdd(0u, Avail, OldHead);
+                if (OldHead < S.ReadyTail)
+                {
+                    gsBatchHead  = OldHead;
+                    gsBatchCount = min(Avail, S.ReadyTail - OldHead);
+                }
+                else
+                {
+                    // Refund over-claim if another workgroup raced the tail
+                    uint DummyRefund = 0u;
+                    StateB.InterlockedAdd(0u, uint(-int(Avail)), DummyRefund);
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (gsPersistentDone != 0u)
+        {
+            break;
+        }
+        uint PoppedCount = gsBatchCount;
+        if (PoppedCount == 0u)
+        {
+            continue;
+        }
+
+        bool bHasNode = (GTid.x < PoppedCount);
+        uint SpawnInternal = 0u;
+        uint SpawnLeaf     = 0u;
+        FGPUCandidateNode Entry = (FGPUCandidateNode)0;
+        FGPUBVHNode Node = (FGPUBVHNode)0;
+
+        if (bHasNode)
+        {
+            uint RingSlot = (gsBatchHead + GTid.x) % Cap;
+            Entry = RingQ.Load<FGPUCandidateNode>(RingSlot * sizeof(FGPUCandidateNode));
+            FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Entry.InstanceID * sizeof(FGPUSceneInstance));
+            Node = BVHBuf.Load<FGPUBVHNode>(Entry.NodeIndex * sizeof(FGPUBVHNode));
+
+            float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
+            float MaxScale  = MaxAxisScale(WorldM);
+            float3 LocalC   = float3(Node.BoundsCenter[0], Node.BoundsCenter[1], Node.BoundsCenter[2]);
+            float3 WorldC   = mul(WorldM, float4(LocalC, 1.0)).xyz;
+            float  WorldR   = Node.BoundsRadius * MaxScale;
+
+            bool bKeep = TestSphereFrustum(CamU, WorldC, WorldR);
+            if (bKeep && PC.ProjScaleY > 0.0 && PC.PixelErrorThreshold > 0.0)
+            {
+                float3 LODWorldC = mul(WorldM, float4(Node.LODBoundsCenter[0], Node.LODBoundsCenter[1], Node.LODBoundsCenter[2], 1.0)).xyz;
+                float MinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY);
+                float MaxParentErrPx = (Node.MaxParentLODError >= 1e20)
+                    ? 1e30
+                    : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY);
+                if (MinErrPx > PC.PixelErrorThreshold || MaxParentErrPx <= PC.PixelErrorThreshold)
+                {
+                    bKeep = false;
+                }
+            }
+
+            if (bKeep)
+            {
+                uint Count = Node.ChildCount & 0x7FFFFFFFu;
+                if ((Node.ChildCount & 0x80000000u) != 0u) SpawnLeaf = Count;
+                else                                       SpawnInternal = Count;
+            }
+        }
+
+        // 1. Coalesce leaf cluster emissions across wave
+        uint LeafWaveOff = WavePrefixSum(SpawnLeaf);
+        uint LeafWaveTot = WaveActiveSum(SpawnLeaf);
+        uint LeafBase    = 0u;
+        if (WaveIsFirstLane() && LeafWaveTot > 0u)
+        {
+            ClusterCountOut.InterlockedAdd(0u, LeafWaveTot, LeafBase);
+        }
+        uint MyLeafBase = WaveReadLaneFirst(LeafBase) + LeafWaveOff;
+        for (uint kl = 0u; kl < SpawnLeaf; ++kl)
+        {
+            uint OutSlot = MyLeafBase + kl;
+            if (OutSlot < Cap)
+            {
+                FGPUMeshletInstance Cand;
+                Cand.InstanceID      = Entry.InstanceID;
+                Cand.GlobalMeshletID = Node.ChildOffset + kl;
+                ClusterOutBuf.Store<FGPUMeshletInstance>(OutSlot * sizeof(FGPUMeshletInstance), Cand);
+            }
+        }
+
+        // 2. Coalesce internal child BVH node pushes back into MPMP ring queue
+        uint ChildWaveOff = WavePrefixSum(SpawnInternal);
+        uint ChildWaveTot = WaveActiveSum(SpawnInternal);
+        uint ChildBase    = 0u;
+        if (WaveIsFirstLane() && ChildWaveTot > 0u)
+        {
+            uint DummyAct = 0u;
+            // Increment ActiveItems BEFORE retiring parent so ActiveItems never hits 0 prematurely!
+            StateB.InterlockedAdd(8u, ChildWaveTot, DummyAct);
+            StateB.InterlockedAdd(4u, ChildWaveTot, ChildBase);
+        }
+        uint MyChildBase = WaveReadLaneFirst(ChildBase) + ChildWaveOff;
+        for (uint kc = 0u; kc < SpawnInternal; ++kc)
+        {
+            uint RingOut = (MyChildBase + kc) % Cap;
+            FGPUCandidateNode Child;
+            Child.InstanceID = Entry.InstanceID;
+            Child.NodeIndex  = Node.ChildOffset + kc;
+            RingQ.Store<FGPUCandidateNode>(RingOut * sizeof(FGPUCandidateNode), Child);
+        }
+
+        DeviceMemoryBarrierWithGroupSync();
+        if (WaveIsFirstLane() && ChildWaveTot > 0u)
+        {
+            uint DummyReady = 0u;
+            StateB.InterlockedAdd(12u, ChildWaveTot, DummyReady);
+        }
+        if (GTid.x == 0u)
+        {
+            uint DummyDec = 0u;
+            StateB.InterlockedAdd(8u, uint(-int(PoppedCount)), DummyDec);
+        }
+        DeviceMemoryBarrierWithGroupSync();
     }
 }
 

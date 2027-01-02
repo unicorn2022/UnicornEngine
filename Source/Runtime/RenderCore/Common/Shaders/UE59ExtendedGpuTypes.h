@@ -125,6 +125,15 @@ struct FReSTIRPrevCameraGPU
     UNICORN_UINT Pad0;           // 76..79
 };
 
+// 16-byte UE5 Nanite-style Persistent Threads MPMP Hierarchy Work-Stealing Queue State
+struct FPersistentHierarchyQueueStateGPU
+{
+    UNICORN_UINT Head;         //  0..3  (monotonic pop cursor)
+    UNICORN_UINT Tail;         //  4..7  (monotonic push cursor)
+    UNICORN_UINT ActiveItems;  //  8..11 (in-flight + queued BVH nodes; 0 = tree fully drained)
+    UNICORN_UINT ReadyTail;    // 12..15 (committed written tail visible to poppers)
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -139,6 +148,7 @@ static_assert(sizeof(FSkyAtmosphereLUTUniformGPU) == 64, "FSkyAtmosphereLUTUnifo
 static_assert(sizeof(FTSRUniformGPU) == 160, "FTSRUniformGPU must be 160 bytes");
 static_assert(sizeof(FAutoExposureStateGPU) == 32, "FAutoExposureStateGPU must be 32 bytes");
 static_assert(sizeof(FReSTIRPrevCameraGPU) == 80, "FReSTIRPrevCameraGPU must be 80 bytes");
+static_assert(sizeof(FPersistentHierarchyQueueStateGPU) == 16, "FPersistentHierarchyQueueStateGPU must be 16 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 

@@ -56,6 +56,9 @@ private:
     FRHIComputePipelineStateRef InstanceCullPSO;
     FRHIComputePipelineStateRef BuildDispatchArgsPSO;
     FRHIComputePipelineStateRef HierarchyCullPSO;
+    FRHIComputePipelineStateRef InitPersistentQueuePSO;
+    FRHIComputePipelineStateRef PersistentHierarchyCullPSO;
+    FRHIBufferRef PersistentQueueStateBuffer;
     FRHIComputePipelineStateRef Phase1ClusterCullPSO;
     FRHIComputePipelineStateRef Phase2ClusterCullPSO;
     FRHIComputePipelineStateRef HiZMip0PSO;

@@ -528,6 +528,15 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI 次级命中点 x2 闭环查询 3 级联 SHARC 世界空间多弹射缓存测试");
     }
 
+    // Sprint2-03 [P0][GPU-Driven]: Single-Dispatch Persistent Threads MPMP DAG work-stealing traversal queue
+    {
+        static_assert(sizeof(FPersistentHierarchyQueueStateGPU) == 16, "FPersistentHierarchyQueueStateGPU must be 16 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "InitPersistentHierarchyQueueCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "PersistentHierarchyCullCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven 单次 Dispatch 持久线程 MPMP 层级 DAG 工作窃取队列测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

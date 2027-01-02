@@ -1,4 +1,5 @@
 #include "GPUDrivenVisibilityPass.h"
+#include "UE59ExtendedGpuTypes.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
 
@@ -204,6 +205,8 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     const auto InstCullOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "InstanceCullCS",      EShaderFrequency::Compute });
     const auto BuildArgsOut  = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "BuildDispatchArgsCS", EShaderFrequency::Compute });
     const auto HierCullOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "HierarchyCullCS",     EShaderFrequency::Compute });
+    const auto InitPQOut     = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "InitPersistentHierarchyQueueCS", EShaderFrequency::Compute });
+    const auto PersHierOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "PersistentHierarchyCullCS",      EShaderFrequency::Compute });
     const auto P1ClusterOut  = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "Phase1ClusterCullCS", EShaderFrequency::Compute });
     const auto P2ClusterOut  = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "Phase2ClusterCullCS", EShaderFrequency::Compute });
     const auto HiZ0Out  = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HiZBuild.usf", "HiZMip0CS", EShaderFrequency::Compute });
@@ -222,6 +225,11 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     InstanceCullPSO      = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, InstCullOut.SpirvBytes,  "InstanceCullCS",      "GPUDriven_InstanceCullCS"),      "GPUDriven_InstanceCullPSO");
     BuildDispatchArgsPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, BuildArgsOut.SpirvBytes, "BuildDispatchArgsCS", "GPUDriven_BuildDispatchArgsCS"), "GPUDriven_BuildDispatchArgsPSO");
     HierarchyCullPSO     = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, HierCullOut.SpirvBytes,  "HierarchyCullCS",     "GPUDriven_HierarchyCullCS"),     "GPUDriven_HierarchyCullPSO");
+    if (InitPQOut.bSuccess && PersHierOut.bSuccess)
+    {
+        InitPersistentQueuePSO     = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, InitPQOut.SpirvBytes,   "InitPersistentHierarchyQueueCS", "GPUDriven_InitPQCS"),   "GPUDriven_InitPQPSO");
+        PersistentHierarchyCullPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, PersHierOut.SpirvBytes, "PersistentHierarchyCullCS",      "GPUDriven_PersHierCS"), "GPUDriven_PersHierPSO");
+    }
     Phase1ClusterCullPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, P1ClusterOut.SpirvBytes, "Phase1ClusterCullCS", "GPUDriven_Phase1ClusterCullCS"), "GPUDriven_Phase1ClusterCullPSO");
     Phase2ClusterCullPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, P2ClusterOut.SpirvBytes, "Phase2ClusterCullCS", "GPUDriven_Phase2ClusterCullCS"), "GPUDriven_Phase2ClusterCullPSO");
     HiZMip0PSO       = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, HiZ0Out.SpirvBytes,    "HiZMip0CS",       "GPUDriven_HiZMip0CS"),    "GPUDriven_HiZMip0PSO");
@@ -470,6 +478,9 @@ void FGPUDrivenVisibilityPass::Shutdown()
     HiZMip0PSO.reset();
     Phase2ClusterCullPSO.reset();
     Phase1ClusterCullPSO.reset();
+    PersistentQueueStateBuffer.reset();
+    PersistentHierarchyCullPSO.reset();
+    InitPersistentQueuePSO.reset();
     HierarchyCullPSO.reset();
     BuildDispatchArgsPSO.reset();
     InstanceCullPSO.reset();
@@ -627,6 +638,13 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
           EBufferUsageFlags::StorageBuffer,
           "GPUDriven_CandidateClusterCount" });
 
+    if (!PersistentQueueStateBuffer)
+    {
+        PersistentQueueStateBuffer = RHI.CreateBuffer(
+            { sizeof(FPersistentHierarchyQueueStateGPU), sizeof(FPersistentHierarchyQueueStateGPU),
+              EBufferUsageFlags::StorageBuffer,
+              "GPUDriven_PersistentQueueState" });
+    }
     if (!IndirectDispatchArgsBuffer)
     {
         IndirectDispatchArgsBuffer = RHI.CreateBuffer(
@@ -972,22 +990,61 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     });
 
     // ------------------------------------------------------------------------
-    // Stage 2: Hierarchy BVH Traversal (ping-pong DispatchIndirect) -> Candidate Clusters
+    // Stage 2: Single-Dispatch Persistent Threads MPMP BVH/DAG Work-Stealing Queue
+    // (Eliminates 2*BVHDepth global UAV->IndirectArgs barriers!)
     // ------------------------------------------------------------------------
+    FRDGBufferHandle PersQueueStateH;
+    if (PersistentQueueStateBuffer)
+    {
+        PersQueueStateH = Builder.RegisterExternalBuffer("GPUDriven_PersistentQueueState", PersistentQueueStateBuffer, ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(PersQueueStateH, ERHIAccess::UAVCompute);
+    }
+    TArray<FRDGBufferUsage> HierWrites = {
+        { NodeQueue0H,     ERHIAccess::UAVCompute },
+        { NodeQueue1H,     ERHIAccess::UAVCompute },
+        { NodeCount0H,     ERHIAccess::UAVCompute },
+        { NodeCount1H,     ERHIAccess::UAVCompute },
+        { CandClusterH,    ERHIAccess::UAVCompute },
+        { CandClusterCntH, ERHIAccess::UAVCompute },
+        { DispatchArgsH,   ERHIAccess::UAVCompute }
+    };
+    if (PersQueueStateH.IsValid()) HierWrites.push_back({ PersQueueStateH, ERHIAccess::UAVCompute });
+
     Builder.AddPass("GPUDriven_HierarchyCull", {}, {},
         CullBufReads,
-        {
-            { NodeQueue0H,     ERHIAccess::UAVCompute },
-            { NodeQueue1H,     ERHIAccess::UAVCompute },
-            { NodeCount0H,     ERHIAccess::UAVCompute },
-            { NodeCount1H,     ERHIAccess::UAVCompute },
-            { CandClusterH,    ERHIAccess::UAVCompute },
-            { CandClusterCntH, ERHIAccess::UAVCompute },
-            { DispatchArgsH,   ERHIAccess::UAVCompute }
-        },
-        [this, &GPUScene, ActiveCamBuf, BVHDepth, ProjScaleY](FRDGPassExecuteContext& Ctx)
+        HierWrites,
+        [this, &GPUScene, ActiveCamBuf, BVHDepth, ProjScaleY, SceneInstCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
+        if (InitPersistentQueuePSO && PersistentHierarchyCullPSO && PersistentQueueStateBuffer)
+        {
+            FHierarchyCullPC InitPC{};
+            InitPC.CountInBufIdx    = CandidateNodeCountBuffers[0]->GetBindlessIndex();
+            InitPC.CountOutBufIdx   = PersistentQueueStateBuffer->GetBindlessIndex();
+            InitPC.MaxQueueCapacity = HierarchyQueueCapacity;
+            Cmd.SetComputePipeline(InitPersistentQueuePSO);
+            Cmd.SetPushConstants(&InitPC, sizeof(InitPC));
+            Cmd.Dispatch(1u, 1u, 1u);
+
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+
+            FHierarchyCullPC PersPC{};
+            PersPC.CameraBufferIdx     = ActiveCamBuf->GetBindlessIndex();
+            PersPC.InstanceBufferIdx   = GPUScene.InstanceBuffer->GetBindlessIndex();
+            PersPC.BVHNodeBufferIdx    = GPUScene.BVHNodeBuffer->GetBindlessIndex();
+            PersPC.QueueInBufIdx       = CandidateNodeQueueBuffers[0]->GetBindlessIndex();
+            PersPC.CountOutBufIdx      = PersistentQueueStateBuffer->GetBindlessIndex();
+            PersPC.DrawArgsBufIdx      = CandidateClusterBuffer->GetBindlessIndex();
+            PersPC.DrawCountBufIdx     = CandidateClusterCountBuffer->GetBindlessIndex();
+            PersPC.MaxQueueCapacity    = HierarchyQueueCapacity;
+            PersPC.PixelErrorThreshold = 1.0f;
+            PersPC.ProjScaleY          = ProjScaleY;
+            Cmd.SetComputePipeline(PersistentHierarchyCullPSO);
+            Cmd.SetPushConstants(&PersPC, sizeof(PersPC));
+            const uint32 PersistentGroups = std::clamp((SceneInstCount + 15u) / 16u, 4u, 64u);
+            Cmd.Dispatch(PersistentGroups, 1u, 1u);
+            return;
+        }
         for (uint32 Step = 0; Step < BVHDepth; ++Step)
         {
             const uint32 InSlot = Step & 1u;
