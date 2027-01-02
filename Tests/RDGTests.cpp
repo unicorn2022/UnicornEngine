@@ -47,6 +47,47 @@ int main()
         UNICORN_LOG(LogRDG, Display, "[PASS] FRDGBuilder 死 Pass 裁剪测试");
     }
 
+
+    // UE 5.9 RDG: RGBA32F/Mip/Array EstimateTextureBytes + Dual-Queue Timeline Fork-Join & SplitBarrier planning
+    {
+        FRHITextureDesc RGBA32FDesc{ 512, 512, 1, 3, EPixelFormat::R32G32B32A32_SFLOAT, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled, "RGBA32F_Mip3", 2 };
+        const uint64 EstBytes = FRDGTexturePool::EstimateTextureBytes(RGBA32FDesc);
+        check(EstBytes >= 512ull * 512ull * 16ull * 2ull);
+
+        FRDGBuilder Builder(/*Pool=*/nullptr, /*bEnableTimestamps=*/false);
+        FRHITextureDesc TDesc{ 256, 256, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled, "ForkTex" };
+        FRDGTextureHandle GfxDepth = Builder.CreateTexture("GfxDepth", TDesc);
+        FRDGTextureHandle AsyncGI  = Builder.CreateTexture("AsyncGI", TDesc);
+        FRDGTextureHandle MidGfx   = Builder.CreateTexture("MidGfx", TDesc);
+        FRDGTextureHandle FinalHDR = Builder.CreateTexture("FinalHDR", TDesc);
+        Builder.QueueTextureExtraction(FinalHDR, ERHIAccess::Present);
+
+        {
+            FRDGBuilder::FRDGStageScope S0(Builder, "Visibility", ERHIQueueType::Graphics);
+            Builder.AddPass("Gfx_ProduceDepth", {}, { { GfxDepth, ERHIAccess::UAVCompute } }, [](FRDGPassExecuteContext&) {});
+            Builder.AddPass("Gfx_MidWork", {}, { { MidGfx, ERHIAccess::UAVCompute } }, [](FRDGPassExecuteContext&) {});
+        }
+        {
+            FRDGBuilder::FRDGStageScope S1(Builder, "GlobalIllumination", ERHIQueueType::AsyncCompute);
+            Builder.AddPass("Async_ReSTIRGI", { { GfxDepth, ERHIAccess::SRVCompute } }, { { AsyncGI, ERHIAccess::UAVCompute } }, [](FRDGPassExecuteContext&) {});
+        }
+        {
+            FRDGBuilder::FRDGStageScope S2(Builder, "LightingComposite", ERHIQueueType::Graphics);
+            Builder.AddPass("Gfx_Composite",
+                { { GfxDepth, ERHIAccess::SRVCompute }, { MidGfx, ERHIAccess::SRVCompute }, { AsyncGI, ERHIAccess::SRVCompute } },
+                { { FinalHDR, ERHIAccess::UAVCompute } },
+                [](FRDGPassExecuteContext&) {});
+        }
+
+        Builder.Compile();
+        check(Builder.GetCompiledCrossQueueSyncCount() >= 2);
+        check(Builder.GetCompiledSplitBarrierCount() >= 1);
+        FRHICommandList Cmd;
+        Builder.Execute(Cmd);
+        check(Builder.GetExecutedPassCount() == 4);
+        UNICORN_LOG(LogRDG, Display, "[PASS] UE5.9 RDG RGBA32F/Mip字节估算、SplitBarrier与Graphics/AsyncCompute双队列Fork-Join调度测试");
+    }
+
     // 2. Test Fixed Stage Registry & NullRenderPass & Default.ugraph loading
     {
         auto& Reg = FRenderStageRegistry::Get();

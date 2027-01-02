@@ -333,6 +333,10 @@ public:
     bool DoesPassDependOn(const FString& PassName, const FString& DependencyName) const;
     void SetCurrentStage(const FString& StageId) { CurrentStageId = StageId; }
     const FString& GetCurrentStage() const { return CurrentStageId; }
+    void SetCurrentQueue(ERHIQueueType Queue) { CurrentQueueType = Queue; }
+    ERHIQueueType GetCurrentQueue() const { return CurrentQueueType; }
+    uint32 GetCompiledSplitBarrierCount() const { return CompiledSplitBarrierCount; }
+    uint32 GetCompiledCrossQueueSyncCount() const { return CompiledCrossQueueSyncCount; }
     void SetPassSnapshotHook(IRDGPassSnapshotHook* Hook) { PassSnapshotHook = Hook; }
     const FRDGExecutedFrameReport& GetExecutedFrameReport() const { return ExecutedReport; }
 
@@ -340,16 +344,19 @@ public:
     {
         FRDGBuilder& Builder;
         FString PrevStageId;
+        ERHIQueueType PrevQueue;
 
-        FRDGStageScope(FRDGBuilder& InBuilder, const FString& InStageId)
-            : Builder(InBuilder), PrevStageId(InBuilder.GetCurrentStage())
+        FRDGStageScope(FRDGBuilder& InBuilder, const FString& InStageId, ERHIQueueType InQueue = ERHIQueueType::Graphics)
+            : Builder(InBuilder), PrevStageId(InBuilder.GetCurrentStage()), PrevQueue(InBuilder.GetCurrentQueue())
         {
             Builder.SetCurrentStage(InStageId);
+            Builder.SetCurrentQueue(InQueue);
         }
 
         ~FRDGStageScope()
         {
             Builder.SetCurrentStage(PrevStageId);
+            Builder.SetCurrentQueue(PrevQueue);
         }
     };
 
@@ -450,6 +457,11 @@ private:
     {
         FString Name;
         FString StageId;
+        ERHIQueueType Queue = ERHIQueueType::Graphics;
+        uint64 WaitOtherQueueTimeline = 0;
+        ERHIQueueType WaitSourceQueue = ERHIQueueType::Graphics;
+        uint64 SignalOwnQueueTimeline = 0;
+        uint32 SplitProducerCount = 0;
         FString TimestampKey;
         TArray<FRDGTextureUsage> Reads;
         TArray<FRDGTextureUsage> Writes;
@@ -482,6 +494,9 @@ private:
     uint32 EmittedBarrierCount = 0;
     uint64 AliasedSavedBytes = 0;
     FString CurrentStageId;
+    ERHIQueueType CurrentQueueType = ERHIQueueType::Graphics;
+    uint32 CompiledSplitBarrierCount = 0;
+    uint32 CompiledCrossQueueSyncCount = 0;
     IRDGPassSnapshotHook* PassSnapshotHook = nullptr;
     FRDGExecutedFrameReport ExecutedReport;
     inline static bool bEnableAliasing = true;

@@ -10,15 +10,37 @@ uint64 FRDGTexturePool::EstimateTextureBytes(const FRHITextureDesc& Desc)
     uint64 Bpp = 4;
     switch (Desc.Format)
     {
-    case EPixelFormat::R8_UNORM:            Bpp = 1; break;
-    case EPixelFormat::R16G16_SFLOAT:       Bpp = 4; break;
-    case EPixelFormat::R32G32_SFLOAT:       Bpp = 8; break;
-    case EPixelFormat::R16G16B16A16_UNORM:  Bpp = 8; break;
-    case EPixelFormat::R16G16B16A16_SFLOAT: Bpp = 8; break;
-    case EPixelFormat::D32_SFLOAT:          Bpp = 4; break;
-    default:                                Bpp = 4; break;
+    case EPixelFormat::R8_UNORM:               Bpp = 1;  break;
+    case EPixelFormat::R16G16_SFLOAT:
+    case EPixelFormat::R32_SFLOAT:
+    case EPixelFormat::R32_UINT:
+    case EPixelFormat::D32_SFLOAT:
+    case EPixelFormat::D24_UNORM_S8_UINT:
+    case EPixelFormat::R8G8B8A8_UNORM:
+    case EPixelFormat::R8G8B8A8_SRGB:
+    case EPixelFormat::B8G8R8A8_UNORM:
+    case EPixelFormat::B8G8R8A8_SRGB:          Bpp = 4;  break;
+    case EPixelFormat::R32G32_SFLOAT:
+    case EPixelFormat::R16G16B16A16_UNORM:
+    case EPixelFormat::R16G16B16A16_SFLOAT:    Bpp = 8;  break;
+    case EPixelFormat::R32G32B32A32_SFLOAT:    Bpp = 16; break;
+    default:                                   Bpp = 8;  break;
     }
-    return static_cast<uint64>(Desc.Width) * Desc.Height * Desc.Depth * Bpp;
+
+    uint64 SingleLayerBytes = 0;
+    uint32 W = std::max(1u, Desc.Width);
+    uint32 H = std::max(1u, Desc.Height);
+    uint32 D = std::max(1u, Desc.Depth);
+    const uint32 Mips = std::max(1u, Desc.MipLevels);
+    for (uint32 m = 0; m < Mips; ++m)
+    {
+        const uint64 RowBytes = (static_cast<uint64>(W) * Bpp + 255ull) & ~255ull;
+        SingleLayerBytes += RowBytes * static_cast<uint64>(H) * static_cast<uint64>(D);
+        W = std::max(1u, W >> 1u);
+        H = std::max(1u, H >> 1u);
+        D = std::max(1u, D >> 1u);
+    }
+    return SingleLayerBytes * static_cast<uint64>(std::max(1u, Desc.ArrayLayers));
 }
 
 FRHITextureRef FRDGTexturePool::Acquire(const FRHITextureDesc& Desc, ERHIAccess* OutLastAccess)
@@ -28,8 +50,8 @@ FRHITextureRef FRDGTexturePool::Acquire(const FRHITextureDesc& Desc, ERHIAccess*
         if (!E.bInUse && E.Texture)
         {
             const auto& ED = E.Texture->GetDesc();
-            if (ED.Width == Desc.Width && ED.Height == Desc.Height &&
-                ED.Format == Desc.Format && ED.Usage == Desc.Usage && ED.MipLevels == Desc.MipLevels)
+            if (ED.Width == Desc.Width && ED.Height == Desc.Height && ED.Depth == Desc.Depth &&
+                ED.ArrayLayers == Desc.ArrayLayers && ED.Format == Desc.Format && ED.Usage == Desc.Usage && ED.MipLevels == Desc.MipLevels)
             {
                 E.bInUse = true;
                 E.LastUsedFrame = CurrentFrame;
@@ -491,6 +513,7 @@ void FRDGBuilder::AddPass(
     FPassRecord Pass;
     Pass.Name = Name;
     Pass.StageId = CurrentStageId;
+    Pass.Queue = CurrentQueueType;
     Pass.Reads = TexReads;
     Pass.Writes = TexWrites;
     Pass.BufferReads = BufReads;
@@ -806,6 +829,47 @@ void FRDGBuilder::Compile()
             }
         }
         UNICORN_LOG(LogRDG, Error, "FRDGBuilder::Compile 检测到活跃 Pass 依赖环路: [%s]", CyclicNames.c_str());
+    }
+
+    // Plan automatic Split Barriers (same-queue distance >= 2) and Graphics <-> AsyncCompute Timeline Fork/Join
+    CompiledSplitBarrierCount = 0;
+    CompiledCrossQueueSyncCount = 0;
+    {
+        TArray<int32> PassExecRank(Passes.size(), -1);
+        for (uint32 r = 0; r < ExecutionOrder.size(); ++r)
+        {
+            PassExecRank[ExecutionOrder[r]] = static_cast<int32>(r);
+        }
+        uint64 NextQueueTimeline = 1;
+        for (uint32 r = 0; r < ExecutionOrder.size(); ++r)
+        {
+            const uint32 ConsumerIdx = ExecutionOrder[r];
+            auto& Consumer = Passes[ConsumerIdx];
+            if (Consumer.bCulled) continue;
+            for (uint32 ProdIdx : Consumer.DependsOnPasses)
+            {
+                if (ProdIdx >= Passes.size() || Passes[ProdIdx].bCulled) continue;
+                auto& Producer = Passes[ProdIdx];
+                if (Producer.Queue != Consumer.Queue)
+                {
+                    if (Producer.SignalOwnQueueTimeline == 0)
+                    {
+                        Producer.SignalOwnQueueTimeline = NextQueueTimeline++;
+                    }
+                    if (Producer.SignalOwnQueueTimeline > Consumer.WaitOtherQueueTimeline)
+                    {
+                        Consumer.WaitOtherQueueTimeline = Producer.SignalOwnQueueTimeline;
+                        Consumer.WaitSourceQueue = Producer.Queue;
+                    }
+                    ++CompiledCrossQueueSyncCount;
+                }
+                else if (PassExecRank[ProdIdx] >= 0 && (static_cast<int32>(r) - PassExecRank[ProdIdx]) >= 2)
+                {
+                    ++Producer.SplitProducerCount;
+                    ++CompiledSplitBarrierCount;
+                }
+            }
+        }
     }
 
     // Reset lifetimes and compute [FirstPass, LastPass] in topological execution index space
@@ -1236,6 +1300,28 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
         }
     }
 
+    // O(T + B) pre-bucket transient births by OrderIdx (eliminates O(P*(T+B)) inner loops!)
+    TArray<TArray<uint32>> TexBirthsByOrder(ExecutionOrder.size());
+    TArray<TArray<uint32>> BufBirthsByOrder(ExecutionOrder.size());
+    for (uint32 t = 0; t < Textures.size(); ++t)
+    {
+        const auto& Tex = Textures[t];
+        if (Tex.bLive && !Tex.bExternal && !Tex.PhysicalTexture &&
+            Tex.FirstPass >= 0 && static_cast<size_t>(Tex.FirstPass) < TexBirthsByOrder.size())
+        {
+            TexBirthsByOrder[static_cast<size_t>(Tex.FirstPass)].push_back(t);
+        }
+    }
+    for (uint32 b = 0; b < Buffers.size(); ++b)
+    {
+        const auto& Buf = Buffers[b];
+        if (Buf.bLive && !Buf.bExternal && !Buf.PhysicalBuffer &&
+            Buf.FirstPass >= 0 && static_cast<size_t>(Buf.FirstPass) < BufBirthsByOrder.size())
+        {
+            BufBirthsByOrder[static_cast<size_t>(Buf.FirstPass)].push_back(b);
+        }
+    }
+
     for (uint32 OrderIdx = 0; OrderIdx < ExecutionOrder.size(); ++OrderIdx)
     {
         const uint32 i = ExecutionOrder[OrderIdx];
@@ -1245,10 +1331,15 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             continue;
         }
 
-        // Acquire transient textures & buffers whose lifetime begins at OrderIdx
-        for (auto& Tex : Textures)
+        if (Pass.WaitOtherQueueTimeline > 0)
         {
-            if (Tex.bLive && !Tex.bExternal && !Tex.PhysicalTexture && Tex.FirstPass == static_cast<int32>(OrderIdx))
+            RHICmdList.EnqueueQueueWait(Pass.Queue, Pass.WaitSourceQueue, Pass.WaitOtherQueueTimeline);
+        }
+
+        for (uint32 t : TexBirthsByOrder[OrderIdx])
+        {
+            auto& Tex = Textures[t];
+            if (!Tex.PhysicalTexture)
             {
                 ERHIAccess PoolLastAccess = ERHIAccess::Unknown;
                 Tex.PhysicalTexture = ActivePool->Acquire(Tex.Desc, &PoolLastAccess);
@@ -1259,9 +1350,10 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
                 }
             }
         }
-        for (auto& Buf : Buffers)
+        for (uint32 b : BufBirthsByOrder[OrderIdx])
         {
-            if (Buf.bLive && !Buf.bExternal && !Buf.PhysicalBuffer && Buf.FirstPass == static_cast<int32>(OrderIdx))
+            auto& Buf = Buffers[b];
+            if (!Buf.PhysicalBuffer)
             {
                 ERHIAccess PoolLastAccess = ERHIAccess::Unknown;
                 Buf.PhysicalBuffer = ActiveBufferPool->Acquire(Buf.Desc, &PoolLastAccess);
@@ -1705,6 +1797,10 @@ void FRDGBuilder::Execute(FRHICommandList& RHICmdList)
             ExecutedReport.Passes.push_back(std::move(Info));
         }
 
+        if (Pass.SignalOwnQueueTimeline > 0)
+        {
+            RHICmdList.EnqueueQueueSignal(Pass.Queue, Pass.SignalOwnQueueTimeline);
+        }
         ++ExecutedPassCount;
 
         // Release non-extracted transient resources whose lifetime ended at OrderIdx, remembering LastAccess

@@ -186,16 +186,19 @@ FFrameEndSync::FFrameEndSync(uint32 InMaxFramesInFlight)
     : MaxFramesInFlight(std::max(1u, InMaxFramesInFlight))
 {
     FenceRing.resize(MaxFramesInFlight);
+    for (uint32 i = 0; i < MaxFramesInFlight; ++i)
+    {
+        FenceRing[i] = std::make_shared<FRenderCommandFence>();
+    }
 }
 
 void FFrameEndSync::Sync()
 {
     const size_t Slot = static_cast<size_t>(FrameCursor % MaxFramesInFlight);
-    if (FenceRing[Slot])
+    if (FrameCursor >= MaxFramesInFlight && FenceRing[Slot])
     {
         FenceRing[Slot]->Wait();
     }
-    FenceRing[Slot] = std::make_shared<FRenderCommandFence>();
     FenceRing[Slot]->BeginFence();
     ++FrameCursor;
 }

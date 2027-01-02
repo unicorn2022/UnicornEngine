@@ -104,7 +104,9 @@ namespace
     // Persistent Shader Disk Cache (cache/Shaders/*.ushader)
     // ------------------------------------------------------------------------
     constexpr uint32 GShaderCacheMagic = 0x55534843u; // 'USHC'
-    constexpr uint32 GShaderCacheVersion = 2u;
+    constexpr uint32 GShaderCacheVersion = 3u;
+    constexpr const char* GDeclaredDxcToolchainVersion   = "dxc-1.8.2407-vk1.3-ue59";
+    constexpr const char* GDeclaredSlangToolchainVersion = "slang-2024.14.5-spirv1.6-ue59";
 
     int SpawnProcessSync(const FString& ExePath, const TArray<FString>& Args)
     {
@@ -256,7 +258,7 @@ namespace
         Key = HashFNV1a64(&DbgByte, 1, Key);
         Key = HashFNV1a64(&GShaderCacheVersion, sizeof(GShaderCacheVersion), Key);
         // Hash compiler backend, target profile, optimization level, and SPIR-V target version
-        Key = HashString64(bIsSlang ? "SLANG" : "DXC", Key);
+        Key = HashString64(bIsSlang ? GDeclaredSlangToolchainVersion : GDeclaredDxcToolchainVersion, Key);
         Key = HashString64(ToDxcTargetProfileUtf8(Request.Frequency), Key);
         Key = HashString64(bIsSlang ? "spirv_1_6" : "vulkan1.3", Key);
         Key = HashString64(Request.bGenerateDebugInfo ? "O0_DBG" : "O3", Key);
