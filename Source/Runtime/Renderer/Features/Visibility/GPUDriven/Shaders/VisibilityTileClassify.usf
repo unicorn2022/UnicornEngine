@@ -32,8 +32,8 @@ struct FVisTileResolvePC
     uint GBufferBUavIdx;
     uint GBufferCUavIdx;
     uint MotionVecUavIdx;
-    uint Pad0;
-    uint Pad1;
+    uint SortedSimpleTileBufIdx;
+    uint SortedComplexTileBufIdx;
     uint Pad2;
 };
 
@@ -124,6 +124,7 @@ void WriteSkyPixelCS(uint2 Px, FVisResolveCameraGPU CamU)
 }
 
 groupshared uint gsTileTopologyMask;
+groupshared uint gsTileDominantMatBucket;
 
 [numthreads(8, 8, 1)]
 void ClassifyVisibilityTilesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint3 DTid : SV_DispatchThreadID)
@@ -131,6 +132,7 @@ void ClassifyVisibilityTilesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThre
     if (GTid.x == 0u && GTid.y == 0u)
     {
         gsTileTopologyMask = 0u;
+        gsTileDominantMatBucket = 0xFFFFFFFFu;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -139,6 +141,7 @@ void ClassifyVisibilityTilesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThre
     bool bInBounds = (DTid.x < PC.ViewportWidth && DTid.y < PC.ViewportHeight);
 
     uint PixelTopologyBit = 0u;
+    uint PixelMatBucket   = 0xFFFFFFFFu;
     if (bInBounds)
     {
         ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
@@ -162,13 +165,18 @@ void ClassifyVisibilityTilesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThre
             uint Topology3Bit = uint(round(saturate(Mat.ShadingModelId) * 255.0)) & 0x7u;
             bool bComplexSubstrate = (Topology3Bit != 0u) || (Mat.ClearCoat > 1e-3) || (PC.OverrideBufferIdx != 0xFFFFFFFFu);
             PixelTopologyBit = bComplexSubstrate ? (1u << max(Topology3Bit, 1u)) : 1u;
+            // Hash MaterialIndex + AlbedoTexIdx into 8-bit Radix Bucket so tiles sharing textures cluster contiguously!
+            uint AlbedoIdx16 = Mat.PackTexIndices & 0xFFFFu;
+            PixelMatBucket = ((ML.MaterialIndex * 37u) ^ (AlbedoIdx16 & 0xFFu)) & 0xFFu;
         }
     }
 
     uint WaveMask = WaveActiveBitOr(PixelTopologyBit);
+    uint WaveMinMat = WaveActiveMin(PixelMatBucket);
     if (WaveIsFirstLane() && WaveMask != 0u)
     {
         InterlockedOr(gsTileTopologyMask, WaveMask);
+        InterlockedMin(gsTileDominantMatBucket, WaveMinMat);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -190,7 +198,9 @@ void ClassifyVisibilityTilesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThre
 
     if (GTid.x == 0u && GTid.y == 0u)
     {
-        uint PackedTileCoord = (Gid.y << 16u) | (Gid.x & 0xFFFFu);
+        uint MatBucket8 = (gsTileDominantMatBucket != 0xFFFFFFFFu) ? (gsTileDominantMatBucket & 0xFFu) : 0u;
+        // Pack 12-bit TileX (up to 32,768px) + 12-bit TileY + 8-bit Material Radix Key in high byte!
+        uint PackedTileCoord = (Gid.x & 0xFFFu) | ((Gid.y & 0xFFFu) << 12u) | (MatBucket8 << 24u);
         RWByteAddressBuffer Counters = BindlessRWBuffers[NonUniformResourceIndex(PC.TileCountersBufIdx)];
         if ((TileMask & ~1u) == 0u)
         {
@@ -401,18 +411,91 @@ void EvaluateBinnedPixelCS(uint2 Px, bool bEnableComplexSubstrate)
     BindlessStorageImages[NonUniformResourceIndex(PC.MotionVecUavIdx)][Px] = float4(MV.x, MV.y, 0.0, 0.0);
 }
 
+groupshared uint gsMatRadixHist[256];
+groupshared uint gsMatRadixOffset[256];
+
+void SortTileBucketByMaterialRadix8(
+    uint LaneIdx,
+    uint TileCount,
+    ByteAddressBuffer UnsortedBuf,
+    RWByteAddressBuffer SortedOutBuf)
+{
+    gsMatRadixHist[LaneIdx] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+
+    // 1. Build 256-bin 8-bit Material Radix Histogram
+    for (uint i = LaneIdx; i < TileCount; i += 256u)
+    {
+        uint Packed = UnsortedBuf.Load<FUIntElemGPU>(i * sizeof(FUIntElemGPU)).Value;
+        uint Bucket = (Packed >> 24u) & 0xFFu;
+        InterlockedAdd(gsMatRadixHist[Bucket], 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 2. Exclusive Prefix Sum across 256 material buckets
+    if (LaneIdx == 0u)
+    {
+        uint Running = 0u;
+        for (uint b = 0u; b < 256u; ++b)
+        {
+            uint Cnt = gsMatRadixHist[b];
+            gsMatRadixOffset[b] = Running;
+            Running += Cnt;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // 3. Scatter tiles grouped contiguously by Material Bucket to maximize Bindless Texture L1/TLB coherence!
+    for (uint j = LaneIdx; j < TileCount; j += 256u)
+    {
+        uint Packed = UnsortedBuf.Load<FUIntElemGPU>(j * sizeof(FUIntElemGPU)).Value;
+        uint Bucket = (Packed >> 24u) & 0xFFu;
+        uint DstSlot = 0u;
+        InterlockedAdd(gsMatRadixOffset[Bucket], 1u, DstSlot);
+        if (DstSlot < TileCount)
+        {
+            FUIntElemGPU OutE;
+            OutE.Value = Packed;
+            SortedOutBuf.Store<FUIntElemGPU>(DstSlot * sizeof(FUIntElemGPU), OutE);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+[numthreads(256, 1, 1)]
+void RadixSortVisibilityTilesCS(uint3 GTid : SV_GroupThreadID)
+{
+    FVisTileBinCountersGPU C = BindlessBuffers[NonUniformResourceIndex(PC.TileCountersBufIdx)].Load<FVisTileBinCountersGPU>(0u);
+    if (C.SimpleTileCount > 0u && PC.SortedSimpleTileBufIdx != 0xFFFFFFFFu)
+    {
+        SortTileBucketByMaterialRadix8(
+            GTid.x, C.SimpleTileCount,
+            BindlessBuffers[NonUniformResourceIndex(PC.SimpleTileListBufIdx)],
+            BindlessRWBuffers[NonUniformResourceIndex(PC.SortedSimpleTileBufIdx)]);
+    }
+    if (C.ComplexTileCount > 0u && PC.SortedComplexTileBufIdx != 0xFFFFFFFFu)
+    {
+        SortTileBucketByMaterialRadix8(
+            GTid.x, C.ComplexTileCount,
+            BindlessBuffers[NonUniformResourceIndex(PC.ComplexTileListBufIdx)],
+            BindlessRWBuffers[NonUniformResourceIndex(PC.SortedComplexTileBufIdx)]);
+    }
+}
+
 [numthreads(8, 8, 1)]
 void ResolveSimpleTileCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
-    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(PC.SimpleTileListBufIdx)].Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
-    uint2 TileCoord = uint2(PackedTile & 0xFFFFu, PackedTile >> 16u);
+    uint SrcBufIdx = (PC.SortedSimpleTileBufIdx != 0xFFFFFFFFu) ? PC.SortedSimpleTileBufIdx : PC.SimpleTileListBufIdx;
+    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(SrcBufIdx)].Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
+    uint2 TileCoord = uint2(PackedTile & 0xFFFu, (PackedTile >> 12u) & 0xFFFu);
     EvaluateBinnedPixelCS(TileCoord * 8u + GTid.xy, false);
 }
 
 [numthreads(8, 8, 1)]
 void ResolveComplexSubstrateTileCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
-    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(PC.ComplexTileListBufIdx)].Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
-    uint2 TileCoord = uint2(PackedTile & 0xFFFFu, PackedTile >> 16u);
+    uint SrcBufIdx = (PC.SortedComplexTileBufIdx != 0xFFFFFFFFu) ? PC.SortedComplexTileBufIdx : PC.ComplexTileListBufIdx;
+    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(SrcBufIdx)].Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
+    uint2 TileCoord = uint2(PackedTile & 0xFFFu, (PackedTile >> 12u) & 0xFFFu);
     EvaluateBinnedPixelCS(TileCoord * 8u + GTid.xy, true);
 }

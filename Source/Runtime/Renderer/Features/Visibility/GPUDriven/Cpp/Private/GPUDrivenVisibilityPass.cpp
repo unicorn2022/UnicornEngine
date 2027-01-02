@@ -127,8 +127,8 @@ namespace
         uint32 GBufferBUavIdx;
         uint32 GBufferCUavIdx;
         uint32 MotionVecUavIdx;
-        uint32 Pad0;
-        uint32 Pad1;
+        uint32 SortedSimpleTileBufIdx;
+        uint32 SortedComplexTileBufIdx;
         uint32 Pad2;
     };
     static_assert(sizeof(FVisTileResolvePC) == 96, "FVisTileResolvePC must be 96 bytes");
@@ -322,6 +322,11 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     {
         const auto TileClsOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ClassifyVisibilityTilesCS", EShaderFrequency::Compute });
         const auto TileArgOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "BuildVisTileDispatchArgsCS", EShaderFrequency::Compute });
+        const auto TileSrtOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "RadixSortVisibilityTilesCS", EShaderFrequency::Compute });
+        if (TileSrtOut.bSuccess)
+        {
+            VisTileRadixSortPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, TileSrtOut.SpirvBytes, "RadixSortVisibilityTilesCS", "GPUDriven_TileRadixSortCS"), "GPUDriven_TileRadixSortPSO");
+        }
         const auto TileSmpOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ResolveSimpleTileCS", EShaderFrequency::Compute });
         const auto TileCmpOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ResolveComplexSubstrateTileCS", EShaderFrequency::Compute });
         if (TileClsOut.bSuccess && TileArgOut.bSuccess && TileSmpOut.bSuccess && TileCmpOut.bSuccess)
@@ -539,6 +544,8 @@ void FGPUDrivenVisibilityPass::Shutdown()
     bHasCullStats.store(false, std::memory_order_release);
     BufferInstanceCapacity = 0;
 
+    SortedSimpleTileListBuffer.reset();
+    SortedComplexTileListBuffer.reset();
     SimpleTileListBuffer.reset();
     ComplexTileListBuffer.reset();
     TileBinCountersBuffer.reset();
@@ -546,6 +553,7 @@ void FGPUDrivenVisibilityPass::Shutdown()
     TileBinCapacity = 0;
     ResolveComplexTilePSO.reset();
     ResolveSimpleTilePSO.reset();
+    VisTileRadixSortPSO.reset();
     BuildVisTileArgsPSO.reset();
     VisTileClassifyPSO.reset();
     SWDepthCommitPSO.reset();
@@ -2028,6 +2036,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             { static_cast<uint64>(TileBinCapacity) * sizeof(uint32), sizeof(uint32), EBufferUsageFlags::StorageBuffer, "GPUDriven_SimpleTileList" });
         ComplexTileListBuffer = GDynamicRHI->CreateBuffer(
             { static_cast<uint64>(TileBinCapacity) * sizeof(uint32), sizeof(uint32), EBufferUsageFlags::StorageBuffer, "GPUDriven_ComplexTileList" });
+        SortedSimpleTileListBuffer = GDynamicRHI->CreateBuffer(
+            { static_cast<uint64>(TileBinCapacity) * sizeof(uint32), sizeof(uint32), EBufferUsageFlags::StorageBuffer, "GPUDriven_SortedSimpleTileList" });
+        SortedComplexTileListBuffer = GDynamicRHI->CreateBuffer(
+            { static_cast<uint64>(TileBinCapacity) * sizeof(uint32), sizeof(uint32), EBufferUsageFlags::StorageBuffer, "GPUDriven_SortedComplexTileList" });
         TileBinCountersBuffer = GDynamicRHI->CreateBuffer(
             { sizeof(FVisTileBinCountersGPU), sizeof(FVisTileBinCountersGPU), EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "GPUDriven_TileBinCounters" });
         TileBinIndirectArgsBuffer = GDynamicRHI->CreateBuffer(
@@ -2039,6 +2051,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     {
         FRDGBufferHandle SimpleTileH  = Builder.RegisterExternalBuffer("GPUDriven_SimpleTileList", SimpleTileListBuffer, ERHIAccess::UAVCompute);
         FRDGBufferHandle ComplexTileH = Builder.RegisterExternalBuffer("GPUDriven_ComplexTileList", ComplexTileListBuffer, ERHIAccess::UAVCompute);
+        FRDGBufferHandle SortedSimpleH  = SortedSimpleTileListBuffer  ? Builder.RegisterExternalBuffer("GPUDriven_SortedSimpleTileList",  SortedSimpleTileListBuffer,  ERHIAccess::UAVCompute) : FRDGBufferHandle{};
+        FRDGBufferHandle SortedComplexH = SortedComplexTileListBuffer ? Builder.RegisterExternalBuffer("GPUDriven_SortedComplexTileList", SortedComplexTileListBuffer, ERHIAccess::UAVCompute) : FRDGBufferHandle{};
+        if (SortedSimpleH.IsValid())  Builder.QueueBufferExtraction(SortedSimpleH,  ERHIAccess::UAVCompute);
+        if (SortedComplexH.IsValid()) Builder.QueueBufferExtraction(SortedComplexH, ERHIAccess::UAVCompute);
         FRDGBufferHandle TileCntH     = Builder.RegisterExternalBuffer("GPUDriven_TileBinCounters", TileBinCountersBuffer, ERHIAccess::UAVCompute);
         FRDGBufferHandle TileArgsH    = Builder.RegisterExternalBuffer("GPUDriven_TileBinIndirectArgs", TileBinIndirectArgsBuffer, ERHIAccess::UAVCompute);
         Builder.QueueBufferExtraction(SimpleTileH,  ERHIAccess::UAVCompute);
@@ -2057,8 +2073,15 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             { { Out.GBufferA, ERHIAccess::UAVCompute }, { Out.GBufferB, ERHIAccess::UAVCompute },
               { Out.GBufferC, ERHIAccess::UAVCompute }, { Out.MotionVector, ERHIAccess::UAVCompute } },
             BinBufReads,
-            { { SimpleTileH, ERHIAccess::UAVCompute }, { ComplexTileH, ERHIAccess::UAVCompute },
-              { TileCntH, ERHIAccess::UAVCompute }, { TileArgsH, ERHIAccess::UAVCompute } },
+            [&]() {
+                TArray<FRDGBufferUsage> W = {
+                    { SimpleTileH, ERHIAccess::UAVCompute }, { ComplexTileH, ERHIAccess::UAVCompute },
+                    { TileCntH, ERHIAccess::UAVCompute },    { TileArgsH, ERHIAccess::UAVCompute }
+                };
+                if (SortedSimpleH.IsValid())  W.push_back({ SortedSimpleH,  ERHIAccess::UAVCompute });
+                if (SortedComplexH.IsValid()) W.push_back({ SortedComplexH, ERHIAccess::UAVCompute });
+                return W;
+            }(),
             [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, View, W, H, TilesX, TilesY, ActiveVis64Idx](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
@@ -2089,12 +2112,22 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             TPC.GBufferBUavIdx           = Ctx.GetTexture(Out.GBufferB)->GetBindlessUAVIndex();
             TPC.GBufferCUavIdx           = Ctx.GetTexture(Out.GBufferC)->GetBindlessUAVIndex();
             TPC.MotionVecUavIdx          = Ctx.GetTexture(Out.MotionVector)->GetBindlessUAVIndex();
+            TPC.SortedSimpleTileBufIdx   = (VisTileRadixSortPSO && SortedSimpleTileListBuffer)  ? SortedSimpleTileListBuffer->GetBindlessIndex()  : 0xFFFFFFFFu;
+            TPC.SortedComplexTileBufIdx  = (VisTileRadixSortPSO && SortedComplexTileListBuffer) ? SortedComplexTileListBuffer->GetBindlessIndex() : 0xFFFFFFFFu;
 
             // 1. 8x8 Tile Substrate 3-bit Topology Classification (+ instant sky fast-clear)
             Cmd.SetComputePipeline(VisTileClassifyPSO);
             Cmd.SetPushConstants(&TPC, sizeof(TPC));
             Cmd.Dispatch(TilesX, TilesY, 1u);
             Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+
+            // 1b. 8-bit Material Radix Sort over Simple & Complex Tile Lists (clusters Bindless texture pages!)
+            if (VisTileRadixSortPSO && SortedSimpleTileListBuffer && SortedComplexTileListBuffer)
+            {
+                Cmd.SetComputePipeline(VisTileRadixSortPSO);
+                Cmd.SetPushConstants(&TPC, sizeof(TPC));
+                Cmd.Dispatch(1u, 1u, 1u);
+            }
 
             // 2. Build Indirect Dispatch Arguments for Simple vs Complex Substrate Tile Bins
             Cmd.SetComputePipeline(BuildVisTileArgsPSO);

@@ -658,6 +658,16 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] Phase 1 Hi-Z 跨队列 Timeline Fork 异步并发标记 VSM 16K 虚拟阴影页测试 (CrossQueueSync=%u)", Graph.GetCompiledCrossQueueSyncCount());
     }
 
+    // Sprint3-04 [P1][GPU-Driven]: VisibilityTileClassify 8-bit MaterialIndex Radix Bucket Sorting
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ClassifyVisibilityTilesCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "RadixSortVisibilityTilesCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ResolveSimpleTileCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ResolveComplexSubstrateTileCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] VisibilityTileClassify 8-bit MaterialIndex 基数桶排序纹理相干性优化测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

@@ -77,10 +77,13 @@ private:
     FRHIGraphicsPipelineStateRef SWDepthCommitPSO;
     FRHIComputePipelineStateRef VisTileClassifyPSO;
     FRHIComputePipelineStateRef BuildVisTileArgsPSO;
+    FRHIComputePipelineStateRef VisTileRadixSortPSO;
     FRHIComputePipelineStateRef ResolveSimpleTilePSO;
     FRHIComputePipelineStateRef ResolveComplexTilePSO;
     FRHIBufferRef SimpleTileListBuffer;
     FRHIBufferRef ComplexTileListBuffer;
+    FRHIBufferRef SortedSimpleTileListBuffer;
+    FRHIBufferRef SortedComplexTileListBuffer;
     FRHIBufferRef TileBinCountersBuffer;
     FRHIBufferRef TileBinIndirectArgsBuffer;
     uint32 TileBinCapacity = 0;
