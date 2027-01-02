@@ -69,6 +69,7 @@ private:
     float   PrevFrameNearZ = 10.0f;
     uint32  PrevFrameFullW = 1u;
     uint32  PrevFrameFullH = 1u;
+    uint32  PrevFrameCounter = 0u;
     FRHISamplerRef LinearClampSampler;
     FRHISamplerRef LinearRepeatSampler;
     FRHISamplerRef NearestClampSampler;
@@ -77,6 +78,7 @@ private:
     FRHIComputePipelineStateRef TemporalPSO;
     FRHIComputePipelineStateRef SpatialPSO;
     FRHIComputePipelineStateRef ResolvePSO;
+    FRHIComputePipelineStateRef UpsamplePSO;
 
     FRHIBufferRef ReservoirHistory[2];
     FRHIBufferRef InitReservoirBuf;

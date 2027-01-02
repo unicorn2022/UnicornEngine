@@ -199,24 +199,55 @@ struct FReSTIRHotUnpacked
     uint   Age;
 };
 
+// Deterministic temporal Bayer / low-discrepancy sub-pixel phase offset inside Scale.x * Scale.y cell
+// Cycles cleanly over 4 (1/2 res), 9 (1/3 res), or 16 (1/4 res) frames!
+uint2 ReSTIR_ComputeBayerSubpixelOffset(uint2 TracePx, uint2 Scale, uint FrameIdx)
+{
+    if (Scale.x <= 1u && Scale.y <= 1u)
+    {
+        return uint2(0u, 0u);
+    }
+    if (Scale.x == 2u && Scale.y == 2u)
+    {
+        // Exact 2x2 Bayer matrix [0, 2; 3, 1] spatially decorrelated per 2x2 trace quad
+        uint SpatialPhase = ((TracePx.x & 1u) + ((TracePx.y & 1u) << 1u)) & 3u;
+        uint Phase = (FrameIdx + SpatialPhase) & 3u;
+        uint Bx = (Phase & 1u) ^ (Phase >> 1u);
+        uint By = Phase & 1u;
+        return uint2(Bx, By);
+    }
+    uint Period = max(1u, Scale.x * Scale.y);
+    uint SpatialSeed = (TracePx.x * 3u + TracePx.y * 5u) % Period;
+    uint Phase = (FrameIdx + SpatialSeed) % Period;
+    return uint2(Phase % max(Scale.x, 1u), (Phase / max(Scale.x, 1u)) % max(Scale.y, 1u));
+}
+
+uint2 ReSTIR_MapTraceToFullPixel(uint2 TracePx, uint2 TraceSize, uint2 FullSize, uint FrameIdx)
+{
+    uint2 SafeFull  = max(FullSize, uint2(1u, 1u));
+    uint2 SafeTrace = max(TraceSize, uint2(1u, 1u));
+    uint2 Scale     = uint2(max(1u, SafeFull.x / SafeTrace.x), max(1u, SafeFull.y / SafeTrace.y));
+    uint2 SubOff    = ReSTIR_ComputeBayerSubpixelOffset(TracePx, Scale, FrameIdx);
+    return min(TracePx * Scale + SubOff, SafeFull - uint2(1u, 1u));
+}
+
 float3 ReSTIR_ReconstructTraceWorldPos(
     uint2 TracePx,
     uint2 TraceSize,
     uint2 FullSize,
     float LinearDepthCm,
     float NearZ,
-    float4x4 InvViewProjMat)
+    float4x4 InvViewProjMat,
+    uint FrameIdx = 0u)
 {
     if (LinearDepthCm <= 1e-4)
     {
         return float3(0.0, 0.0, 0.0);
     }
-    uint2 SafeFull  = max(FullSize, uint2(1u, 1u));
-    uint2 SafeTrace = max(TraceSize, uint2(1u, 1u));
-    uint2 Scale     = uint2(max(1u, SafeFull.x / SafeTrace.x), max(1u, SafeFull.y / SafeTrace.y));
-    uint2 FullPx    = min(TracePx * Scale, SafeFull - uint2(1u, 1u));
-    float2 UV       = (float2(FullPx) + 0.5) / float2(SafeFull);
-    float RevZ      = clamp(NearZ / max(LinearDepthCm, 1e-4), 1e-6, 1.0);
+    uint2 SafeFull = max(FullSize, uint2(1u, 1u));
+    uint2 FullPx   = ReSTIR_MapTraceToFullPixel(TracePx, TraceSize, SafeFull, FrameIdx);
+    float2 UV      = (float2(FullPx) + 0.5) / float2(SafeFull);
+    float RevZ     = clamp(NearZ / max(LinearDepthCm, 1e-4), 1e-6, 1.0);
     return ReconstructWorldPos(UV, RevZ, InvViewProjMat);
 }
 

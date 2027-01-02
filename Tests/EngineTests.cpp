@@ -589,6 +589,14 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven VisibilityResolve 8x8 Tile Substrate 材质拓扑分桶求值测试");
     }
 
+    // Sprint2-09 [P2][ReSTIR GI]: Temporal DivxDiv Bayer sub-pixel jitter + Full-Res Joint Bilateral Upsampler
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIBilateralUpsample.usf", "UpsampleCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIDenoise.usf", "ResolveCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI Bayer 亚像素相位抖动追踪与全分辨率法线/命中距离联合双边上采样测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

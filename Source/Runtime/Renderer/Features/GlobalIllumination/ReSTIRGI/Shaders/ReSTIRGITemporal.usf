@@ -241,7 +241,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float4x4 CurrInvVP = UnpackMat4(ViewU.InvViewProj);
     float3 CurrPos = ReSTIR_ReconstructTraceWorldPos(
-        DTid.xy, uint2(HalfW, HalfH), uint2(ViewU.FullW, ViewU.FullH), DN.x, ViewU.NearZ, CurrInvVP);
+        DTid.xy, uint2(HalfW, HalfH), uint2(ViewU.FullW, ViewU.FullH), DN.x, ViewU.NearZ, CurrInvVP, ViewU.FrameIdx);
     FReservoir Curr = LoadReservoir(CurrBuf, PixelIdx, CurrPos);
     float3 CurrNorm = DN.yzw;
     uint Rng = HashU32(DTid.x * 3571u + DTid.y * 7919u + FrameIdx * 104729u + 17u);
@@ -302,7 +302,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     FReSTIRPrevCameraGPU PrevCam = BindlessBuffers[NonUniformResourceIndex(PC.PrevCamBufIdx)].Load<FReSTIRPrevCameraGPU>(0u);
                     ReconstructedHistPos = ReSTIR_ReconstructTraceWorldPos(
                         uint2(PrevPx), uint2(HalfW, HalfH), uint2(PrevCam.PrevFullW, PrevCam.PrevFullH),
-                        PDN.x, PrevCam.PrevNearZ, UnpackMat4(PrevCam.PrevInvViewProj));
+                        PDN.x, PrevCam.PrevNearZ, UnpackMat4(PrevCam.PrevInvViewProj), PrevCam.PrevFrameIdx);
                 }
                 else
                 {

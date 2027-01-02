@@ -68,7 +68,7 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID)
     uint PixelIdx = DTid.y * ViewU.HalfW + DTid.x;
     float3 VisPos = ReSTIR_ReconstructTraceWorldPos(
         DTid.xy, uint2(ViewU.HalfW, ViewU.HalfH), uint2(ViewU.FullW, ViewU.FullH),
-        DN.x, ViewU.NearZ, UnpackMat4(ViewU.InvViewProj));
+        DN.x, ViewU.NearZ, UnpackMat4(ViewU.InvViewProj), ViewU.FrameIdx);
     FReservoir R = LoadReservoir(ResBuf, PixelIdx, VisPos);
     float3 OutIrr = float3(0.0, 0.0, 0.0);
     float  DiffHitDistCm = 1000.0;

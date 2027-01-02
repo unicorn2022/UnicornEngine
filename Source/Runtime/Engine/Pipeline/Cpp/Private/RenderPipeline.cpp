@@ -324,7 +324,7 @@ void FRenderPipeline::RegisterBuiltinPasses()
           "DDGI_RayTrace", "DDGI_UpdateIrradiance", "DDGI_UpdateVisibility", "DDGI_Evaluate" });
     RegisterPassInstance("ReSTIRGIPass", &ReSTIRGIPass,
         { "ReSTIRGI_SHARCAgeAndEvict", "ReSTIRGI_InitialSample", "ReSTIRGI_TemporalReuse",
-          "ReSTIRGI_SpatialReuse_0", "ReSTIRGI_SpatialReuse_1", "ReSTIRGI_Resolve", "ReSTIRGI_SHARCInject" });
+          "ReSTIRGI_SpatialReuse_0", "ReSTIRGI_SpatialReuse_1", "ReSTIRGI_Resolve", "ReSTIRGI_BilateralUpsample", "ReSTIRGI_SHARCInject" });
     RegisterPassInstance("SVGFDenoiserPass", &SVGFDenoiserPass,
         { "SVGF_Temporal", "SVGF_Atrous_0", "SVGF_Atrous_1", "SVGF_Atrous_2", "SVGF_Atrous_3" });
     RegisterPassInstance("ReLAXDenoiserPass", &ReLAXDenoiserPass,

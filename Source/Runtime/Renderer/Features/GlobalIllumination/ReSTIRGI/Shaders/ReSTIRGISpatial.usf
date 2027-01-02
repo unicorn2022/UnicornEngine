@@ -255,7 +255,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
 
     float3 CurrPos = ReSTIR_ReconstructTraceWorldPos(
-        DTid.xy, uint2(HalfW, HalfH), uint2(View.FullW, View.FullH), DN.x, View.NearZ, InvViewProj);
+        DTid.xy, uint2(HalfW, HalfH), uint2(View.FullW, View.FullH), DN.x, View.NearZ, InvViewProj, FrameIdx);
     FReservoir Center = LoadReservoir(SrcBuf, PixelIdx, CurrPos);
     float3 CurrNorm = DN.yzw;
     uint Rng = HashU32(DTid.x * 4999u + DTid.y * 8191u + FrameIdx * 31337u + PC.PassSeed * 977u);
@@ -279,7 +279,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
         float4 NDN = CurrDN.Load(int3(NPx, 0));
         if (NDN.x <= 1e-4) continue;
-        uint2 NFullPx = min(uint2(NPx) * Scale, FullSize - 1u);
+        uint2 NFullPx = ReSTIR_MapTraceToFullPixel(uint2(NPx), uint2(HalfW, HalfH), FullSize, FrameIdx);
         float2 NUV = (float2(NFullPx) + 0.5) / float2(FullSize);
         float NDepth = View.NearZ / max(NDN.x, 1e-4);
         float3 NPosGeo = ReconstructWorldPos(NUV, NDepth, InvViewProj);

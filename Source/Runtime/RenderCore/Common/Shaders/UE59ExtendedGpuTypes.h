@@ -122,7 +122,7 @@ struct FReSTIRPrevCameraGPU
     float       PrevNearZ;       // 64..67
     UNICORN_UINT PrevFullW;      // 68..71
     UNICORN_UINT PrevFullH;      // 72..75
-    UNICORN_UINT Pad0;           // 76..79
+    UNICORN_UINT PrevFrameIdx;   // 76..79
 };
 
 // 16-byte UE5 Nanite-style Persistent Threads MPMP Hierarchy Work-Stealing Queue State

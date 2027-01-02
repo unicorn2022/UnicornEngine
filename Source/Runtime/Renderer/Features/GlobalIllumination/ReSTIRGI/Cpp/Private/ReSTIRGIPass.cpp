@@ -62,6 +62,18 @@ namespace
         uint32 CurrDNIdx;
         uint32 OutIrrUavIdx;
     };
+
+    struct FReSTIRUpsamplePC
+    {
+        uint32 ViewBufIdx;
+        uint32 TraceIrrIdx;
+        uint32 CurrDNIdx;
+        uint32 FullDepthIdx;
+        uint32 FullGBufferBIdx;
+        uint32 OutFullIrrUavIdx;
+        uint32 Pad0;
+        uint32 Pad1;
+    };
 }
 
 FReSTIRGIPass::FReSTIRGIPass()
@@ -158,6 +170,7 @@ bool FReSTIRGIPass::Initialize(FDynamicRHI& RHI)
     TemporalPSO = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf", "MainCS",    "ReSTIRGI_TemporalPSO", &RTKey);
     SpatialPSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGISpatial.usf",  "MainCS",    "ReSTIRGI_SpatialPSO", &RTKey);
     ResolvePSO       = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIDenoise.usf",  "ResolveCS", "ReSTIRGI_ResolvePSO");
+    UpsamplePSO      = LoadCS("/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIBilateralUpsample.usf", "UpsampleCS", "ReSTIRGI_BilateralUpsamplePSO");
     SHARCAgeEvictPSO = LoadCS("/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCAgeAndEvictCS",      "ReSTIRGI_SHARCAgePSO");
     SHARCInjectPSO   = LoadCS("/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCInjectReservoirsCS", "ReSTIRGI_SHARCInjectPSO");
     SHARCResolvePSO  = LoadCS("/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCResolveAccumCS",     "ReSTIRGI_SHARCResolvePSO");
@@ -243,6 +256,7 @@ void FReSTIRGIPass::Shutdown()
     InitialPSO.reset();
     TemporalPSO.reset();
     SpatialPSO.reset();
+    UpsamplePSO.reset();
     ResolvePSO.reset();
     LinearRepeatSampler.reset();
     LinearClampSampler.reset();
@@ -321,8 +335,10 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     const uint32 HalfH = std::max(1u, FullH / Div);
 
     const ETextureUsageFlags UavFlags = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
-    FRHITextureDesc HalfDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, UavFlags };
-    FRDGTextureHandle OutputTex = Builder.CreateTexture("ReSTIRGIIrradiance", HalfDesc);
+    const bool bNeedUpsample = (Div > 1u) && (UpsamplePSO != nullptr);
+    FRHITextureDesc TraceDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, UavFlags };
+    FRHITextureDesc OutDesc{ bNeedUpsample ? FullW : HalfW, bNeedUpsample ? FullH : HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, UavFlags };
+    FRDGTextureHandle OutputTex = Builder.CreateTexture("ReSTIRGIIrradiance", OutDesc);
 
     if (!GDynamicRHI || !InitialPSO || !EnsureHistoryResources(*GDynamicRHI, HalfW, HalfH))
     {
@@ -556,6 +572,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
             PrevCam.PrevNearZ = bCanUseHist ? PrevFrameNearZ : View.NearZ;
             PrevCam.PrevFullW = bCanUseHist ? PrevFrameFullW : ViewData.FullW;
             PrevCam.PrevFullH = bCanUseHist ? PrevFrameFullH : ViewData.FullH;
+            PrevCam.PrevFrameIdx = bCanUseHist ? PrevFrameCounter : ViewData.FrameIdx;
             Cmd.UpdateBuffer(PrevCamBuf, &PrevCam, sizeof(PrevCam));
             PC.PrevCamBufIdx = PrevCamBuf->GetBindlessIndex();
         }
@@ -628,13 +645,14 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         FinalResBuf = InitResBuf;
     }
 
-    // 4. Final resolve directly into RDG transient OutputTex (denoising is handled by standalone GIDenoiser / DLRR)
+    // 4. Trace-resolution resolve + sub-pixel phase-aware full-res Joint Bilateral Upsampler (when Div > 1)
+    FRDGTextureHandle TraceIrrTex = bNeedUpsample ? Builder.CreateTexture("ReSTIRGI_TraceIrr", TraceDesc) : OutputTex;
     TArray<FRDGTextureUsage> ResolveReads = {
         { CurrDNH, ERHIAccess::SRVCompute }
     };
-    Builder.AddPass("ReSTIRGI_Resolve", ResolveReads, { { OutputTex, ERHIAccess::UAVCompute } },
+    Builder.AddPass("ReSTIRGI_Resolve", ResolveReads, { { TraceIrrTex, ERHIAccess::UAVCompute } },
         { { FinalResH, ERHIAccess::SRVCompute } }, {},
-        [this, ActiveViewBuf, FinalResBuf, CurrDNH, OutputTex, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, FinalResBuf, CurrDNH, TraceIrrTex, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(ResolvePSO);
@@ -643,11 +661,40 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
         PC.ResBufIdx    = FinalResBuf->GetBindlessIndex();
         PC.CurrDNIdx    = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
-        PC.OutIrrUavIdx = Ctx.GetTexture(OutputTex)->GetBindlessUAVIndex();
+        PC.OutIrrUavIdx = Ctx.GetTexture(TraceIrrTex)->GetBindlessUAVIndex();
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     });
+
+    if (bNeedUpsample)
+    {
+        const uint32 FullGroupsX = (FullW + 7u) / 8u;
+        const uint32 FullGroupsY = (FullH + 7u) / 8u;
+        Builder.AddPass(
+            "ReSTIRGI_BilateralUpsample",
+            {
+                { TraceIrrTex,        ERHIAccess::SRVCompute },
+                { CurrDNH,            ERHIAccess::SRVCompute },
+                { GBuffer.SceneDepth, ERHIAccess::SRVCompute },
+                { GBuffer.GBufferB,   ERHIAccess::SRVCompute }
+            },
+            { { OutputTex, ERHIAccess::UAVCompute } },
+            [this, ActiveViewBuf, TraceIrrTex, CurrDNH, GBuffer, OutputTex, FullGroupsX, FullGroupsY](FRDGPassExecuteContext& Ctx)
+            {
+                auto& Cmd = Ctx.RHICmdList;
+                Cmd.SetComputePipeline(UpsamplePSO);
+                FReSTIRUpsamplePC UPC{};
+                UPC.ViewBufIdx       = ActiveViewBuf->GetBindlessIndex();
+                UPC.TraceIrrIdx      = Ctx.GetTexture(TraceIrrTex)->GetBindlessIndex();
+                UPC.CurrDNIdx        = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
+                UPC.FullDepthIdx     = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+                UPC.FullGBufferBIdx  = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
+                UPC.OutFullIrrUavIdx = Ctx.GetTexture(OutputTex)->GetBindlessUAVIndex();
+                Cmd.SetPushConstants(&UPC, sizeof(UPC));
+                Cmd.Dispatch(FullGroupsX, FullGroupsY, 1u);
+            });
+    }
 
     if (bSHARCReady)
     {
@@ -696,6 +743,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     PrevFrameNearZ       = View.NearZ;
     PrevFrameFullW       = FullW;
     PrevFrameFullH       = FullH;
+    PrevFrameCounter     = CurrFrame;
     HistoryReadIdx = CurrIdx;
     bHasHistory = true;
     return OutputTex;
