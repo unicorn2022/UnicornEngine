@@ -130,6 +130,7 @@ struct FMeshVSOutput
 struct FMeshPrimOutput
 {
     uint PrimID : SV_PrimitiveID;
+    bool bCull  : SV_CullPrimitive;
 };
 
 groupshared float4 gsClipPos[256];
@@ -280,6 +281,7 @@ void MainMS(
         OutTris[s] = uint3(P & 0xFFu, (P >> 8u) & 0xFFu, (P >> 16u) & 0xFFu);
         FMeshPrimOutput POut;
         POut.PrimID = (P >> 24u) & 0x7Fu;
+        POut.bCull  = false;
         OutPrims[s] = POut;
     }
 }

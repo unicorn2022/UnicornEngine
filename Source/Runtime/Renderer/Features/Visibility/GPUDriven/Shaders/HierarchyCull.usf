@@ -256,8 +256,14 @@ void HierarchyCullCS(uint3 DTid : SV_DispatchThreadID)
 
     if (bIsLeaf)
     {
-        uint BaseWrite = 0u;
-        ClusterCountOut.InterlockedAdd(0u, Count, BaseWrite);
+        uint WaveOffset = WavePrefixSum(Count);
+        uint WaveTotal  = WaveActiveSum(Count);
+        uint WaveBase   = 0u;
+        if (WaveIsFirstLane() && WaveTotal > 0u)
+        {
+            ClusterCountOut.InterlockedAdd(0u, WaveTotal, WaveBase);
+        }
+        uint BaseWrite = WaveReadLaneFirst(WaveBase) + WaveOffset;
         for (uint k = 0u; k < Count; ++k)
         {
             uint Slot = BaseWrite + k;
@@ -272,8 +278,14 @@ void HierarchyCullCS(uint3 DTid : SV_DispatchThreadID)
     }
     else
     {
-        uint BaseWrite = 0u;
-        NodeCountOut.InterlockedAdd(0u, Count, BaseWrite);
+        uint WaveOffset = WavePrefixSum(Count);
+        uint WaveTotal  = WaveActiveSum(Count);
+        uint WaveBase   = 0u;
+        if (WaveIsFirstLane() && WaveTotal > 0u)
+        {
+            NodeCountOut.InterlockedAdd(0u, WaveTotal, WaveBase);
+        }
+        uint BaseWrite = WaveReadLaneFirst(WaveBase) + WaveOffset;
         for (uint k = 0u; k < Count; ++k)
         {
             uint Slot = BaseWrite + k;
@@ -356,8 +368,14 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
         {
             RWByteAddressBuffer OccOut = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedBufIdx)];
             RWByteAddressBuffer OccCnt = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedCountBufIdx)];
-            uint OccIdx = 0u;
-            OccCnt.InterlockedAdd(0u, 1u, OccIdx);
+            uint WaveSlot = WavePrefixCountBits(true);
+            uint WaveCnt  = WaveActiveCountBits(true);
+            uint WaveBase = 0u;
+            if (WaveIsFirstLane())
+            {
+                OccCnt.InterlockedAdd(0u, WaveCnt, WaveBase);
+            }
+            uint OccIdx = WaveReadLaneFirst(WaveBase) + WaveSlot;
             if (OccIdx < PC.MaxQueueCapacity)
             {
                 OccOut.Store<FGPUMeshletInstance>(OccIdx * sizeof(FGPUMeshletInstance), Cand);

@@ -7,7 +7,6 @@
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 
-[[vk::binding(4, 0)]] RWStructuredBuffer<uint64_t> BindlessRWU64Buffers[];
 
 struct FNaniteSWRasterPC
 {
@@ -136,38 +135,61 @@ void MainCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
     float InvArea2 = 1.0 / Area2;
     uint VisID = ((VisClusterIdx + 1u) << 7u) | (t & 0x7Fu);
 
-    float2 D01 = S1 - S0;
-    float2 D12 = S2 - S1;
-    float2 D20 = S0 - S2;
+    // UE 5.9 Nanite 24.8 Sub-Pixel Fixed-Point Edge Evaluation (crack-free match with hardware rasterizer)
+    int2 F0 = int2(round(S0 * 256.0));
+    int2 F1 = int2(round(S1 * 256.0));
+    int2 F2 = int2(round(S2 * 256.0));
 
-    // Top-left fill rule edge biases (positive area winding)
-    bool bTL0 = (D12.y < 0.0) || (D12.y == 0.0 && D12.x > 0.0);
-    bool bTL1 = (D20.y < 0.0) || (D20.y == 0.0 && D20.x > 0.0);
-    bool bTL2 = (D01.y < 0.0) || (D01.y == 0.0 && D01.x > 0.0);
+    int64_t FixedArea2 = int64_t(F1.x - F0.x) * int64_t(F2.y - F0.y) - int64_t(F2.x - F0.x) * int64_t(F1.y - F0.y);
+    if (FixedArea2 <= 0)
+    {
+        return;
+    }
+    float InvFixedArea2 = 1.0 / float(FixedArea2);
+
+    int2 FD01 = F1 - F0;
+    int2 FD12 = F2 - F1;
+    int2 FD20 = F0 - F2;
+
+    int64_t Bias0 = ((FD12.y < 0) || (FD12.y == 0 && FD12.x > 0)) ? 0 : -1;
+    int64_t Bias1 = ((FD20.y < 0) || (FD20.y == 0 && FD20.x > 0)) ? 0 : -1;
+    int64_t Bias2 = ((FD01.y < 0) || (FD01.y == 0 && FD01.x > 0)) ? 0 : -1;
+
+    int2 StartSample = MinPx * 256 + int2(128, 128);
+    int64_t RowE0 = int64_t(FD12.x) * int64_t(StartSample.y - F1.y) - int64_t(FD12.y) * int64_t(StartSample.x - F1.x);
+    int64_t RowE1 = int64_t(FD20.x) * int64_t(StartSample.y - F2.y) - int64_t(FD20.y) * int64_t(StartSample.x - F2.x);
+    int64_t RowE2 = int64_t(FD01.x) * int64_t(StartSample.y - F0.y) - int64_t(FD01.y) * int64_t(StartSample.x - F0.x);
+
+    int64_t StepX0 = -int64_t(FD12.y) * 256;
+    int64_t StepX1 = -int64_t(FD20.y) * 256;
+    int64_t StepX2 = -int64_t(FD01.y) * 256;
+    int64_t StepY0 =  int64_t(FD12.x) * 256;
+    int64_t StepY1 =  int64_t(FD20.x) * 256;
+    int64_t StepY2 =  int64_t(FD01.x) * 256;
 
     for (int py = MinPx.y; py <= MaxPx.y; ++py)
     {
-        float fy = (float)py + 0.5;
+        int64_t E0 = RowE0;
+        int64_t E1 = RowE1;
+        int64_t E2 = RowE2;
         for (int px = MinPx.x; px <= MaxPx.x; ++px)
         {
-            float2 P = float2((float)px + 0.5, fy);
-            float E0 = D12.x * (P.y - S1.y) - D12.y * (P.x - S1.x);
-            float E1 = D20.x * (P.y - S2.y) - D20.y * (P.x - S2.x);
-            float E2 = D01.x * (P.y - S0.y) - D01.y * (P.x - S0.x);
-
-            bool bInside0 = bTL0 ? (E0 >= 0.0) : (E0 > 0.0);
-            bool bInside1 = bTL1 ? (E1 >= 0.0) : (E1 > 0.0);
-            bool bInside2 = bTL2 ? (E2 >= 0.0) : (E2 > 0.0);
-            if (bInside0 && bInside1 && bInside2)
+            if (((E0 + Bias0) | (E1 + Bias1) | (E2 + Bias2)) >= 0)
             {
-                float w0 = E0 * InvArea2;
-                float w1 = E1 * InvArea2;
+                float w0 = float(E0) * InvFixedArea2;
+                float w1 = float(E1) * InvFixedArea2;
                 float w2 = 1.0 - w0 - w1;
                 float Z = saturate(w0 * Z0 + w1 * Z1 + w2 * Z2);
                 uint64_t Packed64 = (uint64_t(asuint(Z)) << 32) | uint64_t(VisID);
                 uint FlatIdx = (uint)py * PC.ViewportWidth + (uint)px;
-                InterlockedMax(BindlessRWU64Buffers[NonUniformResourceIndex(PC.VisBuffer64Idx)][FlatIdx], Packed64);
+                BindlessRWBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].InterlockedMax64(FlatIdx * sizeof(FUInt64ElemGPU), Packed64);
             }
+            E0 += StepX0;
+            E1 += StepX1;
+            E2 += StepX2;
         }
+        RowE0 += StepY0;
+        RowE1 += StepY1;
+        RowE2 += StepY2;
     }
 }

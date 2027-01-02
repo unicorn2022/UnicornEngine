@@ -3,8 +3,7 @@
 // Hardware Reverse-Z depth test (Greater) resolves SW vs HW intersections
 // ============================================================================
 #include "/Engine/Common/Common.ush"
-
-[[vk::binding(3, 0)]] StructuredBuffer<uint64_t> BindlessU64Buffers[];
+#include "/RenderCore/Common/SharedGpuTypes.h" 
 
 struct FNaniteMergeSWPC
 {
@@ -46,13 +45,13 @@ FPSOutput MainPS(FVSOutput Input)
     }
 
     uint FlatIdx = (uint)Px.y * PC.ViewportWidth + (uint)Px.x;
-    uint64_t Entry = BindlessU64Buffers[NonUniformResourceIndex(PC.VisBuffer64Idx)][FlatIdx];
-    if (Entry == 0ull)
+    uint2 Entry2 = BindlessBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].Load<FUInt64ElemGPU>(FlatIdx * sizeof(FUInt64ElemGPU)).Value;
+    if ((Entry2.x | Entry2.y) == 0u)
     {
         discard;
     }
 
-    Out.VisID = uint(Entry & 0xFFFFFFFFull);
-    Out.Depth = asfloat(uint(Entry >> 32));
+    Out.VisID = Entry2.x;
+    Out.Depth = asfloat(Entry2.y);
     return Out;
 }

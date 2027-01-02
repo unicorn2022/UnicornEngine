@@ -341,6 +341,18 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 GPUScene 增量实例散射与双屏障 WavePrefixSum 自发光 CDF 扫描编译测试");
     }
 
+    // UE5.9 Nanite: Wave-compacted HierarchyCull, 24.8 sub-pixel NaniteSWRaster, and SV_CullPrimitive MeshShader
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "HierarchyCullCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "Phase1ClusterCullCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteSWRaster.usf", "MainCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteMergeSW.usf", "MainPS", EShaderFrequency::Pixel }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityMeshShader.usf", "MainMS", EShaderFrequency::Mesh }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 Nanite 属性加权 DAG、Wave 压缩剔除、24.8 亚像素软光栅与 SV_CullPrimitive 硬件裁剪编译测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

@@ -699,13 +699,20 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
 
             TArray<uint32> Simplified(MergedIndices.size());
             float SimplifyErr = 0.0f;
-            size_t ActualIdx = meshopt_simplify(
+            // UE 5.9 Nanite DAG: Quadric simplification weighted by Normal[3] + Tangent[4] + UV[2] (9 contiguous floats)
+            const float AttrWeights[9] = { 0.45f, 0.45f, 0.45f, 0.0f, 0.0f, 0.0f, 0.0f, 0.85f, 0.85f };
+            size_t ActualIdx = meshopt_simplifyWithAttributes(
                 Simplified.data(),
                 MergedIndices.data(),
                 MergedIndices.size(),
                 &LOD0.Vertices[0].Position[0],
                 LOD0.Vertices.size(),
                 sizeof(FStaticMeshVertex),
+                &LOD0.Vertices[0].Normal[0],
+                sizeof(FStaticMeshVertex),
+                AttrWeights,
+                9,
+                nullptr,
                 TargetCount,
                 0.05f,
                 meshopt_SimplifyLockBorder,
