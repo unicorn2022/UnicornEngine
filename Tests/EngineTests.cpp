@@ -1,3 +1,5 @@
+#include "UE59ExtendedGpuTypes.h"
+#include "DynamicWindPass.h"
 #include "MegaLightsPass.h"
 #include "VirtualShadowMapPass.h"
 #include "CoreMinimal.h"
@@ -394,6 +396,21 @@ int main()
         FMegaLightsPass MLPass;
         check(MLPass.GetDesc().StageId == "DeferredLighting");
         UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 MegaLights 随机直接光 RIS、光追软阴影降噪与协作式 LightCulling 编译测试");
+    }
+
+    // UE5.9 Skinning & DynamicWind: Half-Edge 1-ring atomic-free tangent recompute & closed-form damped wind solver
+    {
+        static_assert(sizeof(FHalfEdgeTangentAdjGPU) == 16, "FHalfEdgeTangentAdjGPU must be 16 bytes");
+        static_assert(sizeof(FDynamicWindFieldGPU) == 32, "FDynamicWindFieldGPU must be 32 bytes");
+        static_assert(sizeof(FWindSpringStateGPU) == 32, "FWindSpringStateGPU must be 32 bytes");
+
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Features/SkeletalSkinning/ComputeTangentRecompute.usf", "RecomputeSkinnedTangentsHalfEdgeCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/DynamicWind/DynamicWindIntegrate.usf", "IntegrateDynamicWindCS", EShaderFrequency::Compute }).bSuccess);
+        FDynamicWindPass WindPass;
+        check(WindPass.GetDesc().StageId == "DynamicWind");
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 半边1-Ring无原子切线重算与AsyncCompute解析阻尼谐振子物理风场测试");
     }
 
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering

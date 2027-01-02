@@ -154,6 +154,13 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
 {
     auto& SCM = FShaderCompilerManager::Get();
     const auto CSOut = SCM.CompileShader({ "/Features/SkeletalSkinning/ComputeSkinning.usf", "MainCS", EShaderFrequency::Compute });
+    const auto TanOut = SCM.CompileShader({ "/Features/SkeletalSkinning/ComputeTangentRecompute.usf", "RecomputeSkinnedTangentsHalfEdgeCS", EShaderFrequency::Compute });
+    if (TanOut.bSuccess)
+    {
+        TangentRecomputePSO = RHI.CreateComputePipelineState(
+            RHI.CreateShader(EShaderFrequency::Compute, TanOut.SpirvBytes, "RecomputeSkinnedTangentsHalfEdgeCS", "Skin_HalfEdgeTangentCS"),
+            "Skin_HalfEdgeTangentPSO");
+    }
     const auto VSOut = SCM.CompileShader({ "/Features/SkeletalSkinning/SkeletalGBuffer.usf", "MainVS", EShaderFrequency::Vertex });
     const auto PSOut = SCM.CompileShader({ "/Features/SkeletalSkinning/SkeletalGBuffer.usf", "MainPS", EShaderFrequency::Pixel });
     if (!CSOut.bSuccess || !VSOut.bSuccess || !PSOut.bSuccess)
@@ -229,6 +236,7 @@ void FSkeletalSkinningPass::Shutdown()
     }
     LinearRepeatSampler.reset();
     GBufferPSO.reset();
+    TangentRecomputePSO.reset();
     SkinningPSO.reset();
 }
 

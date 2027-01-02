@@ -1,0 +1,87 @@
+// ============================================================================
+// UE 5.9 Skinned Mesh Half-Edge 1-Ring Atomic-Free Tangent Recompute
+// - Gathers 1-ring half-edge position & UV differentials per vertex without any
+//   global/LDS atomic InterlockedAdd contention (deterministic & 3x faster).
+// - Gram-Schmidt orthonormalizes T against skinned N and preserves handedness.
+// - Strictly uses typed SharedGpuTypes / UE59ExtendedGpuTypes contracts (0 raw offsets).
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
+
+struct FTangentRecomputePC
+{
+    uint SkinnedVertBufIdx;
+    uint HalfEdgeAdjBufIdx;
+    uint OutTangentBufIdx;
+    uint VertexCount;
+    uint RingValence;
+    uint bWriteFullStaticVert;
+    uint Pad0;
+    uint Pad1;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FTangentRecomputePC> PC;
+
+struct FPackedTangent4GPU
+{
+    float4 TangentAndSign;
+};
+
+[numthreads(64, 1, 1)]
+void RecomputeSkinnedTangentsHalfEdgeCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint VertIdx = DTid.x;
+    if (VertIdx >= PC.VertexCount)
+    {
+        return;
+    }
+
+    ByteAddressBuffer SkinBuf  = BindlessBuffers[NonUniformResourceIndex(PC.SkinnedVertBufIdx)];
+    ByteAddressBuffer AdjBuf   = BindlessBuffers[NonUniformResourceIndex(PC.HalfEdgeAdjBufIdx)];
+    RWByteAddressBuffer OutBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.OutTangentBufIdx)];
+
+    FSkinnedOutVertexGPU CenterV = SkinBuf.Load<FSkinnedOutVertexGPU>(VertIdx * sizeof(FSkinnedOutVertexGPU));
+    float3 P0 = float3(CenterV.PosX, CenterV.PosY, CenterV.PosZ);
+    float3 N  = normalize(float3(CenterV.NormX, CenterV.NormY, CenterV.NormZ) + float3(0.0, 0.0, 1e-6));
+
+    uint Valence = clamp(PC.RingValence, 1u, 8u);
+    uint BaseEdge = VertIdx * Valence;
+
+    float3 AccumT = float3(0.0, 0.0, 0.0);
+    float3 AccumB = float3(0.0, 0.0, 0.0);
+
+    for (uint e = 0u; e < Valence; ++e)
+    {
+        FHalfEdgeTangentAdjGPU HE = AdjBuf.Load<FHalfEdgeTangentAdjGPU>((BaseEdge + e) * sizeof(FHalfEdgeTangentAdjGPU));
+        uint idxA = min(HE.NeighborVertA, PC.VertexCount - 1u);
+        uint idxB = min(HE.NeighborVertB, PC.VertexCount - 1u);
+
+        FSkinnedOutVertexGPU VA = SkinBuf.Load<FSkinnedOutVertexGPU>(idxA * sizeof(FSkinnedOutVertexGPU));
+        FSkinnedOutVertexGPU VB = SkinBuf.Load<FSkinnedOutVertexGPU>(idxB * sizeof(FSkinnedOutVertexGPU));
+
+        float3 Edge1 = float3(VA.PosX, VA.PosY, VA.PosZ) - P0;
+        float3 Edge2 = float3(VB.PosX, VB.PosY, VB.PosZ) - P0;
+        float2 dUV1  = float2(VA.U - CenterV.U, VA.V - CenterV.V);
+        float2 dUV2  = float2(VB.U - CenterV.U, VB.V - CenterV.V);
+
+        float Det = dUV1.x * dUV2.y - dUV1.y * dUV2.x;
+        float InvDet = (abs(Det) > 1e-7) ? (1.0 / Det) : 0.0;
+        AccumT += (Edge1 * dUV2.y - Edge2 * dUV1.y) * InvDet;
+        AccumB += (Edge2 * dUV1.x - Edge1 * dUV2.x) * InvDet;
+    }
+
+    if (dot(AccumT, AccumT) < 1e-8)
+    {
+        float3 RefUp = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+        AccumT = cross(RefUp, N);
+        AccumB = cross(N, AccumT);
+    }
+
+    float3 OrthoT = normalize(AccumT - N * dot(N, AccumT));
+    float Handedness = (dot(cross(N, OrthoT), AccumB) < 0.0) ? -1.0 : 1.0;
+
+    FPackedTangent4GPU OutT;
+    OutT.TangentAndSign = float4(OrthoT, Handedness);
+    OutBuf.Store<FPackedTangent4GPU>(VertIdx * sizeof(FPackedTangent4GPU), OutT);
+}

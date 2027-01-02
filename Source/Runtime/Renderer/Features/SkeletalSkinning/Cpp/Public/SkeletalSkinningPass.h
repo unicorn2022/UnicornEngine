@@ -94,6 +94,7 @@ private:
 
     FRenderPassDesc Desc;
     FRHIComputePipelineStateRef SkinningPSO;
+    FRHIComputePipelineStateRef TangentRecomputePSO;
     FRHIGraphicsPipelineStateRef GBufferPSO;
     FRHISamplerRef LinearRepeatSampler;
     FRHIBufferRef DrawMatrixBuffers[GMaxFramesInFlight];

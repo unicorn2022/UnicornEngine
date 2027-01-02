@@ -1,0 +1,69 @@
+// ============================================================================
+// UE 5.9 Tier-1 AsyncCompute Dynamic Wind Closed-Form Damped Harmonic Solver
+// - Separated from SkeletalSkinning so foliage/cloth/hair wind physics executes
+//   concurrently on AsyncCompute alongside GPUSceneUpdate & TLAS maintenance.
+// - Exact analytical solution of m*x'' + c*x' + k*x = F_wind(t) via exponential
+//   envelope exp(-zeta*omega0*dt): unconditionally stable for arbitrary dt spikes!
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
+
+struct FDynamicWindPC
+{
+    uint WindFieldBufIdx;
+    uint PrevSpringBufIdx;
+    uint CurrSpringBufIdx;
+    uint SpringCount;
+    float TimeSec;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FDynamicWindPC> PC;
+
+[numthreads(64, 1, 1)]
+void IntegrateDynamicWindCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint Idx = DTid.x;
+    if (Idx >= PC.SpringCount)
+    {
+        return;
+    }
+
+    ByteAddressBuffer FieldBuf     = BindlessBuffers[NonUniformResourceIndex(PC.WindFieldBufIdx)];
+    ByteAddressBuffer PrevStateBuf = BindlessBuffers[NonUniformResourceIndex(PC.PrevSpringBufIdx)];
+    RWByteAddressBuffer OutBuf     = BindlessRWBuffers[NonUniformResourceIndex(PC.CurrSpringBufIdx)];
+
+    FDynamicWindFieldGPU Field = FieldBuf.Load<FDynamicWindFieldGPU>(0u);
+    FWindSpringStateGPU  State = PrevStateBuf.Load<FWindSpringStateGPU>(Idx * sizeof(FWindSpringStateGPU));
+
+    float3 WindDir  = normalize(Field.WindDirAndSpeed.xyz + float3(1e-5, 0.0, 0.0));
+    float  WindSpd  = max(Field.WindDirAndSpeed.w, 0.0);
+    float  GustFreq = max(Field.GustFreqAndDamping.x, 0.1);
+    float  Zeta     = clamp(Field.GustFreqAndDamping.y, 0.05, 0.99);
+    float  Omega0   = max(Field.GustFreqAndDamping.z, 0.5) * max(State.VelocityAndStiffness.w, 0.25);
+    float  Dt       = clamp(Field.GustFreqAndDamping.w, 0.0, 0.25);
+
+    float Phase = State.DisplacementAndPhase.w + PC.TimeSec * GustFreq;
+    float Gust  = 0.65 + 0.35 * sin(Phase) * cos(Phase * 0.47 + float(Idx) * 0.13);
+    float3 EquilibriumDisp = WindDir * (WindSpd * Gust * 1.8);
+
+    float3 U0 = State.DisplacementAndPhase.xyz - EquilibriumDisp;
+    float3 V0 = State.VelocityAndStiffness.xyz;
+
+    float OmegaD = Omega0 * sqrt(max(1.0 - Zeta * Zeta, 1e-4));
+    float Decay  = exp(-Zeta * Omega0 * Dt);
+    float CosW   = cos(OmegaD * Dt);
+    float SinW   = sin(OmegaD * Dt);
+
+    float3 BTerm = (V0 + (Zeta * Omega0) * U0) / max(OmegaD, 1e-4);
+    float3 U1    = Decay * (U0 * CosW + BTerm * SinW);
+    float3 V1    = Decay * ((BTerm * OmegaD - Zeta * Omega0 * U0) * CosW - (U0 * OmegaD + Zeta * Omega0 * BTerm) * SinW);
+
+    FWindSpringStateGPU NextState;
+    NextState.DisplacementAndPhase = float4(EquilibriumDisp + U1, State.DisplacementAndPhase.w);
+    NextState.VelocityAndStiffness = float4(V1, max(State.VelocityAndStiffness.w, 0.25));
+    OutBuf.Store<FWindSpringStateGPU>(Idx * sizeof(FWindSpringStateGPU), NextState);
+}
