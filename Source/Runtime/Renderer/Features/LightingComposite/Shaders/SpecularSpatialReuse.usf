@@ -16,6 +16,10 @@ struct FSpecSpatialReusePC
     uint OutReflUavIdx;
     uint ViewportWidth;
     uint ViewportHeight;
+    uint OutSpecReservoirUavIdx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
 };
 
 [[vk::push_constant]]
@@ -74,10 +78,14 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
     float SearchRadius = lerp(4.0, 14.0, saturate((Roughness - 0.08) / 0.57));
     int2 MaxPx = int2(int(PC.ViewportWidth) - 1, int(PC.ViewportHeight) - 1);
 
-    float WeightSum = 0.0;
-    float3 ChosenRad = BaseRefl.rgb;
-    bool bPickedAny = false;
-    float CenterPHat = (CenterValid != 0u) ? max(CenterHot.TargetPdf, 0.0) : 0.0;
+    float  WeightSum   = 0.0;
+    float3 ChosenRad   = BaseRefl.rgb;
+    float3 ChosenPosX2 = CenterHot.SamplePos;
+    float3 ChosenN2    = CenterN2;
+    float  ChosenPHat  = (CenterValid != 0u) ? max(CenterHot.TargetPdf, 0.0) : 0.0;
+    uint   AccumM      = CenterM;
+    bool   bPickedAny  = false;
+    float  CenterPHat  = ChosenPHat;
     float CenterMis  = 0.0;
 
     // K = 2 Golden-Angle low-discrepancy glossy spatial neighbors
@@ -135,12 +143,16 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
             float w_n    = MisN * p_q * max(NHot.WeightSum, 0.0) * J_i_to_q;
 
             WeightSum += w_n;
+            AccumM += NM;
             Rng ^= Rng >> 16u; Rng *= 0x846ca68bu;
             float U01 = float(Rng & 0x00FFFFFFu) / float(0x01000000u);
             if (w_n > 0.0 && U01 * WeightSum <= w_n)
             {
-                ChosenRad  = NRad;
-                bPickedAny = true;
+                ChosenRad   = NRad;
+                ChosenPosX2 = NHot.SamplePos;
+                ChosenN2    = NN2;
+                ChosenPHat  = p_q;
+                bPickedAny  = true;
             }
         }
 
@@ -164,15 +176,31 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
         float U01 = float(Rng & 0x00FFFFFFu) / float(0x01000000u);
         if (w_c > 0.0 && U01 * WeightSum <= w_c)
         {
-            ChosenRad  = CenterRad;
-            bPickedAny = true;
+            ChosenRad   = CenterRad;
+            ChosenPosX2 = CenterHot.SamplePos;
+            ChosenN2    = CenterN2;
+            ChosenPHat  = CenterPHat;
+            bPickedAny  = true;
         }
     }
 
     if (!bPickedAny)
     {
+        if (PC.OutSpecReservoirUavIdx != 0xFFFFFFFFu)
+        {
+            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)].Store<FSpecReSTIRHotReservoirGPU>(
+                CenterIdx * sizeof(FSpecReSTIRHotReservoirGPU), CenterHot);
+        }
         OutRefl[DTid.xy] = BaseRefl;
         return;
+    }
+
+    if (PC.OutSpecReservoirUavIdx != 0xFFFFFFFFu)
+    {
+        float OutUCW = (ChosenPHat > 1e-5) ? clamp(WeightSum / ChosenPHat, 0.0, 32.0) : 1.0;
+        StoreSpecReservoir32B(
+            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)],
+            CenterIdx, ChosenPosX2, ChosenN2, ChosenRad, ChosenPHat, OutUCW, min(AccumM, 12u), 1u, Roughness);
     }
 
     float RoughFade = saturate((0.65 - Roughness) / 0.35);

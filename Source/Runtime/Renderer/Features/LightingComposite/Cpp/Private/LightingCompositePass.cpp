@@ -83,8 +83,12 @@ namespace
         uint32 OutReflUavIdx;
         uint32 ViewportWidth;
         uint32 ViewportHeight;
+        uint32 OutSpecReservoirUavIdx;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
     };
-    static_assert(sizeof(FSpecSpatialReusePC) == 32, "FSpecSpatialReusePC must be 32 bytes");
+    static_assert(sizeof(FSpecSpatialReusePC) == 48, "FSpecSpatialReusePC must be 48 bytes");
 
     struct FSpecReflTemporalPC
     {
@@ -100,12 +104,16 @@ namespace
         uint32 ViewportWidth;
         uint32 ViewportHeight;
         uint32 bHasHistory;
-        float NearZ;
+        float  NearZ;
+        uint32 SpecTempUniformBufIdx;
+        uint32 CurrSpecResBufIdx;
+        uint32 PrevSpecResBufIdx;
+        uint32 OutSpecResUavIdx;
         uint32 Pad0;
         uint32 Pad1;
         uint32 Pad2;
     };
-    static_assert(sizeof(FSpecReflTemporalPC) == 64, "FSpecReflTemporalPC must be 64 bytes");
+    static_assert(sizeof(FSpecReflTemporalPC) == 80, "FSpecReflTemporalPC must be 80 bytes");
 }
 
 FLightingCompositePass::FLightingCompositePass()
@@ -240,6 +248,11 @@ bool FLightingCompositePass::Initialize(FDynamicRHI& RHI)
             EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("LightingComposite_Uniform_") + std::to_string(i)
         });
+        SpecTemporalUniformBuffers[i] = RHI.CreateBuffer({
+            sizeof(FSpecTemporalUniformGPU), sizeof(FSpecTemporalUniformGPU),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("SpecReSTIR_TemporalUniform_") + std::to_string(i)
+        });
     }
     return LinearClampSampler && NearestClampSampler && CompositePSO && UniformBuffers[0];
 }
@@ -253,6 +266,9 @@ void FLightingCompositePass::ResetHistoryResources()
         bSpecHistoryValid[i] = false;
     }
     SpecReservoirBuffer.reset();
+    SpecSpatialReservoirBuffer.reset();
+    SpecReservoirHistory[0].reset();
+    SpecReservoirHistory[1].reset();
     SpecHistoryIdx = 0;
     CachedSpecSize = { 0, 0 };
 }
@@ -284,12 +300,22 @@ void FLightingCompositePass::EnsureSpecHistoryResources(FDynamicRHI& RHI, uint32
         SpecReflDepthNormHistory[i] = RHI.CreateTexture2D(DND);
         bSpecHistoryValid[i] = false;
     }
+    const uint64 SpecResBytes = static_cast<uint64>(W) * static_cast<uint64>(H) * sizeof(FSpecReSTIRHotReservoirGPU);
     SpecReservoirBuffer = RHI.CreateBuffer({
-        static_cast<uint64>(W) * static_cast<uint64>(H) * sizeof(FSpecReSTIRHotReservoirGPU),
-        sizeof(FSpecReSTIRHotReservoirGPU),
-        EBufferUsageFlags::StorageBuffer,
-        "SpecReSTIR_HotReservoir32B"
+        SpecResBytes, sizeof(FSpecReSTIRHotReservoirGPU),
+        EBufferUsageFlags::StorageBuffer, "SpecReSTIR_InitHotReservoir32B"
     });
+    SpecSpatialReservoirBuffer = RHI.CreateBuffer({
+        SpecResBytes, sizeof(FSpecReSTIRHotReservoirGPU),
+        EBufferUsageFlags::StorageBuffer, "SpecReSTIR_SpatialHotReservoir32B"
+    });
+    for (uint32 i = 0; i < 2; ++i)
+    {
+        SpecReservoirHistory[i] = RHI.CreateBuffer({
+            SpecResBytes, sizeof(FSpecReSTIRHotReservoirGPU),
+            EBufferUsageFlags::StorageBuffer, FString("SpecReSTIR_TemporalHist32B_") + std::to_string(i)
+        });
+    }
     CachedSpecSize = { static_cast<int32>(W), static_cast<int32>(H) };
     SpecHistoryIdx = 0;
 }
@@ -300,6 +326,7 @@ void FLightingCompositePass::Shutdown()
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         UniformBuffers[i].reset();
+        SpecTemporalUniformBuffers[i].reset();
     }
     BRDFLUTTex.reset();
     PrefilteredSkyTex.reset();
@@ -536,8 +563,14 @@ void FLightingCompositePass::AddToRDG(
         });
 
         // 2a. K=2 GGX Half-Vector Jacobian Specular ReSTIR Spatial Reuse (Roughness in [0.08, 0.65])
-        if (SpecSpatialReusePSO && SpecResH.IsValid() && SpecReservoirBuffer)
+        FRDGBufferHandle SpatialSpecResH = SpecResH;
+        FRHIBufferRef ActivePostSpatialResBuf = SpecReservoirBuffer;
+        if (SpecSpatialReusePSO && SpecResH.IsValid() && SpecReservoirBuffer && SpecSpatialReservoirBuffer)
         {
+            SpatialSpecResH = Builder.RegisterExternalBuffer("SpecReSTIR_SpatialHotReservoir32B", SpecSpatialReservoirBuffer, ERHIAccess::UAVCompute);
+            Builder.QueueBufferExtraction(SpatialSpecResH, ERHIAccess::SRVCompute);
+            ActivePostSpatialResBuf = SpecSpatialReservoirBuffer;
+
             FRDGTextureHandle SpatialSpecH = Builder.CreateTexture("SpecularReSTIRSpatialHDR",
                 { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage });
             Builder.AddPass(
@@ -549,27 +582,28 @@ void FLightingCompositePass::AddToRDG(
                 },
                 { { SpatialSpecH, ERHIAccess::UAVCompute } },
                 { { SpecResH, ERHIAccess::SRVCompute } },
-                {},
+                { { SpatialSpecResH, ERHIAccess::UAVCompute } },
                 [this, ActiveUB, SpecReflH, GBuffer, SpatialSpecH, W, H](FRDGPassExecuteContext& Ctx)
                 {
                     auto& Cmd = Ctx.RHICmdList;
                     Cmd.SetComputePipeline(SpecSpatialReusePSO);
                     FSpecSpatialReusePC RSPC{};
-                    RSPC.UniformBufIdx       = ActiveUB ? ActiveUB->GetBindlessIndex() : UINT32_MAX;
-                    RSPC.SpecReservoirBufIdx = SpecReservoirBuffer->GetBindlessIndex();
-                    RSPC.InReflTexIdx        = Ctx.GetTexture(SpecReflH)->GetBindlessIndex();
-                    RSPC.DepthIdx            = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
-                    RSPC.GBufferBIdx         = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
-                    RSPC.OutReflUavIdx       = Ctx.GetTexture(SpatialSpecH)->GetBindlessUAVIndex();
-                    RSPC.ViewportWidth       = W;
-                    RSPC.ViewportHeight      = H;
+                    RSPC.UniformBufIdx          = ActiveUB ? ActiveUB->GetBindlessIndex() : UINT32_MAX;
+                    RSPC.SpecReservoirBufIdx    = SpecReservoirBuffer->GetBindlessIndex();
+                    RSPC.InReflTexIdx           = Ctx.GetTexture(SpecReflH)->GetBindlessIndex();
+                    RSPC.DepthIdx               = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+                    RSPC.GBufferBIdx            = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
+                    RSPC.OutReflUavIdx          = Ctx.GetTexture(SpatialSpecH)->GetBindlessUAVIndex();
+                    RSPC.ViewportWidth          = W;
+                    RSPC.ViewportHeight         = H;
+                    RSPC.OutSpecReservoirUavIdx = SpecSpatialReservoirBuffer->GetBindlessIndex();
                     Cmd.SetPushConstants(&RSPC, sizeof(RSPC));
                     Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
                 });
             SpecReflH = SpatialSpecH;
         }
 
-        // 2b. Temporal accumulation on 1-SPP stochastic GGX reflections (bypassed when unified DLRR runs)
+        // 2b. Curvature-Adaptive Dual-MV Virtual Hit-Point Temporal Reuse + Cross-Frame 32B Specular Reservoir Reuse
         if (bEnableSpecTemporal && SpecReflTemporalPSO && GDynamicRHI && GBuffer.MotionVector.IsValid())
         {
             EnsureSpecHistoryResources(*GDynamicRHI, W, H);
@@ -608,27 +642,63 @@ void FLightingCompositePass::AddToRDG(
                     TReads.push_back({ PrevDNH,   ERHIAccess::SRVCompute });
                 }
 
+                TArray<FRDGBufferUsage> TBufReads;
+                TArray<FRDGBufferUsage> TBufWrites;
+                FRHIBufferRef PrevSpecResBuf = SpecReservoirHistory[PrevIdx];
+                FRHIBufferRef OutSpecResBuf  = SpecReservoirHistory[CurrIdx];
+                if (SpatialSpecResH.IsValid())
+                {
+                    TBufReads.push_back({ SpatialSpecResH, ERHIAccess::SRVCompute });
+                }
+                if (bHasPrevHist && PrevSpecResBuf)
+                {
+                    FRDGBufferHandle PrevSpecResH = Builder.RegisterExternalBuffer("SpecReSTIR_PrevHist32B", PrevSpecResBuf, ERHIAccess::SRVCompute);
+                    TBufReads.push_back({ PrevSpecResH, ERHIAccess::SRVCompute });
+                }
+                if (OutSpecResBuf)
+                {
+                    FRDGBufferHandle OutSpecResH = Builder.RegisterExternalBuffer("SpecReSTIR_CurrHist32B", OutSpecResBuf, ERHIAccess::UAVCompute);
+                    Builder.QueueBufferExtraction(OutSpecResH, ERHIAccess::SRVCompute);
+                    TBufWrites.push_back({ OutSpecResH, ERHIAccess::UAVCompute });
+                }
+
+                FRHIBufferRef SpecTempUBuf = SpecTemporalUniformBuffers[Slot];
+                FSpecTemporalUniformGPU STU{};
+                STU.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
+                STU.PrevViewProj.StoreFrom(View.PrevViewProjMatrixUnjittered);
+                STU.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
+                STU.NearZ     = View.NearZ;
+
                 const float NearZVal = View.NearZ;
                 Builder.AddPass("SpecReflTemporalPass", TReads,
                     { { CurrReflH, ERHIAccess::UAVCompute }, { CurrDNH, ERHIAccess::UAVCompute } },
-                    [this, SpecReflH, PrevReflH, PrevDNH, CurrReflH, CurrDNH, GBuffer, W, H, bHasPrevHist, NearZVal](FRDGPassExecuteContext& Ctx)
+                    TBufReads, TBufWrites,
+                    [this, SpecTempUBuf, STU, ActivePostSpatialResBuf, PrevSpecResBuf, OutSpecResBuf, SpecReflH, PrevReflH, PrevDNH, CurrReflH, CurrDNH, GBuffer, W, H, bHasPrevHist, NearZVal](FRDGPassExecuteContext& Ctx)
                 {
                     auto& Cmd = Ctx.RHICmdList;
+                    if (SpecTempUBuf)
+                    {
+                        Cmd.UpdateBuffer(SpecTempUBuf, &STU, sizeof(STU));
+                    }
                     const uint32 RawIdx = Ctx.GetTexture(SpecReflH)->GetBindlessIndex();
                     FSpecReflTemporalPC TPC{};
-                    TPC.CurrReflIdx       = RawIdx;
-                    TPC.PrevReflIdx       = bHasPrevHist ? Ctx.GetTexture(PrevReflH)->GetBindlessIndex() : RawIdx;
-                    TPC.MotionVecIdx      = Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex();
-                    TPC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
-                    TPC.GBufferBIdx       = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
-                    TPC.PrevDepthNormIdx  = bHasPrevHist ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : RawIdx;
-                    TPC.OutReflUavIdx     = Ctx.GetTexture(CurrReflH)->GetBindlessUAVIndex();
-                    TPC.OutDepthNormUavIdx = Ctx.GetTexture(CurrDNH)->GetBindlessUAVIndex();
-                    TPC.LinearSamplerIdx  = LinearClampSampler->GetBindlessIndex();
-                    TPC.ViewportWidth     = W;
-                    TPC.ViewportHeight    = H;
-                    TPC.bHasHistory       = bHasPrevHist ? 1u : 0u;
-                    TPC.NearZ             = NearZVal;
+                    TPC.CurrReflIdx          = RawIdx;
+                    TPC.PrevReflIdx          = bHasPrevHist ? Ctx.GetTexture(PrevReflH)->GetBindlessIndex() : RawIdx;
+                    TPC.MotionVecIdx         = Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex();
+                    TPC.DepthIdx             = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
+                    TPC.GBufferBIdx          = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
+                    TPC.PrevDepthNormIdx     = bHasPrevHist ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : RawIdx;
+                    TPC.OutReflUavIdx        = Ctx.GetTexture(CurrReflH)->GetBindlessUAVIndex();
+                    TPC.OutDepthNormUavIdx   = Ctx.GetTexture(CurrDNH)->GetBindlessUAVIndex();
+                    TPC.LinearSamplerIdx     = LinearClampSampler->GetBindlessIndex();
+                    TPC.ViewportWidth        = W;
+                    TPC.ViewportHeight       = H;
+                    TPC.bHasHistory          = bHasPrevHist ? 1u : 0u;
+                    TPC.NearZ                = NearZVal;
+                    TPC.SpecTempUniformBufIdx= SpecTempUBuf ? SpecTempUBuf->GetBindlessIndex() : UINT32_MAX;
+                    TPC.CurrSpecResBufIdx    = ActivePostSpatialResBuf ? ActivePostSpatialResBuf->GetBindlessIndex() : UINT32_MAX;
+                    TPC.PrevSpecResBufIdx    = (bHasPrevHist && PrevSpecResBuf) ? PrevSpecResBuf->GetBindlessIndex() : UINT32_MAX;
+                    TPC.OutSpecResUavIdx     = OutSpecResBuf ? OutSpecResBuf->GetBindlessIndex() : UINT32_MAX;
 
                     Cmd.SetComputePipeline(SpecReflTemporalPSO);
                     Cmd.SetPushConstants(&TPC, sizeof(TPC));

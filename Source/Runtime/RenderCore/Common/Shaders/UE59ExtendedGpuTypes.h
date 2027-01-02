@@ -209,6 +209,15 @@ struct FVSMPhysicalPageRasterUniformGPU
     UNICORN_UINT Pad0;                     // 92..95
 };
 
+// 144-byte Glossy Specular ReSTIR Dual-MV Virtual Hit-Point Temporal Reuse Uniform Contract
+struct FSpecTemporalUniformGPU
+{
+    FShaderMat4    InvViewProj;    //   0..63
+    FShaderMat4    PrevViewProj;   //  64..127
+    UNICORN_FLOAT3 CameraPos;      // 128..139
+    float          NearZ;          // 140..143
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -231,6 +240,7 @@ static_assert(sizeof(FNanitePageFaultRequestGPU) == 16, "FNanitePageFaultRequest
 static_assert(sizeof(FSpecReSTIRHotReservoirGPU) == 32, "FSpecReSTIRHotReservoirGPU must be 32 bytes");
 static_assert(sizeof(FMultiViewShadowCullUniformGPU) == 96, "FMultiViewShadowCullUniformGPU must be 96 bytes");
 static_assert(sizeof(FVSMPhysicalPageRasterUniformGPU) == 96, "FVSMPhysicalPageRasterUniformGPU must be 96 bytes");
+static_assert(sizeof(FSpecTemporalUniformGPU) == 144, "FSpecTemporalUniformGPU must be 144 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 

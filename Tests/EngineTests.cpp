@@ -813,6 +813,18 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-32 时域蓄水池1/4棋盘格稀疏辐射度重验证与>35%%动态M-Clamp双变体编译测试");
     }
 
+    // Sprint4-Commit33: Specular ReSTIR Curvature-Adaptive Virtual Hit-Point Dual-MV Temporal Reservoir Reuse
+    {
+        static_assert(sizeof(FSpecTemporalUniformGPU) == 144, "FSpecTemporalUniformGPU must be 144 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        const auto SpOut = SCM.CompileShader({ "/Features/LightingComposite/SpecularSpatialReuse.usf", "SpecSpatialReuseCS", EShaderFrequency::Compute });
+        const auto TmOut = SCM.CompileShader({ "/Features/LightingComposite/SpecReflTemporal.usf", "MainCS", EShaderFrequency::Compute });
+        check(SpOut.bSuccess && !SpOut.SpirvBytes.empty());
+        check(TmOut.bSuccess && !TmOut.SpirvBytes.empty());
+        UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-33 粗糙镜面Specular ReSTIR虚拟镜像反射点(x_virt)曲率自适应双运动向量时域蓄水池复用编译测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

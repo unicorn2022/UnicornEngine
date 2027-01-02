@@ -21,6 +21,10 @@ struct FSpecReflTemporalPC
     uint  ViewportHeight;
     uint  bHasHistory;
     float NearZ;
+    uint  SpecTempUniformBufIdx;
+    uint  CurrSpecResBufIdx;
+    uint  PrevSpecResBufIdx;
+    uint  OutSpecResUavIdx;
     uint  Pad0;
     uint  Pad1;
     uint  Pad2;
@@ -157,9 +161,100 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 Var  = max(M2 / max(Count, 1.0) - Mean * Mean, 0.0);
     float3 Sigma = sqrt(Var);
 
+    float Roughness = clamp(GBB.z, 0.05, 1.0);
+    // Estimate local surface curvature kappa in [0, 1] from 1-px neighbor normal divergence
+    int2 PxR = min(int2(DTid.xy) + int2(1, 0), MaxPx);
+    int2 PxU = min(int2(DTid.xy) + int2(0, 1), MaxPx);
+    float3 NR = DecodeOctNormal(GBBTex.Load(int3(PxR, 0)).xy);
+    float3 NU = DecodeOctNormal(GBBTex.Load(int3(PxU, 0)).xy);
+    float NormalCurvature = 1.0 - min(saturate(dot(N, NR)), saturate(dot(N, NU)));
+
     float2 MV = MVTex.Load(int3(DTid.xy, 0)).xy;
-    float2 PrevPos = float2(DTid.xy) - MV * FullSize;
-    float MotionPx = length(MV * FullSize);
+    float2 SurfacePrevPos = float2(DTid.xy) - MV * FullSize;
+    float2 PrevPos = SurfacePrevPos;
+
+    uint FlatPixelIdx = DTid.y * PC.ViewportWidth + DTid.x;
+    bool bHasSpecRes = (PC.SpecTempUniformBufIdx != 0xFFFFFFFFu) &&
+                       (PC.CurrSpecResBufIdx != 0xFFFFFFFFu) &&
+                       (PC.OutSpecResUavIdx != 0xFFFFFFFFu);
+    if (bHasSpecRes)
+    {
+        FSpecTemporalUniformGPU STU = BindlessBuffers[NonUniformResourceIndex(PC.SpecTempUniformBufIdx)].Load<FSpecTemporalUniformGPU>(0u);
+        float2 CurrUV = (float2(DTid.xy) + 0.5) / FullSize;
+        float3 WorldPosX1 = ReconstructWorldPos(CurrUV, Depth, UnpackMat4(STU.InvViewProj));
+        float3 V = normalize(STU.CameraPos - WorldPosX1);
+
+        FSpecReSTIRHotReservoirGPU CurrRes = BindlessBuffers[NonUniformResourceIndex(PC.CurrSpecResBufIdx)].Load<FSpecReSTIRHotReservoirGPU>(
+            FlatPixelIdx * sizeof(FSpecReSTIRHotReservoirGPU));
+        uint CurrValid = (CurrRes.PackedMAndRough >> 16u) & 1u;
+        uint CurrM     = CurrRes.PackedMAndRough & 0xFFFFu;
+        float HitDistCm = (CurrValid != 0u) ? length(CurrRes.SamplePos - WorldPosX1) : 0.0;
+
+        // Dual-MV Virtual Reflected Hit-Point Reprojection
+        PrevPos = ComputeCurvatureAdaptiveDualSpecularPrevPos_UE59(
+            WorldPosX1, STU.CameraPos, HitDistCm, Roughness, NormalCurvature,
+            SurfacePrevPos, FullSize, UnpackMat4(STU.PrevViewProj));
+
+        // Cross-Frame 32B Specular ReSTIR Temporal Reservoir Reuse (Roughness in [0.06, 0.62])
+        FSpecReSTIRHotReservoirGPU OutRes = CurrRes;
+        if (PC.bHasHistory != 0u && PC.PrevSpecResBufIdx != 0xFFFFFFFFu &&
+            Roughness >= 0.06 && Roughness <= 0.62 &&
+            all(PrevPos >= -0.5) && all(PrevPos <= FullSize - 0.5))
+        {
+            int2 HistPx = clamp(int2(round(PrevPos)), int2(0, 0), MaxPx);
+            uint HistFlatIdx = uint(HistPx.y) * PC.ViewportWidth + uint(HistPx.x);
+            float4 HistDN = BindlessTextures[NonUniformResourceIndex(PC.PrevDepthNormIdx)].Load(int3(HistPx, 0));
+            if (HistDN.x > 1e-4 && (abs(HistDN.x - LinearCm) / max(LinearCm, 10.0)) < 0.06 && dot(HistDN.yzw, N) > 0.90)
+            {
+                FSpecReSTIRHotReservoirGPU PrevRes = BindlessBuffers[NonUniformResourceIndex(PC.PrevSpecResBufIdx)].Load<FSpecReSTIRHotReservoirGPU>(
+                    HistFlatIdx * sizeof(FSpecReSTIRHotReservoirGPU));
+                uint PrevValid = (PrevRes.PackedMAndRough >> 16u) & 1u;
+                uint PrevM     = min(PrevRes.PackedMAndRough & 0xFFFFu, 8u);
+                if (PrevValid != 0u && PrevM > 0u)
+                {
+                    float3 PrevRad = ReSTIRNext_UnpackRGB9E5(PrevRes.PackedRadianceRGB9E5);
+                    float3 PrevN2  = ReSTIRNext_UnpackOctNormal16x2(PrevRes.PackedSampleNormalOct16);
+                    float3 WiPrevAtCurr = normalize(PrevRes.SamplePos - WorldPosX1);
+                    float JTemp = ComputeSpecularHalfVectorJacobian_UE59(
+                        WorldPosX1, V, WorldPosX1, V, PrevRes.SamplePos, PrevN2);
+                    float PHatPrevAtCurr = (JTemp >= 0.05 && JTemp <= 20.0)
+                        ? EvalSpecularGGXTargetPdf_UE59(N, V, WiPrevAtCurr, Roughness, PrevRad)
+                        : 0.0;
+                    if (PHatPrevAtCurr > 1e-5)
+                    {
+                        float wCurr = (CurrValid != 0u) ? (float(max(CurrM, 1u)) * max(CurrRes.TargetPdf, 0.0) * max(CurrRes.WeightSum, 0.0)) : 0.0;
+                        float wHist = float(PrevM) * PHatPrevAtCurr * max(PrevRes.WeightSum, 0.0) * JTemp;
+                        float wTot  = wCurr + wHist;
+                        uint Rng = (DTid.x * 2654435761u) ^ (DTid.y * 2246822519u);
+                        float U01 = float(Rng & 0xFFFFu) / 65536.0;
+                        uint CombinedM = min(CurrM + PrevM, 12u);
+                        bool bPickPrev = (wTot > 1e-6) && (U01 * wTot <= wHist);
+                        float3 WinPos  = bPickPrev ? PrevRes.SamplePos : CurrRes.SamplePos;
+                        float3 WinN2   = bPickPrev ? PrevN2 : ReSTIRNext_UnpackOctNormal16x2(CurrRes.PackedSampleNormalOct16);
+                        float3 WinRad  = bPickPrev ? PrevRad : ReSTIRNext_UnpackRGB9E5(CurrRes.PackedRadianceRGB9E5);
+                        float  WinPHat = bPickPrev ? PHatPrevAtCurr : max(CurrRes.TargetPdf, 1e-5);
+                        float  WinUCW  = (WinPHat > 1e-5) ? clamp(wTot / (float(max(CombinedM, 1u)) * WinPHat), 0.0, 24.0) : 1.0;
+                        StoreSpecReservoir32B(
+                            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecResUavIdx)],
+                            FlatPixelIdx, WinPos, WinN2, WinRad, WinPHat, WinUCW, CombinedM, 1u, Roughness);
+                        if (bPickPrev && Roughness >= 0.12)
+                        {
+                            CurrRGB = lerp(CurrRGB, WinRad, 0.35);
+                            CurrK   = SpecTempTonemapKaris(CurrRGB);
+                        }
+                        bHasSpecRes = false; // OutSpecResUavIdx already written!
+                    }
+                }
+            }
+        }
+        if (bHasSpecRes)
+        {
+            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecResUavIdx)].Store<FSpecReSTIRHotReservoirGPU>(
+                FlatPixelIdx * sizeof(FSpecReSTIRHotReservoirGPU), OutRes);
+        }
+    }
+
+    float MotionPx = length(float2(DTid.xy) - PrevPos);
 
     // Motion-aware minimum variance floor prevents 1-SPP empty-3x3-miss frames from collapsing the clamp box
     float MotionT = saturate(MotionPx * 0.25);
@@ -200,6 +295,35 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                         RGBSum += max(TapH.rgb, 0.0) * W;
                         LenSum += max(TapH.a, 0.0) * W;
                         WSum += W;
+                    }
+                }
+            }
+        }
+
+        // Dual-MV Fallback: if virtual reflected coordinate crossed an occluder depth edge, fall back to primary SurfacePrevPos!
+        if (WSum <= 1e-3 && all(SurfacePrevPos >= -0.5) && all(SurfacePrevPos <= FullSize - 0.5))
+        {
+            int2 SurfBase = int2(floor(SurfacePrevPos));
+            float2 SurfF  = frac(SurfacePrevPos);
+            [unroll]
+            for (int sdy = 0; sdy <= 1; ++sdy)
+            {
+                [unroll]
+                for (int sdx = 0; sdx <= 1; ++sdx)
+                {
+                    int2 TapPx = clamp(SurfBase + int2(sdx, sdy), int2(0, 0), MaxPx);
+                    float4 TapDN = PrevDNTex.Load(int3(TapPx, 0));
+                    float DepthDiff = abs(TapDN.x - LinearCm) / max(LinearCm, 10.0);
+                    if (TapDN.x > 1e-4 && DepthDiff < 0.04 && dot(TapDN.yzw, N) > 0.88)
+                    {
+                        float W = (sdx == 0 ? (1.0 - SurfF.x) : SurfF.x) * (sdy == 0 ? (1.0 - SurfF.y) : SurfF.y);
+                        float4 TapH = PrevReflTex.Load(int3(TapPx, 0));
+                        if (all(isfinite(TapH)))
+                        {
+                            RGBSum += max(TapH.rgb, 0.0) * W;
+                            LenSum += max(TapH.a, 0.0) * W;
+                            WSum += W;
+                        }
                     }
                 }
             }

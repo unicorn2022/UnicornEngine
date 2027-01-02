@@ -59,6 +59,9 @@ private:
     FRHIComputePipelineStateRef SpecSpatialReusePSO;
     FRHIComputePipelineStateRef SpecReflTemporalPSO;
     FRHIBufferRef SpecReservoirBuffer;
+    FRHIBufferRef SpecSpatialReservoirBuffer;
+    FRHIBufferRef SpecReservoirHistory[2];
+    FRHIBufferRef SpecTemporalUniformBuffers[GMaxFramesInFlight];
     FRHIComputePipelineStateRef SkyMip0PSO;
     FRHIComputePipelineStateRef SkyGGXPSO;
     FRHIComputePipelineStateRef BRDFLUTPSO;
