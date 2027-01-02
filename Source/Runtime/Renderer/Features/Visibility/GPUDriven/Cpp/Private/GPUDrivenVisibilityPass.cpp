@@ -57,9 +57,13 @@ namespace
         uint32 VisBuffer64Idx;
         uint32 ViewportWidth;
         uint32 ViewportHeight;
-        uint32 Pad;
+        uint32 EarlyHiZTexIdx;
+        uint32 HiZWidth;
+        uint32 HiZHeight;
+        uint32 bEnableEarlyHiZ;
+        uint32 Pad0;
     };
-    static_assert(sizeof(FNaniteSWRasterPC) == 112, "FNaniteSWRasterPC must be 112 bytes");
+    static_assert(sizeof(FNaniteSWRasterPC) == 128, "FNaniteSWRasterPC must be 128 bytes");
 
     struct FNaniteMergeSWPC
     {
@@ -1616,6 +1620,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             SWPC.VisBuffer64Idx        = VisBuffer64->GetBindlessIndex();
             SWPC.ViewportWidth         = W;
             SWPC.ViewportHeight        = H;
+            SWPC.EarlyHiZTexIdx        = 0xFFFFFFFFu;
+            SWPC.HiZWidth              = HiZWidth;
+            SWPC.HiZHeight             = HiZHeight;
+            SWPC.bEnableEarlyHiZ       = 0u;
             Cmd.SetComputePipeline(NaniteSWRasterPSO);
             Cmd.SetPushConstants(&SWPC, sizeof(SWPC));
             Cmd.DispatchIndirect(SWDispatchArgsBuffer, 0);
@@ -2011,13 +2019,15 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         SWRasterReads.push_back({ SWListH, ERHIAccess::SRVCompute });
         SWRasterReads.push_back({ SWCntH, ERHIAccess::SRVCompute });
 
-        Builder.AddPass("GPUDriven_Phase2_SWRaster", {}, {},
+        Builder.AddPass("GPUDriven_Phase2_SWRaster",
+            { { CurrHiZHandle, ERHIAccess::SRVCompute } },
+            {},
             SWRasterReads,
             {
                 { SWDispatchArgsH, ERHIAccess::UAVCompute },
                 { VisBuffer64H,    ERHIAccess::UAVCompute }
             },
-            [this, &GPUScene, View, W, H](FRDGPassExecuteContext& Ctx)
+            [this, CurrHiZHandle, &GPUScene, View, W, H, HiZW, HiZH](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             Cmd.FillBuffer(VisBuffer64, 0, static_cast<uint64>(W) * static_cast<uint64>(H) * sizeof(uint64), 0u);
@@ -2047,6 +2057,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             SWPC.VisBuffer64Idx        = VisBuffer64->GetBindlessIndex();
             SWPC.ViewportWidth         = W;
             SWPC.ViewportHeight        = H;
+            SWPC.EarlyHiZTexIdx        = Ctx.GetTexture(CurrHiZHandle)->GetBindlessIndex();
+            SWPC.HiZWidth              = HiZW;
+            SWPC.HiZHeight             = HiZH;
+            SWPC.bEnableEarlyHiZ       = 1u;
             Cmd.SetComputePipeline(NaniteSWRasterPSO);
             Cmd.SetPushConstants(&SWPC, sizeof(SWPC));
             Cmd.DispatchIndirect(SWDispatchArgsBuffer, 0);

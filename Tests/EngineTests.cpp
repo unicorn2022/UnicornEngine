@@ -825,6 +825,16 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-33 粗糙镜面Specular ReSTIR虚拟镜像反射点(x_virt)曲率自适应双运动向量时域蓄水池复用编译测试");
     }
 
+    // Sprint4-Commit34: NaniteSWRaster Hierarchical 4x4 Sub-Tile Early-Hi-Z Block Rejection
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        const auto SWOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/NaniteSWRaster.usf", "MainCS", EShaderFrequency::Compute });
+        check(SWOut.bSuccess && !SWOut.SpirvBytes.empty());
+        UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-34 NaniteSWRaster层次化4x4 Sub-Tile Early-Hi-Z块级提前拒斥编译测试 (SPIR-V=%zuB)",
+            SWOut.SpirvBytes.size());
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

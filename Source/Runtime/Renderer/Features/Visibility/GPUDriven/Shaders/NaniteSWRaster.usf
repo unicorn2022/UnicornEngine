@@ -22,7 +22,11 @@ struct FNaniteSWRasterPC
     uint VisBuffer64Idx;
     uint ViewportWidth;
     uint ViewportHeight;
-    uint Pad;
+    uint EarlyHiZTexIdx;
+    uint HiZWidth;
+    uint HiZHeight;
+    uint bEnableEarlyHiZ;
+    uint Pad0;
 };
 
 [[vk::push_constant]]
@@ -132,6 +136,34 @@ void MainCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
         return;
     }
 
+    // UE 5.9 Hierarchical 4x4 Sub-Tile Early-Hi-Z Block Rejection against Phase 1 Hi-Z Mip 0:
+    // Half-res Hi-Z Mip 0 texel = 2x2 full-res pixels -> 2x2 Hi-Z texels cover a 4x4 full-res sub-tile!
+    float MaxTriZ = saturate(max(max(Z0, Z1), Z2));
+    bool bUseSubTileEarlyHiZ = (PC.bEnableEarlyHiZ != 0u) &&
+                               (PC.EarlyHiZTexIdx != 0xFFFFFFFFu) &&
+                               (PC.HiZWidth > 0u) && (PC.HiZHeight > 0u) &&
+                               (SpanX >= 4 && SpanY >= 4);
+    if (bUseSubTileEarlyHiZ)
+    {
+        int2 HiZBounds = int2(int(PC.HiZWidth) - 1, int(PC.HiZHeight) - 1);
+        int2 HMinAll = clamp(MinPx >> 1, int2(0, 0), HiZBounds);
+        int2 HMaxAll = clamp(MaxPx >> 1, int2(0, 0), HiZBounds);
+        if ((HMaxAll.x - HMinAll.x) <= 1 && (HMaxAll.y - HMinAll.y) <= 1)
+        {
+            Texture2D EarlyHiZ = BindlessTextures[NonUniformResourceIndex(PC.EarlyHiZTexIdx)];
+            float D00 = EarlyHiZ.Load(int3(HMinAll.x, HMinAll.y, 0)).r;
+            float D10 = EarlyHiZ.Load(int3(HMaxAll.x, HMinAll.y, 0)).r;
+            float D01 = EarlyHiZ.Load(int3(HMinAll.x, HMaxAll.y, 0)).r;
+            float D11 = EarlyHiZ.Load(int3(HMaxAll.x, HMaxAll.y, 0)).r;
+            float HiZ4x4 = min(min(D00, D10), min(D01, D11));
+            if (MaxTriZ < HiZ4x4)
+            {
+                return; // Whole micro-triangle strictly occluded behind Phase 1 Hi-Z Mip 0!
+            }
+            bUseSubTileEarlyHiZ = false; // Already tested entire bbox
+        }
+    }
+
     float InvArea2 = 1.0 / Area2;
     uint VisID = ((VisClusterIdx + 1u) << 7u) | (t & 0x7Fu);
 
@@ -167,29 +199,87 @@ void MainCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
     int64_t StepY1 =  int64_t(FD20.x) * 256;
     int64_t StepY2 =  int64_t(FD01.x) * 256;
 
-    for (int py = MinPx.y; py <= MaxPx.y; ++py)
+    if (bUseSubTileEarlyHiZ)
     {
-        int64_t E0 = RowE0;
-        int64_t E1 = RowE1;
-        int64_t E2 = RowE2;
-        for (int px = MinPx.x; px <= MaxPx.x; ++px)
+        Texture2D EarlyHiZ = BindlessTextures[NonUniformResourceIndex(PC.EarlyHiZTexIdx)];
+        int2 HiZBounds = int2(int(PC.HiZWidth) - 1, int(PC.HiZHeight) - 1);
+        for (int ty = MinPx.y; ty <= MaxPx.y; ty += 4)
         {
-            if (((E0 + Bias0) | (E1 + Bias1) | (E2 + Bias2)) >= 0)
+            int SubMaxY = min(ty + 3, MaxPx.y);
+            for (int tx = MinPx.x; tx <= MaxPx.x; tx += 4)
             {
-                float w0 = float(E0) * InvFixedArea2;
-                float w1 = float(E1) * InvFixedArea2;
-                float w2 = 1.0 - w0 - w1;
-                float Z = saturate(w0 * Z0 + w1 * Z1 + w2 * Z2);
-                uint64_t Packed64 = (uint64_t(asuint(Z)) << 32) | uint64_t(VisID);
-                uint FlatIdx = (uint)py * PC.ViewportWidth + (uint)px;
-                BindlessRWBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].InterlockedMax64(FlatIdx * sizeof(FUInt64ElemGPU), Packed64);
+                int SubMaxX = min(tx + 3, MaxPx.x);
+                int2 H0 = clamp(int2(tx, ty) >> 1, int2(0, 0), HiZBounds);
+                int2 H1 = clamp(int2(SubMaxX, SubMaxY) >> 1, int2(0, 0), HiZBounds);
+                float D00 = EarlyHiZ.Load(int3(H0.x, H0.y, 0)).r;
+                float D10 = EarlyHiZ.Load(int3(H1.x, H0.y, 0)).r;
+                float D01 = EarlyHiZ.Load(int3(H0.x, H1.y, 0)).r;
+                float D11 = EarlyHiZ.Load(int3(H1.x, H1.y, 0)).r;
+                float HiZ4x4 = min(min(D00, D10), min(D01, D11));
+                if (MaxTriZ < HiZ4x4)
+                {
+                    continue; // Skip entire 4x4 sub-tile (saves up to 16 x 64-bit global atomics!)
+                }
+
+                int64_t OffX = int64_t(tx - MinPx.x);
+                int64_t OffY = int64_t(ty - MinPx.y);
+                int64_t SubRowE0 = RowE0 + OffY * StepY0 + OffX * StepX0;
+                int64_t SubRowE1 = RowE1 + OffY * StepY1 + OffX * StepX1;
+                int64_t SubRowE2 = RowE2 + OffY * StepY2 + OffX * StepX2;
+                for (int py = ty; py <= SubMaxY; ++py)
+                {
+                    int64_t E0 = SubRowE0;
+                    int64_t E1 = SubRowE1;
+                    int64_t E2 = SubRowE2;
+                    for (int px = tx; px <= SubMaxX; ++px)
+                    {
+                        if (((E0 + Bias0) | (E1 + Bias1) | (E2 + Bias2)) >= 0)
+                        {
+                            float w0 = float(E0) * InvFixedArea2;
+                            float w1 = float(E1) * InvFixedArea2;
+                            float w2 = 1.0 - w0 - w1;
+                            float Z = saturate(w0 * Z0 + w1 * Z1 + w2 * Z2);
+                            uint64_t Packed64 = (uint64_t(asuint(Z)) << 32) | uint64_t(VisID);
+                            uint FlatIdx = (uint)py * PC.ViewportWidth + (uint)px;
+                            BindlessRWBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].InterlockedMax64(FlatIdx * sizeof(FUInt64ElemGPU), Packed64);
+                        }
+                        E0 += StepX0;
+                        E1 += StepX1;
+                        E2 += StepX2;
+                    }
+                    SubRowE0 += StepY0;
+                    SubRowE1 += StepY1;
+                    SubRowE2 += StepY2;
+                }
             }
-            E0 += StepX0;
-            E1 += StepX1;
-            E2 += StepX2;
         }
-        RowE0 += StepY0;
-        RowE1 += StepY1;
-        RowE2 += StepY2;
+    }
+    else
+    {
+        for (int py = MinPx.y; py <= MaxPx.y; ++py)
+        {
+            int64_t E0 = RowE0;
+            int64_t E1 = RowE1;
+            int64_t E2 = RowE2;
+            for (int px = MinPx.x; px <= MaxPx.x; ++px)
+            {
+                if (((E0 + Bias0) | (E1 + Bias1) | (E2 + Bias2)) >= 0)
+                {
+                    float w0 = float(E0) * InvFixedArea2;
+                    float w1 = float(E1) * InvFixedArea2;
+                    float w2 = 1.0 - w0 - w1;
+                    float Z = saturate(w0 * Z0 + w1 * Z1 + w2 * Z2);
+                    uint64_t Packed64 = (uint64_t(asuint(Z)) << 32) | uint64_t(VisID);
+                    uint FlatIdx = (uint)py * PC.ViewportWidth + (uint)px;
+                    BindlessRWBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].InterlockedMax64(FlatIdx * sizeof(FUInt64ElemGPU), Packed64);
+                }
+                E0 += StepX0;
+                E1 += StepX1;
+                E2 += StepX2;
+            }
+            RowE0 += StepY0;
+            RowE1 += StepY1;
+            RowE2 += StepY2;
+        }
     }
 }
