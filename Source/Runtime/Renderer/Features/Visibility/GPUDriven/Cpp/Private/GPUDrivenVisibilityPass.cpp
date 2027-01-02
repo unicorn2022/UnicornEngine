@@ -737,7 +737,7 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
     {
         CandidateNodeQueueBuffers[i] = RHI.CreateBuffer(
             { static_cast<uint64>(QueueCap) * sizeof(FGPUCandidateNode), sizeof(FGPUCandidateNode),
-              EBufferUsageFlags::StorageBuffer,
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
               FString("GPUDriven_CandidateNodeQueue_") + std::to_string(i) });
         CandidateNodeCountBuffers[i] = RHI.CreateBuffer(
             { 16, 4,
@@ -1159,6 +1159,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.UpdateBuffer(ActiveMVShadowUBuf, &MVShadowU, sizeof(MVShadowU));
             Cmd.FillBuffer(VSMShadowClusterCountBuffer, 0, 4, 0);
         }
+        Cmd.FillBuffer(CandidateNodeQueueBuffers[0], 0, static_cast<uint64>(HierarchyQueueCapacity) * sizeof(FGPUCandidateNode), 0xFFFFFFFFu);
         Cmd.FillBuffer(CandidateNodeCountBuffers[0], 0, 4, 0);
         Cmd.FillBuffer(CandidateClusterCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(DrawCountBuffer, 0, 4, 0);
@@ -1252,7 +1253,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             PersPC.PageFaultCountBufIdx   = GPUScene.HasVirtualClusterPages() ? GPUScene.PageFaultCountBuffer->GetBindlessIndex()     : 0xFFFFFFFFu;
             Cmd.SetComputePipeline(PersistentHierarchyCullPSO);
             Cmd.SetPushConstants(&PersPC, sizeof(PersPC));
-            const uint32 PersistentGroups = std::clamp((SceneInstCount + 15u) / 16u, 4u, 64u);
+            const uint32 PersistentGroups = std::clamp((SceneInstCount + 15u) / 16u, 16u, 32u);
             Cmd.Dispatch(PersistentGroups, 1u, 1u);
             return;
         }
@@ -1690,6 +1691,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                 {
                     auto& Cmd = Ctx.RHICmdList;
                     Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute | ERHIAccess::CopySrc | ERHIAccess::CopyDst, ERHIAccess::CopyDst);
+                    Cmd.FillBuffer(CandidateNodeQueueBuffers[0], 0, static_cast<uint64>(HierarchyQueueCapacity) * sizeof(FGPUCandidateNode), 0xFFFFFFFFu);
                     Cmd.FillBuffer(CandidateNodeCountBuffers[0], 0, 4, 0);
                     Cmd.FillBuffer(CandidateClusterCountBuffer, 0, 4, 0);
                     Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
@@ -1741,7 +1743,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                     PersPC.PageFaultCountBufIdx   = GPUScene.HasVirtualClusterPages() ? GPUScene.PageFaultCountBuffer->GetBindlessIndex()     : 0xFFFFFFFFu;
                     Cmd.SetComputePipeline(PersistentHierarchyCullPSO);
                     Cmd.SetPushConstants(&PersPC, sizeof(PersPC));
-                    Cmd.Dispatch(std::clamp((SceneInstCount + 31u) / 32u, 2u, 32u), 1u, 1u);
+                    Cmd.Dispatch(std::clamp((SceneInstCount + 31u) / 32u, 16u, 32u), 1u, 1u);
                 });
         }
 

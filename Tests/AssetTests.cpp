@@ -586,6 +586,128 @@ int main()
             "[PASS] 多材质 Cluster DAG 防串色回归测试 (%u 种材质均独立保留为根簇，无跨材质合并)", NumMats);
     }
 
+    // 15. Regression test: multi-material hard-edge/UV-seam mesh with interleaved sparse vertex ranges
+    {
+        FStaticMeshRenderData RD;
+        FStaticMeshLOD LOD0;
+        constexpr uint32 GridN = 20u;
+        constexpr uint32 NumMats = 3u;
+        constexpr uint32 FillerVerts = 6000u;
+
+        // Allocate sparse interleaved buffer so each section spans a wide vertex range
+        LOD0.Vertices.reserve(NumMats * GridN * GridN * 4u + FillerVerts * 2u);
+        for (uint32 i = 0; i < FillerVerts; ++i)
+        {
+            FStaticMeshVertex Dummy{};
+            Dummy.Normal[2] = 1.0f;
+            LOD0.Vertices.push_back(Dummy);
+        }
+
+        TArray<TArray<uint32>> SecIndices(NumMats);
+        for (uint32 y = 0; y < GridN; ++y)
+        {
+            for (uint32 x = 0; x < GridN; ++x)
+            {
+                const uint32 Mat = (y * NumMats) / GridN;
+                const float x0 = static_cast<float>(x) * 10.0f;
+                const float y0 = static_cast<float>(y) * 10.0f;
+                const float z0 = std::sin(static_cast<float>(x) * 0.25f) * 2.0f;
+                const float z1 = std::sin(static_cast<float>(x + 1u) * 0.25f) * 2.0f;
+                // Place separate vertices per quad (hard-edge / UV seams) to exercise position-welded edge graph
+                const uint32 BaseV = static_cast<uint32>(LOD0.Vertices.size());
+                auto PushQ = [&](float PX, float PY, float PZ, float U, float V)
+                {
+                    FStaticMeshVertex Vert{};
+                    Vert.Position[0] = PX; Vert.Position[1] = PY; Vert.Position[2] = PZ;
+                    Vert.Normal[0] = 0.0f; Vert.Normal[1] = 0.0f; Vert.Normal[2] = 1.0f;
+                    Vert.UV[0] = U; Vert.UV[1] = V;
+                    LOD0.Vertices.push_back(Vert);
+                };
+                PushQ(x0, y0, z0, 0.0f, 0.0f);
+                PushQ(x0 + 10.0f, y0, z1, 1.0f, 0.0f);
+                PushQ(x0 + 10.0f, y0 + 10.0f, z1, 1.0f, 1.0f);
+                PushQ(x0, y0 + 10.0f, z0, 0.0f, 1.0f);
+
+                SecIndices[Mat].push_back(BaseV + 0u);
+                SecIndices[Mat].push_back(BaseV + 1u);
+                SecIndices[Mat].push_back(BaseV + 2u);
+                SecIndices[Mat].push_back(BaseV + 0u);
+                SecIndices[Mat].push_back(BaseV + 2u);
+                SecIndices[Mat].push_back(BaseV + 3u);
+
+                // Interleave one vertex into the last material range halfway through to force sparse vertex span
+                if (x == 0u && y == 1u && Mat == 0u)
+                {
+                    for (uint32 k = 0; k < FillerVerts; ++k)
+                    {
+                        FStaticMeshVertex Dummy{};
+                        Dummy.Normal[2] = 1.0f;
+                        LOD0.Vertices.push_back(Dummy);
+                    }
+                }
+            }
+        }
+        // Connect first quad of material 0 across the filler gap to guarantee Span > ContigThreshold
+        {
+            const uint32 FarBase = static_cast<uint32>(LOD0.Vertices.size());
+            auto PushFar = [&](float PX, float PY, float PZ, float U, float V)
+            {
+                FStaticMeshVertex Vert{};
+                Vert.Position[0] = PX; Vert.Position[1] = PY; Vert.Position[2] = PZ;
+                Vert.Normal[2] = 1.0f;
+                Vert.UV[0] = U; Vert.UV[1] = V;
+                LOD0.Vertices.push_back(Vert);
+            };
+            PushFar(0.0f, -10.0f, 0.0f, 0.0f, 0.0f);
+            PushFar(10.0f, -10.0f, 0.0f, 1.0f, 0.0f);
+            PushFar(10.0f, 0.0f, 0.0f, 1.0f, 1.0f);
+            SecIndices[0].push_back(FarBase + 0u);
+            SecIndices[0].push_back(FarBase + 1u);
+            SecIndices[0].push_back(FarBase + 2u);
+        }
+
+        for (uint32 m = 0; m < NumMats; ++m)
+        {
+            const uint32 FirstI = static_cast<uint32>(LOD0.Indices.size());
+            LOD0.Indices.insert(LOD0.Indices.end(), SecIndices[m].begin(), SecIndices[m].end());
+            LOD0.Sections.push_back({ m, FirstI, static_cast<uint32>(SecIndices[m].size()) });
+        }
+
+        RD.LODs.push_back(std::move(LOD0));
+        RD.LocalBounds = FMeshProcessor::ComputeBounds(RD.LODs[0]);
+
+        FMeshProcessor::OptimizeLOD(RD.LODs[0]);
+        FMeshProcessor::BuildMeshlets(RD.LODs[0]);
+        FMeshProcessor::BuildClusterDAG(RD);
+
+        check(FMeshProcessor::MaxMeshletVertices == 255u);
+        check(RD.ClusterDAG.IsValid());
+        check(RD.ClusterDAG.ClusterLODInfos.size() == RD.ClusterDAG.Clusters.size());
+
+        const size_t VertCount = RD.LODs[0].Vertices.size();
+        for (const auto& ML : RD.LODs[0].Meshlets)
+        {
+            check(ML.VertexCount <= 255u);
+            check(ML.TriangleCount <= 128u);
+        }
+        for (size_t i = 0; i < RD.ClusterDAG.Clusters.size(); ++i)
+        {
+            const auto& ML = RD.ClusterDAG.Clusters[i];
+            check(ML.VertexCount <= 255u);
+            check(ML.TriangleCount <= 128u);
+            const auto& Info = RD.ClusterDAG.ClusterLODInfos[i];
+            check(std::isfinite(Info.LODError));
+            check(Info.LODError < Info.ParentLODError);
+        }
+        for (uint32 Idx : RD.ClusterDAG.ClusterDrawIndices)
+        {
+            check(Idx < VertCount);
+        }
+        UNICORN_LOG(LogAssetCore, Display,
+            "[PASS] 稀疏顶点区间 + 硬边/UV缝位置焊接 ClusterDAG 回归测试 (MaxVert<=255, Level0=%u -> Total=%zu, MaxLOD=%u)",
+            RD.ClusterDAG.Level0ClusterCount, RD.ClusterDAG.Clusters.size(), RD.ClusterDAG.MaxLODLevel);
+    }
+
     UNICORN_LOG(LogAssetCore, Display, "AssetTests 全部通过！");
     return 0;
 }

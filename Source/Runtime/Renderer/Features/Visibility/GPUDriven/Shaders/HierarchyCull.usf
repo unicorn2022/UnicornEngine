@@ -153,6 +153,15 @@ float ComputeProjectedErrorPx(float3 WorldCenter, float ErrorWorld, in FVisCullC
     return (ErrorWorld / Dist) * ProjScaleY;
 }
 
+float ComputeProjectedErrorPxBound(float3 WorldCenter, float WorldRadius, float ErrorWorld, in FVisCullCameraGPU CamU, float ProjScaleY, bool bUpperBound)
+{
+    float CenterDist = length(WorldCenter - CamU.CameraPos);
+    float Dist = bUpperBound
+        ? max(CenterDist - WorldRadius, CamU.CurrNearZ)
+        : max(CenterDist + WorldRadius, CamU.CurrNearZ);
+    return (ErrorWorld / Dist) * ProjScaleY;
+}
+
 bool ProjectSphereAxis(float u, float z, float r, float projScale, out float outMin, out float outMax)
 {
     float d2 = u * u + z * z;
@@ -419,14 +428,15 @@ void HierarchyCullCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    // Nanite 4-ary BVH subtree LOD-range early pruning
+    // Nanite 4-ary BVH subtree LOD-range early pruning (conservative over LOD bounding sphere)
     if (PC.ProjScaleY > 0.0 && PC.PixelErrorThreshold > 0.0)
     {
         float3 LODWorldC = mul(WorldM, float4(Node.LODBoundsCenter[0], Node.LODBoundsCenter[1], Node.LODBoundsCenter[2], 1.0)).xyz;
-        float MinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY);
+        float LODWorldR = Node.LODBoundsRadius * MaxScale;
+        float MinErrPx = ComputeProjectedErrorPxBound(LODWorldC, LODWorldR, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY, false);
         float MaxParentErrPx = (Node.MaxParentLODError >= 1e20)
             ? 1e30
-            : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY);
+            : ComputeProjectedErrorPxBound(LODWorldC, LODWorldR, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY, true);
         if (MinErrPx > PC.PixelErrorThreshold || MaxParentErrPx <= PC.PixelErrorThreshold)
         {
             return;
@@ -559,34 +569,36 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
     const uint Cap = max(PC.MaxQueueCapacity, 1u);
 
     // Bounded persistent work-stealing loop (drains arbitrary-depth 4-ary DAG in a single dispatch)
+    uint IdleSpins = 0u;
     [loop]
-    for (uint iter = 0u; iter < 96u; ++iter)
+    for (uint iter = 0u; iter < 16384u; ++iter)
     {
         if (GTid.x == 0u)
         {
             gsBatchCount = 0u;
             gsPersistentDone = 0u;
-            DeviceMemoryBarrier();
-            FPersistentHierarchyQueueStateGPU S = StateB.Load<FPersistentHierarchyQueueStateGPU>(0u);
-            if (S.ActiveItems == 0u || S.ActiveItems > 0x7FFFFFFFu)
+            uint ActiveNow = 0u;
+            StateB.InterlockedAdd(8u, 0u, ActiveNow);
+            if (ActiveNow == 0u || ActiveNow > 0x7FFFFFFFu)
             {
                 gsPersistentDone = 1u;
             }
-            else if (S.ReadyTail > S.Head)
+            else
             {
-                uint Avail = min(S.ReadyTail - S.Head, 64u);
-                uint OldHead = 0u;
-                StateB.InterlockedAdd(0u, Avail, OldHead);
-                if (OldHead < S.ReadyTail)
+                uint TailNow = 0u;
+                uint HeadNow = 0u;
+                StateB.InterlockedAdd(4u, 0u, TailNow);
+                StateB.InterlockedAdd(0u, 0u, HeadNow);
+                if (TailNow > HeadNow)
                 {
-                    gsBatchHead  = OldHead;
-                    gsBatchCount = min(Avail, S.ReadyTail - OldHead);
-                }
-                else
-                {
-                    // Refund over-claim if another workgroup raced the tail
-                    uint DummyRefund = 0u;
-                    StateB.InterlockedAdd(0u, uint(-int(Avail)), DummyRefund);
+                    uint Avail = min(TailNow - HeadNow, 64u);
+                    uint PrevHead = 0u;
+                    StateB.InterlockedCompareExchange(0u, HeadNow, HeadNow + Avail, PrevHead);
+                    if (PrevHead == HeadNow)
+                    {
+                        gsBatchHead  = HeadNow;
+                        gsBatchCount = Avail;
+                    }
                 }
             }
         }
@@ -599,8 +611,14 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
         uint PoppedCount = gsBatchCount;
         if (PoppedCount == 0u)
         {
+            ++IdleSpins;
+            if (IdleSpins >= 4096u)
+            {
+                break;
+            }
             continue;
         }
+        IdleSpins = 0u;
 
         bool bHasNode = (GTid.x < PoppedCount);
         uint SpawnInternal   = 0u;
@@ -613,7 +631,33 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
         if (bHasNode)
         {
             uint RingSlot = (gsBatchHead + GTid.x) % Cap;
-            Entry = RingQ.Load<FGPUCandidateNode>(RingSlot * sizeof(FGPUCandidateNode));
+            uint SlotByteOff = RingSlot * sizeof(FGPUCandidateNode);
+            uint ReadInstID = 0xFFFFFFFFu;
+            for (uint Poll = 0u; Poll < 4096u; ++Poll)
+            {
+                RingQ.InterlockedAdd(SlotByteOff + 0u, 0u, ReadInstID);
+                if (ReadInstID != 0xFFFFFFFFu)
+                {
+                    break;
+                }
+            }
+            if (ReadInstID != 0xFFFFFFFFu)
+            {
+                uint ReadNodeIdx = 0u;
+                RingQ.InterlockedAdd(SlotByteOff + 4u, 0u, ReadNodeIdx);
+                uint DummyClr = 0u;
+                RingQ.InterlockedExchange(SlotByteOff + 0u, 0xFFFFFFFFu, DummyClr);
+                Entry.InstanceID = ReadInstID;
+                Entry.NodeIndex  = ReadNodeIdx;
+            }
+            else
+            {
+                bHasNode = false;
+            }
+        }
+
+        if (bHasNode)
+        {
             bool bShadowOnlySubtree = (Entry.NodeIndex & kCandidateNodeShadowOnlyFlag) != 0u;
             uint CleanNodeIdx = Entry.NodeIndex & (~kCandidateNodeShadowOnlyFlag);
 
@@ -627,6 +671,7 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
             float3 WorldC   = mul(WorldM, float4(LocalC, 1.0)).xyz;
             float  WorldR   = Node.BoundsRadius * MaxScale;
             float3 LODWorldC = mul(WorldM, float4(Node.LODBoundsCenter[0], Node.LODBoundsCenter[1], Node.LODBoundsCenter[2], 1.0)).xyz;
+            float  LODWorldR = Node.LODBoundsRadius * MaxScale;
 
             uint ViewMask = 0u;
             if (!bShadowOnlySubtree && TestSphereFrustum(CamU, WorldC, WorldR))
@@ -634,10 +679,10 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
                 bool bMainLODKeep = true;
                 if (PC.ProjScaleY > 0.0 && PC.PixelErrorThreshold > 0.0)
                 {
-                    float MinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY);
+                    float MinErrPx = ComputeProjectedErrorPxBound(LODWorldC, LODWorldR, Node.MinLODError * MaxScale, CamU, PC.ProjScaleY, false);
                     float MaxParentErrPx = (Node.MaxParentLODError >= 1e20)
                         ? 1e30
-                        : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY);
+                        : ComputeProjectedErrorPxBound(LODWorldC, LODWorldR, Node.MaxParentLODError * MaxScale, CamU, PC.ProjScaleY, true);
                     if (MinErrPx > PC.PixelErrorThreshold || MaxParentErrPx <= PC.PixelErrorThreshold)
                     {
                         bMainLODKeep = false;
@@ -657,10 +702,10 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
                     bool bShadowLODKeep = true;
                     if (MVU.ShadowErrorScalePx > 0.0 && MVU.ShadowMaxPixelError > 0.0)
                     {
-                        float ShMinErrPx = ComputeProjectedErrorPx(LODWorldC, Node.MinLODError * MaxScale, CamU, MVU.ShadowErrorScalePx);
+                        float ShMinErrPx = ComputeProjectedErrorPxBound(LODWorldC, LODWorldR, Node.MinLODError * MaxScale, CamU, MVU.ShadowErrorScalePx, false);
                         float ShMaxParentErrPx = (Node.MaxParentLODError >= 1e20)
                             ? 1e30
-                            : ComputeProjectedErrorPx(LODWorldC, Node.MaxParentLODError * MaxScale, CamU, MVU.ShadowErrorScalePx);
+                            : ComputeProjectedErrorPxBound(LODWorldC, LODWorldR, Node.MaxParentLODError * MaxScale, CamU, MVU.ShadowErrorScalePx, true);
                         if (ShMinErrPx > MVU.ShadowMaxPixelError || ShMaxParentErrPx <= MVU.ShadowMaxPixelError)
                         {
                             bShadowLODKeep = false;
@@ -766,18 +811,17 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
         for (uint kc = 0u; kc < SpawnInternal; ++kc)
         {
             uint RingOut = (MyChildBase + kc) % Cap;
-            FGPUCandidateNode Child;
-            Child.InstanceID = Entry.InstanceID;
-            Child.NodeIndex  = ((Node.ChildOffset + kc) & (~kCandidateNodeShadowOnlyFlag)) | ChildNodeFlags;
-            RingQ.Store<FGPUCandidateNode>(RingOut * sizeof(FGPUCandidateNode), Child);
+            uint OutByteOff = RingOut * sizeof(FGPUCandidateNode);
+            uint PackedChildNode = ((Node.ChildOffset + kc) & (~kCandidateNodeShadowOnlyFlag)) | ChildNodeFlags;
+            uint DummyW0 = 0u;
+            uint DummyW1 = 0u;
+            // Write NodeIndex BEFORE releasing InstanceID (!= 0xFFFFFFFFu) so consumers see a complete entry!
+            RingQ.InterlockedExchange(OutByteOff + 4u, PackedChildNode, DummyW0);
+            DeviceMemoryBarrier();
+            RingQ.InterlockedExchange(OutByteOff + 0u, Entry.InstanceID, DummyW1);
         }
 
         DeviceMemoryBarrierWithGroupSync();
-        if (WaveIsFirstLane() && ChildWaveTot > 0u)
-        {
-            uint DummyReady = 0u;
-            StateB.InterlockedAdd(12u, ChildWaveTot, DummyReady);
-        }
         if (GTid.x == 0u)
         {
             uint DummyDec = 0u;

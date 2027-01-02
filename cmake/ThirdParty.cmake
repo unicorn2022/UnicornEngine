@@ -40,7 +40,7 @@ function(unicorn_setup_third_party)
     FetchContent_Declare(
         meshoptimizer
         GIT_REPOSITORY https://github.com/zeux/meshoptimizer.git
-        GIT_TAG        v0.21
+        GIT_TAG        v1.3
         GIT_SHALLOW    TRUE
     )
     set(MESHOPT_BUILD_DEMO OFF CACHE BOOL "" FORCE)

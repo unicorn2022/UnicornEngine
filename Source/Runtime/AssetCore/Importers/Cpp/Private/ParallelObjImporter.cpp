@@ -1467,12 +1467,17 @@ TSharedPtr<UStaticMesh> FParallelObjImporter::ImportStaticMesh(const FString& Fi
     {
         Options.Progress->BeginStage(ESceneImportStage::OptimizingMeshlets, static_cast<uint64>(LOD0.Sections.size()) * 2u, "段", "LOD0 优化与 Meshlet 聚类...");
     }
+    const auto OptStart = std::chrono::steady_clock::now();
     FMeshProcessor::OptimizeLOD(LOD0, Options.Progress);
+    const float OptimizeSec = std::chrono::duration<float>(std::chrono::steady_clock::now() - OptStart).count();
     if (Options.Progress && Options.Progress->IsCancelled()) return nullptr;
 
+    float BuildMeshletsSec = 0.0f;
     if (Options.bBuildMeshlets)
     {
+        const auto MLStart = std::chrono::steady_clock::now();
         FMeshProcessor::BuildMeshlets(LOD0, Options.Progress, ESceneImportStage::OptimizingMeshlets, 0.5f, 0.5f);
+        BuildMeshletsSec = std::chrono::duration<float>(std::chrono::steady_clock::now() - MLStart).count();
         if (Options.Progress && Options.Progress->IsCancelled()) return nullptr;
     }
     if (Options.Progress)
@@ -1486,13 +1491,16 @@ TSharedPtr<UStaticMesh> FParallelObjImporter::ImportStaticMesh(const FString& Fi
     Mesh->RenderData.LODs.push_back(std::move(LOD0));
 
     // Stage: GeneratingLODs (Nanite-style multi-level Cluster DAG down to 1 root cluster)
+    float BuildDAGSec = 0.0f;
     if (Options.bGenerateLODs && Options.bBuildMeshlets && !Mesh->RenderData.LODs[0].Meshlets.empty())
     {
         if (Options.Progress)
         {
             Options.Progress->BeginStage(ESceneImportStage::GeneratingLODs, 12u, "级", "并行简化构建多级 Cluster DAG...");
         }
+        const auto DAGStart = std::chrono::steady_clock::now();
         FMeshProcessor::BuildClusterDAG(Mesh->RenderData, Options.Progress);
+        BuildDAGSec = std::chrono::duration<float>(std::chrono::steady_clock::now() - DAGStart).count();
         if (Options.Progress && Options.Progress->IsCancelled()) return nullptr;
 
         if (Options.Progress)
@@ -1511,9 +1519,12 @@ TSharedPtr<UStaticMesh> FParallelObjImporter::ImportStaticMesh(const FString& Fi
     const float ElapsedSec = std::chrono::duration<float>(std::chrono::steady_clock::now() - TotalStart).count();
     const auto& FinalLOD0 = Mesh->RenderData.LODs[0];
     UNICORN_LOG(LogAssetCore, Display,
-        "并行 OBJ 导入成功 [%s] (耗时 %.2fs, %u 线程): LOD=%zu, 顶点=%zu, 三角形=%zu, 材质=%zu, 合并段=%zu, Meshlets=%zu",
+        "并行 OBJ 导入成功 [%s] (耗时 %.2fs: Optimize=%.2fs, BuildMeshlets=%.2fs, BuildClusterDAG=%.2fs, %u 线程): LOD=%zu, 顶点=%zu, 三角形=%zu, 材质=%zu, 合并段=%zu, Meshlets=%zu",
         Mesh->Name.c_str(),
         ElapsedSec,
+        OptimizeSec,
+        BuildMeshletsSec,
+        BuildDAGSec,
         Workers,
         Mesh->RenderData.LODs.size(),
         FinalLOD0.Vertices.size(),

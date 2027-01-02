@@ -7,7 +7,7 @@
 class FMeshProcessor
 {
 public:
-    static constexpr uint32 MaxMeshletVertices = 256;
+    static constexpr uint32 MaxMeshletVertices = 255; // meshoptimizer hard limit (0xff sentinel)
     static constexpr uint32 MaxMeshletTriangles = 128;
 
     static void OptimizeLOD(FStaticMeshLOD& LOD, FSceneImportProgress* Progress = nullptr);

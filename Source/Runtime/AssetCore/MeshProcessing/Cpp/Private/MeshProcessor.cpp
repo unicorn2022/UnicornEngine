@@ -1,6 +1,236 @@
 #include "MeshProcessor.h"
 #include "HAL/TaskGraph.h"
 #include <meshoptimizer.h>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace
+{
+    struct FLocalSimplifyVertex
+    {
+        float Position[3]{};
+        float Attributes[5]{}; // Normal[3], UV[2] (drops 4x zero-weight Tangent floats)
+    };
+
+    inline size_t NextPow2Size(size_t N)
+    {
+        size_t Cap = 64u;
+        while (Cap < N)
+        {
+            Cap <<= 1u;
+        }
+        return Cap;
+    }
+
+    struct FCompactVertexTable
+    {
+        TArray<uint32> GlobalKeys;
+        TArray<uint32> LocalVals;
+        size_t Mask = 0;
+
+        void Reset(size_t ExpectedIndices)
+        {
+            const size_t Cap = NextPow2Size(ExpectedIndices * 2u);
+            GlobalKeys.assign(Cap, UINT32_MAX);
+            LocalVals.assign(Cap, 0u);
+            Mask = Cap - 1u;
+        }
+
+        static uint32 HashU32(uint32 X)
+        {
+            X ^= X >> 16u;
+            X *= 0x7FEB352Du;
+            X ^= X >> 15u;
+            X *= 0x846CA68Bu;
+            X ^= X >> 16u;
+            return X;
+        }
+
+        uint32 FindOrAdd(uint32 GlobalIdx, uint32 NextLocalId, bool& bInserted)
+        {
+            size_t Slot = static_cast<size_t>(HashU32(GlobalIdx)) & Mask;
+            while (true)
+            {
+                const uint32 Key = GlobalKeys[Slot];
+                if (Key == GlobalIdx)
+                {
+                    bInserted = false;
+                    return LocalVals[Slot];
+                }
+                if (Key == UINT32_MAX)
+                {
+                    GlobalKeys[Slot] = GlobalIdx;
+                    LocalVals[Slot] = NextLocalId;
+                    bInserted = true;
+                    return NextLocalId;
+                }
+                Slot = (Slot + 1u) & Mask;
+            }
+        }
+    };
+
+    inline uint64 SplitMix64(uint64 X)
+    {
+        X += 0x9E3779B97F4A7C15ull;
+        X = (X ^ (X >> 30u)) * 0xBF58476D1CE4E5B9ull;
+        X = (X ^ (X >> 27u)) * 0x94D049BB133111EBull;
+        return X ^ (X >> 31u);
+    }
+
+    inline uint32 CanonicalFloatBits(float V)
+    {
+        if (V == 0.0f) return 0u; // Canonicalize -0.0f to +0.0f
+        uint32 Bits = 0u;
+        std::memcpy(&Bits, &V, sizeof(Bits));
+        return Bits;
+    }
+
+    struct FPositionWeldTable
+    {
+        struct FEntry
+        {
+            uint32 Px = 0u;
+            uint32 Py = 0u;
+            uint32 Pz = 0u;
+            uint32 WeldedID = UINT32_MAX;
+        };
+
+        TArray<FEntry> Entries;
+        size_t Mask = 0;
+        size_t Count = 0;
+
+        void Reset(size_t ExpectedUniquePositions)
+        {
+            const size_t Cap = NextPow2Size(std::max<size_t>(64u, ExpectedUniquePositions * 2u));
+            Entries.assign(Cap, FEntry{});
+            Mask = Cap - 1u;
+            Count = 0u;
+        }
+
+        void Grow()
+        {
+            TArray<FEntry> OldEntries = std::move(Entries);
+            const size_t NewCap = OldEntries.size() * 2u;
+            Entries.assign(NewCap, FEntry{});
+            Mask = NewCap - 1u;
+            for (const FEntry& E : OldEntries)
+            {
+                if (E.WeldedID == UINT32_MAX) continue;
+                const uint64 H = SplitMix64(
+                    static_cast<uint64>(E.Px) ^
+                    SplitMix64(static_cast<uint64>(E.Py) ^ SplitMix64(static_cast<uint64>(E.Pz))));
+                size_t Slot = static_cast<size_t>(H) & Mask;
+                while (Entries[Slot].WeldedID != UINT32_MAX)
+                {
+                    Slot = (Slot + 1u) & Mask;
+                }
+                Entries[Slot] = E;
+            }
+        }
+
+        uint32 FindOrAdd(const float P[3], uint32 NextWeldedId, bool& bInserted)
+        {
+            if ((Count + 1u) * 2u >= Entries.size())
+            {
+                Grow();
+            }
+            const uint32 Bx = CanonicalFloatBits(P[0]);
+            const uint32 By = CanonicalFloatBits(P[1]);
+            const uint32 Bz = CanonicalFloatBits(P[2]);
+            const uint64 H = SplitMix64(
+                static_cast<uint64>(Bx) ^
+                SplitMix64(static_cast<uint64>(By) ^ SplitMix64(static_cast<uint64>(Bz))));
+            size_t Slot = static_cast<size_t>(H) & Mask;
+            while (true)
+            {
+                FEntry& E = Entries[Slot];
+                if (E.WeldedID == UINT32_MAX)
+                {
+                    E.Px = Bx;
+                    E.Py = By;
+                    E.Pz = Bz;
+                    E.WeldedID = NextWeldedId;
+                    ++Count;
+                    bInserted = true;
+                    return NextWeldedId;
+                }
+                if (E.Px == Bx && E.Py == By && E.Pz == Bz)
+                {
+                    bInserted = false;
+                    return E.WeldedID;
+                }
+                Slot = (Slot + 1u) & Mask;
+            }
+        }
+    };
+
+    inline bool ComputeSectionVertexSpan(
+        const uint32* Indices,
+        size_t IndexCount,
+        size_t TotalVerts,
+        uint32& OutMinVert,
+        uint32& OutMaxVert)
+    {
+        if (IndexCount == 0 || TotalVerts == 0)
+        {
+            OutMinVert = 0u;
+            OutMaxVert = 0u;
+            return false;
+        }
+        uint32 MinV = UINT32_MAX;
+        uint32 MaxV = 0u;
+        for (size_t i = 0; i < IndexCount; ++i)
+        {
+            const uint32 V = Indices[i];
+            if (V >= TotalVerts)
+            {
+                return false;
+            }
+            MinV = std::min(MinV, V);
+            MaxV = std::max(MaxV, V);
+        }
+        OutMinVert = MinV;
+        OutMaxVert = MaxV;
+        return MaxV >= MinV;
+    }
+
+    inline void BuildCompactPositions(
+        const uint32* SrcIndices,
+        size_t IndexCount,
+        const FStaticMeshVertex* Vertices,
+        TArray<uint32>& OutLocalIndices,
+        TArray<uint32>& OutLocalToGlobal,
+        TArray<float>& OutLocalPositions)
+    {
+        FCompactVertexTable Table;
+        Table.Reset(IndexCount);
+        OutLocalIndices.resize(IndexCount);
+        OutLocalToGlobal.clear();
+        OutLocalPositions.clear();
+        OutLocalToGlobal.reserve(std::min<size_t>(IndexCount, 4096u));
+        OutLocalPositions.reserve(std::min<size_t>(IndexCount, 4096u) * 3u);
+
+        for (size_t i = 0; i < IndexCount; ++i)
+        {
+            const uint32 GlobalIdx = SrcIndices[i];
+            bool bInserted = false;
+            const uint32 LocalIdx = Table.FindOrAdd(GlobalIdx, static_cast<uint32>(OutLocalToGlobal.size()), bInserted);
+            if (bInserted)
+            {
+                OutLocalToGlobal.push_back(GlobalIdx);
+                const float* P = Vertices[GlobalIdx].Position;
+                OutLocalPositions.push_back(P[0]);
+                OutLocalPositions.push_back(P[1]);
+                OutLocalPositions.push_back(P[2]);
+            }
+            OutLocalIndices[i] = LocalIdx;
+        }
+    }
+}
 
 void FMeshProcessor::OptimizeLOD(FStaticMeshLOD& LOD, FSceneImportProgress* Progress)
 {
@@ -10,9 +240,10 @@ void FMeshProcessor::OptimizeLOD(FStaticMeshLOD& LOD, FSceneImportProgress* Prog
     }
 
     const uint32 SectionCount = static_cast<uint32>(LOD.Sections.size());
+    const size_t TotalVerts = LOD.Vertices.size();
     std::atomic<uint32> CompletedSections{ 0 };
 
-    // Optimize vertex cache & overdraw per section in parallel (each section owns a disjoint index slice)
+    // Optimize vertex cache & overdraw per section in parallel using local vertex slice or compact remap
     FTaskGraph::Get().ParallelFor(SectionCount, [&](uint32 SecIdx)
     {
         if (Progress && Progress->IsCancelled())
@@ -23,9 +254,40 @@ void FMeshProcessor::OptimizeLOD(FStaticMeshLOD& LOD, FSceneImportProgress* Prog
         if (Sec.IndexCount >= 3 && Sec.FirstIndex + Sec.IndexCount <= LOD.Indices.size())
         {
             uint32* SecIndices = LOD.Indices.data() + Sec.FirstIndex;
-            meshopt_optimizeVertexCache(SecIndices, SecIndices, Sec.IndexCount, LOD.Vertices.size());
-            meshopt_optimizeOverdraw(SecIndices, SecIndices, Sec.IndexCount,
-                &LOD.Vertices[0].Position[0], LOD.Vertices.size(), sizeof(FStaticMeshVertex), 1.05f);
+            uint32 MinVert = 0u, MaxVert = 0u;
+            const bool bHasSpan = ComputeSectionVertexSpan(SecIndices, Sec.IndexCount, TotalVerts, MinVert, MaxVert);
+            const size_t Span = bHasSpan ? (static_cast<size_t>(MaxVert) - static_cast<size_t>(MinVert) + 1u) : TotalVerts;
+            const size_t ContigThreshold = std::max<size_t>(4096u, static_cast<size_t>(Sec.IndexCount) * 2u);
+
+            if (bHasSpan && Span < TotalVerts && Span <= ContigThreshold)
+            {
+                // Fast zero-copy offset path for contiguous per-material vertex slices
+                for (uint32 i = 0; i < Sec.IndexCount; ++i) SecIndices[i] -= MinVert;
+                meshopt_optimizeVertexCache(SecIndices, SecIndices, Sec.IndexCount, Span);
+                meshopt_optimizeOverdraw(SecIndices, SecIndices, Sec.IndexCount,
+                    &LOD.Vertices[MinVert].Position[0], Span, sizeof(FStaticMeshVertex), 1.05f);
+                for (uint32 i = 0; i < Sec.IndexCount; ++i) SecIndices[i] += MinVert;
+            }
+            else if (bHasSpan && Span < TotalVerts)
+            {
+                // Compact sparse fallback for interleaved vertex ranges
+                TArray<uint32> LocalIndices;
+                TArray<uint32> LocalToGlobal;
+                TArray<float> LocalPositions;
+                BuildCompactPositions(SecIndices, Sec.IndexCount, LOD.Vertices.data(),
+                    LocalIndices, LocalToGlobal, LocalPositions);
+                const size_t LocalVertCount = LocalToGlobal.size();
+                meshopt_optimizeVertexCache(LocalIndices.data(), LocalIndices.data(), Sec.IndexCount, LocalVertCount);
+                meshopt_optimizeOverdraw(LocalIndices.data(), LocalIndices.data(), Sec.IndexCount,
+                    LocalPositions.data(), LocalVertCount, sizeof(float) * 3u, 1.05f);
+                for (uint32 i = 0; i < Sec.IndexCount; ++i) SecIndices[i] = LocalToGlobal[LocalIndices[i]];
+            }
+            else if (bHasSpan)
+            {
+                meshopt_optimizeVertexCache(SecIndices, SecIndices, Sec.IndexCount, TotalVerts);
+                meshopt_optimizeOverdraw(SecIndices, SecIndices, Sec.IndexCount,
+                    &LOD.Vertices[0].Position[0], TotalVerts, sizeof(FStaticMeshVertex), 1.05f);
+            }
         }
 
         const uint32 Done = CompletedSections.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -49,6 +311,8 @@ void FMeshProcessor::BuildMeshlets(
     float ProgressBase,
     float ProgressSpan)
 {
+    const auto BuildStart = std::chrono::steady_clock::now();
+
     LOD.Meshlets.clear();
     LOD.MeshletVertices.clear();
     LOD.MeshletTriangles.clear();
@@ -69,6 +333,7 @@ void FMeshProcessor::BuildMeshlets(
     }
 
     const uint32 SectionCount = static_cast<uint32>(SectionsToProcess->size());
+    const size_t TotalVerts = LOD.Vertices.size();
 
     struct FSectionMeshletResult
     {
@@ -101,6 +366,43 @@ void FMeshProcessor::BuildMeshlets(
             return;
         }
 
+        const uint32* SecIndices = LOD.Indices.data() + Sec.FirstIndex;
+        uint32 MinVert = 0u, MaxVert = 0u;
+        const bool bHasSpan = ComputeSectionVertexSpan(SecIndices, Sec.IndexCount, TotalVerts, MinVert, MaxVert);
+        const size_t Span = bHasSpan ? (static_cast<size_t>(MaxVert) - static_cast<size_t>(MinVert) + 1u) : TotalVerts;
+        const size_t ContigThreshold = std::max<size_t>(4096u, static_cast<size_t>(Sec.IndexCount) * 2u);
+
+        const uint32* MeshletInputIndices = SecIndices;
+        const float* PosPtr = &LOD.Vertices[0].Position[0];
+        size_t PosVertCount = TotalVerts;
+        size_t PosStride = sizeof(FStaticMeshVertex);
+        uint32 VertexOffsetBase = 0u;
+        bool bUseSparseMap = false;
+        TArray<uint32> LocalIndices;
+        TArray<uint32> LocalToGlobal;
+        TArray<float> LocalPositions;
+
+        if (bHasSpan && Span < TotalVerts && Span <= ContigThreshold)
+        {
+            LocalIndices.resize(Sec.IndexCount);
+            for (uint32 i = 0; i < Sec.IndexCount; ++i) LocalIndices[i] = SecIndices[i] - MinVert;
+            MeshletInputIndices = LocalIndices.data();
+            PosPtr = &LOD.Vertices[MinVert].Position[0];
+            PosVertCount = Span;
+            PosStride = sizeof(FStaticMeshVertex);
+            VertexOffsetBase = MinVert;
+        }
+        else if (bHasSpan && Span < TotalVerts)
+        {
+            BuildCompactPositions(SecIndices, Sec.IndexCount, LOD.Vertices.data(),
+                LocalIndices, LocalToGlobal, LocalPositions);
+            MeshletInputIndices = LocalIndices.data();
+            PosPtr = LocalPositions.data();
+            PosVertCount = LocalToGlobal.size();
+            PosStride = sizeof(float) * 3u;
+            bUseSparseMap = true;
+        }
+
         const size_t MaxMeshlets = meshopt_buildMeshletsBound(Sec.IndexCount, MaxMeshletVertices, MaxMeshletTriangles);
         TArray<meshopt_Meshlet> RawMeshlets(MaxMeshlets);
         TArray<uint32> SecMeshletVertices(MaxMeshlets * MaxMeshletVertices);
@@ -110,11 +412,11 @@ void FMeshProcessor::BuildMeshlets(
             RawMeshlets.data(),
             SecMeshletVertices.data(),
             SecMeshletTriangles.data(),
-            LOD.Indices.data() + Sec.FirstIndex,
+            MeshletInputIndices,
             Sec.IndexCount,
-            &LOD.Vertices[0].Position[0],
-            LOD.Vertices.size(),
-            sizeof(FStaticMeshVertex),
+            PosPtr,
+            PosVertCount,
+            PosStride,
             MaxMeshletVertices,
             MaxMeshletTriangles,
             0.5f);
@@ -144,15 +446,25 @@ void FMeshProcessor::BuildMeshlets(
                     MLVerts,
                     MLTris,
                     RM.triangle_count,
-                    &LOD.Vertices[0].Position[0],
-                    LOD.Vertices.size(),
-                    sizeof(FStaticMeshVertex));
+                    PosPtr,
+                    PosVertCount,
+                    PosStride);
 
                 const uint32 LocalDrawIdx = static_cast<uint32>(Dst.MeshletDrawIndices.size());
                 Dst.MeshletDrawIndices.reserve(LocalDrawIdx + RM.triangle_count * 3);
-                for (uint32 T = 0; T < RM.triangle_count * 3; ++T)
+                if (bUseSparseMap)
                 {
-                    Dst.MeshletDrawIndices.push_back(MLVerts[MLTris[T]]);
+                    for (uint32 T = 0; T < RM.triangle_count * 3; ++T)
+                    {
+                        Dst.MeshletDrawIndices.push_back(LocalToGlobal[MLVerts[MLTris[T]]]);
+                    }
+                }
+                else
+                {
+                    for (uint32 T = 0; T < RM.triangle_count * 3; ++T)
+                    {
+                        Dst.MeshletDrawIndices.push_back(MLVerts[MLTris[T]] + VertexOffsetBase);
+                    }
                 }
 
                 FMeshlet Out;
@@ -168,6 +480,16 @@ void FMeshProcessor::BuildMeshlets(
                 Out.MaterialIndex = Sec.MaterialIndex;
                 Out.Pad = 0;
                 Dst.Meshlets.push_back(Out);
+            }
+
+            // Remap MeshletVertices back to global LOD.Vertices index space after computing bounds
+            if (bUseSparseMap)
+            {
+                for (uint32& V : Dst.MeshletVertices) V = LocalToGlobal[V];
+            }
+            else if (VertexOffsetBase != 0u)
+            {
+                for (uint32& V : Dst.MeshletVertices) V += VertexOffsetBase;
             }
 
             TotalMeshletsBuilt.fetch_add(static_cast<uint64>(MeshletCount), std::memory_order_relaxed);
@@ -220,6 +542,13 @@ void FMeshProcessor::BuildMeshlets(
             M.FirstDrawIndex += DrawBase;
             LOD.Meshlets.push_back(M);
         }
+    }
+
+    if (LOD.Meshlets.size() >= 1000u)
+    {
+        const double ElapsedMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - BuildStart).count();
+        UNICORN_LOG(LogAssetCore, Display, "BuildMeshlets 完成 (%.2f ms): %zu 簇, %u 材质段",
+            ElapsedMs, LOD.Meshlets.size(), SectionCount);
     }
 }
 
@@ -355,6 +684,10 @@ namespace
 
 void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneImportProgress* Progress)
 {
+    const auto TotalStart = std::chrono::steady_clock::now();
+    double PartitionMsAcc = 0.0;
+    double SimplifyMsAcc = 0.0;
+
     FClusterDAGData& DAG = RenderData.ClusterDAG;
     DAG = FClusterDAGData{};
 
@@ -368,6 +701,8 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
     if (LOD0.Meshlets.empty()) return;
 
     const FBox MeshBounds = RenderData.LocalBounds.bIsValid ? RenderData.LocalBounds : ComputeBounds(LOD0);
+    (void)MeshBounds;
+    const size_t TotalLOD0Verts = LOD0.Vertices.size();
 
     // 1. Seed Level 0 from LOD0 Meshlets
     DAG.Level0ClusterCount = static_cast<uint32>(LOD0.Meshlets.size());
@@ -397,6 +732,8 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
     {
         if (Progress && Progress->IsCancelled()) return;
 
+        const auto PartStart = std::chrono::steady_clock::now();
+
         // Partition strictly per MaterialIndex so clusters of different materials are NEVER merged.
         // Materials with only 1 cluster left stay as per-material DAG roots (ParentLODError = 1e30f).
         TMap<uint32, TArray<uint32>> ClustersByMaterial;
@@ -405,250 +742,231 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
             ClustersByMaterial[DAG.Clusters[CIdx].MaterialIndex].push_back(CIdx);
         }
 
-        TArray<TArray<uint32>> Groups;
+        // Flatten into a deterministic material-index-sorted list for parallel partitioning
+        TArray<std::pair<uint32, TArray<uint32>>> MatBuckets;
+        MatBuckets.reserve(ClustersByMaterial.size());
         for (auto& MatPair : ClustersByMaterial)
         {
-            TArray<uint32>& MatClusters = MatPair.second;
-            const uint32 NumCur = static_cast<uint32>(MatClusters.size());
-            if (NumCur <= 1u)
+            if (MatPair.second.size() > 1u)
             {
-                continue;
-            }
-            if (NumCur <= 8u)
-            {
-                Groups.push_back(MatClusters);
-                continue;
-            }
-
-            // Pre-sort by 3D Morton code so window-based seed & fallback selection run in O(1) amortized
-            auto ExpandBits10 = [](uint32 v) -> uint32
-            {
-                v = (v * 0x00010001u) & 0xFF0000FFu;
-                v = (v * 0x00000101u) & 0x0F00F00Fu;
-                v = (v * 0x00000011u) & 0xC30C30C3u;
-                v = (v * 0x00000005u) & 0x49249249u;
-                return v;
-            };
-            auto Morton3D = [&](const float C[3]) -> uint32
-            {
-                const float dx = std::max(1e-4f, MeshBounds.Max.X - MeshBounds.Min.X);
-                const float dy = std::max(1e-4f, MeshBounds.Max.Y - MeshBounds.Min.Y);
-                const float dz = std::max(1e-4f, MeshBounds.Max.Z - MeshBounds.Min.Z);
-                const float nx = std::clamp((C[0] - MeshBounds.Min.X) / dx, 0.0f, 1.0f);
-                const float ny = std::clamp((C[1] - MeshBounds.Min.Y) / dy, 0.0f, 1.0f);
-                const float nz = std::clamp((C[2] - MeshBounds.Min.Z) / dz, 0.0f, 1.0f);
-                const uint32 xx = ExpandBits10(static_cast<uint32>(nx * 1023.0f));
-                const uint32 yy = ExpandBits10(static_cast<uint32>(ny * 1023.0f));
-                const uint32 zz = ExpandBits10(static_cast<uint32>(nz * 1023.0f));
-                return (xx << 2u) | (yy << 1u) | zz;
-            };
-            std::sort(MatClusters.begin(), MatClusters.end(),
-                [&](uint32 A, uint32 B)
-                {
-                    return Morton3D(DAG.Clusters[A].BoundsCenter) <
-                           Morton3D(DAG.Clusters[B].BoundsCenter);
-                });
-
-            // UE5 Nanite-style shared-edge graph partitioning (8..16 clusters/group minimizing external boundary perimeter)
-            struct FClusterEdgeEntry
-            {
-                uint64 EdgeKey;
-                uint32 LocalCluster;
-            };
-            TArray<FClusterEdgeEntry> EdgeEntries;
-            EdgeEntries.reserve(static_cast<size_t>(NumCur) * MaxMeshletTriangles * 3u);
-            for (uint32 lc = 0; lc < NumCur; ++lc)
-            {
-                const FMeshlet& ML = DAG.Clusters[MatClusters[lc]];
-                const size_t Start = ML.FirstDrawIndex;
-                const size_t End = std::min(Start + static_cast<size_t>(ML.TriangleCount) * 3u, DAG.ClusterDrawIndices.size());
-                for (size_t i = Start; i + 2 < End; i += 3)
-                {
-                    const uint32 v0 = DAG.ClusterDrawIndices[i + 0];
-                    const uint32 v1 = DAG.ClusterDrawIndices[i + 1];
-                    const uint32 v2 = DAG.ClusterDrawIndices[i + 2];
-                    auto PushEdge = [&](uint32 A, uint32 B)
-                    {
-                        const uint32 Lo = std::min(A, B);
-                        const uint32 Hi = std::max(A, B);
-                        EdgeEntries.push_back({ (static_cast<uint64>(Lo) << 32u) | static_cast<uint64>(Hi), lc });
-                    };
-                    PushEdge(v0, v1);
-                    PushEdge(v1, v2);
-                    PushEdge(v2, v0);
-                }
-            }
-            std::sort(EdgeEntries.begin(), EdgeEntries.end(),
-                [](const FClusterEdgeEntry& A, const FClusterEdgeEntry& B)
-                {
-                    return (A.EdgeKey != B.EdgeKey) ? (A.EdgeKey < B.EdgeKey) : (A.LocalCluster < B.LocalCluster);
-                });
-
-            // Build symmetric shared-edge adjacency (within the same material)
-            TArray<TArray<std::pair<uint32, uint32>>> Adj(NumCur);
-            TArray<uint32> TotalDegree(NumCur, 0u);
-            auto AddEdgeWeight = [&](uint32 A, uint32 B)
-            {
-                if (A == B) return;
-                for (auto& P : Adj[A])
-                {
-                    if (P.first == B) { ++P.second; ++TotalDegree[A]; return; }
-                }
-                Adj[A].emplace_back(B, 1u);
-                ++TotalDegree[A];
-            };
-            for (size_t i = 0; i < EdgeEntries.size();)
-            {
-                size_t j = i + 1;
-                while (j < EdgeEntries.size() && EdgeEntries[j].EdgeKey == EdgeEntries[i].EdgeKey) ++j;
-                if (j - i >= 2 && j - i <= 8)
-                {
-                    for (size_t a = i; a < j; ++a)
-                    {
-                        for (size_t b = a + 1; b < j; ++b)
-                        {
-                            AddEdgeWeight(EdgeEntries[a].LocalCluster, EdgeEntries[b].LocalCluster);
-                            AddEdgeWeight(EdgeEntries[b].LocalCluster, EdgeEntries[a].LocalCluster);
-                        }
-                    }
-                }
-                i = j;
-            }
-
-            // Greedy region-growing with O(1) amortized cursor/window + stamp lookup
-            TArray<uint8> Assigned(NumCur, 0u);
-            TArray<uint32> InGroupStamp(NumCur, 0u);
-            uint32 CurStamp = 0u;
-            uint32 AssignedCount = 0u;
-            uint32 SeedCursor = 0u;
-            constexpr uint32 TargetGroupSize = 8u;
-            constexpr uint32 MaxGroupSize = 16u;
-
-            while (AssignedCount < NumCur)
-            {
-                while (SeedCursor < NumCur && Assigned[SeedCursor]) ++SeedCursor;
-                if (SeedCursor >= NumCur) break;
-
-                uint32 Seed = SeedCursor;
-                uint32 BestDeg = UINT32_MAX;
-                uint32 Checked = 0u;
-                for (uint32 lc = SeedCursor; lc < NumCur && Checked < 16u; ++lc)
-                {
-                    if (Assigned[lc]) continue;
-                    ++Checked;
-                    uint32 UnassignedDeg = 0u;
-                    for (const auto& P : Adj[lc])
-                    {
-                        if (!Assigned[P.first]) UnassignedDeg += P.second;
-                    }
-                    if (UnassignedDeg < BestDeg)
-                    {
-                        BestDeg = UnassignedDeg;
-                        Seed = lc;
-                    }
-                }
-
-                ++CurStamp;
-                TArray<uint32> LocalGroup;
-                LocalGroup.push_back(Seed);
-                Assigned[Seed] = 1u;
-                InGroupStamp[Seed] = CurStamp;
-                ++AssignedCount;
-
-                FVector Centroid(
-                    DAG.Clusters[MatClusters[Seed]].BoundsCenter[0],
-                    DAG.Clusters[MatClusters[Seed]].BoundsCenter[1],
-                    DAG.Clusters[MatClusters[Seed]].BoundsCenter[2]);
-
-                uint32 Limit = TargetGroupSize;
-                const uint32 SameMatRemain = NumCur - AssignedCount;
-                if (SameMatRemain + 1u <= MaxGroupSize && SameMatRemain + 1u >= TargetGroupSize &&
-                    SameMatRemain + 1u - TargetGroupSize < 4u)
-                {
-                    Limit = SameMatRemain + 1u;
-                }
-
-                while (LocalGroup.size() < Limit)
-                {
-                    uint32 BestCand = UINT32_MAX;
-                    int32 BestGain = INT32_MIN;
-                    float BestDistSq = 1e30f;
-
-                    for (uint32 Member : LocalGroup)
-                    {
-                        for (const auto& P : Adj[Member])
-                        {
-                            const uint32 Cand = P.first;
-                            if (Assigned[Cand]) continue;
-                            uint32 SharedWithGroup = 0u;
-                            for (const auto& CP : Adj[Cand])
-                            {
-                                if (InGroupStamp[CP.first] == CurStamp)
-                                {
-                                    SharedWithGroup += CP.second;
-                                }
-                            }
-                            const int32 Gain = static_cast<int32>(2u * SharedWithGroup) - static_cast<int32>(TotalDegree[Cand]);
-                            const FMeshlet& CML = DAG.Clusters[MatClusters[Cand]];
-                            const FVector CPos(CML.BoundsCenter[0], CML.BoundsCenter[1], CML.BoundsCenter[2]);
-                            const float DistSq = (CPos - Centroid).SizeSquared();
-                            if (Gain > BestGain || (Gain == BestGain && DistSq < BestDistSq))
-                            {
-                                BestGain = Gain;
-                                BestDistSq = DistSq;
-                                BestCand = Cand;
-                            }
-                        }
-                    }
-
-                    // Fallback: nearest unassigned cluster within a 32-cluster Morton window
-                    if (BestCand == UINT32_MAX)
-                    {
-                        uint32 FBChecked = 0u;
-                        for (uint32 lc = SeedCursor; lc < NumCur && FBChecked < 32u; ++lc)
-                        {
-                            if (Assigned[lc]) continue;
-                            ++FBChecked;
-                            const FMeshlet& CML = DAG.Clusters[MatClusters[lc]];
-                            const FVector CPos(CML.BoundsCenter[0], CML.BoundsCenter[1], CML.BoundsCenter[2]);
-                            const float DistSq = (CPos - Centroid).SizeSquared();
-                            if (DistSq < BestDistSq)
-                            {
-                                BestDistSq = DistSq;
-                                BestCand = lc;
-                            }
-                        }
-                    }
-                    if (BestCand == UINT32_MAX) break;
-
-                    const FMeshlet& Chosen = DAG.Clusters[MatClusters[BestCand]];
-                    const float N = static_cast<float>(LocalGroup.size());
-                    const float InvN = 1.0f / (N + 1.0f);
-                    Centroid = (Centroid * N + FVector(Chosen.BoundsCenter[0], Chosen.BoundsCenter[1], Chosen.BoundsCenter[2])) * InvN;
-                    LocalGroup.push_back(BestCand);
-                    Assigned[BestCand] = 1u;
-                    InGroupStamp[BestCand] = CurStamp;
-                    ++AssignedCount;
-                }
-
-                TArray<uint32> GlobalGroup;
-                GlobalGroup.reserve(LocalGroup.size());
-                for (uint32 lc : LocalGroup) GlobalGroup.push_back(MatClusters[lc]);
-                Groups.push_back(std::move(GlobalGroup));
+                MatBuckets.emplace_back(MatPair.first, std::move(MatPair.second));
             }
         }
+        std::sort(MatBuckets.begin(), MatBuckets.end(),
+            [](const auto& A, const auto& B) { return A.first < B.first; });
+
+        const uint32 MatBucketCount = static_cast<uint32>(MatBuckets.size());
+        TArray<TArray<TArray<uint32>>> PerMatGroups(MatBucketCount);
+
+        FTaskGraph::Get().ParallelFor(MatBucketCount, [&](uint32 MIdx)
+        {
+            if (Progress && Progress->IsCancelled()) return;
+
+            TArray<uint32>& MatClusters = MatBuckets[MIdx].second;
+            const uint32 NumCur = static_cast<uint32>(MatClusters.size());
+            if (NumCur <= 1u) return;
+
+            auto& OutMatGroups = PerMatGroups[MIdx];
+            if (NumCur <= 8u)
+            {
+                OutMatGroups.push_back(std::move(MatClusters));
+                return;
+            }
+
+            // Build per-material compact position-welded vertex table & unique index lists for meshopt_partitionClusters
+            // (avoids passing full-scene vertex_count and welds across UV/normal seams for better connectivity)
+            size_t TotalMatIndices = 0u;
+            TArray<uint32> ValidMatClusters;
+            ValidMatClusters.reserve(NumCur);
+            for (uint32 CIdx : MatClusters)
+            {
+                const FMeshlet& ML = DAG.Clusters[CIdx];
+                const size_t Start = ML.FirstDrawIndex;
+                const size_t Count = static_cast<size_t>(ML.TriangleCount) * 3u;
+                if (Count > 0u && Start + Count <= DAG.ClusterDrawIndices.size())
+                {
+                    ValidMatClusters.push_back(CIdx);
+                    TotalMatIndices += Count;
+                }
+            }
+            const uint32 ValidCount = static_cast<uint32>(ValidMatClusters.size());
+            if (ValidCount <= 1u) return;
+            if (ValidCount <= 8u)
+            {
+                OutMatGroups.push_back(std::move(ValidMatClusters));
+                return;
+            }
+
+            FPositionWeldTable WeldTable;
+            WeldTable.Reset(std::max<size_t>(64u, TotalMatIndices / 4u));
+            TArray<float> MatPositions;
+            MatPositions.reserve(std::max<size_t>(64u, TotalMatIndices / 4u) * 3u);
+            TArray<uint32> VisitStamp;
+            VisitStamp.reserve(std::max<size_t>(64u, TotalMatIndices / 4u));
+
+            TArray<unsigned int> ClusterIndices;
+            ClusterIndices.reserve(std::max<size_t>(64u, TotalMatIndices / 2u));
+            TArray<unsigned int> ClusterIndexCounts;
+            ClusterIndexCounts.reserve(ValidCount);
+            TArray<uint32> NonEmptyClusters;
+            NonEmptyClusters.reserve(ValidCount);
+
+            uint32 MatPosCount = 0u;
+            for (uint32 lc = 0; lc < ValidCount; ++lc)
+            {
+                const uint32 CIdx = ValidMatClusters[lc];
+                const FMeshlet& ML = DAG.Clusters[CIdx];
+                const size_t Start = ML.FirstDrawIndex;
+                const size_t End = std::min(Start + static_cast<size_t>(ML.TriangleCount) * 3u, DAG.ClusterDrawIndices.size());
+                const uint32 Stamp = lc + 1u;
+                unsigned int UniqueInCluster = 0u;
+
+                for (size_t i = Start; i < End; ++i)
+                {
+                    const uint32 GlobalIdx = DAG.ClusterDrawIndices[i];
+                    if (GlobalIdx >= TotalLOD0Verts) continue;
+                    const float* P = LOD0.Vertices[GlobalIdx].Position;
+                    bool bInserted = false;
+                    const uint32 WeldedID = WeldTable.FindOrAdd(P, MatPosCount, bInserted);
+                    if (bInserted)
+                    {
+                        ++MatPosCount;
+                        MatPositions.push_back(P[0]);
+                        MatPositions.push_back(P[1]);
+                        MatPositions.push_back(P[2]);
+                        VisitStamp.push_back(0u);
+                    }
+                    if (VisitStamp[WeldedID] != Stamp)
+                    {
+                        VisitStamp[WeldedID] = Stamp;
+                        ClusterIndices.push_back(WeldedID);
+                        ++UniqueInCluster;
+                    }
+                }
+                if (UniqueInCluster > 0u)
+                {
+                    NonEmptyClusters.push_back(CIdx);
+                    ClusterIndexCounts.push_back(UniqueInCluster);
+                }
+            }
+
+            const uint32 PartInputCount = static_cast<uint32>(NonEmptyClusters.size());
+            if (PartInputCount <= 1u) return;
+            if (PartInputCount <= 8u)
+            {
+                OutMatGroups.push_back(std::move(NonEmptyClusters));
+                return;
+            }
+
+            TArray<unsigned int> Partitions(PartInputCount, 0u);
+            constexpr size_t TargetPartitionSize = 8u;
+            const size_t PartitionCount = meshopt_partitionClusters(
+                Partitions.data(),
+                ClusterIndices.data(),
+                ClusterIndices.size(),
+                ClusterIndexCounts.data(),
+                PartInputCount,
+                MatPositions.data(),
+                MatPosCount,
+                sizeof(float) * 3u,
+                TargetPartitionSize);
+
+            TArray<TArray<uint32>> PartGroups(PartitionCount);
+            for (uint32 lc = 0; lc < PartInputCount; ++lc)
+            {
+                const uint32 PID = Partitions[lc];
+                if (PID < PartitionCount)
+                {
+                    PartGroups[PID].push_back(NonEmptyClusters[lc]);
+                }
+            }
+
+            // Merge any singleton partition into the nearest non-empty partition (preferring size < 16)
+            // so no lone cluster is stranded while siblings exist within the same material.
+            size_t NonEmptyPartCount = 0u;
+            for (const auto& PG : PartGroups)
+            {
+                if (!PG.empty()) ++NonEmptyPartCount;
+            }
+            if (NonEmptyPartCount > 1u)
+            {
+                for (size_t p = 0; p < PartitionCount; ++p)
+                {
+                    if (PartGroups[p].size() != 1u) continue;
+                    const uint32 LoneCIdx = PartGroups[p][0];
+                    const float* LP = DAG.Clusters[LoneCIdx].BoundsCenter;
+                    const FVector LonePos(LP[0], LP[1], LP[2]);
+
+                    size_t BestTarget = PartitionCount;
+                    float BestDistSq = 1e30f;
+                    size_t BestSmallTarget = PartitionCount;
+                    size_t BestSmallSize = SIZE_MAX;
+
+                    for (size_t q = 0; q < PartitionCount; ++q)
+                    {
+                        if (q == p || PartGroups[q].empty()) continue;
+                        if (PartGroups[q].size() < BestSmallSize)
+                        {
+                            BestSmallSize = PartGroups[q].size();
+                            BestSmallTarget = q;
+                        }
+                        if (PartGroups[q].size() < 16u)
+                        {
+                            const float* TP = DAG.Clusters[PartGroups[q][0]].BoundsCenter;
+                            const float D2 = (FVector(TP[0], TP[1], TP[2]) - LonePos).SizeSquared();
+                            if (D2 < BestDistSq)
+                            {
+                                BestDistSq = D2;
+                                BestTarget = q;
+                            }
+                        }
+                    }
+                    const size_t Target = (BestTarget < PartitionCount) ? BestTarget : BestSmallTarget;
+                    if (Target < PartitionCount)
+                    {
+                        PartGroups[Target].push_back(LoneCIdx);
+                        PartGroups[p].clear();
+                    }
+                }
+            }
+
+            for (auto& PG : PartGroups)
+            {
+                if (!PG.empty())
+                {
+                    OutMatGroups.push_back(std::move(PG));
+                }
+            }
+        });
+
+        if (Progress && Progress->IsCancelled()) return;
+
+        TArray<TArray<uint32>> Groups;
+        size_t TotalGroups = 0u;
+        for (const auto& MG : PerMatGroups) TotalGroups += MG.size();
+        Groups.reserve(TotalGroups);
+        for (auto& MG : PerMatGroups)
+        {
+            for (auto& G : MG) Groups.push_back(std::move(G));
+        }
+
+        PartitionMsAcc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - PartStart).count();
 
         if (Groups.empty())
         {
             break;
         }
 
+        const float LevelBase = 1.0f - std::pow(0.5f, static_cast<float>(Level - 1u));
+        const float LevelSpan = std::pow(0.5f, static_cast<float>(Level));
         if (Progress)
         {
             char Msg[128]{};
             std::snprintf(Msg, sizeof(Msg), "并行简化多级 Cluster DAG (LOD %u -> %zu 组)...", Level, Groups.size());
-            Progress->UpdateStageFraction(ESceneImportStage::GeneratingLODs, 0.5f, Level, MaxLevels, Msg);
+            Progress->UpdateStageFraction(ESceneImportStage::GeneratingLODs, LevelBase, Level, MaxLevels, Msg);
         }
+
+        const auto SimpStart = std::chrono::steady_clock::now();
 
         struct FGroupResult
         {
@@ -662,15 +980,21 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
         TArray<FGroupResult> GroupResults(Groups.size());
 
         const uint32 GroupCount = static_cast<uint32>(Groups.size());
+        std::atomic<uint32> CompletedGroups{ 0u };
         FTaskGraph::Get().ParallelFor(GroupCount, [&](uint32 GIdx)
         {
+            if (Progress && Progress->IsCancelled()) return;
+
             const TArray<uint32>& G = Groups[GIdx];
             FGroupResult& Res = GroupResults[GIdx];
             Res.GroupID = NextGroupID + GIdx;
 
             TArray<uint32> MergedIndices;
+            MergedIndices.reserve(G.size() * MaxMeshletTriangles * 3u);
             TArray<FVector> ChildCenters;
+            ChildCenters.reserve(G.size());
             TArray<float> ChildRadii;
+            ChildRadii.reserve(G.size());
             float MaxChildErr = 0.0f;
             const uint32 GroupMat = DAG.Clusters[G[0]].MaterialIndex;
 
@@ -692,52 +1016,122 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
             }
             ComputeMergedSphere(ChildCenters, ChildRadii, Res.GroupBoundsCenter, Res.GroupBoundsRadius);
 
-            if (MergedIndices.size() < 3u) return;
+            auto ReportProgress = [&]()
+            {
+                const uint32 Done = CompletedGroups.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                if (Progress && (Done == GroupCount || (Done & 31u) == 0u))
+                {
+                    const float Frac = LevelBase + LevelSpan * (static_cast<float>(Done) / static_cast<float>(std::max(1u, GroupCount)));
+                    char Msg[128]{};
+                    std::snprintf(Msg, sizeof(Msg), "并行简化多级 Cluster DAG (LOD %u: %u/%u 组)...", Level, Done, GroupCount);
+                    Progress->UpdateStageFraction(ESceneImportStage::GeneratingLODs, Frac, Level, MaxLevels, Msg);
+                }
+            };
 
-            const size_t MaxTriIdx = static_cast<size_t>(MaxMeshletTriangles) * 3u;
-            const size_t TargetCount = std::max<size_t>(3u, MergedIndices.size() / 2u);
+            if (MergedIndices.size() < 3u)
+            {
+                ReportProgress();
+                return;
+            }
 
-            TArray<uint32> Simplified(MergedIndices.size());
+            // Build compact local dense vertex buffer (drops 4x zero-weight Tangent floats & isolates group working set to L2 cache)
+            FCompactVertexTable CompactTable;
+            CompactTable.Reset(MergedIndices.size());
+            TArray<FLocalSimplifyVertex> LocalVerts;
+            TArray<uint32> LocalToGlobal;
+            TArray<uint32> LocalIndices(MergedIndices.size());
+            LocalVerts.reserve(std::min<size_t>(MergedIndices.size(), 2048u));
+            LocalToGlobal.reserve(std::min<size_t>(MergedIndices.size(), 2048u));
+
+            FVector MinP(1e30f, 1e30f, 1e30f);
+            FVector MaxP(-1e30f, -1e30f, -1e30f);
+            for (size_t i = 0; i < MergedIndices.size(); ++i)
+            {
+                const uint32 GlobalIdx = MergedIndices[i];
+                if (GlobalIdx >= TotalLOD0Verts)
+                {
+                    ReportProgress();
+                    return;
+                }
+                bool bInserted = false;
+                const uint32 LocalIdx = CompactTable.FindOrAdd(GlobalIdx, static_cast<uint32>(LocalToGlobal.size()), bInserted);
+                if (bInserted)
+                {
+                    const FStaticMeshVertex& SrcV = LOD0.Vertices[GlobalIdx];
+                    FLocalSimplifyVertex DstV{};
+                    DstV.Position[0] = SrcV.Position[0];
+                    DstV.Position[1] = SrcV.Position[1];
+                    DstV.Position[2] = SrcV.Position[2];
+                    DstV.Attributes[0] = SrcV.Normal[0];
+                    DstV.Attributes[1] = SrcV.Normal[1];
+                    DstV.Attributes[2] = SrcV.Normal[2];
+                    DstV.Attributes[3] = SrcV.UV[0];
+                    DstV.Attributes[4] = SrcV.UV[1];
+                    LocalVerts.push_back(DstV);
+                    LocalToGlobal.push_back(GlobalIdx);
+
+                    MinP.X = std::min(MinP.X, SrcV.Position[0]);
+                    MinP.Y = std::min(MinP.Y, SrcV.Position[1]);
+                    MinP.Z = std::min(MinP.Z, SrcV.Position[2]);
+                    MaxP.X = std::max(MaxP.X, SrcV.Position[0]);
+                    MaxP.Y = std::max(MaxP.Y, SrcV.Position[1]);
+                    MaxP.Z = std::max(MaxP.Z, SrcV.Position[2]);
+                }
+                LocalIndices[i] = LocalIdx;
+            }
+            if (LocalVerts.empty())
+            {
+                ReportProgress();
+                return;
+            }
+
+            const float GroupExtent = std::max({ MaxP.X - MinP.X, MaxP.Y - MinP.Y, MaxP.Z - MinP.Z });
+            const size_t TargetCount = std::max<size_t>(3u, LocalIndices.size() / 2u);
+
+            TArray<uint32> SimplifiedLocal(LocalIndices.size());
             float SimplifyErr = 0.0f;
-            // UE 5.9 Nanite DAG: Quadric simplification weighted by Normal[3] + Tangent[4] + UV[2] (9 contiguous floats)
-            const float AttrWeights[9] = { 0.45f, 0.45f, 0.45f, 0.0f, 0.0f, 0.0f, 0.0f, 0.85f, 0.85f };
+            // Quadric simplification weighted by compact Normal[3] + UV[2] (5 contiguous floats)
+            const float AttrWeights[5] = { 0.45f, 0.45f, 0.45f, 0.85f, 0.85f };
             size_t ActualIdx = meshopt_simplifyWithAttributes(
-                Simplified.data(),
-                MergedIndices.data(),
-                MergedIndices.size(),
-                &LOD0.Vertices[0].Position[0],
-                LOD0.Vertices.size(),
-                sizeof(FStaticMeshVertex),
-                &LOD0.Vertices[0].Normal[0],
-                sizeof(FStaticMeshVertex),
+                SimplifiedLocal.data(),
+                LocalIndices.data(),
+                LocalIndices.size(),
+                &LocalVerts[0].Position[0],
+                LocalVerts.size(),
+                sizeof(FLocalSimplifyVertex),
+                &LocalVerts[0].Attributes[0],
+                sizeof(FLocalSimplifyVertex),
                 AttrWeights,
-                9,
+                5,
                 nullptr,
                 TargetCount,
                 0.05f,
                 meshopt_SimplifyLockBorder,
                 &SimplifyErr);
-            Simplified.resize(ActualIdx);
-            if (Simplified.size() < 3u)
+            SimplifiedLocal.resize(ActualIdx);
+            if (SimplifiedLocal.size() < 3u)
             {
-                Simplified = MergedIndices;
+                SimplifiedLocal = LocalIndices;
             }
-            Res.GroupError = std::max(MaxChildErr + 1e-4f, SimplifyErr * std::max(Res.GroupBoundsRadius, 1.0f));
+            if (!std::isfinite(SimplifyErr)) SimplifyErr = 0.0f;
+            const float WorldErr = SimplifyErr * std::max(GroupExtent, 1e-4f);
+            Res.GroupError = std::max(MaxChildErr + 1e-4f, MaxChildErr + WorldErr);
 
-            const size_t MaxML = meshopt_buildMeshletsBound(Simplified.size(), MaxMeshletVertices, MaxMeshletTriangles);
+            const size_t MaxML = meshopt_buildMeshletsBound(SimplifiedLocal.size(), MaxMeshletVertices, MaxMeshletTriangles);
             TArray<meshopt_Meshlet> RawML(MaxML);
             TArray<uint32> MLVerts(MaxML * MaxMeshletVertices);
             TArray<uint8> MLTris(MaxML * MaxMeshletTriangles * 3u);
             const size_t MLCount = meshopt_buildMeshlets(
                 RawML.data(), MLVerts.data(), MLTris.data(),
-                Simplified.data(), Simplified.size(),
-                &LOD0.Vertices[0].Position[0], LOD0.Vertices.size(), sizeof(FStaticMeshVertex),
+                SimplifiedLocal.data(), SimplifiedLocal.size(),
+                &LocalVerts[0].Position[0], LocalVerts.size(), sizeof(FLocalSimplifyVertex),
                 MaxMeshletVertices, MaxMeshletTriangles, 0.5f);
             RawML.resize(MLCount);
 
             // Only emit parent clusters if this group actually reduced cluster count
             if (MLCount == 0u || MLCount >= G.size())
             {
+                ReportProgress();
                 return;
             }
             for (size_t m = 0; m < MLCount; ++m)
@@ -751,7 +1145,7 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                 OutML.MaterialIndex = GroupMat;
                 const meshopt_Bounds B = meshopt_computeMeshletBounds(
                     &MLVerts[RM.vertex_offset], &MLTris[RM.triangle_offset], RM.triangle_count,
-                    &LOD0.Vertices[0].Position[0], LOD0.Vertices.size(), sizeof(FStaticMeshVertex));
+                    &LocalVerts[0].Position[0], LocalVerts.size(), sizeof(FLocalSimplifyVertex));
                 std::memcpy(OutML.BoundsCenter, B.center, sizeof(OutML.BoundsCenter));
                 OutML.BoundsRadius = B.radius;
                 OutML.VertexCount = RM.vertex_count;
@@ -759,11 +1153,17 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                 for (uint32 t = 0; t < RM.triangle_count * 3u; ++t)
                 {
                     const uint8 LocalV = MLTris[RM.triangle_offset + t];
-                    Res.NewDrawIndices.push_back(MLVerts[RM.vertex_offset + LocalV]);
+                    Res.NewDrawIndices.push_back(LocalToGlobal[MLVerts[RM.vertex_offset + LocalV]]);
                 }
                 Res.NewClusters.push_back(OutML);
             }
+
+            ReportProgress();
         });
+
+        SimplifyMsAcc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - SimpStart).count();
+
+        if (Progress && Progress->IsCancelled()) return;
 
         NextGroupID += GroupCount;
         TArray<uint32> NextLevelIndices;
@@ -812,6 +1212,7 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
     }
 
     // 3. Build Bottom-Up 4-ary BVH over ALL DAG Clusters (ordered so Root is at BVHNodes[0])
+    const auto BVHStart = std::chrono::steady_clock::now();
     const uint32 TotalClusters = static_cast<uint32>(DAG.Clusters.size());
     TArray<FGPUBVHNode> TempNodes;
     TArray<uint32> CurNodeLevel;
@@ -820,6 +1221,12 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
         const uint32 Count = std::min(4u, TotalClusters - i);
         TArray<FVector> Centers;
         TArray<float> Radii;
+        TArray<FVector> LODCenters;
+        TArray<float> LODRadii;
+        Centers.reserve(Count);
+        Radii.reserve(Count);
+        LODCenters.reserve(Count);
+        LODRadii.reserve(Count);
         float MinErr = 1e30f;
         float MaxParentErr = 0.0f;
         for (uint32 k = 0; k < Count; ++k)
@@ -828,13 +1235,14 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
             const FGPUClusterLODInfo& Info = DAG.ClusterLODInfos[i + k];
             Centers.emplace_back(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2]);
             Radii.push_back(ML.BoundsRadius);
+            LODCenters.emplace_back(Info.LODBoundsCenter[0], Info.LODBoundsCenter[1], Info.LODBoundsCenter[2]);
+            LODRadii.push_back(Info.LODBoundsRadius);
             MinErr = std::min(MinErr, Info.LODError);
             MaxParentErr = std::max(MaxParentErr, Info.ParentLODError);
         }
         FGPUBVHNode Leaf{};
         ComputeMergedSphere(Centers, Radii, Leaf.BoundsCenter, Leaf.BoundsRadius);
-        std::memcpy(Leaf.LODBoundsCenter, Leaf.BoundsCenter, sizeof(Leaf.LODBoundsCenter));
-        Leaf.LODBoundsRadius = Leaf.BoundsRadius;
+        ComputeMergedSphere(LODCenters, LODRadii, Leaf.LODBoundsCenter, Leaf.LODBoundsRadius);
         Leaf.MinLODError = MinErr;
         Leaf.MaxParentLODError = MaxParentErr;
         Leaf.ChildOffset = i;
@@ -853,6 +1261,12 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
             const uint32 Count = static_cast<uint32>(std::min<size_t>(4u, CurNodeLevel.size() - i));
             TArray<FVector> Centers;
             TArray<float> Radii;
+            TArray<FVector> LODCenters;
+            TArray<float> LODRadii;
+            Centers.reserve(Count);
+            Radii.reserve(Count);
+            LODCenters.reserve(Count);
+            LODRadii.reserve(Count);
             float MinErr = 1e30f;
             float MaxParentErr = 0.0f;
             for (uint32 k = 0; k < Count; ++k)
@@ -860,13 +1274,14 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
                 const FGPUBVHNode& C = TempNodes[CurNodeLevel[i + k]];
                 Centers.emplace_back(C.BoundsCenter[0], C.BoundsCenter[1], C.BoundsCenter[2]);
                 Radii.push_back(C.BoundsRadius);
+                LODCenters.emplace_back(C.LODBoundsCenter[0], C.LODBoundsCenter[1], C.LODBoundsCenter[2]);
+                LODRadii.push_back(C.LODBoundsRadius);
                 MinErr = std::min(MinErr, C.MinLODError);
                 MaxParentErr = std::max(MaxParentErr, C.MaxParentLODError);
             }
             FGPUBVHNode Node{};
             ComputeMergedSphere(Centers, Radii, Node.BoundsCenter, Node.BoundsRadius);
-            std::memcpy(Node.LODBoundsCenter, Node.BoundsCenter, sizeof(Node.LODBoundsCenter));
-            Node.LODBoundsRadius = Node.BoundsRadius;
+            ComputeMergedSphere(LODCenters, LODRadii, Node.LODBoundsCenter, Node.LODBoundsRadius);
             Node.MinLODError = MinErr;
             Node.MaxParentLODError = MaxParentErr;
             Node.ChildOffset = CurNodeLevel[i]; // Contiguous children in TempNodes
@@ -894,4 +1309,17 @@ void FMeshProcessor::BuildClusterDAG(FStaticMeshRenderData& RenderData, FSceneIm
         }
         DAG.BVHNodes[i] = N;
     }
+
+    const double BVHMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - BVHStart).count();
+    const double TotalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - TotalStart).count();
+    UNICORN_LOG(LogAssetCore, Display,
+        "BuildClusterDAG 完成 (总耗时 %.2fs: 划分 %.2fs [meshopt_partitionClusters], 简化+重分簇 %.2fs, BVH %.2fs): Level0=%u -> 总计=%zu 簇 (MaxLOD=%u, BVH=%zu 节点)",
+        TotalSec,
+        PartitionMsAcc * 0.001,
+        SimplifyMsAcc * 0.001,
+        BVHMs * 0.001,
+        DAG.Level0ClusterCount,
+        DAG.Clusters.size(),
+        DAG.MaxLODLevel,
+        DAG.BVHNodes.size());
 }
