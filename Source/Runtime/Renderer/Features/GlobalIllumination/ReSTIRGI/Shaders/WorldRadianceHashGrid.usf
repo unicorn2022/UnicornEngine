@@ -88,19 +88,18 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
 
     uint3 QuantRad = uint3(round(ClampedRad * kSHARCFixedPointScale));
 
+    uint MatchedSlot = 0xFFFFFFFFu;
     [unroll]
     for (uint probe = 0u; probe < 4u; ++probe)
     {
         uint Slot = (BaseSlot + probe) & Mask;
-        uint CellByteOff  = Slot * sizeof(FSHARCCellGPU);
-        uint AccumByteOff = Slot * sizeof(FSHARCAccumCellGPU);
+        uint CellByteOff = Slot * sizeof(FSHARCCellGPU);
 
         uint PrevHigh = 0u;
         Table.InterlockedCompareExchange(CellByteOff + sizeof(FUIntElemGPU), 0u, KeyHigh, PrevHigh);
         bool bSlotMatched = false;
         if (PrevHigh == 0u)
         {
-            // Newly claimed slot: publish 64-bit spatial-directional key (SampleCount finalized in SHARCResolveAccumCS)
             uint DummyLow = 0u;
             Table.InterlockedExchange(CellByteOff, KeyLow, DummyLow);
             bSlotMatched = true;
@@ -113,12 +112,43 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
 
         if (bSlotMatched)
         {
-            uint OldVal = 0u;
-            AccumRW.InterlockedAdd(AccumByteOff,                           QuantRad.x, OldVal);
-            AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUIntElemGPU),    QuantRad.y, OldVal);
-            AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUInt64ElemGPU),  QuantRad.z, OldVal);
-            AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUIntElemGPU) * 3u, 1u,       OldVal);
+            MatchedSlot = Slot;
             break;
+        }
+    }
+
+    // Subgroup Wave-Level Same-Voxel Coalescing:
+    // Elect each unique MatchedSlot across active wave lanes via WaveActiveMin, reduce fixed-point RGB + hit count
+    // in registers via WaveActiveSum, and emit ONLY ONE set of global InterlockedAdds per unique SHARC voxel!
+    bool bPending = (MatchedSlot != 0xFFFFFFFFu);
+    [loop]
+    for (uint waveIter = 0u; waveIter < 64u; ++waveIter)
+    {
+        if (!WaveActiveAnyTrue(bPending))
+        {
+            break;
+        }
+        uint ElectedSlot = WaveActiveMin(bPending ? MatchedSlot : 0xFFFFFFFFu);
+        bool bSameVoxel  = bPending && (MatchedSlot == ElectedSlot);
+
+        uint3 WaveRadSum = uint3(
+            WaveActiveSum(bSameVoxel ? QuantRad.x : 0u),
+            WaveActiveSum(bSameVoxel ? QuantRad.y : 0u),
+            WaveActiveSum(bSameVoxel ? QuantRad.z : 0u));
+        uint WaveHitCount = WaveActiveCountBits(bSameVoxel);
+
+        if (bSameVoxel && WavePrefixCountBits(bSameVoxel) == 0u)
+        {
+            uint AccumByteOff = ElectedSlot * sizeof(FSHARCAccumCellGPU);
+            uint OldVal = 0u;
+            AccumRW.InterlockedAdd(AccumByteOff,                             WaveRadSum.x, OldVal);
+            AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUIntElemGPU),      WaveRadSum.y, OldVal);
+            AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUInt64ElemGPU),    WaveRadSum.z, OldVal);
+            AccumRW.InterlockedAdd(AccumByteOff + sizeof(FUIntElemGPU) * 3u, WaveHitCount, OldVal);
+        }
+        if (bSameVoxel)
+        {
+            bPending = false;
         }
     }
 }

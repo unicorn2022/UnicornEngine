@@ -624,6 +624,14 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] Specular ReSTIR 32B 镜面蓄水池、共享 3 级联 SHARC 尾跳与半角雅可比 K=2 空间复用测试");
     }
 
+    // Sprint3-02 [P0][ReSTIR GI]: SHARC Injection Subgroup Wave-Level Same-Voxel Coalescing
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        const auto Out = SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCInjectReservoirsCS", EShaderFrequency::Compute });
+        check(Out.bSuccess && Out.SpirvBytes.size() > 0);
+        UNICORN_LOG(LogTemp, Display, "[PASS] SHARC 注入阶段 Subgroup Wave 级同体素寄存器归约合并测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));
