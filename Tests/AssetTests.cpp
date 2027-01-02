@@ -54,6 +54,11 @@ namespace
             0.0f, 0.0f, 0.0f, 1.0f,
             0.0f, 0.0f, std::sin(Ang * 0.5f), std::cos(Ang * 0.5f)
         };
+        const float AngX = 1.570796f; // 90 deg
+        const float Rots2[8] = {
+            0.0f, 0.0f, 0.0f, 1.0f,
+            std::sin(AngX * 0.5f), 0.0f, 0.0f, std::cos(AngX * 0.5f)
+        };
 
         const size_t OffPos = AppendBytes(Pos, sizeof(Pos));
         const size_t OffIdx = AppendBytes(Idx, sizeof(Idx));
@@ -62,6 +67,7 @@ namespace
         const size_t OffIBM = AppendBytes(InvBind, sizeof(InvBind));
         const size_t OffTim = AppendBytes(Times, sizeof(Times));
         const size_t OffRot = AppendBytes(Rots, sizeof(Rots));
+        const size_t OffRot2 = AppendBytes(Rots2, sizeof(Rots2));
         const FString B64 = Base64Encode(Bin);
 
         std::filesystem::create_directories(std::filesystem::path(Path).parent_path());
@@ -77,7 +83,10 @@ namespace
             << "  ],\n"
             << "  \"skins\": [{ \"joints\": [0, 1], \"inverseBindMatrices\": 4 }],\n"
             << "  \"meshes\": [{ \"primitives\": [{ \"attributes\": { \"POSITION\": 0, \"JOINTS_0\": 2, \"WEIGHTS_0\": 3 }, \"indices\": 1 }] }],\n"
-            << "  \"animations\": [{ \"name\": \"WaveTest\", \"samplers\": [{ \"input\": 5, \"interpolation\": \"LINEAR\", \"output\": 6 }], \"channels\": [{ \"sampler\": 0, \"target\": { \"node\": 1, \"path\": \"rotation\" } }] }],\n"
+            << "  \"animations\": [\n"
+            << "    { \"name\": \"WaveTest\", \"samplers\": [{ \"input\": 5, \"interpolation\": \"LINEAR\", \"output\": 6 }], \"channels\": [{ \"sampler\": 0, \"target\": { \"node\": 1, \"path\": \"rotation\" } }] },\n"
+            << "    { \"name\": \"TiltTest\", \"samplers\": [{ \"input\": 5, \"interpolation\": \"LINEAR\", \"output\": 7 }], \"channels\": [{ \"sampler\": 0, \"target\": { \"node\": 1, \"path\": \"rotation\" } }] }\n"
+            << "  ],\n"
             << "  \"buffers\": [{ \"byteLength\": " << Bin.size() << ", \"uri\": \"data:application/octet-stream;base64," << B64 << "\" }],\n"
             << "  \"bufferViews\": [\n"
             << "    { \"buffer\": 0, \"byteOffset\": " << OffPos << ", \"byteLength\": " << sizeof(Pos) << " },\n"
@@ -86,7 +95,8 @@ namespace
             << "    { \"buffer\": 0, \"byteOffset\": " << OffWgt << ", \"byteLength\": " << sizeof(Weights) << " },\n"
             << "    { \"buffer\": 0, \"byteOffset\": " << OffIBM << ", \"byteLength\": " << sizeof(InvBind) << " },\n"
             << "    { \"buffer\": 0, \"byteOffset\": " << OffTim << ", \"byteLength\": " << sizeof(Times) << " },\n"
-            << "    { \"buffer\": 0, \"byteOffset\": " << OffRot << ", \"byteLength\": " << sizeof(Rots) << " }\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffRot << ", \"byteLength\": " << sizeof(Rots) << " },\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffRot2 << ", \"byteLength\": " << sizeof(Rots2) << " }\n"
             << "  ],\n"
             << "  \"accessors\": [\n"
             << "    { \"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\", \"min\": [0,0,0], \"max\": [1,1,0] },\n"
@@ -95,10 +105,85 @@ namespace
             << "    { \"bufferView\": 3, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC4\" },\n"
             << "    { \"bufferView\": 4, \"componentType\": 5126, \"count\": 2, \"type\": \"MAT4\" },\n"
             << "    { \"bufferView\": 5, \"componentType\": 5126, \"count\": 2, \"type\": \"SCALAR\", \"min\": [0], \"max\": [1] },\n"
-            << "    { \"bufferView\": 6, \"componentType\": 5126, \"count\": 2, \"type\": \"VEC4\" }\n"
+            << "    { \"bufferView\": 6, \"componentType\": 5126, \"count\": 2, \"type\": \"VEC4\" },\n"
+            << "    { \"bufferView\": 7, \"componentType\": 5126, \"count\": 2, \"type\": \"VEC4\" }\n"
             << "  ]\n"
             << "}\n";
         return Path;
+    }
+
+    FString WriteMinimalTransmissiveGltf(const FString& GltfPath, const FString& TexPath)
+    {
+        static constexpr uint8 WhitePng1x1[68] = {
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+            0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00,
+            0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0x0F, 0x04, 0x00,
+            0x09, 0xFB, 0x03, 0xFD, 0xFB, 0x5E, 0x6B, 0x2B, 0x00, 0x00, 0x00, 0x00,
+            0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82
+        };
+        std::filesystem::create_directories(std::filesystem::path(TexPath).parent_path());
+        std::filesystem::create_directories(std::filesystem::path(GltfPath).parent_path());
+        {
+            std::ofstream TexOut(TexPath, std::ios::binary | std::ios::trunc);
+            TexOut.write(reinterpret_cast<const char*>(WhitePng1x1), sizeof(WhitePng1x1));
+        }
+
+        TArray<uint8> Bin;
+        auto AppendBytes = [&](const void* Data, size_t Len) -> size_t {
+            while (Bin.size() % 4 != 0) Bin.push_back(0);
+            const size_t Off = Bin.size();
+            const auto* Ptr = static_cast<const uint8*>(Data);
+            Bin.insert(Bin.end(), Ptr, Ptr + Len);
+            return Off;
+        };
+
+        const float Pos[9] = { 0.0f, 0.0f, 0.0f,  1.0f, 0.0f, 0.0f,  0.0f, 1.0f, 0.0f };
+        const float Uvs[6] = { 0.0f, 0.0f,  1.0f, 0.0f,  0.0f, 1.0f };
+        const uint16 Idx[3] = { 0, 1, 2 };
+
+        const size_t OffPos = AppendBytes(Pos, sizeof(Pos));
+        const size_t OffUv  = AppendBytes(Uvs, sizeof(Uvs));
+        const size_t OffIdx = AppendBytes(Idx, sizeof(Idx));
+        const FString B64 = Base64Encode(Bin);
+        const FString TexFilename = std::filesystem::path(TexPath).filename().string();
+
+        std::ofstream Out(GltfPath, std::ios::binary | std::ios::trunc);
+        Out << "{\n"
+            << "  \"asset\": { \"version\": \"2.0\" },\n"
+            << "  \"extensionsUsed\": [\"KHR_materials_transmission\", \"KHR_materials_volume\"],\n"
+            << "  \"scene\": 0,\n"
+            << "  \"scenes\": [{ \"nodes\": [0] }],\n"
+            << "  \"nodes\": [{ \"name\": \"TransmissiveTri\", \"mesh\": 0 }],\n"
+            << "  \"textures\": [{ \"source\": 0 }],\n"
+            << "  \"images\": [{ \"uri\": \"" << TexFilename << "\" }],\n"
+            << "  \"materials\": [{\n"
+            << "    \"name\": \"TestGlassVolume\",\n"
+            << "    \"pbrMetallicRoughness\": { \"baseColorFactor\": [1.0, 1.0, 1.0, 1.0], \"metallicFactor\": 0.0, \"roughnessFactor\": 0.05 },\n"
+            << "    \"extensions\": {\n"
+            << "      \"KHR_materials_transmission\": { \"transmissionFactor\": 1.0 },\n"
+            << "      \"KHR_materials_volume\": {\n"
+            << "        \"thicknessFactor\": 1.5,\n"
+            << "        \"thicknessTexture\": { \"index\": 0 },\n"
+            << "        \"attenuationDistance\": 0.5,\n"
+            << "        \"attenuationColor\": [0.2, 0.8, 0.4]\n"
+            << "      }\n"
+            << "    }\n"
+            << "  }],\n"
+            << "  \"meshes\": [{ \"primitives\": [{ \"attributes\": { \"POSITION\": 0, \"TEXCOORD_0\": 1 }, \"indices\": 2, \"material\": 0 }] }],\n"
+            << "  \"buffers\": [{ \"byteLength\": " << Bin.size() << ", \"uri\": \"data:application/octet-stream;base64," << B64 << "\" }],\n"
+            << "  \"bufferViews\": [\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffPos << ", \"byteLength\": " << sizeof(Pos) << " },\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffUv  << ", \"byteLength\": " << sizeof(Uvs) << " },\n"
+            << "    { \"buffer\": 0, \"byteOffset\": " << OffIdx << ", \"byteLength\": " << sizeof(Idx) << " }\n"
+            << "  ],\n"
+            << "  \"accessors\": [\n"
+            << "    { \"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\", \"min\": [0,0,0], \"max\": [1,1,0] },\n"
+            << "    { \"bufferView\": 1, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC2\" },\n"
+            << "    { \"bufferView\": 2, \"componentType\": 5123, \"count\": 3, \"type\": \"SCALAR\" }\n"
+            << "  ]\n"
+            << "}\n";
+        return GltfPath;
     }
 }
 
@@ -179,43 +264,45 @@ int main()
     check(Hit != nullptr && Hit->RenderData.LODs[0].Meshlets.size() == LOD0.Meshlets.size());
     UNICORN_LOG(LogAssetCore, Display, "[PASS] .uasset v2 分模型缓存往返、哈希失效与 LoadOrCook 测试");
 
-    // 6. Test DragonAttenuation.gltf KHR_materials_transmission + KHR_materials_volume + .uasset v8 roundtrip
+    // 6. Test synthetic KHR_materials_transmission + KHR_materials_volume + .uasset v8 roundtrip
     {
-        const FString DragonPath = FPaths::ScenesDir() + "/StanfordDragon/Assets/DragonAttenuation.gltf";
-        if (std::filesystem::exists(DragonPath))
-        {
-            TSharedPtr<UStaticMesh> Dragon = Importer.ImportStaticMesh(DragonPath, Opts);
-            check(Dragon != nullptr && Dragon->IsValid());
-            bool bFoundTransmissive = false;
-            for (const auto& M : Dragon->RenderData.Materials)
-            {
-                if (M.TransmissionFactor > 0.9f && M.ThicknessFactor > 1.0f && M.IsTranslucent())
-                {
-                    bFoundTransmissive = true;
-                    check(M.AttenuationDistance > 0.0f);
-                    check(!M.ThicknessTexturePath.empty());
-                    break;
-                }
-            }
-            check(bFoundTransmissive);
+        const FString TmpTransGltf = FPaths::CacheDir() + "/Assets/TestTransmissive.gltf";
+        const FString TmpThickPng  = FPaths::CacheDir() + "/Assets/TestThickness.png";
+        WriteMinimalTransmissiveGltf(TmpTransGltf, TmpThickPng);
 
-            const FString DragonCache = FPaths::CacheDir() + "/Assets/TestDragonAtten.uasset";
-            check(FAssetArchive::SaveStaticMesh(*Dragon, DragonCache, 111, 222));
-            auto DragonReloaded = FAssetArchive::LoadStaticMesh(DragonCache, 111, 222);
-            check(DragonReloaded != nullptr);
-            bool bReloadedOk = false;
-            for (const auto& M : DragonReloaded->RenderData.Materials)
+        TSharedPtr<UStaticMesh> TransMesh = Importer.ImportStaticMesh(TmpTransGltf, Opts);
+        check(TransMesh != nullptr && TransMesh->IsValid());
+        bool bFoundTransmissive = false;
+        for (const auto& M : TransMesh->RenderData.Materials)
+        {
+            if (M.TransmissionFactor > 0.9f && M.ThicknessFactor > 1.0f && M.IsTranslucent())
             {
-                if (M.TransmissionFactor > 0.9f && M.ThicknessFactor > 1.0f && M.IsTranslucent())
-                {
-                    bReloadedOk = true;
-                    break;
-                }
+                bFoundTransmissive = true;
+                check(M.AttenuationDistance > 0.0f);
+                check(!M.ThicknessTexturePath.empty());
+                break;
             }
-            check(bReloadedOk);
-            std::filesystem::remove(DragonCache);
-            UNICORN_LOG(LogAssetCore, Display, "[PASS] DragonAttenuation.gltf 透射/体积吸收材质解析与 .uasset v8 往返测试");
         }
+        check(bFoundTransmissive);
+
+        const FString TransCache = FPaths::CacheDir() + "/Assets/TestTransmissive.uasset";
+        check(FAssetArchive::SaveStaticMesh(*TransMesh, TransCache, 111, 222));
+        auto TransReloaded = FAssetArchive::LoadStaticMesh(TransCache, 111, 222);
+        check(TransReloaded != nullptr);
+        bool bReloadedOk = false;
+        for (const auto& M : TransReloaded->RenderData.Materials)
+        {
+            if (M.TransmissionFactor > 0.9f && M.ThicknessFactor > 1.0f && M.IsTranslucent())
+            {
+                bReloadedOk = true;
+                break;
+            }
+        }
+        check(bReloadedOk);
+        std::filesystem::remove(TransCache);
+        std::filesystem::remove(TmpTransGltf);
+        std::filesystem::remove(TmpThickPng);
+        UNICORN_LOG(LogAssetCore, Display, "[PASS] KHR_materials_transmission/volume 透射体积材质解析与 .uasset v8 往返测试");
     }
 
     // 7. Test Assimp glTF skeleton + keyframe animation import + EvaluatePose + .uasset v8 roundtrip
@@ -272,29 +359,19 @@ int main()
         check(MatDiff(BlendMid[1], Ref0[1]) > 1e-3f);
         check(MatDiff(BlendMid[1], Ref1[1]) > 1e-3f);
 
-        const FString FoxPath = FPaths::ScenesDir() + "/Fox/Assets/Fox.gltf";
-        if (std::filesystem::exists(FoxPath))
+        check(S.GetClipCount() >= 2);
+        TArray<FMatrix> Clip0Pose, Clip1Pose, ClipMidPose;
+        S.EvaluateBlendedPose(0, 0.5f, true, 1, 0.5f, true, 0.0f, Clip0Pose);
+        S.EvaluateBlendedPose(0, 0.5f, true, 1, 0.5f, true, 1.0f, Clip1Pose);
+        S.EvaluateBlendedPose(0, 0.5f, true, 1, 0.5f, true, 0.5f, ClipMidPose);
+        float DiffA = 0.0f, DiffB = 0.0f;
+        for (size_t b = 0; b < Clip0Pose.size(); ++b)
         {
-            auto Fox = Importer.ImportStaticMesh(FoxPath, Opts);
-            check(Fox != nullptr && Fox->HasSkeleton());
-            check(Fox->RenderData.Skeleton.GetClipCount() >= 3);
-            TArray<FMatrix> FoxSurvey, FoxRun, FoxMid;
-            Fox->RenderData.Skeleton.EvaluateBlendedPose(0, 0.2f, true, 2, 0.2f, true, 0.0f, FoxSurvey);
-            Fox->RenderData.Skeleton.EvaluateBlendedPose(0, 0.2f, true, 2, 0.2f, true, 1.0f, FoxRun);
-            Fox->RenderData.Skeleton.EvaluateBlendedPose(0, 0.2f, true, 2, 0.2f, true, 0.5f, FoxMid);
-            float DiffA = 0.0f, DiffB = 0.0f;
-            for (size_t b = 0; b < FoxSurvey.size(); ++b)
-            {
-                DiffA += MatDiff(FoxMid[b], FoxSurvey[b]);
-                DiffB += MatDiff(FoxMid[b], FoxRun[b]);
-            }
-            check(DiffA > 1e-2f && DiffB > 1e-2f);
-            UNICORN_LOG(LogAssetCore, Display, "[PASS] Fox.gltf 跨片段骨骼姿态 Cross-Fade 混合测试 (DiffSurvey=%.2f, DiffRun=%.2f)", DiffA, DiffB);
+            DiffA += MatDiff(ClipMidPose[b], Clip0Pose[b]);
+            DiffB += MatDiff(ClipMidPose[b], Clip1Pose[b]);
         }
-        else
-        {
-            UNICORN_LOG(LogAssetCore, Display, "[PASS] 局部姿态评估与 Cross-Fade 混合测试");
-        }
+        check(DiffA > 1e-3f && DiffB > 1e-3f);
+        UNICORN_LOG(LogAssetCore, Display, "[PASS] 跨片段骨骼姿态 Cross-Fade 混合测试 (DiffClip0=%.2f, DiffClip1=%.2f)", DiffA, DiffB);
     }
 
     // 9. Test built-in zero-dependency DDS decoder (offline synthetic DXT1 + real ZeroDay DXT1/DXT5/ATI2 if present)

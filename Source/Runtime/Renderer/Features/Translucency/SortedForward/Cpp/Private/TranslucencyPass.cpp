@@ -552,7 +552,7 @@ void FTranslucencyPass::AddToRDG(
             }
         }
 
-        // 2. Data-driven transmissive/volume asset meshes (e.g. DragonAttenuation.gltf)
+        // 2. Data-driven transmissive/volume asset meshes (KHR_materials_transmission / KHR_materials_volume)
         if (StaticMeshTranslucentPSO && ActiveAssetBuf && !AssetDraws.empty())
         {
             Cmd.SetGraphicsPipeline(StaticMeshTranslucentPSO);

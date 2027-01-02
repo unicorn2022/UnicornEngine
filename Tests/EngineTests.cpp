@@ -99,7 +99,7 @@ int main()
     {
         FSkeletalAnimTrack Tr;
         Tr.TargetNodeId = 9;
-        Tr.CachedNodeName = "Fox";
+        Tr.CachedNodeName = "SkelCharacter";
         Tr.AddSection({ 0.0f, 3.5f, 0u, 1.0f, true, 0.0f });
         Tr.AddSection({ 3.0f, 6.8f, 1u, 1.0f, true, 0.0f });
         Tr.AddSection({ 6.3f, 10.0f, 2u, 1.0f, true, 0.0f });
@@ -130,60 +130,55 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] FSkeletalAnimTrack 单片段与重叠 Cross-Fade 评估测试");
     }
 
-    // 3. Test Fox.uscene CPU load with SkeletalTracks, SkelAnimMode, SkelStateMachine & roundtrip save
+    // 3. Test LuoTianyiDate.uscene CPU load with SkeletalTracks, SkelAnimMode, SkelStateMachine & cross-dir PIE roundtrip
     {
-        const FString FoxScene = FPaths::ScenesDir() + "/Fox/Fox.uscene";
-        if (std::filesystem::exists(FoxScene))
-        {
-            UWorld World;
-            check(World.PrepareSceneFromFileCPU(FoxScene, nullptr));
-            check(World.AnimationSequence.SkeletalTracks.size() == 1);
-            check(World.AnimationSequence.SkeletalTracks[0].Sections.size() == 3);
-
-            FSceneNode* FoxNode = nullptr;
-            for (const auto& N : World.Nodes)
-            {
-                if (N && N->Type == ESceneNodeType::SkeletalMesh) { FoxNode = N.get(); break; }
-            }
-            check(FoxNode != nullptr);
-            check(FoxNode->SkelAnimMode == ESkeletalAnimMode::Sequencer);
-            check(FoxNode->SkelStateMachine.States.size() == 3);
-            check(FoxNode->SkelStateMachine.Transitions.size() == 4);
-
-            const FString TmpScene = FPaths::CacheDir() + "/Tests/PIE_RoundtripTest.uscene";
-            const FString CacheDir = FPaths::SceneAssetCacheDir(World.SceneDirectory);
-            check(World.SaveSceneToFile(TmpScene, /*bUpdateActivePaths=*/false, CacheDir));
-
-            UWorld Reloaded;
-            check(Reloaded.PrepareSceneFromFileCPU(TmpScene, nullptr));
-            check(Reloaded.AnimationSequence.SkeletalTracks.size() == 1);
-            check(Reloaded.AnimationSequence.SkeletalTracks[0].Sections.size() == 3);
-            std::filesystem::remove(TmpScene);
-            UNICORN_LOG(LogTemp, Display, "[PASS] Fox.uscene 骨骼轨道/状态机/AssetCacheDir 往返序列化测试");
-        }
-
-        // Verify cross-directory PIE snapshot rebases auxiliary skeletal mesh & BGM relative paths
         const FString LuoScene = FPaths::ScenesDir() + "/LuoTianyiDate/LuoTianyiDate.uscene";
         if (std::filesystem::exists(LuoScene))
         {
             UWorld World;
             check(World.PrepareSceneFromFileCPU(LuoScene, nullptr));
+            check(World.AnimationSequence.SkeletalTracks.size() >= 1);
+
+            FSceneNode* SkelNode = nullptr;
+            for (const auto& N : World.Nodes)
+            {
+                if (N && N->Type == ESceneNodeType::SkeletalMesh) { SkelNode = N.get(); break; }
+            }
+            check(SkelNode != nullptr);
+            check(SkelNode->SkelAnimMode == ESkeletalAnimMode::Sequencer);
+            const size_t OrigStates = SkelNode->SkelStateMachine.States.size();
+            check(OrigStates >= 3);
+
+            // Temporarily add extra skeletal sections & state transitions in memory to verify full roundtrip
+            auto& Track0 = World.AnimationSequence.SkeletalTracks[0];
+            const size_t OrigSections = Track0.Sections.size();
+            Track0.AddSection({ 10.0f, 20.0f, 0u, 1.0f, true, 0.0f });
+            Track0.AddSection({ 18.0f, 30.0f, 1u, 1.0f, true, 0.0f });
+            SkelNode->SkelStateMachine.Transitions.push_back({ 0, 1, "Song", EAnimCompareOp::Greater, 0.5f, 0.25f });
+            SkelNode->SkelStateMachine.Transitions.push_back({ 1, 0, "Song", EAnimCompareOp::LessEqual, 0.5f, 0.25f });
+
             const FString TmpScene = FPaths::CacheDir() + "/Tests/PIE_LuoTianyiRoundtrip.uscene";
             const FString CacheDir = FPaths::SceneAssetCacheDir(World.SceneDirectory);
             check(World.SaveSceneToFile(TmpScene, /*bUpdateActivePaths=*/false, CacheDir));
 
             UWorld Reloaded;
             check(Reloaded.PrepareSceneFromFileCPU(TmpScene, nullptr));
-            bool bFoundValidSkel = false;
+            check(Reloaded.AnimationSequence.SkeletalTracks.size() >= 1);
+            check(Reloaded.AnimationSequence.SkeletalTracks[0].Sections.size() == OrigSections + 2);
+
+            FSceneNode* ReloadedSkel = nullptr;
             for (const auto& N : Reloaded.Nodes)
             {
                 if (N && N->Type == ESceneNodeType::SkeletalMesh)
                 {
                     check(N->SkelMesh && N->SkelMesh->IsValid());
-                    bFoundValidSkel = true;
+                    if (!ReloadedSkel) ReloadedSkel = N.get();
                 }
             }
-            check(bFoundValidSkel);
+            check(ReloadedSkel != nullptr);
+            check(ReloadedSkel->SkelAnimMode == ESkeletalAnimMode::Sequencer);
+            check(ReloadedSkel->SkelStateMachine.States.size() == OrigStates);
+            check(ReloadedSkel->SkelStateMachine.Transitions.size() == 2);
             if (!Reloaded.BgmRelativePath.empty())
             {
                 const std::filesystem::path BgmPath = std::filesystem::path(Reloaded.BgmRelativePath).is_absolute()
@@ -192,7 +187,7 @@ int main()
                 check(std::filesystem::exists(BgmPath));
             }
             std::filesystem::remove(TmpScene);
-            UNICORN_LOG(LogTemp, Display, "[PASS] LuoTianyiDate 跨目录 PIE 快照辅助骨骼与 BGM 路径重定位测试");
+            UNICORN_LOG(LogTemp, Display, "[PASS] LuoTianyiDate.uscene 骨骼轨道/状态机/AssetCacheDir 与跨目录 PIE 快照往返测试");
         }
     }
 

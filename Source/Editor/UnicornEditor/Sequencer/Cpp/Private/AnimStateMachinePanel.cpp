@@ -97,7 +97,7 @@ void SAnimStateMachinePanel::Draw(UWorld& World, uint64& InOutSelectedNodeId, fl
 
     if (SkelNodes.empty())
     {
-        ImGui::TextDisabled("当前场景中没有骨骼网格节点 (SkeletalMesh)。请打开带骨骼动画的场景（如 Fox.uscene）。");
+        ImGui::TextDisabled("当前场景中没有骨骼网格节点 (SkeletalMesh)。请打开带骨骼动画的场景（如 LuoTianyiDate.uscene）。");
         ImGui::End();
         return;
     }
