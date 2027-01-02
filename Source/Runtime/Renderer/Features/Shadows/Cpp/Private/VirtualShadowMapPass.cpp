@@ -1,4 +1,6 @@
 #include "VirtualShadowMapPass.h"
+#include "GPUScene.h"
+#include "UE59ExtendedGpuTypes.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
 
@@ -15,6 +17,27 @@ namespace
         uint32 Pad0;
         uint32 Pad1;
     };
+
+    struct FVSMPhysicalRasterPC
+    {
+        uint32 RasterUniformBufIdx;
+        uint32 VSMPageTableBufIdx;
+        uint32 ShadowClustersBufIdx;
+        uint32 ShadowClusterCountBufIdx;
+        uint32 InstanceBufferIdx;
+        uint32 MeshletBufferIdx;
+        uint32 VertexPoolIdx;
+        uint32 UniqueVertBufIdx;
+        uint32 LocalTriBufIdx;
+        uint32 SWClusterListUavIdx;
+        uint32 SWClusterCountUavIdx;
+        uint32 LargeClusterListUavIdx;
+        uint32 LargeClusterCountUavIdx;
+        uint32 SWDispatchArgsUavIdx;
+        uint32 LargeDrawArgsUavIdx;
+        uint32 PhysicalDepthPoolUavIdx;
+    };
+    static_assert(sizeof(FVSMPhysicalRasterPC) == 64, "FVSMPhysicalRasterPC must be 64 bytes");
 
     struct FContactShadowPC
     {
@@ -75,8 +98,12 @@ bool FVirtualShadowMapPass::Initialize(FDynamicRHI& RHI)
 
     MarkEarlyHiZPagesPSO = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",  "MarkEarlyVSMPagesFromHiZCS","VSM_AsyncEarlyHiZMarkPSO");
     MarkPagesPSO     = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",      "MarkNeededVSMPagesCS",      "VSM_MarkPagesPSO");
-    AllocPagesPSO    = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",      "AllocatePhysicalVSMPagesCS","VSM_AllocPagesPSO");
-    ContactShadowPSO = LoadCS("/Features/Shadows/ScreenSpaceContactShadow.usf", "TraceContactShadowCS",      "VSM_ContactShadowPSO");
+    AllocPagesPSO             = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",      "AllocatePhysicalVSMPagesCS",      "VSM_AllocPagesPSO");
+    ClearDirtyPhysPagesPSO    = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf",    "ClearDirtyVSMPhysicalPagesCS",    "VSM_ClearDirtyPhysPSO");
+    ClassifyShadowClustersPSO = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf",    "ClassifyVSMDirtyShadowClustersCS","VSM_ClassifyClustersPSO");
+    BuildShadowRasterArgsPSO  = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf",    "BuildVSMPhysicalRasterArgsCS",    "VSM_BuildRasterArgsPSO");
+    RasterMicroClustersSWPSO  = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf",    "RasterVSMMicroClustersSWCS",      "VSM_RasterMicroSWPSO");
+    ContactShadowPSO          = LoadCS("/Features/Shadows/ScreenSpaceContactShadow.usf", "TraceContactShadowCS",            "VSM_ContactShadowPSO");
     if (!MarkPagesPSO || !AllocPagesPSO || !ContactShadowPSO)
     {
         return false;
@@ -98,6 +125,10 @@ bool FVirtualShadowMapPass::Initialize(FDynamicRHI& RHI)
             sizeof(FVSMUniformGPU), 16, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("VSM_Uniform_") + std::to_string(s)
         });
+        RasterUniformBuffers[s] = RHI.CreateBuffer({
+            sizeof(FVSMPhysicalPageRasterUniformGPU), 16, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("VSM_PhysRasterUniform_") + std::to_string(s)
+        });
     }
     bPageTablePrimed = true;
     return VirtualPageTableBuffer && AllocCounterBuffer && UniformBuffers[0];
@@ -110,11 +141,24 @@ void FVirtualShadowMapPass::Shutdown()
     LastAsyncEarlyMarkedFrame = UINT64_MAX;
     FrameEarlyPageTableHandle = {};
     AllocPagesPSO.reset();
+    ClearDirtyPhysPagesPSO.reset();
+    ClassifyShadowClustersPSO.reset();
+    BuildShadowRasterArgsPSO.reset();
+    RasterMicroClustersSWPSO.reset();
     ContactShadowPSO.reset();
     VirtualPageTableBuffer.reset();
     AllocCounterBuffer.reset();
+    PhysicalDepthPoolBuffer.reset();
+    SWShadowClusterListBuffer.reset();
+    SWShadowClusterCountBuffer.reset();
+    LargeShadowClusterListBuffer.reset();
+    LargeShadowClusterCountBuffer.reset();
+    SWShadowDispatchArgsBuffer.reset();
+    LargeShadowDrawArgsBuffer.reset();
+    ShadowRasterCapacity = 0;
     NearestClampSampler.reset();
     for (auto& B : UniformBuffers) B.reset();
+    for (auto& B : RasterUniformBuffers) B.reset();
 }
 
 FRDGBufferHandle FVirtualShadowMapPass::EnsureFramePageTableRDG(FRDGBuilder& Builder, uint64 FrameIndex)
@@ -238,7 +282,8 @@ FRDGTextureHandle FVirtualShadowMapPass::AddContactAndPageManagementToRDG(
     {
         Builder.QueueBufferExtraction(PageTableH, ERHIAccess::SRVCompute);
     }
-    FrameEarlyPageTableHandle = {};
+    FrameEarlyPageTableHandle = PageTableH;
+    LastAsyncEarlyMarkedFrame = FrameIndex;
 
     FRHIBufferRef UBuf = UniformBuffers[Slot];
     Builder.AddPass(
@@ -290,4 +335,192 @@ FRDGTextureHandle FVirtualShadowMapPass::AddContactAndPageManagementToRDG(
         });
 
     return ContactMask;
+}
+
+void FVirtualShadowMapPass::EnsurePhysicalRasterResources(FDynamicRHI& RHI, uint32 RequiredClusters)
+{
+    const uint32 Cap = std::max(4096u, RequiredClusters);
+    if (PhysicalDepthPoolBuffer && SWShadowClusterListBuffer && LargeShadowDrawArgsBuffer && ShadowRasterCapacity >= Cap)
+    {
+        return;
+    }
+    ShadowRasterCapacity = std::max(Cap, ShadowRasterCapacity * 2u);
+    if (!PhysicalDepthPoolBuffer)
+    {
+        const uint64 PoolTexels = static_cast<uint64>(PhysicalPoolDimPx) * static_cast<uint64>(PhysicalPoolDimPx);
+        PhysicalDepthPoolBuffer = RHI.CreateBuffer({
+            PoolTexels * sizeof(uint32), sizeof(uint32),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst,
+            "VSM_PhysicalDepthPool32"
+        });
+    }
+    SWShadowClusterListBuffer = RHI.CreateBuffer({
+        static_cast<uint64>(ShadowRasterCapacity) * sizeof(uint32), sizeof(uint32),
+        EBufferUsageFlags::StorageBuffer, "VSM_SWShadowClusterList"
+    });
+    SWShadowClusterCountBuffer = RHI.CreateBuffer({
+        16, 4, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "VSM_SWShadowClusterCount"
+    });
+    LargeShadowClusterListBuffer = RHI.CreateBuffer({
+        static_cast<uint64>(ShadowRasterCapacity) * sizeof(FGPUMeshletInstance), sizeof(FGPUMeshletInstance),
+        EBufferUsageFlags::StorageBuffer, "VSM_LargeShadowClusterList"
+    });
+    LargeShadowClusterCountBuffer = RHI.CreateBuffer({
+        16, 4, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "VSM_LargeShadowClusterCount"
+    });
+    if (!SWShadowDispatchArgsBuffer)
+    {
+        SWShadowDispatchArgsBuffer = RHI.CreateBuffer({
+            sizeof(FGPUDrawMeshTasksIndirectCommand), sizeof(FGPUDrawMeshTasksIndirectCommand),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer, "VSM_SWShadowDispatchArgs"
+        });
+    }
+    if (!LargeShadowDrawArgsBuffer)
+    {
+        LargeShadowDrawArgsBuffer = RHI.CreateBuffer({
+            sizeof(FGPUDrawIndexedIndirectCommand), sizeof(FGPUDrawIndexedIndirectCommand),
+            EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer, "VSM_LargeShadowDrawArgs"
+        });
+    }
+}
+
+void FVirtualShadowMapPass::AddPhysicalPageRasterToRDG(
+    FRDGBuilder& Builder,
+    const FGPUScene& GPUScene,
+    FRHIBufferRef ShadowClustersBuf,
+    FRHIBufferRef ShadowClusterCountBuf,
+    FRDGBufferHandle ShadowClustersRDG,
+    FRDGBufferHandle ShadowClusterCountRDG,
+    const FScene& Scene,
+    const FSceneView& View,
+    uint64 FrameIndex)
+{
+    (void)Scene;
+    if (!GDynamicRHI || !GPUScene.IsValid() || !VirtualPageTableBuffer ||
+        !ShadowClustersBuf || !ShadowClusterCountBuf ||
+        !ClearDirtyPhysPagesPSO || !ClassifyShadowClustersPSO ||
+        !BuildShadowRasterArgsPSO || !RasterMicroClustersSWPSO ||
+        !GPUScene.MeshletUniqueVerticesBuffer || !GPUScene.MeshletLocalTrianglesBuffer)
+    {
+        return;
+    }
+
+    EnsurePhysicalRasterResources(*GDynamicRHI, GPUScene.GetTotalMeshletInstances());
+    if (!PhysicalDepthPoolBuffer)
+    {
+        return;
+    }
+
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    FRHIBufferRef RasterUBuf = RasterUniformBuffers[Slot];
+    if (!RasterUBuf)
+    {
+        return;
+    }
+
+    FVSMPhysicalPageRasterUniformGPU RU{};
+    RU.LightViewProj0.StoreFrom(View.ViewProjMatrixUnjittered);
+    RU.VirtualPageDim          = VirtualPageDim;
+    RU.PhysicalPoolPagesX      = PhysicalPoolDimPx / 128u;
+    RU.PageTexelSize           = 128u;
+    RU.MicroClusterThresholdPx = 32.0f;
+    RU.MaxShadowClusters       = ShadowRasterCapacity;
+    RU.MaxLargeDrawClusters    = ShadowRasterCapacity;
+    RU.FrameIndex              = static_cast<uint32>(FrameIndex);
+
+    FRDGBufferHandle PageTableH   = EnsureFramePageTableRDG(Builder, FrameIndex);
+    FRDGBufferHandle ShClustersH  = ShadowClustersRDG.IsValid()
+        ? ShadowClustersRDG
+        : Builder.RegisterExternalBuffer("GPUDriven_VSMDirtyShadowClusters", ShadowClustersBuf, ERHIAccess::SRVCompute);
+    FRDGBufferHandle ShCountH     = ShadowClusterCountRDG.IsValid()
+        ? ShadowClusterCountRDG
+        : Builder.RegisterExternalBuffer("GPUDriven_VSMDirtyShadowClusterCount", ShadowClusterCountBuf, ERHIAccess::SRVCompute);
+
+    FRDGBufferHandle PhysPoolH    = Builder.RegisterExternalBuffer("VSM_PhysicalDepthPool32", PhysicalDepthPoolBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle SWListH      = Builder.RegisterExternalBuffer("VSM_SWShadowClusterList", SWShadowClusterListBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle SWCntH       = Builder.RegisterExternalBuffer("VSM_SWShadowClusterCount", SWShadowClusterCountBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle LargeListH   = Builder.RegisterExternalBuffer("VSM_LargeShadowClusterList", LargeShadowClusterListBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle LargeCntH    = Builder.RegisterExternalBuffer("VSM_LargeShadowClusterCount", LargeShadowClusterCountBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle SWArgsH      = Builder.RegisterExternalBuffer("VSM_SWShadowDispatchArgs", SWShadowDispatchArgsBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle LargeArgsH   = Builder.RegisterExternalBuffer("VSM_LargeShadowDrawArgs", LargeShadowDrawArgsBuffer, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(PhysPoolH,  ERHIAccess::SRVCompute);
+    Builder.QueueBufferExtraction(LargeListH, ERHIAccess::SRVGraphics);
+    Builder.QueueBufferExtraction(LargeArgsH, ERHIAccess::IndirectArgs);
+
+    TArray<FRDGBufferUsage> Reads = {
+        { PageTableH,  ERHIAccess::SRVCompute },
+        { ShClustersH, ERHIAccess::SRVCompute },
+        { ShCountH,    ERHIAccess::SRVCompute }
+    };
+    if (GPUScene.GetInstanceBufferRDG().IsValid())
+    {
+        Reads.push_back({ GPUScene.GetInstanceBufferRDG(), ERHIAccess::SRVCompute });
+    }
+
+    Builder.AddPass(
+        "VSM_PhysicalPageIndirectRaster",
+        {}, {},
+        Reads,
+        {
+            { PhysPoolH,  ERHIAccess::UAVCompute },
+            { SWListH,    ERHIAccess::UAVCompute },
+            { SWCntH,     ERHIAccess::UAVCompute },
+            { LargeListH, ERHIAccess::UAVCompute },
+            { LargeCntH,  ERHIAccess::UAVCompute },
+            { SWArgsH,    ERHIAccess::UAVCompute },
+            { LargeArgsH, ERHIAccess::UAVCompute }
+        },
+        [this, &GPUScene, RasterUBuf, RU, ShadowClustersBuf, ShadowClusterCountBuf](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.UpdateBuffer(RasterUBuf, &RU, sizeof(RU));
+            Cmd.FillBuffer(SWShadowClusterCountBuffer, 0, 4, 0u);
+            Cmd.FillBuffer(LargeShadowClusterCountBuffer, 0, 4, 0u);
+            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+
+            FVSMPhysicalRasterPC PC{};
+            PC.RasterUniformBufIdx      = RasterUBuf->GetBindlessIndex();
+            PC.VSMPageTableBufIdx       = VirtualPageTableBuffer->GetBindlessIndex();
+            PC.ShadowClustersBufIdx     = ShadowClustersBuf->GetBindlessIndex();
+            PC.ShadowClusterCountBufIdx = ShadowClusterCountBuf->GetBindlessIndex();
+            PC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+            PC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+            PC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            PC.UniqueVertBufIdx         = GPUScene.MeshletUniqueVerticesBuffer->GetBindlessIndex();
+            PC.LocalTriBufIdx           = GPUScene.MeshletLocalTrianglesBuffer->GetBindlessIndex();
+            PC.SWClusterListUavIdx      = SWShadowClusterListBuffer->GetBindlessIndex();
+            PC.SWClusterCountUavIdx     = SWShadowClusterCountBuffer->GetBindlessIndex();
+            PC.LargeClusterListUavIdx   = LargeShadowClusterListBuffer->GetBindlessIndex();
+            PC.LargeClusterCountUavIdx  = LargeShadowClusterCountBuffer->GetBindlessIndex();
+            PC.SWDispatchArgsUavIdx     = SWShadowDispatchArgsBuffer->GetBindlessIndex();
+            PC.LargeDrawArgsUavIdx      = LargeShadowDrawArgsBuffer->GetBindlessIndex();
+            PC.PhysicalDepthPoolUavIdx  = PhysicalDepthPoolBuffer->GetBindlessIndex();
+
+            // 1. Clear only newly allocated dirty physical 128x128 tiles + classify micro vs large shadow clusters
+            const uint32 TotalVirtualPages = VirtualPageDim * VirtualPageDim;
+            Cmd.SetComputePipeline(ClearDirtyPhysPagesPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch(128u / 8u, 128u / 8u, TotalVirtualPages);
+
+            Cmd.SetComputePipeline(ClassifyShadowClustersPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch((RU.MaxShadowClusters + 63u) / 64u, 1u, 1u);
+
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+
+            // 2. Build Indirect Dispatch Args (SW micro-clusters) + Indirect Draw Args (HW large clusters)
+            Cmd.SetComputePipeline(BuildShadowRasterArgsPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch(1u, 1u, 1u);
+
+            Cmd.TransitionBuffer(SWShadowDispatchArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+
+            // 3. Indirect 32-bit atomic max-depth SW rasterization of micro shadow clusters into dirty VSM physical pages!
+            Cmd.SetComputePipeline(RasterMicroClustersSWPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.DispatchIndirect(SWShadowDispatchArgsBuffer, 0);
+
+            Cmd.TransitionBuffer(SWShadowDispatchArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+        });
 }

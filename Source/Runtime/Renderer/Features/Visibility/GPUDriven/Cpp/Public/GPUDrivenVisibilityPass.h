@@ -29,6 +29,8 @@ public:
     bool IsUsingMeshShader() const { return bUseMeshShaderPath; }
     FRHIBufferRef GetVSMShadowClusterBuffer() const { return VSMShadowClusterBuffer; }
     FRHIBufferRef GetVSMShadowClusterCountBuffer() const { return VSMShadowClusterCountBuffer; }
+    FRDGBufferHandle GetFrameVSMShadowClusterRDG() const { return FrameVSMShadowClusterHandle; }
+    FRDGBufferHandle GetFrameVSMShadowClusterCountRDG() const { return FrameVSMShadowClusterCountHandle; }
 
     // Orchestrates 5 RDG passes:
     //   1. Phase1 Cull & Raster (Frustum + Prev-frame Hi-Z -> VisibilityBuffer + SceneDepth)
@@ -68,6 +70,8 @@ private:
     FRHIBufferRef PersistentQueueStateBuffer;
     FRHIBufferRef VSMShadowClusterBuffer;
     FRHIBufferRef VSMShadowClusterCountBuffer;
+    FRDGBufferHandle FrameVSMShadowClusterHandle;
+    FRDGBufferHandle FrameVSMShadowClusterCountHandle;
     FRHIBufferRef MultiViewShadowUniformBuffers[GMaxFramesInFlight];
     FRHIComputePipelineStateRef Phase1ClusterCullPSO;
     FRHIComputePipelineStateRef Phase2ClusterCullPSO;

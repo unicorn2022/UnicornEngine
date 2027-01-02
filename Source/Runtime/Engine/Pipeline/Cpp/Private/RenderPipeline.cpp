@@ -345,7 +345,7 @@ void FRenderPipeline::RegisterBuiltinPasses()
     RegisterPassInstance("DynamicWindPass", &DynamicWindPass,
         { "DynamicWind_IntegrateSprings" });
     RegisterPassInstance("VirtualShadowMapPass", &VirtualShadowMapPass,
-        { "VSM_MarkAndAllocPages", "Shadow_ScreenSpaceContact" });
+        { "VSM_MarkAndAllocPages", "VSM_PhysicalPageIndirectRaster", "Shadow_ScreenSpaceContact" });
     RegisterPassInstance("MegaLightsPass", &MegaLightsPass,
         { "MegaLights_SampleAndTrace", "MegaLights_DenoiseAndResolve" });
     RegisterPassInstance("TSRPass", &TSRPass,
@@ -482,6 +482,16 @@ void FRenderPipeline::RegisterBuiltinExecutors()
                 {
                     FRDGTextureHandle ContactMask = VirtualShadowMapPass.AddContactAndPageManagementToRDG(
                         Ctx.Builder, *GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+                    VirtualShadowMapPass.AddPhysicalPageRasterToRDG(
+                        Ctx.Builder,
+                        Ctx.GPUScene,
+                        GPUDrivenVisPass.GetVSMShadowClusterBuffer(),
+                        GPUDrivenVisPass.GetVSMShadowClusterCountBuffer(),
+                        GPUDrivenVisPass.GetFrameVSMShadowClusterRDG(),
+                        GPUDrivenVisPass.GetFrameVSMShadowClusterCountRDG(),
+                        Ctx.Scene,
+                        Ctx.View,
+                        Ctx.FrameIndex);
                     Ctx.SetOutputTexture("ContactShadowMask", ContactMask);
                 }
             }

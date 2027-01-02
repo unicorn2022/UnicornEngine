@@ -5,6 +5,7 @@
 #include "CascadedShadowPass.h"
 
 class FDynamicRHI;
+class FGPUScene;
 
 // ============================================================================
 // UE 5.9 Virtual Shadow Maps (VSM) & Screen-Space Contact Shadow Pass
@@ -42,6 +43,20 @@ public:
         const FSceneView& View,
         uint64 FrameIndex = 0);
 
+    void AddPhysicalPageRasterToRDG(
+        FRDGBuilder& Builder,
+        const FGPUScene& GPUScene,
+        FRHIBufferRef ShadowClustersBuf,
+        FRHIBufferRef ShadowClusterCountBuf,
+        FRDGBufferHandle ShadowClustersRDG,
+        FRDGBufferHandle ShadowClusterCountRDG,
+        const FScene& Scene,
+        const FSceneView& View,
+        uint64 FrameIndex = 0);
+
+    FRHIBufferRef GetPhysicalDepthPoolBuffer() const { return PhysicalDepthPoolBuffer; }
+    FRHIBufferRef GetLargeShadowIndirectArgsBuffer() const { return LargeShadowDrawArgsBuffer; }
+
     float ContactShadowLengthCm = 24.0f;
     FRHIBufferRef GetVirtualPageTableBuffer() const { return VirtualPageTableBuffer; }
     FRDGBufferHandle EnsureFramePageTableRDG(FRDGBuilder& Builder, uint64 FrameIndex);
@@ -53,10 +68,24 @@ private:
     uint64 LastAsyncEarlyMarkedFrame = UINT64_MAX;
     FRDGBufferHandle FrameEarlyPageTableHandle;
     FRHIComputePipelineStateRef AllocPagesPSO;
+    FRHIComputePipelineStateRef ClearDirtyPhysPagesPSO;
+    FRHIComputePipelineStateRef ClassifyShadowClustersPSO;
+    FRHIComputePipelineStateRef BuildShadowRasterArgsPSO;
+    FRHIComputePipelineStateRef RasterMicroClustersSWPSO;
     FRHIComputePipelineStateRef ContactShadowPSO;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
+    FRHIBufferRef RasterUniformBuffers[GMaxFramesInFlight];
     FRHIBufferRef VirtualPageTableBuffer;
     FRHIBufferRef AllocCounterBuffer;
+    FRHIBufferRef PhysicalDepthPoolBuffer;
+    FRHIBufferRef SWShadowClusterListBuffer;
+    FRHIBufferRef SWShadowClusterCountBuffer;
+    FRHIBufferRef LargeShadowClusterListBuffer;
+    FRHIBufferRef LargeShadowClusterCountBuffer;
+    FRHIBufferRef SWShadowDispatchArgsBuffer;
+    FRHIBufferRef LargeShadowDrawArgsBuffer;
+    uint32 ShadowRasterCapacity = 0;
+    void EnsurePhysicalRasterResources(FDynamicRHI& RHI, uint32 RequiredClusters);
     FRHISamplerRef NearestClampSampler;
     bool bPageTablePrimed = false;
 };

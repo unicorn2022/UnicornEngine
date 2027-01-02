@@ -195,6 +195,20 @@ struct FMultiViewShadowCullUniformGPU
     UNICORN_UINT bHasActiveVSMView;        // 92..95  (1 = Multi-View VSM dirty page culling enabled)
 };
 
+// 96-byte VSM Physical Page Indirect/SW Shadow Cluster Rasterizer Contract
+struct FVSMPhysicalPageRasterUniformGPU
+{
+    FShaderMat4  LightViewProj0;           //  0..63  (16K Virtual Shadow projection)
+    UNICORN_UINT VirtualPageDim;           // 64..67  (128 -> 16,384^2 virtual texels)
+    UNICORN_UINT PhysicalPoolPagesX;       // 68..71  (32 -> 4096^2 physical page pool)
+    UNICORN_UINT PageTexelSize;            // 72..75  (128 texels per physical page)
+    float        MicroClusterThresholdPx;  // 76..79  (e.g. 32.0 virtual shadow texels -> SW 32-bit atomic max-depth)
+    UNICORN_UINT MaxShadowClusters;        // 80..83
+    UNICORN_UINT MaxLargeDrawClusters;     // 84..87
+    UNICORN_UINT FrameIndex;               // 88..91
+    UNICORN_UINT Pad0;                     // 92..95
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -216,6 +230,7 @@ static_assert(sizeof(FNanitePageTableEntryGPU) == 16, "FNanitePageTableEntryGPU 
 static_assert(sizeof(FNanitePageFaultRequestGPU) == 16, "FNanitePageFaultRequestGPU must be 16 bytes");
 static_assert(sizeof(FSpecReSTIRHotReservoirGPU) == 32, "FSpecReSTIRHotReservoirGPU must be 32 bytes");
 static_assert(sizeof(FMultiViewShadowCullUniformGPU) == 96, "FMultiViewShadowCullUniformGPU must be 96 bytes");
+static_assert(sizeof(FVSMPhysicalPageRasterUniformGPU) == 96, "FVSMPhysicalPageRasterUniformGPU must be 96 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 

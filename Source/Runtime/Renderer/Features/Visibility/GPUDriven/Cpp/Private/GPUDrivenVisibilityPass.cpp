@@ -1072,6 +1072,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     FRHIBufferRef ActiveMVShadowUBuf = bEnableMultiViewVSM ? MultiViewShadowUniformBuffers[CamSlot] : nullptr;
     FMultiViewShadowCullUniformGPU MVShadowU{};
     FRDGBufferHandle VSMPageTableForCullH;
+    FrameVSMShadowClusterHandle = {};
+    FrameVSMShadowClusterCountHandle = {};
     FRDGBufferHandle VSMShadowClusterH;
     FRDGBufferHandle VSMShadowClusterCntH;
     TArray<FRDGBufferUsage> MultiViewCullBufReads = CullBufReads;
@@ -1086,6 +1088,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         VSMShadowClusterCntH = Builder.RegisterExternalBuffer("GPUDriven_VSMDirtyShadowClusterCount", VSMShadowClusterCountBuffer, ERHIAccess::UAVCompute);
         Builder.QueueBufferExtraction(VSMShadowClusterH, ERHIAccess::SRVCompute);
         Builder.QueueBufferExtraction(VSMShadowClusterCntH, ERHIAccess::SRVCompute);
+        FrameVSMShadowClusterHandle      = VSMShadowClusterH;
+        FrameVSMShadowClusterCountHandle = VSMShadowClusterCntH;
 
         MVShadowU.LightViewProj0.StoreFrom(View.ViewProjMatrixUnjittered);
         MVShadowU.VSMPageTableBufIdx       = AsyncEarlyVSMPass->GetVirtualPageTableBuffer()->GetBindlessIndex();

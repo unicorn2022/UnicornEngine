@@ -781,6 +781,22 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] Sprint3-30 SHARC 4-Probe哈希冲突置信度/新鲜度加权CAS替换策略编译与验证测试");
     }
 
+    // Sprint4-Commit31: VSMPhysicalPageRaster.usf consuming Multi-View VSMDirtyShadowClusters (SW 32-bit Atomic + HW Indirect)
+    {
+        static_assert(sizeof(FVSMPhysicalPageRasterUniformGPU) == 96, "FVSMPhysicalPageRasterUniformGPU must be 96 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        const auto ClrOut  = SCM.CompileShader({ "/Features/Shadows/VSMPhysicalPageRaster.usf", "ClearDirtyVSMPhysicalPagesCS", EShaderFrequency::Compute });
+        const auto ClsOut  = SCM.CompileShader({ "/Features/Shadows/VSMPhysicalPageRaster.usf", "ClassifyVSMDirtyShadowClustersCS", EShaderFrequency::Compute });
+        const auto ArgsOut = SCM.CompileShader({ "/Features/Shadows/VSMPhysicalPageRaster.usf", "BuildVSMPhysicalRasterArgsCS", EShaderFrequency::Compute });
+        const auto RastOut = SCM.CompileShader({ "/Features/Shadows/VSMPhysicalPageRaster.usf", "RasterVSMMicroClustersSWCS", EShaderFrequency::Compute });
+        check(ClrOut.bSuccess && !ClrOut.SpirvBytes.empty());
+        check(ClsOut.bSuccess && !ClsOut.SpirvBytes.empty());
+        check(ArgsOut.bSuccess && !ArgsOut.SpirvBytes.empty());
+        check(RastOut.bSuccess && !RastOut.SpirvBytes.empty());
+        UNICORN_LOG(LogTemp, Display, "[PASS] Sprint4-31 VSM物理阴影页间接/32-bit原子软光栅管线 (VSMPhysicalPageRaster.usf 4入口) 编译与契约测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

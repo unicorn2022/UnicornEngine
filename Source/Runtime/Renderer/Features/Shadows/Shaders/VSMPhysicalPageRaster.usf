@@ -1,0 +1,366 @@
+// ============================================================================
+// UE 5.9 Virtual Shadow Maps Physical Page Indirect & Compute SW Rasterizer
+// - Consumes VSMDirtyShadowClusters emitted with zero extra BVH bandwidth by
+//   Commit 27's Multi-View PersistentHierarchyCullCS!
+// - Routes sub-32px micro shadow clusters to 32-bit InterlockedMax SW raster
+//   directly into newly allocated dirty physical 128x128 tiles, and packs
+//   large shadow clusters into a single GPU-driven indirect hardware draw command.
+// - Strictly adheres to SharedGpuTypes.h / UE59ExtendedGpuTypes.h (0 raw offsets).
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
+
+struct FVSMPhysicalRasterPC
+{
+    uint RasterUniformBufIdx;
+    uint VSMPageTableBufIdx;
+    uint ShadowClustersBufIdx;
+    uint ShadowClusterCountBufIdx;
+    uint InstanceBufferIdx;
+    uint MeshletBufferIdx;
+    uint VertexPoolIdx;
+    uint UniqueVertBufIdx;
+    uint LocalTriBufIdx;
+    uint SWClusterListUavIdx;
+    uint SWClusterCountUavIdx;
+    uint LargeClusterListUavIdx;
+    uint LargeClusterCountUavIdx;
+    uint SWDispatchArgsUavIdx;
+    uint LargeDrawArgsUavIdx;
+    uint PhysicalDepthPoolUavIdx;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FVSMPhysicalRasterPC> PC;
+
+float VSMMaxAxisScale(float4x4 M)
+{
+    float Sx = length(float3(M._11, M._21, M._31));
+    float Sy = length(float3(M._12, M._22, M._32));
+    float Sz = length(float3(M._13, M._23, M._33));
+    return max(max(Sx, Sy), max(Sz, 1e-4));
+}
+
+// ----------------------------------------------------------------------------
+// Pass 1: Clear ONLY newly allocated dirty physical 128x128 pages (bit2 == 4u)
+//         Static cached physical tiles keep their cached shadow depth untouched!
+// ----------------------------------------------------------------------------
+[numthreads(8, 8, 1)]
+void ClearDirtyVSMPhysicalPagesCS(uint3 DTid : SV_DispatchThreadID)
+{
+    FVSMPhysicalPageRasterUniformGPU U = BindlessBuffers[NonUniformResourceIndex(PC.RasterUniformBufIdx)].Load<FVSMPhysicalPageRasterUniformGPU>(0u);
+    uint VirtualPageIdx = DTid.z;
+    uint TotalVirtualPages = U.VirtualPageDim * U.VirtualPageDim;
+    if (VirtualPageIdx >= TotalVirtualPages || DTid.x >= U.PageTexelSize || DTid.y >= U.PageTexelSize)
+    {
+        return;
+    }
+
+    uint Packed = BindlessBuffers[NonUniformResourceIndex(PC.VSMPageTableBufIdx)].Load<FVSMVirtualPageEntryGPU>(
+        VirtualPageIdx * sizeof(FVSMVirtualPageEntryGPU)).PackedEntry;
+    if ((Packed & 4u) == 0u)
+    {
+        return;
+    }
+
+    uint PhysPage  = Packed >> 16u;
+    uint PhysTileX = PhysPage % max(U.PhysicalPoolPagesX, 1u);
+    uint PhysTileY = PhysPage / max(U.PhysicalPoolPagesX, 1u);
+    uint PoolDimPx = U.PhysicalPoolPagesX * U.PageTexelSize;
+    uint2 PhysPx   = uint2(PhysTileX * U.PageTexelSize + DTid.x, PhysTileY * U.PageTexelSize + DTid.y);
+    if (PhysPx.x >= PoolDimPx || PhysPx.y >= PoolDimPx)
+    {
+        return;
+    }
+
+    uint FlatTexel = PhysPx.y * PoolDimPx + PhysPx.x;
+    FUIntElemGPU ZeroDepth;
+    ZeroDepth.Value = 0u;
+    BindlessRWBuffers[NonUniformResourceIndex(PC.PhysicalDepthPoolUavIdx)].Store<FUIntElemGPU>(FlatTexel * sizeof(FUIntElemGPU), ZeroDepth);
+}
+
+// ----------------------------------------------------------------------------
+// Pass 2: Classify surviving VSMDirtyShadowClusters into Micro SW vs Large HW bins
+// ----------------------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void ClassifyVSMDirtyShadowClustersCS(uint3 DTid : SV_DispatchThreadID)
+{
+    FVSMPhysicalPageRasterUniformGPU U = BindlessBuffers[NonUniformResourceIndex(PC.RasterUniformBufIdx)].Load<FVSMPhysicalPageRasterUniformGPU>(0u);
+    uint TotalCount = min(
+        BindlessBuffers[NonUniformResourceIndex(PC.ShadowClusterCountBufIdx)].Load<FUIntElemGPU>(0u).Value,
+        U.MaxShadowClusters);
+    if (DTid.x >= TotalCount)
+    {
+        return;
+    }
+
+    FGPUMeshletInstance Pair = BindlessBuffers[NonUniformResourceIndex(PC.ShadowClustersBufIdx)].Load<FGPUMeshletInstance>(
+        DTid.x * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)].Load<FGPUSceneInstance>(
+        Pair.InstanceID * sizeof(FGPUSceneInstance));
+    if ((Inst.MaterialBase & 0x80000000u) != 0u || Inst.WorldBoundsSphere[3] < 0.0)
+    {
+        return;
+    }
+
+    FGPUMeshlet ML = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)].Load<FGPUMeshlet>(
+        Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+    if (ML.TriangleCount == 0u)
+    {
+        return;
+    }
+
+    float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
+    float4x4 LightVP = UnpackMat4(U.LightViewProj0);
+    float3 WorldC = mul(WorldM, float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], 1.0)).xyz;
+    float  WorldR = ML.BoundsRadius * VSMMaxAxisScale(WorldM);
+
+    float4 LClip = mul(LightVP, float4(WorldC, 1.0));
+    if (LClip.w <= 1e-4)
+    {
+        return;
+    }
+    float ProjSpanNDC = (2.0 * WorldR * length(float3(LightVP._11, LightVP._12, LightVP._13))) / max(LClip.w, 1e-3);
+    float VirtualResPx = float(U.VirtualPageDim * U.PageTexelSize);
+    float VirtualDiameterPx = ProjSpanNDC * 0.5 * VirtualResPx;
+
+    bool bIsAlphaMasked = (ML.VertexCount & (1u << 16u)) != 0u;
+    bool bMicroSW = (!bIsAlphaMasked) && (VirtualDiameterPx <= U.MicroClusterThresholdPx);
+
+    uint SWWaveSlot = WavePrefixCountBits(bMicroSW);
+    uint SWWaveTot  = WaveActiveCountBits(bMicroSW);
+    uint SWBase     = 0u;
+    if (WaveIsFirstLane() && SWWaveTot > 0u)
+    {
+        BindlessRWBuffers[NonUniformResourceIndex(PC.SWClusterCountUavIdx)].InterlockedAdd(0u, SWWaveTot, SWBase);
+    }
+    if (bMicroSW)
+    {
+        uint OutSW = WaveReadLaneFirst(SWBase) + SWWaveSlot;
+        if (OutSW < U.MaxShadowClusters)
+        {
+            FUIntElemGPU Elem;
+            Elem.Value = DTid.x;
+            BindlessRWBuffers[NonUniformResourceIndex(PC.SWClusterListUavIdx)].Store<FUIntElemGPU>(OutSW * sizeof(FUIntElemGPU), Elem);
+        }
+    }
+
+    bool bLargeHW = !bMicroSW;
+    uint HWWaveSlot = WavePrefixCountBits(bLargeHW);
+    uint HWWaveTot  = WaveActiveCountBits(bLargeHW);
+    uint HWBase     = 0u;
+    if (WaveIsFirstLane() && HWWaveTot > 0u)
+    {
+        BindlessRWBuffers[NonUniformResourceIndex(PC.LargeClusterCountUavIdx)].InterlockedAdd(0u, HWWaveTot, HWBase);
+    }
+    if (bLargeHW)
+    {
+        uint OutHW = WaveReadLaneFirst(HWBase) + HWWaveSlot;
+        if (OutHW < U.MaxLargeDrawClusters)
+        {
+            BindlessRWBuffers[NonUniformResourceIndex(PC.LargeClusterListUavIdx)].Store<FGPUMeshletInstance>(
+                OutHW * sizeof(FGPUMeshletInstance), Pair);
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Pass 3: Build Indirect Dispatch Args (SW Micro-Clusters) & Indirect Draw Args (HW Large Clusters)
+// ----------------------------------------------------------------------------
+[numthreads(1, 1, 1)]
+void BuildVSMPhysicalRasterArgsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    FVSMPhysicalPageRasterUniformGPU U = BindlessBuffers[NonUniformResourceIndex(PC.RasterUniformBufIdx)].Load<FVSMPhysicalPageRasterUniformGPU>(0u);
+    uint SWCnt = min(
+        BindlessBuffers[NonUniformResourceIndex(PC.SWClusterCountUavIdx)].Load<FUIntElemGPU>(0u).Value,
+        U.MaxShadowClusters);
+    uint LargeCnt = min(
+        BindlessBuffers[NonUniformResourceIndex(PC.LargeClusterCountUavIdx)].Load<FUIntElemGPU>(0u).Value,
+        U.MaxLargeDrawClusters);
+
+    FGPUDrawMeshTasksIndirectCommand SWArgs;
+    SWArgs.GroupCountX = min(SWCnt, 65535u);
+    SWArgs.GroupCountY = (SWCnt > 65535u) ? ((SWCnt + 65534u) / 65535u) : 1u;
+    SWArgs.GroupCountZ = 1u;
+    BindlessRWBuffers[NonUniformResourceIndex(PC.SWDispatchArgsUavIdx)].Store<FGPUDrawMeshTasksIndirectCommand>(0u, SWArgs);
+
+    FGPUDrawIndexedIndirectCommand HWArgs;
+    HWArgs.IndexCount    = LargeCnt * 384u; // Up to 128 tris * 3 indices per surviving large shadow cluster
+    HWArgs.InstanceCount = (LargeCnt > 0u) ? 1u : 0u;
+    HWArgs.FirstIndex    = 0u;
+    HWArgs.VertexOffset  = 0;
+    HWArgs.FirstInstance = 0u;
+    BindlessRWBuffers[NonUniformResourceIndex(PC.LargeDrawArgsUavIdx)].Store<FGPUDrawIndexedIndirectCommand>(0u, HWArgs);
+}
+
+// ----------------------------------------------------------------------------
+// Pass 4: 32-Bit Atomic Max-Depth Compute SW Rasterizer into VSM Physical Page Pool
+// ----------------------------------------------------------------------------
+groupshared float4 gsVSMClipPos[256];
+
+[numthreads(128, 1, 1)]
+void RasterVSMMicroClustersSWCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
+{
+    FVSMPhysicalPageRasterUniformGPU U = BindlessBuffers[NonUniformResourceIndex(PC.RasterUniformBufIdx)].Load<FVSMPhysicalPageRasterUniformGPU>(0u);
+    uint SWCount = min(
+        BindlessBuffers[NonUniformResourceIndex(PC.SWClusterCountUavIdx)].Load<FUIntElemGPU>(0u).Value,
+        U.MaxShadowClusters);
+    uint LinearCluster = Gid.y * 65535u + Gid.x;
+    if (LinearCluster >= SWCount)
+    {
+        return;
+    }
+
+    uint SrcIdx = BindlessBuffers[NonUniformResourceIndex(PC.SWClusterListUavIdx)].Load<FUIntElemGPU>(
+        LinearCluster * sizeof(FUIntElemGPU)).Value;
+    FGPUMeshletInstance Pair = BindlessBuffers[NonUniformResourceIndex(PC.ShadowClustersBufIdx)].Load<FGPUMeshletInstance>(
+        SrcIdx * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)].Load<FGPUSceneInstance>(
+        Pair.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML           = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)].Load<FGPUMeshlet>(
+        Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+
+    uint VertCount = min(ML.VertexCount & 0xFFFFu, 256u);
+    uint TriCount  = min(ML.TriangleCount, 128u);
+
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    float4x4 MVP = mul(UnpackMat4(U.LightViewProj0), WorldMat);
+
+    ByteAddressBuffer UVertBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniqueVertBufIdx)];
+    ByteAddressBuffer VtxBuf   = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    for (uint v = GTid.x; v < VertCount; v += 128u)
+    {
+        uint LocalVertIdx = UVertBuf.Load<FUIntElemGPU>((ML.FirstUniqueVertex + v) * sizeof(FUIntElemGPU)).Value;
+        FStaticMeshVertexGPU V = VtxBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + LocalVertIdx) * sizeof(FStaticMeshVertexGPU));
+        gsVSMClipPos[v] = mul(MVP, float4(V.Position, 1.0));
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint t = GTid.x;
+    if (t >= TriCount)
+    {
+        return;
+    }
+
+    uint FirstTri = ML.FirstDrawIndex / 3u;
+    uint PackedTri = BindlessBuffers[NonUniformResourceIndex(PC.LocalTriBufIdx)].Load<FUIntElemGPU>((FirstTri + t) * sizeof(FUIntElemGPU)).Value;
+    float4 C0 = gsVSMClipPos[PackedTri & 0xFFu];
+    float4 C1 = gsVSMClipPos[(PackedTri >> 8u) & 0xFFu];
+    float4 C2 = gsVSMClipPos[(PackedTri >> 16u) & 0xFFu];
+    if (C0.w <= 1e-5 || C1.w <= 1e-5 || C2.w <= 1e-5)
+    {
+        return;
+    }
+
+    uint VirtualResU = U.VirtualPageDim * U.PageTexelSize;
+    float2 VSize = float2(float(VirtualResU), float(VirtualResU));
+    float2 S0 = ((C0.xy / C0.w) * 0.5 + 0.5) * VSize;
+    float2 S1 = ((C1.xy / C1.w) * 0.5 + 0.5) * VSize;
+    float2 S2 = ((C2.xy / C2.w) * 0.5 + 0.5) * VSize;
+    float  Z0 = C0.z / C0.w;
+    float  Z1 = C1.z / C1.w;
+    float  Z2 = C2.z / C2.w;
+
+    float Area2 = (S1.x - S0.x) * (S2.y - S0.y) - (S2.x - S0.x) * (S1.y - S0.y);
+    if (Area2 < 0.0)
+    {
+        float2 TmpS = S1; S1 = S2; S2 = TmpS;
+        float  TmpZ = Z1; Z1 = Z2; Z2 = TmpZ;
+        Area2 = -Area2;
+    }
+    if (Area2 <= 1e-5)
+    {
+        return;
+    }
+
+    int MaxVirtCoord = int(VirtualResU) - 1;
+    int2 MinPx = max(int2(0, 0), int2(ceil(min(min(S0, S1), S2) - 0.5)));
+    int2 MaxPx = min(int2(MaxVirtCoord, MaxVirtCoord), int2(floor(max(max(S0, S1), S2) - 0.5)));
+    if (MinPx.x > MaxPx.x || MinPx.y > MaxPx.y || (MaxPx.x - MinPx.x) > 64 || (MaxPx.y - MinPx.y) > 64)
+    {
+        return;
+    }
+
+    int2 F0 = int2(round(S0 * 256.0));
+    int2 F1 = int2(round(S1 * 256.0));
+    int2 F2 = int2(round(S2 * 256.0));
+    int64_t FixedArea2 = int64_t(F1.x - F0.x) * int64_t(F2.y - F0.y) - int64_t(F2.x - F0.x) * int64_t(F1.y - F0.y);
+    if (FixedArea2 <= 0)
+    {
+        return;
+    }
+    float InvFixedArea2 = 1.0 / float(FixedArea2);
+    int2 FD01 = F1 - F0;
+    int2 FD12 = F2 - F1;
+    int2 FD20 = F0 - F2;
+
+    int2 StartSample = MinPx * 256 + int2(128, 128);
+    int64_t RowE0 = int64_t(FD12.x) * int64_t(StartSample.y - F1.y) - int64_t(FD12.y) * int64_t(StartSample.x - F1.x);
+    int64_t RowE1 = int64_t(FD20.x) * int64_t(StartSample.y - F2.y) - int64_t(FD20.y) * int64_t(StartSample.x - F2.x);
+    int64_t RowE2 = int64_t(FD01.x) * int64_t(StartSample.y - F0.y) - int64_t(FD01.y) * int64_t(StartSample.x - F0.x);
+
+    int64_t StepX0 = -int64_t(FD12.y) * 256;
+    int64_t StepX1 = -int64_t(FD20.y) * 256;
+    int64_t StepX2 = -int64_t(FD01.y) * 256;
+    int64_t StepY0 =  int64_t(FD12.x) * 256;
+    int64_t StepY1 =  int64_t(FD20.x) * 256;
+    int64_t StepY2 =  int64_t(FD01.x) * 256;
+
+    ByteAddressBuffer PageTable = BindlessBuffers[NonUniformResourceIndex(PC.VSMPageTableBufIdx)];
+    RWByteAddressBuffer PhysPool = BindlessRWBuffers[NonUniformResourceIndex(PC.PhysicalDepthPoolUavIdx)];
+    uint PoolDimPx = U.PhysicalPoolPagesX * U.PageTexelSize;
+
+    uint CachedVPageIdx = 0xFFFFFFFFu;
+    uint CachedPageEntry = 0u;
+
+    for (int vy = MinPx.y; vy <= MaxPx.y; ++vy)
+    {
+        int64_t E0 = RowE0;
+        int64_t E1 = RowE1;
+        int64_t E2 = RowE2;
+        uint PageY = uint(vy) / U.PageTexelSize;
+        uint LocalY = uint(vy) % U.PageTexelSize;
+
+        for (int vx = MinPx.x; vx <= MaxPx.x; ++vx)
+        {
+            if ((E0 | E1 | E2) >= 0)
+            {
+                uint PageX = uint(vx) / U.PageTexelSize;
+                uint VPageIdx = PageY * U.VirtualPageDim + PageX;
+                if (VPageIdx != CachedVPageIdx)
+                {
+                    CachedVPageIdx = VPageIdx;
+                    CachedPageEntry = PageTable.Load<FVSMVirtualPageEntryGPU>(VPageIdx * sizeof(FVSMVirtualPageEntryGPU)).PackedEntry;
+                }
+                // Route virtual shadow texel to allocated physical 128x128 tile!
+                if ((CachedPageEntry & 2u) != 0u)
+                {
+                    float w0 = float(E0) * InvFixedArea2;
+                    float w1 = float(E1) * InvFixedArea2;
+                    float w2 = 1.0 - w0 - w1;
+                    float Z = saturate(w0 * Z0 + w1 * Z1 + w2 * Z2);
+                    if (Z > 0.0)
+                    {
+                        uint PhysPage  = CachedPageEntry >> 16u;
+                        uint PhysTileX = PhysPage % max(U.PhysicalPoolPagesX, 1u);
+                        uint PhysTileY = PhysPage / max(U.PhysicalPoolPagesX, 1u);
+                        uint LocalX    = uint(vx) % U.PageTexelSize;
+                        uint2 PhysPx   = uint2(PhysTileX * U.PageTexelSize + LocalX, PhysTileY * U.PageTexelSize + LocalY);
+                        if (PhysPx.x < PoolDimPx && PhysPx.y < PoolDimPx)
+                        {
+                            uint FlatPhys = PhysPx.y * PoolDimPx + PhysPx.x;
+                            uint PrevBits = 0u;
+                            PhysPool.InterlockedMax(FlatPhys * sizeof(FUIntElemGPU), asuint(Z), PrevBits);
+                        }
+                    }
+                }
+            }
+            E0 += StepX0;
+            E1 += StepX1;
+            E2 += StepX2;
+        }
+        RowE0 += StepY0;
+        RowE1 += StepY1;
+        RowE2 += StepY2;
+    }
+}
