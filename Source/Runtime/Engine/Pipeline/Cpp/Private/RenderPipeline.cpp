@@ -62,6 +62,7 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !ReLAXDenoiserPass.Initialize(RHI) ||
         !BilateralDenoiserPass.Initialize(RHI) ||
         !DLRRPass.Initialize(RHI) ||
+        !SpecularReflectionPass.Initialize(RHI) ||
         !LightingCompositePass.Initialize(RHI) ||
         !SkyAndCloudPass.Initialize(RHI) ||
         !TranslucencyPass.Initialize(RHI) ||
@@ -74,6 +75,9 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         !RayTracingSVGFDenoiserPass.Initialize(RHI) ||
         !RayTracingReBLURDenoiserPass.Initialize(RHI) ||
         !RayTracingDLRRDenoiserPass.Initialize(RHI) ||
+        !AccumulationDoFPass.Initialize(RHI) ||
+        !AutoExposurePass.Initialize(RHI) ||
+        !SPDBloomPass.Initialize(RHI) ||
         !ToneMapPass.Initialize(RHI, FinalOutputFormat) ||
         !PinInspectPass.Initialize(RHI, FinalOutputFormat))
     {
@@ -142,9 +146,32 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
         GraphAsset.SetStageImpl("TemporalAA", "TAAPass");
     }
 
-    GraphAsset.EnsureStageEntry("RayTracingCore", "ReSTIRPTPass", 320.0f, 200.0f);
-    GraphAsset.EnsureStageEntry("RayTracingAccumulation", "ProgressiveAccumulationPass", 600.0f, 200.0f);
-    GraphAsset.EnsureStageEntry("RayTracingDenoiser", "RayTracingSVGFDenoiserPass", 880.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("DynamicWind",            "DynamicWindPass",        40.0f,  380.0f);
+    GraphAsset.EnsureStageEntry("GPUSceneUpdate",         "GPUSceneSyncPass",       320.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("SpecularReflection",     "SpecularReflectionPass", 1440.0f, 80.0f);
+    GraphAsset.EnsureStageEntry("ParticleSimulation",     "ParticleSimulationPass", 2000.0f, 460.0f);
+    GraphAsset.EnsureStageEntry("AccumulationDoF",        "AccumulationDoFPass",    3120.0f, 210.0f);
+    GraphAsset.EnsureStageEntry("EyeAdaptation",          "AutoExposurePass",       3400.0f, 80.0f);
+    GraphAsset.EnsureStageEntry("SPDBloom",               "SPDBloomPass",           3400.0f, 340.0f);
+    GraphAsset.EnsureStageEntry("RayTracingCore",         "ReSTIRPTPass",           600.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("RayTracingAccumulation", "ProgressiveAccumulationPass", 880.0f, 200.0f);
+    GraphAsset.EnsureStageEntry("RayTracingDenoiser",     "RayTracingSVGFDenoiserPass", 1160.0f, 200.0f);
+    {
+        const auto CurEdges = GraphAsset.SnapshotEdges();
+        auto HasEdgeTo = [&](const char* StageId)
+        {
+            for (const auto& E : CurEdges)
+            {
+                if (E.ToStage == StageId || E.FromStage == StageId) return true;
+            }
+            return false;
+        };
+        if (!HasEdgeTo("GPUSceneUpdate") || !HasEdgeTo("SpecularReflection") ||
+            !HasEdgeTo("SPDBloom") || !HasEdgeTo("EyeAdaptation") || !HasEdgeTo("AccumulationDoF"))
+        {
+            GraphAsset.SetEdges(FRenderGraphAsset::BuildDefaultEdges(GraphAsset.GetPipelineMode()));
+        }
+    }
     bInitialized = true;
     return true;
 }
@@ -170,6 +197,8 @@ void FRenderPipeline::ResetHistoryResources_RenderThread()
     SVGFDenoiserPass.ResetHistoryResources();
     ReLAXDenoiserPass.ResetHistoryResources();
     LightingCompositePass.ResetHistoryResources();
+    SpecularReflectionPass.ResetHistoryResources();
+    AutoExposurePass.ResetHistoryResources();
     TAAPass.ResetHistoryResources();
     ProgressiveAccumPass.ResetHistoryResources();
     RayTracingSVGFDenoiserPass.ResetHistoryResources();
@@ -188,6 +217,9 @@ void FRenderPipeline::Shutdown()
     ResetHistoryResources_RenderThread();
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
+    SPDBloomPass.Shutdown();
+    AutoExposurePass.Shutdown();
+    AccumulationDoFPass.Shutdown();
     RayTracingDLRRDenoiserPass.Shutdown();
     RayTracingReBLURDenoiserPass.Shutdown();
     RayTracingSVGFDenoiserPass.Shutdown();
@@ -200,6 +232,7 @@ void FRenderPipeline::Shutdown()
     TranslucencyPass.Shutdown();
     SkyAndCloudPass.Shutdown();
     LightingCompositePass.Shutdown();
+    SpecularReflectionPass.Shutdown();
     DLRRPass.Shutdown();
     BilateralDenoiserPass.Shutdown();
     ReLAXDenoiserPass.Shutdown();
@@ -272,7 +305,7 @@ void FRenderPipeline::RegisterAllStages()
     PassTimestampNames.clear();
     StageExecutors.clear();
 
-    auto AddStage = [&](const FString& Id, FText Name, bool bAllowNull, EPipelineDomain Domain, const FString& DefaultImpl, TArray<FString> Impls)
+    auto AddStage = [&](const FString& Id, FText Name, bool bAllowNull, EPipelineDomain Domain, const FString& DefaultImpl, TArray<FString> Impls, uint32 TierIdx, ERHIQueueType Queue)
     {
         FRenderStageSlot Slot;
         Slot.StageId = Id;
@@ -281,31 +314,41 @@ void FRenderPipeline::RegisterAllStages()
         Slot.Domain = Domain;
         Slot.DefaultPassTypeName = DefaultImpl;
         Slot.AvailablePassTypeNames = std::move(Impls);
+        Slot.TierIndex = TierIdx;
+        Slot.PreferredQueue = Queue;
         Reg.RegisterStageSlot(Slot);
         NullPasses.emplace(Id, std::make_unique<FNullRenderPass>(Id));
     };
 
-    AddStage("SkeletalSkinning",       LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  EPipelineDomain::Shared,        "SkeletalSkinningPass",         { "SkeletalSkinningPass" });
-    AddStage("DynamicWind",            LOCTEXT("Stage_DynamicWind", "物理风场阶段"),        true,  EPipelineDomain::Shared,        "DynamicWindPass",              { "DynamicWindPass" });
-    AddStage("Visibility",             LOCTEXT("Stage_Visibility", "可见性阶段"),           false, EPipelineDomain::Rasterization, "GPUDrivenVisibilityPass",      { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" });
-    AddStage("DeferredDecal",          LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  EPipelineDomain::Shared,        "DeferredDecalPass",            { "DeferredDecalPass" });
-    AddStage("Shadow",                 LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  EPipelineDomain::Rasterization, "CascadedShadowPass",           { "CascadedShadowPass", "VirtualShadowMapPass" });
-    AddStage("DeferredLighting",       LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, EPipelineDomain::Rasterization, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "MegaLightsPass", "StandardDeferredLightingPass" });
-    AddStage("GlobalIllumination",     LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  EPipelineDomain::Rasterization, "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" });
-    AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass" });
-    AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" });
-    AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "ReSTIRPTPass",                 { "ReSTIRPTPass", "UnbiasedPathTracerPass", "DirectRayTracingPass" });
-    AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" });
-    AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass", "RayTracingReBLURDenoiserPass", "RayTracingDLRRDenoiserPass" });
-    AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" });
-    AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" });
-    AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌阶段"),       true,  EPipelineDomain::Shared,        "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" });
-    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域重建与超分阶段"),   true,  EPipelineDomain::Rasterization, DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", { "DLSSPass", "TSRPass", "DLRRDenoiserPass", "TAAPass" });
-    AddStage("PostProcess",            LOCTEXT("Stage_PostProcess", "后处理链阶段"),        true,  EPipelineDomain::Shared,        "ToneMappingPass",              { "ToneMappingPass" });
+    AddStage("SkeletalSkinning",       LOCTEXT("Stage_Skinning", "骨骼蒙皮阶段"),           true,  EPipelineDomain::Shared,        "SkeletalSkinningPass",         { "SkeletalSkinningPass" }, 1, ERHIQueueType::Graphics);
+    AddStage("DynamicWind",            LOCTEXT("Stage_DynamicWind", "物理风场阶段"),        true,  EPipelineDomain::Shared,        "DynamicWindPass",              { "DynamicWindPass" }, 1, ERHIQueueType::AsyncCompute);
+    AddStage("GPUSceneUpdate",         LOCTEXT("Stage_GPUScene", "GPU 场景同步阶段"),       false, EPipelineDomain::Shared,        "GPUSceneSyncPass",             { "GPUSceneSyncPass" }, 2, ERHIQueueType::Graphics);
+    AddStage("Visibility",             LOCTEXT("Stage_Visibility", "可见性阶段"),           false, EPipelineDomain::Rasterization, "GPUDrivenVisibilityPass",      { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" }, 3, ERHIQueueType::Graphics);
+    AddStage("Shadow",                 LOCTEXT("Stage_Shadow", "阴影阶段"),                 true,  EPipelineDomain::Rasterization, "CascadedShadowPass",           { "CascadedShadowPass", "VirtualShadowMapPass" }, 3, ERHIQueueType::Graphics);
+    AddStage("DeferredDecal",          LOCTEXT("Stage_Decal", "延迟贴花阶段"),              true,  EPipelineDomain::Shared,        "DeferredDecalPass",            { "DeferredDecalPass" }, 4, ERHIQueueType::Graphics);
+    AddStage("DeferredLighting",       LOCTEXT("Stage_DeferredLighting", "延迟光照阶段"),   false, EPipelineDomain::Rasterization, "ClusteredDeferredLightingPass",{ "ClusteredDeferredLightingPass", "MegaLightsPass", "StandardDeferredLightingPass" }, 5, ERHIQueueType::Graphics);
+    AddStage("GlobalIllumination",     LOCTEXT("Stage_GlobalIllumination", "全局光照阶段"), true,  EPipelineDomain::Rasterization, "ReSTIRGIPass",                  { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass" }, 5, ERHIQueueType::Graphics);
+    AddStage("GIDenoiser",             LOCTEXT("Stage_GIDenoiser", "GI 降噪阶段"),          true,  EPipelineDomain::Rasterization, "SVGFDenoiserPass",              { "SVGFDenoiserPass", "ReLAXDenoiserPass", "BilateralDenoiserPass" }, 6, ERHIQueueType::Graphics);
+    AddStage("SpecularReflection",     LOCTEXT("Stage_SpecularRefl", "镜面反射阶段"),       true,  EPipelineDomain::Rasterization, "SpecularReflectionPass",        { "SpecularReflectionPass" }, 6, ERHIQueueType::Graphics);
+    AddStage("LightingComposite",      LOCTEXT("Stage_Composite", "光照合成阶段"),          true,  EPipelineDomain::Rasterization, "LightingCompositePass",         { "LightingCompositePass" }, 7, ERHIQueueType::Graphics);
+    AddStage("RayTracingCore",         LOCTEXT("Stage_RTCore", "光追核心阶段"),             false, EPipelineDomain::RayTracing,    "ReSTIRPTPass",                 { "ReSTIRPTPass", "UnbiasedPathTracerPass", "DirectRayTracingPass" }, 3, ERHIQueueType::Graphics);
+    AddStage("RayTracingAccumulation", LOCTEXT("Stage_RTAccum", "光追累积阶段"),            true,  EPipelineDomain::RayTracing,    "ProgressiveAccumulationPass",  { "ProgressiveAccumulationPass" }, 4, ERHIQueueType::Graphics);
+    AddStage("RayTracingDenoiser",     LOCTEXT("Stage_RTDenoiser", "光追降噪阶段"),         true,  EPipelineDomain::RayTracing,    "RayTracingSVGFDenoiserPass",   { "RayTracingSVGFDenoiserPass", "RayTracingReBLURDenoiserPass", "RayTracingDLRRDenoiserPass" }, 5, ERHIQueueType::Graphics);
+    AddStage("SkyAndCloud",            LOCTEXT("Stage_SkyCloud", "大气与体积云阶段"),       true,  EPipelineDomain::Shared,        "SkyAndCloudPass",              { "SkyAndCloudPass" }, 8, ERHIQueueType::Graphics);
+    AddStage("ParticleSimulation",     LOCTEXT("Stage_ParticleSim", "粒子仿真阶段"),        true,  EPipelineDomain::Shared,        "ParticleSimulationPass",       { "ParticleSimulationPass" }, 8, ERHIQueueType::AsyncCompute);
+    AddStage("Translucency",           LOCTEXT("Stage_Translucency", "半透明阶段"),         true,  EPipelineDomain::Shared,        "TranslucencyPass",             { "TranslucencyPass" }, 9, ERHIQueueType::Graphics);
+    AddStage("ParticleAndBillboard",   LOCTEXT("Stage_Particle", "粒子与公告牌绘制"),       true,  EPipelineDomain::Shared,        "ParticleAndBillboardPass",     { "ParticleAndBillboardPass" }, 10, ERHIQueueType::Graphics);
+    AddStage("TemporalAA",             LOCTEXT("Stage_TemporalAA", "时域重建与超分阶段"),   true,  EPipelineDomain::Rasterization, DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", { "DLSSPass", "TSRPass", "DLRRDenoiserPass", "TAAPass" }, 11, ERHIQueueType::Graphics);
+    AddStage("AccumulationDoF",        LOCTEXT("Stage_DoF", "物理景深阶段"),                true,  EPipelineDomain::Shared,        "AccumulationDoFPass",          { "AccumulationDoFPass" }, 12, ERHIQueueType::Graphics);
+    AddStage("EyeAdaptation",          LOCTEXT("Stage_EyeAdapt", "自动曝光阶段"),           true,  EPipelineDomain::Shared,        "AutoExposurePass",             { "AutoExposurePass" }, 13, ERHIQueueType::AsyncCompute);
+    AddStage("SPDBloom",               LOCTEXT("Stage_SPDBloom", "SPD 泛光阶段"),           true,  EPipelineDomain::Shared,        "SPDBloomPass",                 { "SPDBloomPass" }, 13, ERHIQueueType::Graphics);
+    AddStage("PostProcess",            LOCTEXT("Stage_PostProcess", "色调映射阶段"),        true,  EPipelineDomain::Shared,        "ToneMappingPass",              { "ToneMappingPass" }, 14, ERHIQueueType::Graphics);
 }
 
 void FRenderPipeline::RegisterBuiltinPasses()
 {
+    RegisterPassInstance("GPUSceneSyncPass", &GPUSceneSyncPass,
+        { "GPUScene_DynamicSync" });
     RegisterPassInstance("SkeletalSkinningPass", &SkeletalSkinningPass,
         { "Skeletal_ComputeSkinning", "Skeletal_GBufferDraw", "Vegetation_GBufferDraw" });
     RegisterPassInstance("ForwardVisibilityPass", &ForwardVisPass,
@@ -345,15 +388,19 @@ void FRenderPipeline::RegisterBuiltinPasses()
         { "Bilateral_Pass0", "Bilateral_Pass1" });
     RegisterPassInstance("DLRRDenoiserPass", &DLRRPass,
         { "DLRR_GuidePack", "NVIDIA_DLRR_UnifiedEvaluate" });
-    RegisterPassInstance("LightingCompositePass", &LightingCompositePass,
+    RegisterPassInstance("SpecularReflectionPass", &SpecularReflectionPass,
         { "IBL_IntegrateBRDFLUT", "IBL_GenerateSkyMip0", "IBL_PrefilterSkyGGX",
-          "SpecularReflectionPass", "SpecReflTemporalPass", "LightingCompositePass" });
+          "SpecularReflectionPass", "SpecularReSTIRSpatialPass", "SpecReflTemporalPass" });
+    RegisterPassInstance("LightingCompositePass", &LightingCompositePass,
+        { "LightingCompositePass" });
     RegisterPassInstance("SkyAndCloudPass", &SkyAndCloudPass,
         { "SkyAndCloudPass" });
+    RegisterPassInstance("ParticleSimulationPass", &ParticleSimulationPass,
+        { "Particle_Simulate" });
     RegisterPassInstance("TranslucencyPass", &TranslucencyPass,
         { "TranslucencyPass" });
     RegisterPassInstance("ParticleAndBillboardPass", &ParticleAndBillboardPass,
-        { "Particle_Simulate", "Particle_RenderBillboards", "Billboard_Render" });
+        { "Particle_RenderBillboards", "Billboard_Render" });
     RegisterPassInstance("DynamicWindPass", &DynamicWindPass,
         { "DynamicWind_IntegrateSprings" });
     RegisterPassInstance("VirtualShadowMapPass", &VirtualShadowMapPass,
@@ -382,11 +429,14 @@ void FRenderPipeline::RegisterBuiltinPasses()
         { "ReBLUR_PrePass", "ReBLUR_Temporal", "ReBLUR_HistoryFix", "ReBLUR_MainBlur", "ReBLUR_PostBlur" });
     RegisterPassInstance("RayTracingDLRRDenoiserPass", &RayTracingDLRRDenoiserPass,
         { "RT_DLRR_GuidePack", "NVIDIA_RT_DLRR_Evaluate" });
+    RegisterPassInstance("AccumulationDoFPass", &AccumulationDoFPass,
+        { "DoF_GatherBokeh" });
+    RegisterPassInstance("AutoExposurePass", &AutoExposurePass,
+        { "AutoExposure_ClearHistogram", "AutoExposure_BuildHistogram", "AutoExposure_Adapt", "AutoExposure_Readback" });
+    RegisterPassInstance("SPDBloomPass", &SPDBloomPass,
+        { "SPDBloom_Downsample4Mips", "SPDBloom_Upsample_2", "SPDBloom_Upsample_1", "SPDBloom_Upsample_0" });
     RegisterPassInstance("ToneMappingPass", &ToneMapPass,
-        { "Bloom_Extract",
-          "Bloom_Downsample_1", "Bloom_Downsample_2", "Bloom_Downsample_3", "Bloom_Downsample_4",
-          "Bloom_Upsample_3", "Bloom_Upsample_2", "Bloom_Upsample_1", "Bloom_Upsample_0",
-          "ToneMappingPass" });
+        { "ToneMappingPass" });
 }
 
 void FRenderPipeline::RegisterBuiltinExecutors()
@@ -399,22 +449,69 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         }
     });
 
+    struct FCompositeHistoryFrameState
+    {
+        FRDGTextureHandle PrevCompositeHDR;
+        FRDGTextureHandle CurrCompositeHDR;
+        bool bInitialized = false;
+    };
+
+    auto EnsureCompositeHistoryFrames = [](FRenderStageBuildContext& Ctx) -> FCompositeHistoryFrameState
+    {
+        if (const auto* Existing = Ctx.Blackboard.Find<FCompositeHistoryFrameState>(); Existing && Existing->bInitialized)
+        {
+            return *Existing;
+        }
+        const uint32 W = static_cast<uint32>(std::max(1, Ctx.View.ViewportSize.X));
+        const uint32 H = static_cast<uint32>(std::max(1, Ctx.View.ViewportSize.Y));
+        FCompositeHistoryFrameState State;
+        Ctx.ViewportState.EnsureCompositeHistory(W, H);
+        const uint32 PrevIdx = Ctx.ViewportState.CompositeHistoryIdx;
+        const uint32 CurrIdx = 1u - Ctx.ViewportState.CompositeHistoryIdx;
+        if (Ctx.ViewportState.bCompositeHistoryValid[PrevIdx] && PrevIdx != CurrIdx && Ctx.ViewportState.CompositeHistory[PrevIdx])
+        {
+            State.PrevCompositeHDR = Ctx.Builder.RegisterExternalTexture(
+                "CompositeHDR_Prev", Ctx.ViewportState.CompositeHistory[PrevIdx], ERHIAccess::SRVCompute);
+        }
+        if (Ctx.ViewportState.CompositeHistory[CurrIdx])
+        {
+            State.CurrCompositeHDR = Ctx.Builder.RegisterExternalTexture(
+                "CompositeHDR_Curr", Ctx.ViewportState.CompositeHistory[CurrIdx],
+                Ctx.ViewportState.bCompositeHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+            Ctx.Builder.QueueTextureExtraction(State.CurrCompositeHDR, ERHIAccess::SRVCompute);
+            Ctx.ViewportState.bCompositeHistoryValid[CurrIdx] = true;
+            Ctx.ViewportState.CompositeHistoryIdx = CurrIdx;
+        }
+        State.bInitialized = true;
+        Ctx.Blackboard.Set<FCompositeHistoryFrameState>(State);
+        Ctx.Blackboard.SetTexture("PrevCompositeHDR", State.PrevCompositeHDR);
+        Ctx.Blackboard.SetTexture("CurrCompositeHDR", State.CurrCompositeHDR);
+        return State;
+    };
+
     RegisterStageExecutor("DynamicWind", [this](FRenderStageBuildContext& Ctx)
     {
         if (Ctx.ImplTypeName == "DynamicWindPass")
         {
             const float Dt = std::max(0.0f, Ctx.View.TimeSeconds - Ctx.View.PrevTimeSeconds);
-            DynamicWindPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View.TimeSeconds, Dt, Ctx.FrameIndex, ERHIQueueType::AsyncCompute);
+            const FRDGBufferHandle WindBuf = DynamicWindPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View.TimeSeconds, Dt, Ctx.FrameIndex, ERHIQueueType::AsyncCompute);
+            if (WindBuf.IsValid())
+            {
+                Ctx.Blackboard.SetBuffer("WindSpringBuffer", WindBuf);
+            }
+        }
+    });
+
+    RegisterStageExecutor("GPUSceneUpdate", [this](FRenderStageBuildContext& Ctx)
+    {
+        if (Ctx.ImplTypeName == "GPUSceneSyncPass" && GDynamicRHI)
+        {
+            GPUSceneSyncPass.AddToRDG(Ctx.Builder, *GDynamicRHI, Ctx.GPUScene, Ctx.Scene, SkeletalSkinningPass.GetRTInputs(), Ctx.FrameIndex);
         }
     });
 
     RegisterStageExecutor("Visibility", [this](FRenderStageBuildContext& Ctx)
     {
-        if (GDynamicRHI)
-        {
-            Ctx.GPUScene.AddDynamicSyncToRDG(Ctx.Builder, *GDynamicRHI, Ctx.Scene, SkeletalSkinningPass.GetRTInputs(), Ctx.FrameIndex);
-        }
-
         FRDGTextureHandle HiZHandle;
         const bool bUseGPUDriven = (Ctx.ImplTypeName != "ForwardVisibilityPass") && Ctx.GPUScene.IsValid();
         FGBufferTargets GBuffer = bUseGPUDriven
@@ -541,40 +638,23 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         Ctx.Blackboard.PublishPin("SceneColorHDR", DirectHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
 
-    RegisterStageExecutor("GlobalIllumination", [this](FRenderStageBuildContext& Ctx)
+    RegisterStageExecutor("GlobalIllumination", [this, EnsureCompositeHistoryFrames](FRenderStageBuildContext& Ctx)
     {
         const auto& GIModeState = Ctx.Blackboard.GetOrCreate<FGIFrameModeState>();
-        const uint32 W = static_cast<uint32>(std::max(1, Ctx.View.ViewportSize.X));
-        const uint32 H = static_cast<uint32>(std::max(1, Ctx.View.ViewportSize.Y));
         const FCascadedShadowData* ShadowPtr = Ctx.Blackboard.Find<FCascadedShadowData>();
         const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
         const FRDGTextureHandle HiZHandle = Ctx.GetInputTexture("HiZPyramid", "HiZPyramid");
         const FRDGTextureHandle DirectHDR = Ctx.GetInputTexture("DirectHDR", "SceneColorHDR");
 
         FRDGTextureHandle PrevCompositeHDR;
-        FRDGTextureHandle CurrCompositeHDR;
         if (GIModeState.bUseComposite)
         {
-            Ctx.ViewportState.EnsureCompositeHistory(W, H);
-            const uint32 PrevIdx = Ctx.ViewportState.CompositeHistoryIdx;
-            const uint32 CurrIdx = 1u - Ctx.ViewportState.CompositeHistoryIdx;
-            if ((GIModeState.bUseSSGI || GIModeState.bUseReSTIR) && Ctx.ViewportState.bCompositeHistoryValid[PrevIdx] && PrevIdx != CurrIdx && Ctx.ViewportState.CompositeHistory[PrevIdx])
+            const auto Hist = EnsureCompositeHistoryFrames(Ctx);
+            if (GIModeState.bUseSSGI || GIModeState.bUseReSTIR)
             {
-                PrevCompositeHDR = Ctx.Builder.RegisterExternalTexture(
-                    "CompositeHDR_Prev", Ctx.ViewportState.CompositeHistory[PrevIdx], ERHIAccess::SRVCompute);
-            }
-            if (Ctx.ViewportState.CompositeHistory[CurrIdx])
-            {
-                CurrCompositeHDR = Ctx.Builder.RegisterExternalTexture(
-                    "CompositeHDR_Curr", Ctx.ViewportState.CompositeHistory[CurrIdx],
-                    Ctx.ViewportState.bCompositeHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
-                Ctx.Builder.QueueTextureExtraction(CurrCompositeHDR, ERHIAccess::SRVCompute);
-                Ctx.ViewportState.bCompositeHistoryValid[CurrIdx] = true;
-                Ctx.ViewportState.CompositeHistoryIdx = CurrIdx;
+                PrevCompositeHDR = Hist.PrevCompositeHDR;
             }
         }
-        Ctx.Blackboard.SetTexture("PrevCompositeHDR", PrevCompositeHDR);
-        Ctx.Blackboard.SetTexture("CurrCompositeHDR", CurrCompositeHDR);
 
         SSGIPass.MaxBounces = GIMaxBounces;
         ReSTIRGIPass.MaxBounces = GIMaxBounces;
@@ -652,28 +732,62 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         }
     });
 
-    RegisterStageExecutor("LightingComposite", [this](FRenderStageBuildContext& Ctx)
+    RegisterStageExecutor("SpecularReflection", [this, EnsureCompositeHistoryFrames](FRenderStageBuildContext& Ctx)
+    {
+        if (Ctx.ImplTypeName != "SpecularReflectionPass")
+        {
+            return;
+        }
+        const auto& GIModeState = Ctx.Blackboard.GetOrCreate<FGIFrameModeState>();
+        const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        const auto Hist = EnsureCompositeHistoryFrames(Ctx);
+        const float SkyIBLScale = (Ctx.Scene.DirectionalLight.Intensity > 1e-4f)
+            ? std::min(Ctx.Scene.DirectionalLight.Intensity / 2.0f, 1.0f)
+            : 0.0f;
+        const bool bUnifiedDLRR = (Ctx.GetStageImpl("TemporalAA", "DLSSPass") == "DLRRDenoiserPass") &&
+                                  DLRRPass.IsHardwareActive();
+        FRHIBufferRef SharedSHARCUBuf = GIModeState.bUseReSTIR ? ReSTIRGIPass.GetActiveSHARCUniformBuffer(Ctx.FrameIndex) : nullptr;
+        FRHIBufferRef SharedSHARCTbl  = GIModeState.bUseReSTIR ? ReSTIRGIPass.GetSHARCTableBuffer() : nullptr;
+
+        const FSpecularReflectionOutput SpecOut = SpecularReflectionPass.AddToRDG(
+            Ctx.Builder, GBuffer, Hist.PrevCompositeHDR, Ctx.View, SkyIBLScale,
+            &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex, !bUnifiedDLRR, SharedSHARCUBuf, SharedSHARCTbl);
+        if (SpecOut.SpecularHDR.IsValid())
+        {
+            Ctx.SetOutputTexture("SpecularReflectionHDR", SpecOut.SpecularHDR);
+            Ctx.Blackboard.PublishPin("SpecularReflectionHDR", SpecOut.SpecularHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        }
+        if (SpecOut.BRDFLUT.IsValid())
+        {
+            Ctx.SetOutputTexture("IBL_BRDFLUT", SpecOut.BRDFLUT);
+        }
+    });
+
+    RegisterStageExecutor("LightingComposite", [this, EnsureCompositeHistoryFrames](FRenderStageBuildContext& Ctx)
     {
         const auto& GIModeState = Ctx.Blackboard.GetOrCreate<FGIFrameModeState>();
         const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
         const FRDGTextureHandle DirectHDR = Ctx.GetInputTexture("DirectHDR", "SceneColorHDR");
         const FRDGTextureHandle SSGIHandle = Ctx.GetInputTexture("SSGIIrradiance", "SSGIIrradiance");
         const FRDGTextureHandle DDGIHandle = Ctx.GetInputTexture("DDGIIrradiance", "DDGIIrradiance");
-        const FRDGTextureHandle PrevCompositeHDR = Ctx.Blackboard.GetTexture("PrevCompositeHDR");
-        const FRDGTextureHandle CurrCompositeHDR = Ctx.Blackboard.GetTexture("CurrCompositeHDR");
+        const FRDGTextureHandle SpecReflHDR = Ctx.GetInputTexture("SpecularReflectionHDR", "SpecularReflectionHDR");
+        const FRDGTextureHandle BRDFLUT = Ctx.Blackboard.GetTexture("IBL_BRDFLUT");
         FRDGTextureHandle FinalHDR = DirectHDR;
 
-        if (GIModeState.bUseComposite && CurrCompositeHDR.IsValid())
+        if (GIModeState.bUseComposite)
         {
-            const float SkyIBLScale = (Ctx.Scene.DirectionalLight.Intensity > 1e-4f)
-                ? std::min(Ctx.Scene.DirectionalLight.Intensity / 2.0f, 1.0f)
-                : 0.0f;
-            const bool bUnifiedDLRR = (Ctx.GetStageImpl("TemporalAA", "DLSSPass") == "DLRRDenoiserPass") &&
-                                      DLRRPass.IsHardwareActive();
-            FRHIBufferRef SharedSHARCUBuf = GIModeState.bUseReSTIR ? ReSTIRGIPass.GetActiveSHARCUniformBuffer(Ctx.FrameIndex) : nullptr;
-            FRHIBufferRef SharedSHARCTbl  = GIModeState.bUseReSTIR ? ReSTIRGIPass.GetSHARCTableBuffer() : nullptr;
-            LightingCompositePass.AddToRDG(Ctx.Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, CurrCompositeHDR, Ctx.View, GIModeState.GIMode, GIIntensity, SkyIBLScale, PrevCompositeHDR, &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex, !bUnifiedDLRR, SharedSHARCUBuf, SharedSHARCTbl);
-            FinalHDR = CurrCompositeHDR;
+            const auto Hist = EnsureCompositeHistoryFrames(Ctx);
+            if (Hist.CurrCompositeHDR.IsValid())
+            {
+                const float SkyIBLScale = (Ctx.Scene.DirectionalLight.Intensity > 1e-4f)
+                    ? std::min(Ctx.Scene.DirectionalLight.Intensity / 2.0f, 1.0f)
+                    : 0.0f;
+                LightingCompositePass.AddToRDG(
+                    Ctx.Builder, GBuffer, DirectHDR, SSGIHandle, DDGIHandle, Hist.CurrCompositeHDR,
+                    Ctx.View, GIModeState.GIMode, GIIntensity, SkyIBLScale,
+                    SpecReflHDR, BRDFLUT, &Ctx.Scene, &Ctx.GPUScene, Ctx.FrameIndex);
+                FinalHDR = Hist.CurrCompositeHDR;
+            }
         }
         Ctx.SetOutputTexture("CompositeHDR", FinalHDR);
         Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
@@ -692,6 +806,20 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             Ctx.Blackboard.PublishPin("SkyAndCloudHDR", SkyCloudHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
         }
         Ctx.SetOutputTexture("SkyAndCloudHDR", FinalHDR);
+    });
+
+    RegisterStageExecutor("ParticleSimulation", [this](FRenderStageBuildContext& Ctx)
+    {
+        if (Ctx.ImplTypeName == "ParticleSimulationPass")
+        {
+            FParticleSimFrameData SimData = ParticleAndBillboardPass.AddSimulationToRDG(
+                Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex, ERHIQueueType::AsyncCompute);
+            if (SimData.bValid)
+            {
+                Ctx.Blackboard.SetBuffer("ParticleBuffer", SimData.ParticleBufH);
+                Ctx.Blackboard.Set<FParticleSimFrameData>(std::move(SimData));
+            }
+        }
     });
 
     RegisterStageExecutor("Translucency", [this](FRenderStageBuildContext& Ctx)
@@ -713,7 +841,8 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         const FRDGTextureHandle FinalHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
         if (Ctx.ImplTypeName == "ParticleAndBillboardPass")
         {
-            ParticleAndBillboardPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+            const FParticleSimFrameData* SimData = Ctx.Blackboard.Find<FParticleSimFrameData>();
+            ParticleAndBillboardPass.AddRenderToRDG(Ctx.Builder, FinalHDR, GBuffer.SceneDepth, Ctx.Scene, Ctx.View, Ctx.FrameIndex, SimData);
         }
         Ctx.SetOutputTexture("ParticleHDR", FinalHDR);
         Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
@@ -775,12 +904,52 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         Ctx.Blackboard.PublishPin("TemporalAAHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
     });
 
+    RegisterStageExecutor("AccumulationDoF", [this](FRenderStageBuildContext& Ctx)
+    {
+        const FGBufferTargets& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
+        FRDGTextureHandle FinalHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
+        if (Ctx.ImplTypeName == "AccumulationDoFPass" && FinalHDR.IsValid() && GBuffer.SceneDepth.IsValid())
+        {
+            FinalHDR = AccumulationDoFPass.AddToRDG(Ctx.Builder, FinalHDR, GBuffer.SceneDepth, Ctx.View);
+        }
+        Ctx.SetOutputTexture("DoFHDR", FinalHDR);
+        Ctx.Blackboard.SetTexture("FinalHDR", FinalHDR);
+        if (FinalHDR.IsValid())
+        {
+            Ctx.Blackboard.PublishPin("DoFHDR", FinalHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+        }
+    });
+
+    RegisterStageExecutor("EyeAdaptation", [this](FRenderStageBuildContext& Ctx)
+    {
+        const FRDGTextureHandle InputHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
+        if (Ctx.ImplTypeName == "AutoExposurePass" && InputHDR.IsValid())
+        {
+            const FRDGBufferHandle ExpBuf = AutoExposurePass.AddToRDG(
+                Ctx.Builder, InputHDR, Ctx.View, Ctx.FrameIndex, ERHIQueueType::AsyncCompute);
+            if (ExpBuf.IsValid())
+            {
+                Ctx.Blackboard.SetBuffer("ExposureStateBuffer", ExpBuf);
+            }
+        }
+    });
+
+    RegisterStageExecutor("SPDBloom", [this](FRenderStageBuildContext& Ctx)
+    {
+        const FRDGTextureHandle InputHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
+        if (Ctx.ImplTypeName == "SPDBloomPass" && InputHDR.IsValid())
+        {
+            const FRDGTextureHandle BloomHDR = SPDBloomPass.AddToRDG(Ctx.Builder, InputHDR, Ctx.View);
+            if (BloomHDR.IsValid())
+            {
+                Ctx.SetOutputTexture("BloomHDR", BloomHDR);
+                Ctx.Blackboard.PublishPin("BloomHDR", BloomHDR, static_cast<uint32>(EPinInspectMode::HDRACES));
+            }
+        }
+    });
+
     RegisterStageExecutor("RayTracingCore", [this](FRenderStageBuildContext& Ctx)
     {
-        if (GDynamicRHI)
-        {
-            Ctx.GPUScene.AddDynamicSyncToRDG(Ctx.Builder, *GDynamicRHI, Ctx.Scene, SkeletalSkinningPass.GetRTInputs(), Ctx.FrameIndex);
-        }
         auto& GBuffer = Ctx.Blackboard.GetOrCreate<FGBufferTargets>();
         FPathTracingGuides Guides;
         const bool bEnableDecals = (Ctx.GetStageImpl("DeferredDecal", "DeferredDecalPass") == "DeferredDecalPass");
@@ -917,26 +1086,33 @@ void FRenderPipeline::RegisterBuiltinExecutors()
 
 void FRenderPipeline::ResetDefaultGraph()
 {
-    GraphAsset.GraphVersion = 2;
+    GraphAsset.GraphVersion = 3;
     GraphAsset.Name = "Default";
     GraphAsset.SetPipelineMode(ERenderPipelineMode::Rasterization);
     GraphAsset.ResetStages({
-        { "SkeletalSkinning",       { "SkeletalSkinningPass",            40.0f, 220.0f } },
-        { "Shadow",                 { "CascadedShadowPass",             320.0f,  60.0f } },
-        { "Visibility",             { "GPUDrivenVisibilityPass",        320.0f, 280.0f } },
-        { "DeferredDecal",          { "DeferredDecalPass",              600.0f, 280.0f } },
-        { "DeferredLighting",       { "ClusteredDeferredLightingPass",  880.0f, 100.0f } },
-        { "GlobalIllumination",     { "ReSTIRGIPass",                   880.0f, 340.0f } },
-        { "GIDenoiser",             { "SVGFDenoiserPass",              1160.0f, 340.0f } },
-        { "LightingComposite",      { "LightingCompositePass",         1440.0f, 210.0f } },
-        { "SkyAndCloud",            { "SkyAndCloudPass",               1720.0f, 210.0f } },
-        { "Translucency",           { "TranslucencyPass",              2000.0f, 210.0f } },
-        { "ParticleAndBillboard",   { "ParticleAndBillboardPass",      2280.0f, 210.0f } },
-        { "TemporalAA",             { DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", 2560.0f, 210.0f } },
-        { "RayTracingCore",         { "ReSTIRPTPass",                   320.0f, 200.0f } },
-        { "RayTracingAccumulation", { "ProgressiveAccumulationPass",    600.0f, 200.0f } },
-        { "RayTracingDenoiser",     { "RayTracingSVGFDenoiserPass",     880.0f, 200.0f } },
-        { "PostProcess",            { "ToneMappingPass",               2840.0f, 210.0f } }
+        { "SkeletalSkinning",       { "SkeletalSkinningPass",            40.0f, 140.0f } },
+        { "DynamicWind",            { "DynamicWindPass",                 40.0f, 380.0f } },
+        { "GPUSceneUpdate",         { "GPUSceneSyncPass",               320.0f, 200.0f } },
+        { "Shadow",                 { "CascadedShadowPass",             600.0f,  60.0f } },
+        { "Visibility",             { "GPUDrivenVisibilityPass",        600.0f, 300.0f } },
+        { "DeferredDecal",          { "DeferredDecalPass",              880.0f, 300.0f } },
+        { "DeferredLighting",       { "ClusteredDeferredLightingPass", 1160.0f,  80.0f } },
+        { "GlobalIllumination",     { "ReSTIRGIPass",                  1160.0f, 340.0f } },
+        { "SpecularReflection",     { "SpecularReflectionPass",        1440.0f,  80.0f } },
+        { "GIDenoiser",             { "SVGFDenoiserPass",              1440.0f, 340.0f } },
+        { "LightingComposite",      { "LightingCompositePass",         1720.0f, 210.0f } },
+        { "SkyAndCloud",            { "SkyAndCloudPass",               2000.0f, 210.0f } },
+        { "ParticleSimulation",     { "ParticleSimulationPass",        2000.0f, 460.0f } },
+        { "Translucency",           { "TranslucencyPass",              2280.0f, 210.0f } },
+        { "ParticleAndBillboard",   { "ParticleAndBillboardPass",      2560.0f, 210.0f } },
+        { "TemporalAA",             { DLSSPass.IsHardwareActive() ? "DLSSPass" : "TAAPass", 2840.0f, 210.0f } },
+        { "AccumulationDoF",        { "AccumulationDoFPass",           3120.0f, 210.0f } },
+        { "EyeAdaptation",          { "AutoExposurePass",              3400.0f,  80.0f } },
+        { "SPDBloom",               { "SPDBloomPass",                  3400.0f, 340.0f } },
+        { "RayTracingCore",         { "ReSTIRPTPass",                   600.0f, 200.0f } },
+        { "RayTracingAccumulation", { "ProgressiveAccumulationPass",    880.0f, 200.0f } },
+        { "RayTracingDenoiser",     { "RayTracingSVGFDenoiserPass",    1160.0f, 200.0f } },
+        { "PostProcess",            { "ToneMappingPass",               3680.0f, 210.0f } }
     });
     GraphAsset.SetEdges(FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMode::Rasterization));
 }
@@ -1220,6 +1396,9 @@ void FRenderPipeline::BuildFrameForViewport(
         FinalHDR = Blackboard.GetTexture("FinalHDR");
     }
 
+    const FRDGTextureHandle BloomHDR = Blackboard.GetTexture("BloomHDR");
+    const FRDGBufferHandle ExposureStateBuf = Blackboard.GetBuffer("ExposureStateBuffer");
+
     // Final PostProcess stage
     {
         FRDGBuilder::FRDGStageScope StageScope(Builder, "PostProcess");
@@ -1227,7 +1406,8 @@ void FRenderPipeline::BuildFrameForViewport(
         const FString PPImpl = (ItPP != StageImpls.end() && !ItPP->second.empty()) ? ItPP->second : "ToneMappingPass";
         if (PPImpl == "ToneMappingPass")
         {
-            ToneMapPass.AddToRDG(Builder, FinalHDR, OutputTarget, View);
+            ToneMapPass.AddToRDG(Builder, FinalHDR, OutputTarget, View, BloomHDR, ExposureStateBuf,
+                /*bExternalBloomControlled=*/true, SPDBloomPass.BloomIntensity);
         }
         else
         {

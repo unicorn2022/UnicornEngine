@@ -7,6 +7,12 @@
 #include "DynamicWindPass.h"
 #include "MegaLightsPass.h"
 #include "VirtualShadowMapPass.h"
+#include "AutoExposurePass.h"
+#include "SPDBloomPass.h"
+#include "AccumulationDoFPass.h"
+#include "SpecularReflectionPass.h"
+#include "GPUSceneSyncPass.h"
+#include "ParticleAndBillboardPass.h"
 #include "CoreMinimal.h"
 #include "Logging/LogMacros.h"
 #include "Misc/Paths.h"
@@ -480,12 +486,58 @@ int main()
 
         FRenderGraphAsset UE59Graph;
         check(UE59Graph.LoadFromFile(FPaths::ContentDir() + "/Engine/RenderGraphs/UE59_ReSTIRGI_26Stage.ugraph"));
+        check(UE59Graph.GetStageImpl("GPUSceneUpdate") == "GPUSceneSyncPass");
         check(UE59Graph.GetStageImpl("DynamicWind") == "DynamicWindPass");
         check(UE59Graph.GetStageImpl("Shadow") == "VirtualShadowMapPass");
         check(UE59Graph.GetStageImpl("DeferredLighting") == "MegaLightsPass");
         check(UE59Graph.GetStageImpl("GlobalIllumination") == "ReSTIRGIPass");
+        check(UE59Graph.GetStageImpl("SpecularReflection") == "SpecularReflectionPass");
+        check(UE59Graph.GetStageImpl("ParticleSimulation") == "ParticleSimulationPass");
         check(UE59Graph.GetStageImpl("TemporalAA") == "TSRPass");
-        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 TSR紧凑线性AlphaGuide、256桶直方图曝光、SPD单遍Bloom、薄透镜DoF与16层26阶段双队列渲染图测试");
+        check(UE59Graph.GetStageImpl("AccumulationDoF") == "AccumulationDoFPass");
+        check(UE59Graph.GetStageImpl("EyeAdaptation") == "AutoExposurePass");
+        check(UE59Graph.GetStageImpl("SPDBloom") == "SPDBloomPass");
+        check(UE59Graph.GetStageImpl("PostProcess") == "ToneMappingPass");
+
+        FRenderGraphAsset DefaultGraph;
+        check(DefaultGraph.LoadFromFile(FPaths::ContentDir() + "/Engine/RenderGraphs/Default.ugraph"));
+        const auto DefStages = DefaultGraph.SnapshotStageImpls();
+        check(DefStages.size() == 20);
+        check(DefaultGraph.GetStageImpl("GPUSceneUpdate") == "GPUSceneSyncPass");
+        check(DefaultGraph.GetStageImpl("DynamicWind") == "DynamicWindPass");
+        check(DefaultGraph.GetStageImpl("SpecularReflection") == "SpecularReflectionPass");
+        check(DefaultGraph.GetStageImpl("ParticleSimulation") == "ParticleSimulationPass");
+        check(DefaultGraph.GetStageImpl("AccumulationDoF") == "AccumulationDoFPass");
+        check(DefaultGraph.GetStageImpl("EyeAdaptation") == "AutoExposurePass");
+        check(DefaultGraph.GetStageImpl("SPDBloom") == "SPDBloomPass");
+        TArray<FString> DefIds;
+        for (const auto& [Id, _] : DefStages) DefIds.push_back(Id);
+        bool bDefCycle = false;
+        const auto OrderedDef = DefaultGraph.ComputeTopologicalStageOrder(DefIds, &bDefCycle);
+        check(!bDefCycle && OrderedDef.size() == 20);
+
+        const auto ToneSlangOut = SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.slang", "MainPS", EShaderFrequency::Pixel });
+        check(ToneSlangOut.bSuccess && !ToneSlangOut.SpirvBytes.empty());
+        check(ToneSlangOut.Reflection.PushConstantSizeBytes == 32u);
+
+        FAutoExposurePass AEPass;
+        FSPDBloomPass SPDBloomPassTest;
+        FAccumulationDoFPass DoFPassTest;
+        FSpecularReflectionPass SpecPassTest;
+        FGPUSceneSyncPass SyncPassTest;
+        FParticleSimulationPass PartSimPassTest;
+        check(AEPass.GetDesc().StageId == "EyeAdaptation");
+        check(SPDBloomPassTest.GetDesc().StageId == "SPDBloom");
+        check(DoFPassTest.GetDesc().StageId == "AccumulationDoF");
+        check(SpecPassTest.GetDesc().StageId == "SpecularReflection");
+        check(SyncPassTest.GetDesc().StageId == "GPUSceneUpdate");
+        check(PartSimPassTest.GetDesc().StageId == "ParticleSimulation");
+        check(AEPass.GetMemoryFootprint(FIntPoint(1920, 1080)).GpuPersistentBytes > 0);
+        check(SPDBloomPassTest.GetMemoryFootprint(FIntPoint(1920, 1080)).GpuTransientEstBytes > 0);
+        check(DoFPassTest.GetMemoryFootprint(FIntPoint(1920, 1080)).GpuTransientEstBytes > 0);
+        check(SpecPassTest.GetMemoryFootprint(FIntPoint(1920, 1080)).GpuPersistentBytes > 0);
+        check(PartSimPassTest.GetMemoryFootprint(FIntPoint(1920, 1080)).GpuPersistentBytes > 0);
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 TSR紧凑线性AlphaGuide、256桶直方图自动曝光、SPD单遍Bloom、薄透镜DoF与20阶段双队列渲染图测试");
     }
 
     // Sprint2-01 [P0][ReSTIR GI]: Native 32B Hot Reservoir full-pipeline cutover & 0-Cold-Buffer x1 reconstruction
@@ -942,16 +994,16 @@ int main()
             { "RayTracingDenoiser", { "RayTracingSVGFDenoiserPass", 960.0f, 200.0f } }
         });
         const auto RTEdges = FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMode::RayTracing);
-        bool bHasDenoiserEdge = false;
+        bool bHasDenoiserToSky = false;
+        bool bHasBloomToPP = false;
+        bool bHasAEToPP = false;
         for (const auto& E : RTEdges)
         {
-            if (E.FromStage == "RayTracingDenoiser" && E.ToStage == "PostProcess")
-            {
-                bHasDenoiserEdge = true;
-                break;
-            }
+            if (E.FromStage == "RayTracingDenoiser" && E.ToStage == "SkyAndCloud") bHasDenoiserToSky = true;
+            if (E.FromStage == "SPDBloom" && E.ToStage == "PostProcess") bHasBloomToPP = true;
+            if (E.FromStage == "EyeAdaptation" && E.ToStage == "PostProcess") bHasAEToPP = true;
         }
-        check(bHasDenoiserEdge);
+        check(bHasDenoiserToSky && bHasBloomToPP && bHasAEToPP);
         PTGraph.SetEdges(RTEdges);
         const FString TestPath = FPaths::CacheDir() + "/Tests/PTGraphRoundtrip.ugraph";
         check(PTGraph.SaveToFile(TestPath));

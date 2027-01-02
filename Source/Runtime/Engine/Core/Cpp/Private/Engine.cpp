@@ -658,6 +658,12 @@ FEngineInitParams UEngine::ParseCommandLine(int Argc, char** Argv, bool bIsEdito
         else if (std::strcmp(Argv[i], "--pt-core") == 0) P.PTCoreOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--pt-accum") == 0) P.PTAccumOverride = Argv[++i];
         else if (std::strcmp(Argv[i], "--pt-denoiser") == 0) P.PTDenoiserOverride = Argv[++i];
+        else if (std::strcmp(Argv[i], "--render-graph") == 0) P.RenderGraphOverride = Argv[++i];
+        else if (std::strcmp(Argv[i], "--auto-exposure") == 0) P.AutoExposureOverride = Argv[++i];
+        else if (std::strcmp(Argv[i], "--bloom") == 0) P.BloomOverride = Argv[++i];
+        else if (std::strcmp(Argv[i], "--specular") == 0) P.SpecularOverride = Argv[++i];
+        else if (std::strcmp(Argv[i], "--dof-aperture") == 0) P.DoFApertureOverride = std::strtof(Argv[++i], nullptr);
+        else if (std::strcmp(Argv[i], "--dof-focus") == 0) P.DoFFocusOverride = std::strtof(Argv[++i], nullptr);
         else if (std::strcmp(Argv[i], "--pt-spp") == 0) P.PTSPP = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 1, 16));
         else if (std::strcmp(Argv[i], "--pt-bounces") == 0) P.PTBounces = static_cast<uint32>(std::clamp(std::atoi(Argv[++i]), 1, 16));
         else if (std::strcmp(Argv[i], "--pt-accum-frames") == 0) P.PTAccumFrames = static_cast<uint32>(std::max(1, std::atoi(Argv[++i])));
@@ -898,6 +904,10 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         return 4;
     }
 
+    if (!InitParams.RenderGraphOverride.empty())
+    {
+        Pipeline.LoadGraphAsset(InitParams.RenderGraphOverride);
+    }
     if (!InitParams.VisibilityOverride.empty())
     {
         Pipeline.GetGraphAsset().SetStageImpl("Visibility",
@@ -1020,6 +1030,29 @@ int32 UEngine::Run(const FEngineInitParams& Params)
         else if (InitParams.PTDenoiserOverride == "dlrr")
             DNImpl = "RayTracingDLRRDenoiserPass";
         Pipeline.GetGraphAsset().SetStageImpl("RayTracingDenoiser", DNImpl);
+    }
+    if (!InitParams.AutoExposureOverride.empty())
+    {
+        Pipeline.GetGraphAsset().SetStageImpl("EyeAdaptation",
+            (InitParams.AutoExposureOverride == "off") ? "NullRenderPass" : "AutoExposurePass");
+    }
+    if (!InitParams.BloomOverride.empty())
+    {
+        Pipeline.GetGraphAsset().SetStageImpl("SPDBloom",
+            (InitParams.BloomOverride == "off") ? "NullRenderPass" : "SPDBloomPass");
+    }
+    if (!InitParams.SpecularOverride.empty())
+    {
+        Pipeline.GetGraphAsset().SetStageImpl("SpecularReflection",
+            (InitParams.SpecularOverride == "off") ? "NullRenderPass" : "SpecularReflectionPass");
+    }
+    if (InitParams.DoFApertureOverride >= 0.0f)
+    {
+        Pipeline.AccumulationDoFPass.ApertureScale = InitParams.DoFApertureOverride;
+    }
+    if (InitParams.DoFFocusOverride > 0.0f)
+    {
+        Pipeline.AccumulationDoFPass.FocusDistanceCm = InitParams.DoFFocusOverride;
     }
     if (InitParams.PTSPP > 0)
     {
@@ -1727,6 +1760,10 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting", LightModes[(Step / 2) % 2]);
         Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", GIModes[Step % 5]);
         Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", DenoiseModes[Step % 3]);
+        Pipeline.GetGraphAsset().SetStageImpl("SpecularReflection", (Step % 2 == 0) ? "SpecularReflectionPass" : "NullRenderPass");
+        Pipeline.GetGraphAsset().SetStageImpl("AccumulationDoF", (Step % 2 == 0) ? "AccumulationDoFPass" : "NullRenderPass");
+        Pipeline.GetGraphAsset().SetStageImpl("EyeAdaptation", (Step % 2 == 0) ? "AutoExposurePass" : "NullRenderPass");
+        Pipeline.GetGraphAsset().SetStageImpl("SPDBloom", (Step % 2 == 0) ? "SPDBloomPass" : "NullRenderPass");
         Pipeline.ResetHistoryResources();
     }
 
@@ -1740,7 +1777,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     const bool bEnableJitter = (FramePipelineMode == ERenderPipelineMode::Rasterization) &&
                                (TAAIt == FrameStageImpls.end() || TAAIt->second.empty() ||
                                 TAAIt->second == "TAAPass" || TAAIt->second == "DLSSPass" ||
-                                TAAIt->second == "DLRRDenoiserPass");
+                                TAAIt->second == "TSRPass" || TAAIt->second == "DLRRDenoiserPass");
     const FSceneView View = ActiveWorld->BuildSceneView(VPSize, TimeSec, bEnableJitter);
     FScene FrameScene = ActiveWorld->Scene.CaptureRenderSnapshot(ActiveWorld->bEnablePointLights);
     FrameScene.SceneBounds = ActiveWorld->SceneBounds;

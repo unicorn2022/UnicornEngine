@@ -24,21 +24,24 @@ namespace
         float Exposure;
         float BloomIntensity;
         uint32 bUseBloom;
-        uint32 Pad0;
-        uint32 Pad1;
+        uint32 ExposureStateBufIdx;
+        uint32 bUseAutoExposure;
     };
+    static_assert(sizeof(FToneMapPC) == 32, "FToneMapPC must be 32 bytes");
 }
 
 FToneMappingPass::FToneMappingPass()
 {
     Desc.TypeName = "ToneMappingPass";
     Desc.StageId = "PostProcess";
-    Desc.DisplayName = LOCTEXT("Pass_ToneMap", "后处理链: HDR Bloom + ACES 色调映射");
+    Desc.DisplayName = LOCTEXT("Pass_ToneMap", "色调映射: 泛光/曝光合成 + ACES Filmic");
     Desc.Category = LOCTEXT("Cat_PostProcess", "后处理");
     Desc.BriefDescription = LOCTEXT("Pass_ToneMap_Brief",
-        "对线性 HDR 画面执行 5 级 Karis-Average 渐进下/上采样圆形 Tent HDR Bloom 泛光，再经 ACES Filmic 色调映射输出至最终画面。");
+        "汇总线性 HDR、可选 SPD BloomHDR 与可选 EyeAdaptation 自动曝光状态缓冲，经 ACES Filmic（Slang 首选 / HLSL 回退）色调映射输出最终画面。若独立 SPDBloom 阶段关闭，可由调用方回退内置 5 级泛光。");
     Desc.Inputs = {
-        { "SceneColorHDR", LOCTEXT("Pin_HDR", "高动态光照颜色 (HDR)"), LOCTEXT("Pin_HDR_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
+        { "SceneColorHDR",       LOCTEXT("Pin_HDR", "高动态光照颜色 (HDR)"),       LOCTEXT("Pin_HDR_D", ""), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
+        { "BloomHDR",            LOCTEXT("Pin_BloomHDR", "泛光图 (BloomHDR)"),     LOCTEXT("Pin_BloomHDR_D", "可选 SPD 泛光输入"), EPassPinDirection::Input, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT, 0.5f, true },
+        { "ExposureStateBuffer", LOCTEXT("Pin_ExpState", "自动曝光状态缓冲"),       LOCTEXT("Pin_ExpState_D", "可选 EyeAdaptation 输出"), EPassPinDirection::Input, EPassResourceKind::Buffer, EPixelFormat::Unknown, 1.0f, true }
     };
     Desc.Outputs = {
         { "FinalLDR", LOCTEXT("Pin_Final", "最终画面"), LOCTEXT("Pin_Final_D", ""), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::B8G8R8A8_SRGB }
@@ -108,13 +111,26 @@ void FToneMappingPass::Shutdown()
     LinearSampler.reset();
 }
 
-void FToneMappingPass::AddToRDG(FRDGBuilder& Builder, FRDGTextureHandle SceneColorHDR, FRDGTextureHandle OutputTarget, const FSceneView& View)
+void FToneMappingPass::AddToRDG(
+    FRDGBuilder& Builder,
+    FRDGTextureHandle SceneColorHDR,
+    FRDGTextureHandle OutputTarget,
+    const FSceneView& View,
+    FRDGTextureHandle ExternalBloomHDR,
+    FRDGBufferHandle ExposureStateBuffer,
+    bool bExternalBloomControlled,
+    float ExternalBloomIntensity)
 {
-    const bool bRunBloom = bEnableBloom && BloomIntensity > 0.001f && BloomExtractPSO && BloomDownsamplePSO && BloomUpsamplePSO;
+    const float EffectiveBloomIntensity = (ExternalBloomIntensity >= 0.0f) ? ExternalBloomIntensity : BloomIntensity;
+    const bool bRunLegacyBloom = !bExternalBloomControlled &&
+        bEnableBloom && BloomIntensity > 0.001f && BloomExtractPSO && BloomDownsamplePSO && BloomUpsamplePSO;
     static constexpr uint32 NumBloomMips = 5;
-    FRDGTextureHandle FinalBloom;
+    FRDGTextureHandle FinalBloom = ExternalBloomHDR;
+    bool bUseBloom = bExternalBloomControlled
+        ? (ExternalBloomHDR.IsValid() && EffectiveBloomIntensity > 0.001f)
+        : false;
 
-    if (bRunBloom)
+    if (bRunLegacyBloom)
     {
         const ETextureUsageFlags BFlags = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
         uint32 MW[NumBloomMips]{};
@@ -199,19 +215,25 @@ void FToneMappingPass::AddToRDG(FRDGBuilder& Builder, FRDGTextureHandle SceneCol
             LowTex = DstUp;
         }
         FinalBloom = UpMips[0];
+        bUseBloom = true;
     }
 
     TArray<FRDGTextureUsage> Reads = { { SceneColorHDR, ERHIAccess::SRVGraphics } };
-    if (bRunBloom) Reads.push_back({ FinalBloom, ERHIAccess::SRVGraphics });
+    if (bUseBloom) Reads.push_back({ FinalBloom, ERHIAccess::SRVGraphics });
     TArray<FRDGTextureUsage> Writes = { { OutputTarget, ERHIAccess::RTV } };
+    TArray<FRDGBufferUsage> BufReads;
+    const bool bUseAutoExposure = ExposureStateBuffer.IsValid();
+    if (bUseAutoExposure) BufReads.push_back({ ExposureStateBuffer, ERHIAccess::SRVGraphics });
 
-    Builder.AddPass("ToneMappingPass", Reads, Writes, [this, SceneColorHDR, FinalBloom, OutputTarget, View, bRunBloom](FRDGPassExecuteContext& Ctx)
+    Builder.AddPass("ToneMappingPass", Reads, Writes, BufReads, {},
+        [this, SceneColorHDR, FinalBloom, OutputTarget, ExposureStateBuffer, View, bUseBloom, bUseAutoExposure, EffectiveBloomIntensity](FRDGPassExecuteContext& Ctx)
     {
         if (!ToneMapPSO || !LinearSampler) return;
         auto HDRTex = Ctx.GetTexture(SceneColorHDR);
         auto OutTex = Ctx.GetTexture(OutputTarget);
         const uint32 HDRIdx = HDRTex->GetBindlessIndex();
-        const uint32 BloomIdx = bRunBloom ? Ctx.GetTexture(FinalBloom)->GetBindlessIndex() : HDRIdx;
+        const uint32 BloomIdx = bUseBloom ? Ctx.GetTexture(FinalBloom)->GetBindlessIndex() : HDRIdx;
+        const uint32 ExpBufIdx = bUseAutoExposure ? Ctx.GetBuffer(ExposureStateBuffer)->GetBindlessIndex() : 0u;
 
         FRHIRenderingInfo Info;
         Info.RenderArea = View.ViewportSize;
@@ -219,7 +241,7 @@ void FToneMappingPass::AddToRDG(FRDGBuilder& Builder, FRDGTextureHandle SceneCol
             { OutTex, ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 1) }
         };
 
-        FToneMapPC PC{ HDRIdx, BloomIdx, LinearSampler->GetBindlessIndex(), Exposure, BloomIntensity, bRunBloom ? 1u : 0u, 0u, 0u };
+        FToneMapPC PC{ HDRIdx, BloomIdx, LinearSampler->GetBindlessIndex(), Exposure, EffectiveBloomIntensity, bUseBloom ? 1u : 0u, ExpBufIdx, bUseAutoExposure ? 1u : 0u };
 
         auto& Cmd = Ctx.RHICmdList;
         Cmd.BeginRendering(Info);

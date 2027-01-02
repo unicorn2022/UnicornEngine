@@ -151,6 +151,26 @@ namespace
             ImGui::TextDisabled("活跃骨骼角色: %zu", World.Scene.SkeletalMeshes.size());
             ImGui::Checkbox("播放动画序列", &World.AnimationSequence.bPlaying);
         }
+        else if (StageId == "DynamicWind")
+        {
+            auto& Wind = Pipeline.DynamicWindPass;
+            ImGui::SliderFloat("风速 (m/s)", &Wind.WindSpeed, 0.0f, 20.0f, "%.1f");
+            ImGui::SliderFloat("阵风频率", &Wind.GustFrequency, 0.1f, 8.0f, "%.2f");
+            ImGui::SliderFloat("阻尼比 (ζ)", &Wind.DampingRatio, 0.05f, 1.5f, "%.2f");
+            ImGui::SliderFloat("固有角频率 (ω0)", &Wind.NaturalOmega, 1.0f, 20.0f, "%.1f");
+            if (ImGui::SmallButton("重置风场弹簧"))
+            {
+                Wind.ResetHistoryResources();
+            }
+        }
+        else if (StageId == "GPUSceneUpdate")
+        {
+            ImGui::TextDisabled("唯一模型: %u | 实例: %u", GPUScene.GetUniqueModelCount(), GPUScene.GetInstanceCount());
+            ImGui::TextDisabled("自发光三角形: %u | TLAS: %s",
+                GPUScene.GetEmissiveTriangleCount(), GPUScene.HasAccelerationStructure() ? "可用" : "不可用");
+            ImGui::TextDisabled("虚拟几何簇页: %u / %u 常驻",
+                GPUScene.GetResidentPageCount(), GPUScene.GetVirtualPageCount());
+        }
         else if (StageId == "Visibility")
         {
             ImGui::TextDisabled("唯一模型: %u | 实例: %u", GPUScene.GetUniqueModelCount(), GPUScene.GetInstanceCount());
@@ -605,6 +625,15 @@ namespace
                 }
             }
         }
+        else if (StageId == "SpecularReflection")
+        {
+            ImGui::TextDisabled("后端: %s",
+                Pipeline.SpecularReflectionPass.IsHardwareRayQueryAvailable() ? "VK_KHR_ray_query 硬件光追 + Specular ReSTIR" : "3D 屏幕空间 SSR 回退");
+            if (ImGui::SmallButton("重置镜面反射历史"))
+            {
+                Pipeline.SpecularReflectionPass.ResetHistoryResources();
+            }
+        }
         else if (StageId == "LightingComposite")
         {
             float GIInt = Pipeline.GetGIIntensity();
@@ -645,6 +674,11 @@ namespace
         else if (StageId == "Translucency")
         {
             ImGui::TextDisabled("活跃半透明物体: %zu", World.Scene.TranslucentObjects.size());
+        }
+        else if (StageId == "ParticleSimulation")
+        {
+            ImGui::TextDisabled("活跃粒子发射器: %zu | 最大粒子预算: %u",
+                World.Scene.ParticleEmitters.size(), FParticleAndBillboardPass::MaxParticles);
         }
         else if (StageId == "ParticleAndBillboard")
         {
@@ -718,16 +752,63 @@ namespace
                 }
             }
         }
+        else if (StageId == "AccumulationDoF")
+        {
+            auto& DoF = Pipeline.AccumulationDoFPass;
+            ImGui::SliderFloat("光圈缩放 (Aperture)", &DoF.ApertureScale, 0.0f, 20.0f, "%.2f");
+            ImGui::SliderFloat("对焦距离 (cm)", &DoF.FocusDistanceCm, 20.0f, 3000.0f, "%.0f");
+            ImGui::SliderFloat("最大 CoC 半径 (px)", &DoF.MaxCoCRadiusPx, 1.0f, 24.0f, "%.1f");
+            if (ImGui::SmallButton("关闭虚化 (0)")) { DoF.ApertureScale = 0.0f; }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("轻度人像 (3.5)")) { DoF.ApertureScale = 3.5f; }
+            ImGui::SameLine();
+            if (ImGui::SmallButton("电影浅景深 (10)")) { DoF.ApertureScale = 10.0f; }
+        }
+        else if (StageId == "EyeAdaptation")
+        {
+            auto& AE = Pipeline.AutoExposurePass;
+            ImGui::SliderFloat("目标关键值 (KeyValue)", &AE.KeyValueEV, 0.05f, 0.60f, "%.2f");
+            ImGui::SliderFloat("最小曝光倍率", &AE.MinExposure, 0.05f, 2.0f, "%.2f");
+            ImGui::SliderFloat("最大曝光倍率", &AE.MaxExposure, 0.50f, 16.0f, "%.2f");
+            ImGui::SliderFloat("变亮适应速度", &AE.AdaptationSpeedUp, 0.5f, 10.0f, "%.1f");
+            ImGui::SliderFloat("变暗适应速度", &AE.AdaptationSpeedDown, 0.5f, 10.0f, "%.1f");
+            ImGui::SliderFloat("低分位裁剪", &AE.LowPercentile, 0.01f, 0.45f, "%.2f");
+            ImGui::SliderFloat("高分位裁剪", &AE.HighPercentile, 0.55f, 0.99f, "%.2f");
+            if (ImGui::SmallButton("重置自动曝光历史"))
+            {
+                AE.ResetHistoryResources();
+            }
+            FAutoExposureStateGPU LiveState{};
+            if (AE.GetLastReadbackState(LiveState))
+            {
+                ImGui::Separator();
+                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.30f, 1.0f), "实时 GPU 读回:");
+                ImGui::Text("  当前曝光倍率: %.3fx", LiveState.CurrentExposureScale);
+                ImGui::Text("  目标 EV100: %.2f", LiveState.TargetEV100);
+                ImGui::Text("  采样加权像素: %u", LiveState.TotalWeightedPixels);
+            }
+        }
+        else if (StageId == "SPDBloom")
+        {
+            auto& Bloom = Pipeline.SPDBloomPass;
+            ImGui::SliderFloat("泛光阈值 (Threshold)", &Bloom.BloomThreshold, 0.2f, 4.0f, "%.2f");
+            ImGui::SliderFloat("软膝过渡 (SoftKnee)", &Bloom.SoftKnee, 0.05f, 1.5f, "%.2f");
+            ImGui::SliderFloat("泛光强度 (Intensity)", &Bloom.BloomIntensity, 0.0f, 1.5f, "%.2f");
+            ImGui::SliderFloat("Tent 滤波半径", &Bloom.FilterRadius, 0.5f, 2.5f, "%.2f");
+        }
         else if (StageId == "PostProcess")
         {
             float Exp = Pipeline.GetExposure();
-            if (ImGui::SliderFloat("曝光度 (Exposure)", &Exp, 0.1f, 16.0f))
+            if (ImGui::SliderFloat("手动曝光 / 曝光补偿", &Exp, 0.1f, 8.0f, "%.2f"))
             {
                 Pipeline.SetExposure(Exp);
             }
-            ImGui::Checkbox("启用 HDR Bloom", &Pipeline.ToneMapPass.bEnableBloom);
-            ImGui::SliderFloat("Bloom 阈值", &Pipeline.ToneMapPass.BloomThreshold, 0.2f, 4.0f);
-            ImGui::SliderFloat("Bloom 强度", &Pipeline.ToneMapPass.BloomIntensity, 0.0f, 1.2f);
+            const bool bAEOn = (Pipeline.GetGraphAsset().GetStageImpl("EyeAdaptation") == "AutoExposurePass");
+            const bool bBloomOn = (Pipeline.GetGraphAsset().GetStageImpl("SPDBloom") == "SPDBloomPass");
+            ImGui::TextColored(bAEOn ? ImVec4(0.35f, 0.92f, 0.55f, 1.0f) : ImVec4(0.65f, 0.70f, 0.78f, 1.0f),
+                "EyeAdaptation 自动曝光: %s", bAEOn ? "已连接" : "已关闭 (纯手动曝光)");
+            ImGui::TextColored(bBloomOn ? ImVec4(0.35f, 0.92f, 0.55f, 1.0f) : ImVec4(0.65f, 0.70f, 0.78f, 1.0f),
+                "SPDBloom 泛光: %s", bBloomOn ? "已连接" : "已关闭");
         }
     }
 }

@@ -757,6 +757,7 @@ namespace
         if (Has("IBL_GenerateSkyMip0"))          return "生成天空环境贴图 Mip0";
         if (Has("IBL_PrefilterSkyGGX"))          return "预滤波 GGX 天空反射";
         if (Has("SpecularReflectionPass"))       return "镜面反射追踪/计算";
+        if (Has("SpecularReSTIRSpatialPass"))    return "镜面 ReSTIR 空间复用";
         if (Has("SpecReflTemporalPass"))         return "镜面反射时域稳帧";
         if (Has("LightingCompositePass"))        return "光照合成 (直接+间接+反射)";
         if (Has("SkyAndCloudPass"))              return "天空大气与体积云渲染";
@@ -769,6 +770,13 @@ namespace
         if (Has("NVIDIA_DLSS_SR_Evaluate"))      return "DLSS-SR 超分重建";
         if (Has("NVIDIA_DLRR_UnifiedEvaluate"))  return "DLRR 统一重建降噪";
         if (Has("DLRR_GuidePack"))               return "DLRR 引导缓冲打包";
+        if (Has("DoF_GatherBokeh"))              return "物理景深 CoC 散景汇聚";
+        if (Has("AutoExposure_ClearHistogram"))  return "自动曝光直方图清零";
+        if (Has("AutoExposure_BuildHistogram"))  return "自动曝光 256 桶直方图统计";
+        if (Has("AutoExposure_Adapt"))           return "自动曝光分位数时域适应";
+        if (Has("AutoExposure_Readback"))        return "自动曝光异步读回";
+        if (Has("SPDBloom_Downsample4Mips"))     return "SPD 单遍 4 级泛光提取下采样";
+        if (Has("SPDBloom_Upsample_"))           return "SPD 泛光 Tent 上采样";
         if (Has("Bloom_Extract"))                return "泛光高光提取";
         if (Has("Bloom_"))                       return "泛光多级降/升采样";
         if (Has("ToneMappingPass"))              return "色调映射与输出";

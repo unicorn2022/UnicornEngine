@@ -105,6 +105,8 @@ void FTSRPass::Shutdown()
     CachedOutW = 0;
     CachedOutH = 0;
     bHistoryValid = false;
+    bSlotInitialized[0] = false;
+    bSlotInitialized[1] = false;
 }
 
 void FTSRPass::EnsureHistory(FDynamicRHI& RHI, uint32 OutW, uint32 OutH)
@@ -131,6 +133,8 @@ void FTSRPass::EnsureHistory(FDynamicRHI& RHI, uint32 OutW, uint32 OutH)
     CachedOutW = OutW;
     CachedOutH = OutH;
     bHistoryValid = false;
+    bSlotInitialized[0] = false;
+    bSlotInitialized[1] = false;
 }
 
 FRDGTextureHandle FTSRPass::AddToRDG(
@@ -166,15 +170,23 @@ FRDGTextureHandle FTSRPass::AddToRDG(
     FRDGTextureHandle AlphaGuideTex = Builder.CreateTexture("TSR_LinearAlphaGuide",
         { InW, InH, 1, 1, EPixelFormat::R8_UNORM, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
 
-    FRDGTextureHandle CurrColorH = Builder.RegisterExternalTexture("TSR_ColorHistCurr", ColorHistoryTextures[CurrHist], ERHIAccess::UAVCompute);
-    FRDGTextureHandle PrevColorH = Builder.RegisterExternalTexture("TSR_ColorHistPrev", ColorHistoryTextures[PrevHist], bHistoryValid ? ERHIAccess::SRVCompute : ERHIAccess::UAVCompute);
-    FRDGTextureHandle CurrAlphaH = Builder.RegisterExternalTexture("TSR_AlphaHistCurr", CompactLinearAlphaHistory[CurrHist], ERHIAccess::UAVCompute);
-    FRDGTextureHandle PrevAlphaH = Builder.RegisterExternalTexture("TSR_AlphaHistPrev", CompactLinearAlphaHistory[PrevHist], bHistoryValid ? ERHIAccess::SRVCompute : ERHIAccess::UAVCompute);
+    const bool bValidHist = bHistoryValid && bSlotInitialized[PrevHist];
+    const ERHIAccess CurrInitAccess = bSlotInitialized[CurrHist] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown;
+
+    FRDGTextureHandle CurrColorH = Builder.RegisterExternalTexture("TSR_ColorHistCurr", ColorHistoryTextures[CurrHist], CurrInitAccess);
+    FRDGTextureHandle CurrAlphaH = Builder.RegisterExternalTexture("TSR_AlphaHistCurr", CompactLinearAlphaHistory[CurrHist], CurrInitAccess);
+    FRDGTextureHandle PrevColorH;
+    FRDGTextureHandle PrevAlphaH;
+    if (bValidHist)
+    {
+        PrevColorH = Builder.RegisterExternalTexture("TSR_ColorHistPrev", ColorHistoryTextures[PrevHist], ERHIAccess::SRVCompute);
+        PrevAlphaH = Builder.RegisterExternalTexture("TSR_AlphaHistPrev", CompactLinearAlphaHistory[PrevHist], ERHIAccess::SRVCompute);
+    }
 
     Builder.QueueTextureExtraction(CurrColorH, ERHIAccess::SRVCompute);
     Builder.QueueTextureExtraction(CurrAlphaH, ERHIAccess::SRVCompute);
 
-    const bool bValidHist = bHistoryValid;
+    bSlotInitialized[CurrHist] = true;
     bHistoryValid = true;
 
     FTSRUniformGPU U{};

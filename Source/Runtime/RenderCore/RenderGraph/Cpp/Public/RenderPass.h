@@ -90,6 +90,8 @@ struct FRenderStageSlot
     EPipelineDomain Domain = EPipelineDomain::Rasterization;
     FString DefaultPassTypeName;
     TArray<FString> AvailablePassTypeNames;
+    uint32 TierIndex = 0;
+    ERHIQueueType PreferredQueue = ERHIQueueType::Graphics;
 };
 
 // Base interface for all introspectable render graph algorithm modules

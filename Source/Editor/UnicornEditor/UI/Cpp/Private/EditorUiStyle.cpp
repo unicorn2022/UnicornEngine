@@ -212,6 +212,8 @@ namespace EditorUI
     {
         if (bIsNull) return UiHexCol32(0x2A303E, 210);
         if (StageId == "SkeletalSkinning")       return UiHexCol32(0x4F46E5);
+        if (StageId == "DynamicWind")            return UiHexCol32(0x14B8A6);
+        if (StageId == "GPUSceneUpdate")         return UiHexCol32(0x6366F1);
         if (StageId == "Visibility")             return UiHexCol32(0x2563EB);
         if (StageId == "DeferredDecal")          return UiHexCol32(0xDB2777);
         if (StageId == "Shadow")                 return UiHexCol32(0xD97706);
@@ -219,13 +221,18 @@ namespace EditorUI
         if (StageId == "RayTracingCore")         return UiHexCol32(0xEA580C);
         if (StageId == "GlobalIllumination")     return UiHexCol32(0x16A34A);
         if (StageId == "GIDenoiser")             return UiHexCol32(0x10B981);
+        if (StageId == "SpecularReflection")     return UiHexCol32(0x0EA5E9);
         if (StageId == "RayTracingDenoiser")     return UiHexCol32(0x10B981);
         if (StageId == "LightingComposite")      return UiHexCol32(0x0891B2);
         if (StageId == "RayTracingAccumulation") return UiHexCol32(0x0891B2);
         if (StageId == "SkyAndCloud")            return UiHexCol32(0x7C3AED);
+        if (StageId == "ParticleSimulation")     return UiHexCol32(0x9333EA);
         if (StageId == "Translucency")           return UiHexCol32(0x0284C7);
         if (StageId == "ParticleAndBillboard")   return UiHexCol32(0x7C3AED);
         if (StageId == "TemporalAA")             return UiHexCol32(0x3B82F6);
+        if (StageId == "AccumulationDoF")        return UiHexCol32(0xEC4899);
+        if (StageId == "EyeAdaptation")          return UiHexCol32(0xEAB308);
+        if (StageId == "SPDBloom")               return UiHexCol32(0xF97316);
         if (StageId == "PostProcess")            return UiHexCol32(0x475569);
         if (StageId == "EditorUI")               return UiHexCol32(0xEC4899);
         if (StageId == "Debug")                  return UiHexCol32(0x06B6D4);

@@ -1,18 +1,40 @@
 {
-  "GraphVersion": 2,
+  "GraphVersion": 3,
   "Name": "PathTracing",
   "PipelineMode": "RayTracing",
   "Stages": {
-    "SkeletalSkinning":       { "Impl": "SkeletalSkinningPass",        "Pos": [40, 200] },
-    "RayTracingCore":         { "Impl": "ReSTIRPTPass",                "Pos": [340, 200] },
-    "RayTracingAccumulation": { "Impl": "ProgressiveAccumulationPass", "Pos": [660, 200] },
-    "RayTracingDenoiser":     { "Impl": "RayTracingSVGFDenoiserPass",  "Pos": [960, 200] },
-    "PostProcess":            { "Impl": "ToneMappingPass",             "Pos": [1280, 200] }
+    "SkeletalSkinning":       { "Impl": "SkeletalSkinningPass",        "Pos": [40, 100] },
+    "DynamicWind":            { "Impl": "DynamicWindPass",             "Pos": [40, 280] },
+    "DeferredDecal":          { "Impl": "DeferredDecalPass",           "Pos": [40, 460] },
+    "GPUSceneUpdate":         { "Impl": "GPUSceneSyncPass",            "Pos": [320, 200] },
+    "RayTracingCore":         { "Impl": "ReSTIRPTPass",                "Pos": [600, 200] },
+    "RayTracingAccumulation": { "Impl": "ProgressiveAccumulationPass", "Pos": [880, 200] },
+    "RayTracingDenoiser":     { "Impl": "RayTracingSVGFDenoiserPass",  "Pos": [1160, 200] },
+    "SkyAndCloud":            { "Impl": "SkyAndCloudPass",             "Pos": [1440, 200] },
+    "ParticleSimulation":     { "Impl": "ParticleSimulationPass",      "Pos": [1440, 450] },
+    "Translucency":           { "Impl": "TranslucencyPass",            "Pos": [1720, 200] },
+    "ParticleAndBillboard":   { "Impl": "ParticleAndBillboardPass",    "Pos": [2000, 200] },
+    "AccumulationDoF":        { "Impl": "AccumulationDoFPass",         "Pos": [2280, 200] },
+    "EyeAdaptation":          { "Impl": "AutoExposurePass",            "Pos": [2560, 80] },
+    "SPDBloom":               { "Impl": "SPDBloomPass",                "Pos": [2560, 340] },
+    "PostProcess":            { "Impl": "ToneMappingPass",             "Pos": [2840, 200] }
   },
   "Edges": [
-    { "FromStage": "SkeletalSkinning",       "FromPin": "SkinnedBuffers", "ToStage": "RayTracingCore",         "ToPin": "SkinnedBuffers" },
-    { "FromStage": "RayTracingCore",         "FromPin": "PathTracingHDR", "ToStage": "RayTracingAccumulation", "ToPin": "PathTracingHDR" },
-    { "FromStage": "RayTracingAccumulation", "FromPin": "AccumulatedHDR", "ToStage": "RayTracingDenoiser",     "ToPin": "InputHDR" },
-    { "FromStage": "RayTracingDenoiser",     "FromPin": "DenoisedHDR",    "ToStage": "PostProcess",            "ToPin": "FinalHDR" }
+    { "FromStage": "SkeletalSkinning",       "FromPin": "SkinnedBuffers",      "ToStage": "GPUSceneUpdate",         "ToPin": "SkinnedBuffers" },
+    { "FromStage": "GPUSceneUpdate",         "FromPin": "TLAS",                "ToStage": "RayTracingCore",         "ToPin": "TLAS" },
+    { "FromStage": "DynamicWind",            "FromPin": "WindSpringBuffer",    "ToStage": "RayTracingCore",         "ToPin": "WindSpringBuffer" },
+    { "FromStage": "DeferredDecal",          "FromPin": "GBuffer_AlbedoMetallic","ToStage": "RayTracingCore",       "ToPin": "DecalParams" },
+    { "FromStage": "RayTracingCore",         "FromPin": "PathTracingHDR",      "ToStage": "RayTracingAccumulation", "ToPin": "PathTracingHDR" },
+    { "FromStage": "RayTracingAccumulation", "FromPin": "AccumulatedHDR",      "ToStage": "RayTracingDenoiser",     "ToPin": "InputHDR" },
+    { "FromStage": "RayTracingDenoiser",     "FromPin": "DenoisedHDR",         "ToStage": "SkyAndCloud",            "ToPin": "SceneHDR" },
+    { "FromStage": "SkyAndCloud",            "FromPin": "SkyAndCloudHDR",      "ToStage": "Translucency",           "ToPin": "SceneHDR" },
+    { "FromStage": "ParticleSimulation",     "FromPin": "ParticleBuffer",      "ToStage": "ParticleAndBillboard",   "ToPin": "ParticleBuffer" },
+    { "FromStage": "Translucency",           "FromPin": "TranslucentHDR",      "ToStage": "ParticleAndBillboard",   "ToPin": "SceneHDR" },
+    { "FromStage": "ParticleAndBillboard",   "FromPin": "ParticleHDR",         "ToStage": "AccumulationDoF",        "ToPin": "SceneHDR" },
+    { "FromStage": "AccumulationDoF",        "FromPin": "DoFHDR",              "ToStage": "EyeAdaptation",          "ToPin": "SceneHDR" },
+    { "FromStage": "AccumulationDoF",        "FromPin": "DoFHDR",              "ToStage": "SPDBloom",               "ToPin": "SceneHDR" },
+    { "FromStage": "AccumulationDoF",        "FromPin": "DoFHDR",              "ToStage": "PostProcess",            "ToPin": "FinalHDR" },
+    { "FromStage": "EyeAdaptation",          "FromPin": "ExposureStateBuffer", "ToStage": "PostProcess",            "ToPin": "ExposureStateBuffer" },
+    { "FromStage": "SPDBloom",               "FromPin": "BloomHDR",            "ToStage": "PostProcess",            "ToPin": "BloomHDR" }
   ]
 }

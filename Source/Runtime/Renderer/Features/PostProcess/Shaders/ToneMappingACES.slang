@@ -3,6 +3,19 @@
 // ============================================================================
 [[vk::binding(0, 0)]] Texture2D<float4> BindlessTextures[];
 [[vk::binding(1, 0)]] SamplerState BindlessSamplers[];
+[[vk::binding(3, 0)]] ByteAddressBuffer BindlessBuffers[];
+
+struct FAutoExposureStateGPU
+{
+    float CurrentExposureScale;
+    float TargetEV100;
+    float MinLogLum;
+    float InvLogLumRange;
+    float AdaptationSpeedUp;
+    float AdaptationSpeedDown;
+    float DeltaTimeSec;
+    uint  TotalWeightedPixels;
+};
 
 struct FToneMapPC
 {
@@ -12,8 +25,8 @@ struct FToneMapPC
     float Exposure;
     float BloomIntensity;
     uint bUseBloom;
-    uint Pad0;
-    uint Pad1;
+    uint ExposureStateBufIdx;
+    uint bUseAutoExposure;
 };
 
 [[vk::push_constant]]
@@ -59,5 +72,14 @@ float4 MainPS(FVSOutput Input) : SV_Target
     {
         return float4(1.0, 0.0, 1.0, 0.0);
     }
-    return float4(ACESFilm(HDR * PC.Exposure), 1.0);
+    float EffectiveExposure = PC.Exposure;
+    if (PC.bUseAutoExposure != 0u)
+    {
+        ByteAddressBuffer ExpBuf = BindlessBuffers[NonUniformResourceIndex(PC.ExposureStateBufIdx)];
+        FAutoExposureStateGPU ExpState = ExpBuf.Load<FAutoExposureStateGPU>(0u);
+        float AutoScale = (ExpState.CurrentExposureScale >= 0.05 && ExpState.CurrentExposureScale <= 16.0)
+            ? ExpState.CurrentExposureScale : 1.0;
+        EffectiveExposure *= AutoScale;
+    }
+    return float4(ACESFilm(HDR * EffectiveExposure), 1.0);
 }

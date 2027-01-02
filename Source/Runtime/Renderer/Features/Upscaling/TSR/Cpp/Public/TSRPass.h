@@ -41,4 +41,5 @@ private:
     uint32 CachedOutW = 0;
     uint32 CachedOutH = 0;
     bool bHistoryValid = false;
+    bool bSlotInitialized[2]{ false, false };
 };

@@ -14,7 +14,15 @@ public:
     bool Initialize(class FDynamicRHI& RHI, EPixelFormat OutputFormat);
     void Shutdown();
 
-    void AddToRDG(FRDGBuilder& Builder, FRDGTextureHandle SceneColorHDR, FRDGTextureHandle OutputTarget, const FSceneView& View);
+    void AddToRDG(
+        FRDGBuilder& Builder,
+        FRDGTextureHandle SceneColorHDR,
+        FRDGTextureHandle OutputTarget,
+        const FSceneView& View,
+        FRDGTextureHandle ExternalBloomHDR = {},
+        FRDGBufferHandle ExposureStateBuffer = {},
+        bool bExternalBloomControlled = false,
+        float ExternalBloomIntensity = -1.0f);
 
     float Exposure = 1.25f;
     bool bEnableBloom = true;

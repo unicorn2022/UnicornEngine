@@ -173,31 +173,57 @@ TArray<FRenderGraphEdge> FRenderGraphAsset::BuildDefaultEdges(ERenderPipelineMod
     if (Mode == ERenderPipelineMode::RayTracing)
     {
         return {
-            { "SkeletalSkinning",       "SkinnedBuffers", "RayTracingCore",         "SkinnedBuffers" },
+            { "SkeletalSkinning",       "SkinnedBuffers", "GPUSceneUpdate",         "SkinnedBuffers" },
+            { "GPUSceneUpdate",         "TLAS",           "RayTracingCore",         "TLAS" },
+            { "DynamicWind",            "WindSpringBuffer","RayTracingCore",        "WindSpringBuffer" },
+            { "DeferredDecal",          "GBuffer_AlbedoMetallic", "RayTracingCore", "DecalParams" },
             { "RayTracingCore",         "PathTracingHDR", "RayTracingAccumulation", "PathTracingHDR" },
             { "RayTracingAccumulation", "AccumulatedHDR", "RayTracingDenoiser",     "InputHDR" },
-            { "RayTracingDenoiser",     "DenoisedHDR",    "PostProcess",            "FinalHDR" }
+            { "RayTracingDenoiser",     "DenoisedHDR",    "SkyAndCloud",            "SceneHDR" },
+            { "SkyAndCloud",            "SkyAndCloudHDR", "Translucency",           "SceneHDR" },
+            { "ParticleSimulation",     "ParticleBuffer", "ParticleAndBillboard",   "ParticleBuffer" },
+            { "Translucency",           "TranslucentHDR", "ParticleAndBillboard",   "SceneHDR" },
+            { "ParticleAndBillboard",   "ParticleHDR",    "AccumulationDoF",        "SceneHDR" },
+            { "AccumulationDoF",        "DoFHDR",         "EyeAdaptation",          "SceneHDR" },
+            { "AccumulationDoF",        "DoFHDR",         "SPDBloom",               "SceneHDR" },
+            { "AccumulationDoF",        "DoFHDR",         "PostProcess",            "FinalHDR" },
+            { "EyeAdaptation",          "ExposureStateBuffer", "PostProcess",       "ExposureStateBuffer" },
+            { "SPDBloom",               "BloomHDR",       "PostProcess",            "BloomHDR" }
         };
     }
 
     return {
-        { "SkeletalSkinning",     "SkinnedBuffers",  "Visibility",           "SkinnedBuffers" },
+        { "SkeletalSkinning",     "SkinnedBuffers",          "GPUSceneUpdate",       "SkinnedBuffers" },
+        { "GPUSceneUpdate",       "InstanceBuffer",          "Visibility",           "InstanceBuffer" },
+        { "GPUSceneUpdate",       "InstanceBuffer",          "Shadow",               "InstanceBuffer" },
+        { "DynamicWind",          "WindSpringBuffer",        "Visibility",           "WindSpringBuffer" },
         { "Visibility",           "GBuffer_AlbedoMetallic",  "DeferredDecal",        "GBuffer_AlbedoMetallic" },
         { "Visibility",           "GBuffer_NormalRoughness", "DeferredDecal",        "GBuffer_NormalRoughness" },
         { "Visibility",           "HiZPyramid",              "GlobalIllumination",   "HiZPyramid" },
+        { "Visibility",           "GBuffer_NormalRoughness", "SpecularReflection",   "GBuffer_NormalRoughness" },
+        { "Visibility",           "MotionVector",            "TemporalAA",           "MotionVector" },
         { "DeferredDecal",        "GBuffer_AlbedoMetallic",  "DeferredLighting",     "GBuffer_AlbedoMetallic" },
-        { "Shadow",               "ShadowAtlas",     "DeferredLighting",     "ShadowAtlas" },
-        { "Shadow",               "ShadowAtlas",     "GlobalIllumination",   "ShadowAtlas" },
-        { "DeferredLighting",     "SceneColorHDR",   "GlobalIllumination",   "DirectHDR" },
-        { "GlobalIllumination",   "RawGI",           "GIDenoiser",           "RawGI" },
-        { "DeferredLighting",     "SceneColorHDR",   "LightingComposite",    "DirectHDR" },
-        { "GIDenoiser",           "SSGIIrradiance",  "LightingComposite",    "SSGIIrradiance" },
-        { "GlobalIllumination",   "DDGIIrradiance",  "LightingComposite",    "DDGIIrradiance" },
-        { "LightingComposite",    "CompositeHDR",    "SkyAndCloud",          "SceneHDR" },
-        { "SkyAndCloud",          "SkyAndCloudHDR",  "Translucency",         "SceneHDR" },
-        { "Translucency",         "TranslucentHDR",  "ParticleAndBillboard", "SceneHDR" },
-        { "ParticleAndBillboard", "ParticleHDR",     "TemporalAA",           "SceneHDR" },
-        { "TemporalAA",           "TemporalAAHDR",   "PostProcess",          "FinalHDR" }
+        { "DeferredDecal",        "GBuffer_AlbedoMetallic",  "GlobalIllumination",   "GBuffer_AlbedoMetallic" },
+        { "Shadow",               "ShadowAtlas",             "DeferredLighting",     "ShadowAtlas" },
+        { "Shadow",               "ShadowAtlas",             "GlobalIllumination",   "ShadowAtlas" },
+        { "DeferredLighting",     "SceneColorHDR",           "GlobalIllumination",   "DirectHDR" },
+        { "DeferredLighting",     "SceneColorHDR",           "LightingComposite",    "DirectHDR" },
+        { "GlobalIllumination",   "RawGI",                   "GIDenoiser",           "RawGI" },
+        { "GlobalIllumination",   "RawGI",                   "SpecularReflection",   "RawGI" },
+        { "GlobalIllumination",   "DDGIIrradiance",          "LightingComposite",    "DDGIIrradiance" },
+        { "GIDenoiser",           "SSGIIrradiance",          "LightingComposite",    "SSGIIrradiance" },
+        { "SpecularReflection",   "SpecularReflectionHDR",   "LightingComposite",    "SpecularReflectionHDR" },
+        { "LightingComposite",    "CompositeHDR",            "SkyAndCloud",          "SceneHDR" },
+        { "SkyAndCloud",          "SkyAndCloudHDR",          "Translucency",         "SceneHDR" },
+        { "ParticleSimulation",   "ParticleBuffer",          "ParticleAndBillboard", "ParticleBuffer" },
+        { "Translucency",         "TranslucentHDR",          "ParticleAndBillboard", "SceneHDR" },
+        { "ParticleAndBillboard", "ParticleHDR",             "TemporalAA",           "SceneHDR" },
+        { "TemporalAA",           "TemporalAAHDR",           "AccumulationDoF",      "SceneHDR" },
+        { "AccumulationDoF",      "DoFHDR",                  "EyeAdaptation",        "SceneHDR" },
+        { "AccumulationDoF",      "DoFHDR",                  "SPDBloom",             "SceneHDR" },
+        { "AccumulationDoF",      "DoFHDR",                  "PostProcess",          "FinalHDR" },
+        { "EyeAdaptation",        "ExposureStateBuffer",     "PostProcess",          "ExposureStateBuffer" },
+        { "SPDBloom",             "BloomHDR",                "PostProcess",          "BloomHDR" }
     };
 }
 

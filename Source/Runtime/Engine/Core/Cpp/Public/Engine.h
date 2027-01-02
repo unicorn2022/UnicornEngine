@@ -43,6 +43,12 @@ struct FEngineInitParams
     FString PTCoreOverride;       // "", "unbiased", "direct"
     FString PTAccumOverride;      // "", "progressive", "off"
     FString PTDenoiserOverride;   // "", "svgf", "reblur", "on", "off"
+    FString RenderGraphOverride;  // Optional .ugraph path override
+    FString AutoExposureOverride; // "", "on", "off"
+    FString BloomOverride;        // "", "spd", "off"
+    FString SpecularOverride;     // "", "on", "off"
+    float DoFApertureOverride = -1.0f;
+    float DoFFocusOverride = -1.0f;
     uint32 PTSPP = 0;
     uint32 PTBounces = 0;
     uint32 PTAccumFrames = 0;

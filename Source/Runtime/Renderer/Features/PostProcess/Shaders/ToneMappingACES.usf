@@ -2,6 +2,7 @@
 // HDR Bloom Composite + ACES Filmic Tone Mapping Pass
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
 
 // UE 5.9 Project Default Filmic Tone Curve (Parameterized Toe/Shoulder S-Curve)
 float3 EvaluateUE59ProjectDefaultToneCurve(float3 X, float Slope = 0.88, float Toe = 0.55, float Shoulder = 0.26)
@@ -20,8 +21,8 @@ struct FToneMapPC
     float Exposure;
     float BloomIntensity;
     uint bUseBloom;
-    uint Pad0;
-    uint Pad1;
+    uint ExposureStateBufIdx;
+    uint bUseAutoExposure;
 };
 
 [[vk::push_constant]]
@@ -66,5 +67,14 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         return float4(1.0, 0.0, 1.0, 0.0);
     }
     // Output stays linear because Swapchain is B8G8R8A8_SRGB (hardware linear->sRGB encode)
-    return float4(ACESFilm(HDR * PC.Exposure), 1.0);
+    float EffectiveExposure = PC.Exposure;
+    if (PC.bUseAutoExposure != 0u)
+    {
+        ByteAddressBuffer ExpBuf = BindlessBuffers[NonUniformResourceIndex(PC.ExposureStateBufIdx)];
+        FAutoExposureStateGPU ExpState = ExpBuf.Load<FAutoExposureStateGPU>(0u);
+        float AutoScale = (ExpState.CurrentExposureScale >= 0.05 && ExpState.CurrentExposureScale <= 16.0)
+            ? ExpState.CurrentExposureScale : 1.0;
+        EffectiveExposure *= AutoScale;
+    }
+    return float4(ACESFilm(HDR * EffectiveExposure), 1.0);
 }

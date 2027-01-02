@@ -132,6 +132,10 @@ namespace
             Out.push_back({ "降噪后 GI (SSGIIrradiance)", "SSGIIrradiance", EPinInspectMode::HDRACES });
             Out.push_back({ "全局光照辐照度 (GIIrradiance)", "GIIrradiance", EPinInspectMode::HDRACES });
         }
+        else if (StageId == "SpecularReflection")
+        {
+            Out.push_back({ "镜面反射 HDR (SpecularReflectionHDR)", "SpecularReflectionHDR", EPinInspectMode::HDRACES });
+        }
         else if (StageId == "LightingComposite")
         {
             Out.push_back({ "光照合成 HDR (CompositeHDR)", "CompositeHDR", EPinInspectMode::HDRACES });
@@ -151,6 +155,14 @@ namespace
         else if (StageId == "TemporalAA")
         {
             Out.push_back({ "TAA / 超分输出 HDR (TemporalAAHDR)", "TemporalAAHDR", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "AccumulationDoF")
+        {
+            Out.push_back({ "景深输出 HDR (DoFHDR)", "DoFHDR", EPinInspectMode::HDRACES });
+        }
+        else if (StageId == "SPDBloom")
+        {
+            Out.push_back({ "SPD 泛光图 (BloomHDR)", "BloomHDR", EPinInspectMode::HDRACES });
         }
         else if (StageId == "RayTracingCore")
         {
@@ -341,8 +353,52 @@ void SRenderGraphEditor::Draw(
     {
         Pipeline.ResetDefaultGraph();
         InOutInspect.Clear();
-        StatusToast = "已恢复默认管线";
+        StatusToast = "已恢复默认 20 阶段管线";
         StatusToastTimer = 2.5f;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("预设 ▾"))
+    {
+        ImGui::OpenPopup("##GraphPresetMenu");
+    }
+    if (ImGui::BeginPopup("##GraphPresetMenu"))
+    {
+        const FString GraphsDir = FPaths::ContentDir() + "/Engine/RenderGraphs/";
+        if (ImGui::MenuItem("Default 20 阶段 (CSM + Clustered + DLSS)"))
+        {
+            if (Pipeline.LoadGraphAsset(GraphsDir + "Default.ugraph"))
+            {
+                Pipeline.ResetHistoryResources();
+                InOutInspect.Clear();
+                ResetView();
+                StatusToast = "已加载 Default.ugraph (20 阶段)";
+                StatusToastTimer = 2.5f;
+            }
+        }
+        if (ImGui::MenuItem("UE5.9 NextGen 20 阶段 (VSM + MegaLights + TSR)"))
+        {
+            if (Pipeline.LoadGraphAsset(GraphsDir + "UE59_ReSTIRGI_26Stage.ugraph"))
+            {
+                Pipeline.ResetHistoryResources();
+                InOutInspect.Clear();
+                ResetView();
+                StatusToast = "已加载 UE59_ReSTIRGI_26Stage.ugraph";
+                StatusToastTimer = 2.5f;
+            }
+        }
+        if (ImGui::MenuItem("PathTracing 15 阶段 (ReSTIR PT)"))
+        {
+            if (Pipeline.LoadGraphAsset(GraphsDir + "PathTracing.ugraph"))
+            {
+                Pipeline.ResetHistoryResources();
+                InOutInspect.Clear();
+                SelectedStageId = "RayTracingCore";
+                ResetView();
+                StatusToast = "已加载 PathTracing.ugraph (15 阶段)";
+                StatusToastTimer = 2.5f;
+            }
+        }
+        ImGui::EndPopup();
     }
     ImGui::SameLine();
     if (ImGui::Button(LOCTEXT("RG_ResetView", "重置视图").ToString().c_str()))
@@ -529,16 +585,21 @@ void SRenderGraphEditor::Draw(
             if (It == RayTracingNodePos.end())
             {
                 FVec2 Def{ 40.0f, 120.0f };
-                if (StageId == "SkeletalSkinning")             Def = { 40.0f,   110.0f };
-                else if (StageId == "DynamicWind")             Def = { 40.0f,   250.0f };
-                else if (StageId == "DeferredDecal")           Def = { 40.0f,   390.0f };
-                else if (StageId == "RayTracingCore")          Def = { 320.0f,  200.0f };
-                else if (StageId == "RayTracingAccumulation")  Def = { 600.0f,  200.0f };
-                else if (StageId == "RayTracingDenoiser")      Def = { 880.0f,  200.0f };
-                else if (StageId == "SkyAndCloud")             Def = { 1160.0f, 200.0f };
-                else if (StageId == "Translucency")            Def = { 1440.0f, 200.0f };
-                else if (StageId == "ParticleAndBillboard")    Def = { 1720.0f, 200.0f };
-                else if (StageId == "PostProcess")             Def = { 2000.0f, 200.0f };
+                if (StageId == "SkeletalSkinning")             Def = { 40.0f,   100.0f };
+                else if (StageId == "DynamicWind")             Def = { 40.0f,   280.0f };
+                else if (StageId == "DeferredDecal")           Def = { 40.0f,   460.0f };
+                else if (StageId == "GPUSceneUpdate")          Def = { 320.0f,  200.0f };
+                else if (StageId == "RayTracingCore")          Def = { 600.0f,  200.0f };
+                else if (StageId == "RayTracingAccumulation")  Def = { 880.0f,  200.0f };
+                else if (StageId == "RayTracingDenoiser")      Def = { 1160.0f, 200.0f };
+                else if (StageId == "SkyAndCloud")             Def = { 1440.0f, 200.0f };
+                else if (StageId == "ParticleSimulation")      Def = { 1440.0f, 450.0f };
+                else if (StageId == "Translucency")            Def = { 1720.0f, 200.0f };
+                else if (StageId == "ParticleAndBillboard")    Def = { 2000.0f, 200.0f };
+                else if (StageId == "AccumulationDoF")         Def = { 2280.0f, 200.0f };
+                else if (StageId == "EyeAdaptation")           Def = { 2560.0f,  80.0f };
+                else if (StageId == "SPDBloom")                Def = { 2560.0f, 340.0f };
+                else if (StageId == "PostProcess")             Def = { 2840.0f, 200.0f };
                 It = RayTracingNodePos.emplace(StageId, Def).first;
             }
             OutX = It->second.X;
@@ -561,42 +622,57 @@ void SRenderGraphEditor::Draw(
         return { Min, Max };
     };
 
-    // Separate pipeline-domain topology edges (Rasterization vs Standalone Pure RayTracing)
+    // Separate pipeline-domain topology edges (Rasterization 20-stage vs Standalone Pure RayTracing 15-stage)
     static const FStageEdge GRasterEdges[] = {
-        { "SkeletalSkinning",   "Visibility",           false },
-        { "SkeletalSkinning",   "Shadow",               false },
-        { "Visibility",         "DeferredDecal",        false },
-        { "DeferredDecal",      "DeferredLighting",     false },
-        { "Shadow",             "DeferredLighting",     false },
-        { "DeferredDecal",      "GlobalIllumination",   false },
-        { "Shadow",             "GlobalIllumination",   false },
-        { "DeferredLighting",   "LightingComposite",    false },
-        { "GlobalIllumination", "GIDenoiser",           false },
-        { "GIDenoiser",         "LightingComposite",    false },
-        { "GlobalIllumination", "LightingComposite",    true  },
-        { "LightingComposite",  "SkyAndCloud",          false },
-        { "SkyAndCloud",        "Translucency",         false },
-        { "Translucency",       "ParticleAndBillboard", false },
-        { "ParticleAndBillboard","TemporalAA",          false },
-        { "TemporalAA",          "PostProcess",         false },
-        { "Visibility",          "TemporalAA",          true  },
-        { "DeferredLighting",   "Translucency",         true  },
-        { "GIDenoiser",         "Translucency",         true  },
-        { "DeferredLighting",   "ParticleAndBillboard", true  }
+        { "SkeletalSkinning",     "GPUSceneUpdate",       false },
+        { "GPUSceneUpdate",       "Visibility",           false },
+        { "GPUSceneUpdate",       "Shadow",               false },
+        { "DynamicWind",          "Visibility",           true  },
+        { "Visibility",           "DeferredDecal",        false },
+        { "Visibility",           "GlobalIllumination",   true  },
+        { "Visibility",           "SpecularReflection",   true  },
+        { "Visibility",           "TemporalAA",           true  },
+        { "DeferredDecal",        "DeferredLighting",     false },
+        { "DeferredDecal",        "GlobalIllumination",   false },
+        { "Shadow",               "DeferredLighting",     false },
+        { "Shadow",               "GlobalIllumination",   false },
+        { "DeferredLighting",     "GlobalIllumination",   false },
+        { "DeferredLighting",     "LightingComposite",    false },
+        { "GlobalIllumination",   "GIDenoiser",           false },
+        { "GlobalIllumination",   "SpecularReflection",   true  },
+        { "GlobalIllumination",   "LightingComposite",    true  },
+        { "GIDenoiser",           "LightingComposite",    false },
+        { "SpecularReflection",   "LightingComposite",    false },
+        { "LightingComposite",    "SkyAndCloud",          false },
+        { "SkyAndCloud",          "Translucency",         false },
+        { "ParticleSimulation",   "ParticleAndBillboard", false },
+        { "Translucency",         "ParticleAndBillboard", false },
+        { "ParticleAndBillboard", "TemporalAA",           false },
+        { "TemporalAA",           "AccumulationDoF",      false },
+        { "AccumulationDoF",      "EyeAdaptation",        false },
+        { "AccumulationDoF",      "SPDBloom",             false },
+        { "AccumulationDoF",      "PostProcess",          false },
+        { "EyeAdaptation",        "PostProcess",          false },
+        { "SPDBloom",             "PostProcess",          false }
     };
     static const FStageEdge GRayTracingEdges[] = {
-        { "SkeletalSkinning",       "RayTracingCore",         false },
+        { "SkeletalSkinning",       "GPUSceneUpdate",         false },
+        { "GPUSceneUpdate",         "RayTracingCore",         false },
+        { "DynamicWind",            "RayTracingCore",         true  },
         { "DeferredDecal",          "RayTracingCore",         true  },
         { "RayTracingCore",         "RayTracingAccumulation", false },
         { "RayTracingAccumulation", "RayTracingDenoiser",     false },
         { "RayTracingCore",         "RayTracingDenoiser",     true  },
         { "RayTracingDenoiser",     "SkyAndCloud",            false },
         { "SkyAndCloud",            "Translucency",           false },
+        { "ParticleSimulation",     "ParticleAndBillboard",   false },
         { "Translucency",           "ParticleAndBillboard",   false },
-        { "ParticleAndBillboard",   "PostProcess",            false },
-        { "RayTracingCore",         "SkyAndCloud",            true  },
-        { "RayTracingCore",         "Translucency",           true  },
-        { "RayTracingCore",         "ParticleAndBillboard",   true  }
+        { "ParticleAndBillboard",   "AccumulationDoF",        false },
+        { "AccumulationDoF",        "EyeAdaptation",          false },
+        { "AccumulationDoF",        "SPDBloom",               false },
+        { "AccumulationDoF",        "PostProcess",            false },
+        { "EyeAdaptation",          "PostProcess",            false },
+        { "SPDBloom",               "PostProcess",            false }
     };
 
     const FStageEdge* EdgePtr = (ActiveMode == ERenderPipelineMode::RayTracing) ? GRayTracingEdges : GRasterEdges;
@@ -667,6 +743,21 @@ void SRenderGraphEditor::Draw(
         const float FontSize = std::max(11.0f, 13.5f * Scale);
         const ImU32 TitleCol = bIsNull ? EditorUI::UiHexCol32(0x94A3B8) : IM_COL32(255, 255, 255, 255);
         DL->AddText(nullptr, FontSize, ImVec2(N0.x + 9.0f * Scale, N0.y + 5.5f * Scale), TitleCol, Slot.DisplayName.ToString().c_str());
+
+        if (Slot.TierIndex > 0u)
+        {
+            const bool bAsync = (Slot.PreferredQueue == ERHIQueueType::AsyncCompute);
+            char TierBadge[32]{};
+            std::snprintf(TierBadge, sizeof(TierBadge), "T%02u·%s", Slot.TierIndex, bAsync ? "Async" : "Gfx");
+            const ImVec2 TqSz = ImGui::CalcTextSize(TierBadge);
+            const float TqW = TqSz.x * 0.72f + 10.0f * Scale;
+            const ImVec2 TqP0(N0.x + 6.0f * Scale, N0.y - 16.0f * Scale);
+            const ImVec2 TqP1(TqP0.x + TqW, N0.y - 1.5f * Scale);
+            DL->AddRectFilled(TqP0, TqP1,
+                bAsync ? EditorUI::UiHexCol32(0x0F766E, 235) : EditorUI::UiHexCol32(0x1E293B, 225), 3.0f * Scale);
+            DL->AddText(nullptr, std::max(9.5f, 10.0f * Scale), ImVec2(TqP0.x + 5.0f * Scale, TqP0.y + 1.5f * Scale),
+                bAsync ? EditorUI::UiHexCol32(0x99F6E4) : EditorUI::UiHexCol32(0x94A3B8), TierBadge);
+        }
 
         const float GpuMs = Stat ? Stat->GpuTimeMs : 0.0f;
         char TimeBadge[32]{};

@@ -6,14 +6,22 @@
 
 struct FExposureHistogramPC
 {
-    uint SceneHDRTexIdx;
-    uint HistogramBufIdx;
-    uint ExposureStateBufIdx;
-    uint ViewportWidth;
-    uint ViewportHeight;
+    uint  SceneHDRTexIdx;
+    uint  HistogramBufIdx;
+    uint  ExposureStateBufIdx;
+    uint  ViewportWidth;
+    uint  ViewportHeight;
     float LowPercentile;
     float HighPercentile;
     float KeyValueEV;
+    float MinLogLum;
+    float InvLogLumRange;
+    float AdaptationSpeedUp;
+    float AdaptationSpeedDown;
+    float DeltaTimeSec;
+    float MinExposure;
+    float MaxExposure;
+    uint  bResetHistory;
 };
 
 [[vk::push_constant]]
@@ -29,15 +37,12 @@ void BuildExposureHistogramCS(uint3 DTid : SV_DispatchThreadID, uint GI : SV_Gro
 
     if (DTid.x < PC.ViewportWidth && DTid.y < PC.ViewportHeight)
     {
-        ByteAddressBuffer StateBuf = BindlessBuffers[NonUniformResourceIndex(PC.ExposureStateBufIdx)];
-        FAutoExposureStateGPU State = StateBuf.Load<FAutoExposureStateGPU>(0u);
-
         float3 HDR = max(BindlessTextures[NonUniformResourceIndex(PC.SceneHDRTexIdx)].Load(int3(DTid.xy, 0)).rgb, float3(0.0, 0.0, 0.0));
         float Lum = dot(HDR, float3(0.2126, 0.7152, 0.0722));
         uint Bin = 0u;
         if (Lum > 1e-4)
         {
-            float NormLog = saturate((log2(Lum) - State.MinLogLum) * State.InvLogLumRange);
+            float NormLog = saturate((log2(Lum) - PC.MinLogLum) * PC.InvLogLumRange);
             Bin = clamp(uint(NormLog * 254.0 + 1.0), 1u, 255u);
         }
 
@@ -80,7 +85,7 @@ void AdaptExposureCS(uint GI : SV_GroupIndex)
 
         float LowCut  = float(TotalWeight) * clamp(PC.LowPercentile,  0.01, 0.45);
         float HighCut = float(TotalWeight) * clamp(PC.HighPercentile, 0.55, 0.99);
-        float InvRange = 1.0 / max(State.InvLogLumRange, 1e-4);
+        float InvRange = 1.0 / max(PC.InvLogLumRange, 1e-4);
 
         float WeightedLogSum = 0.0;
         float ValidWeight    = 0.0;
@@ -95,7 +100,7 @@ void AdaptExposureCS(uint GI : SV_GroupIndex)
             if (ActiveHi > ActiveLo)
             {
                 float SubW = ActiveHi - ActiveLo;
-                float LogLum = (b == 0u) ? State.MinLogLum : (State.MinLogLum + ((float(b) - 1.0) / 254.0) * InvRange);
+                float LogLum = (b == 0u) ? PC.MinLogLum : (PC.MinLogLum + ((float(b) - 1.0) / 254.0) * InvRange);
                 WeightedLogSum += LogLum * SubW;
                 ValidWeight    += SubW;
             }
@@ -103,13 +108,23 @@ void AdaptExposureCS(uint GI : SV_GroupIndex)
         }
 
         float AvgLum = (ValidWeight > 0.0) ? exp2(WeightedLogSum / ValidWeight) : 0.18;
-        float TargetExposure = clamp(max(PC.KeyValueEV, 0.05) / max(AvgLum, 1e-3), 0.05, 16.0);
-        float PrevExposure = (State.CurrentExposureScale > 1e-4) ? State.CurrentExposureScale : 1.0;
-        float Speed = (TargetExposure > PrevExposure) ? max(State.AdaptationSpeedUp, 0.5) : max(State.AdaptationSpeedDown, 0.5);
-        float Adapted = PrevExposure + (TargetExposure - PrevExposure) * (1.0 - exp(-State.DeltaTimeSec * Speed));
+        float MinExp = max(PC.MinExposure, 0.05);
+        float MaxExp = max(PC.MaxExposure, MinExp);
+        float TargetExposure = clamp(max(PC.KeyValueEV, 0.05) / max(AvgLum, 1e-3), MinExp, MaxExp);
+        bool bValidPrev = (PC.bResetHistory == 0u) && (State.CurrentExposureScale >= 0.05 && State.CurrentExposureScale <= 16.0);
+        float PrevExposure = bValidPrev ? State.CurrentExposureScale : TargetExposure;
+        float Speed = (TargetExposure > PrevExposure) ? max(PC.AdaptationSpeedUp, 0.5) : max(PC.AdaptationSpeedDown, 0.5);
+        float Adapted = bValidPrev
+            ? (PrevExposure + (TargetExposure - PrevExposure) * (1.0 - exp(-max(PC.DeltaTimeSec, 0.0) * Speed)))
+            : TargetExposure;
 
-        State.CurrentExposureScale = clamp(Adapted, 0.05, 16.0);
+        State.CurrentExposureScale = clamp(Adapted, MinExp, MaxExp);
         State.TargetEV100          = log2(max(AvgLum, 1e-4) * (100.0 / 12.5));
+        State.MinLogLum            = PC.MinLogLum;
+        State.InvLogLumRange       = PC.InvLogLumRange;
+        State.AdaptationSpeedUp    = PC.AdaptationSpeedUp;
+        State.AdaptationSpeedDown  = PC.AdaptationSpeedDown;
+        State.DeltaTimeSec         = PC.DeltaTimeSec;
         State.TotalWeightedPixels  = TotalWeight;
         StateBuf.Store<FAutoExposureStateGPU>(0u, State);
     }

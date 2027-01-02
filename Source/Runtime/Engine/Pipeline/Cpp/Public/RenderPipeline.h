@@ -3,6 +3,7 @@
 #include "RenderPass.h"
 #include "RDGBlackboard.h"
 #include "GPUScene.h"
+#include "GPUSceneSyncPass.h"
 #include "SkeletalSkinningPass.h"
 #include "VegetationPass.h"
 #include "ForwardVisibilityPass.h"
@@ -15,6 +16,9 @@
 #include "TSRPass.h"
 #include "StandardDeferredLightingPass.h"
 #include "ClusteredDeferredLightingPass.h"
+#include "AccumulationDoFPass.h"
+#include "AutoExposurePass.h"
+#include "SPDBloomPass.h"
 #include "ToneMappingPass.h"
 #include "PinInspectPass.h"
 #include "SSGIPass.h"
@@ -26,6 +30,7 @@
 #include "BilateralDenoiserPass.h"
 #include "DLRRDenoiserPass.h"
 #include "DLSSPass.h"
+#include "SpecularReflectionPass.h"
 #include "LightingCompositePass.h"
 #include "SkyAndCloudPass.h"
 #include "TranslucencyPass.h"
@@ -227,6 +232,7 @@ public:
             : FGPUCullStats{};
     }
 
+    FGPUSceneSyncPass GPUSceneSyncPass;
     FSkeletalSkinningPass SkeletalSkinningPass;
     FVegetationPass VegetationPass;
     FForwardVisibilityPass ForwardVisPass;
@@ -247,9 +253,11 @@ public:
     FReLAXDenoiserPass ReLAXDenoiserPass;
     FBilateralDenoiserPass BilateralDenoiserPass;
     FDLRRDenoiserPass DLRRPass;
+    FSpecularReflectionPass SpecularReflectionPass;
     FLightingCompositePass LightingCompositePass;
     FSkyAndCloudPass SkyAndCloudPass;
     FTranslucencyPass TranslucencyPass;
+    FParticleSimulationPass ParticleSimulationPass;
     FParticleAndBillboardPass ParticleAndBillboardPass;
     FTAAPass TAAPass;
     FDLSSPass DLSSPass;
@@ -260,6 +268,9 @@ public:
     FRayTracingSVGFDenoiserPass RayTracingSVGFDenoiserPass;
     FRayTracingReBLURDenoiserPass RayTracingReBLURDenoiserPass;
     FRayTracingDLRRDenoiserPass RayTracingDLRRDenoiserPass;
+    FAccumulationDoFPass AccumulationDoFPass;
+    FAutoExposurePass AutoExposurePass;
+    FSPDBloomPass SPDBloomPass;
     FToneMappingPass ToneMapPass;
     FPinInspectPass PinInspectPass;
 
