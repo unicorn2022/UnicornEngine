@@ -75,7 +75,7 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer AccumRW = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCAccumUavBufIdx)];
 
     FReSTIRHotUnpacked HotU = ReSTIR_LoadHot32B(SrcBuf, ResIdx, float3(0.0, 0.0, 0.0));
-    if (HotU.Valid == 0u || HotU.M == 0u || (ResIdx % max(PC.SampleStride, 1u)) != 0u)
+    if (HotU.Valid == 0u || HotU.M == 0u || HotU.Age != 0u || (ResIdx % max(PC.SampleStride, 1u)) != 0u)
     {
         return;
     }

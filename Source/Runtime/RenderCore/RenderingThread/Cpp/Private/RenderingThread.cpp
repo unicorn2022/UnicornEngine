@@ -111,6 +111,7 @@ void FRenderThread::Stop()
         Thread.join();
     }
     bRunning.store(false, std::memory_order_release);
+    bRenderThreadIdValid.store(false, std::memory_order_release);
 }
 
 void FRenderThread::Flush()
@@ -127,7 +128,9 @@ void FRenderThread::Flush()
 void FRenderThread::ThreadMain()
 {
     SetCurrentThreadName("RenderThread");
-    const uint32 IdHash = static_cast<uint32>(std::hash<std::thread::id>{}(std::this_thread::get_id()));
+    RenderThreadId = std::this_thread::get_id();
+    bRenderThreadIdValid.store(true, std::memory_order_release);
+    const uint32 IdHash = static_cast<uint32>(std::hash<std::thread::id>{}(RenderThreadId));
     ThreadIdHash.store(IdHash, std::memory_order_release);
     UNICORN_LOG(LogRenderCore, Display, "RenderThread 已启动 (Linear Arena 双缓冲, ThreadIdHash=%u)", IdHash);
 

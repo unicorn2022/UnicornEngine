@@ -214,6 +214,8 @@ bool FSkeletalSkinningPass::Initialize(FDynamicRHI& RHI)
 
 void FSkeletalSkinningPass::ResetHistoryResources()
 {
+    LastShadowDrawItems.clear();
+    LastRTInputs.clear();
     for (auto& [Key, State] : InstanceStates)
     {
         State.bHasPrevFrame = false;

@@ -258,6 +258,9 @@ void FReSTIRGIPass::ResetHistoryResources()
     CachedHalfSize = { 0, 0 };
     HistoryReadIdx = 0;
     bHasHistory = false;
+    bPendingSHARCClear = true;
+    PrevFrameInvViewProj = FMatrix::Identity();
+    PrevFrameCounter = 0u;
 }
 
 void FReSTIRGIPass::Shutdown()
@@ -405,9 +408,9 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     FRHIBufferRef ShadowDataBuf = (ShadowData && ShadowData->ShadowDataBuffer) ? ShadowData->ShadowDataBuffer : nullptr;
 
     FReSTIRViewUniformGPU ViewData{};
-    ViewData.ViewProj.StoreFrom(View.ViewProjMatrixUnjittered);
-    ViewData.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
-    ViewData.PrevViewProj.StoreFrom(View.PrevViewProjMatrixUnjittered);
+    ViewData.ViewProj.StoreFrom(View.ViewProjMatrix);
+    ViewData.InvViewProj.StoreFrom(View.InvViewProjMatrix);
+    ViewData.PrevViewProj.StoreFrom(View.PrevViewProjMatrix);
     ViewData.CameraPos     = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
     ViewData.NearZ         = View.NearZ;
     ViewData.FarZ          = View.FarZ;
@@ -506,14 +509,35 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
 
         TArray<FRDGBufferUsage> AgeWrites = { { SHARCTableH, ERHIAccess::UAVCompute } };
         if (bSH1Active) AgeWrites.push_back({ SHARCSH1PayH, ERHIAccess::UAVCompute });
+        const bool bClearSHARC = bPendingSHARCClear;
+        bPendingSHARCClear = false;
+        if (bClearSHARC)
+        {
+            AgeWrites.push_back({ SHARCAccumH, ERHIAccess::UAVCompute });
+            if (bSH1Active) AgeWrites.push_back({ SHARCSH1AccH, ERHIAccess::UAVCompute });
+        }
 
         Builder.AddPass(
             "ReSTIRGI_SHARCAgeAndEvict",
             {}, {}, {},
             AgeWrites,
-            [this, SHARCUBuf, SHARCU, bSH1Active](FRDGPassExecuteContext& Ctx)
+            [this, SHARCUBuf, SHARCU, bSH1Active, bClearSHARC](FRDGPassExecuteContext& Ctx)
             {
                 auto& Cmd = Ctx.RHICmdList;
+                if (bClearSHARC)
+                {
+                    Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute | ERHIAccess::SRVCompute | ERHIAccess::CopyDst, ERHIAccess::CopyDst);
+                    Cmd.FillBuffer(SHARCTableBuffer, 0, SHARCTableBuffer->GetSize(), 0u);
+                    Cmd.FillBuffer(SHARCAccumBuffer, 0, SHARCAccumBuffer->GetSize(), 0u);
+                    if (bSH1Active)
+                    {
+                        Cmd.FillBuffer(SHARCSH1PayloadBuffer, 0, SHARCSH1PayloadBuffer->GetSize(), 0u);
+                        Cmd.FillBuffer(SHARCSH1AccumBuffer, 0, SHARCSH1AccumBuffer->GetSize(), 0u);
+                    }
+                    Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+                    Cmd.UpdateBuffer(SHARCUBuf, &SHARCU, sizeof(SHARCU));
+                    return;
+                }
                 Cmd.UpdateBuffer(SHARCUBuf, &SHARCU, sizeof(SHARCU));
                 struct FSHARCAgePC
                 {
@@ -621,10 +645,18 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     if (bSHARCReady) TempBufReads.push_back({ SHARCTableH, ERHIAccess::SRVCompute });
     if (bSH1Active)  TempBufReads.push_back({ SHARCSH1PayH, ERHIAccess::SRVCompute });
 
+    FRHIBufferRef PrevCamBuf = PrevCameraBuffers[Slot];
+    FReSTIRPrevCameraGPU PrevCamData{};
+    PrevCamData.PrevInvViewProj.StoreFrom(bCanUseHist ? PrevFrameInvViewProj : View.InvViewProjMatrix);
+    PrevCamData.PrevNearZ    = bCanUseHist ? PrevFrameNearZ   : View.NearZ;
+    PrevCamData.PrevFullW    = bCanUseHist ? PrevFrameFullW   : ViewData.FullW;
+    PrevCamData.PrevFullH    = bCanUseHist ? PrevFrameFullH   : ViewData.FullH;
+    PrevCamData.PrevFrameIdx = bCanUseHist ? PrevFrameCounter : ViewData.FrameIdx;
+
     Builder.AddPass("ReSTIRGI_TemporalReuse", TempReads, {},
         TempBufReads,
         { { CurrResH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, View, ViewData, GBuffer, InitResBuf, PrevResBuf, CurrResBuf, CurrDNH, PrevDNH, SHARCUBuf, bSHARCReady, bCanUseHist, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, GBuffer, PrevCamBuf, PrevCamData, InitResBuf, PrevResBuf, CurrResBuf, CurrDNH, PrevDNH, SHARCUBuf, bSHARCReady, bCanUseHist, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(TemporalPSO);
@@ -640,16 +672,9 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.OutResBufIdx      = CurrResBuf->GetBindlessIndex();
         PC.bHasHistory       = bCanUseHist ? 1u : 0u;
         PC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
-        FRHIBufferRef PrevCamBuf = PrevCameraBuffers[FrameSlot];
         if (PrevCamBuf)
         {
-            FReSTIRPrevCameraGPU PrevCam{};
-            PrevCam.PrevInvViewProj.StoreFrom(bCanUseHist ? PrevFrameInvViewProj : View.InvViewProjMatrixUnjittered);
-            PrevCam.PrevNearZ = bCanUseHist ? PrevFrameNearZ : View.NearZ;
-            PrevCam.PrevFullW = bCanUseHist ? PrevFrameFullW : ViewData.FullW;
-            PrevCam.PrevFullH = bCanUseHist ? PrevFrameFullH : ViewData.FullH;
-            PrevCam.PrevFrameIdx = bCanUseHist ? PrevFrameCounter : ViewData.FrameIdx;
-            Cmd.UpdateBuffer(PrevCamBuf, &PrevCam, sizeof(PrevCam));
+            Cmd.UpdateBuffer(PrevCamBuf, &PrevCamData, sizeof(PrevCamData));
             PC.PrevCamBufIdx = PrevCamBuf->GetBindlessIndex();
         }
         else
@@ -827,7 +852,7 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
             });
     }
 
-    PrevFrameInvViewProj = View.InvViewProjMatrixUnjittered;
+    PrevFrameInvViewProj = View.InvViewProjMatrix;
     PrevFrameNearZ       = View.NearZ;
     PrevFrameFullW       = FullW;
     PrevFrameFullH       = FullH;

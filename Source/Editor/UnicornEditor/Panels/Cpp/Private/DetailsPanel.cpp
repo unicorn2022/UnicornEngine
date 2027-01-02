@@ -180,21 +180,17 @@ namespace
                 if (ImGui::SliderInt("每像素采样数 (SPP)", &Spp, 1, 8))
                 {
                     RPT.SamplesPerPixel = static_cast<uint32>(Spp);
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 int32 Bounces = static_cast<int32>(RPT.MaxBounces);
                 if (ImGui::SliderInt("最大弹射次数", &Bounces, 1, 16))
                 {
                     RPT.MaxBounces = static_cast<uint32>(Bounces);
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (ImGui::Checkbox("启用时域复用 (Temporal)", &RPT.bEnableTemporalReuse))
                 {
-                    RPT.ResetHistoryResources();
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (RPT.bEnableTemporalReuse)
                 {
@@ -206,8 +202,7 @@ namespace
                 }
                 if (ImGui::Checkbox("启用空间复用 (Spatial)", &RPT.bEnableSpatialReuse))
                 {
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (RPT.bEnableSpatialReuse)
                 {
@@ -224,40 +219,26 @@ namespace
                 }
                 if (ImGui::Checkbox("启用自发光 NEE + MIS", &RPT.bEnableEmissiveNEE))
                 {
-                    RPT.ResetHistoryResources();
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (ImGui::Checkbox("启用物理天空环境光", &RPT.bEnableSky))
                 {
-                    RPT.ResetHistoryResources();
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
-                    Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (ImGui::Checkbox("启用主表面替换 (PSR)", &RPT.bEnablePSR))
                 {
-                    RPT.ResetHistoryResources();
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
-                    Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (RPT.bEnablePSR)
                 {
                     if (ImGui::SliderFloat("PSR 粗糙度阈值", &RPT.PSRRoughnessThreshold, 0.01f, 0.35f, "%.2f"))
                     {
-                        RPT.ResetHistoryResources();
-                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                        Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
-                        Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                        Pipeline.ResetHistoryResources();
                     }
                 }
                 if (ImGui::Button("重置 ReSTIR PT 历史"))
                 {
-                    RPT.ResetHistoryResources();
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                    Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
-                    Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 ImGui::TextDisabled("硬件光追 (RayQuery): %s", RPT.IsHardwareRayQueryAvailable() ? "可用" : "不可用");
             }
@@ -277,7 +258,7 @@ namespace
                 if (ImGui::SliderInt("每像素采样数 (SPP)", &Spp, 1, 16))
                 {
                     Pipeline.UnbiasedPathTracerPass.SamplesPerPixel = static_cast<uint32>(Spp);
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (CurrentImpl == "UnbiasedPathTracerPass")
                 {
@@ -285,18 +266,18 @@ namespace
                     if (ImGui::SliderInt("最大弹射次数", &Bounces, 1, 16))
                     {
                         Pipeline.UnbiasedPathTracerPass.MaxBounces = static_cast<uint32>(Bounces);
-                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                        Pipeline.ResetHistoryResources();
                     }
                     int32 RRStart = static_cast<int32>(Pipeline.UnbiasedPathTracerPass.RRStartBounce);
                     if (ImGui::SliderInt("Russian Roulette 起始弹射", &RRStart, 1, 8))
                     {
                         Pipeline.UnbiasedPathTracerPass.RRStartBounce = static_cast<uint32>(RRStart);
-                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                        Pipeline.ResetHistoryResources();
                     }
                 }
                 if (ImGui::Checkbox("启用自发光 NEE + MIS", &Pipeline.UnbiasedPathTracerPass.bEnableEmissiveNEE))
                 {
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (Pipeline.UnbiasedPathTracerPass.bEnableEmissiveNEE)
                 {
@@ -304,28 +285,24 @@ namespace
                     if (ImGui::SliderInt("RIS 自发光候选数 (M)", &RisM, 1, 64))
                     {
                         Pipeline.UnbiasedPathTracerPass.EmissiveRISCandidates = static_cast<uint32>(RisM);
-                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                        Pipeline.ResetHistoryResources();
                     }
                 }
                 if (ImGui::Checkbox("启用物理天空环境光", &Pipeline.UnbiasedPathTracerPass.bEnableSky))
                 {
-                    Pipeline.ProgressiveAccumPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (CurrentImpl == "UnbiasedPathTracerPass")
                 {
                     if (ImGui::Checkbox("启用主表面替换 (PSR)", &Pipeline.UnbiasedPathTracerPass.bEnablePSR))
                     {
-                        Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                        Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
-                        Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                        Pipeline.ResetHistoryResources();
                     }
                     if (Pipeline.UnbiasedPathTracerPass.bEnablePSR)
                     {
                         if (ImGui::SliderFloat("PSR 粗糙度阈值", &Pipeline.UnbiasedPathTracerPass.PSRRoughnessThreshold, 0.01f, 0.35f, "%.2f"))
                         {
-                            Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                            Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
-                            Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                            Pipeline.ResetHistoryResources();
                         }
                     }
                 }
@@ -347,9 +324,7 @@ namespace
             }
             if (ImGui::Button("重置累积缓冲"))
             {
-                Pipeline.ProgressiveAccumPass.ResetHistoryResources();
-                Pipeline.RayTracingSVGFDenoiserPass.ResetHistoryResources();
-                Pipeline.RayTracingReBLURDenoiserPass.ResetHistoryResources();
+                Pipeline.ResetHistoryResources();
             }
         }
         else if (StageId == "RayTracingDenoiser")
@@ -382,15 +357,15 @@ namespace
                 ImGui::Checkbox("启用 HistoryFix 反遮挡修复", &RB.bEnableHistoryFix);
                 if (ImGui::Checkbox("动态模式启用时域累积", &RB.bEnableTemporal))
                 {
-                    RB.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (ImGui::Checkbox("启用反照率/自发光解调 (含 PSR)", &RB.bDemodulateAlbedo))
                 {
-                    RB.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (ImGui::Button("重置 ReBLUR 历史"))
                 {
-                    RB.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
             }
             else if (CurrentImpl == "RayTracingDLRRDenoiserPass")
@@ -422,16 +397,16 @@ namespace
                 ImGui::SliderFloat("深度梯度容差 (PhiDepth)", &DN.PhiDepth, 0.25f, 16.0f, "%.2f");
                 if (ImGui::Checkbox("动态模式启用时域重投影", &DN.bEnableTemporal))
                 {
-                    DN.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 if (ImGui::Checkbox("启用反照率/自发光解调", &DN.bDemodulateAlbedo))
                 {
-                    DN.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 ImGui::Checkbox("启用 6σ 萤火虫柔抑制 (动态模式)", &DN.bFireflySuppression);
                 if (ImGui::Button("重置降噪历史"))
                 {
-                    DN.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
             }
         }
@@ -547,9 +522,7 @@ namespace
                 if (ImGui::Combo("追踪分辨率", &ResModeIdx, kResModes, IM_ARRAYSIZE(kResModes)))
                 {
                     Pipeline.ReSTIRGIPass.ResolutionMode = static_cast<EReSTIRGIResMode>(ResModeIdx);
-                    Pipeline.ReSTIRGIPass.ResetHistoryResources();
-                    Pipeline.SVGFDenoiserPass.ResetHistoryResources();
-                    Pipeline.ReLAXDenoiserPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
                 const FIntPoint TraceSize = Pipeline.ReSTIRGIPass.GetLastTraceSize();
                 ImGui::TextDisabled("当前追踪尺寸: %dx%d (1/%u 边长)",
@@ -564,7 +537,7 @@ namespace
                 }
                 if (ImGui::SmallButton("重置 ReSTIR 历史"))
                 {
-                    Pipeline.ReSTIRGIPass.ResetHistoryResources();
+                    Pipeline.ResetHistoryResources();
                 }
             }
             else if (CurrentImpl == "SSGIPass")
@@ -598,7 +571,7 @@ namespace
                     }
                     if (ImGui::SmallButton("重置 SSGI 历史"))
                     {
-                        Pipeline.SSGIPass.ResetHistoryResources();
+                        Pipeline.ResetHistoryResources();
                     }
                 }
                 if (ImGui::CollapsingHeader("DDGI 远场参数", ImGuiTreeNodeFlags_DefaultOpen))

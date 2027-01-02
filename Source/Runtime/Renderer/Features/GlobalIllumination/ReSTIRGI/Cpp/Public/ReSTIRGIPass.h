@@ -100,6 +100,7 @@ private:
     uint32 FrameSlot = 0;
     uint32 FrameCounter = 0;
     bool bHasHistory = false;
+    bool bPendingSHARCClear = false;
     bool bHistoryInitialized[2]{ false, false };
     bool bHardwareRayQueryAvailable = false;
 };

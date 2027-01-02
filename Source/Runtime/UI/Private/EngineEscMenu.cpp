@@ -237,9 +237,7 @@ void FEngineEscMenu::DrawRenderSettingsTab(FGameModeContext& Ctx, const FEngineE
                 if (ImGui::RadioButton(ResOpts[i].Label, CurMode == ResOpts[i].Mode))
                 {
                     Pipeline->ReSTIRGIPass.ResolutionMode = ResOpts[i].Mode;
-                    Pipeline->ReSTIRGIPass.ResetHistoryResources();
-                    Pipeline->SVGFDenoiserPass.ResetHistoryResources();
-                    Pipeline->ReLAXDenoiserPass.ResetHistoryResources();
+                    Pipeline->ResetHistoryResources();
                 }
             }
         }
@@ -342,12 +340,12 @@ void FEngineEscMenu::DrawRenderSettingsTab(FGameModeContext& Ctx, const FEngineE
             if (ImGui::SliderInt("每像素采样数 (SPP)", &SPP, 1, 8))
             {
                 Pipeline->ReSTIRPTPass.SamplesPerPixel = static_cast<uint32>(SPP);
-                Pipeline->ProgressiveAccumPass.ResetHistoryResources();
+                Pipeline->ResetHistoryResources();
             }
             if (ImGui::SliderInt("最大弹射次数", &Bounces, 1, 12))
             {
                 Pipeline->ReSTIRPTPass.MaxBounces = static_cast<uint32>(Bounces);
-                Pipeline->ProgressiveAccumPass.ResetHistoryResources();
+                Pipeline->ResetHistoryResources();
             }
         }
         else if (CoreImpl == "UnbiasedPathTracerPass")
@@ -357,12 +355,12 @@ void FEngineEscMenu::DrawRenderSettingsTab(FGameModeContext& Ctx, const FEngineE
             if (ImGui::SliderInt("每像素采样数 (SPP)", &SPP, 1, 8))
             {
                 Pipeline->UnbiasedPathTracerPass.SamplesPerPixel = static_cast<uint32>(SPP);
-                Pipeline->ProgressiveAccumPass.ResetHistoryResources();
+                Pipeline->ResetHistoryResources();
             }
             if (ImGui::SliderInt("最大弹射次数", &Bounces, 1, 12))
             {
                 Pipeline->UnbiasedPathTracerPass.MaxBounces = static_cast<uint32>(Bounces);
-                Pipeline->ProgressiveAccumPass.ResetHistoryResources();
+                Pipeline->ResetHistoryResources();
             }
         }
     }

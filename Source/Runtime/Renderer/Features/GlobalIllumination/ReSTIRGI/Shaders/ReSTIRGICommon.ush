@@ -64,41 +64,29 @@ int2 PermuteTemporalHistoryCoord(int2 Pixel, uint FrameIdx, int2 Bounds)
     return clamp(Perm, int2(0, 0), Bounds - int2(1, 1));
 }
 
-// Exact Unclamped Hybrid Shift Mapping Jacobian |d omega_1' / d omega_1|
+// Exact Reciprocal Reconnection Shift Jacobian |d omega_1' / d omega_1|
 float ComputeExactHybridShiftJacobian(
     float3 TargetVisPos,
     float3 SourceVisPos,
     float3 SampleHitPos,
     float3 SampleHitNormal,
-    float NearFieldCm = 18.0)
+    float /*NearFieldCm*/ = 18.0)
 {
     float3 OffsetTarget = SampleHitPos - TargetVisPos;
     float3 OffsetSource = SampleHitPos - SourceVisPos;
-    float DistSqTarget = dot(OffsetTarget, OffsetTarget);
-    float DistSqSource = dot(OffsetSource, OffsetSource);
-    if (DistSqTarget <= 1e-4 || DistSqSource <= 1e-4)
+    float DistSqTarget = max(dot(OffsetTarget, OffsetTarget), 1e-2);
+    float DistSqSource = max(dot(OffsetSource, OffsetSource), 1e-2);
+    float3 DirTarget = OffsetTarget * rsqrt(DistSqTarget);
+    float3 DirSource = OffsetSource * rsqrt(DistSqSource);
+    float RawTarget = dot(SampleHitNormal, -DirTarget);
+    float RawSource = dot(SampleHitNormal, -DirSource);
+    if (RawSource <= 0.0 || RawTarget <= 0.0)
     {
         return 0.0;
     }
-
-    float DistTarget = sqrt(DistSqTarget);
-    float DistSource = sqrt(DistSqSource);
-    if (min(DistTarget, DistSource) < NearFieldCm)
-    {
-        // Hybrid Shift Mapping: near-field directional replay has unit Jacobian |J| = 1
-        return 1.0;
-    }
-
-    float3 DirTarget = OffsetTarget / DistTarget;
-    float3 DirSource = OffsetSource / DistSource;
-    float CosTarget = dot(SampleHitNormal, -DirTarget);
-    float CosSource = dot(SampleHitNormal, -DirSource);
-    if (CosSource <= 1e-4 || CosTarget <= 1e-5)
-    {
-        return 0.0;
-    }
-
-    return min((CosTarget / CosSource) * (DistSqSource / DistSqTarget), 1e4);
+    float CosTarget = max(RawTarget, 0.05);
+    float CosSource = max(RawSource, 0.05);
+    return (CosTarget / CosSource) * (DistSqSource / DistSqTarget);
 }
 
 // Subgroup Wave Boiling Filter: suppresses isolated outlier firefly reservoirs
@@ -295,7 +283,7 @@ void ReSTIR_StoreHot32B(
     uint   Age = 0u)
 {
     FReSTIRGIHotReservoirGPU Hot;
-    uint ClampedM   = (Valid != 0u) ? min(M, 0xFFFFu) : 0u;
+    uint ClampedM   = min(M, 0xFFFFu);
     uint ClampedAge = (Valid != 0u) ? min(Age, 0x7FFFu) : 0u;
     Hot.WeightSum               = (Valid != 0u && isfinite(UCW)) ? max(UCW, 0.0) : 0.0;
     Hot.TargetPdf               = (Valid != 0u && isfinite(TargetPdf)) ? max(TargetPdf, 0.0) : 0.0;

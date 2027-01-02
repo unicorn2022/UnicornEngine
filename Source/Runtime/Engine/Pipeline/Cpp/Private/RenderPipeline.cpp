@@ -1,5 +1,6 @@
 #include "RenderPipeline.h"
 #include "DynamicRHI.h"
+#include "RenderingThread.h"
 #include "Misc/Paths.h"
 
 void FRenderViewportState::Reset()
@@ -150,6 +151,16 @@ bool FRenderPipeline::Initialize(FDynamicRHI& RHI, EPixelFormat FinalOutputForma
 
 void FRenderPipeline::ResetHistoryResources()
 {
+    if (FRenderThread::Get().IsRunning() && !FRenderThread::Get().IsInRenderThread())
+    {
+        bPendingHistoryReset.store(true, std::memory_order_release);
+        return;
+    }
+    ResetHistoryResources_RenderThread();
+}
+
+void FRenderPipeline::ResetHistoryResources_RenderThread()
+{
     SkeletalSkinningPass.ResetHistoryResources();
     DynamicWindPass.ResetHistoryResources();
     VirtualShadowMapPass.ResetHistoryResources();
@@ -173,7 +184,8 @@ void FRenderPipeline::ResetHistoryResources()
 
 void FRenderPipeline::Shutdown()
 {
-    ResetHistoryResources();
+    bPendingHistoryReset.store(false, std::memory_order_release);
+    ResetHistoryResources_RenderThread();
     PinInspectPass.Shutdown();
     ToneMapPass.Shutdown();
     RayTracingDLRRDenoiserPass.Shutdown();
@@ -1039,6 +1051,10 @@ void FRenderPipeline::BuildFrameForViewport(
     if (!bInitialized)
     {
         return;
+    }
+    if (bPendingHistoryReset.exchange(false, std::memory_order_acq_rel))
+    {
+        ResetHistoryResources_RenderThread();
     }
 
     // Use immutable per-frame snapshots passed from GameThread (never race on GraphAsset)

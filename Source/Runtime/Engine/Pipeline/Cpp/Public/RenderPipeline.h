@@ -270,6 +270,7 @@ private:
     void RegisterAllStages();
     void RegisterBuiltinPasses();
     void RegisterBuiltinExecutors();
+    void ResetHistoryResources_RenderThread();
 
     TMap<FString, FRenderViewportState> ViewportStates;
 
@@ -284,6 +285,7 @@ private:
     FRDGExecutedFrameReport LatestExecutedReport;
     TArray<FString> LatestPublishedPinNames;
 
+    std::atomic<bool> bPendingHistoryReset{ false };
     bool bInitialized = false;
     FString LastTraditionalGIDenoiser = "SVGFDenoiserPass";
 };

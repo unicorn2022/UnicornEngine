@@ -1715,6 +1715,10 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
     if (InitParams.bStressHotSwitch && FrameIndex > 0 && (FrameIndex % 25ull) == 0ull)
     {
         const uint64 Step = FrameIndex / 25ull;
+        const ERenderPipelineMode TargetMode = ((Step % 3ull) == 1ull)
+            ? ERenderPipelineMode::RayTracing
+            : ERenderPipelineMode::Rasterization;
+        Pipeline.GetGraphAsset().SetPipelineMode(TargetMode);
         static const char* VisModes[] = { "GPUDrivenVisibilityPass", "ForwardVisibilityPass" };
         static const char* LightModes[] = { "ClusteredDeferredLightingPass", "StandardDeferredLightingPass" };
         static const char* GIModes[] = { "ReSTIRGIPass", "HybridGIPass", "SSGIPass", "DDGIPass", "NullRenderPass" };
@@ -1723,6 +1727,7 @@ void UGameEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Frame
         Pipeline.GetGraphAsset().SetStageImpl("DeferredLighting", LightModes[(Step / 2) % 2]);
         Pipeline.GetGraphAsset().SetStageImpl("GlobalIllumination", GIModes[Step % 5]);
         Pipeline.GetGraphAsset().SetStageImpl("GIDenoiser", DenoiseModes[Step % 3]);
+        Pipeline.ResetHistoryResources();
     }
 
     const bool bUseOffscreenDump = !InitParams.DumpFramePath.empty() && (DumpTarget != nullptr);

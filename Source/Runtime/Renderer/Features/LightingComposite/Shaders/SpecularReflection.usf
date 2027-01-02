@@ -311,49 +311,52 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
             if (!bGotPrevHDR)
             {
-                HitColor = HitEmissive;
-                float3 SunDir = normalize(U.DirLightDir);
-                float NdotL = max(dot(HitNorm, SunDir), 0.0);
-                if (U.DirLightIntensity > 1e-4 && NdotL > 0.0)
-                {
-                    float HitBias = max(0.25, length(HitPos - U.CameraPos) * 0.0005);
-                    RayDesc SDesc;
-                    SDesc.Origin    = HitPos + HitNorm * HitBias;
-                    SDesc.Direction = SunDir;
-                    SDesc.TMin      = max(0.05, HitBias * 0.25);
-                    SDesc.TMax      = 1e6;
-                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> SQ;
-                    SQ.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, SDesc);
-                    while (SQ.Proceed())
-                    {
-                        if (SQ.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
-                        {
-                            if (EvalRayQueryAlphaMaskCandidateWithSkinned(
-                                SQ.CandidateInstanceID(), SQ.CandidatePrimitiveIndex(), SQ.CandidateTriangleBarycentrics(),
-                                InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
-                                U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp))
-                            {
-                                SQ.CommitNonOpaqueTriangleHit();
-                            }
-                        }
-                    }
-                    float SunVis = (SQ.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
-                    HitColor += (HitAlbedo / PI) * U.DirLightColor * U.DirLightIntensity * NdotL * SunVis;
-                }
-                // Shared 3-Cascade SHARC World-Space Radiance Cache tail bounce for off-screen glossy reflection hits!
+                // Shared 3-Cascade SHARC World-Space Radiance Cache stores full outgoing radiance L_o(x2)
+                // (albedo + direct lighting + indirect). Query it directly for non-emissive off-screen hits
+                // to avoid double-counting direct sun or multiplying albedo twice.
                 bool bUsedSHARCTail = false;
-                if (PC.SHARCUniformBufIdx != 0xFFFFFFFFu && PC.SHARCTableBufIdx != 0xFFFFFFFFu)
+                if (ReflLuminance(HitEmissive) <= 1e-3 &&
+                    PC.SHARCUniformBufIdx != 0xFFFFFFFFu && PC.SHARCTableBufIdx != 0xFFFFFFFFu)
                 {
                     FSHARCUniformGPU SHARCU = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)].Load<FSHARCUniformGPU>(0u);
                     float3 CachedWorldRad = float3(0.0, 0.0, 0.0);
                     if (QuerySHARCWorldRadiance(BindlessBuffers[NonUniformResourceIndex(PC.SHARCTableBufIdx)], SHARCU, HitPos, HitNorm, CachedWorldRad))
                     {
-                        HitColor += min(HitAlbedo, float3(0.95, 0.95, 0.95)) * max(CachedWorldRad, 0.0) * 0.90;
+                        HitColor = max(CachedWorldRad, float3(0.0, 0.0, 0.0));
                         bUsedSHARCTail = true;
                     }
                 }
                 if (!bUsedSHARCTail)
                 {
+                    HitColor = HitEmissive;
+                    float3 SunDir = normalize(U.DirLightDir);
+                    float NdotL = max(dot(HitNorm, SunDir), 0.0);
+                    if (U.DirLightIntensity > 1e-4 && NdotL > 0.0)
+                    {
+                        float HitBias = max(0.25, length(HitPos - U.CameraPos) * 0.0005);
+                        RayDesc SDesc;
+                        SDesc.Origin    = HitPos + HitNorm * HitBias;
+                        SDesc.Direction = SunDir;
+                        SDesc.TMin      = max(0.05, HitBias * 0.25);
+                        SDesc.TMax      = 1e6;
+                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> SQ;
+                        SQ.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, SDesc);
+                        while (SQ.Proceed())
+                        {
+                            if (SQ.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                            {
+                                if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                                    SQ.CandidateInstanceID(), SQ.CandidatePrimitiveIndex(), SQ.CandidateTriangleBarycentrics(),
+                                    InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf,
+                                    U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp))
+                                {
+                                    SQ.CommitNonOpaqueTriangleHit();
+                                }
+                            }
+                        }
+                        float SunVis = (SQ.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
+                        HitColor += (HitAlbedo / PI) * U.DirLightColor * U.DirLightIntensity * NdotL * SunVis;
+                    }
                     HitColor += HitAlbedo * (SkyRefl * 0.35);
                 }
             }

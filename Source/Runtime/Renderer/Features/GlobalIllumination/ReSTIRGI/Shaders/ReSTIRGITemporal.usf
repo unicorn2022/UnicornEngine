@@ -40,6 +40,7 @@ struct FReservoir
     float  W;
     float3 VisiblePos;
     uint   Valid;
+    uint   Flags;
 };
 
 float Luminance(float3 C)
@@ -75,12 +76,13 @@ FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index, float3 Reconstructed
     R.W              = H.W;
     R.VisiblePos     = H.VisiblePos;
     R.Valid          = H.Valid;
+    R.Flags          = H.Age;
     return R;
 }
 
 void StoreReservoir(RWByteAddressBuffer Buf, uint Index, FReservoir R, float TargetPdf)
 {
-    ReSTIR_StoreHot32B(Buf, Index, R.SamplePos, TargetPdf, R.SampleNormal, R.M, R.SampleRadiance, R.W, R.Valid, 0u);
+    ReSTIR_StoreHot32B(Buf, Index, R.SamplePos, TargetPdf, R.SampleNormal, R.M, R.SampleRadiance, R.W, R.Valid, R.Flags);
 }
 
 float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)
@@ -216,97 +218,6 @@ bool CheckTemporalVisibility(
     return CheckScreenVisibility(StartPos, EndPos, UnpackMat4(View.ViewProj), View.NearZ, DepthTex, NearSamp);
 }
 
-// 1/4 Checkerboard Sparse Reactive Radiance Validation at secondary hit x2:
-// Re-evaluates SHARC world cache & dynamic local/sun lighting for high-confidence (M >= 8) temporal reservoirs.
-// Whenever relative luminance shifts by > 35% (e.g. toggled flashlight / door / dynamic light),
-// clamps M <- min(M, 4) and updates SampleRadiance immediately to eliminate multi-frame GI lag!
-void SparseValidateTemporalReservoirAtX2(
-    in FReSTIRViewUniformGPU View,
-    uint2 TraceCoord,
-    inout FReservoir Hist)
-{
-    if (Hist.Valid == 0u || Hist.M < 8u)
-    {
-        return;
-    }
-    uint CheckerPhase = ((TraceCoord.x & 1u) + ((TraceCoord.y & 1u) << 1u)) & 3u;
-    if (CheckerPhase != (View.FrameIdx & 3u))
-    {
-        return;
-    }
-
-    float OldLum = Luminance(Hist.SampleRadiance);
-    bool bSHARCHit = false;
-    float3 CachedWorldRad = float3(0.0, 0.0, 0.0);
-    if (PC.SHARCUniformBufIdx != 0xFFFFFFFFu && PC.SHARCTableBufIdx != 0xFFFFFFFFu)
-    {
-        FSHARCUniformGPU SHARCU = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)].Load<FSHARCUniformGPU>(0u);
-        bSHARCHit = QuerySHARCWorldRadiance(
-            BindlessBuffers[NonUniformResourceIndex(PC.SHARCTableBufIdx)],
-            SHARCU, Hist.SamplePos, Hist.SampleNormal, CachedWorldRad);
-    }
-
-    // Evaluate dynamic direct irradiance at x2 (sun + dynamic point lights / flashlights)
-    float3 DirectIrr = float3(0.0, 0.0, 0.0);
-    float3 SunDir = normalize(View.DirLightDir);
-    float SunNdotL = max(dot(Hist.SampleNormal, SunDir), 0.0);
-    if (SunNdotL > 0.0 && View.DirLightIntensity > 1e-4)
-    {
-        float ViewDepthCm = max(length(Hist.SamplePos - View.CameraPos), View.NearZ);
-        float SunVis = SampleCSMShadow(View.ShadowDataBufIdx, Hist.SamplePos, Hist.SampleNormal, ViewDepthCm);
-        DirectIrr += View.DirLightColor * View.DirLightIntensity * SunNdotL * SunVis;
-    }
-    if (View.PointLightBufIdx != 0xFFFFFFFFu && View.PointLightCount > 0u)
-    {
-        ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(View.PointLightBufIdx)];
-        uint CappedLights = min(View.PointLightCount, 16u);
-        for (uint l = 0u; l < CappedLights; ++l)
-        {
-            FDDGIPointLightGPU L = LightBuf.Load<FDDGIPointLightGPU>(l * sizeof(FDDGIPointLightGPU));
-            float3 ToL = L.Position - Hist.SamplePos;
-            float DistSq = dot(ToL, ToL);
-            float R2 = max(L.Radius * L.Radius, 1.0);
-            if (DistSq > 1e-2 && DistSq < R2)
-            {
-                float Dist = sqrt(DistSq);
-                float NL = max(dot(Hist.SampleNormal, ToL / Dist), 0.0);
-                if (NL > 0.0)
-                {
-                    float Ratio2 = DistSq / R2;
-                    float Win = saturate(1.0 - Ratio2 * Ratio2);
-                    float Atten = (Win * Win) / (DistSq + 25.0);
-                    DirectIrr += L.Color * (L.Intensity * 2500.0 * Atten * NL);
-                }
-            }
-        }
-    }
-
-    if (bSHARCHit)
-    {
-        float NewLum = Luminance(CachedWorldRad);
-        float RelDelta = abs(NewLum - OldLum) / max(max(OldLum, NewLum), 1e-3);
-        if (RelDelta > 0.35)
-        {
-            Hist.M = min(Hist.M, 4u);
-            Hist.SampleRadiance = lerp(Hist.SampleRadiance, max(CachedWorldRad, 0.0), 0.75);
-        }
-    }
-    else
-    {
-        float EstDiffuseRadLum = Luminance(DirectIrr * (0.5 / PI));
-        if (EstDiffuseRadLum > OldLum * 1.35 + 0.02)
-        {
-            Hist.M = min(Hist.M, 4u);
-            Hist.SampleRadiance = lerp(Hist.SampleRadiance, DirectIrr * (0.5 / PI), 0.65);
-        }
-        else if (OldLum > 0.06 && EstDiffuseRadLum < OldLum * 0.15)
-        {
-            Hist.M = min(Hist.M, 4u);
-            Hist.SampleRadiance *= 0.5;
-        }
-    }
-}
-
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -350,6 +261,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     OutR.SampleRadiance = Curr.SampleRadiance;
     OutR.VisiblePos = CurrPos;
     OutR.Valid = Curr.Valid;
+    OutR.Flags = Curr.Flags;
     OutR.M = CurrM;
     float CurrPHat = ComputeTargetPdf(Curr, CurrPos, CurrNorm);
     OutR.WeightSum = CurrPHat * Curr.W * float(CurrM);
@@ -369,8 +281,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
         uint FullW = 1u, FullH = 1u;
         DepthTex.GetDimensions(FullW, FullH);
-        uint2 Scale = uint2(max(1u, FullW / max(HalfW, 1u)), max(1u, FullH / max(HalfH, 1u)));
-        uint2 FullPx = min(DTid.xy * Scale, uint2(FullW - 1u, FullH - 1u));
+        uint2 FullPx = ReSTIR_MapTraceToFullPixel(DTid.xy, uint2(HalfW, HalfH), uint2(FullW, FullH), FrameIdx);
         float2 HalfSize = float2(float(HalfW), float(HalfH));
         float2 MV = MVTex.Load(int3(FullPx, 0)).xy;
         float2 PrevPos = float2(DTid.xy) - MV * HalfSize;
@@ -379,13 +290,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         {
             int2 HalfBounds = int2(int(HalfW), int(HalfH));
             int2 PrevPx = clamp(int2(round(PrevPos)), int2(0, 0), HalfBounds - int2(1, 1));
-            // XOR-permuted sub-tile temporal lookup breaks axis-aligned temporal boiling streaks!
-            int2 PermPx = PermuteTemporalHistoryCoord(PrevPx, FrameIdx, HalfBounds);
-            float4 PermDN = PrevDN.Load(int3(PermPx, 0));
-            if (PermDN.x > 1e-4 && (abs(PermDN.x - DN.x) / max(DN.x, 10.0)) < 0.06 && dot(PermDN.yzw, CurrNorm) > 0.90)
-            {
-                PrevPx = PermPx;
-            }
             float4 PDN = PrevDN.Load(int3(PrevPx, 0));
             float DepthDiff = abs(PDN.x - DN.x) / max(DN.x, 10.0);
             float NormDot = dot(PDN.yzw, CurrNorm);
@@ -407,52 +311,59 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                         PDN.x, ViewU.NearZ, CurrInvVP);
                 }
                 FReservoir Hist = LoadReservoir(PrevBuf, PrevIdx, ReconstructedHistPos);
-                if (Hist.Valid != 0u && Hist.M > 0u)
+                if (Hist.M > 0u)
                 {
-                    SparseValidateTemporalReservoirAtX2(ViewU, DTid.xy, Hist);
-                    // Pre-clamp HistM BEFORE accumulating HistWeight & verify occlusion
-                    uint RawHistM = (CurrM == 0u && Hist.M > 1u) ? (Hist.M - 1u) : Hist.M;
-                    HistM = min(RawHistM, MaxM - CurrM);
+                    HistM = min(Hist.M, MaxM - CurrM);
                     HistPos = Hist.VisiblePos;
                     HistNorm = PDN.yzw;
                     HistBias = max(0.25, PDN.x * 0.0005);
-                    float HistPHat = ComputeTargetPdf(Hist, CurrPos, CurrNorm);
-                    float J = ComputeExactHybridShiftJacobian(CurrPos, HistPos, Hist.SamplePos, Hist.SampleNormal);
-                    if (HistM > 0u && HistPHat > 1e-5 && J > 1e-4 && J <= 32.0)
+                    if (HistM > 0u)
                     {
                         float RayBias = max(0.25, DN.x * 0.0005);
-                        if (CheckTemporalVisibility(ViewU, CurrPos + CurrNorm * RayBias, Hist.SamplePos, RayBias, DepthTex, NearSamp))
+                        bool bSameSurf = (length(CurrPos - HistPos) < 0.05);
+
+                        float BalanceCurr = 0.0;
+                        if (Curr.Valid != 0u && CurrM > 0u && CurrPHat > 1e-5)
                         {
-                            // Symmetric 2-sample Balance Heuristic (Pairwise MIS):
-                            //   W_out = (1 / pHat_out(y)) * sum_i m_i(x_i) * pHat_curr(x_i) * W_i
-                            float PHatHistAtPrev = ComputeTargetPdf(Hist, HistPos, HistNorm);
                             float wCurr = CurrPHat * Curr.W;
-                            float wHist = HistPHat * Hist.W * J;
+                            float PHatCurrAtPrev = ComputeTargetPdf(Curr, HistPos, HistNorm);
+                            float JRev = ComputeExactHybridShiftJacobian(HistPos, CurrPos, Curr.SamplePos, Curr.SampleNormal);
+                            float pPrev = (PHatCurrAtPrev > 1e-5 && JRev >= (1.0 / 3.0) && JRev <= 3.0 &&
+                                (bSameSurf || CheckTemporalVisibility(ViewU, HistPos + HistNorm * HistBias, Curr.SamplePos, HistBias, DepthTex, NearSamp)))
+                                ? (PHatCurrAtPrev * JRev) : 0.0;
+                            BalanceCurr = (float(CurrM) * CurrPHat / max(float(CurrM) * CurrPHat + float(HistM) * pPrev, 1e-8)) * wCurr;
+                        }
 
-                            float BalanceCurr = 0.0;
-                            if (Curr.Valid != 0u && CurrM > 0u && CurrPHat > 1e-5)
+                        float BalanceHist = 0.0;
+                        if (Hist.Valid != 0u && Hist.W > 0.0)
+                        {
+                            float HistPHat = ComputeTargetPdf(Hist, CurrPos, CurrNorm);
+                            float J = ComputeExactHybridShiftJacobian(CurrPos, HistPos, Hist.SamplePos, Hist.SampleNormal);
+                            if (HistPHat > 1e-5 && J >= (1.0 / 3.0) && J <= 3.0 &&
+                                (bSameSurf || CheckTemporalVisibility(ViewU, CurrPos + CurrNorm * RayBias, Hist.SamplePos, RayBias, DepthTex, NearSamp)))
                             {
-                                float PHatCurrAtPrev = ComputeTargetPdf(Curr, HistPos, HistNorm);
-                                float JRev = ComputeExactHybridShiftJacobian(HistPos, CurrPos, Curr.SamplePos, Curr.SampleNormal);
-                                bool bSameSurf = (length(CurrPos - HistPos) < 0.05);
-                                float pPrev = (PHatCurrAtPrev > 1e-5 && JRev > 1e-4 && JRev <= 32.0 &&
-                                    (bSameSurf || CheckTemporalVisibility(ViewU, HistPos + HistNorm * HistBias, Curr.SamplePos, HistBias, DepthTex, NearSamp)))
-                                    ? (PHatCurrAtPrev * JRev) : 0.0;
-                                BalanceCurr = (float(CurrM) * CurrPHat / max(float(CurrM) * CurrPHat + float(HistM) * pPrev, 1e-8)) * wCurr;
+                                float PHatHistAtPrev = ComputeTargetPdf(Hist, HistPos, HistNorm);
+                                float wHist = HistPHat * Hist.W * J;
+                                BalanceHist = (float(HistM) * PHatHistAtPrev / max(float(CurrM) * HistPHat * J + float(HistM) * PHatHistAtPrev, 1e-8)) * wHist;
                             }
-                            float BalanceHist = (float(HistM) * PHatHistAtPrev / max(float(CurrM) * HistPHat * J + float(HistM) * PHatHistAtPrev, 1e-8)) * wHist;
+                        }
 
-                            OutR.WeightSum = BalanceCurr + BalanceHist;
-                            OutR.M = CurrM + HistM;
-                            bDidPairwiseMIS = true;
-                            if (BalanceHist > 0.0 && Rand01(Rng) * OutR.WeightSum <= BalanceHist)
-                            {
-                                OutR.SamplePos = Hist.SamplePos;
-                                OutR.SampleNormal = Hist.SampleNormal;
-                                OutR.SampleRadiance = Hist.SampleRadiance;
-                                OutR.Valid = 1u;
-                                bSelectedHist = true;
-                            }
+                        OutR.WeightSum = BalanceCurr + BalanceHist;
+                        OutR.M = CurrM + HistM;
+                        bDidPairwiseMIS = true;
+                        if (BalanceHist > 0.0 && Rand01(Rng) * OutR.WeightSum <= BalanceHist)
+                        {
+                            OutR.SamplePos = Hist.SamplePos;
+                            OutR.SampleNormal = Hist.SampleNormal;
+                            OutR.SampleRadiance = Hist.SampleRadiance;
+                            OutR.Valid = 1u;
+                            OutR.Flags = Hist.Flags;
+                            bSelectedHist = true;
+                        }
+                        else if (BalanceCurr <= 0.0)
+                        {
+                            OutR.Valid = 0u;
+                            OutR.Flags = 0u;
                         }
                     }
                 }

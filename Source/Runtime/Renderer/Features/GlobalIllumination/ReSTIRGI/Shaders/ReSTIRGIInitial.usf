@@ -85,9 +85,10 @@ void StoreReservoir(
     float3 SamplePos, float TargetPdf,
     float3 SampleNormal, uint M,
     float3 SampleRad, float W,
-    float3 /*VisiblePos*/, uint Valid)
+    float3 /*VisiblePos*/, uint Valid,
+    uint Flags = 0u)
 {
-    ReSTIR_StoreHot32B(Buf, Index, SamplePos, TargetPdf, SampleNormal, M, SampleRad, W, Valid, 0u);
+    ReSTIR_StoreHot32B(Buf, Index, SamplePos, TargetPdf, SampleNormal, M, SampleRad, W, Valid, Flags);
 }
 
 float3 EvalSkyDome(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity)
@@ -216,7 +217,7 @@ float3 EvalEmissiveNEEAtHit(
         if (DistSq < 1e-2) continue;
         float3 Dir = ToL * rsqrt(DistSq);
         float NdotL = dot(HitN, Dir);
-        float CosL = dot(LNorm, -Dir); // Next-Gen ReSTIR GI: single-sided emitter orientation rejection
+        float CosL = abs(dot(LNorm, -Dir));
         if (NdotL <= 1e-4 || CosL <= 1e-4) continue;
         float SolidAnglePdf = AreaPdf * max(DistSq, 1e-2) / max(CosL, 0.05);
         float Target = Luminance(LEm) * NdotL;
@@ -432,30 +433,16 @@ float3 ShadeRTHit(
         }
     }
 
-    // Bounce 2 or offscreen / disoccluded fallback: direct sun + point lights + O(1) 3-Cascade SHARC world cache!
+    // Bounce 2 or offscreen / disoccluded fallback: direct sun + point lights + emissive NEE
     float3 Radiance = Emissive + EvalDirectAndSun(View, HitPos, HitN, Albedo);
-    bool bSHARCHit = false;
-    if (MaxBounces >= 3u && EmLum <= 1e-3 &&
-        PC.SHARCUniformBufIdx != 0xFFFFFFFFu && PC.SHARCTableBufIdx != 0xFFFFFFFFu)
-    {
-        FSHARCUniformGPU SHARCU = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)].Load<FSHARCUniformGPU>(0u);
-        ByteAddressBuffer SHARCTable = BindlessBuffers[NonUniformResourceIndex(PC.SHARCTableBufIdx)];
-        float3 CachedWorldRad = float3(0.0, 0.0, 0.0);
-        if (QuerySHARCWorldRadiance(SHARCTable, SHARCU, HitPos, HitN, CachedWorldRad))
-        {
-            // View-independent world-space multi-bounce diffuse feedback at offscreen / disoccluded x2
-            Radiance += min(Albedo, float3(0.95, 0.95, 0.95)) * max(CachedWorldRad, float3(0.0, 0.0, 0.0)) * 0.85;
-            bSHARCHit = true;
-        }
-    }
 
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
     if (EmLum <= 1e-3)
     {
         Radiance += EvalEmissiveNEEAtHit(View, HitPos, HitN, Albedo, Rng);
 
-        // Offscreen hardware continuation rays when SHARC cell is cold/unpopulated (!bSHARCHit)
-        if (!bSHARCHit && MaxBounces >= 3u &&
+        // Offscreen hardware continuation rays for MaxBounces >= 3 (tail-terminates into SHARC at x3 to avoid double-counting!)
+        if (MaxBounces >= 3u &&
             View.GPUSceneInstanceBufIdx != 0xFFFFFFFFu &&
             View.GPUSceneVertexBufIdx != 0xFFFFFFFFu &&
             View.GPUSceneRTIndexBufIdx != 0xFFFFFFFFu &&
@@ -562,11 +549,29 @@ float3 ShadeRTHit(
                         }
                     }
 
-                    // Bounce 3+: direct sun/point lights + self-emission (skip redundant emissive NEE CDF search on deep bounce)
-                    float3 VertexRad = BEm + EvalDirectAndSun(View, BPos, BNorm, BAlbedo);
+                    // Bounce 3+: tail-terminate into SHARC world cache when populated (replaces direct eval at x3, zero double counting)
+                    bool bTerminatedInSHARC = false;
+                    float3 VertexRad = float3(0.0, 0.0, 0.0);
+                    if (Luminance(BEm) <= 1e-3 &&
+                        PC.SHARCUniformBufIdx != 0xFFFFFFFFu && PC.SHARCTableBufIdx != 0xFFFFFFFFu)
+                    {
+                        FSHARCUniformGPU SHARCU = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)].Load<FSHARCUniformGPU>(0u);
+                        ByteAddressBuffer SHARCTable = BindlessBuffers[NonUniformResourceIndex(PC.SHARCTableBufIdx)];
+                        float3 CachedAtX3 = float3(0.0, 0.0, 0.0);
+                        if (QuerySHARCWorldRadiance(SHARCTable, SHARCU, BPos, BNorm, CachedAtX3))
+                        {
+                            VertexRad = max(CachedAtX3, float3(0.0, 0.0, 0.0));
+                            bTerminatedInSHARC = true;
+                        }
+                    }
+                    if (!bTerminatedInSHARC)
+                    {
+                        bool bSkipEmissiveOnFirstCont = (b == 0u && View.EmissiveTriBufIdx != 0xFFFFFFFFu && View.EmissiveTriCount > 0u);
+                        VertexRad = (bSkipEmissiveOnFirstCont ? float3(0.0, 0.0, 0.0) : BEm) + EvalDirectAndSun(View, BPos, BNorm, BAlbedo);
+                    }
                     Radiance += Throughput * VertexRad;
 
-                    if (Luminance(BEm) > 1e-3) break;
+                    if (bTerminatedInSHARC || Luminance(BEm) > 1e-3) break;
                     Throughput *= min(BAlbedo, float3(0.95, 0.95, 0.95));
                     if (max(Throughput.x, max(Throughput.y, Throughput.z)) < 0.02) break;
                     CurrPos = BPos;
@@ -683,7 +688,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 uint PrevFlatIdx = uint(PrevTracePx.y) * HalfW + uint(PrevTracePx.x);
                 FReSTIRHotUnpacked PrevHot = ReSTIR_LoadHot32B(
                     BindlessBuffers[NonUniformResourceIndex(PC.PrevResBufIdx)], PrevFlatIdx, WorldPos);
-                if (PrevHot.Valid != 0u)
+                if (PrevHot.M > 0u)
                 {
                     bTemporalMatch = true;
                     PrevM = PrevHot.M;
@@ -702,16 +707,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 else
                 {
                     SVGFVariance = (PrevM >= 24u) ? 0.002 : 0.05;
-                }
-
-                // Tier 0: Converged low-variance flat interior fast-skip (0 initial rays; rotated 4-frame refresh)
-                bool bPeriodicRefresh = (((DTid.x + DTid.y * 2u + FrameIdx) & 3u) == 0u);
-                if (!bPeriodicRefresh && bTemporalMatch && PrevM >= 24u &&
-                    SVGFVariance < 0.004 && RelPlaneGrad < 0.015 &&
-                    MinNeighborNormDot > 0.96 && RelDepthDiff < 0.02 && PrevNormDot > 0.96)
-                {
-                    StoreReservoir(OutRes, PixelIdx, float3(0.0, 0.0, 0.0), 0.0, N, 0u, float3(0.0, 0.0, 0.0), 0.0, WorldPos, 0u);
-                    return;
                 }
             }
         }
@@ -733,6 +728,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float WeightSum = 0.0;
     uint M = 0u;
     uint Valid = 0u;
+    uint SelFlags = 0u;
     bool bUsedRT = false;
 
 #if defined(USE_RAY_QUERY) && USE_RAY_QUERY && defined(UNICORN_ENABLE_RAY_QUERY)
@@ -830,6 +826,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     SelRad = BestEm;
                     SelPHat = BestPHat;
                     Valid = 1u;
+                    SelFlags = 1u; // Emissive hit: excluded from SHARC injection
                 }
             }
         }
@@ -969,6 +966,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 SelRad = HitRad;
                 SelPHat = PHat;
                 Valid = 1u;
+                SelFlags = (EmLumHit > 1e-3) ? 1u : 0u;
             }
         }
         M = 1u;
@@ -1069,6 +1067,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 SelRad = HitRad;
                 SelPHat = PHat;
                 Valid = 1u;
+                SelFlags = 0u;
             }
         }
     }
@@ -1076,6 +1075,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float W = (Valid != 0u && M > 0u && SelPHat > 1e-5) ? (WeightSum / (float(M) * SelPHat)) : 0.0;
     W = min(W, 128.0);
     // In RT path InvNumBRDF already averaged NumBRDF samples into WeightSum, so W uses M=1 while Temporal sees TargetInitialSPP!
-    uint StoredM = (Valid != 0u) ? (bUsedRT ? TargetInitialSPP : M) : 0u;
-    StoreReservoir(OutRes, PixelIdx, SelPos, SelPHat, SelNorm, StoredM, SelRad, W, WorldPos, Valid);
+    uint StoredM = bUsedRT ? TargetInitialSPP : M;
+    StoreReservoir(OutRes, PixelIdx, SelPos, SelPHat, SelNorm, StoredM, SelRad, W, WorldPos, Valid, SelFlags);
 }

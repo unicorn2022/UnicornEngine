@@ -530,7 +530,8 @@ void SRenderGraphEditor::Draw(
             {
                 FVec2 Def{ 40.0f, 120.0f };
                 if (StageId == "SkeletalSkinning")             Def = { 40.0f,   110.0f };
-                else if (StageId == "DeferredDecal")           Def = { 40.0f,   310.0f };
+                else if (StageId == "DynamicWind")             Def = { 40.0f,   250.0f };
+                else if (StageId == "DeferredDecal")           Def = { 40.0f,   390.0f };
                 else if (StageId == "RayTracingCore")          Def = { 320.0f,  200.0f };
                 else if (StageId == "RayTracingAccumulation")  Def = { 600.0f,  200.0f };
                 else if (StageId == "RayTracingDenoiser")      Def = { 880.0f,  200.0f };

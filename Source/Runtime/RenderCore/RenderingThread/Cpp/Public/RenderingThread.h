@@ -214,6 +214,12 @@ public:
     void SubmitPendingCommands();
     void Flush();
 
+    bool IsInRenderThread() const
+    {
+        return bRenderThreadIdValid.load(std::memory_order_acquire) &&
+               std::this_thread::get_id() == RenderThreadId;
+    }
+
     uint32 GetThreadIdHash() const { return ThreadIdHash.load(std::memory_order_relaxed); }
 
 private:
@@ -226,6 +232,8 @@ private:
     std::atomic<bool> bStopping{ false };
     std::atomic<bool> bHasOwnerThread{ false };
     std::thread::id OwnerThreadId{};
+    std::atomic<bool> bRenderThreadIdValid{ false };
+    std::thread::id RenderThreadId{};
     std::atomic<uint32> ThreadIdHash{ 0 };
     std::thread Thread;
     std::mutex Mutex;
