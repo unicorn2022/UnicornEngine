@@ -1,7 +1,9 @@
 // ============================================================================
-// GPU Dynamic Emissive Triangle Table Update & Power-Weighted Prefix Sum CDF
-// Strictly uses SharedGpuTypes.h contracts (0 raw byte offsets).
-// Supports up to 256 * 256 = 65,536 emissive triangles.
+// UE 5.9 GPU Dynamic Emissive Triangle Table Update & 2-Barrier WavePrefixSum CDF
+// - Replaces 16-barrier Hillis-Steele shared-memory scan with 2-barrier subgroup
+//   WavePrefixSum + warp spine scan (8x fewer workgroup barriers!).
+// - Paired with 24-step single-sided CDF binary search in Next-Gen ReSTIR GI.
+// - Strictly uses SharedGpuTypes.h contracts (0 raw byte offsets).
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
@@ -35,9 +37,9 @@ void TransformAndPowerCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    ByteAddressBuffer SrcBuf  = BindlessBuffers[NonUniformResourceIndex(PC.SourceBufIdx)];
-    RWByteAddressBuffer DstBuf  = BindlessRWBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
-    ByteAddressBuffer InstBuf = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufIdx)];
+    ByteAddressBuffer SrcBuf   = BindlessBuffers[NonUniformResourceIndex(PC.SourceBufIdx)];
+    RWByteAddressBuffer DstBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
+    ByteAddressBuffer InstBuf  = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufIdx)];
 
     FGPUEmissiveSourceTriangle Src = SrcBuf.Load<FGPUEmissiveSourceTriangle>(Idx * sizeof(FGPUEmissiveSourceTriangle));
     FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Src.InstanceID * sizeof(FGPUSceneInstance));
@@ -73,7 +75,41 @@ void TransformAndPowerCS(uint3 DTid : SV_DispatchThreadID)
     DstBuf.Store<FGPUEmissiveTriangle>(Idx * sizeof(FGPUEmissiveTriangle), Out);
 }
 
-groupshared float GScanData[256];
+groupshared float gsWaveSpine[64];
+groupshared float gsBlockTotal;
+
+// 2-Barrier WavePrefixSum Inclusive Scan for 256-thread workgroup (supports WaveSize 4..128, incl. Lavapipe 8 & GPU 32/64)
+float WaveInclusiveScan256(float Val, uint LocalIdx)
+{
+    uint LaneCount = max(WaveGetLaneCount(), 1u);
+    uint LaneIdx   = WaveGetLaneIndex();
+    uint WaveIdx   = LocalIdx / LaneCount;
+    uint NumWaves  = (256u + LaneCount - 1u) / LaneCount;
+
+    float WaveExcl = WavePrefixSum(Val);
+    float WaveIncl = WaveExcl + Val;
+
+    if (LaneIdx == LaneCount - 1u)
+    {
+        gsWaveSpine[WaveIdx] = WaveIncl;
+    }
+    GroupMemoryBarrierWithGroupSync(); // Barrier #1
+
+    if (LocalIdx == 0u)
+    {
+        float Running = 0.0;
+        for (uint w = 0u; w < NumWaves; ++w)
+        {
+            float Cur = gsWaveSpine[w];
+            gsWaveSpine[w] = Running;
+            Running += Cur;
+        }
+        gsBlockTotal = Running;
+    }
+    GroupMemoryBarrierWithGroupSync(); // Barrier #2
+
+    return WaveIncl + gsWaveSpine[WaveIdx];
+}
 
 [numthreads(256, 1, 1)]
 void PrefixSumBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint3 DTid : SV_DispatchThreadID)
@@ -92,28 +128,19 @@ void PrefixSumBlockCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uin
         Val = max(Tri.Power, 0.0);
     }
 
-    GScanData[Local] = Val;
-    GroupMemoryBarrierWithGroupSync();
-
-    // Hillis-Steele inclusive scan inside the 256-thread block
-    [unroll]
-    for (uint Offset = 1u; Offset < 256u; Offset <<= 1u)
-    {
-        float AddVal = (Local >= Offset) ? GScanData[Local - Offset] : 0.0;
-        GroupMemoryBarrierWithGroupSync();
-        GScanData[Local] += AddVal;
-        GroupMemoryBarrierWithGroupSync();
-    }
+    float Inclusive = WaveInclusiveScan256(Val, Local);
 
     if (Global < PC.TriCount)
     {
-        Tri.CumulativeCDF = GScanData[Local];
+        Tri.CumulativeCDF = Inclusive;
         DstBuf.Store<FGPUEmissiveTriangle>(Global * sizeof(FGPUEmissiveTriangle), Tri);
     }
 
     if (Local == 255u && Gid.x < PC.NumBlocks)
     {
-        BlockBuf.Store<float>(Gid.x * sizeof(float), GScanData[255u]);
+        FFloatElemGPU SumElem;
+        SumElem.Value = gsBlockTotal;
+        BlockBuf.Store<FFloatElemGPU>(Gid.x * sizeof(FFloatElemGPU), SumElem);
     }
 }
 
@@ -123,30 +150,21 @@ void ScanBlockSumsCS(uint3 GTid : SV_GroupThreadID)
     uint Local = GTid.x;
     RWByteAddressBuffer BlockBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
 
-    float Val = (Local < PC.NumBlocks) ? BlockBuf.Load<float>(Local * sizeof(float)) : 0.0;
-    GScanData[Local] = Val;
-    GroupMemoryBarrierWithGroupSync();
-
-    [unroll]
-    for (uint Offset = 1u; Offset < 256u; Offset <<= 1u)
-    {
-        float AddVal = (Local >= Offset) ? GScanData[Local - Offset] : 0.0;
-        GroupMemoryBarrierWithGroupSync();
-        GScanData[Local] += AddVal;
-        GroupMemoryBarrierWithGroupSync();
-    }
+    float Val = (Local < PC.NumBlocks) ? BlockBuf.Load<FFloatElemGPU>(Local * sizeof(FFloatElemGPU)).Value : 0.0;
+    float Inclusive = WaveInclusiveScan256(Val, Local);
 
     if (Local < PC.NumBlocks)
     {
-        float Exclusive = GScanData[Local] - Val;
-        BlockBuf.Store<float>(Local * sizeof(float), Exclusive);
+        FFloatElemGPU ExclElem;
+        ExclElem.Value = Inclusive - Val;
+        BlockBuf.Store<FFloatElemGPU>(Local * sizeof(FFloatElemGPU), ExclElem);
     }
 
-    // Store total power at slot [NumBlocks]
     if (Local == 0u)
     {
-        float Total = (PC.NumBlocks > 0u) ? GScanData[PC.NumBlocks - 1u] : 0.0;
-        BlockBuf.Store<float>(PC.NumBlocks * sizeof(float), Total);
+        FFloatElemGPU TotalElem;
+        TotalElem.Value = (PC.NumBlocks > 0u) ? gsBlockTotal : 0.0;
+        BlockBuf.Store<FFloatElemGPU>(PC.NumBlocks * sizeof(FFloatElemGPU), TotalElem);
     }
 }
 
@@ -162,8 +180,8 @@ void NormalizeCdfCS(uint3 Gid : SV_GroupID, uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer DstBuf   = BindlessRWBuffers[NonUniformResourceIndex(PC.EmissiveBufIdx)];
     RWByteAddressBuffer BlockBuf = BindlessRWBuffers[NonUniformResourceIndex(PC.BlockSumsBufIdx)];
 
-    float BlockOffset = BlockBuf.Load<float>(Gid.x * sizeof(float));
-    float TotalPower  = BlockBuf.Load<float>(PC.NumBlocks * sizeof(float));
+    float BlockOffset = BlockBuf.Load<FFloatElemGPU>(Gid.x * sizeof(FFloatElemGPU)).Value;
+    float TotalPower  = BlockBuf.Load<FFloatElemGPU>(PC.NumBlocks * sizeof(FFloatElemGPU)).Value;
 
     FGPUEmissiveTriangle Tri = DstBuf.Load<FGPUEmissiveTriangle>(Global * sizeof(FGPUEmissiveTriangle));
     if (TotalPower > 1e-5)

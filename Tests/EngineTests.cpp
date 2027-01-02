@@ -330,6 +330,17 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] M21-1 动态物体急停后 PrevWorldMatrix 严格归零（零幽灵 Motion Vector）");
     }
 
+    // UE5.9 GPUScene: Incremental dirty instance scatter & 2-barrier WavePrefixSum emissive CDF scan
+    {
+        static_assert(sizeof(FGPUSceneDirtyInstanceGPU) == 176, "FGPUSceneDirtyInstanceGPU must be 176 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Engine/Common/GPUSceneUpdateScatter.usf", "ScatterDirtyInstancesCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Engine/Common/EmissiveTableUpdate.usf", "PrefixSumBlockCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Engine/Common/EmissiveTableUpdate.usf", "ScanBlockSumsCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 GPUScene 增量实例散射与双屏障 WavePrefixSum 自发光 CDF 扫描编译测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

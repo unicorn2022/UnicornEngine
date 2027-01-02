@@ -19,7 +19,7 @@ public:
     static constexpr uint32 MaxSkinnedRTInstances = 32;
 
     void UploadFromScene(FDynamicRHI& RHI, const FScene& Scene);
-    bool SyncInstanceTransforms(class FRHICommandList& Cmd, const FScene& Scene, bool* OutTLASDirty = nullptr, bool* OutEmissiveDirty = nullptr);
+    bool SyncInstanceTransforms(class FRHICommandList& Cmd, const FScene& Scene, bool* OutTLASDirty = nullptr, bool* OutEmissiveDirty = nullptr, FDynamicRHI* OptionalRHI = nullptr);
     void AddDynamicSyncToRDG(
         FRDGBuilder& Builder,
         FDynamicRHI& RHI,
@@ -87,6 +87,9 @@ public:
     const TArray<FGPUSceneInstance>& GetCachedInstances() const { return CachedInstances; }
 
     FRHIBufferRef InstanceBuffer;
+    FRHIBufferRef DirtyInstanceUploadBuffers[GMaxFramesInFlight];
+    FRHIComputePipelineStateRef InstanceScatterPSO;
+    uint32 PrevSkinnedRTCount[GMaxFramesInFlight]{};
     FRHIBufferRef MeshletBuffer;
     FRHIBufferRef ClusterLODInfoBuffer;
     FRHIBufferRef BVHNodeBuffer;
@@ -123,6 +126,7 @@ public:
 
 private:
     bool EnsureDynamicEmissivePipelines(FDynamicRHI& RHI);
+    bool EnsureInstanceScatterPipeline(FDynamicRHI& RHI);
 
     uint32 InstanceCount = 0;
     uint32 UniqueModelCount = 0;

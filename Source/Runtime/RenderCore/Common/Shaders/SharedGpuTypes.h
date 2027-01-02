@@ -980,7 +980,18 @@ struct FReBLURUniformGPU
     float Pad0;                     // 60..63
 };
 
+// 176-byte incremental GPU Scene scatter upload record (16B target header + 160B FGPUSceneInstance)
+struct FGPUSceneDirtyInstanceGPU
+{
+    UNICORN_UINT       TargetInstanceSlot; //  0..3
+    UNICORN_UINT       DirtyFlags;         //  4..7
+    UNICORN_UINT       Pad0;               //  8..11
+    UNICORN_UINT       Pad1;               // 12..15
+    FGPUSceneInstance  Payload;            // 16..175
+};
+
 #ifdef __cplusplus
+static_assert(sizeof(FGPUSceneDirtyInstanceGPU) == 176, "FGPUSceneDirtyInstanceGPU must be 176 bytes");
 static_assert(sizeof(FPackedMaterialClosestHitPayload) == 32, "FPackedMaterialClosestHitPayload must be 32 bytes");
 static_assert(sizeof(FGPUEmissiveSourceTriangle) == 64, "FGPUEmissiveSourceTriangle must be 64 bytes");
 static_assert(sizeof(FSkinnedRTInstanceGPU) == 112, "FSkinnedRTInstanceGPU must be 112 bytes");

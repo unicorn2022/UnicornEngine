@@ -907,6 +907,7 @@ bool FGPUScene::UpdateInstanceTransformCpu(
         if (Inst.WorldBoundsSphere[3] >= 0.0f)
         {
             std::memset(Inst.WorldMatrix, 0, sizeof(Inst.WorldMatrix));
+            std::memset(Inst.PrevWorldMatrix, 0, sizeof(Inst.PrevWorldMatrix));
             Inst.WorldBoundsSphere[3] = -1.0f;
             bChanged = true;
             if (OutTLASDirty) *OutTLASDirty = true;
@@ -927,7 +928,7 @@ bool FGPUScene::UpdateInstanceTransformCpu(
         Inst.WorldBoundsSphere[1] = WC.Y;
         Inst.WorldBoundsSphere[2] = WC.Z;
         Inst.WorldBoundsSphere[3] = WR;
-        InOutMovedLastFrame = bMatChanged ? 1u : 0u;
+        InOutMovedLastFrame = (!bWasHidden && bMatChanged) ? 1u : 0u; // UE 5.9: zero MV spike on !bVisible -> bVisible first frame
         if (OutTLASDirty) *OutTLASDirty = true;
         return true;
     }
@@ -963,7 +964,23 @@ bool FGPUScene::EnsureDynamicEmissivePipelines(FDynamicRHI& RHI)
     return EmissiveTransformPSO && EmissiveBlockScanPSO && EmissiveGlobalScanPSO && EmissiveNormalizePSO;
 }
 
-bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene, bool* OutTLASDirty, bool* OutEmissiveDirty)
+bool FGPUScene::EnsureInstanceScatterPipeline(FDynamicRHI& RHI)
+{
+    if (InstanceScatterPSO)
+    {
+        return true;
+    }
+    auto Out = FShaderCompilerManager::Get().CompileShader({ "/Engine/Common/GPUSceneUpdateScatter.usf", "ScatterDirtyInstancesCS", EShaderFrequency::Compute });
+    if (!Out.bSuccess)
+    {
+        return false;
+    }
+    auto Sh = RHI.CreateShader(EShaderFrequency::Compute, Out.SpirvBytes, "ScatterDirtyInstancesCS", "GPUScene_ScatterCS");
+    InstanceScatterPSO = Sh ? RHI.CreateComputePipelineState(Sh, "GPUScene_ScatterPSO") : nullptr;
+    return InstanceScatterPSO != nullptr;
+}
+
+bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene, bool* OutTLASDirty, bool* OutEmissiveDirty, FDynamicRHI* OptionalRHI)
 {
     if (OutTLASDirty) *OutTLASDirty = false;
     if (OutEmissiveDirty) *OutEmissiveDirty = false;
@@ -975,6 +992,7 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
     bool bDirty = false;
     bool bTLASDirty = false;
     bool bEmissiveDirty = false;
+    TArray<FGPUSceneDirtyInstanceGPU> DirtyRecords;
     for (size_t i = 0; i < CachedInstances.size(); ++i)
     {
         const auto& Proxy = Scene.Primitives[i];
@@ -997,6 +1015,11 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
         if (bChanged)
         {
             bDirty = true;
+            FGPUSceneDirtyInstanceGPU Rec{};
+            Rec.TargetInstanceSlot = static_cast<uint32>(i);
+            Rec.DirtyFlags = bInstTLAS ? 3u : 1u;
+            Rec.Payload = CachedInstances[i];
+            DirtyRecords.push_back(Rec);
             if (bInstTLAS)
             {
                 bTLASDirty = true;
@@ -1012,7 +1035,47 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
 
     if (bDirty)
     {
-        Cmd.UpdateBuffer(InstanceBuffer, CachedInstances.data(), CachedInstances.size() * sizeof(FGPUSceneInstance));
+        const uint32 ActiveSlot = ActiveTLASSlot % GMaxFramesInFlight;
+        const bool bUseSparseScatter = (OptionalRHI != nullptr) &&
+                                       !DirtyRecords.empty() &&
+                                       (DirtyRecords.size() * 4u < CachedInstances.size()) &&
+                                       EnsureInstanceScatterPipeline(*OptionalRHI);
+        if (bUseSparseScatter)
+        {
+            const uint64 NeededBytes = static_cast<uint64>(DirtyRecords.size()) * sizeof(FGPUSceneDirtyInstanceGPU);
+            if (!DirtyInstanceUploadBuffers[ActiveSlot] || DirtyInstanceUploadBuffers[ActiveSlot]->GetSize() < NeededBytes)
+            {
+                const uint64 AllocCap = std::max<uint64>(NeededBytes * 2ull, 64ull * sizeof(FGPUSceneDirtyInstanceGPU));
+                DirtyInstanceUploadBuffers[ActiveSlot] = OptionalRHI->CreateBuffer({
+                    AllocCap,
+                    sizeof(FGPUSceneDirtyInstanceGPU),
+                    EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible | EBufferUsageFlags::TransferDst,
+                    FString("GPUScene_DirtyScatter_") + std::to_string(ActiveSlot)
+                });
+            }
+            if (DirtyInstanceUploadBuffers[ActiveSlot])
+            {
+                Cmd.UpdateBuffer(DirtyInstanceUploadBuffers[ActiveSlot], DirtyRecords.data(), NeededBytes);
+                struct FGPUSceneScatterPC { uint32 DirtyBufIdx; uint32 DstInstanceBufUavIdx; uint32 DirtyCount; uint32 MaxInstanceCapacity; } SPC{};
+                SPC.DirtyBufIdx          = DirtyInstanceUploadBuffers[ActiveSlot]->GetBindlessIndex();
+                SPC.DstInstanceBufUavIdx = InstanceBuffer->GetBindlessIndex();
+                SPC.DirtyCount           = static_cast<uint32>(DirtyRecords.size());
+                SPC.MaxInstanceCapacity  = static_cast<uint32>(CachedInstances.size());
+                Cmd.TransitionBuffer(InstanceBuffer, ERHIAccess::SRVCompute, ERHIAccess::UAVCompute);
+                Cmd.SetComputePipeline(InstanceScatterPSO);
+                Cmd.SetPushConstants(&SPC, sizeof(SPC));
+                Cmd.Dispatch((SPC.DirtyCount + 63u) / 64u, 1u, 1u);
+                Cmd.TransitionBuffer(InstanceBuffer, ERHIAccess::UAVCompute, ERHIAccess::SRVCompute);
+            }
+            else
+            {
+                Cmd.UpdateBuffer(InstanceBuffer, CachedInstances.data(), CachedInstances.size() * sizeof(FGPUSceneInstance));
+            }
+        }
+        else
+        {
+            Cmd.UpdateBuffer(InstanceBuffer, CachedInstances.data(), CachedInstances.size() * sizeof(FGPUSceneInstance));
+        }
     }
 
     // M37-4 (VIS-05): Per-slot incremental dynamic material override updates (preserves GMaxFramesInFlight isolation)
@@ -1160,7 +1223,7 @@ void FGPUScene::AddDynamicSyncToRDG(
         auto& Cmd = Ctx.RHICmdList;
         bool bTLASDirty = false;
         bool bEmissiveDirty = false;
-        SyncInstanceTransforms(Cmd, Scene, &bTLASDirty, &bEmissiveDirty);
+        SyncInstanceTransforms(Cmd, Scene, &bTLASDirty, &bEmissiveDirty, &RHI);
 
         if (bTLASDirty)
         {
@@ -1296,9 +1359,23 @@ void FGPUScene::AddDynamicSyncToRDG(
                     SlotBLAS.clear();
                 }
 
-                if (!SkinnedGPU.empty() && SkinnedRTInstBuffers[Slot])
+                if (SkinnedRTInstBuffers[Slot])
                 {
-                    Cmd.UpdateBuffer(SkinnedRTInstBuffers[Slot], SkinnedGPU.data(), static_cast<uint64>(SkinnedGPU.size() * sizeof(FSkinnedRTInstanceGPU)));
+                    if (!SkinnedGPU.empty())
+                    {
+                        Cmd.UpdateBuffer(SkinnedRTInstBuffers[Slot], SkinnedGPU.data(), static_cast<uint64>(SkinnedGPU.size() * sizeof(FSkinnedRTInstanceGPU)));
+                    }
+                    const uint32 CurCnt = static_cast<uint32>(SkinnedGPU.size());
+                    if (CurCnt < PrevSkinnedRTCount[Slot])
+                    {
+                        const uint64 TailOff = static_cast<uint64>(CurCnt) * sizeof(FSkinnedRTInstanceGPU);
+                        const uint64 TailBytes = static_cast<uint64>(PrevSkinnedRTCount[Slot] - CurCnt) * sizeof(FSkinnedRTInstanceGPU);
+                        if (TailOff + TailBytes <= SkinnedRTInstBuffers[Slot]->GetSize())
+                        {
+                            Cmd.FillBuffer(SkinnedRTInstBuffers[Slot], TailOff, TailBytes, 0u);
+                        }
+                    }
+                    PrevSkinnedRTCount[Slot] = CurCnt;
                 }
 
                 if (!TLASInstances.empty())

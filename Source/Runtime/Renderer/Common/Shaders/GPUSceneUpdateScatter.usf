@@ -1,0 +1,38 @@
+// ============================================================================
+// UE 5.9 Incremental GPU Scene Dirty-Instance Scatter Compute Shader
+// - Updates only dirty instance slots inside DEVICE_LOCAL InstanceBuffer
+//   instead of re-uploading the entire scene instance array every frame!
+// - Strictly adheres to SharedGpuTypes.h contracts (0 raw byte offsets).
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+struct FGPUSceneScatterPC
+{
+    uint DirtyBufIdx;
+    uint DstInstanceBufUavIdx;
+    uint DirtyCount;
+    uint MaxInstanceCapacity;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FGPUSceneScatterPC> PC;
+
+[numthreads(64, 1, 1)]
+void ScatterDirtyInstancesCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint DirtyIdx = DTid.x;
+    if (DirtyIdx >= PC.DirtyCount)
+    {
+        return;
+    }
+
+    ByteAddressBuffer DirtyBuf  = BindlessBuffers[NonUniformResourceIndex(PC.DirtyBufIdx)];
+    RWByteAddressBuffer DstInst = BindlessRWBuffers[NonUniformResourceIndex(PC.DstInstanceBufUavIdx)];
+
+    FGPUSceneDirtyInstanceGPU Item = DirtyBuf.Load<FGPUSceneDirtyInstanceGPU>(DirtyIdx * sizeof(FGPUSceneDirtyInstanceGPU));
+    if (Item.TargetInstanceSlot < PC.MaxInstanceCapacity)
+    {
+        DstInst.Store<FGPUSceneInstance>(Item.TargetInstanceSlot * sizeof(FGPUSceneInstance), Item.Payload);
+    }
+}
