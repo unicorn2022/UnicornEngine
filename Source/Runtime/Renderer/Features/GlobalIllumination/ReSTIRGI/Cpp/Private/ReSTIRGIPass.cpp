@@ -22,8 +22,13 @@ namespace
         uint32 OutDepthNormUavIdx;
         uint32 SHARCUniformBufIdx;
         uint32 SHARCTableBufIdx;
-        uint32 Pad2;
+        uint32 PrevMomentsIdx;
+        uint32 PrevResBufIdx;
+        uint32 PrevDNIdx;
+        uint32 MotionVecIdx;
+        uint32 bEnableVarianceVRS;
     };
+    static_assert(sizeof(FReSTIRInitialPC) == 64, "FReSTIRInitialPC must be 64 bytes");
 
     struct FReSTIRTemporalPC
     {
@@ -325,7 +330,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
     const FScene* Scene,
     const FCascadedShadowData* ShadowData,
     const FGPUScene* GPUScene,
-    bool bFullResolution)
+    bool bFullResolution,
+    FRHITextureRef PrevSVGFMomentsTex)
 {
     const uint32 FullW = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 FullH = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -494,13 +500,29 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
             });
     }
 
-    // 1. Initial candidate sampling (RIS) — reads 3-Cascade SHARC world cache at secondary hit x2!
+    // 1. Variance-Guided Variable-Rate Initial Candidate Sampling (RIS) + Closed-Loop 3-Cascade SHARC!
+    const bool bUseVRS = bEnableVarianceGuidedVRS && bCanUseHist && GBuffer.MotionVector.IsValid();
+    FRDGTextureHandle PrevSVGFMomH;
+    if (bUseVRS && PrevSVGFMomentsTex)
+    {
+        PrevSVGFMomH = Builder.RegisterExternalTexture("SVGF_PrevMom_ForReSTIRVRS", PrevSVGFMomentsTex, ERHIAccess::SRVCompute);
+    }
+
     TArray<FRDGTextureUsage> InitReads = {
         { GBuffer.SceneDepth, ERHIAccess::SRVCompute },
         { GBuffer.GBufferB,   ERHIAccess::SRVCompute }
     };
     if (bHasHiZ)       InitReads.push_back({ HiZHandle, ERHIAccess::SRVCompute });
     if (bHasPrevColor) InitReads.push_back({ PrevSceneColorHDR, ERHIAccess::SRVCompute });
+    if (bUseVRS)
+    {
+        InitReads.push_back({ GBuffer.MotionVector, ERHIAccess::SRVCompute });
+        InitReads.push_back({ PrevDNH, ERHIAccess::SRVCompute });
+        if (PrevSVGFMomH.IsValid())
+        {
+            InitReads.push_back({ PrevSVGFMomH, ERHIAccess::SRVCompute });
+        }
+    }
     if (ShadowData && ShadowData->ShadowAtlas.IsValid())
     {
         InitReads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVCompute });
@@ -508,9 +530,11 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
 
     TArray<FRDGBufferUsage> InitBufReads;
     if (bSHARCReady) InitBufReads.push_back({ SHARCTableH, ERHIAccess::SRVCompute });
+    if (bUseVRS)     InitBufReads.push_back({ PrevResH, ERHIAccess::SRVCompute });
+
     Builder.AddPass("ReSTIRGI_InitialSample", InitReads, { { CurrDNH, ERHIAccess::UAVCompute } },
         InitBufReads, { { InitResH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, ViewData, ActiveLightBuf, PackedLights = std::move(PackedLights), GBuffer, HiZHandle, PrevSceneColorHDR, InitResBuf, CurrDNH, SHARCUBuf, bSHARCReady, bHasHiZ, bHasPrevColor, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, ViewData, ActiveLightBuf, PackedLights = std::move(PackedLights), GBuffer, HiZHandle, PrevSceneColorHDR, PrevDNH, PrevSVGFMomH, PrevResBuf, InitResBuf, CurrDNH, SHARCUBuf, bSHARCReady, bHasHiZ, bHasPrevColor, bUseVRS, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveViewBuf, &ViewData, sizeof(ViewData));
@@ -532,6 +556,11 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.OutDepthNormUavIdx = Ctx.GetTexture(CurrDNH)->GetBindlessUAVIndex();
         PC.SHARCUniformBufIdx = (bSHARCReady && SHARCUBuf) ? SHARCUBuf->GetBindlessIndex() : UINT32_MAX;
         PC.SHARCTableBufIdx   = (bSHARCReady && SHARCTableBuffer) ? SHARCTableBuffer->GetBindlessIndex() : UINT32_MAX;
+        PC.PrevMomentsIdx     = (bUseVRS && PrevSVGFMomH.IsValid()) ? Ctx.GetTexture(PrevSVGFMomH)->GetBindlessIndex() : UINT32_MAX;
+        PC.PrevResBufIdx      = (bUseVRS && PrevResBuf) ? PrevResBuf->GetBindlessIndex() : UINT32_MAX;
+        PC.PrevDNIdx          = (bUseVRS && PrevDNH.IsValid()) ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : UINT32_MAX;
+        PC.MotionVecIdx       = bUseVRS ? Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex() : UINT32_MAX;
+        PC.bEnableVarianceVRS = bUseVRS ? 1u : 0u;
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);

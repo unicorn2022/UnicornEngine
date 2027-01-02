@@ -31,7 +31,11 @@ struct FReSTIRInitialPC
     uint OutDepthNormUavIdx;
     uint SHARCUniformBufIdx;
     uint SHARCTableBufIdx;
-    uint Pad2;
+    uint PrevMomentsIdx;
+    uint PrevResBufIdx;
+    uint PrevDNIdx;
+    uint MotionVecIdx;
+    uint bEnableVarianceVRS;
 };
 
 [[vk::push_constant]]
@@ -630,6 +634,95 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     OutDN[DTid.xy] = float4(LinearCm, N.x, N.y, N.z);
 
+    // ------------------------------------------------------------------------
+    // Variance-Guided & Plane-Gradient Variable-Rate ReSTIR Initial Budget:
+    //   Tier 0 (0-SPP Fast-Skip): M_prev >= 24, SVGF Variance < 0.004, flat 2nd-order plane gradient
+    //                             (75% phase-rotated skip, periodic refresh every 4th frame)
+    //   Tier 1 (1-SPP Standard) : Normal steady-state pixels
+    //   Tier 2 (2-SPP Boost)    : Disoccluded (M_prev < 4), high SVGF variance (> 0.08), or geometric crease
+    // ------------------------------------------------------------------------
+    uint TargetInitialSPP = 1u;
+    if (PC.bEnableVarianceVRS != 0u && PC.PrevResBufIdx != 0xFFFFFFFFu &&
+        PC.PrevDNIdx != 0xFFFFFFFFu && PC.MotionVecIdx != 0xFFFFFFFFu)
+    {
+        int2 StepPx = int2(max(1u, FullW / max(HalfW, 1u)), max(1u, FullH / max(HalfH, 1u)));
+        int2 FBounds = int2(int(FullW) - 1, int(FullH) - 1);
+        int2 PxC = int2(FullPx);
+        int2 PxL = clamp(PxC - int2(StepPx.x, 0), int2(0, 0), FBounds);
+        int2 PxR = clamp(PxC + int2(StepPx.x, 0), int2(0, 0), FBounds);
+        int2 PxD = clamp(PxC - int2(0, StepPx.y), int2(0, 0), FBounds);
+        int2 PxU = clamp(PxC + int2(0, StepPx.y), int2(0, 0), FBounds);
+
+        float LinL = NearZ / max(DepthTex.Load(int3(PxL, 0)).r, 1e-6);
+        float LinR = NearZ / max(DepthTex.Load(int3(PxR, 0)).r, 1e-6);
+        float LinD = NearZ / max(DepthTex.Load(int3(PxD, 0)).r, 1e-6);
+        float LinU = NearZ / max(DepthTex.Load(int3(PxU, 0)).r, 1e-6);
+        float PlaneSecondDiff = abs((LinR - LinearCm) - (LinearCm - LinL)) +
+                                abs((LinU - LinearCm) - (LinearCm - LinD));
+        float RelPlaneGrad = PlaneSecondDiff / max(LinearCm, 10.0);
+
+        float3 NormR = DecodeOctNormal(GBBTex.Load(int3(PxR, 0)).xy);
+        float3 NormU = DecodeOctNormal(GBBTex.Load(int3(PxU, 0)).xy);
+        float MinNeighborNormDot = min(abs(dot(N, NormR)), abs(dot(N, NormU)));
+
+        float2 MV = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)].Load(int3(FullPx, 0)).xy;
+        float2 HalfSize = float2(float(HalfW), float(HalfH));
+        float2 PrevTracePos = float2(DTid.xy) - MV * HalfSize;
+
+        bool bTemporalMatch = false;
+        uint PrevM = 0u;
+        float SVGFVariance = 0.02;
+        if (all(PrevTracePos >= -0.5) && all(PrevTracePos <= HalfSize - 0.5))
+        {
+            int2 PrevTracePx = clamp(int2(round(PrevTracePos)), int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
+            float4 PDN = BindlessTextures[NonUniformResourceIndex(PC.PrevDNIdx)].Load(int3(PrevTracePx, 0));
+            float RelDepthDiff = abs(PDN.x - LinearCm) / max(LinearCm, 10.0);
+            float PrevNormDot  = dot(PDN.yzw, N);
+            if (PDN.x > 1e-4 && RelDepthDiff < 0.08 && PrevNormDot > 0.85)
+            {
+                uint PrevFlatIdx = uint(PrevTracePx.y) * HalfW + uint(PrevTracePx.x);
+                FReSTIRHotUnpacked PrevHot = ReSTIR_LoadHot32B(
+                    BindlessBuffers[NonUniformResourceIndex(PC.PrevResBufIdx)], PrevFlatIdx, WorldPos);
+                if (PrevHot.Valid != 0u)
+                {
+                    bTemporalMatch = true;
+                    PrevM = PrevHot.M;
+                }
+
+                if (PC.PrevMomentsIdx != 0xFFFFFFFFu)
+                {
+                    float2 PrevMomUV = saturate(UV - MV);
+                    float4 Mom = BindlessTextures[NonUniformResourceIndex(PC.PrevMomentsIdx)].SampleLevel(LinSamp, PrevMomUV, 0.0);
+                    SVGFVariance = max(Mom.y - Mom.x * Mom.x, 0.0);
+                    if (Mom.z < 3.5)
+                    {
+                        SVGFVariance = max(SVGFVariance, 0.12);
+                    }
+                }
+                else
+                {
+                    SVGFVariance = (PrevM >= 24u) ? 0.002 : 0.05;
+                }
+
+                // Tier 0: Converged low-variance flat interior fast-skip (0 initial rays; rotated 4-frame refresh)
+                bool bPeriodicRefresh = (((DTid.x + DTid.y * 2u + FrameIdx) & 3u) == 0u);
+                if (!bPeriodicRefresh && bTemporalMatch && PrevM >= 24u &&
+                    SVGFVariance < 0.004 && RelPlaneGrad < 0.015 &&
+                    MinNeighborNormDot > 0.96 && RelDepthDiff < 0.02 && PrevNormDot > 0.96)
+                {
+                    StoreReservoir(OutRes, PixelIdx, float3(0.0, 0.0, 0.0), 0.0, N, 0u, float3(0.0, 0.0, 0.0), 0.0, WorldPos, 0u);
+                    return;
+                }
+            }
+        }
+
+        // Tier 2: Disocclusion / high temporal variance / geometric crease -> boost to 2-SPP initial RIS!
+        if (!bTemporalMatch || PrevM < 4u || SVGFVariance > 0.08 || RelPlaneGrad > 0.08 || MinNeighborNormDot < 0.75)
+        {
+            TargetInitialSPP = 2u;
+        }
+    }
+
     uint Rng = HashU32(DTid.x * 1973u + DTid.y * 9277u + FrameIdx * 26699u + 1u);
 
     // Reservoir state
@@ -655,7 +748,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         const bool bHasEmissive = (View.EmissiveTriBufIdx != 0xFFFFFFFFu && View.EmissiveTriCount > 0u);
         const uint NumNEE   = bHasEmissive ? 1u : 0u;
         const uint NEELocalRIS = 8u;
-        const uint NumBRDF  = 1u;
+        const uint NumBRDF  = TargetInitialSPP;
         const float InvNumNEE  = bHasEmissive ? (1.0 / float(NumNEE)) : 0.0;
         const float InvNumBRDF = 1.0 / float(NumBRDF);
         const float MaxRayT = 1e7;
@@ -894,7 +987,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         Texture2D HiZTex       = BindlessTextures[NonUniformResourceIndex(PC.HiZIdx)];
         Texture2D PrevColorTex = BindlessTextures[NonUniformResourceIndex(PC.PrevColorIdx)];
 
-        const uint NumCandidates = 4u;
+        const uint NumCandidates = (TargetInitialSPP > 1u) ? 6u : 4u;
         const float StartBiasCm = 6.0;
 
         for (uint c = 0u; c < NumCandidates; ++c)
@@ -982,5 +1075,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float W = (Valid != 0u && M > 0u && SelPHat > 1e-5) ? (WeightSum / (float(M) * SelPHat)) : 0.0;
     W = min(W, 128.0);
-    StoreReservoir(OutRes, PixelIdx, SelPos, SelPHat, SelNorm, M, SelRad, W, WorldPos, Valid);
+    // In RT path InvNumBRDF already averaged NumBRDF samples into WeightSum, so W uses M=1 while Temporal sees TargetInitialSPP!
+    uint StoredM = (Valid != 0u) ? (bUsedRT ? TargetInitialSPP : M) : 0u;
+    StoreReservoir(OutRes, PixelIdx, SelPos, SelPHat, SelNorm, StoredM, SelRad, W, WorldPos, Valid);
 }

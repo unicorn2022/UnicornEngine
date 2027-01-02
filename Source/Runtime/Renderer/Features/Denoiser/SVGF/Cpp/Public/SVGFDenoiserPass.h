@@ -15,6 +15,14 @@ public:
     bool Initialize(class FDynamicRHI& RHI);
     void Shutdown();
     void ResetHistoryResources();
+    bool HasValidMomentsHistory() const
+    {
+        return bHasHistory && bHistoryInitialized[HistoryReadIdx] && HistoryMoments[HistoryReadIdx] != nullptr;
+    }
+    FRHITextureRef GetLatestMomentsTexture() const
+    {
+        return HasValidMomentsHistory() ? HistoryMoments[HistoryReadIdx] : nullptr;
+    }
 
     FRDGTextureHandle AddToRDG(
         FRDGBuilder& Builder,

@@ -41,7 +41,8 @@ public:
         const FScene* Scene = nullptr,
         const FCascadedShadowData* ShadowData = nullptr,
         const FGPUScene* GPUScene = nullptr,
-        bool bFullResolution = false);
+        bool bFullResolution = false,
+        FRHITextureRef PrevSVGFMomentsTex = nullptr);
 
     uint32 ResolveTraceDivisor(uint32 FullW, bool bFullResolution) const;
     FIntPoint GetLastTraceSize() const { return CachedHalfSize; }
@@ -51,6 +52,7 @@ public:
     float ThicknessCm = 55.0f;
     uint32 RaySteps = 20;
     uint32 MaxBounces = 4;
+    bool bEnableVarianceGuidedVRS = true;
     EReSTIRGIResMode ResolutionMode = EReSTIRGIResMode::Auto;
     bool IsUsingHardwareRayQuery() const { return bHardwareRayQueryAvailable; }
     FRHIBufferRef GetSHARCTableBuffer() const { return SHARCTableBuffer; }

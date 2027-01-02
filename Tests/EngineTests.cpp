@@ -1,3 +1,4 @@
+#include "SVGFDenoiserPass.h"
 #include "ReSTIRGIPass.h"
 #include "TSRPass.h"
 #include "UE59ExtendedGpuTypes.h"
@@ -680,6 +681,26 @@ int main()
         check(PersOut.bSuccess && !PersOut.SpirvBytes.empty());
         check(VSMAllocOut.bSuccess && !VSMAllocOut.SpirvBytes.empty());
         UNICORN_LOG(LogTemp, Display, "[PASS] Sprint3-27 主视图与VSM脏页视锥共享单遍PersistentHierarchyCullCS (ViewMask) 编译与契约测试");
+    }
+
+    // Sprint3-Commit28: Variance-Guided Variable-Rate ReSTIR Initial Tracing (SVGF Moments + Plane Gradient)
+    {
+        FSVGFDenoiserPass SVGFTest;
+        check(!SVGFTest.HasValidMomentsHistory());
+        check(SVGFTest.GetLatestMomentsTexture() == nullptr);
+        FReSTIRGIPass ReSTIRTest;
+        check(ReSTIRTest.bEnableVarianceGuidedVRS);
+
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        FShaderCompileRequest InitOff{ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIInitial.usf", "MainCS", EShaderFrequency::Compute };
+        check(SCM.CompileShader(InitOff).bSuccess);
+        FShaderCompileRequest InitOn = InitOff;
+        InitOn.Defines.push_back({ "USE_RAY_QUERY", "1" });
+        InitOn.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        check(SCM.CompileShader(InitOn).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf", "MainCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] Sprint3-28 基于SVGF时域方差与二阶平面梯度的自适应0/1/2-SPP可变率ReSTIR编译与状态验证");
     }
 
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering

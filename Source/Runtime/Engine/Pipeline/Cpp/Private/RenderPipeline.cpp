@@ -568,7 +568,9 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         {
             const bool bUseUnifiedDLRR = (Ctx.GetStageImpl("TemporalAA", "DLSSPass") == "DLRRDenoiserPass") &&
                                          DLRRPass.IsHardwareActive();
-            RawGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene, bUseUnifiedDLRR);
+            const bool bSVGFActive = !bUseUnifiedDLRR && (Ctx.GetStageImpl("GIDenoiser", "SVGFDenoiserPass") == "SVGFDenoiserPass");
+            FRHITextureRef PrevSVGFMom = bSVGFActive ? SVGFDenoiserPass.GetLatestMomentsTexture() : nullptr;
+            RawGIHandle = ReSTIRGIPass.AddToRDG(Ctx.Builder, GBuffer, HiZHandle, PrevCompositeHDR, Ctx.View, Ctx.FrameIndex, &Ctx.Scene, ShadowPtr, &Ctx.GPUScene, bUseUnifiedDLRR, PrevSVGFMom);
         }
         Ctx.SetOutputTexture("RawGI", RawGIHandle);
 
