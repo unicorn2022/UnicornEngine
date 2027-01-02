@@ -28,6 +28,13 @@ public:
     bool Initialize(FDynamicRHI& RHI);
     void Shutdown();
 
+    void AddAsyncEarlyHiZPageMarkToRDG(
+        FRDGBuilder& Builder,
+        FRDGTextureHandle Phase1HiZHandle,
+        const FScene& Scene,
+        const FSceneView& View,
+        uint64 FrameIndex = 0);
+
     FRDGTextureHandle AddContactAndPageManagementToRDG(
         FRDGBuilder& Builder,
         const FGBufferTargets& GBuffer,
@@ -39,7 +46,10 @@ public:
 
 private:
     FRenderPassDesc Desc;
+    FRHIComputePipelineStateRef MarkEarlyHiZPagesPSO;
     FRHIComputePipelineStateRef MarkPagesPSO;
+    uint64 LastAsyncEarlyMarkedFrame = UINT64_MAX;
+    FRDGBufferHandle FrameEarlyPageTableHandle;
     FRHIComputePipelineStateRef AllocPagesPSO;
     FRHIComputePipelineStateRef ContactShadowPSO;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];

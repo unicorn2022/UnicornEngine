@@ -632,6 +632,32 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] SHARC 注入阶段 Subgroup Wave 级同体素寄存器归约合并测试");
     }
 
+    // Sprint3-03 [P0][GPU-Driven]: Cross-Queue Overlap (Phase 1 Hi-Z -> AsyncCompute VSM Early Page Mark || Graphics Phase 2)
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        check(SCM.CompileShader({ "/Features/Shadows/VSMPageMarkAndAlloc.usf", "MarkEarlyVSMPagesFromHiZCS", EShaderFrequency::Compute }).bSuccess);
+
+        // Verify RDG Timeline Semaphore Fork (Graphics -> AsyncCompute) & Join (AsyncCompute -> Graphics)
+        FRDGBuilder Graph(nullptr, false);
+        FRDGTextureHandle P1HiZ = Graph.CreateTexture("Test_Phase1HiZ", { 640, 360, 1, 1, EPixelFormat::R32_SFLOAT, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+        FRDGTextureHandle P2Depth = Graph.CreateTexture("Test_Phase2Depth", { 1280, 720, 1, 1, EPixelFormat::D32_SFLOAT, ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
+        FRDGBufferHandle VSMTbl = Graph.CreateBuffer("Test_VSMPageTbl", { 65536, 4, EBufferUsageFlags::StorageBuffer });
+        FRDGTextureHandle ShadowOut = Graph.CreateTexture("Test_ContactMask", { 1280, 720, 1, 1, EPixelFormat::R32_SFLOAT, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
+        Graph.QueueTextureExtraction(ShadowOut, ERHIAccess::SRVCompute);
+        Graph.QueueTextureExtraction(P2Depth, ERHIAccess::SRVCompute);
+
+        Graph.AddPass("GPUDriven_BuildHiZ_Phase1", {}, { { P1HiZ, ERHIAccess::UAVCompute } }, [](FRDGPassExecuteContext&) {});
+        {
+            FRDGBuilder::FRDGStageScope AsyncVSM(Graph, "Visibility", ERHIQueueType::AsyncCompute);
+            Graph.AddPass("VSM_AsyncEarlyMarkPages_Phase1HiZ", { { P1HiZ, ERHIAccess::SRVCompute } }, {}, {}, { { VSMTbl, ERHIAccess::UAVCompute } }, [](FRDGPassExecuteContext&) {});
+        }
+        Graph.AddPass("GPUDriven_Phase2_Disocclusion", { { P1HiZ, ERHIAccess::SRVCompute } }, { { P2Depth, ERHIAccess::DSVWrite } }, [](FRDGPassExecuteContext&) {});
+        Graph.AddPass("VSM_MarkAndAllocPages", { { P2Depth, ERHIAccess::SRVCompute } }, { { ShadowOut, ERHIAccess::UAVCompute } }, { { VSMTbl, ERHIAccess::SRVCompute } }, {}, [](FRDGPassExecuteContext&) {});
+        Graph.Compile();
+        check(Graph.GetCompiledCrossQueueSyncCount() >= 2u);
+        UNICORN_LOG(LogTemp, Display, "[PASS] Phase 1 Hi-Z 跨队列 Timeline Fork 异步并发标记 VSM 16K 虚拟阴影页测试 (CrossQueueSync=%u)", Graph.GetCompiledCrossQueueSyncCount());
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

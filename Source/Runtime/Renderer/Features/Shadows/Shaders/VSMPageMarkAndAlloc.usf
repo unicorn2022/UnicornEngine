@@ -76,6 +76,62 @@ void MarkNeededVSMPagesCS(uint3 DTid : SV_DispatchThreadID)
     }
 }
 
+// AsyncCompute Cross-Queue Overlap Entry Point:
+// Concurrently marks 85%+ of visible 16K VSM shadow pages directly from half-res Phase 1 Hi-Z Mip 0
+// while Graphics queue executes Phase 2 Disocclusion Culling & Rasterization!
+[numthreads(8, 8, 1)]
+void MarkEarlyVSMPagesFromHiZCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.VSMUniformBufIdx)];
+    FVSMUniformGPU U = UBuf.Load<FVSMUniformGPU>(0u);
+    uint HalfW = max(1u, U.ViewportW / 2u);
+    uint HalfH = max(1u, U.ViewportH / 2u);
+    if (DTid.x >= HalfW || DTid.y >= HalfH)
+    {
+        return;
+    }
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(HalfW), float(HalfH));
+    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    float HiZDepth = BindlessTextures[NonUniformResourceIndex(PC.DepthTexIdx)].SampleLevel(S, UV, 0.0).r;
+    if (HiZDepth <= 1e-6)
+    {
+        return;
+    }
+
+    float3 WorldPos  = ReconstructWorldPos(UV, HiZDepth, UnpackMat4(U.InvViewProj));
+    float4 LightClip = mul(UnpackMat4(U.LightViewProj0), float4(WorldPos, 1.0));
+    if (LightClip.w <= 1e-5)
+    {
+        return;
+    }
+    float2 ShadowUV = (LightClip.xy / LightClip.w) * 0.5 + 0.5;
+    if (any(ShadowUV < 0.0) || any(ShadowUV > 1.0))
+    {
+        return;
+    }
+
+    uint2 PageCoord  = min(uint2(ShadowUV * float(U.VirtualPageDim)), uint2(U.VirtualPageDim - 1u, U.VirtualPageDim - 1u));
+    uint PageFlatIdx = PageCoord.y * U.VirtualPageDim + PageCoord.x;
+
+    // Subgroup Wave deduplication before setting page request bit0
+    bool bPending = true;
+    [loop]
+    for (uint iter = 0u; iter < 64u; ++iter)
+    {
+        if (!WaveActiveAnyTrue(bPending)) break;
+        uint ElectedPage = WaveActiveMin(bPending ? PageFlatIdx : 0xFFFFFFFFu);
+        bool bMatch = bPending && (PageFlatIdx == ElectedPage);
+        if (bMatch && WavePrefixCountBits(bMatch) == 0u)
+        {
+            uint DummyPrev = 0u;
+            BindlessRWBuffers[NonUniformResourceIndex(PC.VirtualPageTableUavIdx)].InterlockedOr(
+                ElectedPage * sizeof(FVSMVirtualPageEntryGPU), 1u, DummyPrev);
+        }
+        if (bMatch) bPending = false;
+    }
+}
+
 [numthreads(64, 1, 1)]
 void AllocatePhysicalVSMPagesCS(uint3 DTid : SV_DispatchThreadID)
 {

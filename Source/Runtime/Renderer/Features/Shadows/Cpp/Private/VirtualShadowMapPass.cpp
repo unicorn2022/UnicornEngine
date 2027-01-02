@@ -73,6 +73,7 @@ bool FVirtualShadowMapPass::Initialize(FDynamicRHI& RHI)
         return Sh ? RHI.CreateComputePipelineState(Sh, Name) : nullptr;
     };
 
+    MarkEarlyHiZPagesPSO = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",  "MarkEarlyVSMPagesFromHiZCS","VSM_AsyncEarlyHiZMarkPSO");
     MarkPagesPSO     = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",      "MarkNeededVSMPagesCS",      "VSM_MarkPagesPSO");
     AllocPagesPSO    = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",      "AllocatePhysicalVSMPagesCS","VSM_AllocPagesPSO");
     ContactShadowPSO = LoadCS("/Features/Shadows/ScreenSpaceContactShadow.usf", "TraceContactShadowCS",      "VSM_ContactShadowPSO");
@@ -104,13 +105,80 @@ bool FVirtualShadowMapPass::Initialize(FDynamicRHI& RHI)
 
 void FVirtualShadowMapPass::Shutdown()
 {
+    MarkEarlyHiZPagesPSO.reset();
     MarkPagesPSO.reset();
+    LastAsyncEarlyMarkedFrame = UINT64_MAX;
+    FrameEarlyPageTableHandle = {};
     AllocPagesPSO.reset();
     ContactShadowPSO.reset();
     VirtualPageTableBuffer.reset();
     AllocCounterBuffer.reset();
     NearestClampSampler.reset();
     for (auto& B : UniformBuffers) B.reset();
+}
+
+void FVirtualShadowMapPass::AddAsyncEarlyHiZPageMarkToRDG(
+    FRDGBuilder& Builder,
+    FRDGTextureHandle Phase1HiZHandle,
+    const FScene& Scene,
+    const FSceneView& View,
+    uint64 FrameIndex)
+{
+    FrameEarlyPageTableHandle = {};
+    if (!MarkEarlyHiZPagesPSO || !VirtualPageTableBuffer || !Phase1HiZHandle.IsValid())
+    {
+        return;
+    }
+
+    const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
+    const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
+    const uint32 HalfW = std::max(1u, W / 2u);
+    const uint32 HalfH = std::max(1u, H / 2u);
+    const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+
+    FVSMUniformGPU UData{};
+    UData.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
+    UData.LightViewProj0.StoreFrom(View.ViewProjMatrixUnjittered);
+    UData.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
+    UData.NearZ = View.NearZ;
+    const FVector SunToLight = (-Scene.DirectionalLight.Direction).GetSafeNormal();
+    UData.SunDirToLight = { SunToLight.X, SunToLight.Y, SunToLight.Z };
+    UData.ContactShadowLengthCm = ContactShadowLengthCm;
+    UData.ViewportW = W;
+    UData.ViewportH = H;
+    UData.VirtualPageDim = VirtualPageDim;
+    UData.PhysicalPoolPagesX = PhysicalPoolDimPx / 128u;
+    UData.MaxPhysicalPages = MaxPhysicalPages;
+    UData.FrameIndex = static_cast<uint32>(FrameIndex);
+
+    FRDGBufferHandle PageTableH = Builder.RegisterExternalBuffer("VSM_PageTable", VirtualPageTableBuffer, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(PageTableH, ERHIAccess::SRVCompute);
+    FrameEarlyPageTableHandle = PageTableH;
+    LastAsyncEarlyMarkedFrame = FrameIndex;
+
+    FRHIBufferRef UBuf = UniformBuffers[Slot];
+    // Fork onto AsyncCompute immediately after Phase 1 Hi-Z completes, running concurrently with Graphics Phase 2!
+    FRDGBuilder::FRDGStageScope AsyncScope(Builder, Builder.GetCurrentStage(), ERHIQueueType::AsyncCompute);
+    Builder.AddPass(
+        "VSM_AsyncEarlyMarkPages_Phase1HiZ",
+        { { Phase1HiZHandle, ERHIAccess::SRVCompute } },
+        {},
+        {},
+        { { PageTableH, ERHIAccess::UAVCompute } },
+        [this, UBuf, UData, Phase1HiZHandle, HalfW, HalfH](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.UpdateBuffer(UBuf, &UData, sizeof(UData));
+            FVSMPagePC PC{};
+            PC.VSMUniformBufIdx       = UBuf->GetBindlessIndex();
+            PC.DepthTexIdx            = Ctx.GetTexture(Phase1HiZHandle)->GetBindlessIndex();
+            PC.SamplerIdx             = NearestClampSampler->GetBindlessIndex();
+            PC.VirtualPageTableUavIdx = VirtualPageTableBuffer->GetBindlessIndex();
+            PC.AllocCounterUavIdx     = AllocCounterBuffer ? AllocCounterBuffer->GetBindlessIndex() : UINT32_MAX;
+            Cmd.SetComputePipeline(MarkEarlyHiZPagesPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch((HalfW + 7u) / 8u, (HalfH + 7u) / 8u, 1u);
+        });
 }
 
 FRDGTextureHandle FVirtualShadowMapPass::AddContactAndPageManagementToRDG(
@@ -147,9 +215,16 @@ FRDGTextureHandle FVirtualShadowMapPass::AddContactAndPageManagementToRDG(
     UData.MaxPhysicalPages = MaxPhysicalPages;
     UData.FrameIndex = static_cast<uint32>(FrameIndex);
 
-    FRDGBufferHandle PageTableH = Builder.RegisterExternalBuffer("VSM_PageTable", VirtualPageTableBuffer, ERHIAccess::UAVCompute);
+    const bool bReuseEarlyHandle = (LastAsyncEarlyMarkedFrame == FrameIndex) && FrameEarlyPageTableHandle.IsValid();
+    FRDGBufferHandle PageTableH = bReuseEarlyHandle
+        ? FrameEarlyPageTableHandle
+        : Builder.RegisterExternalBuffer("VSM_PageTable", VirtualPageTableBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle CounterH   = Builder.RegisterExternalBuffer("VSM_AllocCounter", AllocCounterBuffer, ERHIAccess::UAVCompute);
-    Builder.QueueBufferExtraction(PageTableH, ERHIAccess::SRVCompute);
+    if (!bReuseEarlyHandle)
+    {
+        Builder.QueueBufferExtraction(PageTableH, ERHIAccess::SRVCompute);
+    }
+    FrameEarlyPageTableHandle = {};
 
     FRHIBufferRef UBuf = UniformBuffers[Slot];
     Builder.AddPass(

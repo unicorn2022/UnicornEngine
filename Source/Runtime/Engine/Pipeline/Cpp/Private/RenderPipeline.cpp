@@ -406,7 +406,8 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         FRDGTextureHandle HiZHandle;
         const bool bUseGPUDriven = (Ctx.ImplTypeName != "ForwardVisibilityPass") && Ctx.GPUScene.IsValid();
         FGBufferTargets GBuffer = bUseGPUDriven
-            ? GPUDrivenVisPass.AddToRDG(Ctx.Builder, Ctx.GPUScene, Ctx.View, &HiZHandle, Ctx.FrameIndex, &Ctx.Scene)
+            ? GPUDrivenVisPass.AddToRDG(Ctx.Builder, Ctx.GPUScene, Ctx.View, &HiZHandle, Ctx.FrameIndex, &Ctx.Scene,
+                (Ctx.GetStageImpl("Shadow", "CascadedShadowPass") == "VirtualShadowMapPass") ? &VirtualShadowMapPass : nullptr)
             : ForwardVisPass.AddToRDG(Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
 
         const bool bDrewSkeletal = (Ctx.GetStageImpl("SkeletalSkinning", "SkeletalSkinningPass") == "SkeletalSkinningPass") &&

@@ -2,6 +2,7 @@
 
 #include "RenderPass.h"
 #include "GPUScene.h"
+class FVirtualShadowMapPass;
 
 struct FGPUCullStats
 {
@@ -39,7 +40,8 @@ public:
         const FSceneView& View,
         FRDGTextureHandle* OutHiZHandle = nullptr,
         uint64 FrameIndex = 0,
-        const FScene* SceneForSync = nullptr);
+        const FScene* SceneForSync = nullptr,
+        FVirtualShadowMapPass* AsyncEarlyVSMPass = nullptr);
 
     void RebuildHiZAfterDynamicDepth(
         FRDGBuilder& Builder,

@@ -1,4 +1,5 @@
 #include "GPUDrivenVisibilityPass.h"
+#include "VirtualShadowMapPass.h"
 #include "UE59ExtendedGpuTypes.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
@@ -782,7 +783,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     const FSceneView& View,
     FRDGTextureHandle* OutHiZHandle,
     uint64 FrameIndex,
-    const FScene* SceneForSync)
+    const FScene* SceneForSync,
+    FVirtualShadowMapPass* AsyncEarlyVSMPass)
 {
     const uint32 W = static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 H = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
@@ -1560,6 +1562,13 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     {
         RecordHiZBuild(Ctx.RHICmdList, Ctx.GetTexture(Out.SceneDepth), Ctx.GetTexture(CurrHiZHandle));
     });
+
+    // Cross-Queue Overlap: Fork AsyncCompute early VSM 16K page marking right after Phase 1 Hi-Z,
+    // running concurrently with Graphics Phase 2 Disocclusion Culling & Rasterization!
+    if (AsyncEarlyVSMPass && SceneForSync)
+    {
+        AsyncEarlyVSMPass->AddAsyncEarlyHiZPageMarkToRDG(Builder, CurrHiZHandle, *SceneForSync, View, FrameIndex);
+    }
 
     // ------------------------------------------------------------------------
     // Pass 3a: Phase 2 Disocclusion Culling (skipped when no PrevHiZ, e.g. frame 0)
