@@ -24,12 +24,14 @@
 #endif
 #include <atomic>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <thread>
 #include <vector>
 
 struct UEngine::FBgmPlaybackState
 {
+    std::mutex DeviceMutex;
     SDL_AudioDeviceID DeviceId = 0;
     std::vector<int16_t> PcmInterleaved;
     std::vector<float> WaveformPeaks;
@@ -240,6 +242,7 @@ void UEngine::UpdateSceneBGM(const UWorld* World)
 
     auto NewState = std::make_unique<FBgmPlaybackState>();
     NewState->TrackName = std::filesystem::path(TargetKey).filename().string();
+    NewState->bPaused.store(bBgmSuspended, std::memory_order_release);
     FBgmPlaybackState* RawState = NewState.get();
     ActiveBgmPath = TargetKey;
     BgmState = std::move(NewState);
@@ -306,16 +309,19 @@ void UEngine::UpdateSceneBGM(const UWorld* World)
             UNICORN_LOG(LogTemp, Warning, "SDL_OpenAudioDevice 失败: %s", SDL_GetError());
             return;
         }
-        if (RawState->bCancel.load(std::memory_order_acquire))
         {
-            SDL_CloseAudioDevice(Dev);
-            return;
-        }
-        RawState->DeviceId = Dev;
-        RawState->bReady.store(true, std::memory_order_release);
-        if (!RawState->bPaused.load(std::memory_order_acquire))
-        {
-            SDL_PauseAudioDevice(Dev, 0);
+            std::lock_guard<std::mutex> Lock(RawState->DeviceMutex);
+            if (RawState->bCancel.load(std::memory_order_acquire))
+            {
+                SDL_CloseAudioDevice(Dev);
+                return;
+            }
+            RawState->DeviceId = Dev;
+            RawState->bReady.store(true, std::memory_order_release);
+            if (!RawState->bPaused.load(std::memory_order_acquire))
+            {
+                SDL_PauseAudioDevice(Dev, 0);
+            }
         }
         UNICORN_LOG(LogTemp, Display,
             "已通过 Media Foundation + SDL2 Audio 独立线程循环播放 BGM: %s (48000 Hz, 2ch, %.2fs, %zu 样本)",
@@ -385,13 +391,19 @@ void UEngine::SeekSceneBGM(double TimeSec)
 void UEngine::SetSceneBgmSuspended(bool bSuspended)
 {
     bBgmSuspended = bSuspended;
-    if (BgmState && BgmState->DeviceId != 0)
+    if (!BgmState)
+    {
+        return;
+    }
+    const bool bSeqPaused = !bSuspended &&
+        ActiveWorld &&
+        ActiveWorld->AnimationSequence.HasAnyTracks() &&
+        !ActiveWorld->AnimationSequence.bPlaying;
+    std::lock_guard<std::mutex> Lock(BgmState->DeviceMutex);
+    BgmState->bPaused.store(bSuspended || bSeqPaused, std::memory_order_release);
+    if (BgmState->DeviceId != 0)
     {
         SDL_PauseAudioDevice(BgmState->DeviceId, bSuspended ? 1 : 0);
-    }
-    if (BgmState)
-    {
-        BgmState->bPaused.store(bSuspended, std::memory_order_release);
     }
 }
 

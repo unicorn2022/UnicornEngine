@@ -1508,6 +1508,7 @@ bool UEditorEngine::OpenSceneFile(const FString& Path)
         return false;
     }
     if (bInPIE) ExitPIE();
+    SetSceneBgmSuspended(true);
 
     // Clear console and stop current scene rendering before spawning background workers
     ClearConsole();
@@ -1563,6 +1564,7 @@ bool UEditorEngine::ImportModelAsNewScene(const FString& ModelPath)
         return false;
     }
     if (bInPIE) ExitPIE();
+    SetSceneBgmSuspended(true);
 
     // Clear console and stop current scene rendering before spawning background workers
     ClearConsole();
@@ -1635,6 +1637,7 @@ void UEditorEngine::PollAsyncSceneImport()
             ? ("已取消导入: " + FileName)
             : ((ActiveImportTask->bIsModelImport ? "导入模型失败: " : "打开场景失败: ") + ActiveImportTask->SourcePath));
         ActiveImportTask.reset();
+        SetSceneBgmSuspended(false);
         return;
     }
 
@@ -1670,6 +1673,7 @@ void UEditorEngine::PollAsyncSceneImport()
         VulkanRHI.WaitIdle();
         GPUScene.Shutdown();
         if (EditorWorld) EditorWorld->ClearGPUResources();
+        StopSceneBGM();
         EditorWorld = ActiveImportTask->PendingWorld;
         ActiveWorld = EditorWorld;
         UpdateSceneBGM(ActiveWorld.get());
@@ -1693,6 +1697,7 @@ void UEditorEngine::PollAsyncSceneImport()
     {
         ShowSceneToast((ActiveImportTask->bIsModelImport ? "已导入模型为新场景: " : "已打开场景: ") + FileName);
         ActiveImportTask.reset();
+        SetSceneBgmSuspended(false);
     }
 }
 
@@ -1872,45 +1877,59 @@ void UEditorEngine::BuildEditorUI(float DeltaSec, const FSceneView& SceneView)
     const FString DefaultGraphPath = FPaths::ContentDir() + "/Engine/RenderGraphs/Default.ugraph";
     auto TriggerOpenScene = [&]()
     {
+        const bool bWasBgmSuspended = bBgmSuspended;
+        SetSceneBgmSuspended(true);
+        bool bStarted = false;
 #ifdef _WIN32
         FString Chosen;
         const FString InitDir = (ActiveWorld && !ActiveWorld->SceneDirectory.empty()) ? ActiveWorld->SceneDirectory : FPaths::ScenesDir();
         if (ShowOpenFileDialog(L"Unicorn 场景 (*.uscene)\0*.uscene\0所有文件 (*.*)\0*.*\0\0", InitDir, Chosen))
         {
-            OpenSceneFile(Chosen);
+            bStarted = OpenSceneFile(Chosen);
         }
 #else
         FString Chosen;
         const FString InitDir = (ActiveWorld && !ActiveWorld->SceneDirectory.empty()) ? ActiveWorld->SceneDirectory : FPaths::ScenesDir();
         if (RunZenityFileDialog({ "--file-selection", "--title=Open Scene", "--filename=" + InitDir + "/", "--file-filter=*.uscene" }, Chosen))
         {
-            OpenSceneFile(Chosen);
+            bStarted = OpenSceneFile(Chosen);
         }
         else
         {
             ShowSceneToast("Linux 文件选择器不可用（请安装 zenity 或通过 --scene 启动）");
         }
 #endif
+        if (!bStarted && !bWasBgmSuspended)
+        {
+            SetSceneBgmSuspended(false);
+        }
     };
     auto TriggerImportModel = [&]()
     {
+        const bool bWasBgmSuspended = bBgmSuspended;
+        SetSceneBgmSuspended(true);
+        bool bStarted = false;
 #ifdef _WIN32
         FString Chosen;
         if (ShowOpenFileDialog(L"3D 模型 (*.gltf;*.glb;*.fbx;*.obj;*.dae)\0*.gltf;*.glb;*.fbx;*.obj;*.dae\0所有文件 (*.*)\0*.*\0\0", FPaths::ScenesDir(), Chosen))
         {
-            ImportModelAsNewScene(Chosen);
+            bStarted = ImportModelAsNewScene(Chosen);
         }
 #else
         FString Chosen;
         if (RunZenityFileDialog({ "--file-selection", "--title=Import Model", "--filename=" + FPaths::ScenesDir() + "/", "--file-filter=*.gltf *.glb *.fbx *.obj *.dae" }, Chosen))
         {
-            ImportModelAsNewScene(Chosen);
+            bStarted = ImportModelAsNewScene(Chosen);
         }
         else
         {
             ShowSceneToast("Linux 文件选择器不可用（请安装 zenity 或通过 --model 启动）");
         }
 #endif
+        if (!bStarted && !bWasBgmSuspended)
+        {
+            SetSceneBgmSuspended(false);
+        }
     };
     auto TriggerSaveSceneAs = [&]()
     {
