@@ -95,18 +95,21 @@ float3 EvalPhysicalSky(float3 RayDir, float3 SunDir, float3 SunCol, float SunInt
 
 // M39-3 (PBR-04): Lossless 16-bit UNORM GBufferB.a packing for ShadingModelID + ClearCoat + ClearCoatRoughness
 // Layout: bits 0..1 = ShadingModelID (0..3), bits 2..7 = ClearCoat (6b), bits 8..13 = ClearCoatRoughness (6b)
+// UE 5.9 Substrate 3-bit Slab Topology packing in 16-bit UNORM GBufferB.a:
+// bits 0..1 = Topology low 2 bits, bits 2..7 = ParamA/ClearCoat (6b), bits 8..13 = ParamB/CoatRoughness (6b), bit 14 = Topology bit2 (0..7).
+// Preserves legacy 0..3 values and 0.5 (32767/32768) sentinel 100% bit-identically.
 float PackGBufferShadingModelAndCoat(uint ShadingModelID, float ClearCoat, float ClearCoatRoughness)
 {
     uint CoatQ = (uint)round(saturate(ClearCoat) * 63.0);
     uint CoatRQ = (uint)round(saturate(ClearCoatRoughness) * 63.0);
-    uint Packed = (ShadingModelID & 0x3u) | ((CoatQ & 0x3Fu) << 2u) | ((CoatRQ & 0x3Fu) << 8u);
+    uint HiBit = ((ShadingModelID >> 2u) & 0x1u) << 14u;
+    uint Packed = (ShadingModelID & 0x3u) | ((CoatQ & 0x3Fu) << 2u) | ((CoatRQ & 0x3Fu) << 8u) | HiBit;
     return float(Packed) / 65535.0;
 }
 
 void UnpackGBufferShadingModelAndCoat(float Encoded, out uint ShadingModelID, out float ClearCoat, out float ClearCoatRoughness)
 {
     uint Packed = (uint)round(saturate(Encoded) * 65535.0);
-    // Legacy GBufferB.a default 0.5 maps safely to DefaultLit with no clearcoat
     if (Packed == 32768u || Packed == 32767u)
     {
         ShadingModelID = 0u;
@@ -114,7 +117,7 @@ void UnpackGBufferShadingModelAndCoat(float Encoded, out uint ShadingModelID, ou
         ClearCoatRoughness = 0.08;
         return;
     }
-    ShadingModelID = Packed & 0x3u;
+    ShadingModelID = (Packed & 0x3u) | (((Packed >> 14u) & 0x1u) << 2u);
     ClearCoat = float((Packed >> 2u) & 0x3Fu) / 63.0;
     ClearCoatRoughness = max(float((Packed >> 8u) & 0x3Fu) / 63.0, 0.05);
 }

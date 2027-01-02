@@ -353,6 +353,16 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 Nanite 属性加权 DAG、Wave 压缩剔除、24.8 亚像素软光栅与 SV_CullPrimitive 硬件裁剪编译测试");
     }
 
+    // UE5.9 Substrate: 3-bit Slab Topology (0..7) & 32B FPackedMaterialClosestHitPayload shaders
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityResolve.usf", "MainPS", EShaderFrequency::Pixel }).bSuccess);
+        check(SCM.CompileShader({ "/Features/DeferredLighting/Clustered/ClusteredDeferredLighting.usf", "MainCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/DeferredLighting/Standard/StandardDeferredLighting.usf", "MainPS", EShaderFrequency::Pixel }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 Substrate 模块化 Slab 算子、3-bit GBuffer 拓扑扩展与 32B 光追载荷编译测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

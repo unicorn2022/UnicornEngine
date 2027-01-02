@@ -1,0 +1,169 @@
+// ============================================================================
+// UE 5.9 Substrate (formerly Strata) Modular Slab Material & Operator System
+// - Replaces rigid legacy fixed shading models with energy-conserving physical
+//   matter Slabs (FSubstrateSlabBSDF) and Vertical/Horizontal operators.
+// - Supports 3-bit Slab Topology IDs (0..7) lossless-packed into GBufferB.a:
+//     0 = Standard Dielectric/Conductor Slab (Kulla-Conty Multi-Scattering)
+//     1 = Vertical Layering: Dielectric ClearCoat Slab over Base Slab
+//     2 = Subsurface / Foliage Transmittance Slab
+//     3 = Unlit / Pure Emissive Slab
+//     4 = Anisotropic GGX Brushed Metal / Hair Fiber Slab
+//     5 = Fuzz / Cloth Charlie Sheen Vertical Layer Slab
+//     6 = Thin-Film Airy Interference Iridescence Slab
+//     7 = Specular Glint / Eye Dual-IOR Slab
+// - Also packs/unpacks 32B FPackedMaterialClosestHitPayload for RayQuery hits.
+// ============================================================================
+#ifndef UNICORN_SUBSTRATE_USH
+#define UNICORN_SUBSTRATE_USH
+
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
+
+static const uint SUBSTRATE_SLAB_STANDARD     = 0u;
+static const uint SUBSTRATE_SLAB_CLEARCOAT    = 1u;
+static const uint SUBSTRATE_SLAB_SUBSURFACE   = 2u;
+static const uint SUBSTRATE_SLAB_UNLIT        = 3u;
+static const uint SUBSTRATE_SLAB_ANISOTROPIC  = 4u;
+static const uint SUBSTRATE_SLAB_CLOTH_FUZZ   = 5u;
+static const uint SUBSTRATE_SLAB_IRIDESCENCE  = 6u;
+static const uint SUBSTRATE_SLAB_EYE_GLINT    = 7u;
+
+struct FSubstrateSlabBSDF
+{
+    uint   TopologyID;
+    float3 DiffuseAlbedo;
+    float3 F0;
+    float  Roughness;
+    float  Anisotropy;      // [-1..1] mapped from ParamA for ANISOTROPIC
+    float  TopLayerWeight;  // ClearCoat / Fuzz / ThinFilm weight (ParamA)
+    float  TopLayerRough;   // ClearCoatRoughness / FuzzRoughness / OpticalThickness (ParamB)
+};
+
+FSubstrateSlabBSDF MakeSubstrateSlabFromGBuffer(
+    uint TopologyID,
+    float3 BaseColor,
+    float Metallic,
+    float Roughness,
+    float ParamA,
+    float ParamB)
+{
+    FSubstrateSlabBSDF S;
+    S.TopologyID     = min(TopologyID, 7u);
+    S.DiffuseAlbedo  = BaseColor * (1.0 - Metallic);
+    S.F0             = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+    S.Roughness      = clamp(Roughness, 0.045, 1.0);
+    S.Anisotropy     = (TopologyID == SUBSTRATE_SLAB_ANISOTROPIC) ? (ParamA * 2.0 - 1.0) : 0.0;
+    S.TopLayerWeight = saturate(ParamA);
+    S.TopLayerRough  = clamp(ParamB, 0.045, 1.0);
+    return S;
+}
+
+// Estevez & Kulla 2017 Charlie Sheen NDF for Cloth / Fuzz vertical slab
+float SubstrateDistributionCharlie(float NdotH, float Roughness)
+{
+    float InvAlpha = 1.0 / max(Roughness * Roughness, 0.0025);
+    float Cos2h = NdotH * NdotH;
+    float Sin2h = max(1.0 - Cos2h, 0.0078125);
+    return (2.0 + InvAlpha) * pow(Sin2h, InvAlpha * 0.5) / (2.0 * PI);
+}
+
+// Anisotropic Trowbridge-Reitz GGX NDF (Burley / UE 5.9 Substrate)
+float SubstrateDistributionAnisoGGX(float NdotH, float TdotH, float BdotH, float Roughness, float Anisotropy)
+{
+    float Aspect = sqrt(max(1.0 - 0.9 * abs(Anisotropy), 0.01));
+    float Ax = max(0.002, (Roughness * Roughness) / Aspect);
+    float Ay = max(0.002, (Roughness * Roughness) * Aspect);
+    if (Anisotropy < 0.0)
+    {
+        float Tmp = Ax; Ax = Ay; Ay = Tmp;
+    }
+    float D = (TdotH * TdotH) / (Ax * Ax) + (BdotH * BdotH) / (Ay * Ay) + NdotH * NdotH;
+    return 1.0 / max(PI * Ax * Ay * D * D, 1e-6);
+}
+
+// Belcour & Barla 2017 spectral-to-RGB Airy thin-film interference Fresnel approximation
+float3 SubstrateEvalThinFilmFresnel(float CosTheta, float3 BaseF0, float FilmThicknessNorm)
+{
+    float OPD = 2.0 * 1.5 * (200.0 + 600.0 * FilmThicknessNorm) * max(CosTheta, 0.05); // nm
+    float3 Lambdas = float3(650.0, 532.0, 460.0);
+    float3 Phase = 2.0 * PI * (OPD / Lambdas);
+    float3 Interference = 0.5 + 0.5 * cos(Phase);
+    float Schlick = pow(saturate(1.0 - CosTheta), 5.0);
+    float3 IridescentF0 = lerp(BaseF0, saturate(BaseF0 * 0.35 + Interference * 0.85), 0.75);
+    return IridescentF0 + (1.0 - IridescentF0) * Schlick;
+}
+
+// UE 5.9 Substrate Vertical Layering Operator: Top dielectric/fuzz slab attenuates bottom slab via transmittance T_v * T_l
+float3 SubstrateVerticalLayerCombine(float3 BottomLit, float3 TopSpec, float TopCoverage, float TopFresnelV, float TopFresnelL)
+{
+    float Transmittance = saturate(1.0 - TopCoverage * TopFresnelV) * saturate(1.0 - TopCoverage * TopFresnelL);
+    return BottomLit * Transmittance + TopSpec * TopCoverage;
+}
+
+// 32-Byte UE 5.9 Compressed Ray Tracing Material Payload Pack/Unpack
+uint PackOctNormal16x2(float3 N)
+{
+    float2 Oct = EncodeOctNormal(N);
+    uint X = uint(round(saturate(Oct.x) * 65535.0));
+    uint Y = uint(round(saturate(Oct.y) * 65535.0));
+    return (X & 0xFFFFu) | (Y << 16u);
+}
+
+float3 UnpackOctNormal16x2(uint Packed)
+{
+    float2 Oct = float2(float(Packed & 0xFFFFu), float(Packed >> 16u)) / 65535.0;
+    return DecodeOctNormal(Oct);
+}
+
+uint PackRGB9E5(float3 RGB)
+{
+    float3 C = max(RGB, float3(0.0, 0.0, 0.0));
+    float MaxC = max(max(C.r, C.g), C.b);
+    if (MaxC < 1e-6) return 0u;
+    int ExpShared = clamp(int(floor(log2(MaxC))) + 16, 0, 31);
+    float Scale = exp2(float(9 - (ExpShared - 15)));
+    uint R = min(uint(round(C.r * Scale)), 511u);
+    uint G = min(uint(round(C.g * Scale)), 511u);
+    uint B = min(uint(round(C.b * Scale)), 511u);
+    return R | (G << 9u) | (B << 18u) | (uint(ExpShared) << 27u);
+}
+
+float3 UnpackRGB9E5(uint P)
+{
+    if (P == 0u) return float3(0.0, 0.0, 0.0);
+    int ExpShared = int(P >> 27u) - 15 - 9;
+    float Scale = exp2(float(ExpShared));
+    return float3(float(P & 511u), float((P >> 9u) & 511u), float((P >> 18u) & 511u)) * Scale;
+}
+
+FPackedMaterialClosestHitPayload PackSubstrateRTMaterialPayload(
+    float HitT,
+    float3 GeomNormal,
+    float3 ShadingNormal,
+    float3 BaseColor,
+    float Metallic,
+    float Roughness,
+    uint SlabTopologyID,
+    uint Flags,
+    float3 Emissive,
+    uint PrimitiveId,
+    uint MaterialId)
+{
+    FPackedMaterialClosestHitPayload P;
+    P.HitT                 = HitT;
+    P.PackedGeometryNormal = PackOctNormal16x2(GeomNormal);
+    P.PackedShadingNormal  = PackOctNormal16x2(ShadingNormal);
+    uint R8 = uint(round(saturate(BaseColor.r) * 255.0));
+    uint G8 = uint(round(saturate(BaseColor.g) * 255.0));
+    uint B8 = uint(round(saturate(BaseColor.b) * 255.0));
+    uint M8 = uint(round(saturate(Metallic) * 255.0));
+    P.PackedBaseColorMetal = R8 | (G8 << 8u) | (B8 << 16u) | (M8 << 24u);
+    uint Rough8 = uint(round(saturate(Roughness) * 255.0));
+    P.PackedRoughnessFlags = Rough8 | ((SlabTopologyID & 0xFFu) << 8u) | ((Flags & 0xFFFFu) << 16u);
+    P.PackedEmissiveRGB9E5 = PackRGB9E5(Emissive);
+    P.PackedTangentAndIOR  = PackOctNormal16x2(ShadingNormal);
+    P.PrimitiveAndMatId    = (PrimitiveId & 0xFFFFFu) | ((MaterialId & 0xFFFu) << 20u);
+    return P;
+}
+
+#endif

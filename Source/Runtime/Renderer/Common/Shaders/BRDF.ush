@@ -5,6 +5,7 @@
 #define UNICORN_BRDF_USH
 
 #include "/Engine/Common/Common.ush"
+#include "/Engine/Common/Substrate.ush"
 
 float DistributionGGX(float NdotH, float Roughness)
 {
@@ -150,11 +151,75 @@ float3 EvaluateShadingModelDirect(
             Color = Color * BaseAtten + CoatSpec;
         }
     }
-    else if (ShadingModelID == 2u) // Subsurface wrap diffuse transmission
+    else if (ShadingModelID == 2u) // Subsurface wrap diffuse transmission Slab
     {
         float Wrap = saturate((dot(N, L) + 0.35) / 1.35);
         float Back = pow(saturate(dot(V, -L)), 3.0) * 0.35;
         Color += BaseColor * (1.0 - Metallic) * LightRadiance * (Wrap * 0.25 + Back) / PI;
+    }
+    else if (ShadingModelID == SUBSTRATE_SLAB_ANISOTROPIC)
+    {
+        float NdotL = max(dot(N, L), 0.0);
+        if (NdotL > 0.0)
+        {
+            FSubstrateSlabBSDF Slab = MakeSubstrateSlabFromGBuffer(ShadingModelID, BaseColor, Metallic, Roughness, ClearCoat, ClearCoatRoughness);
+            float3 RefUp = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+            float3 T = normalize(cross(RefUp, N));
+            float3 B = cross(N, T);
+            float3 H = normalize(V + L);
+            float NdotV = max(dot(N, V), 1e-4);
+            float D = SubstrateDistributionAnisoGGX(max(dot(N, H), 0.0), dot(T, H), dot(B, H), Slab.Roughness, Slab.Anisotropy);
+            float G = GeometrySmith(NdotV, NdotL, Slab.Roughness);
+            float3 F = FresnelSchlick(max(dot(H, V), 0.0), Slab.F0);
+            float3 Spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
+            float3 Diff = (1.0 - F) * Slab.DiffuseAlbedo / PI;
+            Color = (Diff + Spec) * LightRadiance * NdotL;
+        }
+    }
+    else if (ShadingModelID == SUBSTRATE_SLAB_CLOTH_FUZZ)
+    {
+        float NdotL = max(dot(N, L), 0.0);
+        if (NdotL > 0.0)
+        {
+            FSubstrateSlabBSDF Slab = MakeSubstrateSlabFromGBuffer(ShadingModelID, BaseColor, Metallic, Roughness, max(ClearCoat, 0.5), ClearCoatRoughness);
+            float3 H = normalize(V + L);
+            float NdotV = max(dot(N, V), 1e-4);
+            float DSheen = SubstrateDistributionCharlie(max(dot(N, H), 0.0), Slab.TopLayerRough);
+            float VisAshikhmin = 1.0 / max(4.0 * (NdotL + NdotV - NdotL * NdotV), 1e-4);
+            float3 SheenF = lerp(float3(0.08, 0.08, 0.08), BaseColor, 0.5);
+            float3 FuzzSpec = DSheen * VisAshikhmin * SheenF * LightRadiance * NdotL;
+            Color = SubstrateVerticalLayerCombine(Color, FuzzSpec, Slab.TopLayerWeight, 0.12, 0.12);
+        }
+    }
+    else if (ShadingModelID == SUBSTRATE_SLAB_IRIDESCENCE)
+    {
+        float NdotL = max(dot(N, L), 0.0);
+        if (NdotL > 0.0)
+        {
+            float3 H = normalize(V + L);
+            float NdotV = max(dot(N, V), 1e-4);
+            float3 F0Base = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+            float3 FIrid = SubstrateEvalThinFilmFresnel(max(dot(H, V), 0.0), F0Base, max(ClearCoat, 0.45));
+            float D = DistributionGGX(max(dot(N, H), 0.0), max(Roughness, 0.05));
+            float G = GeometrySmith(NdotV, NdotL, max(Roughness, 0.05));
+            float3 Spec = (D * G * FIrid) / max(4.0 * NdotV * NdotL, 1e-4);
+            float3 Diff = (1.0 - FIrid) * BaseColor * (1.0 - Metallic) / PI;
+            Color = (Diff + Spec) * LightRadiance * NdotL;
+        }
+    }
+    else if (ShadingModelID == SUBSTRATE_SLAB_EYE_GLINT)
+    {
+        float NdotL = max(dot(N, L), 0.0);
+        if (NdotL > 0.0)
+        {
+            float3 H = normalize(V + L);
+            float NdotV = max(dot(N, V), 1e-4);
+            float CorneaD = DistributionGGX(max(dot(N, H), 0.0), 0.045);
+            float CorneaG = GeometrySmith(NdotV, NdotL, 0.045);
+            float CorneaF = FresnelSchlick(max(dot(H, V), 0.0), float3(0.028, 0.028, 0.028)).x;
+            float3 CorneaSpec = (CorneaD * CorneaG * CorneaF) / max(4.0 * NdotV * NdotL, 1e-4) * LightRadiance * NdotL;
+            Color = SubstrateVerticalLayerCombine(Color, CorneaSpec, 1.0, CorneaF, CorneaF);
+        }
     }
     return Color;
 }

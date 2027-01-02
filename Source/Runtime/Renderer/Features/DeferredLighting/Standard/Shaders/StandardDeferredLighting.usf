@@ -75,7 +75,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     float ClearCoat = 0.0;
     float ClearCoatRoughness = 0.08;
     UnpackGBufferShadingModelAndCoat(GBB.a, ShadingID, ClearCoat, ClearCoatRoughness);
-    if (ShadingID >= 4u) ShadingID = 0u;
+    if (ShadingID >= 8u) ShadingID = 0u;
     float3 Emissive  = GBC.rgb;
     float AO         = GBC.a;
 
