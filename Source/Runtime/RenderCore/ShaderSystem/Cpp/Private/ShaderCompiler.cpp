@@ -13,9 +13,11 @@ using Microsoft::WRL::ComPtr;
 #include <dlfcn.h>
 extern char** environ;
 #endif
-#if defined(UNICORN_HAS_SLANG_HEADER)
+#if defined(UNICORN_HAS_SLANG_HEADER) && __has_include(<slang.h>)
 #include <slang.h>
 #include <slang-com-ptr.h>
+#else
+#undef UNICORN_HAS_SLANG_HEADER
 #endif
 #include <spirv_cross/spirv_reflect.hpp>
 #include <thread>

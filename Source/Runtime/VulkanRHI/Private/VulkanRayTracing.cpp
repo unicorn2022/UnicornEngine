@@ -64,7 +64,7 @@ bool FVulkanDynamicRHI::EnsureFrameASScratchSpace(FFrameSync& Sync, uint64 Neede
 
     const uint64 OldCap = Sync.ASScratchBuffer ? Sync.ASScratchBuffer->GetSize() : 0ull;
     const uint64 MinAlloc = AlignUpU64(NeededBytes + Align, 1024ull * 1024ull);
-    const uint64 NewCap = std::max(OldCap * 2ull, std::max<uint64>(MinAlloc, 16ull * 1024ull * 1024ull));
+    const uint64 NewCap = std::max<uint64>(static_cast<uint64>(OldCap) * 2ull, std::max<uint64>(MinAlloc, 16ull * 1024ull * 1024ull));
 
     if (Sync.ASScratchBuffer)
     {

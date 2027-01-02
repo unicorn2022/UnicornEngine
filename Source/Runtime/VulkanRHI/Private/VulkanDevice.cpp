@@ -965,7 +965,7 @@ bool FVulkanDynamicRHI::EnsureFrameStagingSpace(FFrameSync& Sync, uint64 NeededB
     }
 
     const uint64 MinAlloc = (NeededBytes + (1024ull * 1024 - 1ull)) & ~(1024ull * 1024 - 1ull);
-    const uint64 NewCapacity = std::max(Sync.StagingCapacity * 2ull, std::max<uint64>(MinAlloc, 8ull * 1024 * 1024));
+    const uint64 NewCapacity = std::max<uint64>(static_cast<uint64>(Sync.StagingCapacity) * 2ull, std::max<uint64>(MinAlloc, 8ull * 1024 * 1024));
 
     if (Sync.StagingBuffer != VK_NULL_HANDLE)
     {

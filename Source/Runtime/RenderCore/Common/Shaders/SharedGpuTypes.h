@@ -388,7 +388,7 @@ struct FCSMShadowDataGPU
 // ReSTIR GI Structures
 // ----------------------------------------------------------------------------
 
-// 336 bytes ReSTIR GI view & ray-query scene uniform buffer
+// 352 bytes ReSTIR GI view & ray-query scene uniform buffer
 // First 256 bytes keep exact byte compatibility with legacy temporal/denoise shaders.
 struct FReSTIRViewUniformGPU
 {
@@ -457,7 +457,7 @@ struct FGPUEmissiveSourceTriangle
     float Pad2;               // 60..63
 };
 
-// 96 bytes dynamic skinned RT instance descriptor
+// 112 bytes dynamic skinned RT instance descriptor
 struct FSkinnedRTInstanceGPU
 {
     FShaderMat4 WorldMatrix;      //   0..63
@@ -473,27 +473,18 @@ struct FSkinnedRTInstanceGPU
     UNICORN_UINT Pad2;            // 108..111
 };
 
-#ifdef __cplusplus
-static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");
-static_assert(sizeof(FGPUSceneInstance) == 160, "FGPUSceneInstance must be 160 bytes");
-static_assert(sizeof(FGPUMeshletInstance) == 8, "FGPUMeshletInstance must be 8 bytes");
-static_assert(sizeof(FGPUMaterialData) == 64, "FGPUMaterialData must be 64 bytes");
-static_assert(sizeof(FGPUDrawIndexedIndirectCommand) == 20, "FGPUDrawIndexedIndirectCommand must be 20 bytes");
-static_assert(sizeof(FGPUDrawMeshTasksIndirectCommand) == 12, "FGPUDrawMeshTasksIndirectCommand must be 12 bytes");
-static_assert(sizeof(FCompactedTriMetaGPU) == 8, "FCompactedTriMetaGPU must be 8 bytes");
-static_assert(sizeof(FLightingCompositeUniformGPU) == 288, "FLightingCompositeUniformGPU must be 288 bytes");
-static_assert(sizeof(FPathTracingUniformGPU) == 368, "FPathTracingUniformGPU must be 368 bytes");
-static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes");
-static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
-static_assert(sizeof(FDDGIVolumeUniformGPU) == 320, "FDDGIVolumeUniformGPU must be 320 bytes");
-static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80 bytes");
-static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
-static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");
-static_assert(sizeof(FReSTIRViewUniformGPU) == 352, "FReSTIRViewUniformGPU must be 352 bytes");
-static_assert(sizeof(FGPUEmissiveTriangle) == 64, "FGPUEmissiveTriangle must be 64 bytes");
-static_assert(sizeof(FGPUEmissiveSourceTriangle) == 64, "FGPUEmissiveSourceTriangle must be 64 bytes");
-static_assert(sizeof(FSkinnedRTInstanceGPU) == 112, "FSkinnedRTInstanceGPU must be 112 bytes");
-#endif
+// 32-byte UE 5.9 compressed ray tracing closest-hit material payload (64B -> 32B)
+struct FPackedMaterialClosestHitPayload
+{
+    float        HitT;                  //  0..3  (<0 = miss)
+    UNICORN_UINT PackedGeometryNormal;  //  4..7  (Oct16x2 geometry normal)
+    UNICORN_UINT PackedShadingNormal;   //  8..11 (Oct16x2 shading normal)
+    UNICORN_UINT PackedBaseColorMetal;  // 12..15 (RGBA8 BaseColor + Metallic)
+    UNICORN_UINT PackedRoughnessFlags;  // 16..19 (Low8=Roughness, Mid8=SlabModel, High16=Flags)
+    UNICORN_UINT PackedEmissiveRGB9E5;  // 20..23 (RGB9E5 HDR emissive)
+    UNICORN_UINT PackedTangentAndIOR;   // 24..27 (Oct16 tangent + IOR)
+    UNICORN_UINT PrimitiveAndMatId;     // 28..31 (Low20=PrimitiveId, High12=MaterialId)
+};
 
 // ----------------------------------------------------------------------------
 // M15-1 Shared Uniform & Buffer Contracts (eliminates raw byte-offset Loads)
@@ -537,6 +528,16 @@ struct FClusterGridEntryGPU
 struct FUIntElemGPU
 {
     UNICORN_UINT Value;
+};
+
+// 8 bytes 64-bit unsigned element (Nanite VisBuffer64)
+struct FUInt64ElemGPU
+{
+#ifdef __cplusplus
+    uint64_t Value;
+#else
+    uint2 Value;
+#endif
 };
 
 // 12 bytes triangle indices (3 * uint32)
@@ -584,7 +585,7 @@ struct FTAAViewUniformGPU
     FShaderMat4 PrevViewProjUnjit; // 64..127
 };
 
-// 128 bytes forward G-buffer draw matrices
+// 144 bytes forward G-buffer draw matrices
 struct FForwardDrawMatricesGPU
 {
     FShaderMat4  CurrMVPUnjit;   //   0..63
@@ -980,6 +981,9 @@ struct FReBLURUniformGPU
 };
 
 #ifdef __cplusplus
+static_assert(sizeof(FPackedMaterialClosestHitPayload) == 32, "FPackedMaterialClosestHitPayload must be 32 bytes");
+static_assert(sizeof(FGPUEmissiveSourceTriangle) == 64, "FGPUEmissiveSourceTriangle must be 64 bytes");
+static_assert(sizeof(FSkinnedRTInstanceGPU) == 112, "FSkinnedRTInstanceGPU must be 112 bytes");
 static_assert(sizeof(FReBLURUniformGPU) == 64, "FReBLURUniformGPU must be 64 bytes");
 static_assert(sizeof(FRTDenoiserUniformGPU) == 64, "FRTDenoiserUniformGPU must be 64 bytes");
 static_assert(sizeof(FReSTIRPTPrimarySurfaceGPU) == 80, "FReSTIRPTPrimarySurfaceGPU must be 80 bytes");

@@ -1075,7 +1075,7 @@ TSharedPtr<UStaticMesh> FParallelObjImporter::ImportStaticMesh(const FString& Fi
         const uint64 DoneBytes = BytesParsed.fetch_add(ChunkLen, std::memory_order_relaxed) + ChunkLen;
         if (Options.Progress)
         {
-            const uint64 DoneMB = std::min(TotalMB, DoneBytes / (1024ull * 1024ull));
+            const uint64 DoneMB = std::min<uint64>(TotalMB, static_cast<uint64>(DoneBytes) / (1024ull * 1024ull));
             Options.Progress->UpdateStage(
                 ESceneImportStage::ParsingGeometry,
                 DoneMB,

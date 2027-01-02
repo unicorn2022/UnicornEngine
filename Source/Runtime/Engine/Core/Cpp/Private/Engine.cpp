@@ -7,7 +7,9 @@
 #include "Misc/Paths.h"
 
 #include <SDL.h>
+#ifdef _WIN32
 #include <SDL_syswm.h>
+#endif
 #include <SDL_vulkan.h>
 #ifdef _WIN32
 #include <windows.h>
@@ -473,6 +475,7 @@ float UEngine::GetWindowDpiScale() const
 
 void UEngine::ApplyWindowIcon(SDL_Window* InWindow)
 {
+#ifdef _WIN32
     SDL_SysWMinfo WmInfo{};
     SDL_VERSION(&WmInfo.version);
     if (SDL_GetWindowWMInfo(InWindow, &WmInfo) && WmInfo.subsystem == SDL_SYSWM_WINDOWS)
@@ -484,6 +487,9 @@ void UEngine::ApplyWindowIcon(SDL_Window* InWindow)
         if (BigIcon)   SendMessageW(Hwnd, WM_SETICON, ICON_BIG,   reinterpret_cast<LPARAM>(BigIcon));
         if (SmallIcon) SendMessageW(Hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(SmallIcon));
     }
+#else
+    (void)InWindow;
+#endif
 }
 
 EPixelFormat UEngine::GetPipelineOutputFormat() const

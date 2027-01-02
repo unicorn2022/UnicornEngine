@@ -216,7 +216,7 @@ uint64 FAssetArchive::ComputeSourceModelHash(const FString& SourceModelPath, FSc
             const uint64 DoneBytes = BytesHashed.fetch_add(Len, std::memory_order_relaxed) + Len;
             if (Progress)
             {
-                const uint64 DoneMB = std::min(TotalMB, DoneBytes / (1024ull * 1024ull));
+                const uint64 DoneMB = std::min<uint64>(TotalMB, static_cast<uint64>(DoneBytes) / (1024ull * 1024ull));
                 Progress->UpdateStage(
                     ESceneImportStage::HashingAndCache,
                     DoneMB,
