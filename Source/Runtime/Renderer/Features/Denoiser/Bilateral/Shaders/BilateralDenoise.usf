@@ -1,9 +1,10 @@
 // ============================================================================
-// Pure Spatial Joint Bilateral Filter (5x5 Depth + Normal + Luminance)
+// Pure Spatial Joint Bilateral Filter (5x5 Plane-Depth + Normal + Luminance)
 // Zero temporal ghosting; ideal for fast camera/object motion comparison.
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
+#include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
 
 struct FBilateralPC
 {
@@ -25,6 +26,15 @@ float Luminance(float3 C)
     return dot(C, float3(0.2126, 0.7152, 0.0722));
 }
 
+float LoadLinDepthAt(Texture2D DepthTex, uint2 TracePx, uint2 HalfSize, uint2 FullSize, uint2 Scale, uint2 MaxFull, float NearZ, uint bUseBayer, uint FrameIdx)
+{
+    uint2 FullPx = (bUseBayer != 0u)
+        ? ReSTIR_MapTraceToFullPixel(TracePx, HalfSize, FullSize, FrameIdx)
+        : min(TracePx * Scale, MaxFull);
+    float D = DepthTex.Load(int3(FullPx, 0)).r;
+    return (D > 1e-6) ? (NearZ / max(D, 1e-6)) : 0.0;
+}
+
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
 {
@@ -33,9 +43,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint HalfW = DU.HalfW;
     uint HalfH = DU.HalfH;
     float NearZ = DU.NearZ;
+    uint bUseBayer = (DU.MaxBounces >> 31u) & 1u;
+    uint FrameIdx  = DU.MaxBounces & 0x7FFFFFFFu;
     if (DTid.x >= HalfW || DTid.y >= HalfH) return;
 
-    SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
     Texture2D SrcTex   = BindlessTextures[NonUniformResourceIndex(PC.SrcRadIdx)];
     Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
     Texture2D GBBTex   = BindlessTextures[NonUniformResourceIndex(PC.GBufferBIdx)];
@@ -44,9 +55,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     int2 Center = int2(DTid.xy);
     uint FullW = 1u, FullH = 1u;
     DepthTex.GetDimensions(FullW, FullH);
+    uint2 HalfSize = uint2(HalfW, HalfH);
+    uint2 FullSize = uint2(FullW, FullH);
     uint2 Scale = uint2(max(1u, FullW / max(HalfW, 1u)), max(1u, FullH / max(HalfH, 1u)));
     uint2 MaxFull = uint2(FullW - 1u, FullH - 1u);
-    uint2 CenterFullPx = min(DTid.xy * Scale, MaxFull);
+    uint2 CenterFullPx = (bUseBayer != 0u)
+        ? ReSTIR_MapTraceToFullPixel(DTid.xy, HalfSize, FullSize, FrameIdx)
+        : min(DTid.xy * Scale, MaxFull);
 
     float CD = DepthTex.Load(int3(CenterFullPx, 0)).r;
     if (CD <= 1e-6)
@@ -59,6 +74,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 CenterN  = DecodeOctNormal(GBBTex.Load(int3(CenterFullPx, 0)).xy);
     float4 CenterRad = SrcTex.Load(int3(Center, 0));
     float CenterLum  = Luminance(CenterRad.rgb);
+    float PhiLum     = max(CenterLum * 0.5, 0.20);
+
+    // Edge-safe local depth gradient (matching SVGF) for plane-distance depth weighting
+    float Zl = LoadLinDepthAt(DepthTex, uint2(max(Center.x - 1, 0), Center.y), HalfSize, FullSize, Scale, MaxFull, NearZ, bUseBayer, FrameIdx);
+    float Zr = LoadLinDepthAt(DepthTex, uint2(min(Center.x + 1, int(HalfW) - 1), Center.y), HalfSize, FullSize, Scale, MaxFull, NearZ, bUseBayer, FrameIdx);
+    float Zu = LoadLinDepthAt(DepthTex, uint2(Center.x, max(Center.y - 1, 0)), HalfSize, FullSize, Scale, MaxFull, NearZ, bUseBayer, FrameIdx);
+    float Zd = LoadLinDepthAt(DepthTex, uint2(Center.x, min(Center.y + 1, int(HalfH) - 1)), HalfSize, FullSize, Scale, MaxFull, NearZ, bUseBayer, FrameIdx);
+    float DzX = min(abs(Zr - CenterLin), abs(CenterLin - Zl));
+    float DzY = min(abs(Zd - CenterLin), abs(CenterLin - Zu));
 
     int Step = int(PC.StepSize);
     float4 Sum = float4(0.0, 0.0, 0.0, 0.0);
@@ -69,7 +93,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         for (int dx = -2; dx <= 2; ++dx)
         {
             int2 Coord = clamp(Center + int2(dx, dy) * Step, int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
-            uint2 TapFullPx = min(uint2(Coord) * Scale, MaxFull);
+            uint2 TapFullPx = (bUseBayer != 0u)
+                ? ReSTIR_MapTraceToFullPixel(uint2(Coord), HalfSize, FullSize, FrameIdx)
+                : min(uint2(Coord) * Scale, MaxFull);
             float SD = DepthTex.Load(int3(TapFullPx, 0)).r;
             if (SD <= 1e-6) continue;
 
@@ -79,9 +105,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
             float DistSq = float(dx * dx + dy * dy);
             float WSpat = exp(-DistSq / 4.5);
-            float WDepth = exp(-abs(SLin - CenterLin) / max(CenterLin * 0.08, 4.0));
+            float ExpectedDz = DzX * abs(float(dx * Step)) + DzY * abs(float(dy * Step));
+            float SigmaZ = max(ExpectedDz * 1.5 + 1.0, CenterLin * 0.015);
+            float WDepth = exp(-abs(SLin - CenterLin) / SigmaZ);
             float WNorm  = pow(max(dot(SN, CenterN), 0.0), 32.0);
-            float WLum   = exp(-abs(Luminance(SRad.rgb) - CenterLum) / max(CenterLum * 0.6 + 0.25, 0.25));
+            float WLum   = exp(-abs(Luminance(SRad.rgb) - CenterLum) / PhiLum);
             float W = WSpat * WDepth * WNorm * WLum;
 
             Sum += SRad * W;

@@ -32,6 +32,11 @@ float3 TonemapKaris(float3 C)
 float3 InvTonemapKaris(float3 C)
 {
     C = max(C, 0.0);
+    float L = Luminance(C);
+    if (L > 0.999)
+    {
+        C *= (0.999 / L);
+    }
     return C / max(1.0 - Luminance(C), 1e-4);
 }
 
@@ -72,15 +77,14 @@ void SharpenCS(uint3 DTid : SV_DispatchThreadID)
         E = TonemapKaris(InTex.Load(int3(clamp(Coord + int2( 1,  0), int2(0, 0), MaxCoord), 0)).rgb);
     }
 
-    float3 MinCol = min(C, min(min(N, S), min(W, E)));
-    float3 MaxCol = max(C, max(max(N, S), max(W, E)));
+    // AMD FidelityFX RCAS in Karis tonemap space (no MinCol..MaxCol post-clamp that neutralizes sharpening)
+    float3 Min4 = min(min(N, S), min(W, E));
+    float3 Max4 = max(max(N, S), max(W, E));
+    float3 HitMin = min(Min4, C) / max(4.0 * Max4, float3(1e-4, 1e-4, 1e-4));
+    float3 HitMax = (1.0 - max(Max4, C)) / min(4.0 * Min4 - 4.0, float3(-1e-4, -1e-4, -1e-4));
+    float3 LobeRGB = max(-HitMin, HitMax);
+    float Lobe = clamp(max(LobeRGB.r, max(LobeRGB.g, LobeRGB.b)), -0.1875, 0.0) * saturate(SharpenPC.Sharpness);
 
-    float3 Peak = max(MinCol, 1e-4) / max(4.0 * MaxCol + 1e-4, 1e-4);
-    float MaxAmp = saturate(1.0 - max(Peak.r, max(Peak.g, Peak.b)));
-    float Lobe = -saturate(SharpenPC.Sharpness) * 0.22 * MaxAmp;
-
-    float3 OutTM = (C + (N + S + W + E) * Lobe) / max(1.0 + 4.0 * Lobe, 1e-4);
-    OutTM = clamp(OutTM, MinCol, MaxCol);
-
+    float3 OutTM = max((C + (N + S + W + E) * Lobe) / max(1.0 + 4.0 * Lobe, 1e-4), float3(0.0, 0.0, 0.0));
     OutTex[Coord] = float4(InvTonemapKaris(OutTM), 1.0);
 }

@@ -16,8 +16,10 @@ namespace
         uint32 Mip0Height;
         float BloomThreshold;
         float SoftKnee;
+        uint32 ExposureStateBufIdx;
+        float ManualExposure;
     };
-    static_assert(sizeof(FBloomSPDPC) == 40, "FBloomSPDPC must be 40 bytes");
+    static_assert(sizeof(FBloomSPDPC) == 48, "FBloomSPDPC must be 48 bytes");
 
     struct FBloomUpsamplePC
     {
@@ -64,9 +66,10 @@ bool FSPDBloomPass::Initialize(FDynamicRHI& RHI)
     LinearSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::ClampToEdge, 1.0f });
 
     auto& SCM = FShaderCompilerManager::Get();
-    const auto SpdOut = SCM.CompileShader({ "/Features/PostProcess/SinglePassBloomSPD.usf", "SinglePassBloomDownsampleCS", EShaderFrequency::Compute });
-    const auto UpOut  = SCM.CompileShader({ "/Features/PostProcess/Bloom.usf", "BloomUpsampleCS", EShaderFrequency::Compute });
-    if (!SpdOut.bSuccess || !UpOut.bSuccess)
+    const auto SpdOut  = SCM.CompileShader({ "/Features/PostProcess/SinglePassBloomSPD.usf", "SinglePassBloomDownsampleCS", EShaderFrequency::Compute });
+    const auto DownOut = SCM.CompileShader({ "/Features/PostProcess/Bloom.usf", "BloomDownsampleCS", EShaderFrequency::Compute });
+    const auto UpOut   = SCM.CompileShader({ "/Features/PostProcess/Bloom.usf", "BloomUpsampleCS", EShaderFrequency::Compute });
+    if (!SpdOut.bSuccess || !DownOut.bSuccess || !UpOut.bSuccess)
     {
         return false;
     }
@@ -74,16 +77,20 @@ bool FSPDBloomPass::Initialize(FDynamicRHI& RHI)
     SPDDownsamplePSO = RHI.CreateComputePipelineState(
         RHI.CreateShader(EShaderFrequency::Compute, SpdOut.SpirvBytes, "SinglePassBloomDownsampleCS", "SPDBloom_DownsampleCS"),
         "SPDBloom_DownsamplePSO");
+    BloomDownsamplePSO = RHI.CreateComputePipelineState(
+        RHI.CreateShader(EShaderFrequency::Compute, DownOut.SpirvBytes, "BloomDownsampleCS", "SPDBloom_Mip4DownCS"),
+        "SPDBloom_Mip4DownPSO");
     BloomUpsamplePSO = RHI.CreateComputePipelineState(
         RHI.CreateShader(EShaderFrequency::Compute, UpOut.SpirvBytes, "BloomUpsampleCS", "SPDBloom_UpsampleCS"),
         "SPDBloom_UpsamplePSO");
 
-    return LinearSampler && SPDDownsamplePSO && BloomUpsamplePSO;
+    return LinearSampler && SPDDownsamplePSO && BloomDownsamplePSO && BloomUpsamplePSO;
 }
 
 void FSPDBloomPass::Shutdown()
 {
     BloomUpsamplePSO.reset();
+    BloomDownsamplePSO.reset();
     SPDDownsamplePSO.reset();
     LinearSampler.reset();
 }
@@ -91,9 +98,11 @@ void FSPDBloomPass::Shutdown()
 FRDGTextureHandle FSPDBloomPass::AddToRDG(
     FRDGBuilder& Builder,
     FRDGTextureHandle SceneHDR,
-    const FSceneView& View)
+    const FSceneView& View,
+    FRDGBufferHandle ExposureStateBuf,
+    float ManualExposure)
 {
-    if (!SPDDownsamplePSO || !BloomUpsamplePSO || !LinearSampler || !SceneHDR.IsValid() || BloomIntensity <= 0.001f)
+    if (!SPDDownsamplePSO || !BloomDownsamplePSO || !BloomUpsamplePSO || !LinearSampler || !SceneHDR.IsValid() || BloomIntensity <= 0.001f)
     {
         return {};
     }
@@ -102,15 +111,15 @@ FRDGTextureHandle FSPDBloomPass::AddToRDG(
     const uint32 InW = (SrcDesc.Width > 0u) ? SrcDesc.Width : static_cast<uint32>(std::max(1, View.ViewportSize.X));
     const uint32 InH = (SrcDesc.Height > 0u) ? SrcDesc.Height : static_cast<uint32>(std::max(1, View.ViewportSize.Y));
 
-    static constexpr uint32 NumMips = 4u;
+    static constexpr uint32 NumMips = 5u;
     uint32 MW[NumMips]{};
     uint32 MH[NumMips]{};
-    MW[0] = std::max(1u, InW / 2u);
-    MH[0] = std::max(1u, InH / 2u);
+    MW[0] = std::max(1u, (InW + 1u) / 2u);
+    MH[0] = std::max(1u, (InH + 1u) / 2u);
     for (uint32 m = 1u; m < NumMips; ++m)
     {
-        MW[m] = std::max(1u, MW[0] >> m);
-        MH[m] = std::max(1u, MH[0] >> m);
+        MW[m] = std::max(1u, (MW[m - 1u] + 1u) / 2u);
+        MH[m] = std::max(1u, (MH[m - 1u] + 1u) / 2u);
     }
 
     const ETextureUsageFlags BFlags = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
@@ -129,6 +138,12 @@ FRDGTextureHandle FSPDBloomPass::AddToRDG(
             { MW[m], MH[m], 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, BFlags });
     }
 
+    TArray<FRDGBufferUsage> SpdBufReads;
+    if (ExposureStateBuf.IsValid())
+    {
+        SpdBufReads.push_back({ ExposureStateBuf, ERHIAccess::SRVCompute });
+    }
+
     Builder.AddPass("SPDBloom_Downsample4Mips",
         { { SceneHDR, ERHIAccess::SRVCompute } },
         {
@@ -137,24 +152,48 @@ FRDGTextureHandle FSPDBloomPass::AddToRDG(
             { DownMips[2], ERHIAccess::UAVCompute },
             { DownMips[3], ERHIAccess::UAVCompute }
         },
-        [this, SceneHDR, Down0 = DownMips[0], Down1 = DownMips[1], Down2 = DownMips[2], Down3 = DownMips[3],
+        SpdBufReads, {},
+        [this, SceneHDR, ExposureStateBuf, ManualExposure, Down0 = DownMips[0], Down1 = DownMips[1], Down2 = DownMips[2], Down3 = DownMips[3],
          M0W = MW[0], M0H = MH[0]](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(SPDDownsamplePSO);
         FBloomSPDPC PC{};
-        PC.SrcHDRTexIdx     = Ctx.GetTexture(SceneHDR)->GetBindlessIndex();
-        PC.Mip0UavIdx       = Ctx.GetTexture(Down0)->GetBindlessUAVIndex();
-        PC.Mip1UavIdx       = Ctx.GetTexture(Down1)->GetBindlessUAVIndex();
-        PC.Mip2UavIdx       = Ctx.GetTexture(Down2)->GetBindlessUAVIndex();
-        PC.Mip3UavIdx       = Ctx.GetTexture(Down3)->GetBindlessUAVIndex();
-        PC.LinearSamplerIdx = LinearSampler->GetBindlessIndex();
-        PC.Mip0Width        = M0W;
-        PC.Mip0Height       = M0H;
-        PC.BloomThreshold   = BloomThreshold;
-        PC.SoftKnee         = std::max(0.01f, SoftKnee);
+        PC.SrcHDRTexIdx        = Ctx.GetTexture(SceneHDR)->GetBindlessIndex();
+        PC.Mip0UavIdx          = Ctx.GetTexture(Down0)->GetBindlessUAVIndex();
+        PC.Mip1UavIdx          = Ctx.GetTexture(Down1)->GetBindlessUAVIndex();
+        PC.Mip2UavIdx          = Ctx.GetTexture(Down2)->GetBindlessUAVIndex();
+        PC.Mip3UavIdx          = Ctx.GetTexture(Down3)->GetBindlessUAVIndex();
+        PC.LinearSamplerIdx    = LinearSampler->GetBindlessIndex();
+        PC.Mip0Width           = M0W;
+        PC.Mip0Height          = M0H;
+        PC.BloomThreshold      = BloomThreshold;
+        PC.SoftKnee            = std::max(0.01f, SoftKnee);
+        PC.ExposureStateBufIdx = ExposureStateBuf.IsValid() ? Ctx.GetBuffer(ExposureStateBuf)->GetBindlessIndex() : UINT32_MAX;
+        PC.ManualExposure      = std::max(1e-4f, ManualExposure);
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch((M0W + 15u) / 16u, (M0H + 15u) / 16u, 1u);
+    });
+
+    Builder.AddPass("SPDBloom_DownsampleMip4",
+        { { DownMips[3], ERHIAccess::SRVCompute } },
+        { { DownMips[4], ERHIAccess::UAVCompute } },
+        [this, Src = DownMips[3], Dst = DownMips[4], W = MW[4], H = MH[4]](FRDGPassExecuteContext& Ctx)
+    {
+        auto& Cmd = Ctx.RHICmdList;
+        Cmd.SetComputePipeline(BloomDownsamplePSO);
+        const uint32 SrcIdx = Ctx.GetTexture(Src)->GetBindlessIndex();
+        FBloomUpsamplePC PC{};
+        PC.SrcTexIdx     = SrcIdx;
+        PC.PrevMipTexIdx = SrcIdx;
+        PC.DstUavIdx     = Ctx.GetTexture(Dst)->GetBindlessUAVIndex();
+        PC.SamplerIdx    = LinearSampler->GetBindlessIndex();
+        PC.DstWidth      = W;
+        PC.DstHeight     = H;
+        PC.Threshold     = 0.0f;
+        PC.FilterRadius  = 1.0f;
+        Cmd.SetPushConstants(&PC, sizeof(PC));
+        Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
     });
 
     FRDGTextureHandle LowTex = DownMips[NumMips - 1u];

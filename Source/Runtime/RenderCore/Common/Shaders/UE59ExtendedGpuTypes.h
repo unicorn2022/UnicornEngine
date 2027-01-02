@@ -77,17 +77,25 @@ struct FSHARCUniformGPU
     UNICORN_UINT   Reserved[2];            // 56..63
 };
 
-// 64-byte UE 5.9 Hillaire Physical Sky Atmosphere Multi-LUT parameters
+// 112-byte UE 5.9 Hillaire Physical Sky Atmosphere Multi-LUT parameters
 struct FSkyAtmosphereLUTUniformGPU
 {
-    UNICORN_FLOAT3 SunDir;                 //  0..11
-    float          BottomRadiusKm;         // 12..15 (6360.0 km)
-    UNICORN_FLOAT3 RayleighScattering;     // 16..27 (5.802e-3, 13.558e-3, 33.1e-3 /km)
-    float          TopRadiusKm;            // 28..31 (6460.0 km)
-    UNICORN_FLOAT3 MieScattering;          // 32..43 (3.996e-3 /km)
-    float          MieAnisotropyG;         // 44..47 (0.80)
-    UNICORN_FLOAT3 OzoneAbsorption;        // 48..59 (0.650e-3, 1.881e-3, 0.085e-3 /km)
-    float          CameraAltitudeKm;       // 60..63 (0.05 km)
+    UNICORN_FLOAT3 SunDir;                 //   0..11
+    float          BottomRadiusKm;         //  12..15 (6360.0 km)
+    UNICORN_FLOAT3 RayleighScattering;     //  16..27 (5.802e-3, 13.558e-3, 33.1e-3 /km)
+    float          TopRadiusKm;            //  28..31 (6460.0 km)
+    UNICORN_FLOAT3 MieScattering;          //  32..43 (3.996e-3 /km)
+    float          MieAnisotropyG;         //  44..47 (0.80)
+    UNICORN_FLOAT3 OzoneAbsorption;        //  48..59 (0.650e-3, 1.881e-3, 0.085e-3 /km)
+    float          CameraAltitudeKm;       //  60..63 (0.05 km)
+    UNICORN_FLOAT3 SunColor;               //  64..75
+    float          SunIntensity;           //  76..79
+    UNICORN_FLOAT3 GroundAlbedo;           //  80..91 (0.3, 0.3, 0.3)
+    float          MieExtinctionRatio;     //  92..95 (1.11)
+    UNICORN_UINT   TransmittanceWidth;     //  96..99 (256)
+    UNICORN_UINT   TransmittanceHeight;    // 100..103 (64)
+    UNICORN_UINT   SkyViewWidth;           // 104..107 (192)
+    UNICORN_UINT   SkyViewHeight;          // 108..111 (108)
 };
 
 // 160-byte UE 5.9 Temporal Super Resolution (TSR) uniform buffer
@@ -211,13 +219,16 @@ struct FVSMPhysicalPageRasterUniformGPU
     UNICORN_UINT Pad0;                     // 92..95
 };
 
-// 144-byte Glossy Specular ReSTIR Dual-MV Virtual Hit-Point Temporal Reuse Uniform Contract
+// 224-byte Glossy Specular ReSTIR Dual-MV Virtual Hit-Point Temporal Reuse Uniform Contract
 struct FSpecTemporalUniformGPU
 {
-    FShaderMat4    InvViewProj;    //   0..63
-    FShaderMat4    PrevViewProj;   //  64..127
-    UNICORN_FLOAT3 CameraPos;      // 128..139
-    float          NearZ;          // 140..143
+    FShaderMat4    InvViewProj;     //   0..63
+    FShaderMat4    PrevViewProj;    //  64..127
+    FShaderMat4    PrevInvViewProj; // 128..191
+    UNICORN_FLOAT3 CameraPos;       // 192..203
+    float          NearZ;           // 204..207
+    UNICORN_FLOAT3 PrevCameraPos;   // 208..219
+    UNICORN_UINT   FrameIndex;      // 220..223
 };
 
 // 16-byte Companion L1 Spherical Harmonics Directional Gradient Payload (forms 32B SH1 World Cell with FSHARCCellGPU)
@@ -246,7 +257,7 @@ static_assert(sizeof(FReSTIRGIHotReservoirGPU) == 32, "FReSTIRGIHotReservoirGPU 
 static_assert(sizeof(FReSTIRGIColdSampleGPU) == 16, "FReSTIRGIColdSampleGPU must be 16 bytes");
 static_assert(sizeof(FSHARCCellGPU) == 16, "FSHARCCellGPU must be 16 bytes");
 static_assert(sizeof(FSHARCUniformGPU) == 64, "FSHARCUniformGPU must be 64 bytes");
-static_assert(sizeof(FSkyAtmosphereLUTUniformGPU) == 64, "FSkyAtmosphereLUTUniformGPU must be 64 bytes");
+static_assert(sizeof(FSkyAtmosphereLUTUniformGPU) == 112, "FSkyAtmosphereLUTUniformGPU must be 112 bytes");
 static_assert(sizeof(FTSRUniformGPU) == 160, "FTSRUniformGPU must be 160 bytes");
 static_assert(sizeof(FAutoExposureStateGPU) == 32, "FAutoExposureStateGPU must be 32 bytes");
 static_assert(sizeof(FReSTIRPrevCameraGPU) == 80, "FReSTIRPrevCameraGPU must be 80 bytes");
@@ -258,7 +269,7 @@ static_assert(sizeof(FNanitePageFaultRequestGPU) == 16, "FNanitePageFaultRequest
 static_assert(sizeof(FSpecReSTIRHotReservoirGPU) == 32, "FSpecReSTIRHotReservoirGPU must be 32 bytes");
 static_assert(sizeof(FMultiViewShadowCullUniformGPU) == 96, "FMultiViewShadowCullUniformGPU must be 96 bytes");
 static_assert(sizeof(FVSMPhysicalPageRasterUniformGPU) == 96, "FVSMPhysicalPageRasterUniformGPU must be 96 bytes");
-static_assert(sizeof(FSpecTemporalUniformGPU) == 144, "FSpecTemporalUniformGPU must be 144 bytes");
+static_assert(sizeof(FSpecTemporalUniformGPU) == 224, "FSpecTemporalUniformGPU must be 224 bytes");
 static_assert(sizeof(FSHARCSH1PayloadGPU) == 16, "FSHARCSH1PayloadGPU must be 16 bytes");
 static_assert(sizeof(FSHARCSH1AccumCellGPU) == 16, "FSHARCSH1AccumCellGPU must be 16 bytes");
 // __UE59_ASSERT_ANCHOR__

@@ -239,7 +239,7 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
         Info.RenderArea = View.ViewportSize;
         Info.ColorAttachments = {
             { Ctx.GetTexture(Out.GBufferA),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) },
-            { Ctx.GetTexture(Out.GBufferB),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.5f, 0.5f, 0.5f, 0.5f) },
+            { Ctx.GetTexture(Out.GBufferB),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0.5f, 0.5f, 0.5f, 32768.0f / 65535.0f) },
             { Ctx.GetTexture(Out.GBufferC),     ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 1) },
             { Ctx.GetTexture(Out.MotionVector), ELoadOp::Clear, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
         };
@@ -275,9 +275,17 @@ FGBufferTargets FForwardVisibilityPass::AddToRDG(FRDGBuilder& Builder, const FSc
                 ++DrawIdx;
                 FGBufferPushConstants PC{};
                 std::memcpy(PC.MVP, MVP.Data(), sizeof(PC.MVP));
-                PC.NormalRow0[0] = Proxy->LocalToWorld.M[0][0]; PC.NormalRow0[1] = Proxy->LocalToWorld.M[1][0]; PC.NormalRow0[2] = Proxy->LocalToWorld.M[2][0];
-                PC.NormalRow1[0] = Proxy->LocalToWorld.M[0][1]; PC.NormalRow1[1] = Proxy->LocalToWorld.M[1][1]; PC.NormalRow1[2] = Proxy->LocalToWorld.M[2][1];
-                PC.NormalRow2[0] = Proxy->LocalToWorld.M[0][2]; PC.NormalRow2[1] = Proxy->LocalToWorld.M[1][2]; PC.NormalRow2[2] = Proxy->LocalToWorld.M[2][2];
+                const FVector C0(Proxy->LocalToWorld.M[0][0], Proxy->LocalToWorld.M[0][1], Proxy->LocalToWorld.M[0][2]);
+                const FVector C1(Proxy->LocalToWorld.M[1][0], Proxy->LocalToWorld.M[1][1], Proxy->LocalToWorld.M[1][2]);
+                const FVector C2(Proxy->LocalToWorld.M[2][0], Proxy->LocalToWorld.M[2][1], Proxy->LocalToWorld.M[2][2]);
+                const FVector R0 = FVector::CrossProduct(C1, C2);
+                const FVector R1 = FVector::CrossProduct(C2, C0);
+                const FVector R2 = FVector::CrossProduct(C0, C1);
+                const float Det = FVector::DotProduct(C0, R0);
+                const float Sign = (Det < 0.0f) ? -1.0f : 1.0f;
+                PC.NormalRow0[0] = R0.X * Sign; PC.NormalRow0[1] = R1.X * Sign; PC.NormalRow0[2] = R2.X * Sign;
+                PC.NormalRow1[0] = R0.Y * Sign; PC.NormalRow1[1] = R1.Y * Sign; PC.NormalRow1[2] = R2.Y * Sign;
+                PC.NormalRow2[0] = R0.Z * Sign; PC.NormalRow2[1] = R1.Z * Sign; PC.NormalRow2[2] = R2.Z * Sign;
                 uint32 AlbedoIdx = 0xFFFFu;
                 uint32 MRIdx = 0xFFFFu;
                 uint32 EmissiveIdx = 0xFFFFu;

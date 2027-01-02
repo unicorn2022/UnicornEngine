@@ -11,6 +11,9 @@ struct FSkinnedShadowDrawItem
     uint32 FirstIndex = 0;
     uint64 VertexBufferOffset = 0;
     FMatrix LocalToWorld = FMatrix::Identity();
+    uint32 AlbedoTexIdx = 0xFFFFu;
+    float AlphaCutoff = 0.5f;
+    bool bAlphaMasked = false;
 };
 
 struct FSkinnedRTInstanceInput

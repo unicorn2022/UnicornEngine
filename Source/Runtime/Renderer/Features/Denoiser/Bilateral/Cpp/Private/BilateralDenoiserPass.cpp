@@ -86,7 +86,8 @@ FRDGTextureHandle FBilateralDenoiserPass::AddToRDG(
     const FGBufferTargets& GBuffer,
     FRDGTextureHandle RawGIIrradiance,
     const FSceneView& View,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    bool bUseBayerJitter)
 {
     if (!RawGIIrradiance.IsValid() || !FilterPSO) return RawGIIrradiance;
 
@@ -95,7 +96,8 @@ FRDGTextureHandle FBilateralDenoiserPass::AddToRDG(
     const uint32 HalfH = (RawDesc.Height > 0u) ? RawDesc.Height : std::max(1u, static_cast<uint32>(std::max(1, View.ViewportSize.Y)) / 2u);
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveViewBuf = ViewBuffers[Slot];
-    FBilateralViewGPU ViewGPU{ HalfW, HalfH, View.NearZ, 0u };
+    const uint32 PackedJitterFrame = (bUseBayerJitter ? 0x80000000u : 0u) | (static_cast<uint32>(FrameIndex) & 0x7FFFFFFFu);
+    FBilateralViewGPU ViewGPU{ HalfW, HalfH, View.NearZ, PackedJitterFrame };
 
     FRHITextureDesc HalfDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage };
     FRDGTextureHandle TmpTex = Builder.CreateTexture("Bilateral_Tmp", HalfDesc);

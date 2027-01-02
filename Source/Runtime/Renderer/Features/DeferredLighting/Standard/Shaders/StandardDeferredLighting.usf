@@ -47,30 +47,32 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     int  ShadowSlot   = int((PC.SamplerIdx >> 17u) & 0xFFu) - 1;
 
     SamplerState S = BindlessSamplers[NonUniformResourceIndex(SampIdx)];
-    float Depth = BindlessTextures[NonUniformResourceIndex(DepthIdx)].Sample(S, Input.UV).r;
+    float Depth = BindlessTextures[NonUniformResourceIndex(DepthIdx)].SampleLevel(S, Input.UV, 0.0).r;
 
     float SkyIBLScale = (PC.Intensity > 1e-4) ? saturate(PC.Intensity / 2.0) : 0.0;
 
-    // Reversed-Z sky background (Depth == 0.0)
+    // Reversed-Z sky background (Depth == 0.0) aligned with unified EvalPhysicalSky
     if (Depth <= 1e-6)
     {
         if (PC.Radius > 0.0)
         {
             return float4(0.0, 0.0, 0.0, 0.0);
         }
-        float Grad = saturate(1.0 - Input.UV.y);
-        float3 Sky = lerp(float3(0.07, 0.09, 0.14), float3(0.24, 0.38, 0.62), Grad) * SkyIBLScale;
+        float3 WorldNear = ReconstructWorldPos(Input.UV, 1.0, PC.InvViewProj);
+        float3 WorldMid  = ReconstructWorldPos(Input.UV, 0.5, PC.InvViewProj);
+        float3 RayDir    = normalize(WorldMid - WorldNear);
+        float3 Sky = EvalPhysicalSky(RayDir, normalize(PC.LightPosOrDir), PC.LightColor, PC.Intensity, false);
         return float4(Sky, 1.0);
     }
 
-    float4 GBA = BindlessTextures[NonUniformResourceIndex(GBufferAIdx)].Sample(S, Input.UV);
-    float4 GBB = BindlessTextures[NonUniformResourceIndex(GBufferBIdx)].Sample(S, Input.UV);
-    float4 GBC = BindlessTextures[NonUniformResourceIndex(GBufferCIdx)].Sample(S, Input.UV);
+    float4 GBA = BindlessTextures[NonUniformResourceIndex(GBufferAIdx)].SampleLevel(S, Input.UV, 0.0);
+    float4 GBB = BindlessTextures[NonUniformResourceIndex(GBufferBIdx)].SampleLevel(S, Input.UV, 0.0);
+    float4 GBC = BindlessTextures[NonUniformResourceIndex(GBufferCIdx)].SampleLevel(S, Input.UV, 0.0);
 
     float3 BaseColor = GBA.rgb;
     float Metallic   = GBA.a;
     float3 N         = DecodeOctNormal(GBB.xy);
-    float Roughness  = max(GBB.z, 0.05);
+    float Roughness  = max(GBB.z, 0.045);
     uint ShadingID = 0u;
     float ClearCoat = 0.0;
     float ClearCoatRoughness = 0.08;
@@ -78,6 +80,11 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
     if (ShadingID >= 8u) ShadingID = 0u;
     float3 Emissive  = GBC.rgb;
     float AO         = GBC.a;
+
+    if (ShadingID == 3u) // Unlit: never multiply by SkyIBLScale
+    {
+        return (PC.Radius <= 0.0) ? float4(BaseColor + Emissive, 1.0) : float4(0.0, 0.0, 0.0, 0.0);
+    }
 
     float3 WorldPos = ReconstructWorldPos(Input.UV, Depth, PC.InvViewProj);
     float3 V = normalize(PC.CameraPos - WorldPos);
@@ -92,11 +99,12 @@ float4 MainPS(FVSOutput Input) : SV_TARGET
         // Directional key light (with CSM 4-cascade soft shadow) + analytical hemisphere diffuse/specular IBL
         float3 L = normalize(PC.LightPosOrDir);
         float ViewDepthCm = PC.NearZ / max(Depth, 1e-6);
-        float Shadow = SampleCSMShadow(PC.ShadowDataBufIdx, WorldPos, N, ViewDepthCm);
+        float CSMShadow = SampleCSMShadow(PC.ShadowDataBufIdx, WorldPos, N, ViewDepthCm);
+        float Shadow = SampleVSMShadow(PC.ShadowDataBufIdx, WorldPos, N, CSMShadow) * SampleContactShadow(PC.ShadowDataBufIdx, Input.UV);
         float3 Direct = EvaluateShadingModelDirect(ShadingID, N, V, L, BaseColor, Metallic, Roughness, PC.LightColor * PC.Intensity, ClearCoat, ClearCoatRoughness) * Shadow;
         float3 Ambient = (bNoDiffIBL == 0u)
             ? (EvaluateShadingModelIBL(ShadingID, N, V, BaseColor, Metallic, Roughness, AO, false) * SkyIBLScale)
-            : ((ShadingID == 3u) ? BaseColor : float3(0.0, 0.0, 0.0));
+            : float3(0.0, 0.0, 0.0);
         return float4(Direct + Ambient + Emissive, 1.0);
     }
     else

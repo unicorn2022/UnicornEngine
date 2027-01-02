@@ -129,10 +129,10 @@ void MainCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
         return;
     }
 
-    // Clamp overly large bbox defensively so a single thread cannot stall the wave
+    // Clamp excessively large bbox defensively up to 512px to avoid wave stall without dropping medium tris
     int SpanX = MaxPx.x - MinPx.x + 1;
     int SpanY = MaxPx.y - MinPx.y + 1;
-    if (SpanX > 256 || SpanY > 256)
+    if (SpanX > 512 || SpanY > 512)
     {
         return;
     }
@@ -204,14 +204,19 @@ void MainCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
     {
         Texture2D EarlyHiZ = BindlessTextures[NonUniformResourceIndex(PC.EarlyHiZTexIdx)];
         int2 HiZBounds = int2(int(PC.HiZWidth) - 1, int(PC.HiZHeight) - 1);
-        for (int ty = MinPx.y; ty <= MaxPx.y; ty += 4)
+        // Align sub-tile origin to even coordinates so each 4x4 block spans at most 2x2 half-res Hi-Z texels (no skipped middle texel!)
+        int StartTileY = MinPx.y & ~1;
+        int StartTileX = MinPx.x & ~1;
+        for (int ty = StartTileY; ty <= MaxPx.y; ty += 4)
         {
+            int SubMinY = max(ty, MinPx.y);
             int SubMaxY = min(ty + 3, MaxPx.y);
-            for (int tx = MinPx.x; tx <= MaxPx.x; tx += 4)
+            for (int tx = StartTileX; tx <= MaxPx.x; tx += 4)
             {
+                int SubMinX = max(tx, MinPx.x);
                 int SubMaxX = min(tx + 3, MaxPx.x);
                 int2 H0 = clamp(int2(tx, ty) >> 1, int2(0, 0), HiZBounds);
-                int2 H1 = clamp(int2(SubMaxX, SubMaxY) >> 1, int2(0, 0), HiZBounds);
+                int2 H1 = clamp(int2(tx + 3, ty + 3) >> 1, int2(0, 0), HiZBounds);
                 float D00 = EarlyHiZ.Load(int3(H0.x, H0.y, 0)).r;
                 float D10 = EarlyHiZ.Load(int3(H1.x, H0.y, 0)).r;
                 float D01 = EarlyHiZ.Load(int3(H0.x, H1.y, 0)).r;
@@ -219,20 +224,20 @@ void MainCS(uint3 GTid : SV_GroupThreadID, uint3 Gid : SV_GroupID)
                 float HiZ4x4 = min(min(D00, D10), min(D01, D11));
                 if (MaxTriZ < HiZ4x4)
                 {
-                    continue; // Skip entire 4x4 sub-tile (saves up to 16 x 64-bit global atomics!)
+                    continue; // Skip entire aligned 4x4 sub-tile safely
                 }
 
-                int64_t OffX = int64_t(tx - MinPx.x);
-                int64_t OffY = int64_t(ty - MinPx.y);
+                int64_t OffX = int64_t(SubMinX - MinPx.x);
+                int64_t OffY = int64_t(SubMinY - MinPx.y);
                 int64_t SubRowE0 = RowE0 + OffY * StepY0 + OffX * StepX0;
                 int64_t SubRowE1 = RowE1 + OffY * StepY1 + OffX * StepX1;
                 int64_t SubRowE2 = RowE2 + OffY * StepY2 + OffX * StepX2;
-                for (int py = ty; py <= SubMaxY; ++py)
+                for (int py = SubMinY; py <= SubMaxY; ++py)
                 {
                     int64_t E0 = SubRowE0;
                     int64_t E1 = SubRowE1;
                     int64_t E2 = SubRowE2;
-                    for (int px = tx; px <= SubMaxX; ++px)
+                    for (int px = SubMinX; px <= SubMaxX; ++px)
                     {
                         if (((E0 + Bias0) | (E1 + Bias1) | (E2 + Bias2)) >= 0)
                         {

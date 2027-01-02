@@ -42,18 +42,37 @@ float3 TSR_YCoCgToRGB(float3 Y)
     return max(float3(Y.x + Y.y - Y.z, Y.x + Y.z, Y.x - Y.y - Y.z), float3(0.0, 0.0, 0.0));
 }
 
+float3 TSR_SanitizeHDR(float3 C)
+{
+    return all(isfinite(C)) ? max(C, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
+}
+
+// UE 5.9 TSRColorSpace.ush Guide Color Space (GCS)
+float3 TSR_LinearToGCS(float3 LinearColor)
+{
+    float3 C = max(LinearColor, float3(0.0, 0.0, 0.0));
+    return C / (C + 0.17);
+}
+
+float3 TSR_GCSToLinear(float3 GColor)
+{
+    float3 G = clamp(GColor, float3(0.0, 0.0, 0.0), float3(0.9999, 0.9999, 0.9999));
+    return (G * 0.17) / max(1.0 - G, float3(1e-4, 1e-4, 1e-4));
+}
+
+float3 TSR_ClipAABB(float3 BoxMin, float3 BoxMax, float3 History)
+{
+    float3 Center = 0.5 * (BoxMax + BoxMin);
+    float3 Extents = 0.5 * (BoxMax - BoxMin) + 1e-5;
+    float3 Offset = History - Center;
+    float3 Unit = abs(Offset / Extents);
+    float MaxUnit = max(Unit.x, max(Unit.y, Unit.z));
+    return (MaxUnit > 1.0) ? (Center + Offset / MaxUnit) : History;
+}
+
 float TSR_ToneWeight(float3 RGB)
 {
     return 1.0 / (1.0 + dot(RGB, float3(0.2126, 0.7152, 0.0722)));
-}
-
-float Lanczos2Weight(float X)
-{
-    float AX = abs(X);
-    if (AX < 1e-4) return 1.0;
-    if (AX >= 2.0) return 0.0;
-    float PiX = PI * AX;
-    return (sin(PiX) / PiX) * (sin(PiX * 0.5) / (PiX * 0.5));
 }
 
 [numthreads(8, 8, 1)]
@@ -91,7 +110,31 @@ void TSRDilateAndAlphaGuideCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    float2 DilatedMV = MVTex.Load(int3(BestCoord, 0)).xy;
+    float2 DilatedMV = float2(0.0, 0.0);
+    float bValidMV = 1.0;
+    if (BestDepth > 1e-6)
+    {
+        DilatedMV = MVTex.Load(int3(BestCoord, 0)).xy;
+    }
+    else
+    {
+        float2 UV = (float2(DTid.xy) + 0.5) / float2(float(U.InputWidth), float(U.InputHeight));
+        float4x4 InvVP  = UnpackMat4(U.InvViewProj);
+        float4x4 PrevVP = UnpackMat4(U.PrevViewProj);
+        float3 RayNear  = ReconstructWorldPos(UV, 1.0, InvVP);
+        float3 RayMid   = ReconstructWorldPos(UV, 0.5, InvVP);
+        float3 RayDir   = normalize(RayMid - RayNear);
+        float4 PrevClip = mul(PrevVP, float4(RayDir, 0.0));
+        if (PrevClip.w > 1e-4)
+        {
+            float2 PrevUVSky = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+            DilatedMV = UV - PrevUVSky;
+        }
+        else
+        {
+            bValidMV = 0.0;
+        }
+    }
     float Reactive = 0.0;
     if (PC.ReactiveMaskTexIdx != 0xFFFFFFFFu)
     {
@@ -99,7 +142,7 @@ void TSRDilateAndAlphaGuideCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     float CompactLinearAlpha = saturate((PrefilteredAlphaSum / 9.0) * (1.0 - Reactive));
-    BindlessStorageImages[NonUniformResourceIndex(PC.DilatedVelUavIdx)][DTid.xy] = float4(DilatedMV, BestDepth, 0.0);
+    BindlessStorageImages[NonUniformResourceIndex(PC.DilatedVelUavIdx)][DTid.xy] = float4(DilatedMV, BestDepth, bValidMV);
     BindlessStorageImages[NonUniformResourceIndex(PC.LinearAlphaGuideTexIdx)][DTid.xy] = float4(CompactLinearAlpha, 0.0, 0.0, 1.0);
 }
 
@@ -123,7 +166,7 @@ void TSRHistoryUpdateUpscaleCS(uint3 DTid : SV_DispatchThreadID)
 
     float3 MeanYCC  = float3(0.0, 0.0, 0.0);
     float3 M2YCC    = float3(0.0, 0.0, 0.0);
-    float3 UpsampledInputRGB = float3(0.0, 0.0, 0.0);
+    float3 UpsampledGCS = float3(0.0, 0.0, 0.0);
     float  KernelSum = 0.0;
 
     [unroll]
@@ -133,33 +176,41 @@ void TSRHistoryUpdateUpscaleCS(uint3 DTid : SV_DispatchThreadID)
         for (int dx = -1; dx <= 1; ++dx)
         {
             int2 P = clamp(BaseInPx + int2(dx, dy), int2(0, 0), int2(int(U.InputWidth) - 1, int(U.InputHeight) - 1));
-            float3 C = max(HDRTex.Load(int3(P, 0)).rgb, float3(0.0, 0.0, 0.0));
-            float3 YCC = TSR_RGBToYCoCg(C);
+            float3 C = TSR_SanitizeHDR(HDRTex.Load(int3(P, 0)).rgb);
+            float3 GCS = TSR_LinearToGCS(C);
+            float3 YCC = TSR_RGBToYCoCg(GCS);
             MeanYCC += YCC;
             M2YCC   += YCC * YCC;
 
             float2 SubDelta = (float2(P) + U.JitterOffsetPixels) - InSpacePos;
-            float W = max(0.0, Lanczos2Weight(SubDelta.x) * Lanczos2Weight(SubDelta.y)) * TSR_ToneWeight(C);
-            UpsampledInputRGB += C * W;
+            float W = exp(-2.29 * dot(SubDelta, SubDelta)) * TSR_ToneWeight(C);
+            UpsampledGCS += GCS * W;
             KernelSum += W;
         }
     }
 
     MeanYCC /= 9.0;
     float3 StdDevYCC = sqrt(max(M2YCC / 9.0 - MeanYCC * MeanYCC, float3(0.0, 0.0, 0.0)));
-    UpsampledInputRGB = (KernelSum > 1e-5) ? (UpsampledInputRGB / KernelSum) : max(HDRTex.Load(int3(BaseInPx, 0)).rgb, float3(0.0, 0.0, 0.0));
+    UpsampledGCS = (KernelSum > 1e-5)
+        ? (UpsampledGCS / KernelSum)
+        : TSR_LinearToGCS(TSR_SanitizeHDR(HDRTex.Load(int3(BaseInPx, 0)).rgb));
+    float3 UpsampledInputRGB = TSR_GCSToLinear(UpsampledGCS);
 
     float CurrLinearAlpha = AlphaTex.Load(int3(BaseInPx, 0)).r;
 
     RWTexture2D<float4> OutColor = BindlessStorageImages[NonUniformResourceIndex(PC.CurrColorHistUavIdx)];
     RWTexture2D<float4> OutAlpha = BindlessStorageImages[NonUniformResourceIndex(PC.CurrAlphaHistUavIdx)];
 
-    float2 MV = VelTex.Load(int3(BaseInPx, 0)).xy;
+    float4 VelSample = VelTex.Load(int3(BaseInPx, 0));
+    float2 MV = VelSample.xy;
+    float  CurrDepth = VelSample.z;
+    bool   bValidMV = (VelSample.w > 0.5);
+    float  CurrLogZ = (CurrDepth > 1e-6) ? log2(max(CurrDepth, 1e-7)) : -24.0;
     float2 PrevUV = OutUV - MV;
-    if (U.bHasHistory == 0u || PC.PrevColorHistTexIdx == 0xFFFFFFFFu ||
+    if (U.bHasHistory == 0u || !bValidMV || PC.PrevColorHistTexIdx == 0xFFFFFFFFu ||
         PrevUV.x < 0.0 || PrevUV.x > 1.0 || PrevUV.y < 0.0 || PrevUV.y > 1.0)
     {
-        OutColor[DTid.xy] = float4(UpsampledInputRGB, 1.0);
+        OutColor[DTid.xy] = float4(UpsampledInputRGB, CurrLogZ);
         OutAlpha[DTid.xy] = float4(CurrLinearAlpha, 0.0, 0.0, 1.0);
         return;
     }
@@ -193,22 +244,37 @@ void TSRHistoryUpdateUpscaleCS(uint3 DTid : SV_DispatchThreadID)
         PrevHist.SampleLevel(LinSamp, float2(Tc3.x,  Tc12.y), 0).rgb * (W3.x  * W12.y) +
         PrevHist.SampleLevel(LinSamp, float2(Tc12.x, Tc3.y),  0).rgb * (W12.x * W3.y);
     float HistW = (W12.x * W0.y) + (W0.x * W12.y) + (W12.x * W12.y) + (W3.x * W12.y) + (W12.x * W3.y);
-    HistRGB = max(HistRGB / max(HistW, 1e-5), float3(0.0, 0.0, 0.0));
+    float3 HistGCS = TSR_LinearToGCS(TSR_SanitizeHDR(HistRGB / max(HistW, 1e-5)));
+
+    // Clamp bicubic fetch to 2x2 bilinear neighborhood in GCS space to eliminate ringing
+    int2 MaxOutPx = int2(int(U.OutputWidth) - 1, int(U.OutputHeight) - 1);
+    int2 BaseOutP = int2(floor(SamplePos - 0.5));
+    float3 H00 = TSR_LinearToGCS(TSR_SanitizeHDR(PrevHist.Load(int3(clamp(BaseOutP + int2(0, 0), int2(0, 0), MaxOutPx), 0)).rgb));
+    float3 H10 = TSR_LinearToGCS(TSR_SanitizeHDR(PrevHist.Load(int3(clamp(BaseOutP + int2(1, 0), int2(0, 0), MaxOutPx), 0)).rgb));
+    float3 H01 = TSR_LinearToGCS(TSR_SanitizeHDR(PrevHist.Load(int3(clamp(BaseOutP + int2(0, 1), int2(0, 0), MaxOutPx), 0)).rgb));
+    float3 H11 = TSR_LinearToGCS(TSR_SanitizeHDR(PrevHist.Load(int3(clamp(BaseOutP + int2(1, 1), int2(0, 0), MaxOutPx), 0)).rgb));
+    HistGCS = clamp(HistGCS, min(min(H00, H10), min(H01, H11)), max(max(H00, H10), max(H01, H11)));
+
+    float PrevLogZ = PrevHist.SampleLevel(LinSamp, PrevUV, 0).a;
+    bool bCurrSky = (CurrDepth <= 1e-6);
+    bool bPrevSky = (PrevLogZ < -23.5);
+    float DepthDisocc = (bCurrSky != bPrevSky) ? 1.0 : (bCurrSky ? 0.0 : smoothstep(0.12, 0.35, abs(CurrLogZ - PrevLogZ)));
 
     float PrevLinearAlpha = PrevAlphaT.SampleLevel(LinSamp, PrevUV, 0).r;
     float AlphaDisocclusion = saturate(abs(CurrLinearAlpha - PrevLinearAlpha) * 2.5);
+    float MotionPx = length(MV * float2(float(U.InputWidth), float(U.InputHeight)));
+    float Disocc = max(max(AlphaDisocclusion, DepthDisocc), saturate(MotionPx * 0.03));
 
-    float BoxGamma = lerp(1.25, 0.65, AlphaDisocclusion);
-    float3 ClampedHist = TSR_YCoCgToRGB(clamp(TSR_RGBToYCoCg(HistRGB), MeanYCC - BoxGamma * StdDevYCC, MeanYCC + BoxGamma * StdDevYCC));
+    float BoxGamma = lerp(1.25, 0.65, Disocc);
+    float3 ClampedHistGCS = clamp(TSR_YCoCgToRGB(TSR_ClipAABB(MeanYCC - BoxGamma * StdDevYCC, MeanYCC + BoxGamma * StdDevYCC, TSR_RGBToYCoCg(HistGCS))), float3(0.0, 0.0, 0.0), float3(0.9999, 0.9999, 0.9999));
 
     float UpscaleRatio = float(U.OutputWidth) / float(max(U.InputWidth, 1u));
     float BaseBlend = clamp(0.09 / max(UpscaleRatio * UpscaleRatio, 1.0), 0.03, 0.14);
-    float BlendAlpha = lerp(BaseBlend, 0.65, max(AlphaDisocclusion, 1.0 - CurrLinearAlpha));
+    float BlendAlpha = lerp(BaseBlend, 0.85, max(Disocc, 1.0 - CurrLinearAlpha));
 
-    float WPrev = TSR_ToneWeight(ClampedHist) * (1.0 - BlendAlpha);
-    float WCurr = TSR_ToneWeight(UpsampledInputRGB) * BlendAlpha;
-    float3 Resolved = (ClampedHist * WPrev + UpsampledInputRGB * WCurr) / max(WPrev + WCurr, 1e-6);
+    float3 ResolvedGCS = lerp(ClampedHistGCS, UpsampledGCS, BlendAlpha);
+    float3 Resolved = TSR_GCSToLinear(ResolvedGCS);
 
-    OutColor[DTid.xy] = float4(Resolved, 1.0);
+    OutColor[DTid.xy] = float4(Resolved, CurrLogZ);
     OutAlpha[DTid.xy] = float4(lerp(PrevLinearAlpha, CurrLinearAlpha, 0.25), 0.0, 0.0, 1.0);
 }

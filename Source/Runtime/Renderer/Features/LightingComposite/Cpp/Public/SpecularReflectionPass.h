@@ -74,7 +74,10 @@ private:
     bool bBRDFLUTInitialized = false;
     bool bSkyIBLInitialized = false;
     FVector CachedSunDir{ 0.0f, 0.0f, 0.0f };
+    FVector CachedSunCol{ 0.0f, 0.0f, 0.0f };
     float CachedSunIntensity = -1.0f;
+    FVector CachedPrevCameraPos{ 0.0f, 0.0f, 0.0f };
+    bool bHasCachedPrevCamera = false;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
     uint64 FrameCounter = 0;
 };

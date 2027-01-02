@@ -47,8 +47,10 @@ private:
     FRHIComputePipelineStateRef DenoiseResolvePSO;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
     FRHIBufferRef LocalLightBuffers[GMaxFramesInFlight];
-    FRHIBufferRef ReservoirBuffer;
+    FRHIBufferRef ReservoirBuffers[2];
     FRHITextureRef DirectHistory[2];
+    FRHITextureRef PrevDepthNormal[2];
+    FRHISamplerRef NearestClampSampler;
     FRHISamplerRef LinearClampSampler;
     FRHISamplerRef LinearRepeatSampler;
     FIntPoint CachedSize{ 0, 0 };

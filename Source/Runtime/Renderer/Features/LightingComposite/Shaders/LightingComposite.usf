@@ -173,18 +173,31 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float4 GBB = GBBTex.Load(int3(DTid.xy, 0));
     float4 GBC = BindlessTextures[NonUniformResourceIndex(PC.GBufferCIdx)].Load(int3(DTid.xy, 0));
 
+    uint ShadingModelID = 0u;
+    float ClearCoat = 0.0;
+    float ClearCoatRoughness = 0.08;
+    UnpackGBufferShadingModelAndCoat(GBB.a, ShadingModelID, ClearCoat, ClearCoatRoughness);
+    if (ShadingModelID == SUBSTRATE_SLAB_UNLIT)
+    {
+        OutHDR[DTid.xy] = DirectHDR;
+        return;
+    }
+
     float3 BaseColor = GBA.rgb;
     float Metallic   = GBA.a;
     float3 N         = DecodeOctNormal(GBB.xy);
-    float Roughness  = clamp(GBB.z, 0.05, 1.0);
+    float Roughness  = clamp(GBB.z, 0.045, 1.0);
     float AO         = GBC.a;
 
     // Load view uniform & reconstruct world position / view vector once for both diffuse Fresnel and specular reflection
     float3 SpecBRDF = float3(0.0, 0.0, 0.0);
-    float3 FresnelWeight = float3(1.0, 1.0, 1.0);
+    float FresnelWeight = 1.0;
     float3 V = float3(0.0, 0.0, 1.0);
     float NdotV = 0.0;
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
+    FBxDFEnergyTerms BaseEnergy;
+    BaseEnergy.W = float3(1.0, 1.0, 1.0);
+    BaseEnergy.E = F0;
     bool bHasViewUniform = (PC.UniformBufIdx != 0xFFFFFFFFu);
     if (bHasViewUniform)
     {
@@ -193,9 +206,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float4x4 InvVP = UnpackMat4(U.InvViewProj);
         float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVP);
         V = normalize(U.CameraPos - WorldPos);
+        if (dot(N, V) < 0.0)
+        {
+            N = -N;
+        }
         NdotV = max(dot(N, V), 1e-4);
-        SpecBRDF = EnvBRDFApprox(F0, Roughness, NdotV);
-        FresnelWeight = saturate(1.0 - SpecBRDF);
+        BaseEnergy = ComputeGGXSpecEnergyTerms(Roughness, NdotV, F0);
+        SpecBRDF = BaseEnergy.E;
+        FresnelWeight = ComputeEnergyPreservation(BaseEnergy);
     }
     float3 KD        = (1.0 - Metallic) * FresnelWeight * BaseColor * AO;
 
@@ -206,7 +224,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     {
         Texture2D SSGITex = BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)];
         float4 SSGI = SampleHalfResBilateral(SSGITex, DepthTex, GBBTex, NearSamp, LinSamp, DTid.xy, UV, Depth, N, PC.ViewportWidth, PC.ViewportHeight);
-        IndirectIrr = lerp(SkyFallback, SSGI.rgb, saturate(SSGI.a * 0.85));
+        // SSGI.rgb is already weighted by hit fraction (AccumRadiance / NumRays); avoid double-attenuation!
+        IndirectIrr = SSGI.rgb + SkyFallback * saturate(1.0 - SSGI.a);
     }
     else if (PC.BlendMode == 2u && PC.bHasDDGI != 0u) // DDGI-Only
     {
@@ -221,7 +240,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float4 SSGI = (PC.bHasSSGI != 0u)
             ? SampleHalfResBilateral(BindlessTextures[NonUniformResourceIndex(PC.SSGIIIdx)], DepthTex, GBBTex, NearSamp, LinSamp, DTid.xy, UV, Depth, N, PC.ViewportWidth, PC.ViewportHeight)
             : float4(0.0, 0.0, 0.0, 0.0);
-        IndirectIrr = lerp(BaseDDGI, SSGI.rgb, saturate(SSGI.a * 0.85));
+        IndirectIrr = SSGI.rgb + BaseDDGI * saturate(1.0 - SSGI.a);
     }
     else if (PC.BlendMode == 4u && PC.bHasSSGI != 0u) // Screen-Space / Hardware ReSTIR GI (no blue sky leak)
     {
@@ -230,13 +249,26 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
 
     // M39-2 (PBR-03): True glossy specular reflection along R = reflect(-V, N) with Split-Sum BRDF LUT
-    // (removes broken diffuse IndirectIrr impersonating metallic specular highlights)
+    // + UE 5.9 ComputeGGXSpecEnergyTerms multi-scattering & ClearCoat vertical layering
     float3 SpecIndirect = float3(0.0, 0.0, 0.0);
+    float3 CoatIndirect = float3(0.0, 0.0, 0.0);
+    float BaseCoatAtten = 1.0;
+    float CoatFactor = 0.0;
+    if (ShadingModelID == SUBSTRATE_SLAB_CLEARCOAT || (ShadingModelID == SUBSTRATE_SLAB_STANDARD && ClearCoat > 0.001))
+    {
+        CoatFactor = (ShadingModelID == SUBSTRATE_SLAB_CLEARCOAT && ClearCoat <= 0.001) ? 1.0 : saturate(ClearCoat);
+        if (bHasViewUniform)
+        {
+            FBxDFEnergyTerms CoatEnergy = ComputeGGXSpecEnergyTerms(clamp(ClearCoatRoughness, 0.045, 1.0), NdotV, float3(0.04, 0.04, 0.04));
+            BaseCoatAtten = saturate(1.0 - CoatFactor * CoatEnergy.E.x);
+        }
+    }
     if (PC.bHasSpecRefl != 0u && bHasViewUniform)
     {
         float2 EnvBRDF = BindlessTextures[NonUniformResourceIndex(PC.BRDFLUTIdx)].SampleLevel(LinSamp, float2(saturate(NdotV), Roughness), 0).rg;
         Texture2D SpecReflTex = BindlessTextures[NonUniformResourceIndex(PC.SpecReflIdx)];
         float3 SpecReflRadiance = SpecReflTex.Load(int3(DTid.xy, 0)).rgb;
+        float3 RawSpecRefl = SpecReflRadiance;
         if (Roughness >= 0.10 && Roughness < 0.65)
         {
             static const float2 SpecDisk8[8] = {
@@ -261,14 +293,18 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float TapD = DepthTex.Load(int3(P, 0)).r;
                 if (TapD <= 1e-6) continue;
                 float4 TapGBB = GBBTex.Load(int3(P, 0));
-                if (clamp(TapGBB.z, 0.05, 1.0) >= 0.65) continue;
+                float TapRough = clamp(TapGBB.z, 0.045, 1.0);
+                // Reject mirror taps (< 0.08) and matte taps (>= 0.65)
+                if (TapRough < 0.08 || TapRough >= 0.65) continue;
                 float3 TapN = DecodeOctNormal(TapGBB.xy);
                 float TapInvZ = 1.0 / max(TapD, 1e-6);
                 float RelD = abs(TapInvZ - FullInvZ) / max(FullInvZ, 1e-4);
                 float NDot = dot(TapN, N);
-                if (RelD < 0.035 && NDot > 0.86)
+                float RoughDiff = abs(TapRough - Roughness);
+                if (RelD < 0.035 && NDot > 0.86 && RoughDiff < 0.25)
                 {
-                    float W = exp(-dot(Dk, Dk) * 0.65) * exp(-RelD * 28.0) * pow(NDot, 16.0);
+                    float WRough = exp(-RoughDiff * 10.0);
+                    float W = exp(-dot(Dk, Dk) * 0.65) * exp(-RelD * 28.0) * pow(NDot, 16.0) * WRough;
                     SumR += SpecReflTex.Load(int3(P, 0)).rgb * W;
                     WSumR += W;
                 }
@@ -279,8 +315,19 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float MatteBlend = smoothstep(0.50, 0.65, Roughness);
         float3 MatteSpecEnv = IndirectIrr * PC.GIIntensity;
         SpecReflRadiance = lerp(SpecReflRadiance, MatteSpecEnv, MatteBlend);
-        SpecIndirect = SpecReflRadiance * (F0 * EnvBRDF.x + EnvBRDF.y) * AO;
+        float F90 = saturate(50.0 * F0.g);
+        SpecIndirect = SpecReflRadiance * (F0 * EnvBRDF.x + F90 * EnvBRDF.y) * BaseEnergy.W * AO;
+        if (CoatFactor > 0.001)
+        {
+            float CoatR = clamp(ClearCoatRoughness, 0.045, 1.0);
+            float2 CoatBRDF = BindlessTextures[NonUniformResourceIndex(PC.BRDFLUTIdx)].SampleLevel(LinSamp, float2(saturate(NdotV), CoatR), 0).rg;
+            FBxDFEnergyTerms CoatEnergy = ComputeGGXSpecEnergyTerms(CoatR, NdotV, float3(0.04, 0.04, 0.04));
+            float3 CoatBaseEnv = (Roughness >= 0.65) ? MatteSpecEnv : RawSpecRefl;
+            float3 CoatEnv = lerp(CoatBaseEnv, MatteSpecEnv, smoothstep(0.50, 0.65, CoatR));
+            CoatIndirect = CoatEnv * (0.04 * CoatBRDF.x + CoatBRDF.y) * CoatEnergy.W.x * CoatFactor * AO;
+        }
     }
-    float3 FinalColor = DirectHDR.rgb + KD * IndirectIrr * PC.GIIntensity + SpecIndirect;
+    float3 BaseIndirect = (KD * IndirectIrr * PC.GIIntensity + SpecIndirect) * BaseCoatAtten;
+    float3 FinalColor = DirectHDR.rgb + BaseIndirect + CoatIndirect;
     OutHDR[DTid.xy] = float4(FinalColor, 1.0);
 }

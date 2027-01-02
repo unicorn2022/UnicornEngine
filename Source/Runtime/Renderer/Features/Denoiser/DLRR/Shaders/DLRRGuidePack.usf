@@ -75,13 +75,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float2 RTUV = (float2(DTid.xy) + 0.5) / float2(Width, Height);
         float3 RTViewDir = normalize(PC.CameraPos - ReconstructWorldPos(RTUV, clamp(PC.NearZ / max(LinZ, 1.0), 1e-5, 1.0), PC.InvViewProj));
         float3 SpecAlbedo = EnvBRDFApprox(lerp(float3(0.04, 0.04, 0.04), DiffAlbedo, 0.25), Roughness, max(saturate(dot(N, RTViewDir)), 1e-3));
-        float HitDist = (isfinite(EmHit.a) && EmHit.a > 0.0) ? EmHit.a : max(LinZ * 0.5, 1.0);
+        float HitDistM = (isfinite(EmHit.a) && EmHit.a > 0.0)
+            ? clamp(EmHit.a * 0.01, 0.05, 250.0)
+            : clamp(LinZ * 0.01 * 0.5, 0.05, 250.0);
 
         OutDiff[DTid.xy] = float4(DiffAlbedo, 1.0);
         OutSpec[DTid.xy] = float4(SpecAlbedo, 1.0);
         OutNR[DTid.xy]   = float4(N, Roughness);
         OutLinZ[DTid.xy] = float4(LinZ, 0.0, 0.0, 0.0);
-        OutHitD[DTid.xy] = float4(HitDist, 0.0, 0.0, 0.0);
+        OutHitD[DTid.xy] = float4(HitDistM, 0.0, 0.0, 0.0);
         return;
     }
 

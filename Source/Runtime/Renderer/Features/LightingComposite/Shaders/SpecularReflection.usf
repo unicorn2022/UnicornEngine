@@ -116,27 +116,47 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
     float3 MirrorR = reflect(-V, N);
     float3 R = MirrorR;
+    bool bValidVNDF = true;
     if (Roughness >= 0.06)
     {
-        // UE 5.9 Exact Unbiased Heitz 2018 Full-Tail GGX VNDF Sampling (no 0.75 lobe truncation!)
-        float2 Xi = ReflSampleR2Jitter(DTid.xy, U.FrameIndex);
+        // UE 5.9 Exact Unbiased Heitz 2018 Full-Tail GGX VNDF Sampling (resample/reject below-horizon instead of MirrorR substitution!)
         float Alpha = Roughness * Roughness;
-        float3 H = ReflSampleGGXVNDF(Xi, N, V, Alpha);
-        float3 CandR = reflect(-V, H);
-        if (dot(N, CandR) > 1e-3)
+        bValidVNDF = false;
+        [unroll]
+        for (uint attempt = 0u; attempt < 4u; ++attempt)
         {
-            R = CandR;
+            float2 Xi = ReflSampleR2Jitter(DTid.xy, U.FrameIndex + attempt * 17u);
+            float3 H = ReflSampleGGXVNDF(Xi, N, V, Alpha);
+            float3 CandR = reflect(-V, H);
+            if (dot(N, CandR) > 1e-3)
+            {
+                R = CandR;
+                bValidVNDF = true;
+                break;
+            }
         }
     }
 
     SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
 
-    // Far-field prefiltered octahedral sky IBL along reflection vector R
+    if (!bValidVNDF)
+    {
+        if (PC.OutSpecReservoirBufIdx != 0xFFFFFFFFu)
+        {
+            StoreSpecReservoir32B(BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirBufIdx)], FlatPixelIdx,
+                float3(0.0, 0.0, 0.0), N, float3(0.0, 0.0, 0.0), 0.0, 0.0, 0u, 0u, Roughness);
+        }
+        OutRefl[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    // Far-field prefiltered octahedral sky IBL along reflection vector R (UE 5.9 ComputeReflectionCaptureMipFromRoughness)
     float3 SkyRefl = float3(0.0, 0.0, 0.0);
     if (PC.bHasSkyIBL != 0u)
     {
-        float SkyMip = Roughness * float(max(PC.SkyMipCount, 1u) - 1u);
+        float MaxMip = float(max(PC.SkyMipCount, 1u) - 1u);
+        float SkyMip = clamp(MaxMip + 1.2 * log2(max(Roughness, 1e-4)), 0.0, MaxMip);
         float2 OctUV = EncodeOctNormal(R);
         SkyRefl = BindlessTextures[NonUniformResourceIndex(PC.PrefilteredSkyIdx)].SampleLevel(LinSamp, OctUV, SkyMip).rgb * PC.SkyIBLScale;
     }
@@ -231,11 +251,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
             float3 HitNorm     = -R;
             float3 HitAlbedo   = float3(0.75, 0.75, 0.75);
+            float  HitMetallic = 0.0;
+            float  HitRough    = 0.5;
             float3 HitEmissive = float3(0.0, 0.0, 0.0);
 
             if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
             {
-                LoadSkinnedRTHit(InstIdx, PrimIdx, Bary, R, U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp, HitNorm, HitAlbedo);
+                LoadSkinnedRTHitMaterial(InstIdx, PrimIdx, Bary, R, U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount, RepSamp,
+                    HitNorm, HitAlbedo, HitMetallic, HitRough, HitEmissive);
             }
             else
             {
@@ -263,10 +286,19 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
 
                 HitAlbedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
+                HitMetallic = saturate(Mat.Metallic);
+                HitRough = clamp(Mat.Roughness, 0.045, 1.0);
                 uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+                uint MRIdx = Mat.PackTexIndices >> 16u;
                 if (AlbedoIdx != 0xFFFFu)
                 {
                     HitAlbedo *= BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, HitUV, 1.0).rgb;
+                }
+                if (MRIdx != 0xFFFFu)
+                {
+                    float4 MR = BindlessTextures[NonUniformResourceIndex(MRIdx)].SampleLevel(RepSamp, HitUV, 1.0);
+                    HitMetallic = saturate(HitMetallic * MR.b);
+                    HitRough = clamp(HitRough * MR.g, 0.045, 1.0);
                 }
                 HitEmissive = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
                 uint EmIdx = Mat.EmissiveTexIdx & 0xFFFFu;
@@ -355,7 +387,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                             }
                         }
                         float SunVis = (SQ.CommittedStatus() == COMMITTED_NOTHING) ? 1.0 : 0.0;
-                        HitColor += (HitAlbedo / PI) * U.DirLightColor * U.DirLightIntensity * NdotL * SunVis;
+                        HitColor += ((HitAlbedo * (1.0 - HitMetallic)) / PI) * U.DirLightColor * U.DirLightIntensity * NdotL * SunVis;
                     }
                 }
             }

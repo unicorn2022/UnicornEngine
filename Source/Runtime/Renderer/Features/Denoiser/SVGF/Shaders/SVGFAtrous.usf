@@ -1,19 +1,22 @@
 // ============================================================================
-// Standalone SVGF A-Trous Variance-Guided Wavelet Spatial Filter (3 passes)
+// Standalone SVGF A-Trous Variance-Guided Wavelet Spatial Filter (5x5 B3-spline)
 // ============================================================================
+#define UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
+[[vk::binding(2, 0)]] RWTexture2D<float4> BindlessStorageImages[];
+[[vk::binding(2, 0)]] RWTexture2D<float>  BindlessStorageImagesF1[];
 
 struct FSVGFAtrousPC
 {
     uint ViewBufIdx;
     uint SrcRadIdx;
-    uint MomentsIdx;
+    uint SrcVarIdx;
     uint DepthNormIdx;
     uint OutRadUavIdx;
+    uint OutVarUavIdx;
     uint StepSize;
-    uint Pad0;
-    uint Pad1;
+    uint bPrefilterFromMoments;
 };
 
 [[vk::push_constant]]
@@ -22,6 +25,16 @@ ConstantBuffer<FSVGFAtrousPC> PC;
 float Luminance(float3 C)
 {
     return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
+
+float LoadVariance(Texture2D VarTex, int2 Coord)
+{
+    if (PC.bPrefilterFromMoments != 0u)
+    {
+        float4 M = VarTex.Load(int3(Coord, 0));
+        return max(M.y - M.x * M.x, 0.0);
+    }
+    return max(VarTex.Load(int3(Coord, 0)).r, 0.0);
 }
 
 [numthreads(8, 8, 1)]
@@ -34,43 +47,74 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (DTid.x >= HalfW || DTid.y >= HalfH) return;
 
     Texture2D SrcTex = BindlessTextures[NonUniformResourceIndex(PC.SrcRadIdx)];
-    Texture2D MomTex = BindlessTextures[NonUniformResourceIndex(PC.MomentsIdx)];
+    Texture2D VarTex = BindlessTextures[NonUniformResourceIndex(PC.SrcVarIdx)];
     Texture2D DNTex  = BindlessTextures[NonUniformResourceIndex(PC.DepthNormIdx)];
     RWTexture2D<float4> OutTex = BindlessStorageImages[NonUniformResourceIndex(PC.OutRadUavIdx)];
+    RWTexture2D<float>  OutVar = BindlessStorageImagesF1[NonUniformResourceIndex(PC.OutVarUavIdx)];
 
     int2 Center = int2(DTid.xy);
+    int2 MaxPx = int2(int(HalfW) - 1, int(HalfH) - 1);
     float4 CenterRad = SrcTex.Load(int3(Center, 0));
     float4 CenterDN  = DNTex.Load(int3(Center, 0));
     if (CenterDN.x <= 1e-4)
     {
         OutTex[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        OutVar[DTid.xy] = 0.0;
         return;
     }
 
-    float4 CenterMom = MomTex.Load(int3(Center, 0));
-    float Var = max(CenterMom.y - CenterMom.x * CenterMom.x, 0.0);
-    float PhiLum = max(sqrt(Var) * 2.5, 0.08);
+    // 3x3 Gaussian variance pre-filter on pass 0 (or direct read on subsequent passes)
+    float FilteredVar = 0.0;
+    if (PC.bPrefilterFromMoments != 0u)
+    {
+        static const float Gauss[3] = { 0.5, 0.25, 0.0 };
+        float VSum = 0.0;
+        float GSum = 0.0;
+        [unroll]
+        for (int vy = -1; vy <= 1; ++vy)
+        {
+            [unroll]
+            for (int vx = -1; vx <= 1; ++vx)
+            {
+                int2 VC = clamp(Center + int2(vx, vy), int2(0, 0), MaxPx);
+                float GW = Gauss[abs(vx)] * Gauss[abs(vy)];
+                VSum += LoadVariance(VarTex, VC) * GW;
+                GSum += GW;
+            }
+        }
+        FilteredVar = VSum / max(GSum, 1e-5);
+    }
+    else
+    {
+        FilteredVar = LoadVariance(VarTex, Center);
+    }
+
+    float PhiLum = max(sqrt(max(FilteredVar, 0.0)) * 4.0, 0.08);
     float CenterLum = Luminance(CenterRad.rgb);
 
     // Edge-safe local depth gradient (minimum of left/right and up/down finite differences)
     float Zl = DNTex.Load(int3(max(Center.x - 1, 0), Center.y, 0)).x;
-    float Zr = DNTex.Load(int3(min(Center.x + 1, int(HalfW) - 1), Center.y, 0)).x;
+    float Zr = DNTex.Load(int3(min(Center.x + 1, MaxPx.x), Center.y, 0)).x;
     float Zu = DNTex.Load(int3(Center.x, max(Center.y - 1, 0), 0)).x;
-    float Zd = DNTex.Load(int3(Center.x, min(Center.y + 1, int(HalfH) - 1), 0)).x;
+    float Zd = DNTex.Load(int3(Center.x, min(Center.y + 1, MaxPx.y), 0)).x;
     float DzX = min(abs(Zr - CenterDN.x), abs(CenterDN.x - Zl));
     float DzY = min(abs(Zd - CenterDN.x), abs(CenterDN.x - Zu));
 
-    static const float Kernel[3] = { 1.0, 0.6667, 0.25 };
+    // Exact 5x5 B3-spline A-Trous weights {1, 2/3, 1/6}
+    static const float Kernel[3] = { 1.0, 0.6666667, 0.1666667 };
     int Step = int(PC.StepSize);
 
     float4 Sum = float4(0.0, 0.0, 0.0, 0.0);
+    float VarSum = 0.0;
     float WeightSum = 0.0;
 
-    for (int dy = -1; dy <= 1; ++dy)
+    [unroll]
+    for (int dy = -2; dy <= 2; ++dy)
     {
-        for (int dx = -1; dx <= 1; ++dx)
+        [unroll]
+        for (int dx = -2; dx <= 2; ++dx)
         {
-            int2 Coord = clamp(Center + int2(dx, dy) * Step, int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
+            int2 Coord = clamp(Center + int2(dx, dy) * Step, int2(0, 0), MaxPx);
             float4 SRad = SrcTex.Load(int3(Coord, 0));
             float4 SDN  = DNTex.Load(int3(Coord, 0));
             if (SDN.x <= 1e-4) continue;
@@ -84,10 +128,21 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float WKern  = Kernel[abs(dx)] * Kernel[abs(dy)];
             float W = WKern * WDepth * WNorm * WLum;
 
+            float SV = (dx == 0 && dy == 0) ? FilteredVar : LoadVariance(VarTex, Coord);
             Sum += SRad * W;
+            VarSum += (W * W) * SV;
             WeightSum += W;
         }
     }
 
-    OutTex[DTid.xy] = (WeightSum > 1e-5) ? (Sum / WeightSum) : CenterRad;
+    if (WeightSum > 1e-5)
+    {
+        OutTex[DTid.xy] = Sum / WeightSum;
+        OutVar[DTid.xy] = VarSum / (WeightSum * WeightSum);
+    }
+    else
+    {
+        OutTex[DTid.xy] = CenterRad;
+        OutVar[DTid.xy] = FilteredVar;
+    }
 }

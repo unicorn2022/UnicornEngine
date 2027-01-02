@@ -38,6 +38,7 @@ void RespawnParticle(
     float3 ColorB,
     float EmitScale,
     float SizeScale,
+    float SoftFadeCm,
     uint Style,
     bool bRandomAge)
 {
@@ -143,7 +144,8 @@ void RespawnParticle(
     NewP.PosAndSize = float4(Pos, Size * max(SizeScale, 0.1));
     NewP.VelAndAge  = float4(Vel, Age);
     NewP.ColAndA    = float4(Color * max(EmitScale, 0.0), Alpha);
-    NewP.LifeSeed   = float4(Life, float(Idx) * 1.37, Hash11(S0 + 701u) * 6.28318, RenderMode);
+    float PackedModeFade = RenderMode + round(clamp(SoftFadeCm, 1.0, 2000.0)) * 4.0;
+    NewP.LifeSeed   = float4(Life, float(Idx) * 1.37, Hash11(S0 + 701u) * 6.28318, PackedModeFade);
     Buf.Store<FParticleGPU>(ParticleIdx * sizeof(FParticleGPU), NewP);
 }
 
@@ -193,7 +195,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     if (ViewU.Params[2] != 0u)
     {
-        RespawnParticle(Particles, Idx, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SizeScale, Style, true);
+        RespawnParticle(Particles, Idx, Idx, 1u, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SizeScale, ColBFad.w, Style, true);
         return;
     }
 
@@ -214,7 +216,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (Age >= Life || OutDist > 620.0)
     {
         uint Salt = uint(TimeSec * 120.0) + Idx * 3u + 17u;
-        RespawnParticle(Particles, Idx, Idx, Salt, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SizeScale, Style, false);
+        RespawnParticle(Particles, Idx, Idx, Salt, BMin, BMax, ColASpd.rgb, ColBFad.rgb, EmScale, SizeScale, ColBFad.w, Style, false);
         return;
     }
 
@@ -230,13 +232,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float2 Tang = float2(-DirOut.y, DirOut.x);
         float Pull = (DistXY - HalfExt.x * 0.45) * 0.65;
         float3 Swirl = float3(Tang * 115.0 - DirOut * Pull, 28.0 + sin(Phase * 2.5) * 20.0);
-        VelAndAge.xyz = lerp(VelAndAge.xyz, float3(Tang * 185.0 - DirOut * Pull * 0.5, max(VelAndAge.z, 145.0)), saturate(Dt * 2.2));
+        VelAndAge.xyz = lerp(VelAndAge.xyz, float3(Tang * 185.0 - DirOut * Pull * 0.5, max(VelAndAge.z, 145.0)), 1.0 - exp(-2.2 * Dt));
         PosAndSize.xyz += (VelAndAge.xyz * 0.65 + Swirl * 0.45) * Dt;
     }
     else if (Style == 2u) // RadialFountain
     {
         VelAndAge.z -= 210.0 * Dt; // gravity arc
-        VelAndAge.xy *= max(0.0, 1.0 - 0.32 * Dt);
+        VelAndAge.xy *= exp(-0.32 * Dt);
         PosAndSize.xyz += VelAndAge.xyz * Dt;
     }
     else if (Style == 3u) // OrbitalHalo

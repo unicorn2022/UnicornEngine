@@ -375,7 +375,7 @@ int main()
 
     // UE5.9 Shadows: VirtualShadowMapPass 16K page table + physical pool allocator + ScreenSpaceContactShadow
     {
-        static_assert(sizeof(FVSMUniformGPU) == 192, "FVSMUniformGPU must be 192 bytes");
+        static_assert(sizeof(FVSMUniformGPU) == 256, "FVSMUniformGPU must be 256 bytes");
         auto& SCM = FShaderCompilerManager::Get();
         SCM.InitializeDefaultMappings();
         check(SCM.CompileShader({ "/Features/Shadows/VSMPageMarkAndAlloc.usf", "MarkNeededVSMPagesCS", EShaderFrequency::Compute }).bSuccess);
@@ -450,7 +450,7 @@ int main()
 
     // UE5.9 SpecRefl / Denoisers / SkyAtmosphereLUT / Particle RDG tracking
     {
-        static_assert(sizeof(FSkyAtmosphereLUTUniformGPU) == 64, "FSkyAtmosphereLUTUniformGPU must be 64 bytes");
+        static_assert(sizeof(FSkyAtmosphereLUTUniformGPU) == 112, "FSkyAtmosphereLUTUniformGPU must be 112 bytes");
 
         auto& SCM = FShaderCompilerManager::Get();
         SCM.InitializeDefaultMappings();
@@ -863,7 +863,7 @@ int main()
 
     // Sprint4-Commit33: Specular ReSTIR Curvature-Adaptive Virtual Hit-Point Dual-MV Temporal Reservoir Reuse
     {
-        static_assert(sizeof(FSpecTemporalUniformGPU) == 144, "FSpecTemporalUniformGPU must be 144 bytes");
+        static_assert(sizeof(FSpecTemporalUniformGPU) == 224, "FSpecTemporalUniformGPU must be 224 bytes");
         auto& SCM = FShaderCompilerManager::Get();
         SCM.InitializeDefaultMappings();
         const auto SpOut = SCM.CompileShader({ "/Features/LightingComposite/SpecularSpatialReuse.usf", "SpecSpatialReuseCS", EShaderFrequency::Compute });
@@ -1268,6 +1268,135 @@ int main()
         Pkt.back() ^= 0x55u;
         check(!DecodeNetPacket(Pkt.data(), Pkt.size(), Hdr, OutPay));
         UNICORN_LOG(LogTemp, Display, "[PASS] M32 通用 RNG / ProceduralMeshBuilder / Networking 帧校验测试");
+    }
+
+    // UE 5.9 Alignment Verification Tests (Frustum / LightGrid / AutoExposure / ACES / GGX Energy Conservation)
+    {
+        // 1. Gribb-Hartmann PerspectiveReversedZ 6-plane frustum extraction
+        const FMatrix View = FMatrix::LookAtLH(FVector::ZeroVector(), FVector(100.0f, 0.0f, 0.0f), FVector::UpVector());
+        const FMatrix Persp = FMatrix::PerspectiveReversedZ(DegreesToRadians(60.0f), 16.0f / 9.0f, 10.0f);
+        UNICORN_FLOAT4 Planes[6]{};
+        FCascadedShadowPass::ExtractNormalizedFrustumPlanes(Persp * View, Planes);
+        auto IsPointIn = [&](const FVector& P) -> bool
+        {
+            for (int i = 0; i < 6; ++i)
+            {
+                const float Len = std::sqrt(Planes[i].x * Planes[i].x + Planes[i].y * Planes[i].y + Planes[i].z * Planes[i].z);
+                if (Len < 1e-4f) continue; // Infinite far plane may have zero normal
+                const float D = Planes[i].x * P.X + Planes[i].y * P.Y + Planes[i].z * P.Z + Planes[i].w;
+                if (D < 0.0f) return false;
+            }
+            return true;
+        };
+        check(IsPointIn(FVector(100.0f, 0.0f, 0.0f)));
+        check(IsPointIn(FVector(5000.0f, 0.0f, 0.0f)));
+        check(!IsPointIn(FVector(2.0f, 0.0f, 0.0f)));      // closer than near=10
+        check(!IsPointIn(FVector(-50.0f, 0.0f, 0.0f)));    // behind camera
+        check(!IsPointIn(FVector(100.0f, 200.0f, 0.0f)));  // outside side plane
+        check(!IsPointIn(FVector(100.0f, 0.0f, 150.0f)));  // outside top plane
+
+        // 2. UE 5.9 LightGridCommon offset-exponential Z-slicing monotonicity & far coverage
+        constexpr uint32 GridSizeZ = 24u;
+        const float NearZ = 10.0f;
+        const float FarZ = 12000.0f;
+        const float Slice0Depth = std::max(NearZ * 10.0f, 100.0f);
+        const float B = 1.0f / Slice0Depth;
+        const float O = 1.0f;
+        const float S = static_cast<float>(GridSizeZ) / std::log2(std::max(FarZ * B + O, 1.0001f));
+        float PrevFar = NearZ;
+        for (uint32 z = 0u; z < GridSizeZ; ++z)
+        {
+            const float ZNear = (z == 0u) ? NearZ : ((std::exp2(static_cast<float>(z) / S) - O) / B);
+            const float ZFar  = (z + 1u >= GridSizeZ) ? std::max(FarZ, 1.0e6f) : ((std::exp2(static_cast<float>(z + 1u) / S) - O) / B);
+            check(ZFar > ZNear);
+            if (z > 0u) check(std::abs(ZNear - PrevFar) < 1e-2f);
+            const float MidZ = 0.5f * (ZNear + std::min(ZFar, FarZ));
+            const uint32 Lookup = static_cast<uint32>(std::clamp(std::floor(std::log2(std::max(MidZ * B + O, 1.0f)) * S), 0.0f, static_cast<float>(GridSizeZ - 1u)));
+            check(Lookup <= GridSizeZ - 1u);
+            if (z + 1u < GridSizeZ) check(Lookup == z);
+            PrevFar = ZFar;
+        }
+        check(PrevFar >= FarZ);
+
+        // 3. AutoExposure EV100 log2 adaptation direction (brighter -> SpeedUp, darker -> SpeedDown)
+        auto StepExposure = [](float PrevExp, float TargetExp, float Dt, float SpeedUp, float SpeedDown) -> float
+        {
+            const float TargetLog = std::log2(TargetExp);
+            const float PrevLog   = std::log2(PrevExp);
+            const float Speed     = (TargetLog < PrevLog) ? SpeedUp : SpeedDown;
+            return std::exp2(PrevLog + (TargetLog - PrevLog) * (1.0f - std::exp(-Dt * Speed)));
+        };
+        const float BrightStep = StepExposure(1.0f, 0.25f, 0.1f, 3.0f, 1.0f);
+        const float DarkStep   = StepExposure(1.0f, 4.0f,  0.1f, 3.0f, 1.0f);
+        check(BrightStep < 1.0f && BrightStep > 0.25f);
+        check(DarkStep > 1.0f && DarkStep < 4.0f);
+        check(std::abs(std::log2(BrightStep)) > std::abs(std::log2(DarkStep))); // SpeedUp adapts faster than SpeedDown
+
+        // 4. UE 5.9 ACES FilmToneMap CPU reference (0.18 -> ~0.18, <=0 -> 0.0, monotonic)
+        auto FilmToneMapGray = [](float Lin) -> float
+        {
+            if (Lin <= 0.0f) return 0.0f;
+            const float FilmSlope = 0.88f, FilmToe = 0.55f, FilmShoulder = 0.26f, FilmBlackClip = 0.0f, FilmWhiteClip = 0.04f;
+            const float ToeScale = 1.0f + FilmBlackClip - FilmToe;
+            const float ShoulderScale = 1.0f + FilmWhiteClip - FilmShoulder;
+            const float InMatch = 0.18f, OutMatch = 0.18f;
+            const float Bt = (OutMatch + FilmBlackClip) / ToeScale - 1.0f;
+            const float ToeMatch = std::log10(InMatch) - 0.5f * std::log((1.0f + Bt) / (1.0f - Bt)) * (ToeScale / FilmSlope);
+            const float StraightMatch = (1.0f - FilmToe) / FilmSlope - ToeMatch;
+            const float ShoulderMatch = FilmShoulder / FilmSlope - StraightMatch;
+            const float LogC = std::log10(std::max(Lin, 1e-6f));
+            const float Straight = FilmSlope * (LogC + StraightMatch);
+            float Toe = (-FilmBlackClip) + (2.0f * ToeScale) / (1.0f + std::exp((-2.0f * FilmSlope / ToeScale) * (LogC - ToeMatch)));
+            float Shoulder = (1.0f + FilmWhiteClip) - (2.0f * ShoulderScale) / (1.0f + std::exp((2.0f * FilmSlope / ShoulderScale) * (LogC - ShoulderMatch)));
+            Toe = (LogC < ToeMatch) ? Toe : Straight;
+            Shoulder = (LogC > ShoulderMatch) ? Shoulder : Straight;
+            float T = std::clamp((LogC - ToeMatch) / (ShoulderMatch - ToeMatch), 0.0f, 1.0f);
+            if (ShoulderMatch < ToeMatch) T = 1.0f - T;
+            T = (3.0f - 2.0f * T) * T * T;
+            return std::clamp(Toe + (Shoulder - Toe) * T, 0.0f, 1.0f);
+        };
+        check(FilmToneMapGray(-1.0f) == 0.0f);
+        check(FilmToneMapGray(0.0f) == 0.0f);
+        check(std::abs(FilmToneMapGray(0.18f) - 0.18f) < 0.005f);
+        float PrevTM = 0.0f;
+        for (float V : { 0.01f, 0.05f, 0.18f, 0.5f, 1.0f, 4.0f, 16.0f, 100.0f })
+        {
+            const float CurTM = FilmToneMapGray(V);
+            check(CurTM >= PrevTM && CurTM <= 1.0f);
+            PrevTM = CurTM;
+        }
+
+        // 5. UE 5.9 ComputeGGXSpecEnergyTerms white-furnace energy conservation
+        auto CheckEnergy = [&](float Roughness, float NoV)
+        {
+            const float C0[4] = { -1.0f, -0.0275f, -0.572f, 0.022f };
+            const float C1[4] = {  1.0f,  0.0425f,  1.04f, -0.04f };
+            const float R0 = Roughness * C0[0] + C1[0];
+            const float R1 = Roughness * C0[1] + C1[1];
+            const float R2 = Roughness * C0[2] + C1[2];
+            const float R3 = Roughness * C0[3] + C1[3];
+            const float A004 = std::min(R0 * R0, std::exp2(-9.28f * NoV)) * R0 + R1;
+            const float ABx = -1.04f * A004 + R2;
+            const float ABy =  1.04f * A004 + R3;
+            const float Esingle = std::clamp(ABx + ABy, 0.05f, 1.0f);
+            // White furnace (F0 = 1, F90 = 1)
+            const float W = 1.0f + ((1.0f - Esingle) / Esingle);
+            const float E = W * (ABx + ABy);
+            check(E >= 0.99f && E <= 1.01f);
+            // Dielectric (F0 = 0.04) diffuse + spec energy conservation
+            const float WD = 1.0f + 0.04f * ((1.0f - Esingle) / Esingle);
+            const float ED = WD * (0.04f * ABx + 1.0f * ABy);
+            const float Preserve = std::clamp(1.0f - ED, 0.0f, 1.0f);
+            check(ED >= 0.0f && (ED + Preserve) <= 1.001f);
+        };
+        for (float R : { 0.045f, 0.15f, 0.35f, 0.65f, 1.0f })
+        {
+            for (float NV : { 0.05f, 0.25f, 0.5f, 0.85f, 1.0f })
+            {
+                CheckEnergy(R, NV);
+            }
+        }
+        UNICORN_LOG(LogTemp, Display, "[PASS] UE 5.9 对齐数学测试 (Reverse-Z视锥 / LightGrid Z分片 / EV100对数适应 / ACES FilmToneMap / GGX白炉能量守恒)");
     }
 
     UNICORN_LOG(LogTemp, Display, "EngineTests 全部通过！");

@@ -122,13 +122,14 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
         {
             uint DummyLow = 0u;
             Table.InterlockedExchange(CellByteOff, KeyLow, DummyLow);
+            DeviceMemoryBarrier();
             bSlotMatched = true;
         }
         else if (PrevHigh == KeyHigh)
         {
             Existing = Table.Load<FSHARCCellGPU>(CellByteOff);
             bLoadedExisting = true;
-            bSlotMatched = (Existing.HashKeyLow == KeyLow || Existing.HashKeyLow == 0u);
+            bSlotMatched = (Existing.HashKeyLow == KeyLow);
         }
 
         if (bSlotMatched)
@@ -144,7 +145,7 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
         }
         uint ExCount = Existing.SampleCountAndAge & 0xFFFFu;
         uint ExAge   = (Existing.SampleCountAndAge >> 16u) & 0xFFFFu;
-        bool bReplaceableStale = ((ExAge >= 16u && ExCount <= 4u) || ExAge >= 48u || ExCount == 0u);
+        bool bReplaceableStale = ((ExAge >= 16u && ExCount <= 4u) || ExAge >= 48u);
         if (bReplaceableStale && Existing.HashKeyHigh != 0u)
         {
             float ActivityScore = float(ExCount) / float(ExAge + 1u);
@@ -180,7 +181,7 @@ void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
         else if (ObservedHigh == KeyHigh)
         {
             FSHARCCellGPU ReCheck = Table.Load<FSHARCCellGPU>(VictimByteOff);
-            if (ReCheck.HashKeyLow == KeyLow || ReCheck.HashKeyLow == 0u)
+            if (ReCheck.HashKeyLow == KeyLow)
             {
                 MatchedSlot = VictimSlot;
             }

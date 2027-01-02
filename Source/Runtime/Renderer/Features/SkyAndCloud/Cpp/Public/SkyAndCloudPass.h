@@ -28,10 +28,29 @@ public:
     float AerialFogDensity = 0.000045f;
 
 private:
+    static constexpr uint32 TransmittanceW = 256;
+    static constexpr uint32 TransmittanceH = 64;
+    static constexpr uint32 MultiScatSize  = 32;
+    static constexpr uint32 SkyViewW       = 192;
+    static constexpr uint32 SkyViewH       = 108;
+
     FRenderPassDesc Desc;
     FRHIComputePipelineStateRef TransmittanceLUTPSO;
+    FRHIComputePipelineStateRef MultiScatteringLUTPSO;
     FRHIComputePipelineStateRef SkyViewLUTPSO;
+    FRHITextureRef TransmittanceLUTTex;
+    FRHITextureRef MultiScatteringLUTTex;
+    FRHITextureRef SkyViewLUTTex;
     FRHISamplerRef NearestSampler;
+    FRHISamplerRef LinearClampSampler;
     FRHIComputePipelineStateRef SkyCloudPSO;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
+    FRHIBufferRef AtmUniformBuffers[GMaxFramesInFlight];
+
+    bool bStaticLUTsValid = false;
+    bool bSkyViewLUTValid = false;
+    FVector CachedSunDir{ 0.0f, 0.0f, 1.0f };
+    FVector CachedSunColor{ 1.0f, 1.0f, 1.0f };
+    float   CachedSunIntensity = -1.0f;
+    float   CachedAltitudeKm = -1.0f;
 };

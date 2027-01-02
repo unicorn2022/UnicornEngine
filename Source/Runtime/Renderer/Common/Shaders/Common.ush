@@ -70,7 +70,7 @@ float3 TransformLocalNormalToWorld(float3 LocalN, float4x4 WorldMat)
     return (LenSq > 1e-12) ? (WorldN * rsqrt(LenSq)) : float3(0.0, 0.0, 1.0);
 }
 
-// Unified physical sky radiance model shared across PathTracing, ReSTIR GI, and DDGI
+// Unified physical sky radiance model calibrated to Hillaire Multi-LUT (shared across PathTracing, ReSTIR GI, DDGI, Deferred)
 float3 EvalPhysicalSky(float3 RayDir, float3 SunDir, float3 SunCol, float SunIntensity, bool bIncludeSunDisk)
 {
     if (SunIntensity <= 1e-4)
@@ -81,28 +81,36 @@ float3 EvalPhysicalSky(float3 RayDir, float3 SunDir, float3 SunCol, float SunInt
     float SunUp = saturate(SunDir.z);
     float CosTheta = dot(RayDir, SunDir);
 
-    float3 ZenithCol  = lerp(float3(0.06, 0.14, 0.38), float3(0.14, 0.36, 0.85), saturate(SunUp * 2.5));
-    float3 HorizonCol = lerp(float3(0.45, 0.32, 0.25), float3(0.55, 0.72, 0.96), saturate(SunUp * 2.0));
-    float HorizonPow = pow(1.0 - Up, 3.2);
-    float3 Sky = lerp(ZenithCol, HorizonCol, HorizonPow) * max(0.35, SunIntensity * 0.38);
+    // Rayleigh/Ozone calibrated zenith & horizon curve matching Hillaire LUT optical depth
+    float3 DayZenith   = float3(0.042, 0.112, 0.310);
+    float3 DayHorizon  = float3(0.285, 0.385, 0.560);
+    float3 DuskZenith  = float3(0.018, 0.036, 0.105);
+    float3 DuskHorizon = float3(0.320, 0.175, 0.105);
+    float DayT = smoothstep(0.0, 0.35, SunUp);
+    float3 ZenithCol  = lerp(DuskZenith, DayZenith, DayT);
+    float3 HorizonCol = lerp(DuskHorizon, DayHorizon, DayT);
+    float HorizonPow = pow(1.0 - Up, 4.0);
+    float3 Sky = lerp(ZenithCol, HorizonCol, HorizonPow) * SunIntensity * 0.52;
 
-    float G = 0.78;
+    float G = 0.80;
     float G2 = G * G;
-    float Mie = (1.0 - G2) / (4.0 * PI * pow(max(1.0 + G2 - 2.0 * G * CosTheta, 1e-4), 1.5));
-    Sky += SunCol * Mie * max(0.0, SunIntensity) * 0.18 * (0.35 + 0.65 * HorizonPow);
+    float Mie = 3.0 / (8.0 * PI) * ((1.0 - G2) * (1.0 + CosTheta * CosTheta)) /
+                ((2.0 + G2) * pow(max(1.0 + G2 - 2.0 * G * CosTheta, 1e-4), 1.5));
+    Sky += SunCol * Mie * SunIntensity * 0.08 * (0.30 + 0.70 * HorizonPow);
 
     if (bIncludeSunDisk)
     {
-        float SunDisk = smoothstep(0.99945, 0.99985, CosTheta);
-        Sky += SunCol * SunDisk * max(0.0, SunIntensity) * 18.0;
+        float SunDisk = smoothstep(0.99995, 0.99999, CosTheta);
+        Sky += SunCol * SunDisk * SunIntensity * 18.0;
     }
 
     if (RayDir.z < 0.0)
     {
         float GroundFade = smoothstep(0.0, 0.25, -RayDir.z);
-        Sky = lerp(HorizonCol * max(0.35, SunIntensity * 0.38), float3(0.08, 0.09, 0.11), GroundFade);
+        float3 GroundTint = float3(0.30, 0.30, 0.30) * (1.0 / PI) * SunCol * SunIntensity * max(SunUp, 0.05);
+        Sky = lerp(HorizonCol * SunIntensity * 0.52, GroundTint, GroundFade);
     }
-    return Sky * saturate(SunIntensity / 1.5);
+    return Sky;
 }
 
 // M39-3 (PBR-04): Lossless 16-bit UNORM GBufferB.a packing for ShadingModelID + ClearCoat + ClearCoatRoughness
@@ -122,7 +130,7 @@ float PackGBufferShadingModelAndCoat(uint ShadingModelID, float ClearCoat, float
 void UnpackGBufferShadingModelAndCoat(float Encoded, out uint ShadingModelID, out float ClearCoat, out float ClearCoatRoughness)
 {
     uint Packed = (uint)round(saturate(Encoded) * 65535.0);
-    if (Packed == 32768u || Packed == 32767u)
+    if (Packed == 32768u)
     {
         ShadingModelID = 0u;
         ClearCoat = 0.0;
@@ -131,7 +139,7 @@ void UnpackGBufferShadingModelAndCoat(float Encoded, out uint ShadingModelID, ou
     }
     ShadingModelID = (Packed & 0x3u) | (((Packed >> 14u) & 0x1u) << 2u);
     ClearCoat = float((Packed >> 2u) & 0x3Fu) / 63.0;
-    ClearCoatRoughness = max(float((Packed >> 8u) & 0x3Fu) / 63.0, 0.05);
+    ClearCoatRoughness = max(float((Packed >> 8u) & 0x3Fu) / 63.0, 0.045);
 }
 
 // Fullscreen triangle vertex helper (3 vertices, no VB)

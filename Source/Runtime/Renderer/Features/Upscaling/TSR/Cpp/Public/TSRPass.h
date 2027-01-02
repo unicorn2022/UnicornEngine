@@ -27,6 +27,8 @@ public:
         FRDGTextureHandle ReactiveMask = {},
         uint64 FrameIndex = 0);
 
+    float RenderScale = 1.0f;
+
 private:
     void EnsureHistory(FDynamicRHI& RHI, uint32 OutW, uint32 OutH);
 

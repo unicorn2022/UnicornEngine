@@ -126,11 +126,10 @@ void WriteSkyPixelCS(uint2 Px, FVisResolveCameraGPU CamU)
     float4x4 InvViewProjUnjit  = UnpackMat4(CamU.InvViewProjUnjit);
     float3 FarWorld = ReconstructWorldPos(UV, 1e-4, InvViewProjUnjit);
     float4 PrevClip = mul(PrevViewProjUnjit, float4(FarWorld, 1.0));
-    float2 PrevUV   = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
-    float2 MV       = UV - PrevUV;
+    float2 MV = (PrevClip.w > 1e-4) ? (UV - ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5)) : float2(0.0, 0.0);
 
     BindlessStorageImages[NonUniformResourceIndex(PC.GBufferAUavIdx)][Px]  = float4(0.0, 0.0, 0.0, 0.0);
-    BindlessStorageImages[NonUniformResourceIndex(PC.GBufferBUavIdx)][Px]  = float4(0.5, 0.5, 0.5, 0.5);
+    BindlessStorageImages[NonUniformResourceIndex(PC.GBufferBUavIdx)][Px]  = float4(0.5, 0.5, 0.5, 32768.0 / 65535.0);
     BindlessStorageImages[NonUniformResourceIndex(PC.GBufferCUavIdx)][Px]  = float4(0.0, 0.0, 0.0, 1.0);
     BindlessStorageImages[NonUniformResourceIndex(PC.MotionVecUavIdx)][Px] = float4(MV.x, MV.y, 0.0, 0.0);
 }
@@ -175,7 +174,16 @@ void ClassifyVisibilityTilesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThre
             FGPUMaterialData Mat     = MatBuf.Load<FGPUMaterialData>(ML.MaterialIndex * sizeof(FGPUMaterialData));
 
             uint Topology3Bit = uint(round(saturate(Mat.ShadingModelId) * 255.0)) & 0x7u;
-            bool bComplexSubstrate = (Topology3Bit != 0u) || (Mat.ClearCoat > 1e-3) || (PC.OverrideBufferIdx != 0xFFFFFFFFu);
+            bool bHasInstOverride = false;
+            if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
+            {
+                FInstanceMaterialOverrideGPU Ov = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)].Load<FInstanceMaterialOverrideGPU>(Pair.InstanceID * sizeof(FInstanceMaterialOverrideGPU));
+                float EffectiveOpacity = saturate(Ov.EffectParams[1] * (1.0 - Ov.EffectParams[0]));
+                bHasInstOverride = (Ov.HitFlashColorAndStrength[3] > 0.001) ||
+                                   (Ov.RimColorAndStrength[3] > 0.001) ||
+                                   (EffectiveOpacity < 0.995);
+            }
+            bool bComplexSubstrate = (Topology3Bit != 0u) || (Mat.ClearCoat > 1e-3) || bHasInstOverride;
             PixelTopologyBit = bComplexSubstrate ? (1u << max(Topology3Bit, 1u)) : 1u;
             // Hash MaterialIndex + AlbedoTexIdx into 8-bit Radix Bucket so tiles sharing textures cluster contiguously!
             uint AlbedoIdx16 = Mat.PackTexIndices & 0xFFFFu;
@@ -242,14 +250,14 @@ void BuildVisTileDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
     RWByteAddressBuffer ArgsOut = BindlessRWBuffers[NonUniformResourceIndex(PC.TileIndirectArgsBufIdx)];
 
     FGPUDrawMeshTasksIndirectCommand SimpleCmd;
-    SimpleCmd.GroupCountX = C.SimpleTileCount;
-    SimpleCmd.GroupCountY = 1u;
+    SimpleCmd.GroupCountX = min(C.SimpleTileCount, 65535u);
+    SimpleCmd.GroupCountY = (C.SimpleTileCount > 65535u) ? ((C.SimpleTileCount + 65534u) / 65535u) : 1u;
     SimpleCmd.GroupCountZ = 1u;
     ArgsOut.Store<FGPUDrawMeshTasksIndirectCommand>(0u, SimpleCmd);
 
     FGPUDrawMeshTasksIndirectCommand ComplexCmd;
-    ComplexCmd.GroupCountX = C.ComplexTileCount;
-    ComplexCmd.GroupCountY = 1u;
+    ComplexCmd.GroupCountX = min(C.ComplexTileCount, 65535u);
+    ComplexCmd.GroupCountY = (C.ComplexTileCount > 65535u) ? ((C.ComplexTileCount + 65534u) / 65535u) : 1u;
     ComplexCmd.GroupCountZ = 1u;
     ArgsOut.Store<FGPUDrawMeshTasksIndirectCommand>(sizeof(FGPUDrawMeshTasksIndirectCommand), ComplexCmd);
 }
@@ -308,13 +316,23 @@ void EvaluateBinnedPixelCS(uint2 Px, bool bEnableComplexSubstrate)
     float3 E1 = cross(H2, H0);
     float3 E2 = cross(H0, H1);
 
-    float3 B   = ComputeClipBaryCS(NDC, E0, E1, E2);
-    float3 Bdx = ComputeClipBaryCS(NDC + float2(2.0 * InvVP.x, 0.0), E0, E1, E2);
-    float3 Bdy = ComputeClipBaryCS(NDC + float2(0.0, 2.0 * InvVP.y), E0, E1, E2);
+    // UE 5.9 exact quotient-rule analytical barycentric partial derivatives (zero horizon discontinuity)
+    float3 Ray = float3(NDC.x, NDC.y, 1.0);
+    float3 Wb  = float3(dot(E0, Ray), dot(E1, Ray), dot(E2, Ray));
+    float  Sum = Wb.x + Wb.y + Wb.z;
+    float  InvSum = (abs(Sum) > 1e-12) ? (1.0 / Sum) : 0.0;
+    float3 B = (abs(Sum) > 1e-12) ? (Wb * InvSum) : float3(1.0, 0.0, 0.0);
+    float3 dWdx = float3(E0.x, E1.x, E2.x) * (2.0 * InvVP.x);
+    float3 dWdy = float3(E0.y, E1.y, E2.y) * (2.0 * InvVP.y);
+    float  InvSum2 = InvSum * InvSum;
+    float3 dBdx = (dWdx * Sum - Wb * (dWdx.x + dWdx.y + dWdx.z)) * InvSum2;
+    float3 dBdy = (dWdy * Sum - Wb * (dWdy.x + dWdy.y + dWdy.z)) * InvSum2;
 
-    float2 UV   = V0.UV * B.x   + V1.UV * B.y   + V2.UV * B.z;
-    float2 UVdx = V0.UV * Bdx.x + V1.UV * Bdx.y + V2.UV * Bdx.z;
-    float2 UVdy = V0.UV * Bdy.x + V1.UV * Bdy.y + V2.UV * Bdy.z;
+    float2 UV       = V0.UV * B.x    + V1.UV * B.y    + V2.UV * B.z;
+    float2 RawDUVdx = V0.UV * dBdx.x + V1.UV * dBdx.y + V2.UV * dBdx.z;
+    float2 RawDUVdy = V0.UV * dBdy.x + V1.UV * dBdy.y + V2.UV * dBdy.z;
+    float3 Bdx = B + dBdx;
+    float3 Bdy = B + dBdy;
 
     float3 LocalPos  = V0.Position * B.x + V1.Position * B.y + V2.Position * B.z;
     float3 RawLocalN = V0.Normal   * B.x + V1.Normal   * B.y + V2.Normal   * B.z;
@@ -323,21 +341,20 @@ void EvaluateBinnedPixelCS(uint2 Px, bool bEnableComplexSubstrate)
 
     float4 CurrClip = mul(UnpackMat4(CamU.ViewProjUnjit),     mul(WorldMat,     float4(LocalPos, 1.0)));
     float4 PrevClip = mul(UnpackMat4(CamU.PrevViewProjUnjit), mul(PrevWorldMat, float4(LocalPos, 1.0)));
-    float2 CurrUV   = (CurrClip.xy / max(CurrClip.w, 1e-5)) * 0.5 + 0.5;
-    float2 PrevUV   = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
+    float2 MV = (CurrClip.w > 1e-4 && PrevClip.w > 1e-4)
+        ? (((CurrClip.xy / CurrClip.w) * 0.5 + 0.5) - ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5))
+        : float2(0.0, 0.0);
 
     FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(ML.MaterialIndex * sizeof(FGPUMaterialData));
     float3 Albedo    = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
     float  Metallic  = Mat.Metallic;
-    float  Roughness = Mat.Roughness;
+    float  Roughness = clamp(Mat.Roughness, 0.045, 1.0);
     float3 Emissive  = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
     uint   AlbedoTexIdx   = Mat.PackTexIndices & 0xFFFFu;
     uint   MRTexIdx       = Mat.PackTexIndices >> 16u;
     uint   EmissiveTexIdx = Mat.EmissiveTexIdx & 0xFFFFu;
     uint   NormalTexIdx   = Mat.EmissiveTexIdx >> 16u;
 
-    float2 RawDUVdx = UVdx - UV;
-    float2 RawDUVdy = UVdy - UV;
     float2 dUVdx    = clamp(RawDUVdx, -0.25, 0.25);
     float2 dUVdy    = clamp(RawDUVdy, -0.25, 0.25);
     SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
@@ -416,7 +433,6 @@ void EvaluateBinnedPixelCS(uint2 Px, bool bEnableComplexSubstrate)
         PackedCoat = PackGBufferShadingModelAndCoat((uint)round(saturate(Mat.ShadingModelId) * 255.0), Mat.ClearCoat, Mat.ClearCoatRoughness);
     }
 
-    float2 MV = CurrUV - PrevUV;
     BindlessStorageImages[NonUniformResourceIndex(PC.GBufferAUavIdx)][Px]  = float4(Albedo, Metallic);
     BindlessStorageImages[NonUniformResourceIndex(PC.GBufferBUavIdx)][Px]  = float4(EncodeOctNormal(WorldN), Roughness, PackedCoat);
     BindlessStorageImages[NonUniformResourceIndex(PC.GBufferCUavIdx)][Px]  = float4(Emissive, 1.0);
@@ -497,8 +513,11 @@ void RadixSortVisibilityTilesCS(uint3 GTid : SV_GroupThreadID)
 [numthreads(8, 8, 1)]
 void ResolveSimpleTileCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
+    FVisTileBinCountersGPU C = BindlessBuffers[NonUniformResourceIndex(PC.TileCountersBufIdx)].Load<FVisTileBinCountersGPU>(0u);
+    uint LinearIdx = Gid.y * 65535u + Gid.x;
+    if (LinearIdx >= C.SimpleTileCount) return;
     uint SrcBufIdx = (PC.SortedSimpleTileBufIdx != 0xFFFFFFFFu) ? PC.SortedSimpleTileBufIdx : PC.SimpleTileListBufIdx;
-    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(SrcBufIdx)].Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
+    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(SrcBufIdx)].Load<FUIntElemGPU>(LinearIdx * sizeof(FUIntElemGPU)).Value;
     uint2 TileCoord = uint2(PackedTile & 0xFFFu, (PackedTile >> 12u) & 0xFFFu);
     EvaluateBinnedPixelCS(TileCoord * 8u + GTid.xy, false);
 }
@@ -506,8 +525,11 @@ void ResolveSimpleTileCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 [numthreads(8, 8, 1)]
 void ResolveComplexSubstrateTileCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 {
+    FVisTileBinCountersGPU C = BindlessBuffers[NonUniformResourceIndex(PC.TileCountersBufIdx)].Load<FVisTileBinCountersGPU>(0u);
+    uint LinearIdx = Gid.y * 65535u + Gid.x;
+    if (LinearIdx >= C.ComplexTileCount) return;
     uint SrcBufIdx = (PC.SortedComplexTileBufIdx != 0xFFFFFFFFu) ? PC.SortedComplexTileBufIdx : PC.ComplexTileListBufIdx;
-    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(SrcBufIdx)].Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
+    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(SrcBufIdx)].Load<FUIntElemGPU>(LinearIdx * sizeof(FUIntElemGPU)).Value;
     uint2 TileCoord = uint2(PackedTile & 0xFFFu, (PackedTile >> 12u) & 0xFFFu);
     EvaluateBinnedPixelCS(TileCoord * 8u + GTid.xy, true);
 }

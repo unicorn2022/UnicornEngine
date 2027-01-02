@@ -53,7 +53,7 @@ float SampleSingleCascadePCF(
     // Adaptive normal offset scaled by actual cascade world texel size and incidence angle
     float NdotL = clamp(dot(WorldNormal, SunToLight), 0.0, 1.0);
     float SinTheta = sqrt(saturate(1.0 - NdotL * NdotL));
-    float NormalOffset = TexelWorld * (0.75 + 2.25 * SinTheta);
+    float NormalOffset = TexelWorld * (0.5 + 1.5 * SinTheta);
     float3 BiasedPos = WorldPos + WorldNormal * NormalOffset;
 
     float4 Clip = mul(LightVP, float4(BiasedPos, 1.0));
@@ -77,8 +77,8 @@ float SampleSingleCascadePCF(
     float CompareDepth = NDC.z;
 
     float SlopeScale = clamp(SinTheta / max(NdotL, 0.15), 0.0, 6.0);
-    float WorldDepthBias = TexelWorld * (0.65 + 1.25 * SlopeScale);
-    float DepthBias = max(WorldDepthBias / DepthRange, 0.00015);
+    float WorldDepthBias = TexelWorld * (0.35 + 0.65 * SlopeScale);
+    float DepthBias = max(WorldDepthBias / DepthRange, 0.0001);
 
     // UE 5.9 PCSS Blocker-Aware Rotated Vogel Disk PCF (eliminates 3x3 axis-aligned grid banding)
     float RotPhi = frac(52.9829189 * frac(dot(WorldPos.xy * 0.17 + WorldPos.z * 0.09, float2(0.06711056, 0.00583715)))) * 6.2831853;
@@ -227,7 +227,7 @@ float SamplePointLightShadow(uint ShadowDataBufIdx, int ShadowSlot, float3 World
     SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(H.ShadowSamplerIdx)];
 
     float EdgePad = 1.0 / LocalRes;
-    float DepthBias = 0.0008;
+    float DepthBias = (WorldTexel * 0.65) * 8.0 / max(Dist * Dist, 64.0);
     float WorldFilterRadius = 1.65 * WorldTexel;
     float Phi = InterleavedGradientNoiseWorld(WorldPos) * 6.2831853;
 
@@ -269,6 +269,96 @@ float SamplePointLightShadow(uint ShadowDataBufIdx, int ShadowSlot, float3 World
         Sum += SampleBilinearShadowTap(LocalAtlas, Samp, TapUV, TileMin, TileMax, LocalRes, saturate(NDC.z), DepthBias);
     }
     return Sum * 0.125;
+}
+
+float SampleVSMShadow(uint ShadowDataBufIdx, float3 WorldPos, float3 WorldNormal, float FallbackCSM)
+{
+    if (ShadowDataBufIdx == 0xFFFFFFFFu)
+    {
+        return FallbackCSM;
+    }
+    ByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
+    FCSMShadowHeaderGPU H = ShadowBuf.Load<FCSMShadowHeaderGPU>(0u);
+    if ((H.VSMFlags & 1u) == 0u || H.VSMPageTableBufIdx == 0xFFFFFFFFu || H.VSMPhysicalPoolBufIdx == 0xFFFFFFFFu || H.VSMVirtualPageDim == 0u)
+    {
+        return FallbackCSM;
+    }
+
+    float VirtualRes = float(H.VSMVirtualPageDim * H.VSMPageTexelSize);
+    float TexelWorld = (2.0 * max(H.VSMHalfExtentCm, 100.0)) / max(VirtualRes, 1.0);
+    float NdotL = clamp(dot(WorldNormal, H.SunDirToLight), 0.0, 1.0);
+    float SinTheta = sqrt(saturate(1.0 - NdotL * NdotL));
+    float3 BiasedPos = WorldPos + WorldNormal * (TexelWorld * (0.75 + 2.0 * SinTheta));
+
+    float4 Clip = mul(UnpackMat4(H.VSMLightViewProj), float4(BiasedPos, 1.0));
+    if (Clip.w <= 1e-5)
+    {
+        return FallbackCSM;
+    }
+    float3 NDC = Clip.xyz / Clip.w;
+    float2 ShadowUV = NDC.xy * 0.5 + 0.5;
+    if (any(ShadowUV < 0.0) || any(ShadowUV > 1.0) || NDC.z < 0.0 || NDC.z > 1.0)
+    {
+        return FallbackCSM;
+    }
+
+    float SlopeScale = clamp(SinTheta / max(NdotL, 0.15), 0.0, 6.0);
+    float DepthBias = max((TexelWorld * (0.5 + 0.9 * SlopeScale)) / max(H.VSMHalfExtentCm * 4.0, 100.0), 0.0001);
+    float CompareDepth = NDC.z;
+
+    ByteAddressBuffer PageTable = BindlessBuffers[NonUniformResourceIndex(H.VSMPageTableBufIdx)];
+    ByteAddressBuffer PhysPool  = BindlessBuffers[NonUniformResourceIndex(H.VSMPhysicalPoolBufIdx)];
+    uint PoolDimPx = H.VSMPhysicalPoolPagesX * H.VSMPageTexelSize;
+
+    float2 TexelPos = ShadowUV * VirtualRes - 0.5;
+    int2 BaseTex = int2(floor(TexelPos));
+    float2 Frac = frac(TexelPos);
+    int MaxV = int(VirtualRes) - 1;
+
+    float TapLit[4];
+    [unroll]
+    for (int t = 0; t < 4; ++t)
+    {
+        int2 VCoord = clamp(BaseTex + int2(t & 1, t >> 1), int2(0, 0), int2(MaxV, MaxV));
+        uint PageX = uint(VCoord.x) / H.VSMPageTexelSize;
+        uint PageY = uint(VCoord.y) / H.VSMPageTexelSize;
+        uint VPageIdx = PageY * H.VSMVirtualPageDim + PageX;
+        uint Entry = PageTable.Load<FVSMVirtualPageEntryGPU>(VPageIdx * sizeof(FVSMVirtualPageEntryGPU)).PackedEntry;
+        if ((Entry & 2u) == 0u)
+        {
+            return FallbackCSM;
+        }
+        uint PhysPage = Entry >> 16u;
+        uint PhysTileX = PhysPage % max(H.VSMPhysicalPoolPagesX, 1u);
+        uint PhysTileY = PhysPage / max(H.VSMPhysicalPoolPagesX, 1u);
+        uint PhysX = PhysTileX * H.VSMPageTexelSize + (uint(VCoord.x) % H.VSMPageTexelSize);
+        uint PhysY = PhysTileY * H.VSMPageTexelSize + (uint(VCoord.y) % H.VSMPageTexelSize);
+        if (PhysX >= PoolDimPx || PhysY >= PoolDimPx)
+        {
+            return FallbackCSM;
+        }
+        uint DepthBits = PhysPool.Load<FUIntElemGPU>((PhysY * PoolDimPx + PhysX) * sizeof(FUIntElemGPU)).Value;
+        float OccDepth = asfloat(DepthBits);
+        TapLit[t] = (CompareDepth + DepthBias >= OccDepth) ? 1.0 : 0.0;
+    }
+
+    return lerp(lerp(TapLit[0], TapLit[1], Frac.x), lerp(TapLit[2], TapLit[3], Frac.x), Frac.y);
+}
+
+float SampleContactShadow(uint ShadowDataBufIdx, float2 UV)
+{
+    if (ShadowDataBufIdx == 0xFFFFFFFFu)
+    {
+        return 1.0;
+    }
+    ByteAddressBuffer ShadowBuf = BindlessBuffers[NonUniformResourceIndex(ShadowDataBufIdx)];
+    FCSMShadowHeaderGPU H = ShadowBuf.Load<FCSMShadowHeaderGPU>(0u);
+    if ((H.VSMFlags & 2u) == 0u || H.ContactShadowMaskTexIdx == 0xFFFFFFFFu)
+    {
+        return 1.0;
+    }
+    SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(H.ShadowSamplerIdx)];
+    return BindlessTextures[NonUniformResourceIndex(H.ContactShadowMaskTexIdx)].SampleLevel(Samp, UV, 0.0).r;
 }
 
 #endif

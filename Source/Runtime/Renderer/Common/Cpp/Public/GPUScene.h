@@ -55,6 +55,7 @@ public:
     bool HasEmissiveTriangles() const { return EmissiveTriangleBuffer != nullptr && EmissiveTriangleCount > 0; }
     bool HasAlphaMaskedMaterials() const { return bHasAlphaMaskedMaterials; }
     bool HasActiveDitherOverrides() const { return bHasActiveDitherOverrides; }
+    bool HasActiveVisualOverrides() const { return bHasActiveVisualOverrides; }
     bool HasMaskedOrDitheredVisibility() const { return bHasAlphaMaskedMaterials || bHasActiveDitherOverrides; }
     uint32 GetEmissiveTriangleCount() const { return EmissiveTriangleCount; }
     uint32 GetActiveTLASSlot() const { return ActiveTLASSlot; }
@@ -154,6 +155,7 @@ public:
     bool bHasVoxelGridData = false;
     bool bHasAlphaMaskedMaterials = false;
     bool bHasActiveDitherOverrides = false;
+    bool bHasActiveVisualOverrides = false;
 
 private:
     bool EnsureDynamicEmissivePipelines(FDynamicRHI& RHI);

@@ -1445,6 +1445,7 @@ void UEditorEngine::EnterPIE()
     if (TAA == "NullRenderPass") CmdArgs += " --taa off";
     else if (TAA == "DLSSPass") CmdArgs += " --taa dlss";
     else if (TAA == "DLRRDenoiserPass") CmdArgs += " --taa dlrr";
+    else if (TAA == "TSRPass") CmdArgs += " --taa tsr";
     else if (TAA == "TAAPass") CmdArgs += " --taa on";
 
     std::wstring CmdWide = Utf8ToWide(CmdArgs);
@@ -2759,7 +2760,7 @@ void UEditorEngine::TickAndRenderFrame(float DeltaSec, float TimeSec, uint64 Fra
             ActiveWorld->SyncCameraToNode();
             ActiveWorld->Tick(DeltaSec, TimeSec);
             const FString ActiveTAA = Pipeline.GetGraphAsset().GetStageImpl("TemporalAA", "TAAPass");
-            const bool bEnableJitter = (ActiveTAA == "TAAPass" || ActiveTAA == "DLSSPass" || ActiveTAA == "DLRRDenoiserPass");
+            const bool bEnableJitter = (ActiveTAA == "TAAPass" || ActiveTAA == "TSRPass" || ActiveTAA == "DLSSPass" || ActiveTAA == "DLRRDenoiserPass");
             SceneView = ActiveWorld->BuildSceneView(ViewportRTSize, TimeSec, bEnableJitter);
             CachedSceneStats = ActiveWorld->Scene.ComputeGeometryStats(&SceneView);
             const FGPUCullStats GpuCull = Pipeline.GetGPUCullStats();

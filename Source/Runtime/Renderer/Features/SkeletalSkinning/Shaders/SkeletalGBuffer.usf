@@ -101,7 +101,7 @@ FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
 
     float3 Albedo = PC.BaseColor.rgb;
     float Metallic = PC.NormalRow0.w;
-    float Roughness = PC.NormalRow1.w;
+    float Roughness = clamp(PC.NormalRow1.w, 0.045, 1.0);
     SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SampIdx)];
     if (AlbedoTexIdx != 0xFFFFu)
     {
@@ -119,7 +119,7 @@ FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
     if (MRTexIdx != 0xFFFFu)
     {
         float4 MR = BindlessTextures[NonUniformResourceIndex(MRTexIdx)].SampleBias(Samp, Input.UV, -0.5);
-        Roughness = clamp(Roughness * MR.g, 0.05, 1.0);
+        Roughness = clamp(Roughness * MR.g, 0.045, 1.0);
         Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
     }
 
@@ -150,7 +150,7 @@ FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
     float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
     Out.GBufferA = float4(Albedo, Metallic);
-    Out.GBufferB = float4(EncodeOctNormal(N), Roughness, 0.0);
+    Out.GBufferB = float4(EncodeOctNormal(N), Roughness, PackGBufferShadingModelAndCoat(0u, 0.0, 0.08));
     Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
     Out.MotionVector = CurrUV - PrevUV;
     return Out;

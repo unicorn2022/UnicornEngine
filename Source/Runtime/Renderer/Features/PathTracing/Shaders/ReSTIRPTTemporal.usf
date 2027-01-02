@@ -12,7 +12,7 @@ struct FReSTIRPTTemporalPC
     uint InitResBufIdx;
     uint PrevResBufIdx;
     uint OutResBufIdx;
-    uint Pad0;
+    uint MotionVecIdx;
     uint Pad1;
 };
 
@@ -39,7 +39,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     const bool bEnableTemporal = (U.ReuseFlags & 1u) != 0u;
     const bool bHasHistory     = (U.ReuseFlags & 4u) != 0u;
-    if ((CurrSurf.Flags & 1u) == 0u || CurrSurf.Roughness < 0.15 || !bEnableTemporal || !bHasHistory)
+    if ((CurrSurf.Flags & 1u) == 0u || CurrSurf.Roughness < 0.35 || !bEnableTemporal || !bHasHistory)
     {
         OutResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Curr);
         return;
@@ -56,12 +56,24 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float4x4 PrevVP = UnpackMat4(U.PrevViewProjUnjit);
     float2 PackedPrevUV = float2(0.0, 0.0);
     bool bHasPSRPrevUV = RPT_TryUnpackPSRPrevUV(CurrSurf.Flags, PackedPrevUV);
-    float4 PrevClip = bHasPSRPrevUV ? float4(0.0, 0.0, 0.5, 1.0) : mul(PrevVP, float4(CurrSurf.WorldPos, 1.0));
+    bool bHasMVPrevUV = false;
+    float2 MVPrevUV = float2(0.0, 0.0);
+    if (!bHasPSRPrevUV && PC.MotionVecIdx != 0xFFFFFFFFu)
+    {
+        float2 CurrUV = (float2(DTid.xy) + 0.5) / float2(float(U.ViewportW), float(U.ViewportH));
+        float2 MV = BindlessTextures[NonUniformResourceIndex(PC.MotionVecIdx)].Load(int3(DTid.xy, 0)).xy;
+        if (all(isfinite(MV)))
+        {
+            MVPrevUV = CurrUV - MV;
+            bHasMVPrevUV = true;
+        }
+    }
+    float4 PrevClip = (bHasPSRPrevUV || bHasMVPrevUV) ? float4(0.0, 0.0, 0.5, 1.0) : mul(PrevVP, float4(CurrSurf.WorldPos, 1.0));
     FReSTIRPTReservoirGPU OutR = Curr;
 
     if (PrevClip.w > 1e-4 && CurrM < MaxM)
     {
-        float2 PrevUV = bHasPSRPrevUV ? PackedPrevUV : ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5);
+        float2 PrevUV = bHasPSRPrevUV ? PackedPrevUV : (bHasMVPrevUV ? MVPrevUV : ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5));
         if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
         {
             int2 PrevPx = clamp(
@@ -77,7 +89,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float PlaneD2 = abs(dot(CurrSurf.WorldPos - PrevSurf.WorldPos, PrevSurf.Normal));
 
             if ((PrevSurf.Flags & 1u) != 0u &&
-                PrevSurf.Roughness >= 0.15 &&
+                PrevSurf.Roughness >= 0.35 &&
                 DepthDiff < 0.05 &&
                 dot(PrevSurf.Normal, CurrSurf.Normal) > 0.90 &&
                 abs(PrevSurf.Roughness - CurrSurf.Roughness) < 0.15 &&

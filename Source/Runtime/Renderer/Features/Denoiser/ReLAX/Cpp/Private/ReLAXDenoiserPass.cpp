@@ -21,11 +21,15 @@ namespace
         uint32 GBufferBIdx;
         uint32 PrevRadIdx;
         uint32 PrevDepthNormIdx;
+        uint32 PrevHistLenIdx;
         uint32 LinearSamplerIdx;
         uint32 NearestSamplerIdx;
         uint32 OutRadUavIdx;
         uint32 OutDepthNormUavIdx;
+        uint32 OutHistLenUavIdx;
         uint32 bHasHistory;
+        uint32 FrameIndex;
+        uint32 bUseBayerJitter;
     };
 
     struct FReLAXAtrousPC
@@ -33,11 +37,11 @@ namespace
         uint32 ViewBufIdx;
         uint32 SrcRadIdx;
         uint32 DepthNormIdx;
+        uint32 HistLenIdx;
         uint32 OutRadUavIdx;
         uint32 StepSize;
         uint32 Pad0;
         uint32 Pad1;
-        uint32 Pad2;
     };
 }
 
@@ -70,7 +74,7 @@ FPassMemoryFootprint FReLAXDenoiserPass::GetMemoryFootprint(const FIntPoint& Vie
     const uint64 HalfH = static_cast<uint64>(std::max(1, ViewportSize.Y / 2));
     const uint64 HalfPixels = HalfW * HalfH;
     FPassMemoryFootprint FP;
-    FP.GpuPersistentBytes = HalfPixels * 8ull * 4ull + GMaxFramesInFlight * sizeof(FReLAXViewGPU);
+    FP.GpuPersistentBytes = HalfPixels * (8ull * 4ull + 4ull * 2ull) + GMaxFramesInFlight * sizeof(FReLAXViewGPU);
     FP.GpuTransientEstBytes = HalfPixels * 8ull * 3ull;
     return FP;
 }
@@ -111,6 +115,7 @@ void FReLAXDenoiserPass::ResetHistoryResources()
     {
         HistoryRadiance[i].reset();
         DepthNormalHistory[i].reset();
+        HistoryLength[i].reset();
         bHistoryInitialized[i] = false;
     }
     CachedHalfSize = { 0, 0 };
@@ -132,24 +137,27 @@ bool FReLAXDenoiserPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 HalfW, 
 {
     if (CachedHalfSize.X == static_cast<int32>(HalfW) &&
         CachedHalfSize.Y == static_cast<int32>(HalfH) &&
-        HistoryRadiance[0] && DepthNormalHistory[0])
+        HistoryRadiance[0] && DepthNormalHistory[0] && HistoryLength[0])
     {
         return true;
     }
     ResetHistoryResources();
-    FRHITextureDesc TexDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage };
     for (uint32 i = 0; i < 2; ++i)
     {
+        FRHITextureDesc TexDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage };
         TexDesc.DebugName = "ReLAX_RadHist_" + std::to_string(i);
         HistoryRadiance[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
         TexDesc.DebugName = "ReLAX_DNHist_" + std::to_string(i);
         DepthNormalHistory[i] = RHI.CreateTexture2D(TexDesc, nullptr, 0);
+        FRHITextureDesc LenDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R32_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage };
+        LenDesc.DebugName = "ReLAX_HistLen_" + std::to_string(i);
+        HistoryLength[i] = RHI.CreateTexture2D(LenDesc, nullptr, 0);
         bHistoryInitialized[i] = false;
     }
     CachedHalfSize = { static_cast<int32>(HalfW), static_cast<int32>(HalfH) };
     HistoryReadIdx = 0;
     bHasHistory = false;
-    return HistoryRadiance[0] && DepthNormalHistory[0];
+    return HistoryRadiance[0] && DepthNormalHistory[0] && HistoryLength[0];
 }
 
 FRDGTextureHandle FReLAXDenoiserPass::AddToRDG(
@@ -157,7 +165,8 @@ FRDGTextureHandle FReLAXDenoiserPass::AddToRDG(
     const FGBufferTargets& GBuffer,
     FRDGTextureHandle RawGIIrradiance,
     const FSceneView& View,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    bool bUseBayerJitter)
 {
     if (!RawGIIrradiance.IsValid() || !GDynamicRHI || !TemporalPSO) return RawGIIrradiance;
 
@@ -180,15 +189,18 @@ FRDGTextureHandle FReLAXDenoiserPass::AddToRDG(
 
     FRDGTextureHandle CurrRadH = Builder.RegisterExternalTexture("ReLAX_CurrRad", HistoryRadiance[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
     FRDGTextureHandle CurrDNH  = Builder.RegisterExternalTexture("ReLAX_CurrDN",  DepthNormalHistory[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+    FRDGTextureHandle CurrLenH = Builder.RegisterExternalTexture("ReLAX_CurrLen", HistoryLength[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
     Builder.QueueTextureExtraction(CurrRadH, ERHIAccess::SRVCompute);
     Builder.QueueTextureExtraction(CurrDNH,  ERHIAccess::SRVCompute);
+    Builder.QueueTextureExtraction(CurrLenH, ERHIAccess::SRVCompute);
     bHistoryInitialized[CurrIdx] = true;
 
-    FRDGTextureHandle PrevRadH, PrevDNH;
+    FRDGTextureHandle PrevRadH, PrevDNH, PrevLenH;
     if (bUsePrev)
     {
         PrevRadH = Builder.RegisterExternalTexture("ReLAX_PrevRad", HistoryRadiance[PrevIdx], ERHIAccess::SRVCompute);
         PrevDNH  = Builder.RegisterExternalTexture("ReLAX_PrevDN",  DepthNormalHistory[PrevIdx], ERHIAccess::SRVCompute);
+        PrevLenH = Builder.RegisterExternalTexture("ReLAX_PrevLen", HistoryLength[PrevIdx], ERHIAccess::SRVCompute);
     }
 
     const uint32 GroupsX = (HalfW + 7u) / 8u;
@@ -204,11 +216,12 @@ FRDGTextureHandle FReLAXDenoiserPass::AddToRDG(
     {
         TempReads.push_back({ PrevRadH, ERHIAccess::SRVCompute });
         TempReads.push_back({ PrevDNH,  ERHIAccess::SRVCompute });
+        TempReads.push_back({ PrevLenH, ERHIAccess::SRVCompute });
     }
 
     Builder.AddPass("ReLAX_Temporal", TempReads,
-        { { CurrRadH, ERHIAccess::UAVCompute }, { CurrDNH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, ViewGPU, RawGIIrradiance, GBuffer, PrevRadH, PrevDNH, CurrRadH, CurrDNH, bUsePrev, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        { { CurrRadH, ERHIAccess::UAVCompute }, { CurrDNH, ERHIAccess::UAVCompute }, { CurrLenH, ERHIAccess::UAVCompute } },
+        [this, ActiveViewBuf, ViewGPU, RawGIIrradiance, GBuffer, PrevRadH, PrevDNH, PrevLenH, CurrRadH, CurrDNH, CurrLenH, bUsePrev, FrameIndex, bUseBayerJitter, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveViewBuf, &ViewGPU, sizeof(ViewGPU));
@@ -222,11 +235,15 @@ FRDGTextureHandle FReLAXDenoiserPass::AddToRDG(
         PC.GBufferBIdx        = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
         PC.PrevRadIdx         = bUsePrev ? Ctx.GetTexture(PrevRadH)->GetBindlessIndex() : Fallback;
         PC.PrevDepthNormIdx   = bUsePrev ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex()  : Fallback;
+        PC.PrevHistLenIdx     = bUsePrev ? Ctx.GetTexture(PrevLenH)->GetBindlessIndex() : Fallback;
         PC.LinearSamplerIdx   = LinearClampSampler->GetBindlessIndex();
         PC.NearestSamplerIdx  = NearestClampSampler->GetBindlessIndex();
         PC.OutRadUavIdx       = Ctx.GetTexture(CurrRadH)->GetBindlessUAVIndex();
         PC.OutDepthNormUavIdx = Ctx.GetTexture(CurrDNH)->GetBindlessUAVIndex();
+        PC.OutHistLenUavIdx   = Ctx.GetTexture(CurrLenH)->GetBindlessUAVIndex();
         PC.bHasHistory        = bUsePrev ? 1u : 0u;
+        PC.FrameIndex         = static_cast<uint32>(FrameIndex);
+        PC.bUseBayerJitter    = bUseBayerJitter ? 1u : 0u;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1u);
     });
@@ -234,9 +251,9 @@ FRDGTextureHandle FReLAXDenoiserPass::AddToRDG(
     auto AddAtrous = [&](const char* Name, FRDGTextureHandle Src, FRDGTextureHandle Dst, uint32 Step)
     {
         Builder.AddPass(Name,
-            { { Src, ERHIAccess::SRVCompute }, { CurrDNH, ERHIAccess::SRVCompute } },
+            { { Src, ERHIAccess::SRVCompute }, { CurrDNH, ERHIAccess::SRVCompute }, { CurrLenH, ERHIAccess::SRVCompute } },
             { { Dst, ERHIAccess::UAVCompute } },
-            [this, ActiveViewBuf, Src, CurrDNH, Dst, Step, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+            [this, ActiveViewBuf, Src, CurrDNH, CurrLenH, Dst, Step, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             Cmd.SetComputePipeline(AtrousPSO);
@@ -244,6 +261,7 @@ FRDGTextureHandle FReLAXDenoiserPass::AddToRDG(
             PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
             PC.SrcRadIdx    = Ctx.GetTexture(Src)->GetBindlessIndex();
             PC.DepthNormIdx = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
+            PC.HistLenIdx   = Ctx.GetTexture(CurrLenH)->GetBindlessIndex();
             PC.OutRadUavIdx = Ctx.GetTexture(Dst)->GetBindlessUAVIndex();
             PC.StepSize     = Step;
             Cmd.SetPushConstants(&PC, sizeof(PC));

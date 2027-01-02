@@ -166,6 +166,10 @@ void MainMS(
     {
         FShadowDepthOut Out;
         Out.Position = gsShadowClipPos[v];
+        if (View.ViewOriginAndFlags.w < 0.5)
+        {
+            Out.Position.z = min(Out.Position.z, Out.Position.w);
+        }
         Out.UV = gsShadowVertUV[v];
         Out.MaterialIndex = ML.MaterialIndex;
         OutVerts[v] = Out;
@@ -204,6 +208,10 @@ FShadowDepthOut IndirectVS(FShadowVSInput Input, uint MeshletInstID : SV_Instanc
 
     FShadowDepthOut Out;
     Out.Position = mul(ViewProj, mul(WorldMat, float4(Input.Position, 1.0)));
+    if (View.ViewOriginAndFlags.w < 0.5)
+    {
+        Out.Position.z = min(Out.Position.z, Out.Position.w);
+    }
     Out.UV = Input.UV;
     Out.MaterialIndex = ML.MaterialIndex;
     return Out;

@@ -147,10 +147,20 @@ bool TestSphereVSMDirtyPages(
     return false;
 }
 
-float ComputeProjectedErrorPx(float3 WorldCenter, float ErrorWorld, in FVisCullCameraGPU CamU, float ProjScaleY)
+float ComputeProjectedErrorPx(float3 WorldCenter, float WorldRadius, float ErrorWorld, in FVisCullCameraGPU CamU, float ProjScaleY)
 {
-    float Dist = max(length(WorldCenter - CamU.CameraPos), CamU.CurrNearZ);
+    float Dist = max(length(WorldCenter - CamU.CameraPos) - WorldRadius, CamU.CurrNearZ);
     return (ErrorWorld / Dist) * ProjScaleY;
+}
+
+bool IsUniformScale(float4x4 M)
+{
+    float Sx = length(float3(M._11, M._21, M._31));
+    float Sy = length(float3(M._12, M._22, M._32));
+    float Sz = length(float3(M._13, M._23, M._33));
+    float MinS = max(min(min(Sx, Sy), Sz), 1e-5);
+    float MaxS = max(max(Sx, Sy), Sz);
+    return (MaxS / MinS) <= 1.05;
 }
 
 float ComputeProjectedErrorPxBound(float3 WorldCenter, float WorldRadius, float ErrorWorld, in FVisCullCameraGPU CamU, float ProjScaleY, bool bUpperBound)
@@ -298,11 +308,30 @@ void InstanceCullCS(uint3 DTid : SV_DispatchThreadID)
     {
         float CurrScale = MaxAxisScale(CurrM);
         float PrevScale = MaxAxisScale(PrevM);
-        float3 TransDelta = float3(PrevM._14 - CurrM._14, PrevM._24 - CurrM._24, PrevM._34 - CurrM._34);
-        float3 PrevCenter = Center + TransDelta;
-        float RotDelta = length(float3(PrevM._11 - CurrM._11, PrevM._21 - CurrM._21, PrevM._31 - CurrM._31)) +
-                         length(float3(PrevM._12 - CurrM._12, PrevM._22 - CurrM._22, PrevM._32 - CurrM._32));
-        float ConservativePrevR = Radius * (max(PrevScale, CurrScale) / max(CurrScale, 1e-4)) * (1.0 + min(RotDelta, 1.0));
+        float3 CurrTrans = float3(CurrM._14, CurrM._24, CurrM._34);
+        float3 DeltaC = Center - CurrTrans;
+        float3x3 CurrR = (float3x3)CurrM;
+        float DetR = determinant(CurrR);
+        float3 PrevCenter = Center + float3(PrevM._14 - CurrM._14, PrevM._24 - CurrM._24, PrevM._34 - CurrM._34);
+        float ConservativePrevR = Radius * (max(PrevScale, CurrScale) / max(CurrScale, 1e-4));
+        if (abs(DetR) > 1e-6)
+        {
+            float3 C0 = float3(CurrR._11, CurrR._21, CurrR._31);
+            float3 C1 = float3(CurrR._12, CurrR._22, CurrR._32);
+            float3 C2 = float3(CurrR._13, CurrR._23, CurrR._33);
+            float InvDet = 1.0 / DetR;
+            float3 LocalC = float3(
+                dot(cross(C1, C2), DeltaC),
+                dot(cross(C2, C0), DeltaC),
+                dot(cross(C0, C1), DeltaC)) * InvDet;
+            PrevCenter = mul(PrevM, float4(LocalC, 1.0)).xyz;
+        }
+        else
+        {
+            float RotDelta = length(float3(PrevM._11 - CurrM._11, PrevM._21 - CurrM._21, PrevM._31 - CurrM._31)) +
+                             length(float3(PrevM._12 - CurrM._12, PrevM._22 - CurrM._22, PrevM._32 - CurrM._32));
+            ConservativePrevR *= (1.0 + min(RotDelta, 2.0));
+        }
 
         if (!TestSphereHiZ(CamU, PrevCenter, ConservativePrevR, true))
         {
@@ -415,7 +444,8 @@ void HierarchyCullCS(uint3 DTid : SV_DispatchThreadID)
     FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
     FGPUCandidateNode Entry = QueueInBuf.Load<FGPUCandidateNode>(QueueIdx * sizeof(FGPUCandidateNode));
     FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Entry.InstanceID * sizeof(FGPUSceneInstance));
-    FGPUBVHNode Node = BVHBuf.Load<FGPUBVHNode>(Entry.NodeIndex * sizeof(FGPUBVHNode));
+    uint CleanNodeIdx = Entry.NodeIndex & (~kCandidateNodeShadowOnlyFlag);
+    FGPUBVHNode Node = BVHBuf.Load<FGPUBVHNode>(CleanNodeIdx * sizeof(FGPUBVHNode));
 
     float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
     float MaxScale = MaxAxisScale(WorldM);
@@ -643,8 +673,10 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
             }
             if (ReadInstID != 0xFFFFFFFFu)
             {
+                DeviceMemoryBarrier();
                 uint ReadNodeIdx = 0u;
                 RingQ.InterlockedAdd(SlotByteOff + 4u, 0u, ReadNodeIdx);
+                DeviceMemoryBarrier();
                 uint DummyClr = 0u;
                 RingQ.InterlockedExchange(SlotByteOff + 0u, 0xFFFFFFFFu, DummyClr);
                 Entry.InstanceID = ReadInstID;
@@ -723,18 +755,16 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
                 uint Count = Node.ChildCount & 0x7FFFFFFFu;
                 if ((Node.ChildCount & 0x80000000u) != 0u)
                 {
-                    float LeafPri = ComputeProjectedErrorPx(WorldC, max(Node.MinLODError, 0.01) * MaxScale, CamU, max(PC.ProjScaleY, 1.0));
+                    float LeafPri = ComputeProjectedErrorPx(WorldC, WorldR, max(Node.MinLODError, 0.01) * MaxScale, CamU, max(PC.ProjScaleY, 1.0));
                     uint ResolvedCount = 0u;
                     if (Count > 0u && CheckOrRequestNaniteClusterPage(Node.ChildOffset, Entry.InstanceID, LeafPri))
                     {
                         ResolvedCount = Count;
                     }
-                    else if (Entry.InstanceID < Cap && Inst.MeshletCount > 0u)
+                    else if (Inst.MeshletCount > 0u)
                     {
-                        // Coarse Root Page fallback: emit resident coarse cluster at end of model's DAG while fine 128KB page streams in!
-                        uint FallbackCluster = Inst.MeshletOffset + Inst.MeshletCount - 1u;
-                        Node.ChildOffset = FallbackCluster;
-                        ResolvedCount = 1u;
+                        // Keep resident root/coarse cluster emitted safely while fine 128KB page streams in
+                        ResolvedCount = Count;
                     }
                     if ((ViewMask & 1u) != 0u) SpawnLeaf = ResolvedCount;
                     if ((ViewMask & 2u) != 0u) SpawnShadowLeaf = ResolvedCount;
@@ -796,29 +826,43 @@ void PersistentHierarchyCullCS(uint3 GTid : SV_GroupThreadID)
             }
         }
 
-        // 2. Coalesce internal child BVH node pushes back into MPMP ring queue
+        // 2. Coalesce internal child BVH node pushes back into MPMP ring queue (with wraparound capacity guard)
         uint ChildWaveOff = WavePrefixSum(SpawnInternal);
         uint ChildWaveTot = WaveActiveSum(SpawnInternal);
         uint ChildBase    = 0u;
+        bool bHasRoom     = true;
         if (WaveIsFirstLane() && ChildWaveTot > 0u)
         {
-            uint DummyAct = 0u;
-            // Increment ActiveItems BEFORE retiring parent so ActiveItems never hits 0 prematurely!
-            StateB.InterlockedAdd(8u, ChildWaveTot, DummyAct);
-            StateB.InterlockedAdd(4u, ChildWaveTot, ChildBase);
+            uint CurHead = 0u;
+            uint CurTail = 0u;
+            StateB.InterlockedAdd(0u, 0u, CurHead);
+            StateB.InterlockedAdd(4u, 0u, CurTail);
+            if ((CurTail - CurHead) + ChildWaveTot >= Cap)
+            {
+                bHasRoom = false;
+            }
+            else
+            {
+                uint DummyAct = 0u;
+                StateB.InterlockedAdd(8u, ChildWaveTot, DummyAct);
+                StateB.InterlockedAdd(4u, ChildWaveTot, ChildBase);
+            }
         }
+        bHasRoom = (WaveReadLaneFirst(bHasRoom ? 1u : 0u) != 0u);
         uint MyChildBase = WaveReadLaneFirst(ChildBase) + ChildWaveOff;
-        for (uint kc = 0u; kc < SpawnInternal; ++kc)
+        if (bHasRoom)
         {
-            uint RingOut = (MyChildBase + kc) % Cap;
-            uint OutByteOff = RingOut * sizeof(FGPUCandidateNode);
-            uint PackedChildNode = ((Node.ChildOffset + kc) & (~kCandidateNodeShadowOnlyFlag)) | ChildNodeFlags;
-            uint DummyW0 = 0u;
-            uint DummyW1 = 0u;
-            // Write NodeIndex BEFORE releasing InstanceID (!= 0xFFFFFFFFu) so consumers see a complete entry!
-            RingQ.InterlockedExchange(OutByteOff + 4u, PackedChildNode, DummyW0);
-            DeviceMemoryBarrier();
-            RingQ.InterlockedExchange(OutByteOff + 0u, Entry.InstanceID, DummyW1);
+            for (uint kc = 0u; kc < SpawnInternal; ++kc)
+            {
+                uint RingOut = (MyChildBase + kc) % Cap;
+                uint OutByteOff = RingOut * sizeof(FGPUCandidateNode);
+                uint PackedChildNode = ((Node.ChildOffset + kc) & (~kCandidateNodeShadowOnlyFlag)) | ChildNodeFlags;
+                uint DummyW0 = 0u;
+                uint DummyW1 = 0u;
+                RingQ.InterlockedExchange(OutByteOff + 4u, PackedChildNode, DummyW0);
+                DeviceMemoryBarrier();
+                RingQ.InterlockedExchange(OutByteOff + 0u, Entry.InstanceID, DummyW1);
+            }
         }
 
         DeviceMemoryBarrierWithGroupSync();
@@ -865,8 +909,8 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
     // ParentErrPx uses ParentLODBounds so Child.ParentErrPx == Parent.SelfErrPx bit-for-bit.
     float3 SelfLODWorldC = mul(WorldM, float4(Info.SelfLODBoundsCenter[0], Info.SelfLODBoundsCenter[1], Info.SelfLODBoundsCenter[2], 1.0)).xyz;
     float3 ParentLODWorldC = mul(WorldM, float4(Info.ParentLODBoundsCenter[0], Info.ParentLODBoundsCenter[1], Info.ParentLODBoundsCenter[2], 1.0)).xyz;
-    float SelfErrPx = (Info.LODError <= 0.0) ? 0.0 : ComputeProjectedErrorPx(SelfLODWorldC, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
-    float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(ParentLODWorldC, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
+    float SelfErrPx = (Info.LODError <= 0.0) ? 0.0 : ComputeProjectedErrorPx(SelfLODWorldC, Info.SelfLODBoundsRadius * MaxScale, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
+    float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(ParentLODWorldC, Info.ParentLODBoundsRadius * MaxScale, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
     if (!(SelfErrPx <= PC.PixelErrorThreshold && ParentErrPx > PC.PixelErrorThreshold))
     {
         return;
@@ -879,7 +923,7 @@ void Phase1ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    if ((PC.Flags & 8u) != 0u && ML.ConeCutoff < 0.999)
+    if ((PC.Flags & 8u) != 0u && ML.ConeCutoff < 0.999 && IsUniformScale(WorldM))
     {
         float3x3 M3 = (float3x3)WorldM;
         if (determinant(M3) > 1e-6)
@@ -1010,8 +1054,8 @@ void Phase2ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
         FGPUClusterLODInfo Info = LODInfoBuf.Load<FGPUClusterLODInfo>(Cand.GlobalMeshletID * sizeof(FGPUClusterLODInfo));
         float3 SelfLODWorldC = mul(WorldM, float4(Info.SelfLODBoundsCenter[0], Info.SelfLODBoundsCenter[1], Info.SelfLODBoundsCenter[2], 1.0)).xyz;
         float3 ParentLODWorldC = mul(WorldM, float4(Info.ParentLODBoundsCenter[0], Info.ParentLODBoundsCenter[1], Info.ParentLODBoundsCenter[2], 1.0)).xyz;
-        float SelfErrPx = (Info.LODError <= 0.0) ? 0.0 : ComputeProjectedErrorPx(SelfLODWorldC, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
-        float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(ParentLODWorldC, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
+        float SelfErrPx = (Info.LODError <= 0.0) ? 0.0 : ComputeProjectedErrorPx(SelfLODWorldC, Info.SelfLODBoundsRadius * MaxScale, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
+        float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(ParentLODWorldC, Info.ParentLODBoundsRadius * MaxScale, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
         if (!(SelfErrPx <= PC.PixelErrorThreshold && ParentErrPx > PC.PixelErrorThreshold))
         {
             return;
@@ -1019,6 +1063,24 @@ void Phase2ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
     }
     float3 WorldC = mul(WorldM, float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], 1.0)).xyz;
     float WorldR = ML.BoundsRadius * MaxScale;
+    if (!TestSphereFrustum(CamU, WorldC, WorldR))
+    {
+        return;
+    }
+    if ((PC.Flags & 8u) != 0u && ML.ConeCutoff < 0.999 && IsUniformScale(WorldM))
+    {
+        float3x3 M3 = (float3x3)WorldM;
+        if (determinant(M3) > 1e-6)
+        {
+            float3 WorldAxis = TransformLocalNormalToWorld(float3(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2]), WorldM);
+            float3 WorldApex = mul(WorldM, float4(ML.ConeApex[0], ML.ConeApex[1], ML.ConeApex[2], 1.0)).xyz;
+            float3 ToCam = normalize(WorldApex - CamU.CameraPos);
+            if (dot(ToCam, WorldAxis) >= ML.ConeCutoff)
+            {
+                return;
+            }
+        }
+    }
 
     if (!TestSphereHiZ(CamU, WorldC, WorldR, false))
     {

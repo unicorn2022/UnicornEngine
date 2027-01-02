@@ -4,18 +4,6 @@
 
 namespace
 {
-    struct FBloomPC
-    {
-        uint32 SrcTexIdx;
-        uint32 PrevMipTexIdx;
-        uint32 DstUavIdx;
-        uint32 SamplerIdx;
-        uint32 DstWidth;
-        uint32 DstHeight;
-        float Threshold;
-        float FilterRadius;
-    };
-
     struct FToneMapPC
     {
         uint32 HDRTexIdx;
@@ -48,12 +36,10 @@ FToneMappingPass::FToneMappingPass()
     };
 }
 
-FPassMemoryFootprint FToneMappingPass::GetMemoryFootprint(const FIntPoint& ViewportSize) const
+FPassMemoryFootprint FToneMappingPass::GetMemoryFootprint(const FIntPoint& /*ViewportSize*/) const
 {
-    const uint64 BW = static_cast<uint64>(std::max(1, ViewportSize.X / 4));
-    const uint64 BH = static_cast<uint64>(std::max(1, ViewportSize.Y / 4));
-    FPassMemoryFootprint FP;
-    FP.GpuTransientEstBytes = bEnableBloom ? (BW * BH * 8ull * 2ull) : 0ull;
+    FPassMemoryFootprint FP{};
+    FP.GpuTransientEstBytes = 0ull;
     return FP;
 }
 
@@ -70,10 +56,7 @@ bool FToneMappingPass::Initialize(FDynamicRHI& RHI, EPixelFormat OutputFormat)
         VSOut = SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.usf", "MainVS", EShaderFrequency::Vertex });
         PSOut = SCM.CompileShader({ "/Features/PostProcess/ToneMappingACES.usf", "MainPS", EShaderFrequency::Pixel });
     }
-    const auto ExtOut  = SCM.CompileShader({ "/Features/PostProcess/Bloom.usf", "BloomExtractCS",    EShaderFrequency::Compute });
-    const auto DownOut = SCM.CompileShader({ "/Features/PostProcess/Bloom.usf", "BloomDownsampleCS", EShaderFrequency::Compute });
-    const auto UpOut   = SCM.CompileShader({ "/Features/PostProcess/Bloom.usf", "BloomUpsampleCS",   EShaderFrequency::Compute });
-    if (!VSOut.bSuccess || !PSOut.bSuccess || !ExtOut.bSuccess || !DownOut.bSuccess || !UpOut.bSuccess)
+    if (!VSOut.bSuccess || !PSOut.bSuccess)
     {
         return false;
     }
@@ -92,21 +75,11 @@ bool FToneMappingPass::Initialize(FDynamicRHI& RHI, EPixelFormat OutputFormat)
     PDesc.DebugName = "ACESToneMappingPSO";
     ToneMapPSO = RHI.CreateGraphicsPipelineState(PDesc);
 
-    BloomExtractPSO = RHI.CreateComputePipelineState(
-        RHI.CreateShader(EShaderFrequency::Compute, ExtOut.SpirvBytes, "BloomExtractCS", "BloomExtract_CS"), "BloomExtract_PSO");
-    BloomDownsamplePSO = RHI.CreateComputePipelineState(
-        RHI.CreateShader(EShaderFrequency::Compute, DownOut.SpirvBytes, "BloomDownsampleCS", "BloomDownsample_CS"), "BloomDownsample_PSO");
-    BloomUpsamplePSO = RHI.CreateComputePipelineState(
-        RHI.CreateShader(EShaderFrequency::Compute, UpOut.SpirvBytes, "BloomUpsampleCS", "BloomUpsample_CS"), "BloomUpsample_PSO");
-
-    return ToneMapPSO && BloomExtractPSO && BloomDownsamplePSO && BloomUpsamplePSO && LinearSampler;
+    return ToneMapPSO && LinearSampler;
 }
 
 void FToneMappingPass::Shutdown()
 {
-    BloomUpsamplePSO.reset();
-    BloomDownsamplePSO.reset();
-    BloomExtractPSO.reset();
     ToneMapPSO.reset();
     LinearSampler.reset();
 }
@@ -118,105 +91,12 @@ void FToneMappingPass::AddToRDG(
     const FSceneView& View,
     FRDGTextureHandle ExternalBloomHDR,
     FRDGBufferHandle ExposureStateBuffer,
-    bool bExternalBloomControlled,
+    bool /*bExternalBloomControlled*/,
     float ExternalBloomIntensity)
 {
     const float EffectiveBloomIntensity = (ExternalBloomIntensity >= 0.0f) ? ExternalBloomIntensity : BloomIntensity;
-    const bool bRunLegacyBloom = !bExternalBloomControlled &&
-        bEnableBloom && BloomIntensity > 0.001f && BloomExtractPSO && BloomDownsamplePSO && BloomUpsamplePSO;
-    static constexpr uint32 NumBloomMips = 5;
-    FRDGTextureHandle FinalBloom = ExternalBloomHDR;
-    bool bUseBloom = bExternalBloomControlled
-        ? (ExternalBloomHDR.IsValid() && EffectiveBloomIntensity > 0.001f)
-        : false;
-
-    if (bRunLegacyBloom)
-    {
-        const ETextureUsageFlags BFlags = ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled;
-        uint32 MW[NumBloomMips]{};
-        uint32 MH[NumBloomMips]{};
-        FRDGTextureHandle DownMips[NumBloomMips]{};
-        FRDGTextureHandle UpMips[NumBloomMips]{};
-
-        uint32 CurW = static_cast<uint32>(std::max(1, View.ViewportSize.X));
-        uint32 CurH = static_cast<uint32>(std::max(1, View.ViewportSize.Y));
-        for (uint32 m = 0; m < NumBloomMips; ++m)
-        {
-            CurW = std::max(1u, CurW / 2u);
-            CurH = std::max(1u, CurH / 2u);
-            MW[m] = CurW;
-            MH[m] = CurH;
-            DownMips[m] = Builder.CreateTexture(
-                FString("Bloom_Mip") + std::to_string(m),
-                { MW[m], MH[m], 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, BFlags });
-        }
-        for (uint32 m = 0; m < NumBloomMips - 1; ++m)
-        {
-            UpMips[m] = Builder.CreateTexture(
-                FString("Bloom_Up") + std::to_string(m),
-                { MW[m], MH[m], 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, BFlags });
-        }
-
-        // Extract Mip 0 (1/2 res) with Karis average
-        Builder.AddPass("Bloom_Extract",
-            { { SceneColorHDR, ERHIAccess::SRVCompute } },
-            { { DownMips[0], ERHIAccess::UAVCompute } },
-            [this, SceneColorHDR, Dst = DownMips[0], W = MW[0], H = MH[0]](FRDGPassExecuteContext& Ctx)
-        {
-            auto& Cmd = Ctx.RHICmdList;
-            Cmd.SetComputePipeline(BloomExtractPSO);
-            const uint32 SrcIdx = Ctx.GetTexture(SceneColorHDR)->GetBindlessIndex();
-            FBloomPC PC{ SrcIdx, SrcIdx, Ctx.GetTexture(Dst)->GetBindlessUAVIndex(),
-                         LinearSampler->GetBindlessIndex(), W, H, BloomThreshold, 1.0f };
-            Cmd.SetPushConstants(&PC, sizeof(PC));
-            Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
-        });
-
-        // Progressive 13-tap Jimenez downsample: Mip 0 -> 1 -> 2 -> 3 -> 4
-        for (uint32 m = 1; m < NumBloomMips; ++m)
-        {
-            const FString PassName = FString("Bloom_Downsample_") + std::to_string(m);
-            Builder.AddPass(PassName.c_str(),
-                { { DownMips[m - 1], ERHIAccess::SRVCompute } },
-                { { DownMips[m], ERHIAccess::UAVCompute } },
-                [this, Src = DownMips[m - 1], Dst = DownMips[m], W = MW[m], H = MH[m]](FRDGPassExecuteContext& Ctx)
-            {
-                auto& Cmd = Ctx.RHICmdList;
-                Cmd.SetComputePipeline(BloomDownsamplePSO);
-                const uint32 SrcIdx = Ctx.GetTexture(Src)->GetBindlessIndex();
-                FBloomPC PC{ SrcIdx, SrcIdx, Ctx.GetTexture(Dst)->GetBindlessUAVIndex(),
-                             LinearSampler->GetBindlessIndex(), W, H, 0.0f, 1.0f };
-                Cmd.SetPushConstants(&PC, sizeof(PC));
-                Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
-            });
-        }
-
-        // Progressive circular 3x3 Tent upsample: Mip 4 -> Up3 -> Up2 -> Up1 -> Up0
-        FRDGTextureHandle LowTex = DownMips[NumBloomMips - 1];
-        for (int32 m = static_cast<int32>(NumBloomMips) - 2; m >= 0; --m)
-        {
-            const FString PassName = FString("Bloom_Upsample_") + std::to_string(m);
-            FRDGTextureHandle CurrMip = DownMips[m];
-            FRDGTextureHandle DstUp = UpMips[m];
-            Builder.AddPass(PassName.c_str(),
-                { { LowTex, ERHIAccess::SRVCompute }, { CurrMip, ERHIAccess::SRVCompute } },
-                { { DstUp, ERHIAccess::UAVCompute } },
-                [this, LowTex, CurrMip, DstUp, W = MW[m], H = MH[m]](FRDGPassExecuteContext& Ctx)
-            {
-                auto& Cmd = Ctx.RHICmdList;
-                Cmd.SetComputePipeline(BloomUpsamplePSO);
-                FBloomPC PC{ Ctx.GetTexture(LowTex)->GetBindlessIndex(),
-                             Ctx.GetTexture(CurrMip)->GetBindlessIndex(),
-                             Ctx.GetTexture(DstUp)->GetBindlessUAVIndex(),
-                             LinearSampler->GetBindlessIndex(), W, H, 0.0f, 1.0f };
-                Cmd.SetPushConstants(&PC, sizeof(PC));
-                Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
-            });
-            LowTex = DstUp;
-        }
-        FinalBloom = UpMips[0];
-        bUseBloom = true;
-    }
+    const FRDGTextureHandle FinalBloom = ExternalBloomHDR;
+    const bool bUseBloom = bEnableBloom && FinalBloom.IsValid() && EffectiveBloomIntensity > 0.001f;
 
     TArray<FRDGTextureUsage> Reads = { { SceneColorHDR, ERHIAccess::SRVGraphics } };
     if (bUseBloom) Reads.push_back({ FinalBloom, ERHIAccess::SRVGraphics });

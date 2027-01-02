@@ -19,7 +19,9 @@ public:
     FRDGTextureHandle AddToRDG(
         FRDGBuilder& Builder,
         FRDGTextureHandle SceneHDR,
-        const FSceneView& View);
+        const FSceneView& View,
+        FRDGBufferHandle ExposureStateBuf = {},
+        float ManualExposure = 1.0f);
 
     float BloomThreshold = 1.15f;
     float SoftKnee = 0.50f;
@@ -30,5 +32,6 @@ private:
     FRenderPassDesc Desc;
     FRHISamplerRef LinearSampler;
     FRHIComputePipelineStateRef SPDDownsamplePSO;
+    FRHIComputePipelineStateRef BloomDownsamplePSO;
     FRHIComputePipelineStateRef BloomUpsamplePSO;
 };

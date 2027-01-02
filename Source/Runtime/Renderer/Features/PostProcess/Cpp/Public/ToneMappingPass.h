@@ -33,7 +33,4 @@ private:
     FRenderPassDesc Desc;
     FRHISamplerRef LinearSampler;
     FRHIGraphicsPipelineStateRef ToneMapPSO;
-    FRHIComputePipelineStateRef BloomExtractPSO;
-    FRHIComputePipelineStateRef BloomDownsamplePSO;
-    FRHIComputePipelineStateRef BloomUpsamplePSO;
 };

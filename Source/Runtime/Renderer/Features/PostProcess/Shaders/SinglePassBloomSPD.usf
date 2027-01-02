@@ -1,7 +1,10 @@
 // ============================================================================
 // UE 5.9 Single-Pass Downsample (SPD) Karis-Weighted Energy-Preserving Bloom
+// - Threshold evaluated in exposed HDR space; normalized Karis average
+// - NPOT-safe mip bounds & zero arbitrary 256.0 clip
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
 
 struct FBloomSPDPC
 {
@@ -15,6 +18,8 @@ struct FBloomSPDPC
     uint Mip0Height;
     float BloomThreshold;
     float SoftKnee;
+    uint ExposureStateBufIdx;
+    float ManualExposure;
 };
 
 [[vk::push_constant]]
@@ -22,20 +27,20 @@ ConstantBuffer<FBloomSPDPC> PC;
 
 groupshared float3 gsBloomTile[16][16];
 
-float3 SoftThresholdKaris(float3 C, float Threshold, float Knee)
+float BloomKarisWeight(float3 C)
 {
-    C = float3(
-        (C.r >= 0.0 && C.r <= 65504.0) ? C.r : 0.0,
-        (C.g >= 0.0 && C.g <= 65504.0) ? C.g : 0.0,
-        (C.b >= 0.0 && C.b <= 65504.0) ? C.b : 0.0);
-    C = clamp(C, float3(0.0, 0.0, 0.0), float3(256.0, 256.0, 256.0));
-    float Brightness = max(C.r, max(C.g, C.b));
+    return 1.0 / (1.0 + dot(C, float3(0.2126, 0.7152, 0.0722)));
+}
+
+float3 ExtractExposedThreshold(float3 C, float EffExp, float Threshold, float Knee)
+{
+    C = all(isfinite(C)) ? max(C, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
+    float3 ExpC = C * EffExp;
+    float Brightness = max(ExpC.r, max(ExpC.g, ExpC.b));
     float Soft = clamp(Brightness - Threshold + Knee, 0.0, 2.0 * Knee);
     Soft = (Soft * Soft) / max(4.0 * Knee, 1e-4);
     float Contrib = max(Soft, Brightness - Threshold) / max(Brightness, 1e-4);
-    float3 Bright = C * max(Contrib, 0.0);
-    float KarisW = 1.0 / (1.0 + dot(Bright, float3(0.2126, 0.7152, 0.0722)));
-    return Bright * KarisW;
+    return ExpC * max(Contrib, 0.0);
 }
 
 [numthreads(16, 16, 1)]
@@ -44,66 +49,91 @@ void SinglePassBloomDownsampleCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupTh
     Texture2D SrcTex     = BindlessTextures[NonUniformResourceIndex(PC.SrcHDRTexIdx)];
     SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
 
-    uint2 M0Coord = min(DTid.xy, uint2(max(PC.Mip0Width, 1u) - 1u, max(PC.Mip0Height, 1u) - 1u));
-    float2 UV = (float2(M0Coord) + 0.5) / float2(float(max(PC.Mip0Width, 1u)), float(max(PC.Mip0Height, 1u)));
-    float2 Texel = 0.5 / float2(float(max(PC.Mip0Width, 1u)), float(max(PC.Mip0Height, 1u)));
+    float AutoScale = 1.0;
+    if (PC.ExposureStateBufIdx != 0xFFFFFFFFu)
+    {
+        FAutoExposureStateGPU ExpState = BindlessBuffers[NonUniformResourceIndex(PC.ExposureStateBufIdx)].Load<FAutoExposureStateGPU>(0u);
+        if (isfinite(ExpState.CurrentExposureScale) && ExpState.CurrentExposureScale >= 0.05 && ExpState.CurrentExposureScale <= 16.0)
+        {
+            AutoScale = ExpState.CurrentExposureScale;
+        }
+    }
+    float EffExp = max(PC.ManualExposure * AutoScale, 1e-4);
 
-    float3 A = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV + float2(-Texel.x, -Texel.y), 0).rgb, PC.BloomThreshold, PC.SoftKnee);
-    float3 B = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV + float2( Texel.x, -Texel.y), 0).rgb, PC.BloomThreshold, PC.SoftKnee);
-    float3 C = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV + float2(-Texel.x,  Texel.y), 0).rgb, PC.BloomThreshold, PC.SoftKnee);
-    float3 D = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV + float2( Texel.x,  Texel.y), 0).rgb, PC.BloomThreshold, PC.SoftKnee);
-    float3 E = SoftThresholdKaris(SrcTex.SampleLevel(LinSamp, UV, 0).rgb, PC.BloomThreshold, PC.SoftKnee);
+    uint M0W = max(PC.Mip0Width, 1u);
+    uint M0H = max(PC.Mip0Height, 1u);
+    uint2 M0Coord = min(DTid.xy, uint2(M0W - 1u, M0H - 1u));
+    float2 UV = (float2(M0Coord) + 0.5) / float2(float(M0W), float(M0H));
+    float2 Texel = 0.5 / float2(float(M0W), float(M0H));
 
-    float3 M0 = (A + B + C + D) * 0.125 + E * 0.5;
+    float3 A = ExtractExposedThreshold(SrcTex.SampleLevel(LinSamp, UV + float2(-Texel.x, -Texel.y), 0).rgb, EffExp, PC.BloomThreshold, PC.SoftKnee);
+    float3 B = ExtractExposedThreshold(SrcTex.SampleLevel(LinSamp, UV + float2( Texel.x, -Texel.y), 0).rgb, EffExp, PC.BloomThreshold, PC.SoftKnee);
+    float3 C = ExtractExposedThreshold(SrcTex.SampleLevel(LinSamp, UV + float2(-Texel.x,  Texel.y), 0).rgb, EffExp, PC.BloomThreshold, PC.SoftKnee);
+    float3 D = ExtractExposedThreshold(SrcTex.SampleLevel(LinSamp, UV + float2( Texel.x,  Texel.y), 0).rgb, EffExp, PC.BloomThreshold, PC.SoftKnee);
+    float3 E = ExtractExposedThreshold(SrcTex.SampleLevel(LinSamp, UV, 0).rgb, EffExp, PC.BloomThreshold, PC.SoftKnee);
+
+    // Properly normalized Karis average (divide back into scene-linear HDR units)
+    float wA = 0.125 * BloomKarisWeight(A);
+    float wB = 0.125 * BloomKarisWeight(B);
+    float wC = 0.125 * BloomKarisWeight(C);
+    float wD = 0.125 * BloomKarisWeight(D);
+    float wE = 0.500 * BloomKarisWeight(E);
+    float3 M0 = ((A * wA + B * wB + C * wC + D * wD + E * wE) / max(wA + wB + wC + wD + wE, 1e-6)) / EffExp;
     gsBloomTile[GTid.y][GTid.x] = M0;
 
-    if (DTid.x < PC.Mip0Width && DTid.y < PC.Mip0Height)
+    if (DTid.x < M0W && DTid.y < M0H)
     {
         BindlessStorageImages[NonUniformResourceIndex(PC.Mip0UavIdx)][DTid.xy] = float4(M0, 1.0);
     }
     GroupMemoryBarrierWithGroupSync();
 
+    uint M1W = max((M0W + 1u) >> 1u, 1u);
+    uint M1H = max((M0H + 1u) >> 1u, 1u);
     if (GTid.x < 8u && GTid.y < 8u)
     {
-        float3 M1 = 0.25 * (
-            gsBloomTile[GTid.y * 2u][GTid.x * 2u] +
-            gsBloomTile[GTid.y * 2u][GTid.x * 2u + 1u] +
-            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u] +
-            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u + 1u]);
+        uint maxX = (M0W > Gid.x * 16u) ? min(15u, M0W - Gid.x * 16u - 1u) : 0u;
+        uint maxY = (M0H > Gid.y * 16u) ? min(15u, M0H - Gid.y * 16u - 1u) : 0u;
+        uint x0 = min(GTid.x * 2u, maxX), x1 = min(GTid.x * 2u + 1u, maxX);
+        uint y0 = min(GTid.y * 2u, maxY), y1 = min(GTid.y * 2u + 1u, maxY);
+        float3 M1 = 0.25 * (gsBloomTile[y0][x0] + gsBloomTile[y0][x1] + gsBloomTile[y1][x0] + gsBloomTile[y1][x1]);
         gsBloomTile[GTid.y][GTid.x] = M1;
         uint2 C1 = Gid.xy * 8u + GTid.xy;
-        if (C1.x < max(PC.Mip0Width >> 1u, 1u) && C1.y < max(PC.Mip0Height >> 1u, 1u))
+        if (C1.x < M1W && C1.y < M1H)
         {
             BindlessStorageImages[NonUniformResourceIndex(PC.Mip1UavIdx)][C1] = float4(M1, 1.0);
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
+    uint M2W = max((M1W + 1u) >> 1u, 1u);
+    uint M2H = max((M1H + 1u) >> 1u, 1u);
     if (GTid.x < 4u && GTid.y < 4u)
     {
-        float3 M2 = 0.25 * (
-            gsBloomTile[GTid.y * 2u][GTid.x * 2u] +
-            gsBloomTile[GTid.y * 2u][GTid.x * 2u + 1u] +
-            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u] +
-            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u + 1u]);
+        uint maxX = (M1W > Gid.x * 8u) ? min(7u, M1W - Gid.x * 8u - 1u) : 0u;
+        uint maxY = (M1H > Gid.y * 8u) ? min(7u, M1H - Gid.y * 8u - 1u) : 0u;
+        uint x0 = min(GTid.x * 2u, maxX), x1 = min(GTid.x * 2u + 1u, maxX);
+        uint y0 = min(GTid.y * 2u, maxY), y1 = min(GTid.y * 2u + 1u, maxY);
+        float3 M2 = 0.25 * (gsBloomTile[y0][x0] + gsBloomTile[y0][x1] + gsBloomTile[y1][x0] + gsBloomTile[y1][x1]);
         gsBloomTile[GTid.y][GTid.x] = M2;
         uint2 C2 = Gid.xy * 4u + GTid.xy;
-        if (C2.x < max(PC.Mip0Width >> 2u, 1u) && C2.y < max(PC.Mip0Height >> 2u, 1u))
+        if (C2.x < M2W && C2.y < M2H)
         {
             BindlessStorageImages[NonUniformResourceIndex(PC.Mip2UavIdx)][C2] = float4(M2, 1.0);
         }
     }
     GroupMemoryBarrierWithGroupSync();
 
+    uint M3W = max((M2W + 1u) >> 1u, 1u);
+    uint M3H = max((M2H + 1u) >> 1u, 1u);
     if (GTid.x < 2u && GTid.y < 2u)
     {
-        float3 M3 = 0.25 * (
-            gsBloomTile[GTid.y * 2u][GTid.x * 2u] +
-            gsBloomTile[GTid.y * 2u][GTid.x * 2u + 1u] +
-            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u] +
-            gsBloomTile[GTid.y * 2u + 1u][GTid.x * 2u + 1u]);
+        uint maxX = (M2W > Gid.x * 4u) ? min(3u, M2W - Gid.x * 4u - 1u) : 0u;
+        uint maxY = (M2H > Gid.y * 4u) ? min(3u, M2H - Gid.y * 4u - 1u) : 0u;
+        uint x0 = min(GTid.x * 2u, maxX), x1 = min(GTid.x * 2u + 1u, maxX);
+        uint y0 = min(GTid.y * 2u, maxY), y1 = min(GTid.y * 2u + 1u, maxY);
+        float3 M3 = 0.25 * (gsBloomTile[y0][x0] + gsBloomTile[y0][x1] + gsBloomTile[y1][x0] + gsBloomTile[y1][x1]);
         uint2 C3 = Gid.xy * 2u + GTid.xy;
-        if (C3.x < max(PC.Mip0Width >> 3u, 1u) && C3.y < max(PC.Mip0Height >> 3u, 1u))
+        if (C3.x < M3W && C3.y < M3H)
         {
             BindlessStorageImages[NonUniformResourceIndex(PC.Mip3UavIdx)][C3] = float4(M3, 1.0);
         }

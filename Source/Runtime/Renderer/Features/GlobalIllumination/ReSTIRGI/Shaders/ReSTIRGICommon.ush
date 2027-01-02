@@ -135,7 +135,7 @@ void ComputeSHARCKey64(
 
     uint H0 = (UCell.x * 73856093u) ^ (UCell.y * 19349663u) ^ (UCell.z * 83492791u) ^ (Cascade * 2654435761u);
     uint H1 = ((UCell.x >> 4u) * 2654435761u) ^ (UCell.y * 2246822519u) ^ (DirCode * 3266489917u) ^ (Cascade << 28u);
-    OutKeyLow  = (H0 == 0u && H1 == 0u) ? 1u : H0;
+    OutKeyLow  = (H0 == 0u) ? 1u : H0;
     OutKeyHigh = H1 | 0x80000000u;
 }
 

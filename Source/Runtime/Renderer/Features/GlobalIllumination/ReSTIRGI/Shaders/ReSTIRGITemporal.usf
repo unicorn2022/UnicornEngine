@@ -88,6 +88,13 @@ void StoreReservoir(RWByteAddressBuffer Buf, uint Index, FReservoir R, float Tar
 float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)
 {
     if (R.Valid == 0u) return 0.0;
+    if ((R.Flags & 2u) != 0u)
+    {
+        // Infinite directional sky sample (SampleNormal stores -RayDir)
+        float3 SkyDir = -R.SampleNormal;
+        float NdotL = max(dot(CurrNorm, SkyDir), 0.0);
+        return (NdotL > 0.0) ? (Luminance(R.SampleRadiance) * NdotL) : 0.0;
+    }
     float3 ToS = R.SamplePos - CurrPos;
     float DistSq = dot(ToS, ToS);
     if (DistSq < 1e-2) return 0.0;
@@ -325,11 +332,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                         float BalanceCurr = 0.0;
                         if (Curr.Valid != 0u && CurrM > 0u && CurrPHat > 1e-5)
                         {
+                            bool bCurrSky = ((Curr.Flags & 2u) != 0u);
                             float wCurr = CurrPHat * Curr.W;
                             float PHatCurrAtPrev = ComputeTargetPdf(Curr, HistPos, HistNorm);
-                            float JRev = ComputeExactHybridShiftJacobian(HistPos, CurrPos, Curr.SamplePos, Curr.SampleNormal);
+                            float JRev = bCurrSky ? 1.0 : ComputeExactHybridShiftJacobian(HistPos, CurrPos, Curr.SamplePos, Curr.SampleNormal);
+                            float3 CurrVisEnd = bCurrSky ? (HistPos + (-Curr.SampleNormal) * 1e7) : Curr.SamplePos;
                             float pPrev = (PHatCurrAtPrev > 1e-5 && JRev >= (1.0 / 3.0) && JRev <= 3.0 &&
-                                (bSameSurf || CheckTemporalVisibility(ViewU, HistPos + HistNorm * HistBias, Curr.SamplePos, HistBias, DepthTex, NearSamp)))
+                                (bSameSurf || CheckTemporalVisibility(ViewU, HistPos + HistNorm * HistBias, CurrVisEnd, HistBias, DepthTex, NearSamp)))
                                 ? (PHatCurrAtPrev * JRev) : 0.0;
                             BalanceCurr = (float(CurrM) * CurrPHat / max(float(CurrM) * CurrPHat + float(HistM) * pPrev, 1e-8)) * wCurr;
                         }
@@ -337,10 +346,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                         float BalanceHist = 0.0;
                         if (Hist.Valid != 0u && Hist.W > 0.0)
                         {
+                            bool bHistSky = ((Hist.Flags & 2u) != 0u);
                             float HistPHat = ComputeTargetPdf(Hist, CurrPos, CurrNorm);
-                            float J = ComputeExactHybridShiftJacobian(CurrPos, HistPos, Hist.SamplePos, Hist.SampleNormal);
+                            float J = bHistSky ? 1.0 : ComputeExactHybridShiftJacobian(CurrPos, HistPos, Hist.SamplePos, Hist.SampleNormal);
+                            float3 HistVisEnd = bHistSky ? (CurrPos + (-Hist.SampleNormal) * 1e7) : Hist.SamplePos;
+                            // Always trace history visibility (even when bSameSurf) to catch dynamic occluders
                             if (HistPHat > 1e-5 && J >= (1.0 / 3.0) && J <= 3.0 &&
-                                (bSameSurf || CheckTemporalVisibility(ViewU, CurrPos + CurrNorm * RayBias, Hist.SamplePos, RayBias, DepthTex, NearSamp)))
+                                CheckTemporalVisibility(ViewU, CurrPos + CurrNorm * RayBias, HistVisEnd, RayBias, DepthTex, NearSamp))
                             {
                                 float PHatHistAtPrev = ComputeTargetPdf(Hist, HistPos, HistNorm);
                                 float wHist = HistPHat * Hist.W * J;
@@ -381,6 +393,5 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? (OutR.WeightSum / (float(OutR.M) * FinalPHat)) : 0.0;
     }
     if (!isfinite(OutR.W)) OutR.W = 0.0;
-    OutR.W *= ComputeWaveBoilingSuppressionFactor(OutR.W * max(FinalPHat, 1e-4), 10.0);
     StoreReservoir(OutBuf, PixelIdx, OutR, FinalPHat);
 }

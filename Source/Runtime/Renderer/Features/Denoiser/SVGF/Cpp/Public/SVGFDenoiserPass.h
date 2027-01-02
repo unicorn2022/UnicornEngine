@@ -29,7 +29,8 @@ public:
         const FGBufferTargets& GBuffer,
         FRDGTextureHandle RawGIIrradiance,
         const FSceneView& View,
-        uint64 FrameIndex = 0);
+        uint64 FrameIndex = 0,
+        bool bUseBayerJitter = false);
 
 private:
     bool EnsureHistoryResources(class FDynamicRHI& RHI, uint32 HalfW, uint32 HalfH);

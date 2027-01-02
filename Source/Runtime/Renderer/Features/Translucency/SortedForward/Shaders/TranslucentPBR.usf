@@ -47,7 +47,7 @@ FVSOutput MainVS(FVSInput Input)
     float4 WorldPos = mul(LocalToWorld, float4(Input.Position, 1.0));
     Out.Position    = mul(ViewProj, WorldPos);
     Out.WorldPos    = WorldPos.xyz;
-    Out.WorldNormal = normalize(mul((float3x3)LocalToWorld, Input.Normal));
+    Out.WorldNormal = TransformLocalNormalToWorld(Input.Normal, LocalToWorld);
     Out.UV          = Input.UV;
     return Out;
 }
@@ -105,7 +105,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
 
     float3 BaseColor = BaseColTrans.rgb;
     float  Trans     = saturate(BaseColTrans.a);
-    float  Roughness = clamp(Params.x, 0.04, 1.0);
+    float  Roughness = clamp(Params.x, 0.045, 1.0);
     float  IOR       = clamp(Params.y, 1.0, 2.5);
     float  Thickness = max(0.0, Params.z);
     float  Metallic  = saturate(Params.w);
@@ -124,7 +124,8 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     float  AttenDist = max(AttenColDist.w, 0.001);
     float3 Sigma = -log(AttenCol) / AttenDist;
     float3 VolumeTransmittance = exp(-Sigma * max(Thickness, 0.0));
-    float  Opacity = saturate(1.0 - Trans * 0.65);
+    float  MeanTrans = dot(VolumeTransmittance, float3(0.2126, 0.7152, 0.0722));
+    float  Opacity = saturate(1.0 - Trans * MeanTrans);
     float  Emissive = 0.0;
     BaseColor *= VolumeTransmittance;
 #else
@@ -134,7 +135,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
 
     float3 BaseColor = BaseColOp.rgb;
     float Opacity    = saturate(BaseColOp.a);
-    float Roughness  = clamp(Params.x, 0.04, 1.0);
+    float Roughness  = clamp(Params.x, 0.045, 1.0);
     float IOR        = clamp(Params.y, 1.0, 2.5);
     float Emissive   = max(0.0, Params.z);
     float Metallic   = 0.0;
@@ -149,43 +150,41 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
 
     float NdotV = saturate(dot(N, V));
     float F0Scalar = pow((IOR - 1.0) / max(IOR + 1.0, 0.01), 2.0);
-    float3 F0 = float3(F0Scalar, F0Scalar, F0Scalar);
-    float3 Fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, 5.0);
+    float3 F0 = lerp(float3(F0Scalar, F0Scalar, F0Scalar), BaseColor, Metallic);
+    float3 Fresnel = F_Schlick_UE59(F0, NdotV);
+    FBxDFEnergyTerms EnvEnergy = ComputeGGXSpecEnergyTerms(Roughness, max(NdotV, 1e-4), F0);
 
-    // Subtle procedural sky reflection
+    // Roughness-aware procedural sky reflection with multi-scattering energy conservation
     float3 R = reflect(-V, N);
     float Up = saturate(R.z);
-    float3 SkyRefl = lerp(float3(0.32, 0.34, 0.40), float3(0.28, 0.56, 0.98), Up) * 0.9;
+    float3 SkyReflSharp = lerp(float3(0.32, 0.34, 0.40), float3(0.28, 0.56, 0.98), Up) * 0.9;
+    float3 SkyReflRough = float3(0.30, 0.43, 0.64) * 0.9;
+    float3 SkyRefl = lerp(SkyReflSharp, SkyReflRough, Roughness * Roughness);
 
-    // Direct sun specular + faint tinted diffuse
+    // Direct sun PBR (UE 5.9 Substrate Standard slab, no double specular lobe)
     float3 LSun = normalize(SunDirInt.xyz);
     float3 SunRad = SunColCnt.rgb * SunDirInt.w;
-    float3 Direct = EvaluateDirectPBR(N, V, LSun, BaseColor, Metallic, Roughness, SunRad) * 0.45;
-    float3 HSun = normalize(LSun + V);
-    float SpecSun = pow(saturate(dot(N, HSun)), lerp(256.0, 12.0, Roughness));
-    Direct += SunRad * SpecSun * (0.25 + Fresnel.x);
+    float3 Direct = EvaluateShadingModelDirect(0u, N, V, LSun, BaseColor, Metallic, Roughness, SunRad);
 
-    // Forward point lights (up to 8)
+    // Forward point lights (up to 8, physical Karis inverse-square falloff)
     FTranslucentViewFullGPU FullView = ViewBuf.Load<FTranslucentViewFullGPU>(0u);
     for (uint i = 0u; i < PLCount; ++i)
     {
         FDDGIPointLightGPU PL = FullView.PointLights[i];
-        float4 PLPosR = float4(PL.Position, PL.Radius);
-        float4 PLColI = float4(PL.Color, PL.Intensity);
-        float3 ToL = PLPosR.xyz - Input.WorldPos;
+        float3 ToL = PL.Position - Input.WorldPos;
         float Dist = length(ToL);
-        if (Dist < PLPosR.w)
+        if (Dist > 1e-2 && Dist < PL.Radius)
         {
-            float3 L = ToL / max(Dist, 1e-4);
-            float Atten = pow(saturate(1.0 - Dist / PLPosR.w), 2.0);
-            float3 H = normalize(L + V);
-            float Spec = pow(saturate(dot(N, H)), lerp(192.0, 10.0, Roughness));
-            Direct += PLColI.rgb * (PLColI.w * Atten * Spec * (0.4 + Fresnel.x));
+            float3 L = ToL / Dist;
+            float Atten = EvaluateLocalLightFalloff(Dist, PL.Radius, 50.0);
+            Direct += EvaluateShadingModelDirect(0u, N, V, L, BaseColor, Metallic, Roughness, PL.Color * (PL.Intensity * Atten));
         }
     }
 
-    float3 Color = BaseColor * (0.25 + Emissive) + Direct + SkyRefl * Fresnel * 1.4;
-    float FinalAlpha = saturate(Opacity + Fresnel.x * 0.65);
+    float3 SpecIBL = SkyRefl * EnvBRDFApprox(F0, Roughness, NdotV) * EnvEnergy.W;
+    float3 DiffIBL = BaseColor * (1.0 - Metallic) * ComputeEnergyPreservation(EnvEnergy) * (0.25 + Emissive);
+    float3 Color = DiffIBL + Direct + SpecIBL;
+    float FinalAlpha = saturate(Opacity + max(Fresnel.r, max(Fresnel.g, Fresnel.b)) * (1.0 - Opacity));
 
 #ifndef TRANSMISSIVE_ASSET
     int ShapeId = int(round(Params.w));

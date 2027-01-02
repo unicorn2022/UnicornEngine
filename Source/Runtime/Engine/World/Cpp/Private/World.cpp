@@ -178,6 +178,7 @@ bool UWorld::PrepareStaticMeshSceneCPU(
     DefaultCamera.FarZ = 12000.0f;
     Camera = DefaultCamera;
     bHasPrevViewProj = false;
+    bPendingTemporalReset = true;
 
     BuildDefaultSceneGraph();
     UpdateSceneGraphAndSyncScene(0.0f);
@@ -808,6 +809,7 @@ void UWorld::ResetCameraToDefault()
     Camera.MoveSpeed = PreservedMoveSpeed;
     SyncCameraToNode();
     bHasPrevViewProj = false;
+    bPendingTemporalReset = true;
     JitterIndex = 0;
 }
 
@@ -866,6 +868,7 @@ void UWorld::ApplyCameraPreset(int32 PresetIndex)
     Camera.MoveSpeed = PreservedMoveSpeed;
     SyncCameraToNode();
     bHasPrevViewProj = false;
+    bPendingTemporalReset = true;
     JitterIndex = 0;
 }
 
@@ -1229,6 +1232,8 @@ FSceneView UWorld::BuildSceneView(const FIntPoint& ViewportSize, float TimeSec, 
     View.PrevViewProjMatrix = bHasPrevViewProj ? PrevViewProj : View.ViewProjMatrix;
     View.PrevViewProjMatrixUnjittered = bHasPrevViewProj ? PrevViewProjUnjittered : View.ViewProjMatrixUnjittered;
     View.PrevJitterOffset = bHasPrevViewProj ? PrevJitterOffset : View.JitterOffset;
+    View.bResetTemporalHistory = bPendingTemporalReset || !bHasPrevViewProj;
+    bPendingTemporalReset = false;
     View.TimeSeconds = TimeSec;
     View.PrevTimeSeconds = bHasPrevViewProj ? PrevTimeSeconds : TimeSec;
 

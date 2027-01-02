@@ -74,7 +74,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 BaseColor = GBA.rgb;
     float Metallic   = GBA.a;
     float3 N         = DecodeOctNormal(GBB.xy);
-    float Roughness  = max(GBB.z, 0.05);
+    float Roughness  = max(GBB.z, 0.045);
     uint ShadingID = 0u;
     float ClearCoat = 0.0;
     float ClearCoatRoughness = 0.08;
@@ -82,6 +82,12 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     if (ShadingID >= 8u) ShadingID = 0u;
     float3 Emissive  = GBC.rgb;
     float AO         = GBC.a;
+
+    if (ShadingID == 3u) // Unlit: direct albedo + emissive, unaffected by SkyIBLScale
+    {
+        OutHDR[DTid.xy] = float4(BaseColor + Emissive, 1.0);
+        return;
+    }
 
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
     float3 V = normalize(CameraPos - WorldPos);
@@ -92,25 +98,25 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     }
     float ViewDepthCm = NearZ / max(Depth, 1e-6);
 
-    // 1. Directional light (CSM 4-cascade soft shadow) + analytical hemisphere diffuse/specular IBL
+    // 1. Directional light (VSM/CSM + ContactShadow) + analytical hemisphere diffuse/specular IBL
     float3 LDir = normalize(DirLightDir);
-    float Shadow = SampleCSMShadow(ShadowDataIdx, WorldPos, N, ViewDepthCm);
+    float CSMShadow = SampleCSMShadow(ShadowDataIdx, WorldPos, N, ViewDepthCm);
+    float Shadow = SampleVSMShadow(ShadowDataIdx, WorldPos, N, CSMShadow) * SampleContactShadow(ShadowDataIdx, UV);
     float3 Color = EvaluateShadingModelDirect(ShadingID, N, V, LDir, BaseColor, Metallic, Roughness, DirLightColor * DirLightInt, ClearCoat, ClearCoatRoughness) * Shadow;
     if (PC.bSuppressDiffuseIBL == 0u)
     {
         Color += EvaluateShadingModelIBL(ShadingID, N, V, BaseColor, Metallic, Roughness, AO, false) * SkyIBLScale;
     }
-    else if (ShadingID == 3u) // Unlit
-    {
-        Color += BaseColor;
-    }
     Color += Emissive;
 
-    // 2. Lookup 3D cluster & accumulate local dynamic lights in a single pass
-    float LogZ = log(max(ViewDepthCm, NearZ) / NearZ) / log(FarZ / NearZ);
-    uint TileX = min((DTid.x * PC.GridSizeX) / ViewportW, PC.GridSizeX - 1u);
-    uint TileY = min((DTid.y * PC.GridSizeY) / ViewportH, PC.GridSizeY - 1u);
-    uint SliceZ = (uint)clamp(floor(LogZ * float(PC.GridSizeZ)), 0.0, float(PC.GridSizeZ - 1u));
+    // 2. Lookup 3D cluster (UE 5.9 LightGridCommon.ush offset-exponential Z-slice & pixel-center tile)
+    float Slice0Depth = max(NearZ * 10.0, 100.0);
+    float B = 1.0 / Slice0Depth;
+    float O = 1.0;
+    float S_Z = float(PC.GridSizeZ) / log2(max(FarZ * B + O, 1.0001));
+    uint TileX = min((uint)(((float(DTid.x) + 0.5) * float(PC.GridSizeX)) / float(ViewportW)), PC.GridSizeX - 1u);
+    uint TileY = min((uint)(((float(DTid.y) + 0.5) * float(PC.GridSizeY)) / float(ViewportH)), PC.GridSizeY - 1u);
+    uint SliceZ = (uint)clamp(floor(log2(max(ViewDepthCm * B + O, 1.0)) * S_Z), 0.0, float(PC.GridSizeZ - 1u));
     uint ClusterIdx = TileX + TileY * PC.GridSizeX + SliceZ * (PC.GridSizeX * PC.GridSizeY);
 
     ByteAddressBuffer GridBuf  = BindlessBuffers[NonUniformResourceIndex(PC.LightGridBufIdx)];

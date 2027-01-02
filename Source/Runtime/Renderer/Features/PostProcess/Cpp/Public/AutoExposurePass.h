@@ -3,6 +3,7 @@
 #include "RenderPass.h"
 #include "Scene.h"
 #include "UE59ExtendedGpuTypes.h"
+#include <mutex>
 
 class FDynamicRHI;
 
@@ -45,6 +46,7 @@ private:
     FRHIBufferRef HistogramBuffer;
     FRHIBufferRef ExposureStateBuffer;
     FRHIBufferRef ReadbackBuffers[GMaxFramesInFlight];
+    mutable std::mutex ReadbackMutex;
     bool bReadbackValid[GMaxFramesInFlight]{ false, false };
     uint32 LastWrittenReadbackSlot = 0;
     bool bHistogramInitialized = false;

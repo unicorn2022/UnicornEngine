@@ -34,7 +34,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     FReSTIRPTReservoirGPU Center = SrcResBuf.Load<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU));
 
     const bool bEnableSpatial = (U.ReuseFlags & 2u) != 0u;
-    if ((CenterSurf.Flags & 1u) == 0u || !bEnableSpatial || U.SpatialNeighbors == 0u || CenterSurf.Roughness < 0.15)
+    if ((CenterSurf.Flags & 1u) == 0u || !bEnableSpatial || U.SpatialNeighbors == 0u || CenterSurf.Roughness < 0.35)
     {
         DstResBuf.Store<FReSTIRPTReservoirGPU>(PixelIdx * sizeof(FReSTIRPTReservoirGPU), Center);
         return;
@@ -59,7 +59,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
         uint NIdx = uint(NPx.y) * U.ViewportW + uint(NPx.x);
         FReSTIRPTPrimarySurfaceGPU NSurf = SurfBuf.Load<FReSTIRPTPrimarySurfaceGPU>(NIdx * sizeof(FReSTIRPTPrimarySurfaceGPU));
-        if ((NSurf.Flags & 1u) == 0u || NSurf.Roughness < 0.15) continue;
+        if ((NSurf.Flags & 1u) == 0u || NSurf.Roughness < 0.35) continue;
 
         // Strictly symmetric neighbor domain check for Pairwise MIS reciprocity (depth + normal + roughness + plane distance)
         float DepthDiff = abs(NSurf.LinearDepth - CenterSurf.LinearDepth) / max(0.5 * (CenterSurf.LinearDepth + NSurf.LinearDepth), 10.0);

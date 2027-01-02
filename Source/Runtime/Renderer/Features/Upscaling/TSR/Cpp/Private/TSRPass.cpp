@@ -170,7 +170,7 @@ FRDGTextureHandle FTSRPass::AddToRDG(
     FRDGTextureHandle AlphaGuideTex = Builder.CreateTexture("TSR_LinearAlphaGuide",
         { InW, InH, 1, 1, EPixelFormat::R8_UNORM, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled });
 
-    const bool bValidHist = bHistoryValid && bSlotInitialized[PrevHist];
+    const bool bValidHist = !View.bResetTemporalHistory && bHistoryValid && bSlotInitialized[PrevHist];
     const ERHIAccess CurrInitAccess = bSlotInitialized[CurrHist] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown;
 
     FRDGTextureHandle CurrColorH = Builder.RegisterExternalTexture("TSR_ColorHistCurr", ColorHistoryTextures[CurrHist], CurrInitAccess);
@@ -186,13 +186,10 @@ FRDGTextureHandle FTSRPass::AddToRDG(
     Builder.QueueTextureExtraction(CurrColorH, ERHIAccess::SRVCompute);
     Builder.QueueTextureExtraction(CurrAlphaH, ERHIAccess::SRVCompute);
 
-    bSlotInitialized[CurrHist] = true;
-    bHistoryValid = true;
-
     FTSRUniformGPU U{};
     U.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
     U.PrevViewProj.StoreFrom(View.PrevViewProjMatrixUnjittered);
-    U.JitterOffsetPixels = { View.JitterOffset.X * 0.5f * static_cast<float>(InW), -View.JitterOffset.Y * 0.5f * static_cast<float>(InH) };
+    U.JitterOffsetPixels = { -View.JitterOffset.X * 0.5f * static_cast<float>(InW), -View.JitterOffset.Y * 0.5f * static_cast<float>(InH) };
     U.InputWidth         = InW;
     U.InputHeight        = InH;
     U.OutputWidth        = OutW;
@@ -252,8 +249,10 @@ FRDGTextureHandle FTSRPass::AddToRDG(
         { { CurrColorH, ERHIAccess::UAVCompute }, { CurrAlphaH, ERHIAccess::UAVCompute } },
         { { UBufH, ERHIAccess::SRVCompute } },
         {},
-        [this, ActiveUBuf, InputSceneHDR, DilatedVelTex, AlphaGuideTex, PrevColorH, PrevAlphaH, CurrColorH, CurrAlphaH, bValidHist, OutW, OutH](FRDGPassExecuteContext& Ctx)
+        [this, ActiveUBuf, InputSceneHDR, DilatedVelTex, AlphaGuideTex, PrevColorH, PrevAlphaH, CurrColorH, CurrAlphaH, bValidHist, CurrHist, OutW, OutH](FRDGPassExecuteContext& Ctx)
     {
+        bSlotInitialized[CurrHist] = true;
+        bHistoryValid = true;
         auto& Cmd = Ctx.RHICmdList;
         FTSRPushConstants PC{};
         PC.UniformBufIdx          = ActiveUBuf->GetBindlessIndex();

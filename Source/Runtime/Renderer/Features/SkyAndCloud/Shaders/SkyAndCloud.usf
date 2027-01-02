@@ -1,9 +1,9 @@
 // ============================================================================
-// Physical Atmospheric Scattering + Ray-Marched Volumetric Clouds + Aerial Fog
-// UE LH Z-Up (1 unit = 1 cm)
+// UE 5.9 Physical SkyAtmosphere Multi-LUT Sampling + Volumetric Clouds
+// + ExponentialHeightFog Line Integral (LH Z-Up, 1 unit = 1 cm)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
-#include "/RenderCore/Common/SharedGpuTypes.h"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
 
 struct FSkyAndCloudPC
 {
@@ -12,9 +12,13 @@ struct FSkyAndCloudPC
     uint OutHDRUavIdx;
     uint UniformBufIdx;
     uint NearestSamplerIdx;
+    uint LinearSamplerIdx;
+    uint TransmittanceLUTIdx;
+    uint SkyViewLUTIdx;
+    uint AtmUniformBufIdx;
     uint ViewportWidth;
     uint ViewportHeight;
-    uint Pad;
+    uint FrameIndex;
 };
 
 [[vk::push_constant]]
@@ -67,6 +71,12 @@ float Fbm4(float3 P)
     return Sum;
 }
 
+float SkyIGN(float2 Pixel, uint FrameIdx)
+{
+    float2 P = Pixel + float(FrameIdx & 63u) * float2(5.588238, 3.141592);
+    return frac(52.9829189 * frac(dot(P, float2(0.06711056, 0.00583715))));
+}
+
 float PhaseHG(float CosTheta, float G)
 {
     float G2 = G * G;
@@ -75,68 +85,65 @@ float PhaseHG(float CosTheta, float G)
 
 float DualLobeHG(float CosTheta)
 {
-    return lerp(PhaseHG(CosTheta, -0.25), PhaseHG(CosTheta, 0.72), 0.65);
+    // Normalized dual-lobe Henyey-Greenstein phase (UE 5.9 VolumetricCloudCommon.ush)
+    return 0.70 * PhaseHG(CosTheta, 0.55) + 0.30 * PhaseHG(CosTheta, -0.25);
 }
 
-float3 EvaluateSkyAtmosphere(float3 RayDir, float3 SunDir, float3 SunColor, float SunIntensity)
+float2 SkyViewDirToUv(in FSkyAtmosphereLUTUniformGPU Atm, float3 RayDir)
 {
-    float Up = saturate(RayDir.z);
-    float SunUp = saturate(SunDir.z);
-    float CosTheta = dot(RayDir, SunDir);
-    float TwilightFactor = saturate(1.0 - SunUp / 0.38);
-
-    // Deep dark gothic twilight sky & amber horizon (no washed-out milky fog)
-    float3 DayZenith    = lerp(float3(0.05, 0.12, 0.34), float3(0.11, 0.30, 0.72), saturate(SunUp * 2.5));
-    float3 DayHorizon   = lerp(float3(0.38, 0.26, 0.18), float3(0.46, 0.62, 0.86), saturate(SunUp * 2.0));
-    float3 TwiZenith    = float3(0.007, 0.012, 0.032);
-    float3 TwiHorizon   = float3(0.220, 0.095, 0.055);
-    float3 ZenithCol    = lerp(DayZenith, TwiZenith, TwilightFactor);
-    float3 HorizonCol   = lerp(DayHorizon, TwiHorizon, TwilightFactor);
-    float HorizonPow = pow(1.0 - Up, lerp(3.2, 2.2, TwilightFactor));
-    float SkyScale = min(1.05, max(0.38, SunIntensity * 0.24));
-    float3 Sky = lerp(ZenithCol, HorizonCol, HorizonPow) * SkyScale;
-
-    // Dramatic crepuscular god-rays fanning out from the low twilight sun
-    float Mie = PhaseHG(CosTheta, 0.80);
-    float RayAngle = atan2(RayDir.z - SunDir.z, dot(RayDir.xy, normalize(float2(-SunDir.y, SunDir.x) + 1e-5)));
-    float GodRay = (0.50 + 0.50 * sin(RayAngle * 14.0)) * pow(saturate(CosTheta), 2.8) * TwilightFactor;
-    Sky += SunColor * (Mie * 0.14 + GodRay * 0.28) * SkyScale * (0.45 + 0.55 * HorizonPow);
-
-    // Crisp sun disk
-    float SunDisk = smoothstep(0.99935, 0.99985, CosTheta);
-    Sky += SunColor * SunDisk * min(10.0, max(0.0, SunIntensity) * 2.2);
-
-    // Lower hemisphere deep abyssal dusk gradient
-    if (RayDir.z < 0.0)
+    float RCam = max(Atm.BottomRadiusKm + max(Atm.CameraAltitudeKm, 0.01), Atm.BottomRadiusKm + 0.01);
+    float Vhorizon = sqrt(max(RCam * RCam - Atm.BottomRadiusKm * Atm.BottomRadiusKm, 0.0));
+    float ZenithHorizon = PI - acos(clamp(Vhorizon / RCam, -1.0, 1.0));
+    float Theta = acos(clamp(RayDir.z, -1.0, 1.0));
+    float V;
+    if (Theta <= ZenithHorizon)
     {
-        float2 HorizXY = RayDir.xy;
-        float HorizLen = length(HorizXY);
-        float3 HorizonRay = (HorizLen > 1e-5) ? float3(HorizXY / HorizLen, 0.0) : float3(1.0, 0.0, 0.0);
-        float HorizonMie = PhaseHG(dot(HorizonRay, SunDir), 0.78);
-        float3 HorizonBase = HorizonCol * SkyScale + SunColor * HorizonMie * 0.10 * SkyScale;
-        float GroundFade = smoothstep(0.0, 0.34, -RayDir.z);
-        float3 LowerBase = lerp(float3(0.05, 0.07, 0.11), float3(0.010, 0.014, 0.026), TwilightFactor);
-        Sky = lerp(HorizonBase, LowerBase, GroundFade);
+        float Coord = sqrt(saturate(1.0 - Theta / max(ZenithHorizon, 1e-4)));
+        V = 0.5 + 0.5 * Coord;
     }
-    float SunVisScale = (SunIntensity > 1e-4) ? saturate(SunIntensity / 1.5) : 0.0;
-    return Sky * SunVisScale;
+    else
+    {
+        float Coord = sqrt(saturate((Theta - ZenithHorizon) / max(PI - ZenithHorizon, 1e-4)));
+        V = 0.5 - 0.5 * Coord;
+    }
+    float U = frac(atan2(RayDir.y, RayDir.x) / (2.0 * PI) + 0.5);
+    return saturate(float2(U, V));
+}
+
+float3 SampleAtmTransmittance(Texture2D TransLUT, SamplerState LinSamp, in FSkyAtmosphereLUTUniformGPU Atm, float AltKm, float Mu)
+{
+    float R = Atm.BottomRadiusKm + max(AltKm, 0.01);
+    float RBot = Atm.BottomRadiusKm;
+    float RTop = Atm.TopRadiusKm;
+    float DiscG = R * R * (Mu * Mu - 1.0) + RBot * RBot;
+    if (DiscG >= 0.0 && (-R * Mu - sqrt(DiscG)) >= 0.0)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float H = sqrt(max(RTop * RTop - RBot * RBot, 0.0));
+    float Rho = sqrt(max(R * R - RBot * RBot, 0.0));
+    float Disc = R * R * (Mu * Mu - 1.0) + RTop * RTop;
+    float D = max(0.0, -R * Mu + sqrt(max(Disc, 0.0)));
+    float Xmu = (D - (RTop - R)) / max(Rho + H - (RTop - R), 1e-5);
+    float Xr  = Rho / max(H, 1e-5);
+    return TransLUT.SampleLevel(LinSamp, saturate(float2(Xmu, Xr)), 0.0).rgb;
+}
+
+float3 SampleSkyView(Texture2D SkyVLUT, SamplerState LinSamp, in FSkyAtmosphereLUTUniformGPU Atm, float3 RayDir)
+{
+    return SkyVLUT.SampleLevel(LinSamp, SkyViewDirToUv(Atm, RayDir), 0.0).rgb;
 }
 
 float SampleCloudDensity(float3 WorldPosCm, float TimeSec, float Coverage, float DensityScale, float WindSpeed, float CloudBottom, float CloudTop)
 {
     float H = saturate((WorldPosCm.z - CloudBottom) / max(CloudTop - CloudBottom, 1.0));
-    // Soft bottom and rounded top height profile
-    float HeightProfile = smoothstep(0.0, 0.18, H) * smoothstep(1.0, 0.45, H);
-    if (HeightProfile <= 0.001)
-    {
-        return 0.0;
-    }
+    float HeightProfile = smoothstep(0.0, 0.16, H) * smoothstep(1.0, 0.45, H);
+    if (HeightProfile <= 0.001) return 0.0;
 
     float3 WindOffset = float3(TimeSec * WindSpeed * 0.06, TimeSec * WindSpeed * 0.025, 0.0);
     float FreqScale = (CloudBottom < 0.0) ? 0.000016 : 0.0000085;
-    float3 SampleCoord = WorldPosCm * FreqScale + WindOffset;
-    float Shape = Fbm4(SampleCoord);
-    float Threshold = lerp(0.66, 0.30, saturate(Coverage));
+    float Shape = Fbm4(WorldPosCm * FreqScale + WindOffset);
+    float Threshold = lerp(0.68, 0.28, saturate(Coverage));
     float Raw = saturate((Shape - Threshold) / max(1.0 - Threshold, 0.08));
     return Raw * HeightProfile * DensityScale;
 }
@@ -144,86 +151,29 @@ float SampleCloudDensity(float3 WorldPosCm, float TimeSec, float Coverage, float
 float4 RayMarchVolumetricClouds(
     float3 CamPos,
     float3 RayDir,
+    float MaxSceneDistCm,
     float3 SunDir,
-    float3 SunColor,
-    float SunIntensity,
+    float3 SunRadAtCloud,
+    float3 SkyAmbientCol,
     float TimeSec,
     float Coverage,
     float DensityScale,
-    float WindSpeed)
+    float WindSpeed,
+    float Jitter01)
 {
-    if (Coverage <= 0.005 || DensityScale <= 0.005)
+    if (Coverage <= 0.005 || DensityScale <= 0.005 || abs(RayDir.z) < 0.01)
     {
         return float4(0.0, 0.0, 0.0, 1.0);
     }
 
-    float SunUp = saturate(SunDir.z);
-    float TwilightFactor = saturate(1.0 - SunUp / 0.35);
-
-    // Lower billowing cloud sea beneath the floating arena (when looking down & Coverage > 0.45)
-    if (RayDir.z < -0.01)
-    {
-        if (Coverage <= 0.45)
-        {
-            return float4(0.0, 0.0, 0.0, 1.0);
-        }
-        const float SeaBottom = -52000.0;
-        const float SeaTop    = -10000.0;
-        float T0 = (SeaTop    - CamPos.z) / RayDir.z;
-        float T1 = (SeaBottom - CamPos.z) / RayDir.z;
-        float TStart = max(0.0, min(T0, T1));
-        float TEnd   = min(max(T0, T1), TStart + 550000.0);
-        if (TEnd <= TStart)
-        {
-            return float4(0.0, 0.0, 0.0, 1.0);
-        }
-
-        const int SeaSteps = 20;
-        float StepLen = (TEnd - TStart) / float(SeaSteps);
-        float CosThetaSea = dot(RayDir, SunDir);
-        float PhaseSea = DualLobeHG(CosThetaSea);
-        float3 LightAccum = float3(0.0, 0.0, 0.0);
-        float Transmittance = 1.0;
-        float3 TopCol = lerp(float3(0.88, 0.80, 0.70), float3(0.20, 0.13, 0.12), TwilightFactor) * min(1.00, max(0.32, SunIntensity * 0.25));
-        float3 ValleyCol = lerp(float3(0.16, 0.20, 0.30), float3(0.012, 0.018, 0.036), TwilightFactor) * min(0.80, max(0.22, SunIntensity * 0.20));
-
-        [loop]
-        for (int i = 0; i < SeaSteps; ++i)
-        {
-            float T = TStart + (float(i) + 0.5) * StepLen;
-            float3 P = CamPos + RayDir * T;
-            float D = SampleCloudDensity(P, TimeSec, min(Coverage + 0.12, 0.92), DensityScale * 1.15, WindSpeed, SeaBottom, SeaTop);
-            if (D > 0.001)
-            {
-                float LightD = SampleCloudDensity(P + SunDir * 28000.0, TimeSec, min(Coverage + 0.12, 0.92), DensityScale * 1.15, WindSpeed, SeaBottom, SeaTop);
-                float BeerSun = exp(-LightD * 2.2);
-                float H = saturate((P.z - SeaBottom) / (SeaTop - SeaBottom));
-                float SunLit = saturate(0.22 + 0.78 * BeerSun) * (0.65 + 1.15 * PhaseSea);
-                float3 StepCol = lerp(ValleyCol, TopCol * SunLit, smoothstep(0.12, 0.85, H));
-                float Alpha = 1.0 - exp(-D * StepLen * 0.000095);
-                LightAccum += Transmittance * StepCol * Alpha;
-                Transmittance *= (1.0 - Alpha);
-                if (Transmittance < 0.02) break;
-            }
-        }
-        float HorizonFade = smoothstep(-0.01, -0.14, RayDir.z);
-        LightAccum *= HorizonFade;
-        Transmittance = lerp(1.0, Transmittance, HorizonFade);
-        return float4(LightAccum, Transmittance);
-    }
-
-    // Upper cloud slab: 900m - 2600m (1 unit = 1 cm)
-    const float CloudBottom = 90000.0;
-    const float CloudTop    = 260000.0;
-    if (RayDir.z <= 0.01)
-    {
-        return float4(0.0, 0.0, 0.0, 1.0);
-    }
+    bool bUpperSlab = (RayDir.z > 0.0);
+    float CloudBottom = bUpperSlab ? 90000.0 : -52000.0;
+    float CloudTop    = bUpperSlab ? 260000.0 : -10000.0;
 
     float T0 = (CloudBottom - CamPos.z) / RayDir.z;
     float T1 = (CloudTop    - CamPos.z) / RayDir.z;
     float TStart = max(0.0, min(T0, T1));
-    float TEnd   = min(max(T0, T1), TStart + 900000.0);
+    float TEnd   = min(min(max(T0, T1), TStart + 900000.0), MaxSceneDistCm);
     if (TEnd <= TStart)
     {
         return float4(0.0, 0.0, 0.0, 1.0);
@@ -231,47 +181,62 @@ float4 RayMarchVolumetricClouds(
 
     const int Steps = 24;
     float StepLen = (TEnd - TStart) / float(Steps);
-    float CosTheta = dot(RayDir, SunDir);
-    float Phase = DualLobeHG(CosTheta);
+    float Phase = DualLobeHG(dot(RayDir, SunDir));
+    const float ExtinctionScale = bUpperSlab ? 0.000045 : 0.000080;
 
     float3 LightAccum = float3(0.0, 0.0, 0.0);
     float Transmittance = 1.0;
-    float3 AmbientCol = lerp(float3(0.24, 0.34, 0.50), float3(0.025, 0.035, 0.070), TwilightFactor) * min(0.90, max(0.26, SunIntensity * 0.22));
-    float3 SunRad = SunColor * min(1.20, max(0.28, SunIntensity * 0.28));
 
     [loop]
     for (int i = 0; i < Steps; ++i)
     {
-        float T = TStart + (float(i) + 0.5) * StepLen;
+        float T = TStart + (float(i) + Jitter01) * StepLen;
         float3 P = CamPos + RayDir * T;
         float D = SampleCloudDensity(P, TimeSec, Coverage, DensityScale, WindSpeed, CloudBottom, CloudTop);
         if (D > 0.001)
         {
-            // Cheap 2-tap directional sun shadowing inside cloud slab
-            float LightD = 0.0;
-            LightD += SampleCloudDensity(P + SunDir * 32000.0, TimeSec, Coverage, DensityScale, WindSpeed, CloudBottom, CloudTop);
-            LightD += SampleCloudDensity(P + SunDir * 85000.0, TimeSec, Coverage, DensityScale, WindSpeed, CloudBottom, CloudTop);
-            float BeerSun = exp(-LightD * 1.9);
-            float Powder  = 1.0 - exp(-D * 3.2);
+            float LightD1 = SampleCloudDensity(P + SunDir * 32000.0, TimeSec, Coverage, DensityScale, WindSpeed, CloudBottom, CloudTop);
+            float LightD2 = SampleCloudDensity(P + SunDir * 85000.0, TimeSec, Coverage, DensityScale, WindSpeed, CloudBottom, CloudTop);
+            float TauSun  = (LightD1 * 32000.0 + LightD2 * 53000.0) * ExtinctionScale;
+            float Beer    = exp(-TauSun);
+            float Powder  = 1.0 - exp(-TauSun * 2.0);
+            float BeerPowder = max(Beer, Beer * Powder * 2.0);
             float H = saturate((P.z - CloudBottom) / (CloudTop - CloudBottom));
-            float3 StepCol = SunRad * BeerSun * (0.45 + 1.8 * Phase) * (0.4 + 0.6 * Powder)
-                           + AmbientCol * lerp(0.55, 1.15, H);
+            float3 StepS = SunRadAtCloud * BeerPowder * Phase + SkyAmbientCol * lerp(0.35, 1.0, H);
 
-            float Alpha = 1.0 - exp(-D * StepLen * 0.000045);
-            LightAccum += Transmittance * StepCol * Alpha;
-            Transmittance *= (1.0 - Alpha);
-            if (Transmittance < 0.02)
-            {
-                break;
-            }
+            float StepExt = D * ExtinctionScale;
+            float StepTrans = exp(-StepExt * StepLen);
+            float3 StepInt = StepS * (1.0 - StepTrans);
+            LightAccum += Transmittance * StepInt;
+            Transmittance *= StepTrans;
+            if (Transmittance < 0.015) break;
         }
     }
 
-    // Distance fade toward horizon so clouds blend naturally into atmosphere
-    float HorizonFade = smoothstep(0.01, 0.16, RayDir.z);
+    float HorizonFade = smoothstep(0.01, 0.14, abs(RayDir.z));
+    if (!bUpperSlab)
+    {
+        // Smooth coverage ramp instead of hard pop at Coverage > 0.45
+        HorizonFade *= smoothstep(0.30, 0.65, Coverage);
+    }
     LightAccum *= HorizonFade;
     Transmittance = lerp(1.0, Transmittance, HorizonFade);
     return float4(LightAccum, Transmittance);
+}
+
+// UE 5.9 HeightFogCommon.ush ExponentialHeightFog line integral (cm units)
+float ComputeExponentialHeightFogOpticalDepth(float CamZCm, float RayDirZ, float DistCm, float BaseDensity, float HeightFalloff, float BaseHeightCm)
+{
+    float RelCamZ = (CamZCm - BaseHeightCm) * 0.01;
+    float RayZ    = RayDirZ;
+    float DistM   = DistCm * 0.01;
+    float BaseD   = BaseDensity * 100.0; // convert /cm -> /m
+    float StartDens = BaseD * exp(-clamp(HeightFalloff * RelCamZ, -12.0, 12.0));
+    float FalloffRay = HeightFalloff * RayZ * DistM;
+    float LineInt = (abs(FalloffRay) > 0.001)
+        ? (StartDens * (1.0 - exp(-clamp(FalloffRay, -12.0, 12.0))) / FalloffRay) * DistM
+        : (StartDens * DistM);
+    return max(LineInt, 0.0);
 }
 
 [numthreads(8, 8, 1)]
@@ -284,58 +249,67 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
-    ByteAddressBuffer UBO = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    SamplerState LinSamp  = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+    Texture2D TransLUT    = BindlessTextures[NonUniformResourceIndex(PC.TransmittanceLUTIdx)];
+    Texture2D SkyVLUT     = BindlessTextures[NonUniformResourceIndex(PC.SkyViewLUTIdx)];
 
-    FSkyCloudUniformGPU SkyU = UBO.Load<FSkyCloudUniformGPU>(0u);
+    FSkyCloudUniformGPU SkyU = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)].Load<FSkyCloudUniformGPU>(0u);
+    FSkyAtmosphereLUTUniformGPU Atm = BindlessBuffers[NonUniformResourceIndex(PC.AtmUniformBufIdx)].Load<FSkyAtmosphereLUTUniformGPU>(0u);
+
     float4x4 InvViewProj = UnpackMat4(SkyU.InvViewProj);
-    float4 CamPosTime    = SkyU.CamPosTime;
-    float4 SunDirInt     = SkyU.SunDirInt;
-    float4 SunColCov     = SkyU.SunColCov;
-    float4 CloudParams   = SkyU.CloudParams;
-
-    float3 CamPos        = CamPosTime.xyz;
-    float TimeSec        = CamPosTime.w;
-    float3 SunDir        = normalize(SunDirInt.xyz);
-    float SunIntensity   = SunDirInt.w;
-    float3 SunColor      = SunColCov.rgb;
-    float Coverage       = SunColCov.w;
-    float Density        = CloudParams.x;
-    float WindSpeed      = CloudParams.y;
-    float FogDensity     = CloudParams.z;
+    float3 CamPos        = SkyU.CamPosTime.xyz;
+    float  TimeSec       = SkyU.CamPosTime.w;
+    float3 SunDir        = normalize(SkyU.SunDirInt.xyz);
+    float  SunIntensity  = SkyU.SunDirInt.w;
+    float3 SunColor      = SkyU.SunColCov.rgb;
+    float  Coverage      = SkyU.SunColCov.w;
+    float  Density       = SkyU.CloudParams.x;
+    float  WindSpeed     = SkyU.CloudParams.y;
+    float  FogDensity    = SkyU.CloudParams.z;
 
     float4 InputHDR = BindlessTextures[NonUniformResourceIndex(PC.InputHDRIdx)].Load(int3(DTid.xy, 0));
-    float Depth     = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(NearSamp, UV, 0).r;
+    float Depth     = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(NearSamp, UV, 0.0).r;
     RWTexture2D<float4> OutHDR = BindlessStorageImages[NonUniformResourceIndex(PC.OutHDRUavIdx)];
 
-    // When directional sun is completely off, render black sky and pass geometry HDR untouched (no fake fog/sky glow)
-    if (SunIntensity <= 1e-4)
-    {
-        OutHDR[DTid.xy] = (Depth <= 1e-6) ? float4(0.0, 0.0, 0.0, 1.0) : InputHDR;
-        return;
-    }
-
-    // Reconstruct ray safely without dividing by infinite far-plane W=0
     float3 WorldNear = ReconstructWorldPos(UV, 1.0, InvViewProj);
     float3 WorldMid  = ReconstructWorldPos(UV, 0.5, InvViewProj);
     float3 RayDir    = normalize(WorldMid - WorldNear);
 
-    float3 SkyCol = EvaluateSkyAtmosphere(RayDir, SunDir, SunColor, SunIntensity);
+    float3 SkyColNoSun = SampleSkyView(SkyVLUT, LinSamp, Atm, RayDir);
+    if (SunIntensity <= 1e-4)
+    {
+        // Preserve subtle night ambient fog on distant geometry while keeping sky black/night
+        SkyColNoSun = float3(0.008, 0.012, 0.022);
+    }
+
+    float3 SunTransView = SampleAtmTransmittance(TransLUT, LinSamp, Atm, Atm.CameraAltitudeKm, RayDir.z);
+    float Jitter01 = SkyIGN(float2(DTid.xy), PC.FrameIndex);
 
     if (Depth <= 1e-6)
     {
-        float4 Cloud = RayMarchVolumetricClouds(CamPos, RayDir, SunDir, SunColor, SunIntensity, TimeSec, Coverage, Density, WindSpeed);
-        float3 FinalSky = SkyCol * Cloud.a + Cloud.rgb;
-        OutHDR[DTid.xy] = float4(FinalSky, 1.0);
+        float3 SkyWithSun = SkyColNoSun;
+        if (SunIntensity > 1e-4)
+        {
+            float CosTheta = dot(RayDir, SunDir);
+            // Physical solar angular radius (~0.267 deg -> cos ~ 0.999989)
+            float SunDisk = smoothstep(0.99995, 0.99999, CosTheta);
+            SkyWithSun += SunColor * SunIntensity * SunTransView * SunDisk * 18.0;
+        }
+        float3 SunRadAtCloud = SunColor * SunIntensity * SampleAtmTransmittance(TransLUT, LinSamp, Atm, max(Atm.CameraAltitudeKm, 1.5), SunDir.z);
+        float3 SkyAmbient = SampleSkyView(SkyVLUT, LinSamp, Atm, float3(0.0, 0.0, 1.0)) * 0.65;
+        if (SunIntensity <= 1e-4) SkyAmbient = float3(0.008, 0.012, 0.022);
+        float4 Cloud = RayMarchVolumetricClouds(CamPos, RayDir, 1e9, SunDir, SunRadAtCloud, SkyAmbient, TimeSec, Coverage, Density, WindSpeed, Jitter01);
+        OutHDR[DTid.xy] = float4(SkyWithSun * Cloud.a + Cloud.rgb, 1.0);
         return;
     }
 
-    // Subtle aerial perspective fog starting beyond 18m so indoor rooms stay crisp and high-contrast
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
-    float Dist = length(WorldPos - CamPos);
-    float EffDist = max(0.0, Dist - 1800.0);
-    float FogFactor = min(0.28, 1.0 - exp(-EffDist * FogDensity * 0.65));
-    float3 FogRayDir = normalize(float3(RayDir.x, RayDir.y, max(RayDir.z, 0.05)));
-    float3 HorizonFogCol = EvaluateSkyAtmosphere(FogRayDir, SunDir, SunColor, SunIntensity);
-    float3 FinalColor = lerp(InputHDR.rgb, HorizonFogCol, FogFactor);
+    float DistCm = length(WorldPos - CamPos);
+
+    // Exact UE 5.9 ExponentialHeightFog line integral (no 18m deadzone or 28% hard cap)
+    float OpticalDepth = ComputeExponentialHeightFogOpticalDepth(CamPos.z, RayDir.z, DistCm, FogDensity, 0.018, 0.0);
+    float FogTrans = exp(-OpticalDepth);
+    // Aerial perspective uses SkyViewLUT WITHOUT sun disk so sun disc never bleeds through buildings
+    float3 FinalColor = InputHDR.rgb * FogTrans + SkyColNoSun * (1.0 - FogTrans);
     OutHDR[DTid.xy] = float4(FinalColor, 1.0);
 }

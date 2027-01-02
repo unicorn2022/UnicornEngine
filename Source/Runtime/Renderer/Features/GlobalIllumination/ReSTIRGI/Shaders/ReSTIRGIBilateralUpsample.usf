@@ -44,6 +44,10 @@ void UpsampleCS(uint3 DTid : SV_DispatchThreadID)
 
     float4 GBB = FullGBBTex.Load(int3(DTid.xy, 0));
     float3 FullN = DecodeOctNormal(GBB.xy);
+    float2 FullUV = (float2(DTid.xy) + 0.5) / float2(max(ViewU.FullW, 1u), max(ViewU.FullH, 1u));
+    float3 FullWPos = ReconstructWorldPos(FullUV, RevZ, UnpackMat4(ViewU.InvViewProj));
+    float3 V = normalize(ViewU.CameraPos - FullWPos);
+    if (dot(FullN, V) < 0.0) FullN = -FullN;
     float  FullRough = saturate(GBB.z);
     float  FullLinCm = ViewU.NearZ / max(RevZ, 1e-6);
 

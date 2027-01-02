@@ -29,7 +29,7 @@ namespace
         uint32 InitResBufIdx;
         uint32 PrevResBufIdx;
         uint32 OutResBufIdx;
-        uint32 Pad0;
+        uint32 MotionVecIdx;
         uint32 Pad1;
     };
 
@@ -436,11 +436,12 @@ FRDGTextureHandle FReSTIRPTPass::AddToRDG(
     });
 
     // 2. Temporal reuse (writes pure temporal history to CurrResBuf)
-    Builder.AddPass("ReSTIRPT_TemporalReuse", {}, {},
+    Builder.AddPass("ReSTIRPT_TemporalReuse",
+        { { GuideMotionVec, ERHIAccess::SRVCompute } }, {},
         { { CurrSurfH, ERHIAccess::SRVCompute }, { PrevSurfH, ERHIAccess::SRVCompute },
           { InitResH, ERHIAccess::SRVCompute },  { PrevResH, ERHIAccess::SRVCompute } },
         { { CurrResH, ERHIAccess::UAVCompute } },
-        [this, ActiveUB, CurrSurfBuf, PrevSurfBuf, InitResBuf, PrevResBuf, CurrResBuf, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveUB, CurrSurfBuf, PrevSurfBuf, InitResBuf, PrevResBuf, CurrResBuf, GuideMotionVec, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.SetComputePipeline(TemporalPSO);
@@ -451,6 +452,7 @@ FRDGTextureHandle FReSTIRPTPass::AddToRDG(
         PC.InitResBufIdx  = InitResBuf->GetBindlessIndex();
         PC.PrevResBufIdx  = PrevResBuf->GetBindlessIndex();
         PC.OutResBufIdx   = CurrResBuf->GetBindlessIndex();
+        PC.MotionVecIdx   = GuideMotionVec.IsValid() ? Ctx.GetTexture(GuideMotionVec)->GetBindlessIndex() : UINT32_MAX;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1u);
     });

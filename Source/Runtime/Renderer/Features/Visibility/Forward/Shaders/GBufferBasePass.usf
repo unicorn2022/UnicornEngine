@@ -94,7 +94,7 @@ FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
         float((PC.PackBaseColor >> 16u) & 0xFFu) / 255.0
     );
     float Metallic  = float(PC.PackMR & 0xFFFFu) / 65535.0;
-    float Roughness = float(PC.PackMR >> 16u) / 65535.0;
+    float Roughness = clamp(float(PC.PackMR >> 16u) / 65535.0, 0.045, 1.0);
     float3 Emissive = float3(
         f16tof32(PC.PackEmissiveRG & 0xFFFFu),
         f16tof32(PC.PackEmissiveRG >> 16u),
@@ -141,18 +141,25 @@ FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
         float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].Sample(Samp, Input.UV).rgb * 2.0 - 1.0;
         NMap.xy *= NormalScale;
         float3 T = Input.WorldTangent.xyz;
-        T = normalize(T - WorldN * dot(WorldN, T) + float3(1e-6, 0.0, 0.0));
+        T -= WorldN * dot(WorldN, T);
+        if (dot(T, T) <= 1e-8)
+        {
+            float3 RefUp = (abs(WorldN.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
+            T = cross(RefUp, WorldN);
+        }
+        T = normalize(T);
         float3 B = cross(WorldN, T) * Input.WorldTangent.w;
         WorldN = normalize(T * NMap.x + B * NMap.y + WorldN * NMap.z);
     }
 
-    float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
-    float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
+    float2 MV = (Input.CurrClipUnjit.w > 1e-4 && Input.PrevClipUnjit.w > 1e-4)
+        ? (((Input.CurrClipUnjit.xy / Input.CurrClipUnjit.w) * 0.5 + 0.5) - ((Input.PrevClipUnjit.xy / Input.PrevClipUnjit.w) * 0.5 + 0.5))
+        : float2(0.0, 0.0);
 
     float PackedCoat = PackGBufferShadingModelAndCoat(ShadingModelID, ClearCoat, ClearCoatRough);
     Out.GBufferA = float4(Albedo, Metallic);
     Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, PackedCoat);
     Out.GBufferC = float4(Emissive, 1.0);
-    Out.MotionVector = CurrUV - PrevUV;
+    Out.MotionVector = MV;
     return Out;
 }

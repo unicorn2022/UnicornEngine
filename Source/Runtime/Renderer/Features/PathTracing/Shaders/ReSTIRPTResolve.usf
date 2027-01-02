@@ -58,8 +58,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         }
         if (bValidDir)
         {
-            float SPdf, DPdf;
-            float3 BSDF = RPT_EvalPBR_BSDF_Cos(Surf.Normal, V, Dir, Surf.BaseColor, Surf.Metallic, Surf.Roughness, SPdf, DPdf);
+            float SPdf, DPdf, CPdf;
+            float3 BSDF = RPT_EvalPBR_BSDF_Cos(Surf.Normal, V, Dir, Surf.BaseColor, Surf.Metallic, Surf.Roughness,
+                SPdf, DPdf, Surf.ClearCoat, Surf.ClearCoatRoughness, CPdf);
             float3 Indirect = BSDF * Res.RcRadiance * Res.W * Surf.PsrThroughput;
             if (all(isfinite(Indirect)))
             {

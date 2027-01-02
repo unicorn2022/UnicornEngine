@@ -82,8 +82,8 @@ void BuildCompactDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
 
 groupshared uint gsCompactedCount;
 groupshared uint gsCompactedBaseTri;
-groupshared uint gsPackedTris[124];
-groupshared uint gsTriLocalIds[124];
+groupshared uint gsPackedTris[128];
+groupshared uint gsTriLocalIds[128];
 
 [numthreads(64, 1, 1)]
 void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
@@ -176,8 +176,12 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             {
                 continue;
             }
-            float MaxZ = max(max(C0.z / C0.w, C1.z / C1.w), C2.z / C2.w);
-            if (MaxZ < 0.0)
+            float Z0 = C0.z / C0.w;
+            float Z1 = C1.z / C1.w;
+            float Z2 = C2.z / C2.w;
+            float MaxZ = max(max(Z0, Z1), Z2);
+            float MinZ = min(min(Z0, Z1), Z2);
+            if (MaxZ < 0.0 || MinZ > 1.0)
             {
                 continue;
             }
@@ -186,7 +190,7 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
             float2 S2 = (N2 * 0.5 + 0.5) * VPSize;
             float2 MinS = min(min(S0, S1), S2);
             float2 MaxS = max(max(S0, S1), S2);
-            if (any(floor(MinS + 0.5) == floor(MaxS + 0.5)))
+            if (any(ceil(MinS - 0.5) > floor(MaxS - 0.5)))
             {
                 continue;
             }
@@ -199,12 +203,15 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
 
         uint LocalSlot = 0u;
         InterlockedAdd(gsCompactedCount, 1u, LocalSlot);
-        gsPackedTris[LocalSlot] = t;
-        gsTriLocalIds[LocalSlot] = (Det < 0.0 && bDoubleSided) ? 1u : 0u;
+        if (LocalSlot < 128u)
+        {
+            gsPackedTris[LocalSlot] = t;
+            gsTriLocalIds[LocalSlot] = (Det < 0.0 && bDoubleSided) ? 1u : 0u;
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint LocalCount = gsCompactedCount;
+    uint LocalCount = min(gsCompactedCount, 128u);
     if (LocalCount == 0u)
     {
         return;
@@ -213,17 +220,30 @@ void CompactTrianglesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
     if (GTid.x == 0u)
     {
         uint PrevIndexCount = 0u;
-        OutArgs.InterlockedAdd(0u, LocalCount * 3u, PrevIndexCount);
-        gsCompactedBaseTri = PrevIndexCount / 3u;
-        // Clamp draw args index count safely within buffer capacity to prevent OOB draw
         uint MaxIndices = PC.MaxCompactedTris * 3u;
-        if (PrevIndexCount + LocalCount * 3u > MaxIndices)
+        // Reserve only if within capacity; never race InterlockedMin against concurrent InterlockedAdd
+        uint CurVal = 0u;
+        OutArgs.InterlockedAdd(0u, 0u, CurVal);
+        while (CurVal < MaxIndices)
         {
-            uint Dummy = 0u;
-            OutArgs.InterlockedMin(0u, MaxIndices, Dummy);
+            uint RemainingTris = (MaxIndices - CurVal) / 3u;
+            uint GrantCount = min(LocalCount, RemainingTris);
+            if (GrantCount == 0u) break;
+            uint Prev = 0u;
+            OutArgs.InterlockedCompareExchange(0u, CurVal, CurVal + GrantCount * 3u, Prev);
+            if (Prev == CurVal)
+            {
+                PrevIndexCount = CurVal;
+                LocalCount = GrantCount;
+                break;
+            }
+            CurVal = Prev;
         }
+        gsCompactedBaseTri = (CurVal < MaxIndices && LocalCount > 0u) ? (PrevIndexCount / 3u) : PC.MaxCompactedTris;
+        gsCompactedCount   = (CurVal < MaxIndices) ? LocalCount : 0u;
     }
     GroupMemoryBarrierWithGroupSync();
+    LocalCount = gsCompactedCount;
 
     uint BaseTri = gsCompactedBaseTri;
     for (uint s = GTid.x; s < LocalCount; s += 64u)

@@ -1,38 +1,10 @@
 #include "ClusteredDeferredLightingPass.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
+#include "SharedGpuTypes.h"
 
 namespace
 {
-    struct FClusterViewUniformLocal
-    {
-        float ViewMatrix[16];        //   0..63
-        float InvProjMatrix[16];     //  64..127
-        float InvViewProjMatrix[16]; // 128..191
-        float CameraPos[3];          // 192..203
-        float NearZ;                 // 204..207
-        float DirLightDir[3];        // 208..219
-        float FarZ;                  // 220..223
-        float DirLightColor[3];      // 224..235
-        float DirLightIntensity;     // 236..239
-        uint32 ViewportWidth;        // 240..243
-        uint32 ViewportHeight;       // 244..247
-        uint32 PointLightCount;      // 248..251
-        uint32 ShadowDataBufIdx;     // 252..255
-    };
-    static_assert(sizeof(FClusterViewUniformLocal) == 256, "FClusterViewUniformLocal must be 256 bytes");
-
-    struct FGPUPointLight
-    {
-        float Position[3];
-        float Radius;
-        float Color[3];
-        float Intensity;
-        int32 ShadowSlot;
-        uint32 Pad[3];
-    };
-    static_assert(sizeof(FGPUPointLight) == 48, "FGPUPointLight must be 48 bytes");
-
     struct FClusterBuildPC
     {
         uint32 ClusterViewBufIdx;
@@ -106,7 +78,7 @@ FPassMemoryFootprint FClusteredDeferredLightingPass::GetMemoryFootprint(const FI
         TotalClusters * 32ull +
         TotalClusters * 8ull +
         MaxTotalLightIndices * 4ull +
-        GMaxFramesInFlight * (sizeof(FClusterViewUniformLocal) + MaxPointLights * sizeof(FGPUPointLight));
+        GMaxFramesInFlight * (sizeof(FClusterViewUniformGPU) + MaxPointLights * sizeof(FClusterLightGPU));
     FP.GpuTransientEstBytes = Pixels * 8; // RGBA16F
     return FP;
 }
@@ -144,11 +116,11 @@ bool FClusteredDeferredLightingPass::Initialize(FDynamicRHI& RHI)
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         ClusterViewBuffers[i] = RHI.CreateBuffer(
-            { sizeof(FClusterViewUniformLocal), sizeof(FClusterViewUniformLocal),
+            { sizeof(FClusterViewUniformGPU), sizeof(FClusterViewUniformGPU),
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
               FString("Clustered_View_") + std::to_string(i) });
         PointLightBuffers[i] = RHI.CreateBuffer(
-            { MaxPointLights * sizeof(FGPUPointLight), sizeof(FGPUPointLight),
+            { MaxPointLights * sizeof(FClusterLightGPU), sizeof(FClusterLightGPU),
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
               FString("Clustered_PointLights_") + std::to_string(i) });
     }
@@ -206,20 +178,14 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
 
     // Pack point lights for GPU-synchronized upload on RHIThread
     const uint32 LightCount = static_cast<uint32>(std::min<size_t>(Scene.PointLights.size(), MaxPointLights));
-    TArray<FGPUPointLight> PackedLights(LightCount);
+    TArray<FClusterLightGPU> PackedLights(LightCount);
     for (uint32 i = 0; i < LightCount; ++i)
     {
         const auto& Src = Scene.PointLights[i];
-        PackedLights[i].Position[0] = Src.Position.X;
-        PackedLights[i].Position[1] = Src.Position.Y;
-        PackedLights[i].Position[2] = Src.Position.Z;
-        PackedLights[i].Radius = Src.Radius;
-        PackedLights[i].Color[0] = Src.Color.X;
-        PackedLights[i].Color[1] = Src.Color.Y;
-        PackedLights[i].Color[2] = Src.Color.Z;
-        PackedLights[i].Intensity = Src.Intensity;
+        PackedLights[i].PosRad = { Src.Position.X, Src.Position.Y, Src.Position.Z, Src.Radius };
+        PackedLights[i].ColInt = { Src.Color.X, Src.Color.Y, Src.Color.Z, Src.Intensity };
         PackedLights[i].ShadowSlot = ShadowData ? ShadowData->GetPointShadowSlot(i) : -1;
-        PackedLights[i].Pad[0] = 0; PackedLights[i].Pad[1] = 0; PackedLights[i].Pad[2] = 0;
+        PackedLights[i].Pad0 = 0; PackedLights[i].Pad1 = 0; PackedLights[i].Pad2 = 0;
     }
 
     FRHIBufferRef ShadowDataBuf;
@@ -229,44 +195,55 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         { GBuffer.GBufferC,   ERHIAccess::SRVCompute },
         { GBuffer.SceneDepth, ERHIAccess::SRVCompute }
     };
-    if (ShadowData && ShadowData->ShadowAtlas.IsValid() && ShadowData->ShadowDataBuffer)
+    TArray<FRDGBufferUsage> ShadeBufReads;
+    if (ShadowData && ShadowData->ShadowDataBuffer)
     {
-        ShadeReads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVCompute });
+        if (ShadowData->ShadowAtlas.IsValid())
+        {
+            ShadeReads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVCompute });
+        }
         if (ShadowData->LocalShadowAtlas.IsValid())
         {
             ShadeReads.push_back({ ShadowData->LocalShadowAtlas, ERHIAccess::SRVCompute });
         }
+        if (ShadowData->ContactShadowMask.IsValid())
+        {
+            ShadeReads.push_back({ ShadowData->ContactShadowMask, ERHIAccess::SRVCompute });
+        }
+        if (ShadowData->VSMPageTable.IsValid())
+        {
+            ShadeBufReads.push_back({ ShadowData->VSMPageTable, ERHIAccess::SRVCompute });
+        }
+        if (ShadowData->VSMPhysicalPool.IsValid())
+        {
+            ShadeBufReads.push_back({ ShadowData->VSMPhysicalPool, ERHIAccess::SRVCompute });
+        }
         ShadowDataBuf = ShadowData->ShadowDataBuffer;
     }
 
-    // Upload view + directional light uniform
-    FClusterViewUniformLocal ViewGPU{};
-    const FMatrix InvProj = View.ProjMatrix.Inverted();
-    std::memcpy(ViewGPU.ViewMatrix, View.ViewMatrix.Data(), sizeof(ViewGPU.ViewMatrix));
-    std::memcpy(ViewGPU.InvProjMatrix, InvProj.Data(), sizeof(ViewGPU.InvProjMatrix));
-    std::memcpy(ViewGPU.InvViewProjMatrix, View.InvViewProjMatrix.Data(), sizeof(ViewGPU.InvViewProjMatrix));
-    ViewGPU.CameraPos[0] = View.CameraPosition.X;
-    ViewGPU.CameraPos[1] = View.CameraPosition.Y;
-    ViewGPU.CameraPos[2] = View.CameraPosition.Z;
+    // Upload view + directional light uniform (unjittered InvProj for stable cluster AABBs)
+    FClusterViewUniformGPU ViewGPU{};
+    const FMatrix UnjitteredProj = View.ViewProjMatrixUnjittered * View.ViewMatrix.Inverted();
+    const FMatrix InvProj = View.ViewMatrix * View.InvViewProjMatrixUnjittered;
+    ViewGPU.View.StoreFrom(View.ViewMatrix);
+    ViewGPU.InvProj.StoreFrom(InvProj);
+    ViewGPU.InvViewProj.StoreFrom(View.InvViewProjMatrix);
+    ViewGPU.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
     ViewGPU.NearZ = View.NearZ;
     const FVector LightDir = (-Scene.DirectionalLight.Direction).GetSafeNormal();
-    ViewGPU.DirLightDir[0] = LightDir.X;
-    ViewGPU.DirLightDir[1] = LightDir.Y;
-    ViewGPU.DirLightDir[2] = LightDir.Z;
+    ViewGPU.DirLightDir = { LightDir.X, LightDir.Y, LightDir.Z };
     ViewGPU.FarZ = View.FarZ;
-    ViewGPU.DirLightColor[0] = Scene.DirectionalLight.Color.X;
-    ViewGPU.DirLightColor[1] = Scene.DirectionalLight.Color.Y;
-    ViewGPU.DirLightColor[2] = Scene.DirectionalLight.Color.Z;
-    ViewGPU.DirLightIntensity = Scene.DirectionalLight.Intensity;
-    ViewGPU.ViewportWidth = W;
-    ViewGPU.ViewportHeight = H;
-    ViewGPU.PointLightCount = LightCount;
-    ViewGPU.ShadowDataBufIdx = ShadowDataBuf ? ShadowDataBuf->GetBindlessIndex() : UINT32_MAX;
+    ViewGPU.DirLightColor = { Scene.DirectionalLight.Color.X, Scene.DirectionalLight.Color.Y, Scene.DirectionalLight.Color.Z };
+    ViewGPU.DirLightInt = Scene.DirectionalLight.bEnabled ? Scene.DirectionalLight.Intensity : 0.0f;
+    ViewGPU.ViewportW = W;
+    ViewGPU.ViewportH = H;
+    ViewGPU.LightCount = LightCount;
+    ViewGPU.ShadowDataIdx = ShadowDataBuf ? ShadowDataBuf->GetBindlessIndex() : UINT32_MAX;
 
     const uint32 ClusterGroups = (TotalClusters + 63u) / 64u;
 
-    const float Proj00 = View.ProjMatrix.M[0][0];
-    const float Proj11 = View.ProjMatrix.M[1][1];
+    const float Proj00 = UnjitteredProj.M[0][0];
+    const float Proj11 = UnjitteredProj.M[1][1];
     const bool bNeedRebuildAABB =
         !bClusterAABBCacheValid ||
         CachedWidth != W || CachedHeight != H ||
@@ -276,9 +253,14 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         std::abs(CachedProj11 - Proj11) > 1e-5f;
 
     // Register persistent clustered buffers as first-class RDG resources for automatic RAW/WAW/WAR barriers
-    FRDGBufferHandle AABBBufH = Builder.RegisterExternalBuffer("Clustered_AABBs", ClusterAABBBuffer, ERHIAccess::SRVCompute);
-    FRDGBufferHandle GridBufH = Builder.RegisterExternalBuffer("Clustered_LightGrid", LightGridBuffer, ERHIAccess::SRVCompute);
+    FRDGBufferHandle AABBBufH    = Builder.RegisterExternalBuffer("Clustered_AABBs", ClusterAABBBuffer, ERHIAccess::SRVCompute);
+    FRDGBufferHandle GridBufH    = Builder.RegisterExternalBuffer("Clustered_LightGrid", LightGridBuffer, ERHIAccess::SRVCompute);
     FRDGBufferHandle IdxListBufH = Builder.RegisterExternalBuffer("Clustered_LightIndexList", LightIndexListBuffer, ERHIAccess::SRVCompute);
+    FRDGBufferHandle CounterBufH = Builder.RegisterExternalBuffer("Clustered_LightIndexCounter", LightIndexCounterBuffer, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(AABBBufH,    ERHIAccess::SRVCompute);
+    Builder.QueueBufferExtraction(GridBufH,    ERHIAccess::SRVCompute);
+    Builder.QueueBufferExtraction(IdxListBufH, ERHIAccess::SRVCompute);
+    Builder.QueueBufferExtraction(CounterBufH, ERHIAccess::UAVCompute);
 
     if (bNeedRebuildAABB)
     {
@@ -320,7 +302,7 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     // ------------------------------------------------------------------------
     Builder.AddPass("Clustered_LightCull", {}, {},
         { { AABBBufH, ERHIAccess::SRVCompute } },
-        { { GridBufH, ERHIAccess::UAVCompute }, { IdxListBufH, ERHIAccess::UAVCompute } },
+        { { GridBufH, ERHIAccess::UAVCompute }, { IdxListBufH, ERHIAccess::UAVCompute }, { CounterBufH, ERHIAccess::UAVCompute } },
         [this, ActiveViewBuf, ViewGPU, ActiveLightBuf, PackedLights = std::move(PackedLights), ClusterGroups, bNeedRebuildAABB](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
@@ -330,11 +312,11 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
         }
         if (!PackedLights.empty())
         {
-            Cmd.UpdateBuffer(ActiveLightBuf, PackedLights.data(), PackedLights.size() * sizeof(FGPUPointLight));
+            Cmd.UpdateBuffer(ActiveLightBuf, PackedLights.data(), PackedLights.size() * sizeof(FClusterLightGPU));
         }
-        Cmd.TransitionBuffer(LightIndexCounterBuffer, ERHIAccess::UAVCompute, ERHIAccess::CopyDst);
+        Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::CopyDst);
         Cmd.FillBuffer(LightIndexCounterBuffer, 0, 4, 0);
-        Cmd.TransitionBuffer(LightIndexCounterBuffer, ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+        Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
 
         Cmd.SetComputePipeline(LightCullPSO);
         FClusterCullPC PC{
@@ -354,8 +336,10 @@ FRDGTextureHandle FClusteredDeferredLightingPass::AddToRDG(
     // ------------------------------------------------------------------------
     // Pass 3: Single-Pass Clustered Deferred PBR Shading (+ CSM Shadow)
     // ------------------------------------------------------------------------
+    ShadeBufReads.push_back({ GridBufH, ERHIAccess::SRVCompute });
+    ShadeBufReads.push_back({ IdxListBufH, ERHIAccess::SRVCompute });
     Builder.AddPass("Clustered_DeferredLighting", ShadeReads, { { SceneHDR, ERHIAccess::UAVCompute } },
-        { { GridBufH, ERHIAccess::SRVCompute }, { IdxListBufH, ERHIAccess::SRVCompute } }, {},
+        ShadeBufReads, {},
         [this, GBuffer, SceneHDR, ActiveViewBuf, ActiveLightBuf, W, H, bSuppressDiffuseIBL](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;

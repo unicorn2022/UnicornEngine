@@ -1,7 +1,8 @@
 // ============================================================================
-// UE 5.9 Hillaire Physical Sky Atmosphere Multi-LUT Compute Shaders
-//   1. BuildTransmittanceLUTCS (256x64): Separated Rayleigh + Mie + Ozone optical depth
-//   2. BuildSkyViewLUTCS (192x108): Non-linear horizon-warped single + multi-scatter LUT
+// UE 5.9 Hillaire / Bruneton Physical Sky Atmosphere Multi-LUT Compute Shaders
+//   1. BuildTransmittanceLUTCS   (256x64): Horizon-aligned (Xmu, Xr) optical depth
+//   2. BuildMultiScatteringLUTCS (32x32) : 64-dir Fibonacci sphere L2nd / (1 - f_ms)
+//   3. BuildSkyViewLUTCS         (192x108): Horizon-warped Beta = acos(Vh/R), full path
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
@@ -11,20 +12,32 @@ struct FSkyLUTPushConstants
     uint UniformBufIdx;
     uint TransmittanceTexIdx;
     uint TransmittanceUavIdx;
+    uint MultiScatTexIdx;
+    uint MultiScatUavIdx;
     uint SkyViewUavIdx;
     uint LinearSamplerIdx;
     uint Width;
     uint Height;
     uint Pad0;
+    uint Pad1;
+    uint Pad2;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<FSkyLUTPushConstants> PC;
 
-float RaySphereTopIntersectionKm(float R, float Mu, float RTop)
+float RaySphereTopDistKm(float R, float Mu, float RTop)
 {
     float Disc = R * R * (Mu * Mu - 1.0) + RTop * RTop;
     return max(0.0, -R * Mu + sqrt(max(Disc, 0.0)));
+}
+
+float RaySphereGroundDistKm(float R, float Mu, float RBot)
+{
+    float Disc = R * R * (Mu * Mu - 1.0) + RBot * RBot;
+    if (Disc < 0.0) return -1.0;
+    float T = -R * Mu - sqrt(Disc);
+    return (T >= 0.0) ? T : -1.0;
 }
 
 float3 SampleMediumExtinctionPerKm(in FSkyAtmosphereLUTUniformGPU Atm, float AltitudeKm, out float3 OutRayleigh, out float3 OutMie)
@@ -36,7 +49,61 @@ float3 SampleMediumExtinctionPerKm(in FSkyAtmosphereLUTUniformGPU Atm, float Alt
 
     OutRayleigh = Atm.RayleighScattering * DensityR;
     OutMie      = Atm.MieScattering * DensityM;
-    return OutRayleigh + OutMie * 1.11 + Atm.OzoneAbsorption * DensityO;
+    return OutRayleigh + OutMie * max(Atm.MieExtinctionRatio, 1.0) + Atm.OzoneAbsorption * DensityO;
+}
+
+float2 AtmTransmittanceParamsToUv(in FSkyAtmosphereLUTUniformGPU Atm, float R, float Mu)
+{
+    float RBot = Atm.BottomRadiusKm;
+    float RTop = Atm.TopRadiusKm;
+    float H = sqrt(max(RTop * RTop - RBot * RBot, 0.0));
+    float Rho = sqrt(max(R * R - RBot * RBot, 0.0));
+    float Disc = R * R * (Mu * Mu - 1.0) + RTop * RTop;
+    float D = max(0.0, -R * Mu + sqrt(max(Disc, 0.0)));
+    float DMin = RTop - R;
+    float DMax = Rho + H;
+    float Xmu = (D - DMin) / max(DMax - DMin, 1e-5);
+    float Xr  = Rho / max(H, 1e-5);
+    return saturate(float2(Xmu, Xr));
+}
+
+void AtmUvToTransmittanceParams(in FSkyAtmosphereLUTUniformGPU Atm, float2 UV, out float OutR, out float OutMu)
+{
+    float RBot = Atm.BottomRadiusKm;
+    float RTop = Atm.TopRadiusKm;
+    float H = sqrt(max(RTop * RTop - RBot * RBot, 0.0));
+    float Rho = H * UV.y;
+    OutR = sqrt(Rho * Rho + RBot * RBot);
+    float DMin = RTop - OutR;
+    float DMax = Rho + H;
+    float D = DMin + UV.x * (DMax - DMin);
+    OutMu = (D <= 1e-5) ? 1.0 : clamp((H * H - Rho * Rho - D * D) / max(2.0 * OutR * D, 1e-5), -1.0, 1.0);
+}
+
+float3 SampleTransmittanceLUT(Texture2D TransLUT, SamplerState LinSamp, in FSkyAtmosphereLUTUniformGPU Atm, float R, float Mu)
+{
+    if (RaySphereGroundDistKm(R, Mu, Atm.BottomRadiusKm) >= 0.0)
+    {
+        return float3(0.0, 0.0, 0.0);
+    }
+    float2 UV = AtmTransmittanceParamsToUv(Atm, R, Mu);
+    return TransLUT.SampleLevel(LinSamp, UV, 0.0).rgb;
+}
+
+float3 SampleMultiScatLUT(Texture2D MSLUT, SamplerState LinSamp, in FSkyAtmosphereLUTUniformGPU Atm, float R, float SunMu)
+{
+    float AltFrac = saturate((R - Atm.BottomRadiusKm) / max(Atm.TopRadiusKm - Atm.BottomRadiusKm, 1.0));
+    float2 UV = float2(saturate(SunMu * 0.5 + 0.5), AltFrac);
+    return MSLUT.SampleLevel(LinSamp, UV, 0.0).rgb;
+}
+
+float3 SphereFibonacciDir(uint i, uint N)
+{
+    const float GoldenAngle = 2.39996323;
+    float Z = 1.0 - (2.0 * float(i) + 1.0) / float(N);
+    float R = sqrt(max(1.0 - Z * Z, 0.0));
+    float Phi = GoldenAngle * float(i);
+    return float3(cos(Phi) * R, sin(Phi) * R, Z);
 }
 
 [numthreads(8, 8, 1)]
@@ -48,11 +115,11 @@ void BuildTransmittanceLUTCS(uint3 DTid : SV_DispatchThreadID)
     FSkyAtmosphereLUTUniformGPU Atm = UBuf.Load<FSkyAtmosphereLUTUniformGPU>(0u);
 
     float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.Width), float(PC.Height));
-    float R  = lerp(Atm.BottomRadiusKm, Atm.TopRadiusKm, UV.y * UV.y);
-    float Mu = lerp(-0.25, 1.0, UV.x);
+    float R, Mu;
+    AtmUvToTransmittanceParams(Atm, UV, R, Mu);
 
-    float DistTop = RaySphereTopIntersectionKm(R, Mu, Atm.TopRadiusKm);
-    const uint Steps = 24u;
+    float DistTop = RaySphereTopDistKm(R, Mu, Atm.TopRadiusKm);
+    const uint Steps = 40u;
     float Dt = DistTop / float(Steps);
     float3 OpticalDepth = float3(0.0, 0.0, 0.0);
 
@@ -68,7 +135,7 @@ void BuildTransmittanceLUTCS(uint3 DTid : SV_DispatchThreadID)
 }
 
 [numthreads(8, 8, 1)]
-void BuildSkyViewLUTCS(uint3 DTid : SV_DispatchThreadID)
+void BuildMultiScatteringLUTCS(uint3 DTid : SV_DispatchThreadID)
 {
     if (DTid.x >= PC.Width || DTid.y >= PC.Height) return;
 
@@ -78,13 +145,103 @@ void BuildSkyViewLUTCS(uint3 DTid : SV_DispatchThreadID)
     SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
 
     float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.Width), float(PC.Height));
-    float Azimuth = (UV.x * 2.0 - 1.0) * PI;
-    float NonLinV = (UV.y < 0.5) ? -pow(1.0 - 2.0 * UV.y, 2.0) : pow(2.0 * UV.y - 1.0, 2.0);
-    float SinElev = clamp(NonLinV, -0.999, 0.999);
-    float CosElev = sqrt(max(1.0 - SinElev * SinElev, 0.0));
+    float SunMu = clamp(UV.x * 2.0 - 1.0, -1.0, 1.0);
+    float ViewR = lerp(Atm.BottomRadiusKm, Atm.TopRadiusKm, saturate(UV.y));
+    float3 SunDir = normalize(float3(sqrt(max(1.0 - SunMu * SunMu, 0.0)), 0.0, SunMu));
 
-    float3 ViewDir  = normalize(float3(CosElev * cos(Azimuth), CosElev * sin(Azimuth), SinElev));
-    float3 SunDir   = normalize(Atm.SunDir);
+    const uint NumDirs = 64u;
+    const uint Steps = 20u;
+    const float IsoPhase = 1.0 / (4.0 * PI);
+    const float SphereSolidAngle = (4.0 * PI) / float(NumDirs);
+
+    float3 L2ndSum = float3(0.0, 0.0, 0.0);
+    float3 FmsSum  = float3(0.0, 0.0, 0.0);
+
+    for (uint d = 0u; d < NumDirs; ++d)
+    {
+        float3 RayDir = SphereFibonacciDir(d, NumDirs);
+        float DistTop = RaySphereTopDistKm(ViewR, RayDir.z, Atm.TopRadiusKm);
+        float DistGnd = RaySphereGroundDistKm(ViewR, RayDir.z, Atm.BottomRadiusKm);
+        bool bHitGnd  = (DistGnd >= 0.0);
+        float MaxDist = bHitGnd ? min(DistTop, DistGnd) : DistTop;
+        float Dt = MaxDist / float(Steps);
+
+        float3 ViewTrans = float3(1.0, 1.0, 1.0);
+        float3 LDir = float3(0.0, 0.0, 0.0);
+        float3 FmsDir = float3(0.0, 0.0, 0.0);
+
+        for (uint s = 0u; s < Steps; ++s)
+        {
+            float T = (float(s) + 0.5) * Dt;
+            float3 P = float3(0.0, 0.0, ViewR) + RayDir * T;
+            float PR = length(P);
+            float AltKm = max(PR - Atm.BottomRadiusKm, 0.0);
+
+            float3 SigmaR, SigmaM;
+            float3 SigmaExt = SampleMediumExtinctionPerKm(Atm, AltKm, SigmaR, SigmaM);
+            float3 SigmaScat = SigmaR + SigmaM;
+            float3 StepTrans = exp(-SigmaExt * Dt);
+            float3 InvExt = float3(1.0, 1.0, 1.0) / max(SigmaExt, float3(1e-6, 1e-6, 1e-6));
+
+            float LocalSunMu = dot(P / max(PR, 1.0), SunDir);
+            float3 SunTrans = SampleTransmittanceLUT(TransLUT, LinSamp, Atm, PR, LocalSunMu);
+            float3 S = SunTrans * SigmaScat * IsoPhase;
+            float3 StepL = (S - S * StepTrans) * InvExt;
+            float3 StepF = (SigmaScat - SigmaScat * StepTrans) * InvExt;
+
+            LDir   += ViewTrans * StepL;
+            FmsDir += ViewTrans * StepF;
+            ViewTrans *= StepTrans;
+        }
+
+        if (bHitGnd)
+        {
+            float3 GndP = float3(0.0, 0.0, ViewR) + RayDir * DistGnd;
+            float3 GndN = normalize(GndP);
+            float GndSunMu = max(dot(GndN, SunDir), 0.0);
+            float3 GndSunTrans = SampleTransmittanceLUT(TransLUT, LinSamp, Atm, Atm.BottomRadiusKm + 0.001, GndSunMu);
+            LDir += ViewTrans * GndSunTrans * (Atm.GroundAlbedo * (1.0 / PI)) * GndSunMu;
+        }
+
+        L2ndSum += LDir * IsoPhase * SphereSolidAngle;
+        FmsSum  += FmsDir * IsoPhase * SphereSolidAngle;
+    }
+
+    float3 PsiMS = L2ndSum / max(float3(1.0, 1.0, 1.0) - FmsSum, float3(0.05, 0.05, 0.05));
+    BindlessStorageImages[NonUniformResourceIndex(PC.MultiScatUavIdx)][DTid.xy] = float4(max(PsiMS, 0.0), 1.0);
+}
+
+[numthreads(8, 8, 1)]
+void BuildSkyViewLUTCS(uint3 DTid : SV_DispatchThreadID)
+{
+    if (DTid.x >= PC.Width || DTid.y >= PC.Height) return;
+
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.UniformBufIdx)];
+    FSkyAtmosphereLUTUniformGPU Atm = UBuf.Load<FSkyAtmosphereLUTUniformGPU>(0u);
+    Texture2D TransLUT = BindlessTextures[NonUniformResourceIndex(PC.TransmittanceTexIdx)];
+    Texture2D MSLUT    = BindlessTextures[NonUniformResourceIndex(PC.MultiScatTexIdx)];
+    SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.Width), float(PC.Height));
+    float RCam = max(Atm.BottomRadiusKm + max(Atm.CameraAltitudeKm, 0.01), Atm.BottomRadiusKm + 0.01);
+    float Vhorizon = sqrt(max(RCam * RCam - Atm.BottomRadiusKm * Atm.BottomRadiusKm, 0.0));
+    float ZenithHorizon = PI - acos(clamp(Vhorizon / RCam, -1.0, 1.0));
+
+    float Theta;
+    if (UV.y >= 0.5)
+    {
+        float Coord = (UV.y - 0.5) * 2.0;
+        Theta = ZenithHorizon * (1.0 - Coord * Coord);
+    }
+    else
+    {
+        float Coord = (0.5 - UV.y) * 2.0;
+        Theta = ZenithHorizon + (PI - ZenithHorizon) * (Coord * Coord);
+    }
+    float Azimuth = (UV.x - 0.5) * (2.0 * PI);
+    float SinTheta = sin(Theta);
+    float3 ViewDir = normalize(float3(SinTheta * cos(Azimuth), SinTheta * sin(Azimuth), cos(Theta)));
+    float3 SunDir  = normalize(Atm.SunDir);
     float  CosTheta = dot(ViewDir, SunDir);
 
     float PhaseR = 3.0 / (16.0 * PI) * (1.0 + CosTheta * CosTheta);
@@ -93,9 +250,12 @@ void BuildSkyViewLUTCS(uint3 DTid : SV_DispatchThreadID)
     float PhaseM = 3.0 / (8.0 * PI) * ((1.0 - G2) * (1.0 + CosTheta * CosTheta)) /
                    ((2.0 + G2) * pow(max(1.0 + G2 - 2.0 * G * CosTheta, 1e-4), 1.5));
 
-    float RCam = Atm.BottomRadiusKm + max(Atm.CameraAltitudeKm, 0.01);
-    float MaxDist = min(RaySphereTopIntersectionKm(RCam, ViewDir.z, Atm.TopRadiusKm), 120.0);
-    const uint Steps = 24u;
+    float DistTop = RaySphereTopDistKm(RCam, ViewDir.z, Atm.TopRadiusKm);
+    float DistGnd = RaySphereGroundDistKm(RCam, ViewDir.z, Atm.BottomRadiusKm);
+    bool bHitGnd  = (DistGnd >= 0.0);
+    float MaxDist = bHitGnd ? min(DistTop, DistGnd) : DistTop;
+
+    const uint Steps = 32u;
     float Dt = MaxDist / float(Steps);
 
     float3 ViewTrans   = float3(1.0, 1.0, 1.0);
@@ -105,24 +265,35 @@ void BuildSkyViewLUTCS(uint3 DTid : SV_DispatchThreadID)
     {
         float T = (float(s) + 0.5) * Dt;
         float3 P = float3(0.0, 0.0, RCam) + ViewDir * T;
-        float AltKm = length(P) - Atm.BottomRadiusKm;
-        if (AltKm < 0.0) break;
+        float PR = length(P);
+        float AltKm = max(PR - Atm.BottomRadiusKm, 0.0);
 
         float3 SigmaR, SigmaM;
         float3 SigmaExt  = SampleMediumExtinctionPerKm(Atm, AltKm, SigmaR, SigmaM);
         float3 StepTrans = exp(-SigmaExt * Dt);
 
-        float SunMu = dot(normalize(P), SunDir);
-        float2 TransUV = float2(saturate((SunMu + 0.25) / 1.25), sqrt(saturate(AltKm / max(Atm.TopRadiusKm - Atm.BottomRadiusKm, 1.0))));
-        float3 SunTrans = TransLUT.SampleLevel(LinSamp, TransUV, 0).rgb;
+        float SunMu = dot(P / max(PR, 1.0), SunDir);
+        float3 SunTrans = SampleTransmittanceLUT(TransLUT, LinSamp, Atm, PR, SunMu);
+        float3 PsiMS    = SampleMultiScatLUT(MSLUT, LinSamp, Atm, PR, SunMu);
 
-        float3 MultiScatApprox = (SigmaR + SigmaM) * (0.18 / (4.0 * PI));
-        float3 S = SunTrans * (SigmaR * PhaseR + SigmaM * PhaseM + MultiScatApprox);
+        // UE 5.9: multi-scattering added OUTSIDE SunTrans so sunsets stay luminous instead of collapsing black
+        float3 S = SunTrans * (SigmaR * PhaseR + SigmaM * PhaseM) + PsiMS * (SigmaR + SigmaM);
         float3 StepInt = (S - S * StepTrans) / max(SigmaExt, float3(1e-6, 1e-6, 1e-6));
 
         InScattered += ViewTrans * StepInt;
         ViewTrans   *= StepTrans;
     }
 
-    BindlessStorageImages[NonUniformResourceIndex(PC.SkyViewUavIdx)][DTid.xy] = float4(InScattered * 16.0, 1.0);
+    if (bHitGnd)
+    {
+        float3 GndP = float3(0.0, 0.0, RCam) + ViewDir * DistGnd;
+        float3 GndN = normalize(GndP);
+        float GndSunMu = max(dot(GndN, SunDir), 0.0);
+        float3 GndSunTrans = SampleTransmittanceLUT(TransLUT, LinSamp, Atm, Atm.BottomRadiusKm + 0.001, GndSunMu);
+        InScattered += ViewTrans * GndSunTrans * (Atm.GroundAlbedo * (1.0 / PI)) * GndSunMu;
+    }
+
+    // Illuminance calibration aligned with directional sun units (SunIntensity ~ 3.2..5.2)
+    float3 SunIrr = Atm.SunColor * max(Atm.SunIntensity, 0.0);
+    BindlessStorageImages[NonUniformResourceIndex(PC.SkyViewUavIdx)][DTid.xy] = float4(InScattered * SunIrr, 1.0);
 }

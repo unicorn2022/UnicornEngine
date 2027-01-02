@@ -33,10 +33,11 @@ float KarisWeight(float3 C)
 
 float3 SoftThreshold(float3 HDR, float Threshold)
 {
+    HDR = all(isfinite(HDR)) ? max(HDR, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
     float Luma = BloomLuma(HDR);
     float SoftKnee = max(Threshold * 0.5, 0.05);
     float Contrib = smoothstep(Threshold - SoftKnee, Threshold + SoftKnee, Luma);
-    return min(HDR * Contrib, float3(16.0, 16.0, 16.0));
+    return HDR * Contrib;
 }
 
 float3 SampleDownsample13(Texture2D SrcTex, SamplerState LinSamp, float2 UV, float2 SrcTexel, bool bKaris, float Threshold)
@@ -157,6 +158,6 @@ void BloomUpsampleCS(uint3 DTid : SV_DispatchThreadID)
               + e * (4.0 / 16.0);
 
     float3 Curr = CurrTex.SampleLevel(LinSamp, UV, 0).rgb;
-    float3 Blended = lerp(Curr, Up, 0.58);
+    float3 Blended = (Curr + Up * 0.75) * (1.0 / 1.75);
     BindlessStorageImages[NonUniformResourceIndex(PC.DstUavIdx)][DTid.xy] = float4(max(Blended, 0.0), 1.0);
 }

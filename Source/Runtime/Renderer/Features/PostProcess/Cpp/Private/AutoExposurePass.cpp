@@ -138,6 +138,7 @@ void FAutoExposurePass::Shutdown()
 
 bool FAutoExposurePass::GetLastReadbackState(FAutoExposureStateGPU& OutState) const
 {
+    std::lock_guard<std::mutex> Lock(ReadbackMutex);
     const uint32 PrevSlot = (LastWrittenReadbackSlot + GMaxFramesInFlight - 1u) % GMaxFramesInFlight;
     const uint32 Candidate = bReadbackValid[PrevSlot] ? PrevSlot : LastWrittenReadbackSlot;
     if (!bReadbackValid[Candidate] || !ReadbackBuffers[Candidate])
@@ -189,10 +190,8 @@ FRDGBufferHandle FAutoExposurePass::AddToRDG(
     PC.DeltaTimeSec        = Dt;
     PC.MinExposure         = MinExp;
     PC.MaxExposure         = MaxExp;
-    const bool bResetNow   = bPendingReset;
+    const bool bResetNow   = bPendingReset || View.bResetTemporalHistory;
     PC.bResetHistory       = bResetNow ? 1u : 0u;
-
-    const bool bNeedClearHist = !bHistogramInitialized || bResetNow;
 
     FRDGBufferHandle HistH = Builder.RegisterExternalBuffer(
         "AutoExposure_Histogram", HistogramBuffer,
@@ -206,16 +205,14 @@ FRDGBufferHandle FAutoExposurePass::AddToRDG(
 
     FRDGBuilder::FRDGStageScope StageScope(Builder, "EyeAdaptation", QueueType);
 
-    if (bNeedClearHist)
+    // Always clear histogram before accumulation so a skipped Adapt pass never corrupts the next frame
+    Builder.AddPass("AutoExposure_ClearHistogram",
+        {}, {},
+        {}, { { HistH, ERHIAccess::CopyDst } },
+        [this](FRDGPassExecuteContext& Ctx)
     {
-        Builder.AddPass("AutoExposure_ClearHistogram",
-            {}, {},
-            {}, { { HistH, ERHIAccess::CopyDst } },
-            [this](FRDGPassExecuteContext& Ctx)
-        {
-            Ctx.RHICmdList.FillBuffer(HistogramBuffer, 0, kHistogramBinCount * sizeof(FUIntElemGPU), 0u);
-        });
-    }
+        Ctx.RHICmdList.FillBuffer(HistogramBuffer, 0, kHistogramBinCount * sizeof(FUIntElemGPU), 0u);
+    });
 
     Builder.AddPass("AutoExposure_BuildHistogram",
         { { SceneHDR, ERHIAccess::SRVCompute } }, {},
@@ -259,8 +256,11 @@ FRDGBufferHandle FAutoExposurePass::AddToRDG(
         {
             Ctx.RHICmdList.CopyBuffer(ExposureStateBuffer, 0, ActiveReadback, 0, sizeof(FAutoExposureStateGPU));
         }, /*bNeverCull=*/true);
-        bReadbackValid[Slot] = true;
-        LastWrittenReadbackSlot = Slot;
+        {
+            std::lock_guard<std::mutex> Lock(ReadbackMutex);
+            bReadbackValid[Slot] = true;
+            LastWrittenReadbackSlot = Slot;
+        }
     }
 
     bHistogramInitialized = true;

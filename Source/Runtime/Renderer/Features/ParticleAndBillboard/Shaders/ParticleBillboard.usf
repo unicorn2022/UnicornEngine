@@ -27,6 +27,7 @@ struct FVSOutput
     float  LinearDepth : TEXCOORD3;
     float  RenderMode  : TEXCOORD4;
     float  Twinkle     : TEXCOORD5;
+    nointerpolation float SoftFadeCm : TEXCOORD6;
 };
 
 FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
@@ -51,7 +52,9 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
 
     float LifeRatio  = saturate(VelAndAge.w / max(LifeSeed.x, 0.4));
     float LifeFade   = smoothstep(0.0, 0.12, LifeRatio) * smoothstep(1.0, 0.70, LifeRatio);
-    float RenderMode = LifeSeed.w;
+    float PackedMF   = max(LifeSeed.w, 0.0);
+    float PackedFade = floor(PackedMF * 0.25);
+    float RenderMode = PackedMF - PackedFade * 4.0;
 
     static const float2 QuadOffsets[6] = {
         float2(-1.0, -1.0), float2( 1.0, -1.0), float2( 1.0,  1.0),
@@ -70,14 +73,17 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
         // Velocity-stretched spark streak aligned along projected screen-space velocity
         float2 Vel2 = float2(dot(VelAndAge.xyz, RightDt.xyz), dot(VelAndAge.xyz, UpEmit.xyz));
         float Spd2 = length(Vel2);
-        if (Spd2 > 8.0)
+        float StreakBlend = smoothstep(4.0, 24.0, Spd2);
+        if (StreakBlend > 0.001)
         {
-            float2 Dir2 = Vel2 / Spd2;
-            BasisRight = normalize(RightDt.xyz * Dir2.x + UpEmit.xyz * Dir2.y);
-            BasisUp    = normalize(-RightDt.xyz * Dir2.y + UpEmit.xyz * Dir2.x);
-            float Stretch = clamp(1.0 + Spd2 * 0.016, 1.4, 5.5);
-            HalfW = BaseRadius * Stretch;
-            HalfH = BaseRadius * 0.42;
+            float2 Dir2 = Vel2 / max(Spd2, 1e-4);
+            float3 StrRight = normalize(RightDt.xyz * Dir2.x + UpEmit.xyz * Dir2.y);
+            float3 StrUp    = normalize(-RightDt.xyz * Dir2.y + UpEmit.xyz * Dir2.x);
+            BasisRight = normalize(lerp(RightDt.xyz, StrRight, StreakBlend));
+            BasisUp    = normalize(lerp(UpEmit.xyz, StrUp, StreakBlend));
+            float Stretch = clamp(1.0 + Spd2 * 0.016, 1.0, 5.5);
+            HalfW = BaseRadius * lerp(1.0, Stretch, StreakBlend);
+            HalfH = BaseRadius * lerp(1.0, 0.42, StreakBlend);
         }
     }
 
@@ -91,6 +97,7 @@ FVSOutput MainVS(uint VertexID : SV_VertexID, uint InstanceID : SV_InstanceID)
     Out.LinearDepth = max(ClipPos.w, 1e-3);
     Out.RenderMode  = RenderMode;
     Out.Twinkle     = 0.72 + 0.28 * sin(TimeSec * 4.8 + LifeSeed.z * 3.1 + LifeSeed.y * 0.37);
+    Out.SoftFadeCm  = PackedFade;
     return Out;
 }
 
@@ -106,7 +113,7 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
     FParticleViewUniformGPU ViewU = UBO.Load<FParticleViewUniformGPU>(0u);
     uint ViewportW   = ViewU.Params[3];
     float ViewportH  = ViewU.ViewportExt.x;
-    float SoftFadeCm = ViewU.SoftFadeCm;
+    float SoftFadeCm = (Input.SoftFadeCm >= 0.5) ? Input.SoftFadeCm : ViewU.SoftFadeCm;
     float NearZ      = ViewU.ViewportExt.z;
 
     float2 ScreenUV = Input.Position.xy / max(float2(float(ViewportW), ViewportH), float2(1.0, 1.0));
@@ -150,5 +157,6 @@ float4 MainPS(FVSOutput Input) : SV_TARGET0
         FinalRGB = HotTint * (Input.Alpha * (Glow + Core * 0.45) * SoftFade);
     }
 
-    return float4(FinalRGB, 1.0);
+    float DistAtten = exp(-Input.LinearDepth * 0.00005);
+    return float4(FinalRGB * DistAtten, 1.0);
 }

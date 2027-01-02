@@ -2,7 +2,9 @@
 // Wind-Animated Foliage / Vegetation G-Buffer Shader
 // ============================================================================
 #include "/Engine/Common/Common.ush"
+#include "/Engine/Common/Substrate.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
 
 struct FVegetationPC
 {
@@ -10,6 +12,7 @@ struct FVegetationPC
     float4 BaseColorAndTime;
     float4 TipColorAndWindS;
     float4 WindParams; // x = WindSpeed, y = Roughness, z = InstancePhase, w = packed (DrawBufIdx << 16) | ClusterIdx
+    uint4  ExtraWind;  // x = WindSpringBufIdx, y = SpringCount, z = asuint(AlphaCutoff), w = asuint(InstancePhase)
 };
 
 [[vk::push_constant]]
@@ -42,7 +45,8 @@ struct FGBufferOutput
 
 float3 ComputeWindDisplaced(float3 BasePos, float WeightUV, float TimeSec, out float OutSwayX, out float OutSwayY)
 {
-    float T = TimeSec * PC.WindParams.x + PC.WindParams.z;
+    float Phase = asfloat(PC.ExtraWind.w);
+    float T = TimeSec * PC.WindParams.x + Phase;
     float W = WeightUV * WeightUV;
     OutSwayX = (sin(T + BasePos.y * 0.03) * 0.75 + sin(T * 2.7 + BasePos.x * 0.08) * 0.25) * PC.TipColorAndWindS.w * W;
     OutSwayY = cos(T * 0.85 + BasePos.x * 0.03) * PC.TipColorAndWindS.w * 0.45 * W;
@@ -67,6 +71,16 @@ FVSOutput MainVS(FVSInput Input, uint InstanceID : SV_InstanceID)
 #endif
     float SwayX = 0.0, SwayY = 0.0;
     float3 Displaced = ComputeWindDisplaced(Input.Position, WindWeight, PC.BaseColorAndTime.w, SwayX, SwayY);
+    if (PC.ExtraWind.x != 0xFFFFFFFFu && PC.ExtraWind.y > 0u)
+    {
+        ByteAddressBuffer WindBuf = BindlessBuffers[NonUniformResourceIndex(PC.ExtraWind.x)];
+        uint SpringIdx = ClusterIdx % PC.ExtraWind.y;
+        FWindSpringStateGPU Spring = WindBuf.Load<FWindSpringStateGPU>(SpringIdx * sizeof(FWindSpringStateGPU));
+        float W2 = WindWeight * WindWeight;
+        Displaced += Spring.DisplacementAndPhase.xyz * W2;
+        SwayX += Spring.DisplacementAndPhase.x * W2;
+        SwayY += Spring.DisplacementAndPhase.y * W2;
+    }
 
     ByteAddressBuffer MatBuf = BindlessBuffers[NonUniformResourceIndex(DrawBufIdx)];
     FVegetationDrawMatricesGPU DM = MatBuf.Load<FVegetationDrawMatricesGPU>(ClusterIdx * sizeof(FVegetationDrawMatricesGPU));
@@ -80,17 +94,23 @@ FVSOutput MainVS(FVSInput Input, uint InstanceID : SV_InstanceID)
     Out.CurrClipUnjit = mul(CurrMVPUnjit, float4(Displaced, 1.0));
     Out.PrevClipUnjit = mul(PrevMVPUnjit, float4(PrevDisplaced, 1.0));
 #ifdef FOLIAGE_ASSET
-    Out.Position      = Out.CurrClipUnjit;
+    Out.Position      = float4(Out.CurrClipUnjit.xy + float2(DM.Pad[0], DM.Pad[1]) * Out.CurrClipUnjit.w, Out.CurrClipUnjit.zw);
 #else
     Out.Position      = mul(PC.MVP, float4(Displaced, 1.0));
 #endif
-    Out.WorldNormal   = normalize(Input.Normal + float3(SwayX * 0.015, SwayY * 0.015, 0.0));
+    float3 LocalBentN = normalize(Input.Normal + float3(SwayX * 0.015, SwayY * 0.015, 0.0));
+    float3 WorldN = float3(
+        dot(DM.NormalRow0.xyz, LocalBentN),
+        dot(DM.NormalRow1.xyz, LocalBentN),
+        dot(DM.NormalRow2.xyz, LocalBentN));
+    float NLenSq = dot(WorldN, WorldN);
+    Out.WorldNormal   = (NLenSq > 1e-12) ? (WorldN * rsqrt(NLenSq)) : float3(0.0, 0.0, 1.0);
     Out.Weight        = WindWeight;
     Out.UV            = Input.UV;
     return Out;
 }
 
-FGBufferOutput MainPS(FVSOutput Input)
+FGBufferOutput MainPS(FVSOutput Input, bool bIsFrontFace : SV_IsFrontFace)
 {
     FGBufferOutput Out;
 #ifdef FOLIAGE_ASSET
@@ -98,7 +118,7 @@ FGBufferOutput MainPS(FVSOutput Input)
     uint PackedTexSamp = asuint(PC.TipColorAndWindS.z);
     uint AlbedoIdx = PackedTexSamp & 0xFFFFu;
     uint SampIdx   = PackedTexSamp >> 16u;
-    float Cutoff   = PC.WindParams.z;
+    float Cutoff   = asfloat(PC.ExtraWind.z);
     if (AlbedoIdx != 0xFFFFu)
     {
         SamplerState Samp = BindlessSamplers[NonUniformResourceIndex(SampIdx)];
@@ -115,11 +135,17 @@ FGBufferOutput MainPS(FVSOutput Input)
     Albedo *= (0.88 + 0.25 * Input.Weight);
 #endif
 
+    float3 N = normalize(Input.WorldNormal);
+    if (!bIsFrontFace)
+    {
+        N = -N;
+    }
+
     float2 CurrUV = (Input.CurrClipUnjit.xy / max(Input.CurrClipUnjit.w, 1e-5)) * 0.5 + 0.5;
     float2 PrevUV = (Input.PrevClipUnjit.xy / max(Input.PrevClipUnjit.w, 1e-5)) * 0.5 + 0.5;
 
     Out.GBufferA = float4(Albedo, 0.0);
-    Out.GBufferB = float4(EncodeOctNormal(normalize(Input.WorldNormal)), PC.WindParams.y, 0.0);
+    Out.GBufferB = float4(EncodeOctNormal(N), max(PC.WindParams.y, 0.045), PackGBufferShadingModelAndCoat(SUBSTRATE_SLAB_SUBSURFACE, 0.5, 0.5));
     Out.GBufferC = float4(0.0, 0.0, 0.0, lerp(0.65, 1.0, Input.Weight));
     Out.MotionVector = CurrUV - PrevUV;
     return Out;

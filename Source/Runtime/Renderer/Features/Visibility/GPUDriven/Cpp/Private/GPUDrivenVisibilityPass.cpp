@@ -1,4 +1,5 @@
 #include "GPUDrivenVisibilityPass.h"
+#include "CascadedShadowPass.h"
 #include "VirtualShadowMapPass.h"
 #include "UE59ExtendedGpuTypes.h"
 #include "DynamicRHI.h"
@@ -180,28 +181,6 @@ namespace
         uint32 MaxCompactedTris;
     };
     static_assert(sizeof(FCompactPC) == 128, "FCompactPC must be 128 bytes");
-
-    struct FCameraMatricesGPU
-    {
-        float ViewProj[16];              //   0..63  (jittered for raster/resolve barycentrics)
-        float PrevViewProj[16];          //  64..127
-        float CameraPos[3];              // 128..139
-        float Pad;                       // 140..143
-        float ViewProjUnjittered[16];    // 144..207
-        float PrevViewProjUnjittered[16];// 208..271
-        float InvViewProjUnjittered[16]; // 272..335
-        float CurrView[16];              // 336..399
-        float PrevView[16];              // 400..463
-        float CurrProjP00;               // 464..467
-        float CurrProjP11;               // 468..471
-        float CurrNearZ;                 // 472..475
-        float Pad1;                      // 476..479
-        float PrevProjP00;               // 480..483
-        float PrevProjP11;               // 484..487
-        float PrevNearZ;                 // 488..491
-        float Pad2;                      // 492..495
-    };
-    static_assert(sizeof(FCameraMatricesGPU) == 496, "FCameraMatricesGPU must be 496 bytes");
 }
 
 bool FGPUDrivenVisibilityPass::GForceDisableMeshShader = false;
@@ -223,10 +202,10 @@ FGPUDrivenVisibilityPass::FGPUDrivenVisibilityPass()
         { "GBuffer_EmissiveAO",      LOCTEXT("Pin_GBuffer_EmissiveAO", "自发光/AO (EmissiveAO)"), LOCTEXT("Pin_GBC_D", "RGB=HDR 自发光, A=AO"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT },
         { "SceneDepth",   LOCTEXT("Pin_Depth", "场景深度 (D32F)"),        LOCTEXT("Pin_Depth_D", "反向 Z 硬件深度缓冲"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT },
         { "MotionVector", LOCTEXT("Pin_MV", "运动向量"),                  LOCTEXT("Pin_MV_D", "屏幕空间速度场"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16_SFLOAT },
-        { "HiZPyramid",   LOCTEXT("Pin_HiZ", "Hi-Z 深度金字塔"),          LOCTEXT("Pin_HiZ_D", "反向 Z 最小深度金字塔"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R32_SFLOAT }
+        { "HiZPyramid",   LOCTEXT("Pin_HiZ", "Hi-Z 深度金字塔"),          LOCTEXT("Pin_HiZ_D", "反向 Z 双通道最小/最大深度金字塔"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R32G32_SFLOAT }
     };
     Desc.PrivateResources = {
-        { "HiZTextures[2]",  LOCTEXT("Res_HiZ", "双缓冲 Hi-Z 金字塔"), EPassResourceKind::Texture2D, "R32F 最多 8 级 Mip", 0, 5 * 1024 * 1024, true },
+        { "HiZTextures[2]",  LOCTEXT("Res_HiZ", "双缓冲 Hi-Z 金字塔"), EPassResourceKind::Texture2D, "RG32F 最多 12 级 Mip", 0, 10 * 1024 * 1024, true },
         { "IndirectBuffers", LOCTEXT("Res_Ind", "剔除与间接绘制缓冲"), EPassResourceKind::Buffer, "Args/Count/Occluded", 0, 256 * 1024, true }
     };
 }
@@ -234,7 +213,7 @@ FGPUDrivenVisibilityPass::FGPUDrivenVisibilityPass()
 FPassMemoryFootprint FGPUDrivenVisibilityPass::GetMemoryFootprint(const FIntPoint& ViewportSize) const
 {
     const uint64 Pixels = static_cast<uint64>(ViewportSize.X) * static_cast<uint64>(ViewportSize.Y);
-    const uint64 HiZBytes = (Pixels / 4) * 4 * 4 / 3 * 2; // 2 ping-pong half-res R32F mip chains
+    const uint64 HiZBytes = (Pixels / 4) * 8 * 4 / 3 * 2; // 2 ping-pong half-res RG32F mip chains
     FPassMemoryFootprint FP;
     FP.CpuPersistentBytes = 0;
     FP.GpuPersistentBytes = HiZBytes + 256 * 1024;
@@ -350,7 +329,7 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         CameraMatrixBuffers[i] = RHI.CreateBuffer(
-            { sizeof(FCameraMatricesGPU), sizeof(FCameraMatricesGPU),
+            { sizeof(FVisCullCameraGPU), sizeof(FVisCullCameraGPU),
               EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
               FString("GPUDriven_CameraMatrices_") + std::to_string(i) });
 
@@ -584,7 +563,6 @@ void FGPUDrivenVisibilityPass::Shutdown()
     VisMeshOpaquePSO.reset();
     VisMeshPSO.reset();
     CompactTrianglesPSO.reset();
-    NaniteMergeSWPSO.reset();
     NaniteSWRasterPSO.reset();
     BuildCompactDispatchArgsPSO.reset();
     BuildMeshTaskArgsPSO.reset();
@@ -656,7 +634,7 @@ bool FGPUDrivenVisibilityPass::EnsureHiZResources(FDynamicRHI& RHI, uint32 Viewp
         D.Height = HiZHeight;
         D.Depth = 1;
         D.MipLevels = HiZMipCount;
-        D.Format = EPixelFormat::R32_SFLOAT;
+        D.Format = EPixelFormat::R32G32_SFLOAT;
         D.Usage = ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage;
         D.DebugName = (i == 0) ? "HiZPyramid_0" : "HiZPyramid_1";
         HiZTextures[i] = RHI.CreateTexture2D(D);
@@ -864,15 +842,13 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     const uint32 CamSlot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     CameraSlotIndex = CamSlot;
     FRHIBufferRef ActiveCamBuf = CameraMatrixBuffers[CamSlot];
-    FCameraMatricesGPU CamData{};
-    std::memcpy(CamData.ViewProj, View.ViewProjMatrix.Data(), sizeof(CamData.ViewProj));
-    std::memcpy(CamData.PrevViewProj, View.PrevViewProjMatrix.Data(), sizeof(CamData.PrevViewProj));
-    CamData.CameraPos[0] = View.CameraPosition.X;
-    CamData.CameraPos[1] = View.CameraPosition.Y;
-    CamData.CameraPos[2] = View.CameraPosition.Z;
-    std::memcpy(CamData.ViewProjUnjittered, View.ViewProjMatrixUnjittered.Data(), sizeof(CamData.ViewProjUnjittered));
-    std::memcpy(CamData.PrevViewProjUnjittered, View.PrevViewProjMatrixUnjittered.Data(), sizeof(CamData.PrevViewProjUnjittered));
-    std::memcpy(CamData.InvViewProjUnjittered, View.InvViewProjMatrixUnjittered.Data(), sizeof(CamData.InvViewProjUnjittered));
+    FVisCullCameraGPU CamData{};
+    CamData.CurrViewProj.StoreFrom(View.ViewProjMatrix);
+    CamData.PrevViewProj.StoreFrom(View.PrevViewProjMatrix);
+    CamData.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
+    CamData.ViewProjUnjit.StoreFrom(View.ViewProjMatrixUnjittered);
+    CamData.PrevViewProjUnjit.StoreFrom(View.PrevViewProjMatrixUnjittered);
+    CamData.InvViewProjUnjit.StoreFrom(View.InvViewProjMatrixUnjittered);
     const float CurrP00 = View.ProjMatrix.M[0][0];
     const float CurrP11 = View.ProjMatrix.M[1][1];
     const float CurrNearZ = View.NearZ;
@@ -884,14 +860,19 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         PrevNearZ = CurrNearZ;
         bHasPrevViewParams = true;
     }
-    std::memcpy(CamData.CurrView, View.ViewMatrix.Data(), sizeof(CamData.CurrView));
-    std::memcpy(CamData.PrevView, PrevViewMatrix.Data(), sizeof(CamData.PrevView));
+    CamData.CurrView.StoreFrom(View.ViewMatrix);
+    CamData.PrevView.StoreFrom(PrevViewMatrix);
     CamData.CurrProjP00 = CurrP00;
     CamData.CurrProjP11 = CurrP11;
     CamData.CurrNearZ   = CurrNearZ;
     CamData.PrevProjP00 = PrevProjP00;
     CamData.PrevProjP11 = PrevProjP11;
     CamData.PrevNearZ   = PrevNearZ;
+    FCascadedShadowPass::ExtractNormalizedFrustumPlanes(View.ViewProjMatrixUnjittered, CamData.FrustumPlanes);
+    CamData.MaterialBufferIdx = GPUScene.MaterialBuffer ? GPUScene.MaterialBuffer->GetBindlessIndex() : 0xFFFFFFFFu;
+    CamData.OverrideBufferIdx = (GPUScene.HasActiveVisualOverrides() && GPUScene.GetActiveInstanceOverrideBuffer())
+                                ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                : 0xFFFFFFFFu;
     PrevViewMatrix = View.ViewMatrix;
     PrevProjP00 = CurrP00;
     PrevProjP11 = CurrP11;
@@ -1086,12 +1067,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     const uint32 BVHDepth = std::clamp(GPUScene.GetMaxBVHDepth(), 1u, 12u);
     const float ProjScaleY = std::abs(View.ProjMatrix.M[1][1]) * static_cast<float>(H) * 0.5f;
 
-    const bool bEnableMultiViewVSM = (AsyncEarlyVSMPass != nullptr) &&
-                                     (AsyncEarlyVSMPass->GetVirtualPageTableBuffer() != nullptr) &&
-                                     (VSMShadowClusterBuffer != nullptr) &&
-                                     (VSMShadowClusterCountBuffer != nullptr) &&
-                                     (MultiViewShadowUniformBuffers[CamSlot] != nullptr);
-    FRHIBufferRef ActiveMVShadowUBuf = bEnableMultiViewVSM ? MultiViewShadowUniformBuffers[CamSlot] : nullptr;
+    // Current-frame VSM dirty-page culling is performed inside VirtualShadowMapPass after VSM_MarkAndAllocPages
+    // (avoiding stale Frame-0/invalidation cluster lists). Keep AsyncEarlyHiZPageMark active for early warming.
+    const bool bEnableMultiViewVSM = false;
+    FRHIBufferRef ActiveMVShadowUBuf = nullptr;
     FMultiViewShadowCullUniformGPU MVShadowU{};
     FRDGBufferHandle VSMPageTableForCullH;
     FrameVSMShadowClusterHandle = {};
@@ -1099,30 +1078,6 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     FRDGBufferHandle VSMShadowClusterH;
     FRDGBufferHandle VSMShadowClusterCntH;
     TArray<FRDGBufferUsage> MultiViewCullBufReads = CullBufReads;
-    if (bEnableMultiViewVSM)
-    {
-        VSMPageTableForCullH = AsyncEarlyVSMPass->EnsureFramePageTableRDG(Builder, FrameIndex);
-        if (VSMPageTableForCullH.IsValid())
-        {
-            MultiViewCullBufReads.push_back({ VSMPageTableForCullH, ERHIAccess::SRVCompute });
-        }
-        VSMShadowClusterH    = Builder.RegisterExternalBuffer("GPUDriven_VSMDirtyShadowClusters", VSMShadowClusterBuffer, ERHIAccess::UAVCompute);
-        VSMShadowClusterCntH = Builder.RegisterExternalBuffer("GPUDriven_VSMDirtyShadowClusterCount", VSMShadowClusterCountBuffer, ERHIAccess::UAVCompute);
-        Builder.QueueBufferExtraction(VSMShadowClusterH, ERHIAccess::SRVCompute);
-        Builder.QueueBufferExtraction(VSMShadowClusterCntH, ERHIAccess::SRVCompute);
-        FrameVSMShadowClusterHandle      = VSMShadowClusterH;
-        FrameVSMShadowClusterCountHandle = VSMShadowClusterCntH;
-
-        MVShadowU.LightViewProj0.StoreFrom(View.ViewProjMatrixUnjittered);
-        MVShadowU.VSMPageTableBufIdx       = AsyncEarlyVSMPass->GetVirtualPageTableBuffer()->GetBindlessIndex();
-        MVShadowU.ShadowClusterOutBufIdx   = VSMShadowClusterBuffer->GetBindlessIndex();
-        MVShadowU.ShadowClusterCountBufIdx = VSMShadowClusterCountBuffer->GetBindlessIndex();
-        MVShadowU.VirtualPageDim           = FVirtualShadowMapPass::VirtualPageDim;
-        MVShadowU.ShadowErrorScalePx       = static_cast<float>(FVirtualShadowMapPass::VirtualPageDim * 64u);
-        MVShadowU.ShadowMaxPixelError      = 2.0f;
-        MVShadowU.MaxShadowClusters        = HierarchyQueueCapacity;
-        MVShadowU.bHasActiveVSMView        = 1u;
-    }
 
     TArray<FRDGTextureUsage> InstCullTexReads;
     FRDGTextureHandle SharedPrevHiZH;
@@ -1323,11 +1278,12 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     {
         Phase1TexReads.push_back({ SharedPrevHiZH, ERHIAccess::SRVCompute });
     }
+    TArray<FRDGBufferUsage> Phase1BufReads = CullBufReads;
+    Phase1BufReads.push_back({ CandClusterH,    ERHIAccess::SRVCompute });
+    Phase1BufReads.push_back({ CandClusterCntH, ERHIAccess::SRVCompute });
     Builder.AddPass("GPUDriven_Phase1_ClusterCull", Phase1TexReads, {},
-        CullBufReads,
+        Phase1BufReads,
         {
-            { CandClusterH,    ERHIAccess::SRVCompute },
-            { CandClusterCntH, ERHIAccess::SRVCompute },
             { DispatchArgsH,   ERHIAccess::UAVCompute },
             { DrawArgsH,       ERHIAccess::UAVCompute },
             { DrawCountH,      ERHIAccess::UAVCompute },
@@ -1735,13 +1691,14 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     {
         if (Phase2InstanceCullPSO && InitPersistentQueuePSO && PersistentHierarchyCullPSO && PersistentQueueStateBuffer)
         {
+            TArray<FRDGBufferUsage> P2InstBufReads = CullBufReads;
+            P2InstBufReads.push_back({ OccInstListH, ERHIAccess::SRVCompute });
+            P2InstBufReads.push_back({ OccInstCntH,  ERHIAccess::SRVCompute });
             Builder.AddPass("GPUDriven_Phase2_InstanceDisocclusionExpand",
                 { { CurrHiZHandle, ERHIAccess::SRVCompute } },
                 {},
-                CullBufReads,
+                P2InstBufReads,
                 {
-                    { OccInstListH,    ERHIAccess::SRVCompute },
-                    { OccInstCntH,     ERHIAccess::SRVCompute },
                     { NodeQueue0H,     ERHIAccess::UAVCompute },
                     { NodeCount0H,     ERHIAccess::UAVCompute },
                     { PersQueueStateH, ERHIAccess::UAVCompute },
@@ -1817,13 +1774,14 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                 });
         }
 
+        TArray<FRDGBufferUsage> P2ClusterBufReads = CullBufReads;
+        P2ClusterBufReads.push_back({ OccListH, ERHIAccess::SRVCompute });
+        P2ClusterBufReads.push_back({ OccCntH,  ERHIAccess::SRVCompute });
         Builder.AddPass("GPUDriven_Phase2_ClusterCull",
         { { CurrHiZHandle, ERHIAccess::SRVCompute } },
         {},
-        CullBufReads,
+        P2ClusterBufReads,
         {
-            { OccListH,      ERHIAccess::SRVCompute },
-            { OccCntH,       ERHIAccess::SRVCompute },
             { DispatchArgsH,  ERHIAccess::UAVCompute },
             { DrawArgsH,      ERHIAccess::UAVCompute },
             { DrawCountH,     ERHIAccess::UAVCompute },
@@ -2272,7 +2230,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             TPC.LinearSamplerIdx         = GetMaterialLinearSampler(View.MipLodBias)->GetBindlessIndex();
             TPC.ViewportWidth            = W;
             TPC.ViewportHeight           = H;
-            TPC.OverrideBufferIdx        = (GPUScene.HasActiveDitherOverrides() && GPUScene.GetActiveInstanceOverrideBuffer())
+            TPC.OverrideBufferIdx        = (GPUScene.HasActiveVisualOverrides() && GPUScene.GetActiveInstanceOverrideBuffer())
                                            ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
                                            : 0xFFFFFFFFu;
             TPC.VisBuffer64Idx           = ActiveVis64Idx;
@@ -2401,7 +2359,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         RPC.LinearSamplerIdx         = GetMaterialLinearSampler(View.MipLodBias)->GetBindlessIndex();
         RPC.ViewportWidth            = W;
         RPC.ViewportHeight           = H;
-        RPC.OverrideBufferIdx        = GPUScene.GetActiveInstanceOverrideBuffer()
+        RPC.OverrideBufferIdx        = (GPUScene.HasActiveVisualOverrides() && GPUScene.GetActiveInstanceOverrideBuffer())
                                        ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
                                        : 0xFFFFFFFFu;
         RPC.VisBuffer64Idx           = ActiveVis64Idx;

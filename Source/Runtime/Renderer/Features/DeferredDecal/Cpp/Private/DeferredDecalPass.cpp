@@ -27,11 +27,15 @@ namespace
         uint32 DepthIdx;
         uint32 GBufferAUavIdx;
         uint32 GBufferBUavIdx;
+        uint32 GBufferCUavIdx;
         uint32 ViewBufIdx;
         uint32 DecalBufIdx;
         uint32 NearestSamplerIdx;
         uint32 ViewportWidth;
         uint32 ViewportHeight;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
     };
 }
 
@@ -172,7 +176,8 @@ void FDeferredDecalPass::AddToRDG(
     };
     TArray<FRDGTextureUsage> Writes = {
         { GBuffer.GBufferA, ERHIAccess::UAVCompute },
-        { GBuffer.GBufferB, ERHIAccess::UAVCompute }
+        { GBuffer.GBufferB, ERHIAccess::UAVCompute },
+        { GBuffer.GBufferC, ERHIAccess::UAVCompute }
     };
 
     Builder.AddPass("DeferredDecalPass", Reads, Writes,
@@ -188,6 +193,7 @@ void FDeferredDecalPass::AddToRDG(
         PC.DepthIdx          = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
         PC.GBufferAUavIdx    = Ctx.GetTexture(GBuffer.GBufferA)->GetBindlessUAVIndex();
         PC.GBufferBUavIdx    = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessUAVIndex();
+        PC.GBufferCUavIdx    = Ctx.GetTexture(GBuffer.GBufferC)->GetBindlessUAVIndex();
         PC.ViewBufIdx        = ActiveViewBuf->GetBindlessIndex();
         PC.DecalBufIdx       = ActiveDecalBuf->GetBindlessIndex();
         PC.NearestSamplerIdx = NearestSampler->GetBindlessIndex();

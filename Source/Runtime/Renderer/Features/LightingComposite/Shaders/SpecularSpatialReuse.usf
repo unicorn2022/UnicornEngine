@@ -5,6 +5,7 @@
 //   and defensive pairwise MIS, also filling checkerboard glossy pixels directly!
 // ============================================================================
 #include "/Features/LightingComposite/SpecularReflectionCommon.ush"
+#include "/Engine/Common/RayQueryAlphaMask.ush"
 
 struct FSpecSpatialReusePC
 {
@@ -40,16 +41,29 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
 
     float4 BaseRefl = InReflTex.Load(int3(DTid.xy, 0));
     float Depth     = DepthTex.Load(int3(DTid.xy, 0)).r;
+    uint CenterIdx  = DTid.y * PC.ViewportWidth + DTid.x;
     if (Depth <= 1e-6 || PC.UniformBufIdx == 0xFFFFFFFFu || PC.SpecReservoirBufIdx == 0xFFFFFFFFu)
     {
+        if (PC.OutSpecReservoirUavIdx != 0xFFFFFFFFu)
+        {
+            StoreSpecReservoir32B(BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)], CenterIdx,
+                float3(0.0, 0.0, 0.0), float3(0.0, 0.0, 1.0), float3(0.0, 0.0, 0.0), 0.0, 0.0, 0u, 0u, 1.0);
+        }
         OutRefl[DTid.xy] = BaseRefl;
         return;
     }
 
     float4 GBB = GBBTex.Load(int3(DTid.xy, 0));
-    float Roughness = clamp(GBB.z, 0.05, 1.0);
+    float Roughness = clamp(GBB.z, 0.045, 1.0);
     if (Roughness < 0.08 || Roughness > 0.65)
     {
+        if (PC.OutSpecReservoirUavIdx != 0xFFFFFFFFu)
+        {
+            FSpecReSTIRHotReservoirGPU PassHot = BindlessBuffers[NonUniformResourceIndex(PC.SpecReservoirBufIdx)].Load<FSpecReSTIRHotReservoirGPU>(
+                CenterIdx * sizeof(FSpecReSTIRHotReservoirGPU));
+            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)].Store<FSpecReSTIRHotReservoirGPU>(
+                CenterIdx * sizeof(FSpecReSTIRHotReservoirGPU), PassHot);
+        }
         OutRefl[DTid.xy] = BaseRefl;
         return;
     }
@@ -67,7 +81,6 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
     if (dot(Nq, Vq) < 0.0) Nq = -Nq;
     float CurrLinZ = U.NearZ / max(Depth, 1e-6);
 
-    uint CenterIdx = DTid.y * PC.ViewportWidth + DTid.x;
     FSpecReSTIRHotReservoirGPU CenterHot = ResBuf.Load<FSpecReSTIRHotReservoirGPU>(CenterIdx * sizeof(FSpecReSTIRHotReservoirGPU));
     uint  CenterValid = (CenterHot.PackedMAndRough >> 16u) & 1u;
     uint  CenterM     = CenterHot.PackedMAndRough & 0xFFFFu;
@@ -150,7 +163,7 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
 
     float InvK = 1.0 / float(ValidK);
     bool bHasCenter = (CenterValid != 0u && CenterM > 0u);
-    float Mc = bHasCenter ? float(CenterM) : 0.0;
+    float Mc = bHasCenter ? float(min(CenterM, 8u)) : 0.0;
 
     // 2. Strictly symmetric Pairwise MIS over valid neighbors
     for (uint i = 0u; i < ValidK; ++i)
@@ -170,6 +183,46 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
         float p_q = (J_i_to_q >= 0.2 && J_i_to_q <= 5.0)
             ? EvalSpecularGGXTargetPdf_UE59(Nq, Vq, WiQ, Roughness, NRad)
             : 0.0;
+#if defined(UNICORN_ENABLE_RAY_QUERY)
+        if (p_q > 1e-6 && U.bUseHardwareRayQuery != 0u &&
+            U.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu && U.GPUSceneRTIndexBufIdx != 0xFFFFFFFFu &&
+            U.GPUSceneVertexBufIdx != 0xFFFFFFFFu && U.GPUSceneRTTriMatBufIdx != 0xFFFFFFFFu &&
+            U.GPUSceneMaterialBufIdx != 0xFFFFFFFFu)
+        {
+            float3 Delta = NHot.SamplePos - CurrPos;
+            float Dist = length(Delta);
+            float Bias = max(0.25, CurrLinZ * 0.0005);
+            if (Dist > Bias * 2.0)
+            {
+                RayDesc VD;
+                VD.Origin = CurrPos + Nq * Bias;
+                VD.Direction = Delta / Dist;
+                VD.TMin = max(0.1, Bias * 0.5);
+                VD.TMax = clamp(Dist - max(0.4, Bias), 0.2, 1e6);
+                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> VQ;
+                VQ.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, VD);
+                while (VQ.Proceed())
+                {
+                    if (VQ.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                    {
+                        if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                            VQ.CandidateInstanceID(), VQ.CandidatePrimitiveIndex(), VQ.CandidateTriangleBarycentrics(),
+                            BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTInstInfoBufIdx)],
+                            BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTIndexBufIdx)],
+                            BindlessBuffers[NonUniformResourceIndex(U.GPUSceneVertexBufIdx)],
+                            BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTTriMatBufIdx)],
+                            BindlessBuffers[NonUniformResourceIndex(U.GPUSceneMaterialBufIdx)],
+                            U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount,
+                            BindlessSamplers[NonUniformResourceIndex(U.LinearRepeatSamplerIdx)]))
+                        {
+                            VQ.CommitNonOpaqueTriangleHit();
+                        }
+                    }
+                }
+                if (VQ.CommittedStatus() != COMMITTED_NOTHING) p_q = 0.0;
+            }
+        }
+#endif
         float p_i = max(NHot.TargetPdf, 0.0);
         float MisN = 0.0;
         if (bHasCenter)
@@ -203,6 +256,46 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
             float p_i_c = (J_q_to_i >= 0.2 && J_q_to_i <= 5.0)
                 ? EvalSpecularGGXTargetPdf_UE59(Ni, Vi, WiI, NRough, CenterRad)
                 : 0.0;
+#if defined(UNICORN_ENABLE_RAY_QUERY)
+            if (p_i_c > 1e-6 && U.bUseHardwareRayQuery != 0u &&
+                U.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu && U.GPUSceneRTIndexBufIdx != 0xFFFFFFFFu &&
+                U.GPUSceneVertexBufIdx != 0xFFFFFFFFu && U.GPUSceneRTTriMatBufIdx != 0xFFFFFFFFu &&
+                U.GPUSceneMaterialBufIdx != 0xFFFFFFFFu)
+            {
+                float3 DeltaC = CenterHot.SamplePos - PosI;
+                float DistC = length(DeltaC);
+                float BiasC = max(0.25, length(U.CameraPos - PosI) * 0.0005);
+                if (DistC > BiasC * 2.0)
+                {
+                    RayDesc VDC;
+                    VDC.Origin = PosI + Ni * BiasC;
+                    VDC.Direction = DeltaC / DistC;
+                    VDC.TMin = max(0.1, BiasC * 0.5);
+                    VDC.TMax = clamp(DistC - max(0.4, BiasC), 0.2, 1e6);
+                    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> VQC;
+                    VQC.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, VDC);
+                    while (VQC.Proceed())
+                    {
+                        if (VQC.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                        {
+                            if (EvalRayQueryAlphaMaskCandidateWithSkinned(
+                                VQC.CandidateInstanceID(), VQC.CandidatePrimitiveIndex(), VQC.CandidateTriangleBarycentrics(),
+                                BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTInstInfoBufIdx)],
+                                BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTIndexBufIdx)],
+                                BindlessBuffers[NonUniformResourceIndex(U.GPUSceneVertexBufIdx)],
+                                BindlessBuffers[NonUniformResourceIndex(U.GPUSceneRTTriMatBufIdx)],
+                                BindlessBuffers[NonUniformResourceIndex(U.GPUSceneMaterialBufIdx)],
+                                U.SkinnedRTInstBufIdx, U.SkinnedRTInstCount,
+                                BindlessSamplers[NonUniformResourceIndex(U.LinearRepeatSamplerIdx)]))
+                            {
+                                VQC.CommitNonOpaqueTriangleHit();
+                            }
+                        }
+                    }
+                    if (VQC.CommittedStatus() != COMMITTED_NOTHING) p_i_c = 0.0;
+                }
+            }
+#endif
             float DenomC = (Mc * InvK) * CenterPHat + float(NM) * p_i_c * J_q_to_i;
             CenterMis += (DenomC > 1e-6) ? (InvK * ((Mc * InvK) * CenterPHat) / DenomC) : InvK;
         }
@@ -226,9 +319,12 @@ void SpecSpatialReuseCS(uint3 DTid : SV_DispatchThreadID)
 
     if (!bPickedAny || ChosenPHat <= 1e-6)
     {
-        StoreSpecReservoir32B(
-            BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)],
-            CenterIdx, float3(0.0, 0.0, 0.0), Nq, float3(0.0, 0.0, 0.0), 0.0, 0.0, min(AccumM, 12u), 0u, Roughness);
+        if (PC.OutSpecReservoirUavIdx != 0xFFFFFFFFu)
+        {
+            StoreSpecReservoir32B(
+                BindlessRWBuffers[NonUniformResourceIndex(PC.OutSpecReservoirUavIdx)],
+                CenterIdx, float3(0.0, 0.0, 0.0), Nq, float3(0.0, 0.0, 0.0), 0.0, 0.0, min(AccumM, 12u), 0u, Roughness);
+        }
         OutRefl[DTid.xy] = float4(0.0, 0.0, 0.0, 1.0);
         return;
     }

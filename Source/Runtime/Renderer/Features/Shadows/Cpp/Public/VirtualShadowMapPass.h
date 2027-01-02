@@ -29,6 +29,14 @@ public:
     bool Initialize(FDynamicRHI& RHI);
     void Shutdown();
 
+    // Computes camera-centered, virtual-page-snapped directional ortho Reverse-Z matrix (shared with GPUDriven Multi-View cull)
+    static FMatrix ComputeDirectionalVSMViewProj(
+        const FScene& Scene,
+        const FSceneView& View,
+        uint32 InVirtualPageDim,
+        float& OutHalfExtentCm,
+        FIntPoint* OutSnappedPageOrigin = nullptr);
+
     void AddAsyncEarlyHiZPageMarkToRDG(
         FRDGBuilder& Builder,
         FRDGTextureHandle Phase1HiZHandle,
@@ -56,6 +64,12 @@ public:
 
     FRHIBufferRef GetPhysicalDepthPoolBuffer() const { return PhysicalDepthPoolBuffer; }
     FRHIBufferRef GetLargeShadowIndirectArgsBuffer() const { return LargeShadowDrawArgsBuffer; }
+    FRDGBufferHandle GetFramePhysicalPoolRDG() const { return FramePhysicalPoolHandle; }
+    FRDGTextureHandle GetFrameContactShadowMaskRDG() const { return FrameContactShadowMaskHandle; }
+    FRDGBufferHandle GetFramePageTableRDG() const { return FrameEarlyPageTableHandle; }
+    const FMatrix& GetFrameLightViewProj() const { return FrameLightViewProj; }
+    float GetFrameHalfExtentCm() const { return FrameHalfExtentCm; }
+    bool IsFrameVSMValid() const { return bFrameVSMValid; }
 
     float ContactShadowLengthCm = 24.0f;
     FRHIBufferRef GetVirtualPageTableBuffer() const { return VirtualPageTableBuffer; }
@@ -66,17 +80,31 @@ private:
     FRHIComputePipelineStateRef MarkEarlyHiZPagesPSO;
     FRHIComputePipelineStateRef MarkPagesPSO;
     uint64 LastAsyncEarlyMarkedFrame = UINT64_MAX;
+    uint64 LastDirtyHandlesFrame = UINT64_MAX;
     FRDGBufferHandle FrameEarlyPageTableHandle;
+    FRDGBufferHandle FrameDirtyListHandle;
+    FRDGBufferHandle FrameDirtyCountHandle;
+    FRDGBufferHandle FrameDirtyClearArgsHandle;
+    FRDGBufferHandle FramePhysicalPoolHandle;
+    FRDGTextureHandle FrameContactShadowMaskHandle;
+    FMatrix FrameLightViewProj = FMatrix::Identity();
+    float FrameHalfExtentCm = 2000.0f;
+    bool bFrameVSMValid = false;
     FRHIComputePipelineStateRef AllocPagesPSO;
+    FRHIComputePipelineStateRef BuildDirtyClearArgsPSO;
     FRHIComputePipelineStateRef ClearDirtyPhysPagesPSO;
     FRHIComputePipelineStateRef ClassifyShadowClustersPSO;
     FRHIComputePipelineStateRef BuildShadowRasterArgsPSO;
     FRHIComputePipelineStateRef RasterMicroClustersSWPSO;
     FRHIComputePipelineStateRef ContactShadowPSO;
     FRHIBufferRef UniformBuffers[GMaxFramesInFlight];
+    FRHIBufferRef AsyncUniformBuffers[GMaxFramesInFlight];
     FRHIBufferRef RasterUniformBuffers[GMaxFramesInFlight];
     FRHIBufferRef VirtualPageTableBuffer;
     FRHIBufferRef AllocCounterBuffer;
+    FRHIBufferRef DirtyPageListBuffer;
+    FRHIBufferRef DirtyPageCountBuffer;
+    FRHIBufferRef DirtyPageClearArgsBuffer;
     FRHIBufferRef PhysicalDepthPoolBuffer;
     FRHIBufferRef SWShadowClusterListBuffer;
     FRHIBufferRef SWShadowClusterCountBuffer;
@@ -87,5 +115,9 @@ private:
     uint32 ShadowRasterCapacity = 0;
     void EnsurePhysicalRasterResources(FDynamicRHI& RHI, uint32 RequiredClusters);
     FRHISamplerRef NearestClampSampler;
+    FRHISamplerRef LinearRepeatSampler;
     bool bPageTablePrimed = false;
+    FIntPoint CachedVSMSnappedOrigin{ 0, 0 };
+    FVector CachedVSMSunDir{ 0.0f, 0.0f, 1.0f };
+    float CachedVSMHalfExtent = 0.0f;
 };

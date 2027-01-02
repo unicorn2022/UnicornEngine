@@ -11,7 +11,7 @@ namespace
         uint32 GBufferAIdx;
         uint32 GBufferBIdx;
         uint32 DepthIdx;
-        uint32 SamplerIdx;
+        uint32 NearestSamplerIdx;
         uint32 OutReservoirBufIdx;
         uint32 OutStochasticLitUavIdx;
         uint32 Pad0;
@@ -27,11 +27,20 @@ namespace
         uint32 MotionVecIdx;
         uint32 RawStochasticTexIdx;
         uint32 PrevHistoryTexIdx;
-        uint32 SamplerIdx;
+        uint32 NearestSamplerIdx;
         uint32 OutHistoryUavIdx;
         uint32 OutSceneHDRUavIdx;
         uint32 bHasHistory;
+        uint32 CurrReservoirBufIdx;
+        uint32 PrevReservoirBufIdx;
+        uint32 PrevDepthNormTexIdx;
+        uint32 OutDepthNormUavIdx;
+        uint32 LinearSamplerIdx;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
     };
+    static_assert(sizeof(FMegaLightsResolvePC) == 80, "FMegaLightsResolvePC must be 80 bytes");
 }
 
 FMegaLightsPass::FMegaLightsPass()
@@ -58,9 +67,9 @@ FPassMemoryFootprint FMegaLightsPass::GetMemoryFootprint(const FIntPoint& Viewpo
 {
     const uint64 Pixels = static_cast<uint64>(std::max(1, ViewportSize.X)) * std::max(1, ViewportSize.Y);
     FPassMemoryFootprint FP{};
-    FP.GpuPersistentBytes = Pixels * (sizeof(FMegaLightsReservoirGPU) + 16ull) +
+    FP.GpuPersistentBytes = Pixels * (2ull * sizeof(FMegaLightsReservoirGPU) + 2ull * 8ull + 2ull * 16ull) +
                             GMaxFramesInFlight * (sizeof(FMegaLightsUniformGPU) + MaxMegaLocalLights * sizeof(FClusterLightGPU));
-    FP.GpuTransientEstBytes = Pixels * 16ull;
+    FP.GpuTransientEstBytes = Pixels * 8ull; // RawStochastic RGBA16F
     return FP;
 }
 
@@ -73,6 +82,7 @@ void FMegaLightsPass::ResetHistoryResources()
 bool FMegaLightsPass::Initialize(FDynamicRHI& RHI)
 {
     bHardwareRayQuery = RHI.GetCapabilities().bRayQuery;
+    NearestClampSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
     LinearClampSampler  = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::ClampToEdge, 1.0f });
     LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear, ESamplerAddressMode::Repeat, 4.0f });
 
@@ -120,9 +130,13 @@ void FMegaLightsPass::Shutdown()
 {
     SampleAndTracePSO.reset();
     DenoiseResolvePSO.reset();
-    ReservoirBuffer.reset();
+    ReservoirBuffers[0].reset();
+    ReservoirBuffers[1].reset();
     DirectHistory[0].reset();
     DirectHistory[1].reset();
+    PrevDepthNormal[0].reset();
+    PrevDepthNormal[1].reset();
+    NearestClampSampler.reset();
     LinearClampSampler.reset();
     LinearRepeatSampler.reset();
     for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
@@ -135,27 +149,34 @@ void FMegaLightsPass::Shutdown()
 bool FMegaLightsPass::EnsureHistoryResources(FDynamicRHI& RHI, uint32 Width, uint32 Height)
 {
     if (CachedSize.X == static_cast<int32>(Width) && CachedSize.Y == static_cast<int32>(Height) &&
-        ReservoirBuffer && DirectHistory[0] && DirectHistory[1])
+        ReservoirBuffers[0] && ReservoirBuffers[1] && DirectHistory[0] && DirectHistory[1] &&
+        PrevDepthNormal[0] && PrevDepthNormal[1])
     {
         return true;
     }
     const uint64 Pixels = static_cast<uint64>(Width) * Height;
-    ReservoirBuffer = RHI.CreateBuffer({
-        Pixels * sizeof(FMegaLightsReservoirGPU), sizeof(FMegaLightsReservoirGPU),
-        EBufferUsageFlags::StorageBuffer, "MegaLights_Reservoirs"
-    });
     for (uint32 i = 0; i < 2u; ++i)
     {
+        ReservoirBuffers[i] = RHI.CreateBuffer({
+            Pixels * sizeof(FMegaLightsReservoirGPU), sizeof(FMegaLightsReservoirGPU),
+            EBufferUsageFlags::StorageBuffer, FString("MegaLights_Reservoirs_") + std::to_string(i)
+        });
         DirectHistory[i] = RHI.CreateTexture2D({
             Width, Height, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT,
             ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled,
             FString("MegaLights_History_") + std::to_string(i)
         }, nullptr, 0);
+        PrevDepthNormal[i] = RHI.CreateTexture2D({
+            Width, Height, 1, 1, EPixelFormat::R32G32B32A32_SFLOAT,
+            ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled,
+            FString("MegaLights_DepthNorm_") + std::to_string(i)
+        }, nullptr, 0);
         bHistoryValid[i] = false;
     }
     CachedSize = { static_cast<int32>(Width), static_cast<int32>(Height) };
     HistoryReadIdx = 0;
-    return ReservoirBuffer && DirectHistory[0] && DirectHistory[1];
+    return ReservoirBuffers[0] && ReservoirBuffers[1] && DirectHistory[0] && DirectHistory[1] &&
+           PrevDepthNormal[0] && PrevDepthNormal[1];
 }
 
 FRDGTextureHandle FMegaLightsPass::AddToRDG(
@@ -197,13 +218,13 @@ FRDGTextureHandle FMegaLightsPass::AddToRDG(
     }
 
     FMegaLightsUniformGPU UData{};
-    UData.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
+    UData.InvViewProj.StoreFrom(View.InvViewProjMatrix);
     UData.PrevViewProj.StoreFrom(View.PrevViewProjMatrixUnjittered);
     UData.CameraPos         = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
     UData.NearZ             = View.NearZ;
     const FVector LDir      = (-Scene.DirectionalLight.Direction).GetSafeNormal();
     UData.DirLightDir       = { LDir.X, LDir.Y, LDir.Z };
-    UData.DirLightIntensity = Scene.DirectionalLight.Intensity;
+    UData.DirLightIntensity = Scene.DirectionalLight.bEnabled ? Scene.DirectionalLight.Intensity : 0.0f;
     UData.DirLightColor     = { Scene.DirectionalLight.Color.X, Scene.DirectionalLight.Color.Y, Scene.DirectionalLight.Color.Z };
     UData.FarZ              = View.FarZ;
     UData.ViewportW         = W;
@@ -231,27 +252,47 @@ FRDGTextureHandle FMegaLightsPass::AddToRDG(
     FRDGTextureHandle RawStochastic = Builder.CreateTexture(
         "MegaLights_RawStochastic",
         { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Storage | ETextureUsageFlags::Sampled, "MegaLights_RawStochastic" });
-    FRDGBufferHandle ResH = Builder.RegisterExternalBuffer("MegaLights_Reservoirs", ReservoirBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle CurrResH = Builder.RegisterExternalBuffer("MegaLights_CurrReservoirs", ReservoirBuffers[CurrIdx], ERHIAccess::UAVCompute);
     FRDGTextureHandle CurrHistH = Builder.RegisterExternalTexture(
         "MegaLights_CurrHist", DirectHistory[CurrIdx], bHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+    FRDGTextureHandle CurrDNH = Builder.RegisterExternalTexture(
+        "MegaLights_CurrDN", PrevDepthNormal[CurrIdx], bHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
+    Builder.QueueBufferExtraction(CurrResH, ERHIAccess::SRVCompute);
     Builder.QueueTextureExtraction(CurrHistH, ERHIAccess::SRVCompute);
-    const bool bCanUseHist = bHistoryValid[PrevIdx];
+    Builder.QueueTextureExtraction(CurrDNH, ERHIAccess::SRVCompute);
+    const bool bCanUseHist = bHistoryValid[PrevIdx] && !View.bResetTemporalHistory;
     FRDGTextureHandle PrevHistH;
+    FRDGTextureHandle PrevDNH;
+    FRDGBufferHandle PrevResH;
     if (bCanUseHist)
     {
         PrevHistH = Builder.RegisterExternalTexture("MegaLights_PrevHist", DirectHistory[PrevIdx], ERHIAccess::SRVCompute);
+        PrevDNH   = Builder.RegisterExternalTexture("MegaLights_PrevDN", PrevDepthNormal[PrevIdx], ERHIAccess::SRVCompute);
+        PrevResH  = Builder.RegisterExternalBuffer("MegaLights_PrevReservoirs", ReservoirBuffers[PrevIdx], ERHIAccess::SRVCompute);
     }
 
     FRHIBufferRef UBuf = UniformBuffers[Slot];
     FRHIBufferRef LBuf = LocalLightBuffers[Slot];
+    FRHIBufferRef CurrResBuf = ReservoirBuffers[CurrIdx];
+    FRHIBufferRef PrevResBuf = ReservoirBuffers[PrevIdx];
+
+    TArray<FRDGTextureUsage> TraceReads = {
+        { GBuffer.GBufferA, ERHIAccess::SRVCompute },
+        { GBuffer.GBufferB, ERHIAccess::SRVCompute },
+        { GBuffer.SceneDepth, ERHIAccess::SRVCompute }
+    };
+    if (ShadowData && ShadowData->LocalShadowAtlas.IsValid())
+    {
+        TraceReads.push_back({ ShadowData->LocalShadowAtlas, ERHIAccess::SRVCompute });
+    }
 
     Builder.AddPass(
         "MegaLights_SampleAndTrace",
-        { { GBuffer.GBufferA, ERHIAccess::SRVCompute }, { GBuffer.GBufferB, ERHIAccess::SRVCompute }, { GBuffer.SceneDepth, ERHIAccess::SRVCompute } },
+        TraceReads,
         { { RawStochastic, ERHIAccess::UAVCompute } },
         {},
-        { { ResH, ERHIAccess::UAVCompute } },
-        [this, UBuf, LBuf, UData, PackedLights = std::move(PackedLights), GBuffer, RawStochastic, W, H](FRDGPassExecuteContext& Ctx)
+        { { CurrResH, ERHIAccess::UAVCompute } },
+        [this, UBuf, LBuf, CurrResBuf, UData, PackedLights = std::move(PackedLights), GBuffer, RawStochastic, W, H](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             Cmd.UpdateBuffer(UBuf, &UData, sizeof(UData));
@@ -264,8 +305,8 @@ FRDGTextureHandle FMegaLightsPass::AddToRDG(
             TPC.GBufferAIdx            = Ctx.GetTexture(GBuffer.GBufferA)->GetBindlessIndex();
             TPC.GBufferBIdx            = Ctx.GetTexture(GBuffer.GBufferB)->GetBindlessIndex();
             TPC.DepthIdx               = Ctx.GetTexture(GBuffer.SceneDepth)->GetBindlessIndex();
-            TPC.SamplerIdx             = LinearClampSampler->GetBindlessIndex();
-            TPC.OutReservoirBufIdx     = ReservoirBuffer->GetBindlessIndex();
+            TPC.NearestSamplerIdx      = NearestClampSampler->GetBindlessIndex();
+            TPC.OutReservoirBufIdx     = CurrResBuf->GetBindlessIndex();
             TPC.OutStochasticLitUavIdx = Ctx.GetTexture(RawStochastic)->GetBindlessUAVIndex();
             Cmd.SetComputePipeline(SampleAndTracePSO);
             Cmd.SetPushConstants(&TPC, sizeof(TPC));
@@ -279,15 +320,26 @@ FRDGTextureHandle FMegaLightsPass::AddToRDG(
         { GBuffer.SceneDepth, ERHIAccess::SRVCompute },
         { RawStochastic,      ERHIAccess::SRVCompute }
     };
+    TArray<FRDGBufferUsage> ResBufReads = { { CurrResH, ERHIAccess::SRVCompute } };
     if (GBuffer.MotionVector.IsValid()) ResReads.push_back({ GBuffer.MotionVector, ERHIAccess::SRVCompute });
-    if (bCanUseHist)                    ResReads.push_back({ PrevHistH, ERHIAccess::SRVCompute });
-    if (ShadowData && ShadowData->ShadowAtlas.IsValid()) ResReads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVCompute });
+    if (bCanUseHist)
+    {
+        ResReads.push_back({ PrevHistH, ERHIAccess::SRVCompute });
+        ResReads.push_back({ PrevDNH,   ERHIAccess::SRVCompute });
+        ResBufReads.push_back({ PrevResH, ERHIAccess::SRVCompute });
+    }
+    if (ShadowData && ShadowData->ShadowAtlas.IsValid())       ResReads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVCompute });
+    if (ShadowData && ShadowData->ContactShadowMask.IsValid()) ResReads.push_back({ ShadowData->ContactShadowMask, ERHIAccess::SRVCompute });
+    if (ShadowData && ShadowData->VSMPageTable.IsValid())      ResBufReads.push_back({ ShadowData->VSMPageTable, ERHIAccess::SRVCompute });
+    if (ShadowData && ShadowData->VSMPhysicalPool.IsValid())   ResBufReads.push_back({ ShadowData->VSMPhysicalPool, ERHIAccess::SRVCompute });
 
     Builder.AddPass(
         "MegaLights_DenoiseAndResolve",
         ResReads,
-        { { CurrHistH, ERHIAccess::UAVCompute }, { SceneHDR, ERHIAccess::UAVCompute } },
-        [this, UBuf, GBuffer, RawStochastic, PrevHistH, CurrHistH, SceneHDR, bCanUseHist, W, H](FRDGPassExecuteContext& Ctx)
+        { { CurrHistH, ERHIAccess::UAVCompute }, { CurrDNH, ERHIAccess::UAVCompute }, { SceneHDR, ERHIAccess::UAVCompute } },
+        ResBufReads,
+        {},
+        [this, UBuf, CurrResBuf, PrevResBuf, GBuffer, RawStochastic, PrevHistH, PrevDNH, CurrHistH, CurrDNH, SceneHDR, bCanUseHist, W, H](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             FMegaLightsResolvePC RPC{};
@@ -299,10 +351,15 @@ FRDGTextureHandle FMegaLightsPass::AddToRDG(
             RPC.MotionVecIdx        = GBuffer.MotionVector.IsValid() ? Ctx.GetTexture(GBuffer.MotionVector)->GetBindlessIndex() : UINT32_MAX;
             RPC.RawStochasticTexIdx = Ctx.GetTexture(RawStochastic)->GetBindlessIndex();
             RPC.PrevHistoryTexIdx   = bCanUseHist ? Ctx.GetTexture(PrevHistH)->GetBindlessIndex() : 0u;
-            RPC.SamplerIdx          = LinearClampSampler->GetBindlessIndex();
+            RPC.NearestSamplerIdx   = NearestClampSampler->GetBindlessIndex();
             RPC.OutHistoryUavIdx    = Ctx.GetTexture(CurrHistH)->GetBindlessUAVIndex();
             RPC.OutSceneHDRUavIdx   = Ctx.GetTexture(SceneHDR)->GetBindlessUAVIndex();
             RPC.bHasHistory         = bCanUseHist ? 1u : 0u;
+            RPC.CurrReservoirBufIdx = CurrResBuf->GetBindlessIndex();
+            RPC.PrevReservoirBufIdx = bCanUseHist ? PrevResBuf->GetBindlessIndex() : UINT32_MAX;
+            RPC.PrevDepthNormTexIdx = bCanUseHist ? Ctx.GetTexture(PrevDNH)->GetBindlessIndex() : 0u;
+            RPC.OutDepthNormUavIdx  = Ctx.GetTexture(CurrDNH)->GetBindlessUAVIndex();
+            RPC.LinearSamplerIdx    = LinearClampSampler->GetBindlessIndex();
             Cmd.SetComputePipeline(DenoiseResolvePSO);
             Cmd.SetPushConstants(&RPC, sizeof(RPC));
             Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);

@@ -34,6 +34,10 @@ namespace
         uint32 MaxBonesPerInstance;
         uint32 MorphDataBufIdx;
         uint32 MorphWeightBufIdx;
+        uint32 MorphTargetCount;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
     };
 
     struct FSkeletalDrawPC
@@ -599,8 +603,30 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         }
         const uint32 VertCount = Rest->VertexCount;
         const uint32 BoneCount = static_cast<uint32>(SkinMats.size());
+        const uint32 MorphTargetCount = Rest->MorphTargetCount;
 
-        LastShadowDrawItems.push_back({ OutVB, Rest->IndexBuffer, Rest->IndexCount, 0u, 0u, Sk.LocalToWorld });
+        FSkinnedShadowDrawItem ShadowItem;
+        ShadowItem.VertexBuffer = OutVB;
+        ShadowItem.IndexBuffer  = Rest->IndexBuffer;
+        ShadowItem.IndexCount   = Rest->IndexCount;
+        ShadowItem.FirstIndex   = 0u;
+        ShadowItem.VertexBufferOffset = 0u;
+        ShadowItem.LocalToWorld = Sk.LocalToWorld;
+        for (size_t mi = 0; mi < Sk.Mesh->RenderData.Materials.size(); ++mi)
+        {
+            const auto& Mat = Sk.Mesh->RenderData.Materials[mi];
+            if (Mat.bAlphaMasked || Mat.IsTranslucent())
+            {
+                ShadowItem.bAlphaMasked = true;
+                ShadowItem.AlphaCutoff  = Mat.bAlphaMasked ? Mat.AlphaCutoff : 0.35f;
+                if (mi < Sk.Mesh->MaterialAlbedoTextures.size() && Sk.Mesh->MaterialAlbedoTextures[mi])
+                {
+                    ShadowItem.AlbedoTexIdx = Sk.Mesh->MaterialAlbedoTextures[mi]->GetBindlessIndex();
+                }
+                break;
+            }
+        }
+        LastShadowDrawItems.push_back(std::move(ShadowItem));
 
         FRDGBufferHandle OutVBHandle = Builder.RegisterExternalBuffer(
             "SkinnedVB_Inst_" + std::to_string(i), OutVB, PrevAccess);
@@ -645,7 +671,7 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
         Builder.AddPass("Skeletal_AssetSkinning_" + std::to_string(i),
             {}, {},
             {}, SkinWrites,
-            [this, ActiveBoneBuf, RestVB, OutVB, MorphDataBuf, ActiveMorphWeightBuf, MorphWeights = std::move(MorphWeights), SkinMats = std::move(SkinMats), VertCount, BoneCount](FRDGPassExecuteContext& Ctx)
+            [this, ActiveBoneBuf, RestVB, OutVB, MorphDataBuf, ActiveMorphWeightBuf, MorphWeights = std::move(MorphWeights), SkinMats = std::move(SkinMats), VertCount, BoneCount, MorphTargetCount](FRDGPassExecuteContext& Ctx)
         {
             if (!ActiveBoneBuf || !RestVB || !OutVB || BoneCount == 0u) return;
             auto& Cmd = Ctx.RHICmdList;
@@ -664,6 +690,7 @@ void FSkeletalSkinningPass::AddSkinningComputeToRDG(
             PC.MaxBonesPerInstance = MaxBones;
             PC.MorphDataBufIdx     = (MorphDataBuf && ActiveMorphWeightBuf && !MorphWeights.empty()) ? MorphDataBuf->GetBindlessIndex() : UINT32_MAX;
             PC.MorphWeightBufIdx   = (MorphDataBuf && ActiveMorphWeightBuf && !MorphWeights.empty()) ? ActiveMorphWeightBuf->GetBindlessIndex() : UINT32_MAX;
+            PC.MorphTargetCount    = MorphTargetCount;
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.Dispatch((VertCount + 63u) / 64u, 1u, 1u);
         }, /*bNeverCull=*/false);
@@ -883,9 +910,18 @@ void FSkeletalSkinningPass::AddGBufferDrawToRDG(
                     const FMaterialAssetData M = (Sec.MaterialIndex < Mats.size()) ? Mats[Sec.MaterialIndex] : FMaterialAssetData{};
                     FSkeletalDrawPC PC{};
                     std::memcpy(PC.MVP, MVP.Data(), sizeof(PC.MVP));
-                    PC.NormalRow0[0] = Sk.LocalToWorld.M[0][0]; PC.NormalRow0[1] = Sk.LocalToWorld.M[1][0]; PC.NormalRow0[2] = Sk.LocalToWorld.M[2][0]; PC.NormalRow0[3] = M.Metallic;
-                    PC.NormalRow1[0] = Sk.LocalToWorld.M[0][1]; PC.NormalRow1[1] = Sk.LocalToWorld.M[1][1]; PC.NormalRow1[2] = Sk.LocalToWorld.M[2][1]; PC.NormalRow1[3] = M.Roughness;
-                    PC.NormalRow2[0] = Sk.LocalToWorld.M[0][2]; PC.NormalRow2[1] = Sk.LocalToWorld.M[1][2]; PC.NormalRow2[2] = Sk.LocalToWorld.M[2][2];
+                    // Exact cofactor/adjugate rows for LocalToWorld 3x3 normal transform (handles non-uniform scale & mirroring)
+                    const FVector C0(Sk.LocalToWorld.M[0][0], Sk.LocalToWorld.M[0][1], Sk.LocalToWorld.M[0][2]);
+                    const FVector C1(Sk.LocalToWorld.M[1][0], Sk.LocalToWorld.M[1][1], Sk.LocalToWorld.M[1][2]);
+                    const FVector C2(Sk.LocalToWorld.M[2][0], Sk.LocalToWorld.M[2][1], Sk.LocalToWorld.M[2][2]);
+                    const FVector Cof0 = FVector::CrossProduct(C1, C2);
+                    const FVector Cof1 = FVector::CrossProduct(C2, C0);
+                    const FVector Cof2 = FVector::CrossProduct(C0, C1);
+                    const float Det = FVector::DotProduct(C0, Cof0);
+                    const float Sign = (Det < 0.0f) ? -1.0f : 1.0f;
+                    PC.NormalRow0[0] = Cof0.X * Sign; PC.NormalRow0[1] = Cof1.X * Sign; PC.NormalRow0[2] = Cof2.X * Sign; PC.NormalRow0[3] = M.Metallic;
+                    PC.NormalRow1[0] = Cof0.Y * Sign; PC.NormalRow1[1] = Cof1.Y * Sign; PC.NormalRow1[2] = Cof2.Y * Sign; PC.NormalRow1[3] = M.Roughness;
+                    PC.NormalRow2[0] = Cof0.Z * Sign; PC.NormalRow2[1] = Cof1.Z * Sign; PC.NormalRow2[2] = Cof2.Z * Sign;
                     const uint32 PackedDraw = (DrawBufIdx << 16u) | (DrawIdxCursor & 0xFFFFu);
                     std::memcpy(&PC.NormalRow2[3], &PackedDraw, sizeof(uint32));
                     PC.BaseColor[0] = M.BaseColor[0]; PC.BaseColor[1] = M.BaseColor[1]; PC.BaseColor[2] = M.BaseColor[2]; PC.BaseColor[3] = 1.0f;

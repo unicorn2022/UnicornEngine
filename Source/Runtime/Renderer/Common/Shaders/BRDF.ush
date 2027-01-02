@@ -1,5 +1,5 @@
 // ============================================================================
-// UnicornEngine PBR BRDF (Cook-Torrance GGX)
+// UnicornEngine PBR BRDF — Aligned with UE 5.9 BRDF.ush & ShadingEnergyConservation
 // ============================================================================
 #ifndef UNICORN_BRDF_USH
 #define UNICORN_BRDF_USH
@@ -7,12 +7,49 @@
 #include "/Engine/Common/Common.ush"
 #include "/Engine/Common/Substrate.ush"
 
+// UE 5.9 D_GGX (Trowbridge-Reitz) taking alpha^2 = Roughness^4
+float D_GGX_UE59(float a2, float NoH)
+{
+    float d = (NoH * a2 - NoH) * NoH + 1.0;
+    return a2 / max(PI * d * d, 1e-7);
+}
+
+// UE 5.9 height-correlated Smith-GGX visibility (includes 1 / (4 * NoV * NoL))
+float Vis_SmithJointApprox(float a2, float NoV, float NoL)
+{
+    float a = sqrt(a2);
+    float VisV = NoL * (NoV * (1.0 - a) + a);
+    float VisL = NoV * (NoL * (1.0 - a) + a);
+    return 0.5 / max(VisV + VisL, 1e-6);
+}
+
+// Exact UE 5.9 height-correlated Smith-GGX visibility (Heitz 2014)
+float Vis_SmithJoint(float a2, float NoV, float NoL)
+{
+    float VisV = NoL * sqrt(NoV * (NoV - NoV * a2) + a2);
+    float VisL = NoV * sqrt(NoL * (NoL - NoL * a2) + a2);
+    return 0.5 / max(VisV + VisL, 1e-6);
+}
+
+// UE 5.9 anisotropic height-correlated Smith-GGX visibility (Heitz 2014)
+float Vis_SmithJointAniso(float ax, float ay, float NoV, float NoL, float XoV, float XoL, float YoV, float YoL)
+{
+    float VisV = NoL * length(float3(ax * XoV, ay * YoV, NoV));
+    float VisL = NoV * length(float3(ax * XoL, ay * YoL, NoL));
+    return 0.5 / max(VisV + VisL, 1e-6);
+}
+
+// UE 5.9 Kelemen visibility term
+float Vis_Kelemen(float VoH)
+{
+    return rcp(4.0 * VoH * VoH + 1e-5);
+}
+
+// Legacy wrappers forwarding to UE 5.9 equivalents
 float DistributionGGX(float NdotH, float Roughness)
 {
     float A = Roughness * Roughness;
-    float A2 = A * A;
-    float Denom = (NdotH * NdotH * (A2 - 1.0) + 1.0);
-    return A2 / max(PI * Denom * Denom, 1e-6);
+    return D_GGX_UE59(A * A, NdotH);
 }
 
 float GeometrySchlickGGX(float NdotV, float Roughness)
@@ -24,22 +61,76 @@ float GeometrySchlickGGX(float NdotV, float Roughness)
 
 float GeometrySmith(float NdotV, float NdotL, float Roughness)
 {
-    return GeometrySchlickGGX(NdotV, Roughness) * GeometrySchlickGGX(NdotL, Roughness);
+    float A = Roughness * Roughness;
+    float Vis = Vis_SmithJointApprox(A * A, NdotV, NdotL);
+    return Vis * max(4.0 * NdotV * NdotL, 0.0);
+}
+
+// UE 5.9 F_Schlick with F0 micro-occlusion clamping (< 2% reflectance considered shadowing)
+float3 F_Schlick_UE59(float3 F0, float VoH)
+{
+    float Fc = pow(saturate(1.0 - VoH), 5.0);
+    return saturate(50.0 * F0.g) * Fc + (1.0 - Fc) * F0;
+}
+
+float3 F_Schlick_F90(float3 F0, float3 F90, float VoH)
+{
+    float Fc = pow(saturate(1.0 - VoH), 5.0);
+    return F90 * Fc + (1.0 - Fc) * F0;
 }
 
 float3 FresnelSchlick(float CosTheta, float3 F0)
 {
-    return F0 + (1.0 - F0) * pow(saturate(1.0 - CosTheta), 5.0);
+    return F_Schlick_UE59(F0, CosTheta);
 }
 
-float3 EnvBRDFApprox(float3 SpecularColor, float Roughness, float NoV)
+// UE 5.9 EnvBRDFApproxLazarov (Lazarov 2013)
+float2 EnvBRDFApproxLazarov(float Roughness, float NoV)
 {
     const float4 C0 = float4(-1.0, -0.0275, -0.572, 0.022);
     const float4 C1 = float4( 1.0,  0.0425,  1.04, -0.04);
     float4 R = Roughness * C0 + C1;
     float A004 = min(R.x * R.x, exp2(-9.28 * NoV)) * R.x + R.y;
-    float2 AB = float2(-1.04, 1.04) * A004 + R.zw;
-    return SpecularColor * AB.x + AB.y;
+    return float2(-1.04, 1.04) * A004 + R.zw;
+}
+
+float3 EnvBRDFApprox(float3 SpecularColor, float Roughness, float NoV)
+{
+    float2 AB = EnvBRDFApproxLazarov(Roughness, NoV);
+    float F90 = saturate(50.0 * SpecularColor.g);
+    return SpecularColor * AB.x + F90 * AB.y;
+}
+
+// UE 5.9 ShadingEnergyConservationTemplate.ush: multiple-scattering weight W & directional albedo E
+struct FBxDFEnergyTerms
+{
+    float3 W;
+    float3 E;
+};
+
+FBxDFEnergyTerms ComputeGGXSpecEnergyTerms(float Roughness, float NoV, float3 F0)
+{
+    float2 AB = EnvBRDFApproxLazarov(Roughness, NoV);
+    float F90 = saturate(50.0 * F0.g);
+    float Esingle = clamp(AB.x + AB.y, 0.05, 1.0);
+    FBxDFEnergyTerms Out;
+    Out.W = 1.0 + F0 * ((1.0 - Esingle) / Esingle);
+    Out.E = Out.W * (F0 * AB.x + F90 * AB.y);
+    return Out;
+}
+
+float ComputeEnergyPreservation(FBxDFEnergyTerms EnergyTerms)
+{
+    return saturate(1.0 - dot(EnergyTerms.E, float3(0.2126, 0.7152, 0.0722)));
+}
+
+// UE 5.9 ClothEnergyLookup analytical fit (ShadingEnergyConservation.ush USE_ENERGY_CONSERVATION == 2)
+float ClothEnergyLookup(float Roughness, float NoV)
+{
+    float c = saturate(NoV);
+    float r = clamp(Roughness, 0.045, 1.0);
+    float Denom = ((-0.227114 + r) * (-0.968835 + r) * ((5.38869 - 20.2835 * c) * r) - (-1.18761 - ((2.58744 - c) * c)));
+    return saturate((0.526422 / max(abs(Denom), 1e-4)) + 0.0615456);
 }
 
 float3 EvaluateHemisphereSpecularIBL(
@@ -47,9 +138,9 @@ float3 EvaluateHemisphereSpecularIBL(
     float3 BaseColor, float Metallic, float Roughness, float AO)
 {
     float NdotV = saturate(dot(N, V));
-    float R = clamp(Roughness, 0.05, 1.0);
+    float R = clamp(Roughness, 0.045, 1.0);
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
-    float3 SpecBRDF = EnvBRDFApprox(F0, R, max(NdotV, 1e-4));
+    FBxDFEnergyTerms Energy = ComputeGGXSpecEnergyTerms(R, max(NdotV, 1e-4), F0);
 
     // Split-sum roughness-convolved hemisphere specular IBL (no grazing white rim on dielectrics/foliage)
     float3 Refl = reflect(-V, N);
@@ -60,7 +151,7 @@ float3 EvaluateHemisphereSpecularIBL(
     float3 RoughEnv = lerp(float3(0.14, 0.13, 0.12), float3(0.24, 0.28, 0.34), HemiN);
     float3 SpecEnv = lerp(SharpEnv, RoughEnv, R * R);
     float HorizonFade = lerp(smoothstep(0.0, 0.30, NdotV), 1.0, Metallic);
-    return SpecEnv * SpecBRDF * HorizonFade * AO;
+    return SpecEnv * Energy.E * HorizonFade * AO;
 }
 
 float3 EvaluateHemisphereDiffuseIrradiance(float3 N)
@@ -74,10 +165,10 @@ float3 EvaluateHemisphereIBL(
     float3 BaseColor, float Metallic, float Roughness, float AO)
 {
     float NdotV = saturate(dot(N, V));
-    float R = clamp(Roughness, 0.05, 1.0);
+    float R = clamp(Roughness, 0.045, 1.0);
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
-    float3 SpecBRDF = EnvBRDFApprox(F0, R, max(NdotV, 1e-4));
-    float3 KD = (1.0 - Metallic) * saturate(1.0 - SpecBRDF);
+    FBxDFEnergyTerms Energy = ComputeGGXSpecEnergyTerms(R, max(NdotV, 1e-4), F0);
+    float KD = (1.0 - Metallic) * ComputeEnergyPreservation(Energy);
 
     float3 DiffuseIBL = KD * BaseColor * EvaluateHemisphereDiffuseIrradiance(N) * AO;
     float3 SpecularIBL = EvaluateHemisphereSpecularIBL(N, V, BaseColor, Metallic, Roughness, AO);
@@ -97,26 +188,23 @@ float3 EvaluateDirectPBR(
     float NdotH = max(dot(N, H), 0.0);
     float HdotV = max(dot(H, V), 0.0);
 
+    float R = clamp(Roughness, 0.045, 1.0);
+    float A2 = R * R * R * R;
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
-    float D = DistributionGGX(NdotH, max(Roughness, 0.05));
-    float G = GeometrySmith(NdotV, NdotL, max(Roughness, 0.05));
-    float3 F = FresnelSchlick(HdotV, F0);
+    float D = D_GGX_UE59(A2, NdotH);
+    float Vis = Vis_SmithJointApprox(A2, NdotV, NdotL);
+    float3 F = F_Schlick_UE59(F0, HdotV);
 
-    // Kulla-Conty / Turquin multi-scattering microfacet energy compensation
-    float3 EnvSingle = EnvBRDFApprox(float3(1.0, 1.0, 1.0), max(Roughness, 0.05), NdotV);
-    float Ems = clamp(EnvSingle.x, 0.05, 1.0);
-    float3 EnergyCompensation = 1.0 + F0 * (1.0 / Ems - 1.0);
-
-    float3 Specular = ((D * G * F) / max(4.0 * NdotV * NdotL, 1e-4)) * EnergyCompensation;
-    float3 KD = (1.0 - F) * (1.0 - Metallic);
-    float3 Diffuse = KD * BaseColor / PI;
+    // UE 5.9 ComputeGGXSpecEnergyTerms multi-scattering conservation & diffuse preservation
+    FBxDFEnergyTerms Energy = ComputeGGXSpecEnergyTerms(R, NdotV, F0);
+    float3 Specular = (D * Vis * F) * Energy.W;
+    float3 Diffuse = (BaseColor * (1.0 - Metallic) / PI) * ComputeEnergyPreservation(Energy);
 
     return (Diffuse + Specular) * LightRadiance * NdotL;
 }
 
-// ShadingModelID dispatch (0=DefaultLit, 1=ClearCoat, 2=Subsurface, 3=Unlit).
-// M39-3 (PBR-04): True dual-layer ClearCoat energy conservation:
-//   L_o = L_Base * (1 - ClearCoat * F_c(v,h)) * (1 - ClearCoat * F_c(l,h)) + L_Coat * ClearCoat
+// UE 5.9 Substrate / ShadingModels dispatch (0=Standard, 1=ClearCoat, 2=Subsurface, 3=Unlit,
+// 4=Anisotropic, 5=Cloth/Fuzz, 6=Iridescence, 7=EyeGlint).
 float3 EvaluateShadingModelDirect(
     uint ShadingModelID,
     float3 N, float3 V, float3 L,
@@ -125,37 +213,42 @@ float3 EvaluateShadingModelDirect(
     float ClearCoat = 0.0,
     float ClearCoatRoughness = 0.08)
 {
-    if (ShadingModelID == 3u) // Unlit
+    if (ShadingModelID == SUBSTRATE_SLAB_UNLIT)
     {
         return float3(0.0, 0.0, 0.0);
     }
 
     float3 Color = EvaluateDirectPBR(N, V, L, BaseColor, Metallic, Roughness, LightRadiance);
-    if (ShadingModelID == 1u || ClearCoat > 0.001) // ClearCoat secondary dielectric specular lobe
+    // Only route to ClearCoat for explicit CLEARCOAT slab OR legacy STANDARD slab with ClearCoat weight > 0
+    if (ShadingModelID == SUBSTRATE_SLAB_CLEARCOAT || (ShadingModelID == SUBSTRATE_SLAB_STANDARD && ClearCoat > 0.001))
     {
-        float CoatFactor = (ShadingModelID == 1u && ClearCoat <= 0.001) ? 1.0 : saturate(ClearCoat);
+        float CoatFactor = (ShadingModelID == SUBSTRATE_SLAB_CLEARCOAT && ClearCoat <= 0.001) ? 1.0 : saturate(ClearCoat);
         float NdotL = max(dot(N, L), 0.0);
         if (NdotL > 0.0)
         {
             float NdotV = max(dot(N, V), 1e-4);
             float3 H = normalize(V + L);
             float HdotV = max(dot(H, V), 0.0);
-            float HdotL = max(dot(H, L), 0.0);
-            float CoatR = clamp(ClearCoatRoughness, 0.05, 1.0);
-            float D = DistributionGGX(max(dot(N, H), 0.0), CoatR);
-            float G = GeometrySmith(NdotV, NdotL, CoatR);
-            float FcV = FresnelSchlick(HdotV, float3(0.04, 0.04, 0.04)).x;
-            float FcL = FresnelSchlick(HdotL, float3(0.04, 0.04, 0.04)).x;
-            float BaseAtten = (1.0 - CoatFactor * FcV) * (1.0 - CoatFactor * FcL);
-            float3 CoatSpec = (D * G * FcV) / max(4.0 * NdotV * NdotL, 1e-4) * LightRadiance * NdotL * CoatFactor;
+            float CoatR = clamp(ClearCoatRoughness, 0.045, 1.0);
+            float CoatA2 = CoatR * CoatR * CoatR * CoatR;
+            float D = D_GGX_UE59(CoatA2, max(dot(N, H), 0.0));
+            float Vis = Vis_SmithJointApprox(CoatA2, NdotV, NdotL);
+            float CoatF = F_Schlick_UE59(float3(0.04, 0.04, 0.04), HdotV).x;
+            FBxDFEnergyTerms CoatEnergy = ComputeGGXSpecEnergyTerms(CoatR, NdotV, float3(0.04, 0.04, 0.04));
+            // UE 5.9 ClearCoatBxDF single energy attenuation (no double-squared FcV * FcL)
+            float BaseAtten = saturate(1.0 - CoatFactor * CoatF);
+            float3 CoatSpec = (D * Vis * CoatF * CoatEnergy.W.x) * LightRadiance * NdotL * CoatFactor;
             Color = Color * BaseAtten + CoatSpec;
         }
     }
-    else if (ShadingModelID == 2u) // Subsurface wrap diffuse transmission Slab
+    else if (ShadingModelID == SUBSTRATE_SLAB_SUBSURFACE) // UE 5.9 SubsurfaceBxDF
     {
-        float Wrap = saturate((dot(N, L) + 0.35) / 1.35);
-        float Back = pow(saturate(dot(V, -L)), 3.0) * 0.35;
-        Color += BaseColor * (1.0 - Metallic) * LightRadiance * (Wrap * 0.25 + Back) / PI;
+        float Opacity = clamp(ClearCoat > 0.001 ? ClearCoat : 0.5, 0.0, 1.0);
+        float InScatter = pow(saturate(dot(L, -V)), 12.0) * lerp(3.0, 0.1, Opacity);
+        float WrappedDiffuse = pow(saturate((dot(N, L) + 0.5) / 1.5), 1.5) * (2.5 / 1.5);
+        float NormalContrib = lerp(1.0, WrappedDiffuse, Opacity);
+        float BackScatter = NormalContrib / (2.0 * PI);
+        Color += BaseColor * (1.0 - Metallic) * LightRadiance * (InScatter * 0.25 + BackScatter * 0.35);
     }
     else if (ShadingModelID == SUBSTRATE_SLAB_ANISOTROPIC)
     {
@@ -168,11 +261,15 @@ float3 EvaluateShadingModelDirect(
             float3 B = cross(N, T);
             float3 H = normalize(V + L);
             float NdotV = max(dot(N, V), 1e-4);
+            float Alpha = Slab.Roughness * Slab.Roughness;
+            float Ax = max(Alpha * (1.0 + Slab.Anisotropy), 0.001);
+            float Ay = max(Alpha * (1.0 - Slab.Anisotropy), 0.001);
             float D = SubstrateDistributionAnisoGGX(max(dot(N, H), 0.0), dot(T, H), dot(B, H), Slab.Roughness, Slab.Anisotropy);
-            float G = GeometrySmith(NdotV, NdotL, Slab.Roughness);
-            float3 F = FresnelSchlick(max(dot(H, V), 0.0), Slab.F0);
-            float3 Spec = (D * G * F) / max(4.0 * NdotV * NdotL, 1e-4);
-            float3 Diff = (1.0 - F) * Slab.DiffuseAlbedo / PI;
+            float Vis = Vis_SmithJointAniso(Ax, Ay, NdotV, NdotL, dot(T, V), dot(T, L), dot(B, V), dot(B, L));
+            float3 F = F_Schlick_UE59(Slab.F0, max(dot(H, V), 0.0));
+            FBxDFEnergyTerms Energy = ComputeGGXSpecEnergyTerms(Slab.Roughness, NdotV, Slab.F0);
+            float3 Spec = (D * Vis * F) * Energy.W;
+            float3 Diff = (Slab.DiffuseAlbedo / PI) * ComputeEnergyPreservation(Energy);
             Color = (Diff + Spec) * LightRadiance * NdotL;
         }
     }
@@ -185,10 +282,11 @@ float3 EvaluateShadingModelDirect(
             float3 H = normalize(V + L);
             float NdotV = max(dot(N, V), 1e-4);
             float DSheen = SubstrateDistributionCharlie(max(dot(N, H), 0.0), Slab.TopLayerRough);
-            float VisAshikhmin = 1.0 / max(4.0 * (NdotL + NdotV - NdotL * NdotV), 1e-4);
+            float VisSheen = SubstrateVisCharlie(Slab.TopLayerRough, NdotV, NdotL);
             float3 SheenF = lerp(float3(0.08, 0.08, 0.08), BaseColor, 0.5);
-            float3 FuzzSpec = DSheen * VisAshikhmin * SheenF * LightRadiance * NdotL;
-            Color = SubstrateVerticalLayerCombine(Color, FuzzSpec, Slab.TopLayerWeight, 0.12, 0.12);
+            float3 FuzzSpec = DSheen * VisSheen * SheenF * LightRadiance * NdotL;
+            float ClothE = ClothEnergyLookup(Slab.TopLayerRough, NdotV);
+            Color = SubstrateVerticalLayerCombine(Color, FuzzSpec, Slab.TopLayerWeight, ClothE, ClothE);
         }
     }
     else if (ShadingModelID == SUBSTRATE_SLAB_IRIDESCENCE)
@@ -198,12 +296,15 @@ float3 EvaluateShadingModelDirect(
         {
             float3 H = normalize(V + L);
             float NdotV = max(dot(N, V), 1e-4);
+            float R = clamp(Roughness, 0.045, 1.0);
+            float A2 = R * R * R * R;
             float3 F0Base = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
             float3 FIrid = SubstrateEvalThinFilmFresnel(max(dot(H, V), 0.0), F0Base, max(ClearCoat, 0.45));
-            float D = DistributionGGX(max(dot(N, H), 0.0), max(Roughness, 0.05));
-            float G = GeometrySmith(NdotV, NdotL, max(Roughness, 0.05));
-            float3 Spec = (D * G * FIrid) / max(4.0 * NdotV * NdotL, 1e-4);
-            float3 Diff = (1.0 - FIrid) * BaseColor * (1.0 - Metallic) / PI;
+            float D = D_GGX_UE59(A2, max(dot(N, H), 0.0));
+            float Vis = Vis_SmithJointApprox(A2, NdotV, NdotL);
+            FBxDFEnergyTerms Energy = ComputeGGXSpecEnergyTerms(R, NdotV, F0Base);
+            float3 Spec = (D * Vis * FIrid) * Energy.W;
+            float3 Diff = (BaseColor * (1.0 - Metallic) / PI) * ComputeEnergyPreservation(Energy);
             Color = (Diff + Spec) * LightRadiance * NdotL;
         }
     }
@@ -214,11 +315,13 @@ float3 EvaluateShadingModelDirect(
         {
             float3 H = normalize(V + L);
             float NdotV = max(dot(N, V), 1e-4);
-            float CorneaD = DistributionGGX(max(dot(N, H), 0.0), 0.045);
-            float CorneaG = GeometrySmith(NdotV, NdotL, 0.045);
-            float CorneaF = FresnelSchlick(max(dot(H, V), 0.0), float3(0.028, 0.028, 0.028)).x;
-            float3 CorneaSpec = (CorneaD * CorneaG * CorneaF) / max(4.0 * NdotV * NdotL, 1e-4) * LightRadiance * NdotL;
-            Color = SubstrateVerticalLayerCombine(Color, CorneaSpec, 1.0, CorneaF, CorneaF);
+            float CorneaR = 0.045;
+            float CorneaA2 = CorneaR * CorneaR * CorneaR * CorneaR;
+            float CorneaD = D_GGX_UE59(CorneaA2, max(dot(N, H), 0.0));
+            float CorneaVis = Vis_SmithJointApprox(CorneaA2, NdotV, NdotL);
+            float CorneaF = F_Schlick_UE59(float3(0.028, 0.028, 0.028), max(dot(H, V), 0.0)).x;
+            float3 CorneaSpec = (CorneaD * CorneaVis * CorneaF) * LightRadiance * NdotL;
+            Color = Color * saturate(1.0 - CorneaF) + CorneaSpec;
         }
     }
     return Color;
@@ -230,11 +333,10 @@ float3 EvaluateShadingModelIBL(
     float3 BaseColor, float Metallic, float Roughness, float AO,
     bool bSuppressDiffuse)
 {
-    if (ShadingModelID == 3u) // Unlit
+    if (ShadingModelID == SUBSTRATE_SLAB_UNLIT)
     {
         return BaseColor;
     }
-    // M39-2 (PBR-03): bSuppressDiffuse suppresses ONLY the diffuse term, preserving specular IBL
     return bSuppressDiffuse
         ? EvaluateHemisphereSpecularIBL(N, V, BaseColor, Metallic, Roughness, AO)
         : EvaluateHemisphereIBL(N, V, BaseColor, Metallic, Roughness, AO);

@@ -27,8 +27,10 @@ namespace
         uint32 ViewportHeight;
         uint32 bHasHistory;
         float  HistoryWeight;
+        float  JitterPxX;
+        float  JitterPxY;
     };
-    static_assert(sizeof(FTAAResolvePC) == 48, "FTAAResolvePC must be 48 bytes");
+    static_assert(sizeof(FTAAResolvePC) == 56, "FTAAResolvePC must be 56 bytes");
 
     struct FTAASharpenPC
     {
@@ -172,7 +174,7 @@ FRDGTextureHandle FTAAPass::AddToRDG(
 
     const uint32 PrevIdx = HistoryIdx;
     const uint32 CurrIdx = 1u - HistoryIdx;
-    const bool bHasPrev = bHistoryValid[PrevIdx] && (PrevIdx != CurrIdx) && (HistoryTextures[PrevIdx] != nullptr);
+    const bool bHasPrev = !View.bResetTemporalHistory && bHistoryValid[PrevIdx] && (PrevIdx != CurrIdx) && (HistoryTextures[PrevIdx] != nullptr);
     if (!HistoryTextures[CurrIdx])
     {
         return InputHDR;
@@ -187,14 +189,14 @@ FRDGTextureHandle FTAAPass::AddToRDG(
         "TAAHistory_Curr", HistoryTextures[CurrIdx],
         bHistoryValid[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
     Builder.QueueTextureExtraction(CurrHistH, ERHIAccess::SRVCompute);
-    bHistoryValid[CurrIdx] = true;
-    HistoryIdx = CurrIdx;
 
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveViewBuf = ViewBuffers[Slot];
     FTAAViewGPU ViewData{};
     std::memcpy(ViewData.InvViewProjUnjittered, View.InvViewProjMatrixUnjittered.Data(), 64);
     std::memcpy(ViewData.PrevViewProjUnjittered, View.PrevViewProjMatrixUnjittered.Data(), 64);
+    const float JitterPxX = -View.JitterOffset.X * 0.5f * static_cast<float>(W);
+    const float JitterPxY = -View.JitterOffset.Y * 0.5f * static_cast<float>(H);
 
     TArray<FRDGTextureUsage> ResolveReads = {
         { InputHDR,             ERHIAccess::SRVCompute },
@@ -208,8 +210,10 @@ FRDGTextureHandle FTAAPass::AddToRDG(
 
     const float ClampedWeight = std::clamp(HistoryWeight, 0.0f, 0.98f);
     Builder.AddPass("TAA_Resolve", ResolveReads, { { CurrHistH, ERHIAccess::UAVCompute } },
-        [this, InputHDR, GBuffer, PrevHistH, CurrHistH, ActiveViewBuf, ViewData, W, H, bHasPrev, ClampedWeight](FRDGPassExecuteContext& Ctx)
+        [this, InputHDR, GBuffer, PrevHistH, CurrHistH, ActiveViewBuf, ViewData, W, H, bHasPrev, ClampedWeight, CurrIdx, JitterPxX, JitterPxY](FRDGPassExecuteContext& Ctx)
     {
+        bHistoryValid[CurrIdx] = true;
+        HistoryIdx = CurrIdx;
         auto& Cmd = Ctx.RHICmdList;
         if (ActiveViewBuf)
         {
@@ -230,6 +234,8 @@ FRDGTextureHandle FTAAPass::AddToRDG(
         PC.ViewportHeight    = H;
         PC.bHasHistory       = bHasPrev ? 1u : 0u;
         PC.HistoryWeight     = ClampedWeight;
+        PC.JitterPxX         = JitterPxX;
+        PC.JitterPxY         = JitterPxY;
 
         Cmd.SetComputePipeline(ResolvePSO);
         Cmd.SetPushConstants(&PC, sizeof(PC));

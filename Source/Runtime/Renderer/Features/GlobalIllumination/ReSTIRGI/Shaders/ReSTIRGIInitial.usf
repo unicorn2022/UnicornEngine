@@ -223,7 +223,7 @@ float3 EvalEmissiveNEEAtHit(
         float NdotL = dot(HitN, Dir);
         float CosL = abs(dot(LNorm, -Dir));
         if (NdotL <= 1e-4 || CosL <= 1e-4) continue;
-        float SolidAnglePdf = AreaPdf * max(DistSq, 1e-2) / max(CosL, 0.05);
+        float SolidAnglePdf = AreaPdf * max(DistSq, 1e-2) / max(CosL, 1e-4);
         float Target = Luminance(LEm) * NdotL;
         float w = Target / max(SolidAnglePdf, 1e-6);
         WSum += w;
@@ -235,11 +235,12 @@ float3 EvalEmissiveNEEAtHit(
     }
     if (WSum <= 1e-6 || BestTarget <= 1e-6) return float3(0.0, 0.0, 0.0);
 
-    float3 ToL = BestPos - HitPos;
+    float HitBias = max(0.25, length(HitPos - View.CameraPos) * 0.0005);
+    float3 BiasedOrigin = HitPos + HitN * HitBias;
+    float3 ToL = BestPos - BiasedOrigin;
     float Dist = length(ToL);
     if (Dist <= 1e-2) return float3(0.0, 0.0, 0.0);
     float3 Dir = ToL / Dist;
-    float HitBias = max(0.25, length(HitPos - View.CameraPos) * 0.0005);
 
     ByteAddressBuffer InfoBuf   = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTInstInfoBufIdx)];
     ByteAddressBuffer RTIdxBuf  = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneRTIndexBufIdx)];
@@ -248,7 +249,7 @@ float3 EvalEmissiveNEEAtHit(
     ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(View.GPUSceneMaterialBufIdx)];
     SamplerState RepSamp          = BindlessSamplers[NonUniformResourceIndex(View.LinearRepeatSamplerIdx)];
     float3 VisPos = BestPos;
-    if (!TraceEmissiveShadowRay(View, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, HitPos + HitN * HitBias, Dir, Dist, HitBias, VisPos))
+    if (!TraceEmissiveShadowRay(View, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, BiasedOrigin, Dir, Dist, HitBias, VisPos))
     {
         return float3(0.0, 0.0, 0.0);
     }
@@ -456,11 +457,11 @@ float3 ShadeRTHit(
             View.GPUSceneMaterialBufIdx != 0xFFFFFFFFu &&
             View.GPUSceneRTInstInfoBufIdx != 0xFFFFFFFFu)
         {
-            uint ExtraBounces = min(MaxBounces - 2u, 1u);
+            uint ExtraBounces = min(MaxBounces - 2u, 4u);
             float3 CurrPos = HitPos;
             float3 CurrN   = HitN;
-            // Exact physical dielectric diffuse reflectance (no RR division amplification on white surfaces!)
-            float3 Throughput = min(Albedo, float3(0.95, 0.95, 0.95)) * 0.96;
+            // Exact physical dielectric diffuse reflectance (no fixed attenuation multiplier)
+            float3 Throughput = min(Albedo, float3(0.95, 0.95, 0.95));
             float3 SunDir = normalize(View.DirLightDir);
             float MaxContT = 1e7;
 
@@ -513,10 +514,13 @@ float3 ShadeRTHit(
                     float2 BBary  = BQ.CommittedTriangleBarycentrics();
                     float3 BNorm = -BDir;
                     float3 BAlbedo = float3(0.75, 0.75, 0.75);
+                    float  BMetallic = 0.0;
+                    float  BRough = 0.5;
                     float3 BEm = float3(0.0, 0.0, 0.0);
                     if ((BInstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
                     {
-                        LoadSkinnedRTHit(BInstIdx, BPrimIdx, BBary, BDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp, BNorm, BAlbedo);
+                        LoadSkinnedRTHitMaterial(BInstIdx, BPrimIdx, BBary, BDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp,
+                            BNorm, BAlbedo, BMetallic, BRough, BEm);
                     }
                     else
                     {
@@ -541,10 +545,16 @@ float3 ShadeRTHit(
                         uint BMatIdx = TriMatBuf.Load<FUIntElemGPU>(BGlobalTri * sizeof(FUIntElemGPU)).Value;
                         FGPUMaterialData BMat = MatBuf.Load<FGPUMaterialData>(BMatIdx * sizeof(FGPUMaterialData));
                         BAlbedo = float3(BMat.BaseColor[0], BMat.BaseColor[1], BMat.BaseColor[2]);
+                        BMetallic = saturate(BMat.Metallic);
                         uint BAlbIdx = BMat.PackTexIndices & 0xFFFFu;
+                        uint BMRIdx  = BMat.PackTexIndices >> 16u;
                         if (BAlbIdx != 0xFFFFu)
                         {
                             BAlbedo *= BindlessTextures[NonUniformResourceIndex(BAlbIdx)].SampleLevel(RepSamp, BUV, 2.0).rgb;
+                        }
+                        if (BMRIdx != 0xFFFFu)
+                        {
+                            BMetallic = saturate(BMetallic * BindlessTextures[NonUniformResourceIndex(BMRIdx)].SampleLevel(RepSamp, BUV, 2.0).b);
                         }
                         BEm = float3(BMat.EmissiveColor[0], BMat.EmissiveColor[1], BMat.EmissiveColor[2]);
                         uint BEmIdx = BMat.EmissiveTexIdx & 0xFFFFu;
@@ -553,6 +563,7 @@ float3 ShadeRTHit(
                             BEm *= BindlessTextures[NonUniformResourceIndex(BEmIdx)].SampleLevel(RepSamp, BUV, 2.0).rgb;
                         }
                     }
+                    float3 BDiffAlbedo = BAlbedo * (1.0 - BMetallic);
 
                     // Bounce 3+: tail-terminate into SHARC world cache when populated (replaces direct eval at x3, zero double counting)
                     bool bTerminatedInSHARC = false;
@@ -572,13 +583,19 @@ float3 ShadeRTHit(
                     if (!bTerminatedInSHARC)
                     {
                         bool bSkipEmissiveOnFirstCont = (b == 0u && View.EmissiveTriBufIdx != 0xFFFFFFFFu && View.EmissiveTriCount > 0u);
-                        VertexRad = (bSkipEmissiveOnFirstCont ? float3(0.0, 0.0, 0.0) : BEm) + EvalDirectAndSun(View, BPos, BNorm, BAlbedo);
+                        VertexRad = (bSkipEmissiveOnFirstCont ? float3(0.0, 0.0, 0.0) : BEm) + EvalDirectAndSun(View, BPos, BNorm, BDiffAlbedo);
                     }
                     Radiance += Throughput * VertexRad;
 
                     if (bTerminatedInSHARC || Luminance(BEm) > 1e-3) break;
-                    Throughput *= min(BAlbedo, float3(0.95, 0.95, 0.95));
-                    if (max(Throughput.x, max(Throughput.y, Throughput.z)) < 0.02) break;
+                    Throughput *= min(BDiffAlbedo, float3(0.95, 0.95, 0.95));
+                    if (b >= 1u)
+                    {
+                        float SurvivalP = clamp(max(Throughput.x, max(Throughput.y, Throughput.z)), 0.05, 0.95);
+                        if (Rand01(Rng) > SurvivalP) break;
+                        Throughput /= SurvivalP;
+                    }
+                    else if (max(Throughput.x, max(Throughput.y, Throughput.z)) < 0.02) break;
                     CurrPos = BPos;
                     CurrN   = BNorm;
                 }
@@ -803,7 +820,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     if (NdotL <= 1e-4 || CosLight <= 1e-4) continue;
 
                     float3 ClampedEm = all(isfinite(LEm)) ? LEm : float3(0.0, 0.0, 0.0);
-                    float p1 = AreaPdf * max(DistSq, 1e-2) / max(CosLight, 0.05);
+                    float p1 = AreaPdf * max(DistSq, 1e-2) / max(CosLight, 1e-4);
                     float PHat = Luminance(ClampedEm) * NdotL;
                     float w = PHat / max(p1, 1e-5);
 
@@ -820,10 +837,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 }
 
                 if (LocalWSum <= 1e-6 || BestPHat <= 1e-6) continue;
-                float3 ToL = BestPos - WorldPos;
+                float3 BiasedOrigin = WorldPos + N * RayBias;
+                float3 ToL = BestPos - BiasedOrigin;
                 float Dist = length(ToL);
                 if (Dist <= 1e-2) continue;
-                if (!TraceEmissiveShadowRay(View, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, WorldPos + N * RayBias, ToL / Dist, Dist, RayBias, BestPos))
+                if (!TraceEmissiveShadowRay(View, InfoBuf, RTIdxBuf, VtxBuf, TriMatBuf, MatBuf, RepSamp, BiasedOrigin, ToL / Dist, Dist, RayBias, BestPos))
                     continue;
 
                 float W_nee = LocalWSum / (float(NEELocalRIS) * BestPHat);
@@ -877,10 +895,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 }
             }
 
-            float3 HitPos  = RayOrigin + RayDir * 10000.0;
+            float3 HitPos  = RayOrigin + RayDir * 100000.0;
             float3 HitNorm = -RayDir;
             float3 HitRad  = EvalSkyDome(RayDir, SunDir, View.DirLightColor, View.DirLightIntensity);
-            float HitT     = 10000.0;
+            float HitT     = 100000.0;
+            bool   bHitSky = true;
             float EmLumHit = 0.0;
             uint  EmIdxHit = 0xFFFFu;
             float TriArea  = 0.0;
@@ -888,16 +907,21 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
             if (Q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
+                bHitSky = false;
                 HitT = Q.CommittedRayT();
                 HitPos = RayOrigin + RayDir * HitT;
                 uint InstIdx = Q.CommittedInstanceID();
                 uint PrimIdx = Q.CommittedPrimitiveIndex();
                 float2 Bary  = Q.CommittedTriangleBarycentrics();
                 float3 Albedo = float3(0.75, 0.75, 0.75);
+                float  Metallic = 0.0;
+                float  HitRough = 0.5;
                 float3 Emissive = float3(0.0, 0.0, 0.0);
                 if ((InstIdx & UNICORN_RT_SKINNED_INSTANCE_FLAG) != 0u)
                 {
-                    LoadSkinnedRTHit(InstIdx, PrimIdx, Bary, RayDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp, HitNorm, Albedo);
+                    LoadSkinnedRTHitMaterial(InstIdx, PrimIdx, Bary, RayDir, View.SkinnedRTInstBufIdx, View.SkinnedRTInstCount, RepSamp,
+                        HitNorm, Albedo, Metallic, HitRough, Emissive);
+                    EmLumHit = Luminance(Emissive);
                 }
                 else
                 {
@@ -930,10 +954,16 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(MatIdx * sizeof(FGPUMaterialData));
 
                     Albedo = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
+                    Metallic = saturate(Mat.Metallic);
                     uint AlbedoIdx = Mat.PackTexIndices & 0xFFFFu;
+                    uint MRIdx = Mat.PackTexIndices >> 16u;
                     if (AlbedoIdx != 0xFFFFu)
                     {
                         Albedo *= BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, HitUV, 2.0).rgb;
+                    }
+                    if (MRIdx != 0xFFFFu)
+                    {
+                        Metallic = saturate(Metallic * BindlessTextures[NonUniformResourceIndex(MRIdx)].SampleLevel(RepSamp, HitUV, 2.0).b);
                     }
                     Emissive = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
                     uint EmIdx = Mat.EmissiveTexIdx & 0xFFFFu;
@@ -946,7 +976,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 }
 
                 HitRad = ShadeRTHit(
-                    View, HitPos, HitNorm, Albedo, Emissive,
+                    View, HitPos, HitNorm, Albedo * (1.0 - Metallic), Emissive,
                     ViewProj, PrevViewProj, NearZ, bHasPrevColor,
                     PrevColorTex, DepthTex, GBBTex, LinSamp, NearSamp, Rng);
                 if (c == 0u && EmLumHit <= 1e-3 && all(isfinite(HitRad)))
@@ -970,7 +1000,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     ByteAddressBuffer EmBufHit = BindlessBuffers[NonUniformResourceIndex(View.EmissiveTriBufIdx)];
                     FGPUEmissiveTriangle ETri = EmBufHit.Load<FGPUEmissiveTriangle>(EmTriIdx * sizeof(FGPUEmissiveTriangle));
                     float AreaPdf = ETri.Power / max(ETri.TotalPower * ETri.Area, 1e-20);
-                    float CosLight = max(abs(dot(HitNorm, -RayDir)), 0.05);
+                    float CosLight = max(abs(dot(HitNorm, -RayDir)), 1e-4);
                     p1 = AreaPdf * max(HitT * HitT, 1e-2) / CosLight;
                 }
             }
@@ -986,7 +1016,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 SelRad = HitRad;
                 SelPHat = PHat;
                 Valid = 1u;
-                SelFlags = (EmLumHit > 1e-3) ? 1u : 0u;
+                // Flag bit 0 = emissive (skip SHARC), bit 1 = sky (infinite directional sample, J=1.0)
+                SelFlags = bHitSky ? 2u : ((EmLumHit > 1e-3) ? 1u : 0u);
             }
         }
         M = 1u;
@@ -1038,8 +1069,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                 float RayDepth = Clip.z / Clip.w;
                 if (bHasHiZ != 0u && s > 4u)
                 {
-                    float CoarseZ = HiZTex.SampleLevel(NearSamp, SampUV, 1).r;
-                    if (RayDepth > CoarseZ + 0.015) continue;
+                    // Dual Hi-Z: .r = Furthest (Min-Z), .g = Closest (Max-Z)
+                    float CoarseZ = HiZTex.SampleLevel(NearSamp, SampUV, 1).g;
+                    if (RayDepth > CoarseZ + 0.002) continue;
                 }
 
                 float SceneDepth = DepthTex.SampleLevel(NearSamp, SampUV, 0).r;

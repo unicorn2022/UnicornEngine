@@ -1,6 +1,8 @@
 #include "VegetationPass.h"
 #include "DynamicRHI.h"
 #include "ShaderCompiler.h"
+#include "SharedGpuTypes.h"
+#include "UE59ExtendedGpuTypes.h"
 #include <cmath>
 #include <cstring>
 
@@ -19,9 +21,10 @@ namespace
         float MVP[16];
         float BaseColorAndTime[4];  // rgb = base color, w = TimeSeconds
         float TipColorAndWindS[4];  // rgb = tip color, w = WindStrength (cm)
-        float WindParams[4];        // x = WindSpeed, y = Roughness, z = InstancePhase, w = 0
+        float WindParams[4];        // x = WindSpeed, y = Roughness, z = InstancePhase, w = packed (DrawBufIdx << 16) | ClusterIdx
+        uint32 ExtraWind[4];        // x = WindSpringBufIdx, y = SpringCount, z = asuint(AlphaCutoff), w = asuint(InstancePhase)
     };
-    static_assert(sizeof(FVegetationPC) == 112, "FVegetationPC must fit in 128B push constants");
+    static_assert(sizeof(FVegetationPC) == 128, "FVegetationPC must fit in 128B push constants");
 }
 
 bool FVegetationPass::Initialize(FDynamicRHI& RHI)
@@ -80,15 +83,6 @@ bool FVegetationPass::Initialize(FDynamicRHI& RHI)
         AssetInstancedPSO = RHI.CreateGraphicsPipelineState(APDesc);
     }
 
-    struct FVegetationDrawMatricesGPU
-    {
-        float CurrMVPUnjit[16];
-        float PrevMVPUnjit[16];
-        float PrevTime;
-        float Pad[3];
-    };
-    static_assert(sizeof(FVegetationDrawMatricesGPU) == 144, "FVegetationDrawMatricesGPU must be 144 bytes");
-
     for (uint32 i = 0; i < GMaxFramesInFlight; ++i)
     {
         DrawMatrixBuffers[i] = RHI.CreateBuffer({
@@ -116,7 +110,8 @@ void FVegetationPass::AddToRDG(
     const FGBufferTargets& GBuffer,
     const FScene& Scene,
     const FSceneView& View,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    FRDGBufferHandle WindSpringBuf)
 {
     // Collect asset foliage instances from Scene.VegetationClusters (with Mesh) and Scene.Primitives (bIsFoliage)
     TMap<const UStaticMesh*, TArray<FVegetationClusterData>> AssetBatches;
@@ -156,13 +151,6 @@ void FVegetationPass::AddToRDG(
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FRHIBufferRef ActiveMatBuf = DrawMatrixBuffers[Slot];
 
-    struct FVegetationDrawMatricesGPU
-    {
-        float CurrMVPUnjit[16];
-        float PrevMVPUnjit[16];
-        float PrevTime;
-        float Pad[3];
-    };
     TArray<FVegetationDrawMatricesGPU> DrawMats;
     DrawMats.reserve(MaxClusters);
 
@@ -184,12 +172,27 @@ void FVegetationPass::AddToRDG(
         const uint32 BatchCount = static_cast<uint32>(std::min<size_t>(Insts.size(), MaxClusters - DrawMats.size()));
         for (uint32 k = 0; k < BatchCount; ++k)
         {
-            const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * Insts[k].LocalToWorld;
+            const FMatrix& L2W = Insts[k].LocalToWorld;
+            const FMatrix CurrUnjit = View.ViewProjMatrixUnjittered * L2W;
             const FMatrix PrevUnjit = View.PrevViewProjMatrixUnjittered * Insts[k].PrevLocalToWorld;
             FVegetationDrawMatricesGPU M{};
-            std::memcpy(M.CurrMVPUnjit, CurrUnjit.Data(), 64);
-            std::memcpy(M.PrevMVPUnjit, PrevUnjit.Data(), 64);
+            M.CurrMVPUnjit.StoreFrom(CurrUnjit);
+            M.PrevMVPUnjit.StoreFrom(PrevUnjit);
             M.PrevTime = View.PrevTimeSeconds;
+            M.Pad[0] = View.JitterOffset.X;
+            M.Pad[1] = View.JitterOffset.Y;
+            M.Pad[2] = 0.0f;
+            const FVector C0(L2W.M[0][0], L2W.M[0][1], L2W.M[0][2]);
+            const FVector C1(L2W.M[1][0], L2W.M[1][1], L2W.M[1][2]);
+            const FVector C2(L2W.M[2][0], L2W.M[2][1], L2W.M[2][2]);
+            const FVector Cof0 = FVector::CrossProduct(C1, C2);
+            const FVector Cof1 = FVector::CrossProduct(C2, C0);
+            const FVector Cof2 = FVector::CrossProduct(C0, C1);
+            const float Det = FVector::DotProduct(C0, Cof0);
+            const float Sign = (Det < 0.0f) ? -1.0f : 1.0f;
+            M.NormalRow0 = { Cof0.X * Sign, Cof1.X * Sign, Cof2.X * Sign, 0.0f };
+            M.NormalRow1 = { Cof0.Y * Sign, Cof1.Y * Sign, Cof2.Y * Sign, 0.0f };
+            M.NormalRow2 = { Cof0.Z * Sign, Cof1.Z * Sign, Cof2.Z * Sign, 0.0f };
             DrawMats.push_back(M);
         }
         const auto& B = MeshPtr->RenderData.LocalBounds;
@@ -210,12 +213,29 @@ void FVegetationPass::AddToRDG(
         { GBuffer.SceneDepth,   ERHIAccess::DSVWrite }
     };
 
-    Builder.AddPass("Vegetation_GBufferDraw", {}, Writes,
+    TArray<FRDGBufferUsage> BufReads;
+    if (WindSpringBuf.IsValid())
+    {
+        BufReads.push_back({ WindSpringBuf, ERHIAccess::SRVGraphics });
+    }
+
+    Builder.AddPass("Vegetation_GBufferDraw", {}, Writes, BufReads, {},
         [this, GBuffer, AssetBatchList = std::move(AssetBatchList),
-         ActiveMatBuf, DrawMats = std::move(DrawMats), View, W, H](FRDGPassExecuteContext& Ctx)
+         ActiveMatBuf, DrawMats = std::move(DrawMats), WindSpringBuf, View, W, H](FRDGPassExecuteContext& Ctx)
     {
         if (!AssetInstancedPSO) return;
         auto& Cmd = Ctx.RHICmdList;
+
+        uint32 WindBufIdx = UINT32_MAX;
+        uint32 SpringCount = 0u;
+        if (WindSpringBuf.IsValid())
+        {
+            if (FRHIBufferRef WRef = Ctx.GetBuffer(WindSpringBuf))
+            {
+                WindBufIdx = WRef->GetBindlessIndex();
+                SpringCount = static_cast<uint32>(WRef->GetSize() / sizeof(FWindSpringStateGPU));
+            }
+        }
 
         if (ActiveMatBuf && !DrawMats.empty())
         {
@@ -269,10 +289,15 @@ void FVegetationPass::AddToRDG(
                     std::memcpy(&PC.TipColorAndWindS[2], &PackedTexSamp, sizeof(uint32));
                     PC.TipColorAndWindS[3] = B.WindStrength;
                     PC.WindParams[0] = B.WindSpeed;
-                    PC.WindParams[1] = M.Roughness;
-                    PC.WindParams[2] = M.bAlphaMasked ? M.AlphaCutoff : 0.0f;
+                    PC.WindParams[1] = std::max(M.Roughness, 0.045f);
+                    PC.WindParams[2] = static_cast<float>(B.BaseInstance) * 1.37f;
                     const uint32 PackedDraw = (DrawBufIdx << 16u) | (B.BaseInstance & 0xFFFFu);
                     std::memcpy(&PC.WindParams[3], &PackedDraw, sizeof(uint32));
+                    const float Cutoff = M.bAlphaMasked ? M.AlphaCutoff : 0.0f;
+                    PC.ExtraWind[0] = WindBufIdx;
+                    PC.ExtraWind[1] = SpringCount;
+                    std::memcpy(&PC.ExtraWind[2], &Cutoff, sizeof(uint32));
+                    std::memcpy(&PC.ExtraWind[3], &PC.WindParams[2], sizeof(uint32));
                     Cmd.SetPushConstants(&PC, sizeof(PC));
                     Cmd.DrawIndexed(Sec.IndexCount, B.InstanceCount, Sec.FirstIndex, 0, B.BaseInstance);
                 }

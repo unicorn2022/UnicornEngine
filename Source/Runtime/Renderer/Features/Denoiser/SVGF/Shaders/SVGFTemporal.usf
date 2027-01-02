@@ -3,6 +3,7 @@
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
+#include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
 
 struct FSVGFTemporalPC
 {
@@ -58,7 +59,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     uint FullW = 1u, FullH = 1u;
     DepthTex.GetDimensions(FullW, FullH);
     uint2 Scale = uint2(max(1u, FullW / max(HalfW, 1u)), max(1u, FullH / max(HalfH, 1u)));
-    uint2 FullPx = min(DTid.xy * Scale, uint2(FullW - 1u, FullH - 1u));
+    uint2 FullPx = (PC.Pad1 != 0u)
+        ? ReSTIR_MapTraceToFullPixel(DTid.xy, uint2(HalfW, HalfH), uint2(FullW, FullH), PC.Pad0)
+        : min(DTid.xy * Scale, uint2(FullW - 1u, FullH - 1u));
 
     float Depth = DepthTex.Load(int3(FullPx, 0)).r;
     float3 N = DecodeOctNormal(GBBTex.Load(int3(FullPx, 0)).xy);
@@ -73,10 +76,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    // Compute depth/normal-gated 3x3 spatial mean and variance for gentle firefly suppression
-    // and variance bootstrapping on disoccluded pixels (never mixing across geometry edges).
-    float4 Mean = float4(0.0, 0.0, 0.0, 0.0);
-    float4 M2   = float4(0.0, 0.0, 0.0, 0.0);
+    // Compute depth/normal-gated 3x3 spatial mean and TRUE luminance variance (Var(L) != L(Var(RGB)))
+    float LumSum   = 0.0;
+    float LumSqSum = 0.0;
     float ValidTapCount = 0.0;
     for (int dy = -1; dy <= 1; ++dy)
     {
@@ -86,7 +88,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             bool bAccept = (dx == 0 && dy == 0);
             if (!bAccept)
             {
-                uint2 TapFullPx = min(uint2(C) * Scale, uint2(FullW - 1u, FullH - 1u));
+                uint2 TapFullPx = (PC.Pad1 != 0u)
+                    ? ReSTIR_MapTraceToFullPixel(uint2(C), uint2(HalfW, HalfH), uint2(FullW, FullH), PC.Pad0)
+                    : min(uint2(C) * Scale, uint2(FullW - 1u, FullH - 1u));
                 float SD = DepthTex.Load(int3(TapFullPx, 0)).r;
                 if (SD > 1e-6)
                 {
@@ -99,16 +103,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             if (bAccept)
             {
                 float4 S = RawTex.Load(int3(C, 0));
-                Mean += S;
-                M2 += S * S;
+                float SL = Luminance(S.rgb);
+                LumSum   += SL;
+                LumSqSum += SL * SL;
                 ValidTapCount += 1.0;
             }
         }
     }
-    Mean /= max(ValidTapCount, 1.0);
-    float4 Var3x3 = max(M2 / max(ValidTapCount, 1.0) - Mean * Mean, 0.0);
-    float SpatialLumMean = Luminance(Mean.rgb);
-    float SpatialLumVar  = max(Luminance(Var3x3.rgb), 0.0);
+    float SpatialLumMean = LumSum / max(ValidTapCount, 1.0);
+    float SpatialLumVar  = max(LumSqSum / max(ValidTapCount, 1.0) - SpatialLumMean * SpatialLumMean, 0.0);
 
     float SpatialLumSigma = sqrt(SpatialLumVar);
     float CurrLum = Luminance(Curr.rgb);

@@ -105,7 +105,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float3 AccumRadiance = float3(0.0, 0.0, 0.0);
     float HitSum = 0.0;
     const uint NumRays = 8u;
-    const float StartBiasCm = 3.0;
+    const float StartBiasCm = max(1.5, (NearZ / max(Depth, 1e-6)) * 0.002);
 
     // High-frequency Interleaved Gradient Noise + R2 quasi-random sequence to avoid diagonal banding
     float IGN = frac(52.9829189 * frac(dot(float2(DTid.xy) + 0.5, float2(0.06711056, 0.00583715))));
@@ -138,8 +138,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float RayDepth = Clip.z / Clip.w;
             if (bHasHiZ != 0u && s > 4u)
             {
-                float CoarseZ = HiZTex.SampleLevel(NearSamp, SampUV, 1).r;
-                if (RayDepth > CoarseZ + 0.015) continue;
+                // Dual Hi-Z: .r = Furthest (Min-Z), .g = Closest (Max-Z). Skip empty space strictly in front of Max-Z.
+                float CoarseZ = HiZTex.SampleLevel(NearSamp, SampUV, 1).g;
+                if (RayDepth > CoarseZ + 0.002) continue;
             }
 
             float SceneDepth = DepthTex.SampleLevel(NearSamp, SampUV, 0).r;
@@ -148,19 +149,43 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float RayLinearCm   = NearZ / max(RayDepth, 1e-6);
             float SceneLinearCm = NearZ / max(SceneDepth, 1e-6);
             float DeltaCm = RayLinearCm - SceneLinearCm;
-            if (DeltaCm > 1.5 && DeltaCm < ThicknessCm * (1.0 + TNorm * 1.5))
+            if (DeltaCm > max(1.0, RayLinearCm * 0.003) && DeltaCm < ThicknessCm * (1.0 + TNorm * 1.5))
             {
-                float4 PrevClip = mul(PrevViewProj, float4(SamplePos, 1.0));
-                float2 PrevUV = (PrevClip.w > 1e-4) ? ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5) : SampUV;
+                // 3-step binary refinement between previous step and current hit
+                float LoT = (float(s - 1u) + StepJitter) / float(RaySteps);
+                float HiT = TNorm;
+                [unroll]
+                for (uint b = 0u; b < 3u; ++b)
+                {
+                    float MidT = 0.5 * (LoT + HiT);
+                    float3 MidPos = RayOrigin + RayDir * (RayRadiusCm * MidT * MidT);
+                    float4 MidClip = mul(ViewProj, float4(MidPos, 1.0));
+                    if (MidClip.w <= 1e-4) break;
+                    float2 MidUV = (MidClip.xy / MidClip.w) * 0.5 + 0.5;
+                    float MidSceneD = DepthTex.SampleLevel(NearSamp, MidUV, 0).r;
+                    float MidRayLin = NearZ / max(MidClip.z / MidClip.w, 1e-6);
+                    float MidSceneLin = (MidSceneD > 1e-6) ? (NearZ / max(MidSceneD, 1e-6)) : 1e9;
+                    if (MidRayLin > MidSceneLin) HiT = MidT;
+                    else LoT = MidT;
+                }
+                float3 RefinedPos = RayOrigin + RayDir * (RayRadiusCm * HiT * HiT);
+                float4 RefClip = mul(ViewProj, float4(RefinedPos, 1.0));
+                float2 RefUV = saturate((RefClip.w > 1e-4) ? ((RefClip.xy / RefClip.w) * 0.5 + 0.5) : SampUV);
+                float3 HitN = DecodeOctNormal(GBBTex.SampleLevel(NearSamp, RefUV, 0).xy);
+                if (dot(HitN, -RayDir) < -0.15)
+                {
+                    break; // Backface hit rejection
+                }
+                float4 PrevClip = mul(PrevViewProj, float4(RefinedPos, 1.0));
+                float2 PrevUV = (PrevClip.w > 1e-4) ? ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5) : RefUV;
                 if (all(PrevUV >= 0.0) && all(PrevUV <= 1.0))
                 {
                     float3 Rad = PrevColorTex.SampleLevel(LinSamp, PrevUV, 0).rgb;
-                    float Lum = dot(Rad, float3(0.2126, 0.7152, 0.0722));
-                    if (Lum > 4.0) Rad *= (4.0 / Lum); // Clamp fireflies smoothly to reduce flicker
+                    if (!all(isfinite(Rad))) Rad = float3(0.0, 0.0, 0.0);
 
                     float EdgeFade = smoothstep(0.0, 0.08, min(min(PrevUV.x, 1.0 - PrevUV.x), min(PrevUV.y, 1.0 - PrevUV.y)));
-                    float DistFade = 1.0 - smoothstep(0.65, 1.0, TNorm);
-                    HitColor = Rad;
+                    float DistFade = 1.0 - smoothstep(0.65, 1.0, HiT);
+                    HitColor = max(Rad, float3(0.0, 0.0, 0.0));
                     HitConf = EdgeFade * DistFade;
                 }
                 break;

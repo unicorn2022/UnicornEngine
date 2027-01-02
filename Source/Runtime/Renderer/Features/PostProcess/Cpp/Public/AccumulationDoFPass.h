@@ -30,5 +30,7 @@ private:
     FRenderPassDesc Desc;
     FRHISamplerRef LinearSampler;
     FRHISamplerRef NearestSampler;
+    FRHIComputePipelineStateRef TileFlattenPSO;
+    FRHIComputePipelineStateRef TileDilatePSO;
     FRHIComputePipelineStateRef GatherDoFPSO;
 };

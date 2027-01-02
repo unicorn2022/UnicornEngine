@@ -36,8 +36,16 @@ namespace
         uint32 SWDispatchArgsUavIdx;
         uint32 LargeDrawArgsUavIdx;
         uint32 PhysicalDepthPoolUavIdx;
+        uint32 DirtyPageListBufIdx;
+        uint32 DirtyPageCountBufIdx;
+        uint32 MaxDirtyPages;
+        uint32 MaterialBufferIdx;
+        uint32 LinearSamplerIdx;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
     };
-    static_assert(sizeof(FVSMPhysicalRasterPC) == 64, "FVSMPhysicalRasterPC must be 64 bytes");
+    static_assert(sizeof(FVSMPhysicalRasterPC) == 96, "FVSMPhysicalRasterPC must be 96 bytes");
 
     struct FContactShadowPC
     {
@@ -78,9 +86,51 @@ FPassMemoryFootprint FVirtualShadowMapPass::GetMemoryFootprint(const FIntPoint& 
     return FP;
 }
 
+FMatrix FVirtualShadowMapPass::ComputeDirectionalVSMViewProj(
+    const FScene& Scene,
+    const FSceneView& View,
+    uint32 InVirtualPageDim,
+    float& OutHalfExtentCm,
+    FIntPoint* OutSnappedPageOrigin)
+{
+    float SceneRadius = 2200.0f;
+    if (Scene.SceneBounds.bIsValid)
+    {
+        SceneRadius = std::max(500.0f, (Scene.SceneBounds.Max - Scene.SceneBounds.Min).Size() * 0.5f);
+    }
+    const float HalfExtent = std::ceil(std::clamp(SceneRadius * 1.15f, 1600.0f, 12000.0f) / 64.0f) * 64.0f;
+    OutHalfExtentCm = HalfExtent;
+
+    const FVector LightRayDir = Scene.DirectionalLight.Direction.GetSafeNormal();
+    const FVector SafeDir = (LightRayDir.SizeSquared() > 1e-6f) ? LightRayDir : FVector(0.0f, 0.0f, -1.0f);
+    const FVector UpHint = (std::abs(FVector::DotProduct(SafeDir, FVector::UpVector())) > 0.96f)
+        ? FVector(0.0f, 1.0f, 0.0f)
+        : FVector::UpVector();
+
+    const FMatrix LightOriginView = FMatrix::LookAtLH(FVector::ZeroVector(), SafeDir, UpHint);
+    const FVector CamLS = LightOriginView.TransformPosition(View.CameraPosition);
+    const float PageWorld = (2.0f * HalfExtent) / static_cast<float>(std::max(1u, InVirtualPageDim));
+    const int32 PageX = static_cast<int32>(std::floor(CamLS.X / PageWorld));
+    const int32 PageY = static_cast<int32>(std::floor(CamLS.Y / PageWorld));
+    if (OutSnappedPageOrigin)
+    {
+        *OutSnappedPageOrigin = { PageX, PageY };
+    }
+    const float SnapX = (static_cast<float>(PageX) + 0.5f) * PageWorld;
+    const float SnapY = (static_cast<float>(PageY) + 0.5f) * PageWorld;
+    const FVector SnappedCenter = LightOriginView.Inverted().TransformPosition(FVector(SnapX, SnapY, CamLS.Z));
+
+    const float DepthBack = std::max(HalfExtent * 2.0f, 8000.0f);
+    const FVector EyePos = SnappedCenter - SafeDir * DepthBack;
+    const FMatrix LightView = FMatrix::LookAtLH(EyePos, SnappedCenter, UpHint);
+    const FMatrix LightProj = FMatrix::OrthoReversedZ(-HalfExtent, HalfExtent, -HalfExtent, HalfExtent, 10.0f, DepthBack * 2.0f);
+    return LightProj * LightView;
+}
+
 void FVirtualShadowMapPass::ResetHistoryResources()
 {
     bPageTablePrimed = false;
+    CachedVSMHalfExtent = 0.0f;
 }
 
 bool FVirtualShadowMapPass::Initialize(FDynamicRHI& RHI)
@@ -96,42 +146,58 @@ bool FVirtualShadowMapPass::Initialize(FDynamicRHI& RHI)
         return Sh ? RHI.CreateComputePipelineState(Sh, Name) : nullptr;
     };
 
-    MarkEarlyHiZPagesPSO = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",  "MarkEarlyVSMPagesFromHiZCS","VSM_AsyncEarlyHiZMarkPSO");
-    MarkPagesPSO     = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",      "MarkNeededVSMPagesCS",      "VSM_MarkPagesPSO");
-    AllocPagesPSO             = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",      "AllocatePhysicalVSMPagesCS",      "VSM_AllocPagesPSO");
-    ClearDirtyPhysPagesPSO    = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf",    "ClearDirtyVSMPhysicalPagesCS",    "VSM_ClearDirtyPhysPSO");
-    ClassifyShadowClustersPSO = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf",    "ClassifyVSMDirtyShadowClustersCS","VSM_ClassifyClustersPSO");
-    BuildShadowRasterArgsPSO  = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf",    "BuildVSMPhysicalRasterArgsCS",    "VSM_BuildRasterArgsPSO");
-    RasterMicroClustersSWPSO  = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf",    "RasterVSMMicroClustersSWCS",      "VSM_RasterMicroSWPSO");
-    ContactShadowPSO          = LoadCS("/Features/Shadows/ScreenSpaceContactShadow.usf", "TraceContactShadowCS",            "VSM_ContactShadowPSO");
-    if (!MarkPagesPSO || !AllocPagesPSO || !ContactShadowPSO)
+    MarkEarlyHiZPagesPSO      = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",  "MarkEarlyVSMPagesFromHiZCS",      "VSM_AsyncEarlyHiZMarkPSO");
+    MarkPagesPSO              = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",  "MarkNeededVSMPagesCS",            "VSM_MarkPagesPSO");
+    AllocPagesPSO             = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",  "AllocatePhysicalVSMPagesCS",      "VSM_AllocPagesPSO");
+    BuildDirtyClearArgsPSO    = LoadCS("/Features/Shadows/VSMPageMarkAndAlloc.usf",  "BuildDirtyClearArgsCS",           "VSM_BuildDirtyClearArgsPSO");
+    ClearDirtyPhysPagesPSO    = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf","ClearDirtyVSMPhysicalPagesCS",    "VSM_ClearDirtyPhysPSO");
+    ClassifyShadowClustersPSO = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf","ClassifyVSMDirtyShadowClustersCS","VSM_ClassifyClustersPSO");
+    BuildShadowRasterArgsPSO  = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf","BuildVSMPhysicalRasterArgsCS",    "VSM_BuildRasterArgsPSO");
+    RasterMicroClustersSWPSO  = LoadCS("/Features/Shadows/VSMPhysicalPageRaster.usf","RasterVSMMicroClustersSWCS",      "VSM_RasterMicroSWPSO");
+    ContactShadowPSO          = LoadCS("/Features/Shadows/ScreenSpaceContactShadow.usf", "TraceContactShadowCS",        "VSM_ContactShadowPSO");
+    if (!MarkPagesPSO || !AllocPagesPSO || !ContactShadowPSO || !BuildDirtyClearArgsPSO)
     {
         return false;
     }
 
     NearestClampSampler = RHI.CreateSampler({ ESamplerFilter::Nearest, ESamplerAddressMode::ClampToEdge, 1.0f });
+    LinearRepeatSampler = RHI.CreateSampler({ ESamplerFilter::Linear,  ESamplerAddressMode::Repeat,      8.0f });
     const uint64 TableBytes = static_cast<uint64>(VirtualPageDim) * VirtualPageDim * sizeof(FVSMVirtualPageEntryGPU);
     TArray<uint32> ZeroPages(VirtualPageDim * VirtualPageDim, 0u);
     VirtualPageTableBuffer = RHI.CreateBuffer(
         { TableBytes, sizeof(FVSMVirtualPageEntryGPU), EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "VSM_VirtualPageTable" },
         ZeroPages.data());
-    uint32 ZeroCnt = 0u;
+    uint32 ZeroCnt[4]{ 0u, 0u, 0u, 0u };
     AllocCounterBuffer = RHI.CreateBuffer(
-        { sizeof(uint32) * 4u, sizeof(uint32), EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "VSM_AllocCounter" },
-        &ZeroCnt);
+        { sizeof(ZeroCnt), sizeof(uint32), EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "VSM_AllocCounter" },
+        ZeroCnt);
+    DirtyPageListBuffer = RHI.CreateBuffer(
+        { static_cast<uint64>(MaxPhysicalPages) * sizeof(uint32), sizeof(uint32),
+          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "VSM_DirtyPageList" });
+    DirtyPageCountBuffer = RHI.CreateBuffer(
+        { sizeof(ZeroCnt), sizeof(uint32), EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "VSM_DirtyPageCount" },
+        ZeroCnt);
+    DirtyPageClearArgsBuffer = RHI.CreateBuffer(
+        { sizeof(FGPUDrawMeshTasksIndirectCommand), sizeof(FGPUDrawMeshTasksIndirectCommand),
+          EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer, "VSM_DirtyPageClearArgs" });
     for (uint32 s = 0; s < GMaxFramesInFlight; ++s)
     {
         UniformBuffers[s] = RHI.CreateBuffer({
             sizeof(FVSMUniformGPU), 16, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("VSM_Uniform_") + std::to_string(s)
         });
+        AsyncUniformBuffers[s] = RHI.CreateBuffer({
+            sizeof(FVSMUniformGPU), 16, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
+            FString("VSM_AsyncUniform_") + std::to_string(s)
+        });
         RasterUniformBuffers[s] = RHI.CreateBuffer({
             sizeof(FVSMPhysicalPageRasterUniformGPU), 16, EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::CpuVisible,
             FString("VSM_PhysRasterUniform_") + std::to_string(s)
         });
     }
-    bPageTablePrimed = true;
-    return VirtualPageTableBuffer && AllocCounterBuffer && UniformBuffers[0];
+    bPageTablePrimed = false;
+    CachedVSMHalfExtent = 0.0f;
+    return VirtualPageTableBuffer && AllocCounterBuffer && DirtyPageListBuffer && DirtyPageCountBuffer && DirtyPageClearArgsBuffer && UniformBuffers[0] && AsyncUniformBuffers[0];
 }
 
 void FVirtualShadowMapPass::Shutdown()
@@ -139,8 +205,13 @@ void FVirtualShadowMapPass::Shutdown()
     MarkEarlyHiZPagesPSO.reset();
     MarkPagesPSO.reset();
     LastAsyncEarlyMarkedFrame = UINT64_MAX;
+    LastDirtyHandlesFrame = UINT64_MAX;
     FrameEarlyPageTableHandle = {};
+    FrameDirtyListHandle = {};
+    FrameDirtyCountHandle = {};
+    FrameDirtyClearArgsHandle = {};
     AllocPagesPSO.reset();
+    BuildDirtyClearArgsPSO.reset();
     ClearDirtyPhysPagesPSO.reset();
     ClassifyShadowClustersPSO.reset();
     BuildShadowRasterArgsPSO.reset();
@@ -148,7 +219,13 @@ void FVirtualShadowMapPass::Shutdown()
     ContactShadowPSO.reset();
     VirtualPageTableBuffer.reset();
     AllocCounterBuffer.reset();
+    DirtyPageListBuffer.reset();
+    DirtyPageCountBuffer.reset();
+    DirtyPageClearArgsBuffer.reset();
     PhysicalDepthPoolBuffer.reset();
+    FramePhysicalPoolHandle = {};
+    FrameContactShadowMaskHandle = {};
+    bFrameVSMValid = false;
     SWShadowClusterListBuffer.reset();
     SWShadowClusterCountBuffer.reset();
     LargeShadowClusterListBuffer.reset();
@@ -157,7 +234,9 @@ void FVirtualShadowMapPass::Shutdown()
     LargeShadowDrawArgsBuffer.reset();
     ShadowRasterCapacity = 0;
     NearestClampSampler.reset();
+    LinearRepeatSampler.reset();
     for (auto& B : UniformBuffers) B.reset();
+    for (auto& B : AsyncUniformBuffers) B.reset();
     for (auto& B : RasterUniformBuffers) B.reset();
 }
 
@@ -197,9 +276,14 @@ void FVirtualShadowMapPass::AddAsyncEarlyHiZPageMarkToRDG(
     const uint32 HalfH = std::max(1u, H / 2u);
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
 
+    float HalfExtentCm = 2000.0f;
+    FIntPoint SnappedOrigin{ 0, 0 };
+    const FMatrix VSMLightVP = ComputeDirectionalVSMViewProj(Scene, View, VirtualPageDim, HalfExtentCm, &SnappedOrigin);
+
     FVSMUniformGPU UData{};
     UData.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
-    UData.LightViewProj0.StoreFrom(View.ViewProjMatrixUnjittered);
+    UData.LightViewProj0.StoreFrom(VSMLightVP);
+    UData.ViewProj.StoreFrom(View.ViewProjMatrix);
     UData.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
     UData.NearZ = View.NearZ;
     const FVector SunToLight = (-Scene.DirectionalLight.Direction).GetSafeNormal();
@@ -211,10 +295,12 @@ void FVirtualShadowMapPass::AddAsyncEarlyHiZPageMarkToRDG(
     UData.PhysicalPoolPagesX = PhysicalPoolDimPx / 128u;
     UData.MaxPhysicalPages = MaxPhysicalPages;
     UData.FrameIndex = static_cast<uint32>(FrameIndex);
+    UData.DirtyPageListBufIdx  = DirtyPageListBuffer ? DirtyPageListBuffer->GetBindlessIndex() : 0xFFFFFFFFu;
+    UData.DirtyPageCountBufIdx = DirtyPageCountBuffer ? DirtyPageCountBuffer->GetBindlessIndex() : 0xFFFFFFFFu;
 
     FRDGBufferHandle PageTableH = EnsureFramePageTableRDG(Builder, FrameIndex);
-
-    FRHIBufferRef UBuf = UniformBuffers[Slot];
+    FRHIBufferRef AsyncUBuf = AsyncUniformBuffers[Slot];
+    FRDGBufferHandle AsyncUBufH = Builder.RegisterExternalBuffer("VSM_AsyncUniform", AsyncUBuf, ERHIAccess::CopyDst);
     // Fork onto AsyncCompute immediately after Phase 1 Hi-Z completes, running concurrently with Graphics Phase 2!
     FRDGBuilder::FRDGStageScope AsyncScope(Builder, Builder.GetCurrentStage(), ERHIQueueType::AsyncCompute);
     Builder.AddPass(
@@ -222,17 +308,19 @@ void FVirtualShadowMapPass::AddAsyncEarlyHiZPageMarkToRDG(
         { { Phase1HiZHandle, ERHIAccess::SRVCompute } },
         {},
         {},
-        { { PageTableH, ERHIAccess::UAVCompute } },
-        [this, UBuf, UData, Phase1HiZHandle, HalfW, HalfH](FRDGPassExecuteContext& Ctx)
+        { { PageTableH, ERHIAccess::UAVCompute }, { AsyncUBufH, ERHIAccess::CopyDst } },
+        [this, AsyncUBuf, UData, Phase1HiZHandle, HalfW, HalfH](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
-            Cmd.UpdateBuffer(UBuf, &UData, sizeof(UData));
+            Cmd.UpdateBuffer(AsyncUBuf, &UData, sizeof(UData));
+            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::SRVCompute);
             FVSMPagePC PC{};
-            PC.VSMUniformBufIdx       = UBuf->GetBindlessIndex();
+            PC.VSMUniformBufIdx       = AsyncUBuf->GetBindlessIndex();
             PC.DepthTexIdx            = Ctx.GetTexture(Phase1HiZHandle)->GetBindlessIndex();
             PC.SamplerIdx             = NearestClampSampler->GetBindlessIndex();
             PC.VirtualPageTableUavIdx = VirtualPageTableBuffer->GetBindlessIndex();
             PC.AllocCounterUavIdx     = AllocCounterBuffer ? AllocCounterBuffer->GetBindlessIndex() : UINT32_MAX;
+            PC.PhysicalMetaUavIdx     = DirtyPageClearArgsBuffer ? DirtyPageClearArgsBuffer->GetBindlessIndex() : UINT32_MAX;
             Cmd.SetComputePipeline(MarkEarlyHiZPagesPSO);
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.Dispatch((HalfW + 7u) / 8u, (HalfH + 7u) / 8u, 1u);
@@ -258,12 +346,34 @@ FRDGTextureHandle FVirtualShadowMapPass::AddContactAndPageManagementToRDG(
     }
 
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
+    float HalfExtentCm = 2000.0f;
+    FIntPoint SnappedOrigin{ 0, 0 };
+    const FMatrix VSMLightVP = ComputeDirectionalVSMViewProj(Scene, View, VirtualPageDim, HalfExtentCm, &SnappedOrigin);
+    const FVector SunToLight = (-Scene.DirectionalLight.Direction).GetSafeNormal();
+
+    FrameLightViewProj = VSMLightVP;
+    FrameHalfExtentCm = HalfExtentCm;
+    FrameContactShadowMaskHandle = ContactMask;
+    bFrameVSMValid = Scene.DirectionalLight.bEnabled && Scene.DirectionalLight.bCastShadow;
+
+    const bool bOriginShifted = (SnappedOrigin.X != CachedVSMSnappedOrigin.X) || (SnappedOrigin.Y != CachedVSMSnappedOrigin.Y);
+    const bool bSunChanged    = (FVector::DotProduct(SunToLight, CachedVSMSunDir) < 0.9999f);
+    const bool bExtentChanged = (std::abs(HalfExtentCm - CachedVSMHalfExtent) > CachedVSMHalfExtent * 0.01f + 1.0f);
+    const bool bInvalidateCache = (!bPageTablePrimed) || bOriginShifted || bSunChanged || bExtentChanged || View.bResetTemporalHistory;
+    if (bInvalidateCache)
+    {
+        CachedVSMSnappedOrigin = SnappedOrigin;
+        CachedVSMSunDir = SunToLight;
+        CachedVSMHalfExtent = HalfExtentCm;
+        bPageTablePrimed = true;
+    }
+
     FVSMUniformGPU UData{};
     UData.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
-    UData.LightViewProj0.StoreFrom(View.ViewProjMatrixUnjittered);
+    UData.LightViewProj0.StoreFrom(VSMLightVP);
+    UData.ViewProj.StoreFrom(View.ViewProjMatrix);
     UData.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
     UData.NearZ = View.NearZ;
-    const FVector SunToLight = (-Scene.DirectionalLight.Direction).GetSafeNormal();
     UData.SunDirToLight = { SunToLight.X, SunToLight.Y, SunToLight.Z };
     UData.ContactShadowLengthCm = ContactShadowLengthCm;
     UData.ViewportW = W;
@@ -272,31 +382,68 @@ FRDGTextureHandle FVirtualShadowMapPass::AddContactAndPageManagementToRDG(
     UData.PhysicalPoolPagesX = PhysicalPoolDimPx / 128u;
     UData.MaxPhysicalPages = MaxPhysicalPages;
     UData.FrameIndex = static_cast<uint32>(FrameIndex);
+    UData.DirtyPageListBufIdx  = DirtyPageListBuffer->GetBindlessIndex();
+    UData.DirtyPageCountBufIdx = DirtyPageCountBuffer->GetBindlessIndex();
 
     const bool bReuseEarlyHandle = (LastAsyncEarlyMarkedFrame == FrameIndex) && FrameEarlyPageTableHandle.IsValid();
     FRDGBufferHandle PageTableH = bReuseEarlyHandle
         ? FrameEarlyPageTableHandle
         : Builder.RegisterExternalBuffer("VSM_PageTable", VirtualPageTableBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle CounterH   = Builder.RegisterExternalBuffer("VSM_AllocCounter", AllocCounterBuffer, ERHIAccess::UAVCompute);
+    const bool bReuseDirtyHandles = (LastDirtyHandlesFrame == FrameIndex) &&
+                                    FrameDirtyListHandle.IsValid() &&
+                                    FrameDirtyCountHandle.IsValid() &&
+                                    FrameDirtyClearArgsHandle.IsValid();
+    FRDGBufferHandle DirtyListH = bReuseDirtyHandles
+        ? FrameDirtyListHandle
+        : Builder.RegisterExternalBuffer("VSM_DirtyPageList", DirtyPageListBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle DirtyCntH  = bReuseDirtyHandles
+        ? FrameDirtyCountHandle
+        : Builder.RegisterExternalBuffer("VSM_DirtyPageCount", DirtyPageCountBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle ClearArgsH = bReuseDirtyHandles
+        ? FrameDirtyClearArgsHandle
+        : Builder.RegisterExternalBuffer("VSM_DirtyPageClearArgs", DirtyPageClearArgsBuffer, ERHIAccess::UAVCompute);
     if (!bReuseEarlyHandle)
     {
         Builder.QueueBufferExtraction(PageTableH, ERHIAccess::SRVCompute);
     }
+    if (!bReuseDirtyHandles)
+    {
+        Builder.QueueBufferExtraction(DirtyListH, ERHIAccess::SRVCompute);
+        Builder.QueueBufferExtraction(DirtyCntH, ERHIAccess::SRVCompute);
+        Builder.QueueBufferExtraction(ClearArgsH, ERHIAccess::IndirectArgs);
+    }
+    Builder.QueueBufferExtraction(CounterH, ERHIAccess::UAVCompute);
     FrameEarlyPageTableHandle = PageTableH;
+    FrameDirtyListHandle = DirtyListH;
+    FrameDirtyCountHandle = DirtyCntH;
+    FrameDirtyClearArgsHandle = ClearArgsH;
     LastAsyncEarlyMarkedFrame = FrameIndex;
+    LastDirtyHandlesFrame = FrameIndex;
 
     FRHIBufferRef UBuf = UniformBuffers[Slot];
+    FRDGBufferHandle UBufH = Builder.RegisterExternalBuffer("VSM_Uniform", UBuf, ERHIAccess::CopyDst);
     Builder.AddPass(
         "VSM_MarkAndAllocPages",
         { { GBuffer.SceneDepth, ERHIAccess::SRVCompute } },
         {},
         {},
-        { { PageTableH, ERHIAccess::UAVCompute }, { CounterH, ERHIAccess::UAVCompute } },
-        [this, UBuf, UData, GBuffer, W, H](FRDGPassExecuteContext& Ctx)
+        { { PageTableH, ERHIAccess::UAVCompute }, { CounterH, ERHIAccess::UAVCompute },
+          { DirtyListH, ERHIAccess::UAVCompute }, { DirtyCntH, ERHIAccess::UAVCompute },
+          { ClearArgsH, ERHIAccess::UAVCompute }, { UBufH, ERHIAccess::CopyDst } },
+        [this, UBuf, UData, GBuffer, W, H, bInvalidateCache](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute | ERHIAccess::SRVCompute | ERHIAccess::CopyDst, ERHIAccess::CopyDst);
             Cmd.UpdateBuffer(UBuf, &UData, sizeof(UData));
-            Cmd.FillBuffer(AllocCounterBuffer, 0, sizeof(uint32), 0u);
+            if (bInvalidateCache)
+            {
+                const uint64 TableBytes = static_cast<uint64>(VirtualPageDim) * VirtualPageDim * sizeof(FVSMVirtualPageEntryGPU);
+                Cmd.FillBuffer(VirtualPageTableBuffer, 0, TableBytes, 0u);
+                Cmd.FillBuffer(AllocCounterBuffer, 0, sizeof(uint32), 0u);
+            }
+            Cmd.FillBuffer(DirtyPageCountBuffer, 0, sizeof(uint32), 0u);
+            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute | ERHIAccess::SRVCompute);
 
             FVSMPagePC PC{};
             PC.VSMUniformBufIdx       = UBuf->GetBindlessIndex();
@@ -304,22 +451,30 @@ FRDGTextureHandle FVirtualShadowMapPass::AddContactAndPageManagementToRDG(
             PC.SamplerIdx             = NearestClampSampler->GetBindlessIndex();
             PC.VirtualPageTableUavIdx = VirtualPageTableBuffer->GetBindlessIndex();
             PC.AllocCounterUavIdx     = AllocCounterBuffer->GetBindlessIndex();
+            PC.PhysicalMetaUavIdx     = DirtyPageClearArgsBuffer->GetBindlessIndex();
 
             Cmd.SetComputePipeline(MarkPagesPSO);
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.Dispatch((W + 7u) / 8u, (H + 7u) / 8u, 1u);
 
-            Cmd.TransitionBuffer(VirtualPageTableBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
             Cmd.SetComputePipeline(AllocPagesPSO);
             Cmd.SetPushConstants(&PC, sizeof(PC));
             const uint32 TotalPages = VirtualPageDim * VirtualPageDim;
             Cmd.Dispatch((TotalPages + 63u) / 64u, 1u, 1u);
+
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+            Cmd.SetComputePipeline(BuildDirtyClearArgsPSO);
+            Cmd.SetPushConstants(&PC, sizeof(PC));
+            Cmd.Dispatch(1u, 1u, 1u);
         });
 
     Builder.AddPass(
         "Shadow_ScreenSpaceContact",
         { { GBuffer.SceneDepth, ERHIAccess::SRVCompute }, { GBuffer.GBufferB, ERHIAccess::SRVCompute } },
         { { ContactMask, ERHIAccess::UAVCompute } },
+        { { UBufH, ERHIAccess::SRVCompute } },
+        {},
         [this, UBuf, GBuffer, ContactMask, W, H](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
@@ -396,16 +551,26 @@ void FVirtualShadowMapPass::AddPhysicalPageRasterToRDG(
     uint64 FrameIndex)
 {
     (void)Scene;
+    (void)ShadowClustersBuf;
+    (void)ShadowClusterCountBuf;
+    (void)ShadowClustersRDG;
+    (void)ShadowClusterCountRDG;
     if (!GDynamicRHI || !GPUScene.IsValid() || !VirtualPageTableBuffer ||
-        !ShadowClustersBuf || !ShadowClusterCountBuf ||
         !ClearDirtyPhysPagesPSO || !ClassifyShadowClustersPSO ||
         !BuildShadowRasterArgsPSO || !RasterMicroClustersSWPSO ||
+        !GPUScene.MeshletInstanceBuffer || !GPUScene.MaterialBuffer ||
         !GPUScene.MeshletUniqueVerticesBuffer || !GPUScene.MeshletLocalTrianglesBuffer)
     {
         return;
     }
 
-    EnsurePhysicalRasterResources(*GDynamicRHI, GPUScene.GetTotalMeshletInstances());
+    const uint32 MeshletInstCount = GPUScene.GetTotalMeshletInstances();
+    if (MeshletInstCount == 0u)
+    {
+        return;
+    }
+
+    EnsurePhysicalRasterResources(*GDynamicRHI, MeshletInstCount);
     if (!PhysicalDepthPoolBuffer)
     {
         return;
@@ -418,39 +583,54 @@ void FVirtualShadowMapPass::AddPhysicalPageRasterToRDG(
         return;
     }
 
+    float HalfExtentCm = 2000.0f;
+    const FMatrix VSMLightVP = ComputeDirectionalVSMViewProj(Scene, View, VirtualPageDim, HalfExtentCm);
+    FrameLightViewProj = VSMLightVP;
+    FrameHalfExtentCm = HalfExtentCm;
+
     FVSMPhysicalPageRasterUniformGPU RU{};
-    RU.LightViewProj0.StoreFrom(View.ViewProjMatrixUnjittered);
+    RU.LightViewProj0.StoreFrom(VSMLightVP);
     RU.VirtualPageDim          = VirtualPageDim;
     RU.PhysicalPoolPagesX      = PhysicalPoolDimPx / 128u;
     RU.PageTexelSize           = 128u;
-    RU.MicroClusterThresholdPx = 32.0f;
-    RU.MaxShadowClusters       = ShadowRasterCapacity;
+    RU.MicroClusterThresholdPx = 512.0f;
+    RU.MaxShadowClusters       = MeshletInstCount;
     RU.MaxLargeDrawClusters    = ShadowRasterCapacity;
     RU.FrameIndex              = static_cast<uint32>(FrameIndex);
 
     FRDGBufferHandle PageTableH   = EnsureFramePageTableRDG(Builder, FrameIndex);
-    FRDGBufferHandle ShClustersH  = ShadowClustersRDG.IsValid()
-        ? ShadowClustersRDG
-        : Builder.RegisterExternalBuffer("GPUDriven_VSMDirtyShadowClusters", ShadowClustersBuf, ERHIAccess::SRVCompute);
-    FRDGBufferHandle ShCountH     = ShadowClusterCountRDG.IsValid()
-        ? ShadowClusterCountRDG
-        : Builder.RegisterExternalBuffer("GPUDriven_VSMDirtyShadowClusterCount", ShadowClusterCountBuf, ERHIAccess::SRVCompute);
+    const bool bReuseDirtyHandles = (LastDirtyHandlesFrame == FrameIndex) &&
+                                    FrameDirtyListHandle.IsValid() &&
+                                    FrameDirtyCountHandle.IsValid() &&
+                                    FrameDirtyClearArgsHandle.IsValid();
+    FRDGBufferHandle DirtyListH   = bReuseDirtyHandles
+        ? FrameDirtyListHandle
+        : Builder.RegisterExternalBuffer("VSM_DirtyPageList", DirtyPageListBuffer, ERHIAccess::SRVCompute);
+    FRDGBufferHandle DirtyCntH    = bReuseDirtyHandles
+        ? FrameDirtyCountHandle
+        : Builder.RegisterExternalBuffer("VSM_DirtyPageCount", DirtyPageCountBuffer, ERHIAccess::SRVCompute);
+    FRDGBufferHandle ClearArgsH   = bReuseDirtyHandles
+        ? FrameDirtyClearArgsHandle
+        : Builder.RegisterExternalBuffer("VSM_DirtyPageClearArgs", DirtyPageClearArgsBuffer, ERHIAccess::IndirectArgs);
 
     FRDGBufferHandle PhysPoolH    = Builder.RegisterExternalBuffer("VSM_PhysicalDepthPool32", PhysicalDepthPoolBuffer, ERHIAccess::UAVCompute);
+    FramePhysicalPoolHandle       = PhysPoolH;
     FRDGBufferHandle SWListH      = Builder.RegisterExternalBuffer("VSM_SWShadowClusterList", SWShadowClusterListBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle SWCntH       = Builder.RegisterExternalBuffer("VSM_SWShadowClusterCount", SWShadowClusterCountBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle LargeListH   = Builder.RegisterExternalBuffer("VSM_LargeShadowClusterList", LargeShadowClusterListBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle LargeCntH    = Builder.RegisterExternalBuffer("VSM_LargeShadowClusterCount", LargeShadowClusterCountBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle SWArgsH      = Builder.RegisterExternalBuffer("VSM_SWShadowDispatchArgs", SWShadowDispatchArgsBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle LargeArgsH   = Builder.RegisterExternalBuffer("VSM_LargeShadowDrawArgs", LargeShadowDrawArgsBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle RasterUBufH  = Builder.RegisterExternalBuffer("VSM_PhysRasterUniform", RasterUBuf, ERHIAccess::CopyDst);
     Builder.QueueBufferExtraction(PhysPoolH,  ERHIAccess::SRVCompute);
     Builder.QueueBufferExtraction(LargeListH, ERHIAccess::SRVGraphics);
     Builder.QueueBufferExtraction(LargeArgsH, ERHIAccess::IndirectArgs);
 
     TArray<FRDGBufferUsage> Reads = {
         { PageTableH,  ERHIAccess::SRVCompute },
-        { ShClustersH, ERHIAccess::SRVCompute },
-        { ShCountH,    ERHIAccess::SRVCompute }
+        { DirtyListH,  ERHIAccess::SRVCompute },
+        { DirtyCntH,   ERHIAccess::SRVCompute },
+        { ClearArgsH,  ERHIAccess::IndirectArgs }
     };
     if (GPUScene.GetInstanceBufferRDG().IsValid())
     {
@@ -462,27 +642,29 @@ void FVirtualShadowMapPass::AddPhysicalPageRasterToRDG(
         {}, {},
         Reads,
         {
-            { PhysPoolH,  ERHIAccess::UAVCompute },
-            { SWListH,    ERHIAccess::UAVCompute },
-            { SWCntH,     ERHIAccess::UAVCompute },
-            { LargeListH, ERHIAccess::UAVCompute },
-            { LargeCntH,  ERHIAccess::UAVCompute },
-            { SWArgsH,    ERHIAccess::UAVCompute },
-            { LargeArgsH, ERHIAccess::UAVCompute }
+            { PhysPoolH,   ERHIAccess::UAVCompute },
+            { SWListH,     ERHIAccess::UAVCompute },
+            { SWCntH,      ERHIAccess::UAVCompute },
+            { LargeListH,  ERHIAccess::UAVCompute },
+            { LargeCntH,   ERHIAccess::UAVCompute },
+            { SWArgsH,     ERHIAccess::UAVCompute },
+            { LargeArgsH,  ERHIAccess::UAVCompute },
+            { RasterUBufH, ERHIAccess::CopyDst }
         },
-        [this, &GPUScene, RasterUBuf, RU, ShadowClustersBuf, ShadowClusterCountBuf](FRDGPassExecuteContext& Ctx)
+        [this, &GPUScene, RasterUBuf, RU, MeshletInstCount](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute | ERHIAccess::SRVCompute | ERHIAccess::CopyDst, ERHIAccess::CopyDst);
             Cmd.UpdateBuffer(RasterUBuf, &RU, sizeof(RU));
             Cmd.FillBuffer(SWShadowClusterCountBuffer, 0, 4, 0u);
             Cmd.FillBuffer(LargeShadowClusterCountBuffer, 0, 4, 0u);
-            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute | ERHIAccess::SRVCompute);
 
             FVSMPhysicalRasterPC PC{};
             PC.RasterUniformBufIdx      = RasterUBuf->GetBindlessIndex();
             PC.VSMPageTableBufIdx       = VirtualPageTableBuffer->GetBindlessIndex();
-            PC.ShadowClustersBufIdx     = ShadowClustersBuf->GetBindlessIndex();
-            PC.ShadowClusterCountBufIdx = ShadowClusterCountBuf->GetBindlessIndex();
+            PC.ShadowClustersBufIdx     = GPUScene.MeshletInstanceBuffer->GetBindlessIndex();
+            PC.ShadowClusterCountBufIdx = 0xFFFFFFFFu;
             PC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
             PC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
             PC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
@@ -495,20 +677,28 @@ void FVirtualShadowMapPass::AddPhysicalPageRasterToRDG(
             PC.SWDispatchArgsUavIdx     = SWShadowDispatchArgsBuffer->GetBindlessIndex();
             PC.LargeDrawArgsUavIdx      = LargeShadowDrawArgsBuffer->GetBindlessIndex();
             PC.PhysicalDepthPoolUavIdx  = PhysicalDepthPoolBuffer->GetBindlessIndex();
+            PC.DirtyPageListBufIdx      = DirtyPageListBuffer->GetBindlessIndex();
+            PC.DirtyPageCountBufIdx     = DirtyPageCountBuffer->GetBindlessIndex();
+            PC.MaxDirtyPages            = MaxPhysicalPages;
+            PC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+            PC.LinearSamplerIdx         = LinearRepeatSampler ? LinearRepeatSampler->GetBindlessIndex() : 0u;
+            PC.Pad0                     = 0u;
+            PC.Pad1                     = 0u;
+            PC.Pad2                     = 0u;
 
-            // 1. Clear only newly allocated dirty physical 128x128 tiles + classify micro vs large shadow clusters
-            const uint32 TotalVirtualPages = VirtualPageDim * VirtualPageDim;
+            // 1. Indirect clear ONLY newly allocated dirty physical 128x128 tiles (<= 1024 tiles instead of 4.19M workgroups)
             Cmd.SetComputePipeline(ClearDirtyPhysPagesPSO);
             Cmd.SetPushConstants(&PC, sizeof(PC));
-            Cmd.Dispatch(128u / 8u, 128u / 8u, TotalVirtualPages);
+            Cmd.DispatchIndirect(DirtyPageClearArgsBuffer, 0);
 
+            // 2. Cull directly over GPUScene meshlets against current-frame dirty VSM pages (early-outs on 0 dirty pages)
             Cmd.SetComputePipeline(ClassifyShadowClustersPSO);
             Cmd.SetPushConstants(&PC, sizeof(PC));
-            Cmd.Dispatch((RU.MaxShadowClusters + 63u) / 64u, 1u, 1u);
+            Cmd.Dispatch((MeshletInstCount + 63u) / 64u, 1u, 1u);
 
             Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
 
-            // 2. Build Indirect Dispatch Args (SW micro-clusters) + Indirect Draw Args (HW large clusters)
+            // 3. Build Indirect Dispatch Args (SW raster) + Indirect Draw Args
             Cmd.SetComputePipeline(BuildShadowRasterArgsPSO);
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.Dispatch(1u, 1u, 1u);
@@ -516,7 +706,7 @@ void FVirtualShadowMapPass::AddPhysicalPageRasterToRDG(
             Cmd.TransitionBuffer(SWShadowDispatchArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
             Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
 
-            // 3. Indirect 32-bit atomic max-depth SW rasterization of micro shadow clusters into dirty VSM physical pages!
+            // 4. Indirect 32-bit atomic max-depth SW rasterization (with alpha-masked discard) into dirty VSM physical pages
             Cmd.SetComputePipeline(RasterMicroClustersSWPSO);
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.DispatchIndirect(SWShadowDispatchArgsBuffer, 0);

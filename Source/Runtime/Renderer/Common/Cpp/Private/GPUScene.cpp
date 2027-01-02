@@ -484,6 +484,7 @@ void FGPUScene::UploadFromScene(FDynamicRHI& RHI, const FScene& Scene)
 
     // M30-3: Always allocate per-instance material override buffers (even without RT) with OcclusionFade=1.0 default
     bHasActiveDitherOverrides = false;
+    bHasActiveVisualOverrides = false;
     CachedOverrides.assign(std::max<size_t>(1, CachedInstances.size()), FInstanceMaterialOverrideGPU{});
     for (auto& Ov : CachedOverrides)
     {
@@ -1310,16 +1311,22 @@ bool FGPUScene::SyncInstanceTransforms(FRHICommandList& Cmd, const FScene& Scene
             DirtyOverrideIndices[ActiveSlot].clear();
         }
         bool bAnyDither = false;
+        bool bAnyVisual = false;
         for (const auto& OvEntry : CachedOverrides)
         {
             const float EffectiveOpacity = OvEntry.EffectParams[1] * (1.0f - OvEntry.EffectParams[0]);
             if (EffectiveOpacity < 0.995f)
             {
                 bAnyDither = true;
-                break;
+                bAnyVisual = true;
+            }
+            else if (OvEntry.HitFlashColorAndStrength[3] > 0.001f || OvEntry.RimColorAndStrength[3] > 0.001f)
+            {
+                bAnyVisual = true;
             }
         }
         bHasActiveDitherOverrides = bAnyDither;
+        bHasActiveVisualOverrides = bAnyVisual;
     }
     if (OutTLASDirty) *OutTLASDirty = bTLASDirty;
     if (OutEmissiveDirty) *OutEmissiveDirty = bEmissiveDirty;

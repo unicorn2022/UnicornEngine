@@ -527,7 +527,8 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         {
             SkeletalSkinningPass.AddGBufferDrawToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
         }
-        VegetationPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
+        const FRDGBufferHandle WindSpringBuf = Ctx.Blackboard.GetBuffer("WindSpringBuffer");
+        VegetationPass.AddToRDG(Ctx.Builder, GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex, WindSpringBuf);
 
         if (bUseGPUDriven && HiZHandle.IsValid() && (bDrewSkeletal || !Ctx.Scene.VegetationClusters.empty()))
         {
@@ -589,21 +590,13 @@ void FRenderPipeline::RegisterBuiltinExecutors()
     {
         if (Ctx.ImplTypeName == "CascadedShadowPass" || Ctx.ImplTypeName == "VirtualShadowMapPass")
         {
-            FCascadedShadowData ShadowData = CascadedShadowPass.AddToRDG(
-                Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex,
-                &SkeletalSkinningPass.GetShadowDrawItems(), &Ctx.GPUScene);
-            const FRDGTextureHandle ShadowAtlas = ShadowData.ShadowAtlas;
-            Ctx.Blackboard.Set<FCascadedShadowData>(std::move(ShadowData));
-            if (ShadowAtlas.IsValid())
-            {
-                Ctx.SetOutputTexture("ShadowAtlas", ShadowAtlas);
-                Ctx.Blackboard.PublishPin("ShadowAtlas", ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));
-            }
-            if (Ctx.ImplTypeName == "VirtualShadowMapPass")
+            const bool bUseVSM = (Ctx.ImplTypeName == "VirtualShadowMapPass");
+            FRDGTextureHandle ContactMask;
+            if (bUseVSM)
             {
                 if (const FGBufferTargets* GBuffer = Ctx.Blackboard.Find<FGBufferTargets>())
                 {
-                    FRDGTextureHandle ContactMask = VirtualShadowMapPass.AddContactAndPageManagementToRDG(
+                    ContactMask = VirtualShadowMapPass.AddContactAndPageManagementToRDG(
                         Ctx.Builder, *GBuffer, Ctx.Scene, Ctx.View, Ctx.FrameIndex);
                     VirtualShadowMapPass.AddPhysicalPageRasterToRDG(
                         Ctx.Builder,
@@ -617,6 +610,17 @@ void FRenderPipeline::RegisterBuiltinExecutors()
                         Ctx.FrameIndex);
                     Ctx.SetOutputTexture("ContactShadowMask", ContactMask);
                 }
+            }
+            FCascadedShadowData ShadowData = CascadedShadowPass.AddToRDG(
+                Ctx.Builder, Ctx.Scene, Ctx.View, Ctx.FrameIndex,
+                &SkeletalSkinningPass.GetShadowDrawItems(), &Ctx.GPUScene,
+                bUseVSM ? &VirtualShadowMapPass : nullptr);
+            const FRDGTextureHandle ShadowAtlas = ShadowData.ShadowAtlas;
+            Ctx.Blackboard.Set<FCascadedShadowData>(std::move(ShadowData));
+            if (ShadowAtlas.IsValid())
+            {
+                Ctx.SetOutputTexture("ShadowAtlas", ShadowAtlas);
+                Ctx.Blackboard.PublishPin("ShadowAtlas", ShadowAtlas, static_cast<uint32>(EPinInspectMode::ShadowAtlas));
             }
         }
     });
@@ -714,6 +718,7 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         FRDGTextureHandle SSGIHandle = Ctx.GetInputTexture("RawGI", "RawGI");
         const FString TAAImpl = Ctx.GetStageImpl("TemporalAA", "DLSSPass");
         const bool bUnifiedDLRR = (TAAImpl == "DLRRDenoiserPass") && DLRRPass.IsHardwareActive();
+        const bool bUsingReSTIR = (Ctx.GetStageImpl("GlobalIllumination", "") == "ReSTIRGIPass");
         if (SSGIHandle.IsValid())
         {
             if (bUnifiedDLRR)
@@ -723,20 +728,20 @@ void FRenderPipeline::RegisterBuiltinExecutors()
             }
             else if (Ctx.ImplTypeName == "SVGFDenoiserPass")
             {
-                SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
+                SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex, bUsingReSTIR);
             }
             else if (Ctx.ImplTypeName == "ReLAXDenoiserPass")
             {
-                SSGIHandle = ReLAXDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
+                SSGIHandle = ReLAXDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex, bUsingReSTIR);
             }
             else if (Ctx.ImplTypeName == "BilateralDenoiserPass")
             {
-                SSGIHandle = BilateralDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
+                SSGIHandle = BilateralDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex, bUsingReSTIR);
             }
             else if (Ctx.ImplTypeName == "NullRenderPass" && TAAImpl == "DLRRDenoiserPass" && !DLRRPass.IsHardwareActive())
             {
                 // Non-RTX fallback when unified DLRR was requested but hardware is unavailable
-                SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex);
+                SSGIHandle = SVGFDenoiserPass.AddToRDG(Ctx.Builder, GBuffer, SSGIHandle, Ctx.View, Ctx.FrameIndex, bUsingReSTIR);
             }
             Ctx.SetOutputTexture("SSGIIrradiance", SSGIHandle);
             Ctx.Blackboard.PublishPin("SSGIIrradiance", SSGIHandle, static_cast<uint32>(EPinInspectMode::HDRACES));
@@ -960,7 +965,8 @@ void FRenderPipeline::RegisterBuiltinExecutors()
         const FRDGTextureHandle InputHDR = Ctx.GetInputTexture("SceneHDR", "FinalHDR");
         if (Ctx.ImplTypeName == "SPDBloomPass" && InputHDR.IsValid())
         {
-            const FRDGTextureHandle BloomHDR = SPDBloomPass.AddToRDG(Ctx.Builder, InputHDR, Ctx.View);
+            const FRDGBufferHandle ExpBuf = Ctx.Blackboard.GetBuffer("ExposureStateBuffer");
+            const FRDGTextureHandle BloomHDR = SPDBloomPass.AddToRDG(Ctx.Builder, InputHDR, Ctx.View, ExpBuf, ToneMapPass.Exposure);
             if (BloomHDR.IsValid())
             {
                 Ctx.SetOutputTexture("BloomHDR", BloomHDR);
@@ -1291,17 +1297,39 @@ void FRenderPipeline::BuildFrameForViewport(
                             (ActiveMode == ERenderPipelineMode::Rasterization) &&
                             (ItTAA != StageImpls.end() && ItTAA->second == "DLSSPass") &&
                             DLSSPass.IsHardwareActive();
-    if (bUseUnifiedDLRR || bUseDLSSSR)
+    const bool bUseTSRDualRes = !bUseUnifiedDLRR && !bUseDLSSSR &&
+                                (ActiveMode == ERenderPipelineMode::Rasterization) &&
+                                (ItTAA != StageImpls.end() && ItTAA->second == "TSRPass") &&
+                                TSRPass.RenderScale > 0.1f && TSRPass.RenderScale < 0.999f;
+    if (bUseUnifiedDLRR || bUseDLSSSR || bUseTSRDualRes)
     {
-        auto& Ngx = FNvidiaDLSSContext::Get();
-        const FDLSSOptimalSettings Opt = bUseUnifiedDLRR
-            ? Ngx.GetOptimalRayReconSettings(View.ViewportSize, Ngx.GetQualityMode())
-            : Ngx.GetOptimalSettings(View.ViewportSize, Ngx.GetQualityMode());
-        const FIntPoint RenSize = Opt.RenderSize;
+        FIntPoint RenSize = View.ViewportSize;
+        float MipLodBias = 0.0f;
+        uint32 HaltonPhaseCount = 16u;
+        if (bUseTSRDualRes)
+        {
+            const float Scale = std::clamp(TSRPass.RenderScale, 0.25f, 1.0f);
+            RenSize = {
+                std::max(1, static_cast<int32>(std::round(static_cast<float>(View.ViewportSize.X) * Scale))),
+                std::max(1, static_cast<int32>(std::round(static_cast<float>(View.ViewportSize.Y) * Scale)))
+            };
+            MipLodBias = std::log2(Scale);
+            HaltonPhaseCount = std::max(8u, static_cast<uint32>(std::round(8.0f / (Scale * Scale))));
+        }
+        else
+        {
+            auto& Ngx = FNvidiaDLSSContext::Get();
+            const FDLSSOptimalSettings Opt = bUseUnifiedDLRR
+                ? Ngx.GetOptimalRayReconSettings(View.ViewportSize, Ngx.GetQualityMode())
+                : Ngx.GetOptimalSettings(View.ViewportSize, Ngx.GetQualityMode());
+            RenSize = Opt.RenderSize;
+            MipLodBias = Opt.MipLodBias;
+            HaltonPhaseCount = std::max(8u, Opt.HaltonPhaseCount);
+        }
         RenderView.RenderSize = RenSize;
         RenderView.DisplaySize = View.ViewportSize;
-        RenderView.MipLodBias = Opt.MipLodBias;
-        RenderView.HaltonPhaseCount = std::max(8u, Opt.HaltonPhaseCount);
+        RenderView.MipLodBias = MipLodBias;
+        RenderView.HaltonPhaseCount = HaltonPhaseCount;
 
         if (RenSize.X > 0 && RenSize.Y > 0)
         {

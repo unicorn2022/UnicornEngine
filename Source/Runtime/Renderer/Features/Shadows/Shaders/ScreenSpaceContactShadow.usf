@@ -58,53 +58,78 @@ void TraceContactShadowCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
+    // Exact UE 5.9 ScreenSpaceShadowRayCast: project ray endpoints with jittered ViewProj matching SceneDepth
     float4x4 InvVPMat = UnpackMat4(U.InvViewProj);
+    float4x4 VPMat    = UnpackMat4(U.ViewProj);
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvVPMat);
     float ViewDistCm = length(WorldPos - U.CameraPos);
+    float NormalBiasCm = clamp(ViewDistCm * 0.0005, 0.15, 1.5);
     float RayLenCm = clamp(U.ContactShadowLengthCm * (ViewDistCm * 0.0025), 4.0, 45.0);
-    float ThicknessCm = RayLenCm * 0.22;
+    float ThicknessCm = max(RayLenCm * 0.25, 4.0);
 
-    // Reconstruct ViewProj inverse mapping via 2 endpoints in world space -> screen UV+Depth
-    float3 EndWorld = WorldPos + N * 0.35 + U.SunDirToLight * RayLenCm;
-    // Project EndWorld using finite-difference screen Jacobian from InvViewProj? Even better: LightViewProj is stored,
-    // and we can step in world space and project via view-ray depth comparison!
-    // Wait: let's step in screen-space using local screen-to-world tangent frame at UV!
-    float3 WorldRight = ReconstructWorldPos(UV + float2(InvVP.x, 0.0), Depth, InvVPMat) - WorldPos;
-    float3 WorldDown  = ReconstructWorldPos(UV + float2(0.0, InvVP.y), Depth, InvVPMat) - WorldPos;
-    float3 ViewFwd    = normalize(WorldPos - U.CameraPos);
+    float3 StartWorld = WorldPos + N * NormalBiasCm;
+    float3 EndWorld   = StartWorld + U.SunDirToLight * RayLenCm;
 
-    float Rx = dot(U.SunDirToLight, WorldRight) / max(dot(WorldRight, WorldRight), 1e-5);
-    float Ry = dot(U.SunDirToLight, WorldDown)  / max(dot(WorldDown, WorldDown), 1e-5);
-    float Rz = dot(U.SunDirToLight, ViewFwd);
-
-    float2 ScreenStepUV = float2(Rx, Ry) * InvVP * (RayLenCm / 12.0);
-    float Jitter = ContactIGN(float2(DTid.xy), U.FrameIndex);
-
-    float Visibility = 1.0;
-    const uint NumSteps = 12u;
-    [unroll]
-    for (uint s = 1u; s <= NumSteps; ++s)
+    float4 StartClip = mul(VPMat, float4(StartWorld, 1.0));
+    float4 EndClip   = mul(VPMat, float4(EndWorld, 1.0));
+    if (StartClip.w <= 1e-4)
     {
-        float T = (float(s) - 0.5 + Jitter) / float(NumSteps);
-        float2 SampleUV = UV + ScreenStepUV * (T * float(NumSteps));
+        OutMask[DTid.xy] = float4(1.0, 0.0, 0.0, 1.0);
+        return;
+    }
+    if (EndClip.w <= U.NearZ)
+    {
+        float SafeFrac = saturate((StartClip.w - U.NearZ) / max(StartClip.w - EndClip.w, 1e-4));
+        EndWorld = lerp(StartWorld, EndWorld, SafeFrac);
+        EndClip  = mul(VPMat, float4(EndWorld, 1.0));
+        if (EndClip.w <= 1e-4)
+        {
+            OutMask[DTid.xy] = float4(1.0, 0.0, 0.0, 1.0);
+            return;
+        }
+    }
+
+    float3 RayStart = float3((StartClip.xy / StartClip.w) * 0.5 + 0.5, StartClip.z / StartClip.w);
+    float3 RayEnd   = float3((EndClip.xy / EndClip.w) * 0.5 + 0.5, EndClip.z / EndClip.w);
+    float StartDepth = Depth;
+
+    float Jitter = ContactIGN(float2(DTid.xy), U.FrameIndex);
+    const uint NumSteps = 12u;
+    const float Step = 1.0 / float(NumSteps);
+
+    float Occlusion = 0.0;
+    [unroll]
+    for (uint s = 0u; s < NumSteps; ++s)
+    {
+        float T = saturate((float(s) + 0.5 + (Jitter - 0.5)) * Step);
+        if (T <= 0.01)
+        {
+            continue;
+        }
+        float2 SampleUV = lerp(RayStart.xy, RayEnd.xy, T);
         if (any(SampleUV <= 0.0) || any(SampleUV >= 1.0))
         {
             break;
         }
         float SampleD = DepthTex.SampleLevel(S, SampleUV, 0).r;
-        if (SampleD <= 1e-6)
+        if (SampleD <= 1e-6 || abs(SampleD - StartDepth) <= 1e-6)
         {
             continue;
         }
+        float RayZ = lerp(RayStart.z, RayEnd.z, T);
         float SampleLinZ = U.NearZ / max(SampleD, 1e-6);
-        float RayLinZ    = (U.NearZ / max(Depth, 1e-6)) + Rz * (RayLenCm * T);
+        float RayLinZ    = U.NearZ / max(RayZ, 1e-6);
         float DiffCm     = RayLinZ - SampleLinZ;
-        if (DiffCm > 0.35 && DiffCm < ThicknessCm)
+        float MinBiasCm  = max(0.35, RayLinZ * 0.0015);
+        if (DiffCm > MinBiasCm && DiffCm < ThicknessCm)
         {
-            Visibility = min(Visibility, smoothstep(0.0, 1.0, T * 0.35));
+            float EndFade = 1.0 - smoothstep(0.7, 1.0, T);
+            float EdgeDist = min(min(SampleUV.x, 1.0 - SampleUV.x), min(SampleUV.y, 1.0 - SampleUV.y));
+            float EdgeFade = smoothstep(0.0, 0.04, EdgeDist);
+            Occlusion = max(Occlusion, EndFade * EdgeFade);
             break;
         }
     }
 
-    OutMask[DTid.xy] = float4(Visibility, 0.0, 0.0, 1.0);
+    OutMask[DTid.xy] = float4(1.0 - Occlusion, 0.0, 0.0, 1.0);
 }

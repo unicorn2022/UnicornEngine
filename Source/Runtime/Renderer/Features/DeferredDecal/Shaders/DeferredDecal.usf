@@ -1,5 +1,5 @@
 // ============================================================================
-// Deferred Decal OBB Projection Pass (modifies GBufferA & GBufferB in-place)
+// Deferred Decal OBB Projection Pass (modifies GBufferA/B/C in-place)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
@@ -9,15 +9,26 @@ struct FDecalPC
     uint DepthIdx;
     uint GBufferAUavIdx;
     uint GBufferBUavIdx;
+    uint GBufferCUavIdx;
     uint ViewBufIdx;
     uint DecalBufIdx;
     uint NearestSamplerIdx;
     uint ViewportWidth;
     uint ViewportHeight;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<FDecalPC> PC;
+
+float3 DecalBlendAngleCorrectedNormals(float3 BaseN, float3 DetailN)
+{
+    float3 T = BaseN + float3(0.0, 0.0, 1.0);
+    float3 U = DetailN * float3(-1.0, -1.0, 1.0);
+    return normalize(T * dot(T, U) - U * T.z);
+}
 
 float Hash21(float2 P)
 {
@@ -46,9 +57,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
+    float2 InvSize = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
+    float2 UV = (float2(DTid.xy) + 0.5) * InvSize;
     SamplerState NearSamp = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
-    float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(NearSamp, UV, 0).r;
+    Texture2D DepthTex = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)];
+    float Depth = DepthTex.SampleLevel(NearSamp, UV, 0).r;
     if (Depth <= 1e-6)
     {
         return;
@@ -68,13 +81,22 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     SamplerState LinSamp = BindlessSamplers[NonUniformResourceIndex(LinearSampIdx)];
     float3 WorldPos = ReconstructWorldPos(UV, Depth, InvViewProj);
+    float DepthR = DepthTex.SampleLevel(NearSamp, saturate(UV + float2(InvSize.x, 0.0)), 0).r;
+    float DepthD = DepthTex.SampleLevel(NearSamp, saturate(UV + float2(0.0, InvSize.y)), 0).r;
+    float3 WorldPosR = (DepthR > 1e-6) ? ReconstructWorldPos(saturate(UV + float2(InvSize.x, 0.0)), DepthR, InvViewProj) : WorldPos;
+    float3 WorldPosD = (DepthD > 1e-6) ? ReconstructWorldPos(saturate(UV + float2(0.0, InvSize.y)), DepthD, InvViewProj) : WorldPos;
+    float3 dPdx = WorldPosR - WorldPos;
+    float3 dPdy = WorldPosD - WorldPos;
 
     RWTexture2D<float4> GBufferAUav = BindlessStorageImages[NonUniformResourceIndex(PC.GBufferAUavIdx)];
     RWTexture2D<float4> GBufferBUav = BindlessStorageImages[NonUniformResourceIndex(PC.GBufferBUavIdx)];
+    RWTexture2D<float4> GBufferCUav = BindlessStorageImages[NonUniformResourceIndex(PC.GBufferCUavIdx)];
     float4 GBA = GBufferAUav[DTid.xy];
     float4 GBB = GBufferBUav[DTid.xy];
+    float4 GBC = GBufferCUav[DTid.xy];
     float3 N = DecodeOctNormal(GBB.xy);
-    bool bModified = false;
+    bool bModifiedAB = false;
+    bool bModifiedC = false;
 
     for (uint i = 0u; i < DecalCount; ++i)
     {
@@ -95,8 +117,14 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             continue;
         }
 
+        // Analytic UV footprint mip level from neighbor screen-space positions
+        float2 dUVx = mul((float3x3)InvDecal, dPdx).xy * 0.5;
+        float2 dUVy = mul((float3x3)InvDecal, dPdy).xy * 0.5;
+        float MaxGradSq = max(dot(dUVx, dUVx), dot(dUVy, dUVy));
+
         float ZFade = smoothstep(1.0, 0.70, abs(LocalPos.z));
-        float AngleFade = smoothstep(0.15, 0.55, abs(dot(N, normalize(UpStyle.xyz))));
+        // Single-sided projection angle fade matching UE 5.9 decals
+        float AngleFade = smoothstep(0.15, 0.55, saturate(dot(N, normalize(UpStyle.xyz))));
         float2 P = LocalPos.xy;
         float2 DecalUV = P * 0.5 + 0.5;
         float R = length(P);
@@ -109,7 +137,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
         if (AlbedoTexIdx != 0xFFFFu)
         {
-            float4 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].SampleLevel(LinSamp, DecalUV, 0);
+            uint TW = 1u, TH = 1u;
+            BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].GetDimensions(TW, TH);
+            float Mip = clamp(0.5 * log2(max(MaxGradSq * float(TW * TH), 1.0)), 0.0, 10.0);
+            float4 TexCol = BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].SampleLevel(LinSamp, DecalUV, Mip);
             DecalCol *= TexCol.rgb;
             Pattern = TexCol.a;
         }
@@ -137,19 +168,22 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float Border = smoothstep(0.88, 0.95, max(abs(P.x), abs(P.y)));
             Pattern = saturate(Lines * 0.75 + Border);
         }
-        else // WetPuddle (darkens albedo & drops roughness for specular sheen)
+        else // WetPuddle (darkens dielectric albedo & drops roughness for specular sheen)
         {
             float NVal = Noise2D(P * 3.0 + 7.4) * 0.65 + Noise2D(P * 7.2) * 0.35;
             Pattern = smoothstep(0.92, 0.45, R + (NVal - 0.5) * 0.55);
             DecalCol = GBA.rgb * lerp(1.0, 0.48, Pattern);
             TargetRough = RoughMetal.x;
-            TargetMetal = 0.05;
+            TargetMetal = 0.0;
         }
 
         if (ORMTexIdx != 0xFFFFu)
         {
-            float4 ORM = BindlessTextures[NonUniformResourceIndex(ORMTexIdx)].SampleLevel(LinSamp, DecalUV, 0);
-            TargetRough = clamp(TargetRough * ORM.g, 0.04, 1.0);
+            uint TW = 1u, TH = 1u;
+            BindlessTextures[NonUniformResourceIndex(ORMTexIdx)].GetDimensions(TW, TH);
+            float Mip = clamp(0.5 * log2(max(MaxGradSq * float(TW * TH), 1.0)), 0.0, 10.0);
+            float4 ORM = BindlessTextures[NonUniformResourceIndex(ORMTexIdx)].SampleLevel(LinSamp, DecalUV, Mip);
+            TargetRough = clamp(TargetRough * ORM.g, 0.045, 1.0);
             TargetMetal = clamp(TargetMetal * ORM.b, 0.0, 1.0);
         }
 
@@ -159,27 +193,44 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             if (BlendMode == 1u) // Stain (multiply)
             {
                 GBA.rgb = lerp(GBA.rgb, GBA.rgb * DecalCol, Alpha);
+                bModifiedAB = true;
             }
-            else if (BlendMode != 2u) // Translucent / Emissive
+            else if (BlendMode == 2u) // Emissive (add into GBufferC.rgb)
+            {
+                GBC.rgb += DecalCol * Alpha;
+                bModifiedC = true;
+            }
+            else // Translucent albedo/metal/rough
             {
                 GBA.rgb = lerp(GBA.rgb, DecalCol, Alpha);
                 GBA.a   = lerp(GBA.a, TargetMetal, Alpha);
                 GBB.b   = lerp(GBB.b, TargetRough, Alpha);
+                bModifiedAB = true;
             }
             if (NormalTexIdx != 0xFFFFu)
             {
-                float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleLevel(LinSamp, DecalUV, 0).xyz * 2.0 - 1.0;
-                float3 Perturbed = normalize(N + float3(NMap.xy, 0.0) * Alpha);
-                N = Perturbed;
+                uint TW = 1u, TH = 1u;
+                BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].GetDimensions(TW, TH);
+                float Mip = clamp(0.5 * log2(max(MaxGradSq * float(TW * TH), 1.0)), 0.0, 10.0);
+                float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleLevel(LinSamp, DecalUV, Mip).xyz * 2.0 - 1.0;
+                float3 DecalT = normalize(float3(InvDecal[0][0], InvDecal[0][1], InvDecal[0][2]) + float3(1e-6, 0.0, 0.0));
+                DecalT = normalize(DecalT - N * dot(N, DecalT) + float3(1e-6, 0.0, 0.0));
+                float3 DecalB = cross(N, DecalT);
+                float3 BlendedTS = DecalBlendAngleCorrectedNormals(float3(0.0, 0.0, 1.0), normalize(float3(NMap.xy * Alpha, max(NMap.z, 1e-4))));
+                N = normalize(DecalT * BlendedTS.x + DecalB * BlendedTS.y + N * BlendedTS.z);
                 GBB.xy = EncodeOctNormal(N);
+                bModifiedAB = true;
             }
-            bModified = true;
         }
     }
 
-    if (bModified)
+    if (bModifiedAB)
     {
         GBufferAUav[DTid.xy] = GBA;
         GBufferBUav[DTid.xy] = GBB;
+    }
+    if (bModifiedC)
+    {
+        GBufferCUav[DTid.xy] = GBC;
     }
 }

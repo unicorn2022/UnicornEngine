@@ -37,18 +37,31 @@ void BuildExposureHistogramCS(uint3 DTid : SV_DispatchThreadID, uint GI : SV_Gro
 
     if (DTid.x < PC.ViewportWidth && DTid.y < PC.ViewportHeight)
     {
-        float3 HDR = max(BindlessTextures[NonUniformResourceIndex(PC.SceneHDRTexIdx)].Load(int3(DTid.xy, 0)).rgb, float3(0.0, 0.0, 0.0));
-        float Lum = dot(HDR, float3(0.2126, 0.7152, 0.0722));
-        uint Bin = 0u;
-        if (Lum > 1e-4)
+        float3 RawHDR = BindlessTextures[NonUniformResourceIndex(PC.SceneHDRTexIdx)].Load(int3(DTid.xy, 0)).rgb;
+        if (all(isfinite(RawHDR)))
         {
-            float NormLog = saturate((log2(Lum) - PC.MinLogLum) * PC.InvLogLumRange);
-            Bin = clamp(uint(NormLog * 254.0 + 1.0), 1u, 255u);
+            float3 HDR = max(RawHDR, float3(0.0, 0.0, 0.0));
+            float Lum = dot(HDR, float3(0.2126, 0.7152, 0.0722));
+            float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
+            uint Weight = (length(UV - float2(0.5, 0.5)) < 0.28) ? 2u : 1u;
+            uint ScaledW = Weight * 16u;
+            if (Lum > 1e-4)
+            {
+                // UE 5.9 fractional 2-bucket straddling across bins 1..255
+                float fBucket = saturate((log2(Lum) - PC.MinLogLum) * PC.InvLogLumRange) * 254.0 + 1.0;
+                uint B0 = clamp(uint(floor(fBucket)), 1u, 255u);
+                uint B1 = min(B0 + 1u, 255u);
+                float Frac = frac(fBucket);
+                uint W1 = uint(round(float(ScaledW) * Frac));
+                uint W0 = ScaledW - W1;
+                if (W0 > 0u) InterlockedAdd(gsHistBins[B0], W0);
+                if (W1 > 0u) InterlockedAdd(gsHistBins[B1], W1);
+            }
+            else
+            {
+                InterlockedAdd(gsHistBins[0], ScaledW);
+            }
         }
-
-        float2 UV = (float2(DTid.xy) + 0.5) / float2(float(PC.ViewportWidth), float(PC.ViewportHeight));
-        uint Weight = (length(UV - float2(0.5, 0.5)) < 0.28) ? 2u : 1u;
-        InterlockedAdd(gsHistBins[Bin], Weight);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -77,8 +90,9 @@ void AdaptExposureCS(uint GI : SV_GroupIndex)
     if (GI == 0u)
     {
         FAutoExposureStateGPU State = StateBuf.Load<FAutoExposureStateGPU>(0u);
+        // UE 5.9 BlackHistogramBucketInfluence = 0.0: exclude black bucket 0 from luminance stats
         uint TotalWeight = 0u;
-        for (uint b = 0u; b < 256u; ++b)
+        for (uint b = 1u; b < 256u; ++b)
         {
             TotalWeight += gsHistBins[b];
         }
@@ -91,7 +105,7 @@ void AdaptExposureCS(uint GI : SV_GroupIndex)
         float ValidWeight    = 0.0;
         float CumWeight      = 0.0;
 
-        for (uint b = 0u; b < 256u; ++b)
+        for (uint b = 1u; b < 256u; ++b)
         {
             float W = float(gsHistBins[b]);
             float NextCum = CumWeight + W;
@@ -100,7 +114,7 @@ void AdaptExposureCS(uint GI : SV_GroupIndex)
             if (ActiveHi > ActiveLo)
             {
                 float SubW = ActiveHi - ActiveLo;
-                float LogLum = (b == 0u) ? PC.MinLogLum : (PC.MinLogLum + ((float(b) - 1.0) / 254.0) * InvRange);
+                float LogLum = PC.MinLogLum + ((float(b - 1u) + 0.5) / 255.0) * InvRange;
                 WeightedLogSum += LogLum * SubW;
                 ValidWeight    += SubW;
             }
@@ -111,12 +125,17 @@ void AdaptExposureCS(uint GI : SV_GroupIndex)
         float MinExp = max(PC.MinExposure, 0.05);
         float MaxExp = max(PC.MaxExposure, MinExp);
         float TargetExposure = clamp(max(PC.KeyValueEV, 0.05) / max(AvgLum, 1e-3), MinExp, MaxExp);
-        bool bValidPrev = (PC.bResetHistory == 0u) && (State.CurrentExposureScale >= 0.05 && State.CurrentExposureScale <= 16.0);
+        bool bValidPrev = (PC.bResetHistory == 0u) && isfinite(State.CurrentExposureScale) &&
+                          (State.CurrentExposureScale >= 0.05 && State.CurrentExposureScale <= 16.0);
         float PrevExposure = bValidPrev ? State.CurrentExposureScale : TargetExposure;
-        float Speed = (TargetExposure > PrevExposure) ? max(PC.AdaptationSpeedUp, 0.5) : max(PC.AdaptationSpeedDown, 0.5);
-        float Adapted = bValidPrev
-            ? (PrevExposure + (TargetExposure - PrevExposure) * (1.0 - exp(-max(PC.DeltaTimeSec, 0.0) * Speed)))
-            : TargetExposure;
+        // Adapt in EV100/log2 space: brighter scene (Target < Prev) uses SpeedUp; darker scene (Target > Prev) uses SpeedDown
+        float TargetLogExp = log2(TargetExposure);
+        float PrevLogExp   = log2(PrevExposure);
+        float Speed = (TargetLogExp < PrevLogExp) ? max(PC.AdaptationSpeedUp, 0.5) : max(PC.AdaptationSpeedDown, 0.5);
+        float AdaptedLogExp = bValidPrev
+            ? (PrevLogExp + (TargetLogExp - PrevLogExp) * (1.0 - exp(-max(PC.DeltaTimeSec, 0.0) * Speed)))
+            : TargetLogExp;
+        float Adapted = exp2(AdaptedLogExp);
 
         State.CurrentExposureScale = clamp(Adapted, MinExp, MaxExp);
         State.TargetEV100          = log2(max(AvgLum, 1e-4) * (100.0 / 12.5));
@@ -125,7 +144,7 @@ void AdaptExposureCS(uint GI : SV_GroupIndex)
         State.AdaptationSpeedUp    = PC.AdaptationSpeedUp;
         State.AdaptationSpeedDown  = PC.AdaptationSpeedDown;
         State.DeltaTimeSec         = PC.DeltaTimeSec;
-        State.TotalWeightedPixels  = TotalWeight;
+        State.TotalWeightedPixels  = TotalWeight / 16u;
         StateBuf.Store<FAutoExposureStateGPU>(0u, State);
     }
 }

@@ -83,6 +83,12 @@ void StoreReservoir(RWByteAddressBuffer Buf, uint Index, FReservoir R, float Tar
 float ComputeTargetPdf(FReservoir R, float3 CurrPos, float3 CurrNorm)
 {
     if (R.Valid == 0u) return 0.0;
+    if ((R.Flags & 2u) != 0u)
+    {
+        float3 SkyDir = -R.SampleNormal;
+        float NdotL = max(dot(CurrNorm, SkyDir), 0.0);
+        return (NdotL > 0.0) ? (Luminance(R.SampleRadiance) * NdotL) : 0.0;
+    }
     float3 ToS = R.SamplePos - CurrPos;
     float DistSq = dot(ToS, ToS);
     if (DistSq < 1e-2) return 0.0;
@@ -293,14 +299,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float NDepth = clamp(View.NearZ / max(NDN.x, 1e-4), 1e-6, 1.0);
         float3 NPos = ReconstructWorldPos(NUV, NDepth, InvViewProj);
         FReservoir NR = LoadReservoir(SrcBuf, NIdx, NPos);
-        float Mi = float(min(NR.M, 16u));
+        float Mi = float(min(NR.M, 20u));
         float3 NNorm = NDN.yzw;
         TotalM += Mi;
 
         // Evaluate neighbor sample shifted to center pixel with strictly symmetric Jacobian domain [1/3, 3] & visibility test
         if (NR.Valid != 0u && NR.W > 0.0 && Mi > 0.0)
         {
-            float J_i_to_q = ComputeExactHybridShiftJacobian(CurrPos, NR.VisiblePos, NR.SamplePos, NR.SampleNormal);
+            bool bNSky = ((NR.Flags & 2u) != 0u);
+            float J_i_to_q = bNSky ? 1.0 : ComputeExactHybridShiftJacobian(CurrPos, NR.VisiblePos, NR.SamplePos, NR.SampleNormal);
             float p_q_xi = ComputeTargetPdf(NR, CurrPos, CurrNorm);
             if (J_i_to_q > 3.0 || J_i_to_q < (1.0 / 3.0))
             {
@@ -309,7 +316,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             else if (p_q_xi > 1e-5)
             {
                 float RayBias = max(0.25, DN.x * 0.0005);
-                if (!CheckVisibility(View, CurrPos + CurrNorm * RayBias, NR.SamplePos, RayBias, DepthTex, NearSamp))
+                float3 NVisEnd = bNSky ? (CurrPos + (-NR.SampleNormal) * 1e7) : NR.SamplePos;
+                if (!CheckVisibility(View, CurrPos + CurrNorm * RayBias, NVisEnd, RayBias, DepthTex, NearSamp))
                 {
                     p_q_xi = 0.0;
                 }
@@ -335,8 +343,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         // (strictly symmetric Jacobian domain [1/3, 3] & visibility test)
         if (Center.Valid != 0u && CenterPHat > 1e-5)
         {
+            bool bCenterSky = ((Center.Flags & 2u) != 0u);
             float p_i_xc = ComputeTargetPdf(Center, NPos, NNorm);
-            float J_q_to_i = ComputeExactHybridShiftJacobian(NPos, CurrPos, Center.SamplePos, Center.SampleNormal);
+            float J_q_to_i = bCenterSky ? 1.0 : ComputeExactHybridShiftJacobian(NPos, CurrPos, Center.SamplePos, Center.SampleNormal);
             if (J_q_to_i > 3.0 || J_q_to_i < (1.0 / 3.0))
             {
                 p_i_xc = 0.0;
@@ -344,7 +353,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             else if (p_i_xc > 1e-5)
             {
                 float NRayBias = max(0.25, NDN.x * 0.0005);
-                if (!CheckVisibility(View, NPos + NNorm * NRayBias, Center.SamplePos, NRayBias, DepthTex, NearSamp))
+                float3 CVisEnd = bCenterSky ? (NPos + (-Center.SampleNormal) * 1e7) : Center.SamplePos;
+                if (!CheckVisibility(View, NPos + NNorm * NRayBias, CVisEnd, NRayBias, DepthTex, NearSamp))
                 {
                     p_i_xc = 0.0;
                 }
@@ -373,7 +383,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     OutR.M = uint(min(TotalM, 48.0));
     float RawUCW = (OutR.Valid != 0u && FinalPHat > 1e-5) ? (WeightSum / FinalPHat) : 0.0;
     OutR.W = isfinite(RawUCW) ? min(RawUCW, 2048.0) : 0.0;
-    OutR.W *= ComputeWaveBoilingSuppressionFactor(OutR.W * max(FinalPHat, 1e-4), 8.0);
     OutR.WeightSum = WeightSum;
     OutR.VisiblePos = CurrPos;
     StoreReservoir(DstBuf, PixelIdx, OutR, FinalPHat);

@@ -98,8 +98,8 @@ void ShadowCullCS(uint3 DTid : SV_DispatchThreadID)
     // M38-3 (SHD-01): Route alpha-masked / double-sided meshlets separately from opaque pure-depth meshlets
     bool bIsMaskedOrDouble = (ML.VertexCount & (3u << 16u)) != 0u;
 
-    // Normal-cone backface culling for single-sided opaque shadow casters
-    if (!bIsMaskedOrDouble && ML.ConeCutoff < 0.999)
+    // Normal-cone backface culling for single-sided opaque shadow casters (skip degenerate/mirrored transforms)
+    if (!bIsMaskedOrDouble && ML.ConeCutoff < 0.999 && determinant((float3x3)WorldMat) > 1e-6)
     {
         float3 LocalAxis = float3(ML.ConeAxis[0], ML.ConeAxis[1], ML.ConeAxis[2]);
         float3 WorldAxis = TransformLocalNormalToWorld(LocalAxis, WorldMat);
@@ -130,6 +130,10 @@ void ShadowCullCS(uint3 DTid : SV_DispatchThreadID)
 
     uint Slot = 0u;
     CntBuf.InterlockedAdd(CntByteOff, 1u, Slot);
+    if (Slot >= PC.PerViewSlotCapacity)
+    {
+        return;
+    }
 
     if (PC.bEmitDrawIndexedArgs == 0u)
     {

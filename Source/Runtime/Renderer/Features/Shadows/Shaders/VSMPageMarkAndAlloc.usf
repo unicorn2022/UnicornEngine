@@ -173,10 +173,42 @@ void AllocatePhysicalVSMPagesCS(uint3 DTid : SV_DispatchThreadID)
             {
                 // bit1=CachedPhysicalPage, bit2=FreshDirtyNeedsShadowRaster
                 OutPacked = 6u | (PhysPage << 16u);
+                if (U.DirtyPageListBufIdx != 0xFFFFFFFFu && U.DirtyPageCountBufIdx != 0xFFFFFFFFu)
+                {
+                    RWByteAddressBuffer DirtyCntBuf = BindlessRWBuffers[NonUniformResourceIndex(U.DirtyPageCountBufIdx)];
+                    uint DirtySlot = 0u;
+                    DirtyCntBuf.InterlockedAdd(0u, 1u, DirtySlot);
+                    if (DirtySlot < U.MaxPhysicalPages)
+                    {
+                        FUIntElemGPU Elem;
+                        Elem.Value = PhysPage;
+                        BindlessRWBuffers[NonUniformResourceIndex(U.DirtyPageListBufIdx)].Store<FUIntElemGPU>(
+                            DirtySlot * sizeof(FUIntElemGPU), Elem);
+                    }
+                }
             }
         }
     }
     FVSMVirtualPageEntryGPU NewEntry;
     NewEntry.PackedEntry = OutPacked;
     PageTable.Store<FVSMVirtualPageEntryGPU>(PageIdx * sizeof(FVSMVirtualPageEntryGPU), NewEntry);
+}
+
+// Emits compact indirect dispatch args {16, 16, DirtyCount} for ClearDirtyVSMPhysicalPagesCS
+[numthreads(1, 1, 1)]
+void BuildDirtyClearArgsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    FVSMUniformGPU U = BindlessBuffers[NonUniformResourceIndex(PC.VSMUniformBufIdx)].Load<FVSMUniformGPU>(0u);
+    uint DirtyCnt = 0u;
+    if (U.DirtyPageCountBufIdx != 0xFFFFFFFFu)
+    {
+        DirtyCnt = min(
+            BindlessBuffers[NonUniformResourceIndex(U.DirtyPageCountBufIdx)].Load<FUIntElemGPU>(0u).Value,
+            U.MaxPhysicalPages);
+    }
+    FGPUDrawMeshTasksIndirectCommand Args;
+    Args.GroupCountX = (DirtyCnt > 0u) ? 16u : 0u;
+    Args.GroupCountY = (DirtyCnt > 0u) ? 16u : 1u;
+    Args.GroupCountZ = max(DirtyCnt, 1u);
+    BindlessRWBuffers[NonUniformResourceIndex(PC.PhysicalMetaUavIdx)].Store<FGPUDrawMeshTasksIndirectCommand>(0u, Args);
 }

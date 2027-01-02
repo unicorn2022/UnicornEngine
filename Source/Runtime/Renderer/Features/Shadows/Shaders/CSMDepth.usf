@@ -9,7 +9,7 @@ struct FCSMDepthPC
     uint AlbedoTexIdx;
     uint SamplerIdx;
     float AlphaCutoff;
-    uint Flags; // bit 0 = bAlphaMasked
+    uint Flags; // bit 0 = bAlphaMasked, bit 1 = bOrthoCascade
 };
 
 [[vk::push_constant]]
@@ -31,6 +31,10 @@ FVSOutput MainVS(FVSInput Input)
 {
     FVSOutput Out;
     Out.Position = mul(PC.LightMVP, float4(Input.Position, 1.0));
+    if ((PC.Flags & 2u) != 0u)
+    {
+        Out.Position.z = min(Out.Position.z, Out.Position.w);
+    }
     Out.UV = Input.UV;
     return Out;
 }

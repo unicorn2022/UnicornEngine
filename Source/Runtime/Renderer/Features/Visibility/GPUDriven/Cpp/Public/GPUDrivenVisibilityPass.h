@@ -109,7 +109,6 @@ private:
     FRHIComputePipelineStateRef BuildCompactDispatchArgsPSO;
     FRHIComputePipelineStateRef CompactTrianglesPSO;
     FRHIComputePipelineStateRef NaniteSWRasterPSO;
-    FRHIGraphicsPipelineStateRef NaniteMergeSWPSO;
     FRHISamplerRef GetMaterialLinearSampler(float MipLodBias);
 
     bool bUseMeshShaderPath = false;
@@ -120,7 +119,7 @@ private:
     static constexpr uint32 MaxMipBiasSteps = 13; // 0.0 down to -3.0 in 0.25 LOD steps
     FRHISamplerRef BiasedLinearRepeatSamplers[MaxMipBiasSteps];
 
-    // Ping-pong persistent Hi-Z pyramids (R32_SFLOAT, half-res base mip, up to 8 mips)
+    // Ping-pong persistent Dual Hi-Z pyramids (R32G32_SFLOAT: .r=Furthest Min-Z, .g=Closest Max-Z)
     FRHITextureRef HiZTextures[2];
     uint32 HiZWidth = 0;
     uint32 HiZHeight = 0;

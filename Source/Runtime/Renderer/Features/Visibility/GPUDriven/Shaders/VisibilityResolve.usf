@@ -123,7 +123,7 @@ FGBufferOutput MainPS(FVSOutput Input)
 {
     FGBufferOutput Out;
     Out.GBufferA = float4(0.0, 0.0, 0.0, 0.0);
-    Out.GBufferB = float4(0.5, 0.5, 0.5, 0.5);
+    Out.GBufferB = float4(0.5, 0.5, 0.5, 32768.0 / 65535.0);
     Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
     Out.MotionVector = float2(0.0, 0.0);
     Out.Depth        = 0.0;
@@ -202,8 +202,7 @@ FGBufferOutput MainPS(FVSOutput Input)
         float4x4 InvViewProjUnjit  = UnpackMat4(CamU.InvViewProjUnjit);
         float3 FarWorld = ReconstructWorldPos(UV, 1e-4, InvViewProjUnjit);
         float4 PrevClip = mul(PrevViewProjUnjit, float4(FarWorld, 1.0));
-        float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
-        Out.MotionVector = UV - PrevUV;
+        Out.MotionVector = (PrevClip.w > 1e-4) ? (UV - ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5)) : float2(0.0, 0.0);
         return Out;
     }
 
@@ -247,16 +246,26 @@ FGBufferOutput MainPS(FVSOutput Input)
     float3 E1 = cross(H2, H0);
     float3 E2 = cross(H0, H1);
 
-    float3 B   = ComputeClipBary(NDC, E0, E1, E2);
+    // UE 5.9 exact quotient-rule analytical barycentric partial derivatives (zero horizon discontinuity)
+    float3 Ray = float3(NDC.x, NDC.y, 1.0);
+    float3 Wb  = float3(dot(E0, Ray), dot(E1, Ray), dot(E2, Ray));
+    float  Sum = Wb.x + Wb.y + Wb.z;
+    float  InvSum = (abs(Sum) > 1e-12) ? (1.0 / Sum) : 0.0;
+    float3 B = (abs(Sum) > 1e-12) ? (Wb * InvSum) : float3(1.0, 0.0, 0.0);
     float InterpClipZ = C0.z * B.x + C1.z * B.y + C2.z * B.z;
     float InterpClipW = C0.w * B.x + C1.w * B.y + C2.w * B.z;
     Out.Depth = bPickedSW ? SWDepth : saturate(InterpClipZ / max(InterpClipW, 1e-7));
-    float3 Bdx = ComputeClipBary(NDC + float2(2.0 * InvVP.x, 0.0), E0, E1, E2);
-    float3 Bdy = ComputeClipBary(NDC + float2(0.0, 2.0 * InvVP.y), E0, E1, E2);
+    float3 dWdx = float3(E0.x, E1.x, E2.x) * (2.0 * InvVP.x);
+    float3 dWdy = float3(E0.y, E1.y, E2.y) * (2.0 * InvVP.y);
+    float  InvSum2 = InvSum * InvSum;
+    float3 dBdx = (dWdx * Sum - Wb * (dWdx.x + dWdx.y + dWdx.z)) * InvSum2;
+    float3 dBdy = (dWdy * Sum - Wb * (dWdy.x + dWdy.y + dWdy.z)) * InvSum2;
+    float3 Bdx = B + dBdx;
+    float3 Bdy = B + dBdy;
 
-    float2 UV   = UV0 * B.x   + UV1 * B.y   + UV2 * B.z;
-    float2 UVdx = UV0 * Bdx.x + UV1 * Bdx.y + UV2 * Bdx.z;
-    float2 UVdy = UV0 * Bdy.x + UV1 * Bdy.y + UV2 * Bdy.z;
+    float2 UV       = UV0 * B.x    + UV1 * B.y    + UV2 * B.z;
+    float2 RawDUVdx = UV0 * dBdx.x + UV1 * dBdx.y + UV2 * dBdx.z;
+    float2 RawDUVdy = UV0 * dBdy.x + UV1 * dBdy.y + UV2 * dBdy.z;
 
     float3 LocalPos = Pos0 * B.x + Pos1 * B.y + Pos2 * B.z;
     float3 RawLocalN = N0 * B.x + N1 * B.y + N2 * B.z;
@@ -266,14 +275,15 @@ FGBufferOutput MainPS(FVSOutput Input)
     // Motion Vector (strictly unjittered)
     float4 CurrClip = mul(ViewProjUnjit,     mul(WorldMat,     float4(LocalPos, 1.0)));
     float4 PrevClip = mul(PrevViewProjUnjit, mul(PrevWorldMat, float4(LocalPos, 1.0)));
-    float2 CurrUV = (CurrClip.xy / max(CurrClip.w, 1e-5)) * 0.5 + 0.5;
-    float2 PrevUV = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
+    float2 MV = (CurrClip.w > 1e-4 && PrevClip.w > 1e-4)
+        ? (((CurrClip.xy / CurrClip.w) * 0.5 + 0.5) - ((PrevClip.xy / PrevClip.w) * 0.5 + 0.5))
+        : float2(0.0, 0.0);
 
     // Load material (64B layout, M16-2)
     FGPUMaterialData Mat  = MatBuf.Load<FGPUMaterialData>(MaterialIndex * sizeof(FGPUMaterialData));
     float3 BaseColor      = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
     float  Metallic       = Mat.Metallic;
-    float  Roughness      = Mat.Roughness;
+    float  Roughness      = clamp(Mat.Roughness, 0.045, 1.0);
     float  ShadingModelId = Mat.ShadingModelId;
     uint   PackTex        = Mat.PackTexIndices;
     uint   AlbedoTexIdx = PackTex & 0xFFFFu;
@@ -284,9 +294,7 @@ FGBufferOutput MainPS(FVSOutput Input)
     uint   NormalTexIdx   = PackEmNorm >> 16u;
     float  NormalScale    = Mat.NormalScale;
 
-    // M38-2 (VIS-04): Separate clamped SampleGrad gradients from unclamped cotangent-frame gradients
-    float2 RawDUVdx = UVdx - UV;
-    float2 RawDUVdy = UVdy - UV;
+    // Separate clamped SampleGrad gradients from unclamped cotangent-frame gradients
     float2 dUVdx = clamp(RawDUVdx, -0.25, 0.25);
     float2 dUVdy = clamp(RawDUVdy, -0.25, 0.25);
     SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
@@ -380,6 +388,6 @@ FGBufferOutput MainPS(FVSOutput Input)
     Out.GBufferA = float4(Albedo, Metallic);
     Out.GBufferB = float4(EncodeOctNormal(WorldN), Roughness, PackedCoat);
     Out.GBufferC = float4(Emissive, 1.0);
-    Out.MotionVector = CurrUV - PrevUV;
+    Out.MotionVector = MV;
     return Out;
 }

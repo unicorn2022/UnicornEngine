@@ -8,6 +8,9 @@ struct FCascadedShadowData
 {
     FRDGTextureHandle ShadowAtlas;
     FRDGTextureHandle LocalShadowAtlas;
+    FRDGTextureHandle ContactShadowMask;
+    FRDGBufferHandle  VSMPageTable;
+    FRDGBufferHandle  VSMPhysicalPool;
     FRHIBufferRef ShadowDataBuffer;
     TArray<int32> PointLightShadowSlots;
 
@@ -111,7 +114,8 @@ public:
         const FSceneView& View,
         uint64 FrameIndex = 0,
         const TArray<struct FSkinnedShadowDrawItem>* SkinnedShadowItems = nullptr,
-        const class FGPUScene* GPUScene = nullptr);
+        const class FGPUScene* GPUScene = nullptr,
+        const class FVirtualShadowMapPass* OptionalVSM = nullptr);
 
     bool bUseGPUDriven = true;
     EShadowCullingContextMode CullingContextMode = EShadowCullingContextMode::SharedSequential;

@@ -47,8 +47,13 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
     float2 UVMin = float2(float(TileX), float(TileY)) / float2(float(PC.GridSizeX), float(PC.GridSizeY));
     float2 UVMax = float2(float(TileX + 1u), float(TileY + 1u)) / float2(float(PC.GridSizeX), float(PC.GridSizeY));
 
-    float ZNear = NearZ * pow(FarZ / NearZ, float(SliceZ) / float(PC.GridSizeZ));
-    float ZFar  = NearZ * pow(FarZ / NearZ, float(SliceZ + 1u) / float(PC.GridSizeZ));
+    // UE 5.9 LightGridCommon.ush offset-exponential Z-slicing (far slice extends for infinite Reversed-Z)
+    float Slice0Depth = max(NearZ * 10.0, 100.0);
+    float B = 1.0 / Slice0Depth;
+    float O = 1.0;
+    float S = float(PC.GridSizeZ) / log2(max(FarZ * B + O, 1.0001));
+    float ZNear = (SliceZ == 0u) ? NearZ : ((exp2(float(SliceZ) / S) - O) / B);
+    float ZFar  = (SliceZ + 1u >= PC.GridSizeZ) ? max(FarZ, 1.0e6) : ((exp2(float(SliceZ + 1u) / S) - O) / B);
 
     float3 R00 = ScreenUVToViewRay(float2(UVMin.x, UVMin.y), InvProj);
     float3 R10 = ScreenUVToViewRay(float2(UVMax.x, UVMin.y), InvProj);

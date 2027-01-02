@@ -54,8 +54,12 @@ void RecomputeSkinnedTangentsHalfEdgeCS(uint3 DTid : SV_DispatchThreadID)
     for (uint e = 0u; e < Valence; ++e)
     {
         FHalfEdgeTangentAdjGPU HE = AdjBuf.Load<FHalfEdgeTangentAdjGPU>((BaseEdge + e) * sizeof(FHalfEdgeTangentAdjGPU));
-        uint idxA = min(HE.NeighborVertA, PC.VertexCount - 1u);
-        uint idxB = min(HE.NeighborVertB, PC.VertexCount - 1u);
+        uint idxA = HE.NeighborVertA;
+        uint idxB = HE.NeighborVertB;
+        if (idxA >= PC.VertexCount || idxB >= PC.VertexCount || idxA == VertIdx || idxB == VertIdx)
+        {
+            continue;
+        }
 
         FSkinnedOutVertexGPU VA = SkinBuf.Load<FSkinnedOutVertexGPU>(idxA * sizeof(FSkinnedOutVertexGPU));
         FSkinnedOutVertexGPU VB = SkinBuf.Load<FSkinnedOutVertexGPU>(idxB * sizeof(FSkinnedOutVertexGPU));
@@ -71,14 +75,14 @@ void RecomputeSkinnedTangentsHalfEdgeCS(uint3 DTid : SV_DispatchThreadID)
         AccumB += (Edge2 * dUV1.x - Edge1 * dUV2.x) * InvDet;
     }
 
-    if (dot(AccumT, AccumT) < 1e-8)
+    float3 OrthoRaw = AccumT - N * dot(N, AccumT);
+    if (dot(OrthoRaw, OrthoRaw) < 1e-8)
     {
         float3 RefUp = (abs(N.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
-        AccumT = cross(RefUp, N);
-        AccumB = cross(N, AccumT);
+        OrthoRaw = cross(RefUp, N);
+        AccumB = cross(N, OrthoRaw);
     }
-
-    float3 OrthoT = normalize(AccumT - N * dot(N, AccumT));
+    float3 OrthoT = normalize(OrthoRaw);
     float Handedness = (dot(cross(N, OrthoT), AccumB) < 0.0) ? -1.0 : 1.0;
 
     FPackedTangent4GPU OutT;

@@ -63,9 +63,8 @@ void PrefilterSkyMip0CS(uint3 DTid : SV_DispatchThreadID)
     float3 Dir = DecodeOctNormal(UV);
     float3 SunDir = normalize(float3(PC.SunDirX, PC.SunDirY, PC.SunDirZ));
     float3 SunCol = float3(PC.SunColR, PC.SunColG, PC.SunColB);
-    // Exclude analytical sun disk from IBL (direct sun is already evaluated) and keep sky intensity bounded
-    float SkyInt = min(PC.SunIntensity, 2.0);
-    float3 Sky = EvalPhysicalSky(Dir, SunDir, SunCol, SkyInt, false) * 0.45;
+    // Exclude analytical sun disk from IBL (direct sun is already evaluated separately)
+    float3 Sky = EvalPhysicalSky(Dir, SunDir, SunCol, PC.SunIntensity, false);
 
     RWTexture2D<float4> Dst = BindlessStorageImages[NonUniformResourceIndex(PC.DstMipUavIdx)];
     Dst[DTid.xy] = float4(Sky, 1.0);
@@ -93,9 +92,14 @@ void PrefilterSkyGGXCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
-    const uint SampleCount = 32u;
+    const uint SampleCount = 128u;
     float3 Prefiltered = float3(0.0, 0.0, 0.0);
     float TotalWeight = 0.0;
+    uint SrcW = 128u, SrcH = 128u;
+    SrcTex.GetDimensions(SrcW, SrcH);
+    float A2 = max(PC.Roughness * PC.Roughness, 0.0025);
+    A2 = A2 * A2;
+    float OmegaTexel = (4.0 * PI) / max(float(SrcW * SrcH), 1.0);
 
     for (uint i = 0u; i < SampleCount; ++i)
     {
@@ -105,8 +109,14 @@ void PrefilterSkyGGXCS(uint3 DTid : SV_DispatchThreadID)
         float NdotL = saturate(dot(N, L));
         if (NdotL > 0.0)
         {
+            float NdotH = max(dot(N, H), 1e-4);
+            float VdotH = max(dot(V, H), 1e-4);
+            float D = D_GGX_UE59(A2, NdotH);
+            float Pdf = max((D * NdotH) / (4.0 * VdotH), 1e-6);
+            float OmegaSample = 1.0 / (float(SampleCount) * Pdf);
+            float MipLevel = clamp(0.5 * log2(max(OmegaSample / OmegaTexel, 1e-6)), 0.0, 0.0);
             float2 LUV = EncodeOctNormal(L);
-            Prefiltered += SrcTex.SampleLevel(LinSamp, LUV, 0).rgb * NdotL;
+            Prefiltered += SrcTex.SampleLevel(LinSamp, LUV, MipLevel).rgb * NdotL;
             TotalWeight += NdotL;
         }
     }
@@ -124,15 +134,16 @@ void IntegrateBRDFLUTCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
     float NdotV = max((float(DTid.x) + 0.5) / float(PC.DstSize), 1e-4);
-    float Roughness = max((float(DTid.y) + 0.5) / float(PC.DstSize), 0.04);
+    float Roughness = max((float(DTid.y) + 0.5) / float(PC.DstSize), 0.045);
 
     float3 V = float3(sqrt(max(1.0 - NdotV * NdotV, 0.0)), 0.0, NdotV);
     float3 N = float3(0.0, 0.0, 1.0);
 
     float A = 0.0;
     float B = 0.0;
-    const uint SampleCount = 64u;
-    float K = (Roughness * Roughness) * 0.5;
+    const uint SampleCount = 256u;
+    float Alpha = Roughness * Roughness;
+    float A2 = Alpha * Alpha;
 
     for (uint i = 0u; i < SampleCount; ++i)
     {
@@ -144,10 +155,9 @@ void IntegrateBRDFLUTCS(uint3 DTid : SV_DispatchThreadID)
         float VdotH = saturate(dot(V, H));
         if (NdotL > 0.0)
         {
-            float Gv = NdotV / max(NdotV * (1.0 - K) + K, 1e-6);
-            float Gl = NdotL / max(NdotL * (1.0 - K) + K, 1e-6);
-            float G = Gv * Gl;
-            float GVis = (G * VdotH) / max(NdotH * NdotV, 1e-6);
+            // UE 5.9 exact height-correlated Smith-GGX visibility (Heitz 2014)
+            float Vis = Vis_SmithJoint(A2, NdotV, NdotL);
+            float GVis = (4.0 * Vis * VdotH * NdotL) / max(NdotH, 1e-6);
             float Fc = pow(1.0 - VdotH, 5.0);
             A += (1.0 - Fc) * GVis;
             B += Fc * GVis;

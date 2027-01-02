@@ -1,4 +1,5 @@
 #include "CascadedShadowPass.h"
+#include "VirtualShadowMapPass.h"
 #include "GPUDrivenVisibilityPass.h"
 #include "GPUScene.h"
 #include "SkeletalSkinningPass.h"
@@ -123,7 +124,7 @@ namespace
 
         const float DepthRange = Radius * 2.0f + BackOffset + 1000.0f;
         OutTexelWorld = TexelWorld;
-        OutDepthRange = DepthRange;
+        OutDepthRange = DepthRange - 10.0f;
         OutEyePos = SnappedCenter - Dir * (Radius + BackOffset);
         const FMatrix LightView = FMatrix::LookAtLH(OutEyePos, SnappedCenter, UpHint);
         const FMatrix LightProj = FMatrix::OrthoReversedZ(-Radius, Radius, -Radius, Radius, 10.0f, DepthRange);
@@ -440,7 +441,7 @@ FCascadedShadowPass::FCascadedShadowPass()
         { "ShadowAtlas", LOCTEXT("Pin_ShadowAtlas", "CSM 阴影图集 (D32F)"), LOCTEXT("Pin_ShadowAtlas_D", "4096×4096 4 级联深度图集"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::D32_SFLOAT }
     };
     Desc.PrivateResources = {
-        { "ShadowDataBuffers[2]", LOCTEXT("Res_CSMData", "双缓冲阴影矩阵缓冲"), EPassResourceKind::Buffer, "2×4192B SSBO", 0, 2 * sizeof(FCSMShadowDataGPU), true },
+        { "ShadowDataBuffers[2]", LOCTEXT("Res_CSMData", "双缓冲阴影矩阵缓冲"), EPassResourceKind::Buffer, "2×4288B SSBO", 0, 2 * sizeof(FCSMShadowDataGPU), true },
         { "SharedCullCtx",        LOCTEXT("Res_ShadowCullCtx", "阴影剔除上下文 (1份或N份)"), EPassResourceKind::Buffer, "VisList/Args/Views/Readback", 0, 256 * 1024, true }
     };
 }
@@ -613,7 +614,8 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
     const FSceneView& View,
     uint64 FrameIndex,
     const TArray<FSkinnedShadowDrawItem>* SkinnedShadowItems,
-    const FGPUScene* GPUScene)
+    const FGPUScene* GPUScene,
+    const FVirtualShadowMapPass* OptionalVSM)
 {
     const uint32 Slot = static_cast<uint32>(FrameIndex % GMaxFramesInFlight);
     FrameSlot = Slot;
@@ -629,9 +631,23 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         AllocatePointShadowAtlasTiles(Scene.PointLights, View.CameraPosition, MaxPointShadowLights);
     const uint32 LocalShadowCount = static_cast<uint32>(TileAllocs.size());
 
+    const bool bHasVSM = (OptionalVSM != nullptr) && OptionalVSM->IsFrameVSMValid() &&
+                         (OptionalVSM->GetVirtualPageTableBuffer() != nullptr) &&
+                         (OptionalVSM->GetPhysicalDepthPoolBuffer() != nullptr);
+    const bool bHasContactMask = (OptionalVSM != nullptr) && OptionalVSM->GetFrameContactShadowMaskRDG().IsValid();
+    if (bHasVSM)
+    {
+        Out.VSMPageTable    = OptionalVSM->GetFramePageTableRDG();
+        Out.VSMPhysicalPool = OptionalVSM->GetFramePhysicalPoolRDG();
+    }
+    if (bHasContactMask)
+    {
+        Out.ContactShadowMask = OptionalVSM->GetFrameContactShadowMaskRDG();
+    }
+
     // Early-out when the scene has NO shadow-casting directional or local point lights (e.g. Cornell Box):
     // skip creating the 64 MB CSM_ShadowAtlas and skip the Shadow_CSM_Clear pass completely.
-    if (!bDirShadow && LocalShadowCount == 0)
+    if (!bDirShadow && LocalShadowCount == 0 && !bHasVSM && !bHasContactMask)
     {
         std::lock_guard<std::mutex> Lock(CullStatsMutex);
         LastCullStats = FShadowCullStats{};
@@ -754,18 +770,21 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
     FRDGBufferHandle SharedVisListH{};
     FRDGBufferHandle SharedVisCntH{};
     FRDGBufferHandle SharedTaskArgsH{};
+    FRDGBufferHandle SharedMaskedListH{};
+    FRDGBufferHandle SharedMaskedCntH{};
+    FRDGBufferHandle SharedMaskedTaskArgsH{};
     FRDGBufferHandle CullViewsH{};
     FRHIBufferRef ActiveCullViewsBuf = SharedCullCtx.ViewUniformBuffers[Slot];
     FRHIBufferRef ActiveReadbackBuf  = SharedCullCtx.ReadbackBuffers[Slot];
     if (bRunGPUDriven)
     {
-        SharedVisListH    = Builder.RegisterExternalBuffer("ShadowCull_VisListOrArgs",    SharedCullCtx.VisibleListOrArgsBuffer,    PostCullListAccess);
-        SharedVisCntH     = Builder.RegisterExternalBuffer("ShadowCull_VisCounts",        SharedCullCtx.VisibleCountBuffer,         PostCullCntAccess);
-        SharedTaskArgsH   = Builder.RegisterExternalBuffer("ShadowCull_MeshTaskArgs",     SharedCullCtx.MeshTaskArgsBuffer,         ERHIAccess::IndirectArgs);
-        Builder.RegisterExternalBuffer("ShadowCull_MaskedListOrArgs", SharedCullCtx.MaskedListOrArgsBuffer, PostCullListAccess);
-        Builder.RegisterExternalBuffer("ShadowCull_MaskedCounts",     SharedCullCtx.MaskedCountBuffer,      PostCullCntAccess);
-        Builder.RegisterExternalBuffer("ShadowCull_MaskedTaskArgs",   SharedCullCtx.MaskedMeshTaskArgsBuffer, ERHIAccess::IndirectArgs);
-        CullViewsH        = Builder.RegisterExternalBuffer("ShadowCull_Views",            ActiveCullViewsBuf,                       ERHIAccess::CopyDst);
+        SharedVisListH        = Builder.RegisterExternalBuffer("ShadowCull_VisListOrArgs",    SharedCullCtx.VisibleListOrArgsBuffer,    PostCullListAccess);
+        SharedVisCntH         = Builder.RegisterExternalBuffer("ShadowCull_VisCounts",        SharedCullCtx.VisibleCountBuffer,         PostCullCntAccess);
+        SharedTaskArgsH       = Builder.RegisterExternalBuffer("ShadowCull_MeshTaskArgs",     SharedCullCtx.MeshTaskArgsBuffer,         ERHIAccess::IndirectArgs);
+        SharedMaskedListH     = Builder.RegisterExternalBuffer("ShadowCull_MaskedListOrArgs", SharedCullCtx.MaskedListOrArgsBuffer,     PostCullListAccess);
+        SharedMaskedCntH      = Builder.RegisterExternalBuffer("ShadowCull_MaskedCounts",     SharedCullCtx.MaskedCountBuffer,          PostCullCntAccess);
+        SharedMaskedTaskArgsH = Builder.RegisterExternalBuffer("ShadowCull_MaskedTaskArgs",   SharedCullCtx.MaskedMeshTaskArgsBuffer,   ERHIAccess::IndirectArgs);
+        CullViewsH            = Builder.RegisterExternalBuffer("ShadowCull_Views",            ActiveCullViewsBuf,                       ERHIAccess::CopyDst);
     }
 
     TArray<FSkinnedShadowDrawItem> SkinnedCopy;
@@ -774,10 +793,18 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         SkinnedCopy = *SkinnedShadowItems;
     }
 
+    const FMatrix VSMLightVPForUpload = bHasVSM ? OptionalVSM->GetFrameLightViewProj() : FMatrix::Identity();
+    const float VSMHalfExtentForUpload = bHasVSM ? OptionalVSM->GetFrameHalfExtentCm() : 0.0f;
+    const uint32 VSMPageTableIdxForUpload = bHasVSM ? OptionalVSM->GetVirtualPageTableBuffer()->GetBindlessIndex() : UINT32_MAX;
+    const uint32 VSMPhysPoolIdxForUpload = bHasVSM ? OptionalVSM->GetPhysicalDepthPoolBuffer()->GetBindlessIndex() : UINT32_MAX;
+    const FRDGTextureHandle ContactMaskForUpload = Out.ContactShadowMask;
+
     // Shared upload + zero-stall readback lambda executed exactly once at the first shadow pass
     auto UploadFrameShadowData = [this, ActiveShadowBuf, ActiveCullViewsBuf, ActiveReadbackBuf, Slot,
                                   AtlasHandle, LocalAtlasHandle, CascadeVPs, Splits, CascadeTexelWorld, CascadeDepthRange,
                                   SunToLight, bDirShadow, LocalShadowCount, TileAllocs, LocalFaceVPs,
+                                  bHasVSM, bHasContactMask, VSMLightVPForUpload, VSMHalfExtentForUpload,
+                                  VSMPageTableIdxForUpload, VSMPhysPoolIdxForUpload, ContactMaskForUpload,
                                   CullViews = std::move(CullViews), bRunGPUDriven, bUseMeshNow, MeshletInstCount,
                                   ActiveViewCount, RequiredContexts, CullCtxBytes, ActiveMode]
                                   (FRDGPassExecuteContext& Ctx)
@@ -855,6 +882,16 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         H.LocalShadowAtlasTexIdx = LocalTex ? LocalTex->GetBindlessIndex() : UINT32_MAX;
         H.LocalShadowCount       = LocalShadowCount;
         H.LocalAtlasResolution   = static_cast<float>(LocalAtlasResolution);
+        H.VSMLightViewProj.StoreFrom(VSMLightVPForUpload);
+        H.VSMPageTableBufIdx      = bHasVSM ? VSMPageTableIdxForUpload : UINT32_MAX;
+        H.VSMPhysicalPoolBufIdx   = bHasVSM ? VSMPhysPoolIdxForUpload : UINT32_MAX;
+        auto ContactTex           = (bHasContactMask && ContactMaskForUpload.IsValid()) ? Ctx.GetTexture(ContactMaskForUpload) : nullptr;
+        H.ContactShadowMaskTexIdx = ContactTex ? ContactTex->GetBindlessIndex() : UINT32_MAX;
+        H.VSMVirtualPageDim       = FVirtualShadowMapPass::VirtualPageDim;
+        H.VSMPhysicalPoolPagesX   = FVirtualShadowMapPass::PhysicalPoolDimPx / 128u;
+        H.VSMPageTexelSize        = 128u;
+        H.VSMHalfExtentCm         = VSMHalfExtentForUpload;
+        H.VSMFlags                = (bHasVSM ? 1u : 0u) | (ContactTex ? 2u : 0u);
 
         const float InvLocalRes = 1.0f / static_cast<float>(LocalAtlasResolution);
         for (uint32 l = 0; l < LocalShadowCount && l < MaxPointShadowLights; ++l)
@@ -886,7 +923,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         }
     };
 
-    auto DrawShadowProxyFallback = [this](FRHICommandList& Cmd, const FMatrix& ViewProj, const FPrimitiveSceneProxy* Proxy)
+    auto DrawShadowProxyFallback = [this](FRHICommandList& Cmd, const FMatrix& ViewProj, const FPrimitiveSceneProxy* Proxy, bool bOrthoCascade)
     {
         if (!Proxy || !Proxy->bVisible || !Proxy->bCastShadow ||
             !Proxy->Mesh || !Proxy->Mesh->VertexBuffer || !Proxy->Mesh->IndexBuffer)
@@ -897,24 +934,25 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         const auto& Mats = Proxy->Mesh->RenderData.Materials;
         const FMatrix LightMVP = ViewProj * Proxy->LocalToWorld;
         const uint32 WrapSampIdx = LinearWrapSampler ? LinearWrapSampler->GetBindlessIndex() : 0u;
+        const uint32 OrthoFlag = bOrthoCascade ? 2u : 0u;
 
-        bool bHasMasked = false;
+        bool bHasMaskedOrTranslucent = false;
         for (const auto& M : Mats)
         {
-            if (M.bAlphaMasked) { bHasMasked = true; break; }
+            if (M.bAlphaMasked || M.IsTranslucent()) { bHasMaskedOrTranslucent = true; break; }
         }
 
         Cmd.BindVertexBuffer(Proxy->Mesh->VertexBuffer, 0);
         Cmd.BindIndexBuffer(Proxy->Mesh->IndexBuffer, 0, true);
 
-        if (!bHasMasked || LOD0.Sections.empty())
+        if (!bHasMaskedOrTranslucent || LOD0.Sections.empty())
         {
             FCSMDepthPC PC{};
             std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
             PC.AlbedoTexIdx = 0xFFFFu;
             PC.SamplerIdx   = WrapSampIdx;
             PC.AlphaCutoff  = 0.5f;
-            PC.Flags        = 0u;
+            PC.Flags        = OrthoFlag;
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.DrawIndexed(static_cast<uint32>(LOD0.Indices.size()), 1, 0);
             return;
@@ -923,9 +961,14 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         for (const auto& Sec : LOD0.Sections)
         {
             if (Sec.IndexCount == 0) continue;
+            if (Sec.MaterialIndex < Mats.size() && Mats[Sec.MaterialIndex].IsTranslucent())
+            {
+                continue;
+            }
             FCSMDepthPC PC{};
             std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
             PC.SamplerIdx = WrapSampIdx;
+            PC.Flags      = OrthoFlag;
             if (Sec.MaterialIndex < Mats.size() && Mats[Sec.MaterialIndex].bAlphaMasked)
             {
                 uint32 AlbedoIdx = 0xFFFFu;
@@ -936,16 +979,17 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                 }
                 PC.AlbedoTexIdx = AlbedoIdx;
                 PC.AlphaCutoff  = Mats[Sec.MaterialIndex].AlphaCutoff;
-                PC.Flags        = (AlbedoIdx != 0xFFFFu) ? 1u : 0u;
+                PC.Flags        = OrthoFlag | ((AlbedoIdx != 0xFFFFu) ? 1u : 0u);
             }
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.DrawIndexed(Sec.IndexCount, 1, Sec.FirstIndex);
         }
     };
 
-    auto DrawSkinnedShadowItems = [this](FRHICommandList& Cmd, const FMatrix& ViewProj, const TArray<FSkinnedShadowDrawItem>& Items)
+    auto DrawSkinnedShadowItems = [this](FRHICommandList& Cmd, const FMatrix& ViewProj, const TArray<FSkinnedShadowDrawItem>& Items, bool bOrthoCascade)
     {
         if (Items.empty() || !DepthPSO) return;
+        const uint32 OrthoFlag = bOrthoCascade ? 2u : 0u;
         Cmd.SetGraphicsPipeline(DepthPSO);
         for (const auto& Sk : Items)
         {
@@ -955,10 +999,10 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             const FMatrix LightMVP = ViewProj * Sk.LocalToWorld;
             FCSMDepthPC PC{};
             std::memcpy(PC.LightMVP, LightMVP.Data(), sizeof(PC.LightMVP));
-            PC.AlbedoTexIdx = 0xFFFFu;
+            PC.AlbedoTexIdx = Sk.AlbedoTexIdx;
             PC.SamplerIdx   = LinearWrapSampler ? LinearWrapSampler->GetBindlessIndex() : 0u;
-            PC.AlphaCutoff  = 0.5f;
-            PC.Flags        = 0u;
+            PC.AlphaCutoff  = Sk.AlphaCutoff;
+            PC.Flags        = OrthoFlag | ((Sk.bAlphaMasked && Sk.AlbedoTexIdx != 0xFFFFu) ? 1u : 0u);
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.DrawIndexed(Sk.IndexCount, 1u, Sk.FirstIndex);
         }
@@ -1131,8 +1175,9 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                                          ELoadOp DepthLoadOp,
                                          const FRHITextureRef& DepthTex,
                                          const FMatrix& ViewProj,
+                                         bool bOrthoCascade,
                                          const TArray<FSkinnedShadowDrawItem>* SkinnedPtr,
-                                         const std::function<void(FRHICommandList&, const FMatrix&, const TArray<FSkinnedShadowDrawItem>&)>& DrawSkinnedFn)
+                                         const std::function<void(FRHICommandList&, const FMatrix&, const TArray<FSkinnedShadowDrawItem>&, bool)>& DrawSkinnedFn)
     {
         FRHIRenderingInfo Info;
         Info.RenderArea = RenderArea;
@@ -1141,7 +1186,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         RecordDrawCulledView(Cmd, ViewIdx, 0u, VX, VY, VW, VH);
         if (SkinnedPtr && !SkinnedPtr->empty())
         {
-            DrawSkinnedFn(Cmd, ViewProj, *SkinnedPtr);
+            DrawSkinnedFn(Cmd, ViewProj, *SkinnedPtr, bOrthoCascade);
         }
         Cmd.EndRendering();
     };
@@ -1151,18 +1196,26 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
     // ------------------------------------------------------------------------
     if (bParallelMode)
     {
+        TArray<FRDGTextureUsage> UploadTexReads;
+        if (bHasContactMask && ContactMaskForUpload.IsValid())
+        {
+            UploadTexReads.push_back({ ContactMaskForUpload, ERHIAccess::SRVCompute });
+        }
         TArray<FRDGBufferUsage> CullWrites = {
-            { ShadowDataH,    ERHIAccess::CopyDst },
-            { CullViewsH,     ERHIAccess::CopyDst },
-            { SharedVisListH, ERHIAccess::UAVCompute },
-            { SharedVisCntH,  ERHIAccess::UAVCompute }
+            { ShadowDataH,       ERHIAccess::CopyDst },
+            { CullViewsH,        ERHIAccess::CopyDst },
+            { SharedVisListH,    ERHIAccess::UAVCompute },
+            { SharedVisCntH,     ERHIAccess::UAVCompute },
+            { SharedMaskedListH, ERHIAccess::UAVCompute },
+            { SharedMaskedCntH,  ERHIAccess::UAVCompute }
         };
         if (bUseMeshNow)
         {
-            CullWrites.push_back({ SharedTaskArgsH, ERHIAccess::UAVCompute });
+            CullWrites.push_back({ SharedTaskArgsH,       ERHIAccess::UAVCompute });
+            CullWrites.push_back({ SharedMaskedTaskArgsH, ERHIAccess::UAVCompute });
         }
 
-        Builder.AddPass("Shadow_ParallelCull", {}, {}, {}, CullWrites,
+        Builder.AddPass("Shadow_ParallelCull", UploadTexReads, {}, {}, CullWrites,
             [this, GPUScene, ActiveCullViewsBuf, ActiveReadbackBuf, UploadFrameShadowData,
              bUseMeshNow, MeshletInstCount, SlotCap, FirstCullView, NumCullViews, ActiveViewCount,
              PostCullListAccess, PostCullCntAccess](FRDGPassExecuteContext& Ctx)
@@ -1251,6 +1304,10 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
         {
             TArray<FRDGTextureUsage> TexReads;
             if (c > 0) TexReads.push_back({ AtlasHandle, ERHIAccess::DSVWrite });
+            if (!bParallelMode && c == 0 && bHasContactMask && ContactMaskForUpload.IsValid())
+            {
+                TexReads.push_back({ ContactMaskForUpload, ERHIAccess::SRVCompute });
+            }
             TArray<FRDGTextureUsage> TexWrites = { { AtlasHandle, ERHIAccess::DSVWrite } };
 
             TArray<FRDGBufferUsage> BufReads;
@@ -1260,23 +1317,40 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             {
                 if (bParallelMode)
                 {
-                    BufReads.push_back({ CullViewsH,     ERHIAccess::SRVGraphics });
-                    BufReads.push_back({ SharedVisListH, PostCullListAccess });
-                    BufReads.push_back({ SharedVisCntH,  PostCullCntAccess });
-                    if (bUseMeshNow) BufReads.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+                    BufReads.push_back({ CullViewsH,        ERHIAccess::SRVGraphics });
+                    BufReads.push_back({ SharedVisListH,    PostCullListAccess });
+                    BufReads.push_back({ SharedVisCntH,     PostCullCntAccess });
+                    BufReads.push_back({ SharedMaskedListH, PostCullListAccess });
+                    BufReads.push_back({ SharedMaskedCntH,  PostCullCntAccess });
+                    if (bUseMeshNow)
+                    {
+                        BufReads.push_back({ SharedTaskArgsH,       ERHIAccess::IndirectArgs });
+                        BufReads.push_back({ SharedMaskedTaskArgsH, ERHIAccess::IndirectArgs });
+                    }
                 }
                 else
                 {
                     if (c == 0) BufWrites.push_back({ CullViewsH, ERHIAccess::CopyDst });
                     else        BufReads.push_back({ CullViewsH, ERHIAccess::SRVCompute });
-                    BufWrites.push_back({ SharedVisListH, ERHIAccess::UAVCompute });
-                    BufWrites.push_back({ SharedVisCntH,  ERHIAccess::UAVCompute });
-                    if (bUseMeshNow) BufWrites.push_back({ SharedTaskArgsH, ERHIAccess::UAVCompute });
+                    BufWrites.push_back({ SharedVisListH,    ERHIAccess::UAVCompute });
+                    BufWrites.push_back({ SharedVisCntH,     ERHIAccess::UAVCompute });
+                    BufWrites.push_back({ SharedMaskedListH, ERHIAccess::UAVCompute });
+                    BufWrites.push_back({ SharedMaskedCntH,  ERHIAccess::UAVCompute });
+                    if (bUseMeshNow)
+                    {
+                        BufWrites.push_back({ SharedTaskArgsH,       ERHIAccess::UAVCompute });
+                        BufWrites.push_back({ SharedMaskedTaskArgsH, ERHIAccess::UAVCompute });
+                    }
                 }
             }
 
             if (!bParallelMode && bRunGPUDriven)
             {
+                TArray<FRDGTextureUsage> CullTexReads;
+                if (c == 0 && bHasContactMask && ContactMaskForUpload.IsValid())
+                {
+                    CullTexReads.push_back({ ContactMaskForUpload, ERHIAccess::SRVCompute });
+                }
                 TArray<FRDGBufferUsage> CullBufReads;
                 TArray<FRDGBufferUsage> CullBufWrites;
                 if (c == 0)
@@ -1288,11 +1362,17 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                 {
                     CullBufReads.push_back({ CullViewsH, ERHIAccess::SRVCompute });
                 }
-                CullBufWrites.push_back({ SharedVisListH, PostCullListAccess });
-                CullBufWrites.push_back({ SharedVisCntH,  PostCullCntAccess });
-                if (bUseMeshNow) CullBufWrites.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+                CullBufWrites.push_back({ SharedVisListH,    PostCullListAccess });
+                CullBufWrites.push_back({ SharedVisCntH,     PostCullCntAccess });
+                CullBufWrites.push_back({ SharedMaskedListH, PostCullListAccess });
+                CullBufWrites.push_back({ SharedMaskedCntH,  PostCullCntAccess });
+                if (bUseMeshNow)
+                {
+                    CullBufWrites.push_back({ SharedTaskArgsH,       ERHIAccess::IndirectArgs });
+                    CullBufWrites.push_back({ SharedMaskedTaskArgsH, ERHIAccess::IndirectArgs });
+                }
 
-                Builder.AddPass(FString(GCascadePassNames[c]) + "_Cull", {}, {}, CullBufReads, CullBufWrites,
+                Builder.AddPass(FString(GCascadePassNames[c]) + "_Cull", CullTexReads, {}, CullBufReads, CullBufWrites,
                     [c, UploadFrameShadowData, RecordSharedSequentialCull](FRDGPassExecuteContext& Ctx)
                 {
                     if (c == 0) UploadFrameShadowData(Ctx);
@@ -1300,11 +1380,17 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                 });
 
                 TArray<FRDGBufferUsage> RastBufReads = {
-                    { CullViewsH,     ERHIAccess::SRVGraphics },
-                    { SharedVisListH, PostCullListAccess },
-                    { SharedVisCntH,  PostCullCntAccess }
+                    { CullViewsH,        ERHIAccess::SRVGraphics },
+                    { SharedVisListH,    PostCullListAccess },
+                    { SharedVisCntH,     PostCullCntAccess },
+                    { SharedMaskedListH, PostCullListAccess },
+                    { SharedMaskedCntH,  PostCullCntAccess }
                 };
-                if (bUseMeshNow) RastBufReads.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+                if (bUseMeshNow)
+                {
+                    RastBufReads.push_back({ SharedTaskArgsH,       ERHIAccess::IndirectArgs });
+                    RastBufReads.push_back({ SharedMaskedTaskArgsH, ERHIAccess::IndirectArgs });
+                }
 
                 Builder.AddPass(FString(GCascadePassNames[c]) + "_Raster", TexReads, TexWrites, RastBufReads, {},
                     [this, c, AtlasHandle, RecordSharedSequentialRaster, DrawSkinnedShadowItems,
@@ -1318,7 +1404,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                     const FIntPoint Area{ static_cast<int32>(AtlasResolution), static_cast<int32>(AtlasResolution) };
                     RecordSharedSequentialRaster(
                         Ctx.RHICmdList, c, Area, QX, QY, QuadrantRes, QuadrantRes,
-                        LoadOp, AtlasTex, CascadeVPs[c], &SkinnedCopy, DrawSkinnedShadowItems);
+                        LoadOp, AtlasTex, CascadeVPs[c], true, &SkinnedCopy, DrawSkinnedShadowItems);
                 });
                 continue;
             }
@@ -1350,7 +1436,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                     RecordDrawCulledView(Cmd, c, c, QX, QY, QuadrantRes, QuadrantRes);
                     if (!SkinnedCopy.empty())
                     {
-                        DrawSkinnedShadowItems(Cmd, CascadeVPs[c], SkinnedCopy);
+                        DrawSkinnedShadowItems(Cmd, CascadeVPs[c], SkinnedCopy, true);
                     }
                     Cmd.EndRendering();
                 }
@@ -1367,9 +1453,9 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                     Cmd.SetScissor(static_cast<int32>(QX), static_cast<int32>(QY), QuadrantRes, QuadrantRes);
                     for (const auto& Proxy : Scene.Primitives)
                     {
-                        DrawShadowProxyFallback(Cmd, CascadeVPs[c], Proxy.get());
+                        DrawShadowProxyFallback(Cmd, CascadeVPs[c], Proxy.get(), true);
                     }
-                    DrawSkinnedShadowItems(Cmd, CascadeVPs[c], SkinnedCopy);
+                    DrawSkinnedShadowItems(Cmd, CascadeVPs[c], SkinnedCopy, true);
                     Cmd.EndRendering();
                 }
             });
@@ -1377,11 +1463,16 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
     }
     else
     {
+        TArray<FRDGTextureUsage> ClearTexReads;
+        if (!bParallelMode && bHasContactMask && ContactMaskForUpload.IsValid())
+        {
+            ClearTexReads.push_back({ ContactMaskForUpload, ERHIAccess::SRVCompute });
+        }
         TArray<FRDGBufferUsage> BufWrites = {};
         if (!bParallelMode) BufWrites.push_back({ ShadowDataH, ERHIAccess::CopyDst });
         if (bRunGPUDriven && !bParallelMode) BufWrites.push_back({ CullViewsH, ERHIAccess::CopyDst });
 
-        Builder.AddPass("Shadow_CSM_Clear", {}, { { AtlasHandle, ERHIAccess::DSVWrite } }, {}, BufWrites,
+        Builder.AddPass("Shadow_CSM_Clear", ClearTexReads, { { AtlasHandle, ERHIAccess::DSVWrite } }, {}, BufWrites,
             [AtlasHandle, UploadFrameShadowData, bParallelMode](FRDGPassExecuteContext& Ctx)
         {
             if (!bParallelMode)
@@ -1415,17 +1506,29 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
             {
                 if (bParallelMode)
                 {
-                    BufReads.push_back({ CullViewsH,     ERHIAccess::SRVGraphics });
-                    BufReads.push_back({ SharedVisListH, PostCullListAccess });
-                    BufReads.push_back({ SharedVisCntH,  PostCullCntAccess });
-                    if (bUseMeshNow) BufReads.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+                    BufReads.push_back({ CullViewsH,        ERHIAccess::SRVGraphics });
+                    BufReads.push_back({ SharedVisListH,    PostCullListAccess });
+                    BufReads.push_back({ SharedVisCntH,     PostCullCntAccess });
+                    BufReads.push_back({ SharedMaskedListH, PostCullListAccess });
+                    BufReads.push_back({ SharedMaskedCntH,  PostCullCntAccess });
+                    if (bUseMeshNow)
+                    {
+                        BufReads.push_back({ SharedTaskArgsH,       ERHIAccess::IndirectArgs });
+                        BufReads.push_back({ SharedMaskedTaskArgsH, ERHIAccess::IndirectArgs });
+                    }
                 }
                 else
                 {
                     BufReads.push_back({ CullViewsH, ERHIAccess::SRVCompute });
-                    BufWrites.push_back({ SharedVisListH, ERHIAccess::UAVCompute });
-                    BufWrites.push_back({ SharedVisCntH,  ERHIAccess::UAVCompute });
-                    if (bUseMeshNow) BufWrites.push_back({ SharedTaskArgsH, ERHIAccess::UAVCompute });
+                    BufWrites.push_back({ SharedVisListH,    ERHIAccess::UAVCompute });
+                    BufWrites.push_back({ SharedVisCntH,     ERHIAccess::UAVCompute });
+                    BufWrites.push_back({ SharedMaskedListH, ERHIAccess::UAVCompute });
+                    BufWrites.push_back({ SharedMaskedCntH,  ERHIAccess::UAVCompute });
+                    if (bUseMeshNow)
+                    {
+                        BufWrites.push_back({ SharedTaskArgsH,       ERHIAccess::UAVCompute });
+                        BufWrites.push_back({ SharedMaskedTaskArgsH, ERHIAccess::UAVCompute });
+                    }
                 }
             }
 
@@ -1440,10 +1543,16 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
 
                     TArray<FRDGBufferUsage> CullBufReads = { { CullViewsH, ERHIAccess::SRVCompute } };
                     TArray<FRDGBufferUsage> CullBufWrites = {
-                        { SharedVisListH, PostCullListAccess },
-                        { SharedVisCntH,  PostCullCntAccess }
+                        { SharedVisListH,    PostCullListAccess },
+                        { SharedVisCntH,     PostCullCntAccess },
+                        { SharedMaskedListH, PostCullListAccess },
+                        { SharedMaskedCntH,  PostCullCntAccess }
                     };
-                    if (bUseMeshNow) CullBufWrites.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+                    if (bUseMeshNow)
+                    {
+                        CullBufWrites.push_back({ SharedTaskArgsH,       ERHIAccess::IndirectArgs });
+                        CullBufWrites.push_back({ SharedMaskedTaskArgsH, ERHIAccess::IndirectArgs });
+                    }
 
                     Builder.AddPass(BaseName + "_Cull", {}, {}, CullBufReads, CullBufWrites,
                         [ViewIdx, RecordSharedSequentialCull](FRDGPassExecuteContext& Ctx)
@@ -1454,11 +1563,17 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                     TArray<FRDGTextureUsage> FaceReads;
                     if (l > 0 || f > 0) FaceReads.push_back({ LocalAtlasHandle, ERHIAccess::DSVWrite });
                     TArray<FRDGBufferUsage> RastBufReads = {
-                        { CullViewsH,     ERHIAccess::SRVGraphics },
-                        { SharedVisListH, PostCullListAccess },
-                        { SharedVisCntH,  PostCullCntAccess }
+                        { CullViewsH,        ERHIAccess::SRVGraphics },
+                        { SharedVisListH,    PostCullListAccess },
+                        { SharedVisCntH,     PostCullCntAccess },
+                        { SharedMaskedListH, PostCullListAccess },
+                        { SharedMaskedCntH,  PostCullCntAccess }
                     };
-                    if (bUseMeshNow) RastBufReads.push_back({ SharedTaskArgsH, ERHIAccess::IndirectArgs });
+                    if (bUseMeshNow)
+                    {
+                        RastBufReads.push_back({ SharedTaskArgsH,       ERHIAccess::IndirectArgs });
+                        RastBufReads.push_back({ SharedMaskedTaskArgsH, ERHIAccess::IndirectArgs });
+                    }
 
                     Builder.AddPass(BaseName + "_Raster", FaceReads, TexWrites, RastBufReads, {},
                         [this, l, f, FlatIdx, ViewIdx, LoadOp, LocalAtlasHandle, TileAllocs, LocalFaceVPs,
@@ -1470,7 +1585,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                         const FIntPoint Area{ static_cast<int32>(LocalAtlasResolution), static_cast<int32>(LocalAtlasResolution) };
                         RecordSharedSequentialRaster(
                             Ctx.RHICmdList, ViewIdx, Area, Alloc.FaceX[f], Alloc.FaceY[f], Alloc.TileSizePx, Alloc.TileSizePx,
-                            LoadOp, LocalTex, LocalFaceVPs[FlatIdx], &SkinnedCopy, DrawSkinnedShadowItems);
+                            LoadOp, LocalTex, LocalFaceVPs[FlatIdx], false, &SkinnedCopy, DrawSkinnedShadowItems);
                     });
                 }
                 continue;
@@ -1498,7 +1613,7 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                         RecordDrawCulledView(Cmd, ViewIdx, ViewIdx, Alloc.FaceX[f], Alloc.FaceY[f], Alloc.TileSizePx, Alloc.TileSizePx);
                         if (!SkinnedCopy.empty())
                         {
-                            DrawSkinnedShadowItems(Cmd, LocalFaceVPs[l * 6u + f], SkinnedCopy);
+                            DrawSkinnedShadowItems(Cmd, LocalFaceVPs[l * 6u + f], SkinnedCopy, false);
                         }
                     }
                     Cmd.EndRendering();
@@ -1522,11 +1637,11 @@ FCascadedShadowData FCascadedShadowPass::AddToRDG(
                                        Alloc.TileSizePx, Alloc.TileSizePx);
                         for (const auto& Proxy : Scene.Primitives)
                         {
-                            DrawShadowProxyFallback(Cmd, LocalFaceVPs[FlatIdx], Proxy.get());
+                            DrawShadowProxyFallback(Cmd, LocalFaceVPs[FlatIdx], Proxy.get(), false);
                         }
                         if (!SkinnedCopy.empty())
                         {
-                            DrawSkinnedShadowItems(Cmd, LocalFaceVPs[FlatIdx], SkinnedCopy);
+                            DrawSkinnedShadowItems(Cmd, LocalFaceVPs[FlatIdx], SkinnedCopy, false);
                         }
                         Cmd.EndRendering();
                     }

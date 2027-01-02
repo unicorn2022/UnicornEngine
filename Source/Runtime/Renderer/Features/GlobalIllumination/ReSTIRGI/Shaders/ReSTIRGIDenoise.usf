@@ -27,6 +27,7 @@ struct FReservoir
     float  W;
     float3 VisiblePos;
     uint   Valid;
+    uint   Flags;
 };
 
 FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index, float3 ReconstructedVisPos)
@@ -41,6 +42,7 @@ FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index, float3 Reconstructed
     R.W              = H.W;
     R.VisiblePos     = H.VisiblePos;
     R.Valid          = H.Valid;
+    R.Flags          = H.Age;
     return R;
 }
 
@@ -75,23 +77,37 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID)
 
     if (R.Valid != 0u && R.W > 0.0)
     {
-        float3 ToS = R.SamplePos - R.VisiblePos;
-        float DistSq = dot(ToS, ToS);
-        if (DistSq > 1e-2)
+        if ((R.Flags & 2u) != 0u)
         {
-            float Dist = sqrt(DistSq);
-            float3 Dir = ToS / Dist;
+            float3 Dir = -R.SampleNormal;
             float NdotL = max(dot(DN.yzw, Dir), 0.0);
             float3 Irr = R.SampleRadiance * (NdotL * R.W / PI);
             if (all(isfinite(Irr)))
             {
                 OutIrr = Irr;
-                DiffHitDistCm = clamp(Dist, 0.5, 10000.0);
+                DiffHitDistCm = 10000.0;
+            }
+        }
+        else
+        {
+            float3 ToS = R.SamplePos - R.VisiblePos;
+            float DistSq = dot(ToS, ToS);
+            if (DistSq > 1e-2)
+            {
+                float Dist = sqrt(DistSq);
+                float3 Dir = ToS / Dist;
+                float NdotL = max(dot(DN.yzw, Dir), 0.0);
+                float3 Irr = R.SampleRadiance * (NdotL * R.W / PI);
+                if (all(isfinite(Irr)))
+                {
+                    OutIrr = Irr;
+                    DiffHitDistCm = clamp(Dist, 0.5, 10000.0);
+                }
             }
         }
     }
 
     float Luma = dot(OutIrr, float3(0.2126, 0.7152, 0.0722));
-    OutIrr *= ComputeWaveBoilingSuppressionFactor(Luma, 8.0);
+    OutIrr *= ComputeWaveBoilingSuppressionFactor(Luma, 12.0);
     OutFinal[DTid.xy] = float4(OutIrr, DiffHitDistCm);
 }

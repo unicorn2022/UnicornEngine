@@ -111,11 +111,26 @@ float RPT_GGXDistribution(float NdotH, float Alpha)
     return A2 / max(PI * D * D, 1e-7);
 }
 
+float3 RPT_BlendAngleCorrectedNormals(float3 BaseN, float3 DetailN)
+{
+    float3 T = BaseN + float3(0.0, 0.0, 1.0);
+    float3 U = DetailN * float3(-1.0, -1.0, 1.0);
+    return normalize(T * dot(T, U) - U * T.z);
+}
+
+float RPT_ComputeCoatProb(float NdotV, float ClearCoat)
+{
+    if (ClearCoat <= 0.001) return 0.0;
+    float CoatF = F_Schlick_UE59(float3(0.04, 0.04, 0.04), saturate(NdotV)).x;
+    return clamp(saturate(ClearCoat) * CoatF * 2.0, 0.05, 0.5);
+}
+
 float3 RPT_EvalPBR_BSDF_Cos(
     float3 N, float3 V, float3 L,
     float3 BaseColor, float Metallic, float Roughness,
     out float OutSpecPdf, out float OutDiffPdf,
-    float ClearCoat = 0.0, float ClearCoatRoughness = 0.08)
+    float ClearCoat, float ClearCoatRoughness,
+    out float OutCoatPdf)
 {
     float NdotL = max(dot(N, L), 0.0);
     float NdotV = max(dot(N, V), 1e-4);
@@ -123,43 +138,44 @@ float3 RPT_EvalPBR_BSDF_Cos(
     {
         OutSpecPdf = 0.0;
         OutDiffPdf = 0.0;
+        OutCoatPdf = 0.0;
         return float3(0.0, 0.0, 0.0);
     }
 
-    float R = clamp(Roughness, 0.05, 1.0);
+    float R = clamp(Roughness, 0.045, 1.0);
     float Alpha = R * R;
+    float A2 = Alpha * Alpha;
     float3 H = normalize(V + L);
     float NdotH = max(dot(N, H), 0.0);
     float HdotV = max(dot(H, V), 0.0);
-    float HdotL = max(dot(H, L), 0.0);
 
     float3 F0 = lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic);
-    float D = RPT_GGXDistribution(NdotH, Alpha);
-    float G = RPT_SmithG2GGXCorrelated(NdotV, NdotL, Alpha);
-    float G1V = RPT_SmithG1GGX(NdotV, Alpha);
-    float3 F = FresnelSchlick(HdotV, F0);
+    float D = D_GGX_UE59(A2, NdotH);
+    float Vis = Vis_SmithJoint(A2, NdotV, NdotL);
+    float G1V = (2.0 * NdotV) / max(NdotV + sqrt(A2 + (1.0 - A2) * NdotV * NdotV), 1e-6);
+    float3 F = F_Schlick_UE59(F0, HdotV);
 
-    float3 EnvSingle = EnvBRDFApprox(float3(1.0, 1.0, 1.0), R, NdotV);
-    float Ems = clamp(EnvSingle.x, 0.05, 1.0);
-    float3 EnergyComp = 1.0 + F0 * (1.0 / Ems - 1.0);
-
-    float3 Spec = ((D * G * F) / max(4.0 * NdotV * NdotL, 1e-4)) * EnergyComp;
-    float3 KD = (1.0 - F) * (1.0 - Metallic);
-    float3 Diff = KD * (BaseColor / PI);
+    FBxDFEnergyTerms Energy = ComputeGGXSpecEnergyTerms(R, NdotV, F0);
+    float3 Spec = (D * Vis * F) * Energy.W;
+    float3 Diff = (BaseColor * (1.0 - Metallic) / PI) * ComputeEnergyPreservation(Energy);
     float3 Total = (Diff + Spec) * NdotL;
 
+    OutCoatPdf = 0.0;
     if (ClearCoat > 0.001)
     {
         float CoatFactor = saturate(ClearCoat);
-        float CoatR = clamp(ClearCoatRoughness, 0.05, 1.0);
+        float CoatR = clamp(ClearCoatRoughness, 0.045, 1.0);
         float CoatA = CoatR * CoatR;
-        float Dc = RPT_GGXDistribution(NdotH, CoatA);
-        float Gc = RPT_SmithG2GGXCorrelated(NdotV, NdotL, CoatA);
-        float FcV = FresnelSchlick(HdotV, float3(0.04, 0.04, 0.04)).x;
-        float FcL = FresnelSchlick(HdotL, float3(0.04, 0.04, 0.04)).x;
-        float BaseAtten = (1.0 - CoatFactor * FcV) * (1.0 - CoatFactor * FcL);
-        float3 CoatSpec = (Dc * Gc * FcV) / max(4.0 * NdotV * NdotL, 1e-4) * NdotL * CoatFactor;
+        float CoatA2 = CoatA * CoatA;
+        float Dc = D_GGX_UE59(CoatA2, NdotH);
+        float Visc = Vis_SmithJoint(CoatA2, NdotV, NdotL);
+        float CoatG1V = (2.0 * NdotV) / max(NdotV + sqrt(CoatA2 + (1.0 - CoatA2) * NdotV * NdotV), 1e-6);
+        float CoatF = F_Schlick_UE59(float3(0.04, 0.04, 0.04), HdotV).x;
+        FBxDFEnergyTerms CoatEnergy = ComputeGGXSpecEnergyTerms(CoatR, NdotV, float3(0.04, 0.04, 0.04));
+        float BaseAtten = saturate(1.0 - CoatFactor * CoatF);
+        float3 CoatSpec = (Dc * Visc * CoatF * CoatEnergy.W.x) * NdotL * CoatFactor;
         Total = Total * BaseAtten + CoatSpec;
+        OutCoatPdf = (Dc * CoatG1V) / max(4.0 * NdotV, 1e-5);
     }
 
     OutSpecPdf = (D * G1V) / max(4.0 * NdotV, 1e-5);
@@ -190,7 +206,7 @@ bool RPT_SampleEmissiveTriangle(
     uint Lo = 0u;
     uint Hi = Count - 1u;
     [loop]
-    for (uint iter = 0u; iter < 18u && Lo < Hi; ++iter)
+    for (uint iter = 0u; iter < 24u && Lo < Hi; ++iter)
     {
         uint Mid = (Lo + Hi) >> 1u;
         FGPUEmissiveTriangle MidTri = EmBuf.Load<FGPUEmissiveTriangle>(Mid * sizeof(FGPUEmissiveTriangle));
@@ -252,7 +268,7 @@ void RPT_ApplyDecals(
             continue;
         }
         float ZFade = smoothstep(1.0, 0.70, abs(LocalPos.z));
-        float AngleFade = smoothstep(0.15, 0.55, abs(dot(N, normalize(DE.UpStyle.xyz))));
+        float AngleFade = smoothstep(0.15, 0.55, saturate(dot(N, normalize(DE.UpStyle.xyz))));
         float2 P = LocalPos.xy;
         float2 DecalUV = P * 0.5 + 0.5;
         float R = length(P);
@@ -263,6 +279,7 @@ void RPT_ApplyDecals(
         float TargetRough = DE.RoughMetal.x;
         float TargetMetal = DE.RoughMetal.y;
         uint AlbedoTexIdx = DE.TexBlend[0];
+        uint NormalTexIdx = DE.TexBlend[1];
         uint ORMTexIdx    = DE.TexBlend[2];
         uint BlendMode    = DE.TexBlend[3];
 
@@ -300,12 +317,12 @@ void RPT_ApplyDecals(
             float NVal = RPT_Noise2D(P * 3.0 + 7.4) * 0.65 + RPT_Noise2D(P * 7.2) * 0.35;
             Pattern = smoothstep(0.92, 0.45, R + (NVal - 0.5) * 0.55);
             DecalCol = BaseColor * lerp(1.0, 0.48, Pattern);
-            TargetMetal = 0.05;
+            TargetMetal = 0.0;
         }
         if (ORMTexIdx != 0xFFFFu)
         {
             float4 ORM = BindlessTextures[NonUniformResourceIndex(ORMTexIdx)].SampleLevel(LinSamp, DecalUV, 0.0);
-            TargetRough = clamp(TargetRough * ORM.g, 0.04, 1.0);
+            TargetRough = clamp(TargetRough * ORM.g, 0.045, 1.0);
             TargetMetal = clamp(TargetMetal * ORM.b, 0.0, 1.0);
         }
         float Alpha = saturate(Pattern * DE.ColOpacity.w * ZFade * AngleFade);
@@ -320,6 +337,15 @@ void RPT_ApplyDecals(
                 BaseColor = lerp(BaseColor, DecalCol, Alpha);
                 Roughness = lerp(Roughness, TargetRough, Alpha);
                 Metallic  = lerp(Metallic, TargetMetal, Alpha);
+            }
+            if (NormalTexIdx != 0xFFFFu)
+            {
+                float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleLevel(LinSamp, DecalUV, 0.0).xyz * 2.0 - 1.0;
+                float3 DecalT = normalize(float3(InvDecal[0][0], InvDecal[0][1], InvDecal[0][2]) + float3(1e-6, 0.0, 0.0));
+                DecalT = normalize(DecalT - N * dot(N, DecalT) + float3(1e-6, 0.0, 0.0));
+                float3 DecalB = cross(N, DecalT);
+                float3 BlendedTS = RPT_BlendAngleCorrectedNormals(float3(0.0, 0.0, 1.0), normalize(float3(NMap.xy * Alpha, max(NMap.z, 1e-4))));
+                N = normalize(DecalT * BlendedTS.x + DecalB * BlendedTS.y + N * BlendedTS.z);
             }
         }
     }
@@ -427,8 +453,9 @@ float RPT_ComputeTargetPdf(
         if (dot(Res.RcNormal, -Dir) <= 0.0) return 0.0;
     }
 
-    float SpecPdf, DiffPdf;
-    float3 BSDF = RPT_EvalPBR_BSDF_Cos(Surf.Normal, ViewDir, Dir, Surf.BaseColor, Surf.Metallic, Surf.Roughness, SpecPdf, DiffPdf);
+    float SpecPdf, DiffPdf, CoatPdf;
+    float3 BSDF = RPT_EvalPBR_BSDF_Cos(Surf.Normal, ViewDir, Dir, Surf.BaseColor, Surf.Metallic, Surf.Roughness,
+        SpecPdf, DiffPdf, Surf.ClearCoat, Surf.ClearCoatRoughness, CoatPdf);
     return RPT_Luminance(BSDF * Res.RcRadiance * Surf.PsrThroughput);
 }
 

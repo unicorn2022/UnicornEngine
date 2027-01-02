@@ -88,7 +88,7 @@ bool EvalRayQueryAlphaMaskCandidateWithSkinned(
     float2 HitUV = V0.UV * W0 + V1.UV * Bary.x + V2.UV * Bary.y;
 
     float Cutoff = float(Mat.Flags >> 16u) / 65535.0;
-    float Alpha = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, HitUV, 1.0).a;
+    float Alpha = BindlessTextures[NonUniformResourceIndex(AlbedoIdx)].SampleLevel(RepSamp, HitUV, 0.0).a;
     return (Alpha >= Cutoff);
 }
 
@@ -216,7 +216,8 @@ bool LoadSkinnedRTHitFull(
             {
                 float3 T = normalize((E1 * D2.y - E2 * D1.y) / Det);
                 T = normalize(T - WorldN * dot(WorldN, T));
-                float3 B = cross(WorldN, T);
+                float Handedness = (Det < 0.0) ? -1.0 : 1.0;
+                float3 B = cross(WorldN, T) * Handedness;
                 WorldN = normalize(T * NMap.x + B * NMap.y + WorldN * NMap.z);
             }
         }
@@ -238,6 +239,27 @@ bool LoadSkinnedRTHitFull(
     OutAlbedo = Albedo;
     OutRoughness = clamp(SInfo.Roughness, 0.05, 1.0);
     return true;
+}
+
+bool LoadSkinnedRTHitMaterial(
+    uint InstIdx,
+    uint PrimIdx,
+    float2 Bary,
+    float3 RayDir,
+    uint SkinnedRTInstBufIdx,
+    uint SkinnedRTInstCount,
+    SamplerState RepSamp,
+    out float3 OutWorldNormal,
+    out float3 OutAlbedo,
+    out float OutMetallic,
+    out float OutRoughness,
+    out float3 OutEmissive)
+{
+    float DummyA;
+    return LoadSkinnedRTHitFull(
+        InstIdx, PrimIdx, Bary, RayDir,
+        SkinnedRTInstBufIdx, SkinnedRTInstCount, RepSamp,
+        OutWorldNormal, OutAlbedo, OutMetallic, OutRoughness, OutEmissive, DummyA);
 }
 
 bool LoadSkinnedRTHit(

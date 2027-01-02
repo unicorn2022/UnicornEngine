@@ -36,12 +36,12 @@ namespace
     {
         uint32 ViewBufIdx;
         uint32 SrcRadIdx;
-        uint32 MomentsIdx;
+        uint32 SrcVarIdx;
         uint32 DepthNormIdx;
         uint32 OutRadUavIdx;
+        uint32 OutVarUavIdx;
         uint32 StepSize;
-        uint32 Pad0;
-        uint32 Pad1;
+        uint32 bPrefilterFromMoments;
     };
 }
 
@@ -167,7 +167,8 @@ FRDGTextureHandle FSVGFDenoiserPass::AddToRDG(
     const FGBufferTargets& GBuffer,
     FRDGTextureHandle RawGIIrradiance,
     const FSceneView& View,
-    uint64 FrameIndex)
+    uint64 FrameIndex,
+    bool bUseBayerJitter)
 {
     if (!RawGIIrradiance.IsValid() || !GDynamicRHI || !TemporalPSO) return RawGIIrradiance;
 
@@ -184,9 +185,12 @@ FRDGTextureHandle FSVGFDenoiserPass::AddToRDG(
     FDenoiserViewGPU ViewGPU{ HalfW, HalfH, View.NearZ, 0u };
 
     FRHITextureDesc HalfDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage };
+    FRHITextureDesc VarDesc{ HalfW, HalfH, 1, 1, EPixelFormat::R32_SFLOAT, ETextureUsageFlags::Sampled | ETextureUsageFlags::Storage };
     FRDGTextureHandle Tmp1 = Builder.CreateTexture("SVGF_Tmp1", HalfDesc);
     FRDGTextureHandle Tmp2 = Builder.CreateTexture("SVGF_Tmp2", HalfDesc);
     FRDGTextureHandle OutTex = Builder.CreateTexture("SVGF_DenoisedGI", HalfDesc);
+    FRDGTextureHandle Var1 = Builder.CreateTexture("SVGF_Var1", VarDesc);
+    FRDGTextureHandle Var2 = Builder.CreateTexture("SVGF_Var2", VarDesc);
 
     FRDGTextureHandle CurrRadH = Builder.RegisterExternalTexture("SVGF_CurrRad", HistoryRadiance[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
     FRDGTextureHandle CurrMomH = Builder.RegisterExternalTexture("SVGF_CurrMom", HistoryMoments[CurrIdx], bHistoryInitialized[CurrIdx] ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
@@ -222,7 +226,7 @@ FRDGTextureHandle FSVGFDenoiserPass::AddToRDG(
 
     Builder.AddPass("SVGF_Temporal", TempReads,
         { { CurrRadH, ERHIAccess::UAVCompute }, { CurrMomH, ERHIAccess::UAVCompute }, { CurrDNH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, ViewGPU, RawGIIrradiance, GBuffer, PrevRadH, PrevMomH, PrevDNH, CurrRadH, CurrMomH, CurrDNH, bUsePrev, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        [this, ActiveViewBuf, ViewGPU, RawGIIrradiance, GBuffer, PrevRadH, PrevMomH, PrevDNH, CurrRadH, CurrMomH, CurrDNH, bUsePrev, FrameIndex, bUseBayerJitter, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveViewBuf, &ViewGPU, sizeof(ViewGPU));
@@ -243,35 +247,39 @@ FRDGTextureHandle FSVGFDenoiserPass::AddToRDG(
         PC.OutMomUavIdx       = Ctx.GetTexture(CurrMomH)->GetBindlessUAVIndex();
         PC.OutDepthNormUavIdx = Ctx.GetTexture(CurrDNH)->GetBindlessUAVIndex();
         PC.bHasHistory        = bUsePrev ? 1u : 0u;
+        PC.Pad0               = static_cast<uint32>(FrameIndex);
+        PC.Pad1               = bUseBayerJitter ? 1u : 0u;
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1u);
     });
 
-    auto AddAtrous = [&](const char* Name, FRDGTextureHandle Src, FRDGTextureHandle Dst, uint32 Step)
+    auto AddAtrous = [&](const char* Name, FRDGTextureHandle Src, FRDGTextureHandle SrcVar, FRDGTextureHandle Dst, FRDGTextureHandle DstVar, uint32 Step, bool bPrefilter)
     {
         Builder.AddPass(Name,
-            { { Src, ERHIAccess::SRVCompute }, { CurrMomH, ERHIAccess::SRVCompute }, { CurrDNH, ERHIAccess::SRVCompute } },
-            { { Dst, ERHIAccess::UAVCompute } },
-            [this, ActiveViewBuf, Src, CurrMomH, CurrDNH, Dst, Step, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+            { { Src, ERHIAccess::SRVCompute }, { SrcVar, ERHIAccess::SRVCompute }, { CurrDNH, ERHIAccess::SRVCompute } },
+            { { Dst, ERHIAccess::UAVCompute }, { DstVar, ERHIAccess::UAVCompute } },
+            [this, ActiveViewBuf, Src, SrcVar, CurrDNH, Dst, DstVar, Step, bPrefilter, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
             Cmd.SetComputePipeline(AtrousPSO);
             FSVGFAtrousPC PC{};
-            PC.ViewBufIdx   = ActiveViewBuf->GetBindlessIndex();
-            PC.SrcRadIdx    = Ctx.GetTexture(Src)->GetBindlessIndex();
-            PC.MomentsIdx   = Ctx.GetTexture(CurrMomH)->GetBindlessIndex();
-            PC.DepthNormIdx = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
-            PC.OutRadUavIdx = Ctx.GetTexture(Dst)->GetBindlessUAVIndex();
-            PC.StepSize     = Step;
+            PC.ViewBufIdx            = ActiveViewBuf->GetBindlessIndex();
+            PC.SrcRadIdx             = Ctx.GetTexture(Src)->GetBindlessIndex();
+            PC.SrcVarIdx             = Ctx.GetTexture(SrcVar)->GetBindlessIndex();
+            PC.DepthNormIdx          = Ctx.GetTexture(CurrDNH)->GetBindlessIndex();
+            PC.OutRadUavIdx          = Ctx.GetTexture(Dst)->GetBindlessUAVIndex();
+            PC.OutVarUavIdx          = Ctx.GetTexture(DstVar)->GetBindlessUAVIndex();
+            PC.StepSize              = Step;
+            PC.bPrefilterFromMoments = bPrefilter ? 1u : 0u;
             Cmd.SetPushConstants(&PC, sizeof(PC));
             Cmd.Dispatch(GroupsX, GroupsY, 1u);
         });
     };
 
-    AddAtrous("SVGF_Atrous_0", CurrRadH, Tmp1,    1u);
-    AddAtrous("SVGF_Atrous_1", Tmp1,     Tmp2,    2u);
-    AddAtrous("SVGF_Atrous_2", Tmp2,     Tmp1,    4u);
-    AddAtrous("SVGF_Atrous_3", Tmp1,     OutTex,  8u);
+    AddAtrous("SVGF_Atrous_0", CurrRadH, CurrMomH, Tmp1,   Var1, 1u, true);
+    AddAtrous("SVGF_Atrous_1", Tmp1,     Var1,     Tmp2,   Var2, 2u, false);
+    AddAtrous("SVGF_Atrous_2", Tmp2,     Var2,     Tmp1,   Var1, 4u, false);
+    AddAtrous("SVGF_Atrous_3", Tmp1,     Var1,     OutTex, Var2, 8u, false);
 
     HistoryReadIdx = CurrIdx;
     bHasHistory = true;

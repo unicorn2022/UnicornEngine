@@ -38,17 +38,15 @@ FStandardDeferredLightingPass::FStandardDeferredLightingPass()
     Desc.Outputs = {
         { "SceneColorHDR", LOCTEXT("Pin_HDR", "高动态光照颜色 (HDR)"), LOCTEXT("Pin_HDR_D", "线性 HDR 场景颜色"), EPassPinDirection::Output, EPassResourceKind::Texture2D, EPixelFormat::R16G16B16A16_SFLOAT }
     };
-    Desc.PrivateResources = {
-        { "LightProxyMeshes", LOCTEXT("Res_LightProxy", "光体积代理网格"), EPassResourceKind::Buffer, "球/锥体代理网格 VB/IB", 64 * 1024, 128 * 1024, true }
-    };
+    Desc.PrivateResources = {};
 }
 
 FPassMemoryFootprint FStandardDeferredLightingPass::GetMemoryFootprint(const FIntPoint& ViewportSize) const
 {
     const uint64 Pixels = static_cast<uint64>(ViewportSize.X) * static_cast<uint64>(ViewportSize.Y);
     FPassMemoryFootprint FP;
-    FP.CpuPersistentBytes = 64 * 1024;
-    FP.GpuPersistentBytes = 128 * 1024;
+    FP.CpuPersistentBytes = 0;
+    FP.GpuPersistentBytes = 0;
     FP.GpuTransientEstBytes = Pixels * 8; // RGBA16F
     return FP;
 }
@@ -115,12 +113,28 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(
         { GBuffer.SceneDepth, ERHIAccess::SRVGraphics }
     };
     FRHIBufferRef ShadowDataBuf;
-    if (ShadowData && ShadowData->ShadowAtlas.IsValid() && ShadowData->ShadowDataBuffer)
+    TArray<FRDGBufferUsage> BufReads;
+    if (ShadowData && ShadowData->ShadowDataBuffer)
     {
-        Reads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVGraphics });
+        if (ShadowData->ShadowAtlas.IsValid())
+        {
+            Reads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVGraphics });
+        }
         if (ShadowData->LocalShadowAtlas.IsValid())
         {
             Reads.push_back({ ShadowData->LocalShadowAtlas, ERHIAccess::SRVGraphics });
+        }
+        if (ShadowData->ContactShadowMask.IsValid())
+        {
+            Reads.push_back({ ShadowData->ContactShadowMask, ERHIAccess::SRVGraphics });
+        }
+        if (ShadowData->VSMPageTable.IsValid())
+        {
+            BufReads.push_back({ ShadowData->VSMPageTable, ERHIAccess::SRVGraphics });
+        }
+        if (ShadowData->VSMPhysicalPool.IsValid())
+        {
+            BufReads.push_back({ ShadowData->VSMPhysicalPool, ERHIAccess::SRVGraphics });
         }
         ShadowDataBuf = ShadowData->ShadowDataBuffer;
     }
@@ -129,7 +143,7 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(
     };
 
     TArray<int32> PointSlots = ShadowData ? ShadowData->PointLightShadowSlots : TArray<int32>{};
-    Builder.AddPass("StandardDeferredLightingPass", Reads, Writes, [this, GBuffer, SceneHDR, ShadowDataBuf, PointSlots = std::move(PointSlots), &Scene, View, bSuppressDiffuseIBL](FRDGPassExecuteContext& Ctx)
+    Builder.AddPass("StandardDeferredLightingPass", Reads, Writes, BufReads, {}, [this, GBuffer, SceneHDR, ShadowDataBuf, PointSlots = std::move(PointSlots), &Scene, View, bSuppressDiffuseIBL](FRDGPassExecuteContext& Ctx)
     {
         if (!DirectionalPSO || !PointLightAdditivePSO || !PointSampler) return;
 
@@ -167,7 +181,7 @@ FRDGTextureHandle FStandardDeferredLightingPass::AddToRDG(
         PC.LightColor[0] = Scene.DirectionalLight.Color.X;
         PC.LightColor[1] = Scene.DirectionalLight.Color.Y;
         PC.LightColor[2] = Scene.DirectionalLight.Color.Z;
-        PC.Intensity = Scene.DirectionalLight.Intensity;
+        PC.Intensity = Scene.DirectionalLight.bEnabled ? Scene.DirectionalLight.Intensity : 0.0f;
         PC.Radius = 0.0f; // 0 marks directional light
 
         Cmd.SetGraphicsPipeline(DirectionalPSO);

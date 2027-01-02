@@ -145,7 +145,12 @@ bool FSpecularReflectionPass::Initialize(FDynamicRHI& RHI)
         SpecReflPSO = RHI.CreateComputePipelineState(
             RHI.CreateShader(EShaderFrequency::Compute, SpecOut.SpirvBytes, "MainCS", "SpecularReflection_CS"), "SpecularReflection_PSO");
     }
-    const auto SpecSpOut = SCM.CompileShader({ "/Features/LightingComposite/SpecularSpatialReuse.usf", "SpecSpatialReuseCS", EShaderFrequency::Compute });
+    FShaderCompileRequest SpecSpReq{ "/Features/LightingComposite/SpecularSpatialReuse.usf", "SpecSpatialReuseCS", EShaderFrequency::Compute };
+    if (bHardwareRayQueryAvailable)
+    {
+        SpecSpReq.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+    }
+    const auto SpecSpOut = SCM.CompileShader(SpecSpReq);
     if (SpecSpOut.bSuccess)
     {
         SpecSpatialReusePSO = RHI.CreateComputePipelineState(
@@ -231,6 +236,7 @@ void FSpecularReflectionPass::ResetHistoryResources()
     SpecReservoirHistory[1].reset();
     SpecHistoryIdx = 0;
     CachedSpecSize = { 0, 0 };
+    bHasCachedPrevCamera = false;
 }
 
 void FSpecularReflectionPass::EnsureSpecHistoryResources(FDynamicRHI& RHI, uint32 W, uint32 H)
@@ -397,13 +403,15 @@ FSpecularReflectionOutput FSpecularReflectionPass::AddToRDG(
         const FVector SunCol = SunColForU;
         const bool bNeedSkyUpdate = !bSkyIBLInitialized ||
             std::abs(SunInt - CachedSunIntensity) > 1e-3f ||
-            FVector::DotProduct(SunDir, CachedSunDir) < 0.9995f;
+            FVector::DotProduct(SunDir, CachedSunDir) < 0.9995f ||
+            FVector::DotProduct(SunCol - CachedSunCol, SunCol - CachedSunCol) > 1e-6f;
 
         SkyH = Builder.RegisterExternalTexture("SkyIBL_OctPrefiltered", PrefilteredSkyTex,
             bSkyIBLInitialized ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
         if (bNeedSkyUpdate && SkyEnvMip0Tex)
         {
             CachedSunDir = SunDir;
+            CachedSunCol = SunCol;
             CachedSunIntensity = SunInt;
             FRDGTextureHandle SkySrcH = Builder.RegisterExternalTexture("SkyIBL_EnvMip0", SkyEnvMip0Tex,
                 bSkyIBLInitialized ? ERHIAccess::SRVCompute : ERHIAccess::Unknown);
@@ -440,7 +448,8 @@ FSpecularReflectionOutput FSpecularReflectionPass::AddToRDG(
                 {
                     PC.DstMipUavIdx = DstTex->GetMipBindlessUAVIndex(m);
                     PC.DstSize = MipSize;
-                    PC.Roughness = static_cast<float>(m) / static_cast<float>(SkyIBLMipCount - 1u);
+                    // Match UE 5.9 ComputeReflectionCaptureMipFromRoughness: Roughness = exp2((m - MaxMip) / 1.2)
+                    PC.Roughness = (m == 0u) ? 0.0f : std::exp2((static_cast<float>(m) - static_cast<float>(SkyIBLMipCount - 1u)) / 1.2f);
                     Cmd.SetPushConstants(&PC, sizeof(PC));
                     Cmd.Dispatch((MipSize + 7u) / 8u, (MipSize + 7u) / 8u, 1u);
                     MipSize = std::max(1u, MipSize / 2u);
@@ -619,11 +628,17 @@ FSpecularReflectionOutput FSpecularReflectionPass::AddToRDG(
             }
 
             FRHIBufferRef SpecTempUBuf = SpecTemporalUniformBuffers[Slot];
+            const FVector PrevCamPosVal = bHasCachedPrevCamera ? CachedPrevCameraPos : View.CameraPosition;
+            CachedPrevCameraPos = View.CameraPosition;
+            bHasCachedPrevCamera = true;
             FSpecTemporalUniformGPU STU{};
             STU.InvViewProj.StoreFrom(View.InvViewProjMatrixUnjittered);
             STU.PrevViewProj.StoreFrom(View.PrevViewProjMatrixUnjittered);
+            STU.PrevInvViewProj.StoreFrom(View.PrevViewProjMatrixUnjittered.Inverted());
             STU.CameraPos = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
             STU.NearZ     = View.NearZ;
+            STU.PrevCameraPos = { PrevCamPosVal.X, PrevCamPosVal.Y, PrevCamPosVal.Z };
+            STU.FrameIndex    = static_cast<uint32>(FrameIndex);
 
             const float NearZVal = View.NearZ;
             Builder.AddPass("SpecReflTemporalPass", TReads,

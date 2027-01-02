@@ -19,7 +19,7 @@ struct FMegaLightsTracePC
     uint GBufferAIdx;
     uint GBufferBIdx;
     uint DepthIdx;
-    uint SamplerIdx;
+    uint NearestSamplerIdx;
     uint OutReservoirBufIdx;
     uint OutStochasticLitUavIdx;
     uint Pad0;
@@ -49,7 +49,8 @@ bool TraceMegaLightVisibility(in FMegaLightsUniformGPU U, float3 Origin, float3 
 #if USE_RAY_QUERY
     if (U.bUseHardwareRayQuery != 0u)
     {
-        float3 ToL = TargetLightPos - Origin;
+        float3 BiasedOrigin = Origin + Normal * 0.45;
+        float3 ToL = TargetLightPos - BiasedOrigin;
         float Dist = length(ToL);
         if (Dist <= 0.5) return true;
         float3 Dir = ToL / Dist;
@@ -62,10 +63,10 @@ bool TraceMegaLightVisibility(in FMegaLightsUniformGPU U, float3 Origin, float3 
         SamplerState RepSamp        = BindlessSamplers[NonUniformResourceIndex(U.LinearRepeatSamplerIdx)];
 
         RayDesc Desc;
-        Desc.Origin    = Origin + Normal * 0.45;
+        Desc.Origin    = BiasedOrigin;
         Desc.Direction = Dir;
         Desc.TMin      = 0.25;
-        Desc.TMax      = max(Dist - 0.65, 0.3);
+        Desc.TMax      = max(Dist - 0.5, 0.3);
 
         RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> Q;
         Q.TraceRayInline(BindlessTLAS[NonUniformResourceIndex(U.TLASSlot)], RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, 0xFFu, Desc);
@@ -103,7 +104,7 @@ void SampleAndTraceMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
     RWTexture2D<float4> OutLit    = BindlessStorageImages[NonUniformResourceIndex(PC.OutStochasticLitUavIdx)];
 
     float2 UV = (float2(DTid.xy) + 0.5) / float2(float(U.ViewportW), float(U.ViewportH));
-    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.SamplerIdx)];
+    SamplerState S = BindlessSamplers[NonUniformResourceIndex(PC.NearestSamplerIdx)];
     float Depth = BindlessTextures[NonUniformResourceIndex(PC.DepthIdx)].SampleLevel(S, UV, 0).r;
     if (Depth <= 1e-6)
     {
@@ -133,15 +134,18 @@ void SampleAndTraceMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
     float SelectedTargetPdf = 0.0;
     float3 SelectedLitUnshadowed = float3(0.0, 0.0, 0.0);
     float3 SelectedSamplePos = WorldPos;
+    float3 SelectedLightCenterPos = WorldPos;
     int SelectedShadowSlot = -1;
     uint MCount = 0u;
 
-    if (U.LocalLightCount > 0u && U.LocalLightBufIdx != 0xFFFFFFFFu)
+    float EffectiveSrcRad = max(U.SourceRadiusCm, 1.0);
+    if (U.LocalLightCount > 0u && U.LocalLightBufIdx != 0xFFFFFFFFu && ShadingID != 3u)
     {
         ByteAddressBuffer LightBuf = BindlessBuffers[NonUniformResourceIndex(U.LocalLightBufIdx)];
         uint CandidateCount = min(U.LocalLightCount, 16u);
         float InvSelectionProb = float(U.LocalLightCount) / float(CandidateCount);
-        uint StrideOffset = MegaHash(Rng) % U.LocalLightCount;
+        Rng = MegaHash(Rng);
+        uint StrideOffset = Rng % U.LocalLightCount;
 
         for (uint c = 0u; c < CandidateCount; ++c)
         {
@@ -149,7 +153,7 @@ void SampleAndTraceMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
             FClusterLightGPU CL = LightBuf.Load<FClusterLightGPU>(LightIdx * sizeof(FClusterLightGPU));
             MCount++;
 
-            // Jitter point on spherical area light disk of radius SourceRadiusCm for soft ray-traced penumbra
+            // Jitter point on spherical area light disk of radius EffectiveSrcRad for soft ray-traced penumbra
             float2 Xi = float2(MegaRand01(Rng), MegaRand01(Rng));
             float3 CenterToLight = CL.PosRad.xyz - WorldPos;
             float CenterDist = length(CenterToLight);
@@ -159,14 +163,14 @@ void SampleAndTraceMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
             float3 UpRef = (abs(LCenter.z) < 0.999) ? float3(0.0, 0.0, 1.0) : float3(1.0, 0.0, 0.0);
             float3 T1 = normalize(cross(UpRef, LCenter));
             float3 T2 = cross(LCenter, T1);
-            float DiskR = sqrt(Xi.x) * U.SourceRadiusCm;
+            float DiskR = sqrt(Xi.x) * EffectiveSrcRad;
             float DiskPhi = Xi.y * 6.2831853;
             float3 JitteredLightPos = CL.PosRad.xyz + (T1 * cos(DiskPhi) + T2 * sin(DiskPhi)) * DiskR;
 
             float3 ToL = JitteredLightPos - WorldPos;
             float Dist = length(ToL);
             float3 L = ToL / max(Dist, 1e-4);
-            float Atten = EvaluateLocalLightFalloff(Dist, CL.PosRad.w, 50.0);
+            float Atten = EvaluateLocalLightFalloff(Dist, CL.PosRad.w, EffectiveSrcRad);
             float3 Eval = EvaluateShadingModelDirect(
                 ShadingID, N, V, L, BaseColor, Metallic, Roughness,
                 CL.ColInt.rgb * CL.ColInt.w * Atten, ClearCoat, ClearCoatRough);
@@ -181,12 +185,13 @@ void SampleAndTraceMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
                 SelectedTargetPdf = TargetPdf;
                 SelectedLitUnshadowed = Eval;
                 SelectedSamplePos = JitteredLightPos;
+                SelectedLightCenterPos = CL.PosRad.xyz;
                 SelectedShadowSlot = CL.ShadowSlot;
             }
         }
     }
 
-    float3 FinalLocalDirect = float3(0.0, 0.0, 0.0);
+    float3 FinalLocalDemod = float3(0.0, 0.0, 0.0);
     float OutW = 0.0;
     uint bVis = 0u;
     if (SelectedIdx != 0xFFFFFFFFu && SelectedTargetPdf > 1e-6)
@@ -196,10 +201,12 @@ void SampleAndTraceMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
         float VisFactor = bUnoccluded ? 1.0 : 0.0;
         if (U.bUseHardwareRayQuery == 0u && SelectedShadowSlot >= 0)
         {
-            VisFactor = SamplePointLightShadow(U.ShadowDataBufIdx, SelectedShadowSlot, WorldPos, SelectedSamplePos, N);
+            // Sample point shadow map using unjittered light center matching shadow cube projection
+            VisFactor = SamplePointLightShadow(U.ShadowDataBufIdx, SelectedShadowSlot, WorldPos, SelectedLightCenterPos, N);
         }
         bVis = (VisFactor > 0.5) ? 1u : 0u;
-        FinalLocalDirect = SelectedLitUnshadowed * OutW * VisFactor;
+        float3 DemodTint = max(BaseColor * (1.0 - Metallic) + lerp(float3(0.04, 0.04, 0.04), BaseColor, Metallic), float3(0.04, 0.04, 0.04));
+        FinalLocalDemod = (SelectedLitUnshadowed * OutW * VisFactor) / DemodTint;
     }
 
     FMegaLightsReservoirGPU OutR;
@@ -208,5 +215,5 @@ void SampleAndTraceMegaLightsCS(uint3 DTid : SV_DispatchThreadID)
     OutR.ContributionW    = OutW;
     OutR.PackedMAndVis    = (min(MCount, 0xFFFFu)) | (bVis << 16u);
     OutResBuf.Store<FMegaLightsReservoirGPU>(PixelFlat * sizeof(FMegaLightsReservoirGPU), OutR);
-    OutLit[DTid.xy] = float4(FinalLocalDirect, 1.0);
+    OutLit[DTid.xy] = float4(FinalLocalDemod, 1.0);
 }

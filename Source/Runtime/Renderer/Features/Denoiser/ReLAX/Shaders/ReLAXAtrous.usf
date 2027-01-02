@@ -1,5 +1,5 @@
 // ============================================================================
-// ReLAX Edge-Avoiding A-Trous Spatial Filter (3 passes)
+// ReLAX Edge-Avoiding A-Trous Spatial Filter (history-length-adaptive WLum)
 // ============================================================================
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
@@ -9,15 +9,20 @@ struct FReLAXAtrousPC
     uint ViewBufIdx;
     uint SrcRadIdx;
     uint DepthNormIdx;
+    uint HistLenIdx;
     uint OutRadUavIdx;
     uint StepSize;
     uint Pad0;
     uint Pad1;
-    uint Pad2;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<FReLAXAtrousPC> PC;
+
+float ReLAXAtrousLum(float3 C)
+{
+    return dot(C, float3(0.2126, 0.7152, 0.0722));
+}
 
 [numthreads(8, 8, 1)]
 void MainCS(uint3 DTid : SV_DispatchThreadID)
@@ -30,6 +35,7 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
     Texture2D SrcTex = BindlessTextures[NonUniformResourceIndex(PC.SrcRadIdx)];
     Texture2D DNTex  = BindlessTextures[NonUniformResourceIndex(PC.DepthNormIdx)];
+    Texture2D LenTex = BindlessTextures[NonUniformResourceIndex(PC.HistLenIdx)];
     RWTexture2D<float4> OutTex = BindlessStorageImages[NonUniformResourceIndex(PC.OutRadUavIdx)];
 
     int2 Center = int2(DTid.xy);
@@ -40,6 +46,11 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         OutTex[DTid.xy] = float4(0.0, 0.0, 0.0, 0.0);
         return;
     }
+
+    float HistLen = max(LenTex.Load(int3(Center, 0)).r, 1.0);
+    float CenterLum = ReLAXAtrousLum(CenterRad.rgb);
+    // Wider luminance tolerance on short history (disocclusion), tighter once converged
+    float PhiLum = max(lerp(2.5, 0.5, saturate((HistLen - 1.0) / 16.0)) * max(CenterLum, 0.25), 0.12);
 
     // Edge-safe local depth gradient
     float Zl = DNTex.Load(int3(max(Center.x - 1, 0), Center.y, 0)).x;
@@ -69,8 +80,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             float WDepth = exp(-abs(SDN.x - CenterDN.x) / SigmaZ);
             float NormDot = dot(SDN.yzw, CenterDN.yzw);
             float WNorm  = (NormDot > 0.85) ? pow(NormDot, 128.0) : 0.0;
+            float WLum   = exp(-abs(ReLAXAtrousLum(SRad.rgb) - CenterLum) / PhiLum);
             float WKern  = Kernel[abs(dx)] * Kernel[abs(dy)];
-            float W = WKern * WDepth * WNorm;
+            float W = WKern * WDepth * WNorm * WLum;
 
             Sum += SRad * W;
             WeightSum += W;

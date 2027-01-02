@@ -260,6 +260,7 @@ private:
     float PrevTimeSeconds = 0.0f;
     uint32 JitterIndex = 0;
     bool bHasPrevViewProj = false;
+    bool bPendingTemporalReset = true;
     uint32 UserLightCounter = 1;
     uint32 UserEffectCounter = 1;
     TArray<float> BaseLightIntensities;

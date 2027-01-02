@@ -981,6 +981,8 @@ int32 UEngine::Run(const FEngineInitParams& Params)
             Pipeline.ApplyStageImplWithCoupling("TemporalAA", "DLSSPass");
         else if (InitParams.TAAOverride == "dlrr")
             Pipeline.ApplyStageImplWithCoupling("TemporalAA", "DLRRDenoiserPass");
+        else if (InitParams.TAAOverride == "tsr")
+            Pipeline.ApplyStageImplWithCoupling("TemporalAA", "TSRPass");
         else
             Pipeline.ApplyStageImplWithCoupling("TemporalAA", "TAAPass");
     }

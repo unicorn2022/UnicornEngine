@@ -403,7 +403,7 @@ struct FPointShadowFaceGPU
     UNICORN_FLOAT4 AtlasRect; // xy = TileOffsetUV, z = TileScaleUV, w = TileSizePx
 };
 
-// 352 bytes CSM + local shadow atlas header
+// 448 bytes CSM + local shadow atlas + VSM/ContactShadow header
 struct FCSMShadowHeaderGPU
 {
     FShaderMat4 CascadeViewProj[4];
@@ -420,9 +420,19 @@ struct FCSMShadowHeaderGPU
     UNICORN_FLOAT4 CascadeDepthRange;
     UNICORN_FLOAT3 SunDirToLight;
     float Pad0;
+    // UE 5.9 Virtual Shadow Map & Contact Shadow bindings
+    FShaderMat4 VSMLightViewProj;
+    UNICORN_UINT VSMPageTableBufIdx;
+    UNICORN_UINT VSMPhysicalPoolBufIdx;
+    UNICORN_UINT ContactShadowMaskTexIdx;
+    UNICORN_UINT VSMVirtualPageDim;
+    UNICORN_UINT VSMPhysicalPoolPagesX;
+    UNICORN_UINT VSMPageTexelSize;
+    float VSMHalfExtentCm;
+    UNICORN_UINT VSMFlags; // bit0=bEnableVSM, bit1=bEnableContactShadow
 };
 
-// 352 + 48 * 80 = 4192 bytes full shadow data buffer
+// 448 + 48 * 80 = 4288 bytes full shadow data buffer
 struct FCSMShadowDataGPU
 {
     FCSMShadowHeaderGPU Header;
@@ -647,13 +657,16 @@ struct FSkeletalDrawMatricesGPU
     UNICORN_UINT ExtraParams[4];// 144..159 (PrevSkinnedVBBufIdx, NormalTexIdx, Reserved, bHasPrevSkinnedVB)
 };
 
-// 144 bytes vegetation draw matrices
+// 192 bytes vegetation draw matrices (includes exact cofactor normal rows for instanced foliage)
 struct FVegetationDrawMatricesGPU
 {
-    FShaderMat4 CurrMVPUnjit; //   0..63
-    FShaderMat4 PrevMVPUnjit; //  64..127
-    float PrevTime;           // 128..131
-    float Pad[3];             // 132..143
+    FShaderMat4 CurrMVPUnjit;  //   0..63
+    FShaderMat4 PrevMVPUnjit;  //  64..127
+    float PrevTime;            // 128..131
+    float Pad[3];              // 132..143 (Pad[0..1] = JitterOffset NDC xy)
+    UNICORN_FLOAT4 NormalRow0; // 144..159 (cofactor row 0)
+    UNICORN_FLOAT4 NormalRow1; // 160..175 (cofactor row 1)
+    UNICORN_FLOAT4 NormalRow2; // 176..191 (cofactor row 2)
 };
 
 // 32 bytes skinned output vertex (Pos, Normal, UV)
@@ -910,6 +923,7 @@ struct FMorphDeltaGPU
 // ----------------------------------------------------------------------------
 
 // 80 bytes per-pixel primary surface snapshot (full-res ping-pong [2])
+// 96 bytes per-pixel ReSTIR PT primary surface snapshot (including Substrate ClearCoat)
 struct FReSTIRPTPrimarySurfaceGPU
 {
     UNICORN_FLOAT3 WorldPos;      //  0..11
@@ -922,6 +936,10 @@ struct FReSTIRPTPrimarySurfaceGPU
     UNICORN_UINT Flags;           // 60..63 (bit0=bValidSurface, bit1=bHasPackedPrevUV, bits2..31=PrevUV)
     UNICORN_FLOAT3 PsrThroughput; // 64..75 (1.0 primary, or mirror Fresnel chain throughput)
     UNICORN_UINT PackedViewOct;   // 76..79 (16+16-bit octahedral incident view vector V)
+    float ClearCoat;              // 80..83
+    float ClearCoatRoughness;     // 84..87
+    UNICORN_UINT PadCoat0;        // 88..91
+    UNICORN_UINT PadCoat1;        // 92..95
 };
 
 // 64 bytes per-pixel ReSTIR PT reconnection reservoir
@@ -1035,23 +1053,24 @@ struct FGPUSceneDirtyInstanceGPU
     FGPUSceneInstance  Payload;            // 16..175
 };
 
-// 160-byte UE 5.9 Virtual Shadow Map (VSM) clipmap & page-pool uniform
+// 256-byte UE 5.9 Virtual Shadow Map (VSM) clipmap & page-pool uniform
 struct FVSMUniformGPU
 {
     FShaderMat4       InvViewProj;          //   0..63
     FShaderMat4       LightViewProj0;       //  64..127
-    UNICORN_FLOAT3 CameraPos;            // 128..139
-    float          NearZ;                // 140..143
-    UNICORN_FLOAT3 SunDirToLight;        // 144..155
-    float          ContactShadowLengthCm;// 156..159
-    UNICORN_UINT   ViewportW;            // 160..163
-    UNICORN_UINT   ViewportH;            // 164..167
-    UNICORN_UINT   VirtualPageDim;       // 168..171 (e.g. 128 -> 16K virtual shadow map @ 128px pages)
-    UNICORN_UINT   PhysicalPoolPagesX;   // 172..175 (e.g. 32 -> 4096x4096 physical page pool)
-    UNICORN_UINT   MaxPhysicalPages;     // 176..179
-    UNICORN_UINT   FrameIndex;           // 180..183
-    UNICORN_UINT   Pad0;                 // 184..187
-    UNICORN_UINT   Pad1;                 // 188..191
+    UNICORN_FLOAT3 CameraPos;               // 128..139
+    float          NearZ;                   // 140..143
+    UNICORN_FLOAT3 SunDirToLight;           // 144..155
+    float          ContactShadowLengthCm;   // 156..159
+    UNICORN_UINT   ViewportW;               // 160..163
+    UNICORN_UINT   ViewportH;               // 164..167
+    UNICORN_UINT   VirtualPageDim;          // 168..171 (e.g. 128 -> 16K virtual shadow map @ 128px pages)
+    UNICORN_UINT   PhysicalPoolPagesX;      // 172..175 (e.g. 32 -> 4096x4096 physical page pool)
+    UNICORN_UINT   MaxPhysicalPages;        // 176..179
+    UNICORN_UINT   FrameIndex;              // 180..183
+    UNICORN_UINT   DirtyPageListBufIdx;     // 184..187
+    UNICORN_UINT   DirtyPageCountBufIdx;    // 188..191
+    FShaderMat4       ViewProj;             // 192..255 (jittered camera ViewProj matching SceneDepth for ContactShadow)
 };
 
 // 4-byte VSM virtual page table entry (bit0=bRequested, bit1=bMapped, bits 16..31=PhysicalPageIdx)
@@ -1061,7 +1080,7 @@ struct FVSMVirtualPageEntryGPU
 };
 
 #ifdef __cplusplus
-static_assert(sizeof(FVSMUniformGPU) == 192, "FVSMUniformGPU must be 192 bytes");
+static_assert(sizeof(FVSMUniformGPU) == 256, "FVSMUniformGPU must be 256 bytes");
 static_assert(sizeof(FVSMVirtualPageEntryGPU) == 4, "FVSMVirtualPageEntryGPU must be 4 bytes");
 static_assert(sizeof(FGPUSceneDirtyInstanceGPU) == 176, "FGPUSceneDirtyInstanceGPU must be 176 bytes");
 static_assert(sizeof(FPackedMaterialClosestHitPayload) == 32, "FPackedMaterialClosestHitPayload must be 32 bytes");
@@ -1069,7 +1088,7 @@ static_assert(sizeof(FGPUEmissiveSourceTriangle) == 64, "FGPUEmissiveSourceTrian
 static_assert(sizeof(FSkinnedRTInstanceGPU) == 112, "FSkinnedRTInstanceGPU must be 112 bytes");
 static_assert(sizeof(FReBLURUniformGPU) == 64, "FReBLURUniformGPU must be 64 bytes");
 static_assert(sizeof(FRTDenoiserUniformGPU) == 64, "FRTDenoiserUniformGPU must be 64 bytes");
-static_assert(sizeof(FReSTIRPTPrimarySurfaceGPU) == 80, "FReSTIRPTPrimarySurfaceGPU must be 80 bytes");
+static_assert(sizeof(FReSTIRPTPrimarySurfaceGPU) == 96, "FReSTIRPTPrimarySurfaceGPU must be 96 bytes");
 static_assert(sizeof(FReSTIRPTReservoirGPU) == 64, "FReSTIRPTReservoirGPU must be 64 bytes");
 static_assert(sizeof(FReSTIRPTUniformGPU) == 384, "FReSTIRPTUniformGPU must be 384 bytes");
 static_assert(sizeof(FGPUMeshlet) == 64, "FGPUMeshlet must be 64 bytes");
@@ -1085,8 +1104,8 @@ static_assert(sizeof(FRTInstanceInfo) == 16, "FRTInstanceInfo must be 16 bytes")
 static_assert(sizeof(FDDGIPointLightGPU) == 32, "FDDGIPointLightGPU must be 32 bytes");
 static_assert(sizeof(FDDGIVolumeUniformGPU) == 320, "FDDGIVolumeUniformGPU must be 320 bytes");
 static_assert(sizeof(FPointShadowFaceGPU) == 80, "FPointShadowFaceGPU must be 80 bytes");
-static_assert(sizeof(FCSMShadowHeaderGPU) == 352, "FCSMShadowHeaderGPU must be 352 bytes");
-static_assert(sizeof(FCSMShadowDataGPU) == 4192, "FCSMShadowDataGPU must be 4192 bytes");
+static_assert(sizeof(FCSMShadowHeaderGPU) == 448, "FCSMShadowHeaderGPU must be 448 bytes");
+static_assert(sizeof(FCSMShadowDataGPU) == 4288, "FCSMShadowDataGPU must be 4288 bytes");
 static_assert(sizeof(FReSTIRViewUniformGPU) == 352, "FReSTIRViewUniformGPU must be 352 bytes");
 static_assert(sizeof(FGPUEmissiveTriangle) == 64, "FGPUEmissiveTriangle must be 64 bytes");
 static_assert(sizeof(FStaticMeshVertexGPU) == 48, "FStaticMeshVertexGPU must be 48 bytes");
@@ -1118,7 +1137,7 @@ static_assert(sizeof(FVisResolveCameraGPU) == 336, "FVisResolveCameraGPU must be
 static_assert(sizeof(FTAAViewUniformGPU) == 128, "FTAAViewUniformGPU must be 128 bytes");
 static_assert(sizeof(FForwardDrawMatricesGPU) == 144, "FForwardDrawMatricesGPU must be 144 bytes");
 static_assert(sizeof(FSkeletalDrawMatricesGPU) == 160, "FSkeletalDrawMatricesGPU must be 160 bytes");
-static_assert(sizeof(FVegetationDrawMatricesGPU) == 144, "FVegetationDrawMatricesGPU must be 144 bytes");
+static_assert(sizeof(FVegetationDrawMatricesGPU) == 192, "FVegetationDrawMatricesGPU must be 192 bytes");
 static_assert(sizeof(FSkinnedOutVertexGPU) == 32, "FSkinnedOutVertexGPU must be 32 bytes");
 static_assert(sizeof(FInstanceMaterialOverrideGPU) == 48, "FInstanceMaterialOverrideGPU must be 48 bytes");
 static_assert(sizeof(FMorphRangeGPU) == 8, "FMorphRangeGPU must be 8 bytes");

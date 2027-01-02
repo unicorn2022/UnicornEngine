@@ -22,6 +22,8 @@ struct FTAAResolvePC
     uint ViewportHeight;
     uint bHasHistory;
     float HistoryWeight;
+    float JitterPxX;
+    float JitterPxY;
 };
 
 [[vk::push_constant]]
@@ -38,9 +40,19 @@ float3 TonemapKaris(float3 C)
     return C / (1.0 + Luminance(C));
 }
 
+float3 SanitizeHDR(float3 C)
+{
+    return all(isfinite(C)) ? max(C, float3(0.0, 0.0, 0.0)) : float3(0.0, 0.0, 0.0);
+}
+
 float3 InvTonemapKaris(float3 C)
 {
     C = max(C, 0.0);
+    float L = Luminance(C);
+    if (L > 0.999)
+    {
+        C *= (0.999 / L);
+    }
     return C / max(1.0 - Luminance(C), 1e-4);
 }
 
@@ -97,7 +109,16 @@ float3 SampleTextureCatmullRom5Tap(Texture2D Tex, SamplerState LinSamp, float2 U
     Result += Tex.SampleLevel(LinSamp, float2(TexPos12.x, TexPos3.y),  0).rgb * (W12.x * W3.y);
 
     float WeightSum = W12.x * W0.y + W0.x * W12.y + W12.x * W12.y + W3.x * W12.y + W12.x * W3.y;
-    return max(Result / max(WeightSum, 1e-5), 0.0);
+    float3 Bicubic = max(Result / max(WeightSum, 1e-5), 0.0);
+    int2 MaxTex = int2(int(TexSize.x) - 1, int(TexSize.y) - 1);
+    int2 BaseP = int2(floor(SamplePos - 0.5));
+    float3 C00 = SanitizeHDR(Tex.Load(int3(clamp(BaseP + int2(0, 0), int2(0, 0), MaxTex), 0)).rgb);
+    float3 C10 = SanitizeHDR(Tex.Load(int3(clamp(BaseP + int2(1, 0), int2(0, 0), MaxTex), 0)).rgb);
+    float3 C01 = SanitizeHDR(Tex.Load(int3(clamp(BaseP + int2(0, 1), int2(0, 0), MaxTex), 0)).rgb);
+    float3 C11 = SanitizeHDR(Tex.Load(int3(clamp(BaseP + int2(1, 1), int2(0, 0), MaxTex), 0)).rgb);
+    float3 Min2x2 = min(min(C00, C10), min(C01, C11));
+    float3 Max2x2 = max(max(C00, C10), max(C01, C11));
+    return clamp(Bicubic, Min2x2, Max2x2);
 }
 
 [numthreads(8, 8, 1)]
@@ -137,7 +158,8 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    float2 MV;
+    float2 MV = float2(0.0, 0.0);
+    bool bSkyValid = true;
     if (BestDepth > 1e-6)
     {
         MV = MVTex.Load(int3(BestCoord, 0)).xy;
@@ -148,35 +170,56 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID)
         FTAAViewUniformGPU ViewU = ViewBuf.Load<FTAAViewUniformGPU>(0u);
         float4x4 InvVPUnjit  = UnpackMat4(ViewU.InvViewProjUnjit);
         float4x4 PrevVPUnjit = UnpackMat4(ViewU.PrevViewProjUnjit);
-        float3 FarWorld = ReconstructWorldPos(UV, 1e-4, InvVPUnjit);
-        float4 PrevClip = mul(PrevVPUnjit, float4(FarWorld, 1.0));
-        float2 PrevUVSky = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
-        MV = UV - PrevUVSky;
+        float3 RayNear = ReconstructWorldPos(UV, 1.0, InvVPUnjit);
+        float3 RayMid  = ReconstructWorldPos(UV, 0.5, InvVPUnjit);
+        float3 RayDir  = normalize(RayMid - RayNear);
+        float4 PrevClip = mul(PrevVPUnjit, float4(RayDir, 0.0));
+        if (PrevClip.w > 1e-4)
+        {
+            float2 PrevUVSky = (PrevClip.xy / PrevClip.w) * 0.5 + 0.5;
+            MV = UV - PrevUVSky;
+        }
+        else
+        {
+            bSkyValid = false;
+        }
     }
 
-    float3 CurrHDR = max(CurrTex.Load(int3(Coord, 0)).rgb, 0.0);
+    float3 CurrHDR = SanitizeHDR(CurrTex.Load(int3(Coord, 0)).rgb);
     float2 PrevUV = UV - MV;
 
-    bool bValid = (ResolvePC.bHasHistory != 0u) && all(PrevUV > 0.0) && all(PrevUV < 1.0);
-    if (!bValid)
-    {
-        OutHist[Coord] = float4(CurrHDR, 1.0);
-        return;
-    }
-
-    // 3x3 neighborhood moments in reversible Karis tonemapped YCoCg space
+    // 3x3 Blackman-Harris current-frame pre-filter centered at unjittered pixel + Karis-YCoCg moments
     float3 M1 = 0.0;
     float3 M2 = 0.0;
+    float3 FilterSum = 0.0;
+    float  FilterW   = 0.0;
+    float2 JitterPx  = float2(ResolvePC.JitterPxX, ResolvePC.JitterPxY);
     for (int dy = -1; dy <= 1; ++dy)
     {
         for (int dx = -1; dx <= 1; ++dx)
         {
             int2 C = clamp(Coord + int2(dx, dy), int2(0, 0), MaxCoord);
-            float3 S = RGBToYCoCg(TonemapKaris(CurrTex.Load(int3(C, 0)).rgb));
+            float3 Raw = SanitizeHDR(CurrTex.Load(int3(C, 0)).rgb);
+            float3 TM = TonemapKaris(Raw);
+            float3 S = RGBToYCoCg(TM);
             M1 += S;
             M2 += S * S;
+
+            float2 d = float2(float(dx), float(dy)) + JitterPx;
+            float W = exp(-2.29 * dot(d, d)) / (1.0 + Luminance(Raw));
+            FilterSum += Raw * W;
+            FilterW += W;
         }
     }
+    float3 FilteredCurrHDR = (FilterW > 1e-6) ? (FilterSum / FilterW) : CurrHDR;
+
+    bool bValid = (ResolvePC.bHasHistory != 0u) && bSkyValid && all(PrevUV > 0.0) && all(PrevUV < 1.0);
+    if (!bValid)
+    {
+        OutHist[Coord] = float4(FilteredCurrHDR, 1.0);
+        return;
+    }
+
     float3 Mean = M1 / 9.0;
     float3 Var = max(M2 / 9.0 - Mean * Mean, 0.0);
     float3 StdDev = sqrt(Var);
@@ -191,7 +234,7 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID)
     float3 HistYCoCg = RGBToYCoCg(TonemapKaris(HistHDR));
     HistYCoCg = ClipAABB(BoxMin, BoxMax, HistYCoCg);
 
-    float3 CurrYCoCg = RGBToYCoCg(TonemapKaris(CurrHDR));
+    float3 CurrYCoCg = RGBToYCoCg(TonemapKaris(FilteredCurrHDR));
     float HistW = clamp(ResolvePC.HistoryWeight, 0.0, 0.98) * lerp(1.0, 0.65, saturate(MotionPx * 0.08));
     float3 BlendedYCoCg = lerp(CurrYCoCg, HistYCoCg, HistW);
     float3 BlendedHDR = InvTonemapKaris(max(YCoCgToRGB(BlendedYCoCg), 0.0));

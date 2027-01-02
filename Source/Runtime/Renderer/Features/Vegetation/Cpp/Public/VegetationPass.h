@@ -14,7 +14,8 @@ public:
         const FGBufferTargets& GBuffer,
         const FScene& Scene,
         const FSceneView& View,
-        uint64 FrameIndex);
+        uint64 FrameIndex,
+        FRDGBufferHandle WindSpringBuf = {});
 
 private:
     static constexpr uint32 MaxClusters = 256;

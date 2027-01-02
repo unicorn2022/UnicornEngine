@@ -80,8 +80,8 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint GI : SV_
     float3 TexelDir = DecodeOctNormal(OctUV);
 
     float3 Accum = float3(0.0, 0.0, 0.0);
+    float WeightSum = 0.0;
     uint BackfaceCount = 0u;
-    uint ValidRayCount = 0u;
     for (uint i = 0u; i < RayCount; ++i)
     {
         if (SRayDist[i] < 0.0)
@@ -89,19 +89,19 @@ void MainCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint GI : SV_
             BackfaceCount += 1u;
             continue;
         }
-        ValidRayCount += 1u;
         float W = max(dot(SRayDir[i], TexelDir), 0.0);
         if (W > 1e-4)
         {
             Accum += SRayRad[i] * W;
+            WeightSum += W;
         }
     }
 
-    // Solid-angle Monte Carlo estimator for cosine-weighted average radiance E(n)/PI over 4*PI sphere:
-    // (1/PI) * (4*PI / N_valid) * sum(L_i * max(n.w_i, 0)) = (4.0 / N_valid) * Accum
+    // RTXGI exact cosine-weighted average radiance E(n)/PI normalized by sum(W) to eliminate
+    // discrete Spherical Fibonacci quadrature error and backface skipping energy loss.
     float ProbeValidity = (RayCount > 0u && BackfaceCount * 4u > RayCount) ? 0.0 : 1.0;
-    float3 NewIrr = (ValidRayCount > 0u && ProbeValidity > 0.0)
-        ? (Accum * (4.0 / float(ValidRayCount)))
+    float3 NewIrr = (WeightSum > 1e-5 && ProbeValidity > 0.0)
+        ? (Accum / WeightSum)
         : float3(0.0, 0.0, 0.0);
 
     RWTexture2D<float4> OutAtlas = BindlessStorageImages[NonUniformResourceIndex(PC.OutAtlasUavIdx)];
