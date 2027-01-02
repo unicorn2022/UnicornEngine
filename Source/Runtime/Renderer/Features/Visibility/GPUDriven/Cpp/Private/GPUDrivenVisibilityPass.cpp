@@ -99,6 +99,35 @@ namespace
     };
     static_assert(sizeof(FResolvePC) == 64, "FResolvePC must be 64 bytes");
 
+    struct FVisTileResolvePC
+    {
+        uint32 CameraBufferIdx;
+        uint32 VisBufferSrvIdx;
+        uint32 InstanceBufferIdx;
+        uint32 MeshletBufferIdx;
+        uint32 MeshletInstanceBufferIdx;
+        uint32 VertexPoolIdx;
+        uint32 IndexPoolIdx;
+        uint32 MaterialBufferIdx;
+        uint32 LinearSamplerIdx;
+        uint32 ViewportWidth;
+        uint32 ViewportHeight;
+        uint32 OverrideBufferIdx;
+        uint32 VisBuffer64Idx;
+        uint32 SimpleTileListBufIdx;
+        uint32 ComplexTileListBufIdx;
+        uint32 TileCountersBufIdx;
+        uint32 TileIndirectArgsBufIdx;
+        uint32 GBufferAUavIdx;
+        uint32 GBufferBUavIdx;
+        uint32 GBufferCUavIdx;
+        uint32 MotionVecUavIdx;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
+    };
+    static_assert(sizeof(FVisTileResolvePC) == 96, "FVisTileResolvePC must be 96 bytes");
+
     struct FMeshVisPC
     {
         float ViewProj[16];
@@ -267,6 +296,36 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
         PDesc.bDepthWriteEnable = true;
         PDesc.DebugName = "GPUDriven_VisResolvePSO";
         VisResolvePSO = RHI.CreateGraphicsPipelineState(PDesc);
+
+        const auto SWDepthPSOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityResolve.usf", "SWDepthOnlyPS", EShaderFrequency::Pixel });
+        if (SWDepthPSOut.bSuccess)
+        {
+            FRHIGraphicsPipelineDesc DDesc;
+            DDesc.VertexShader = VS;
+            DDesc.PixelShader  = RHI.CreateShader(EShaderFrequency::Pixel, SWDepthPSOut.SpirvBytes, "SWDepthOnlyPS", "GPUDriven_SWDepthOnly_PS");
+            DDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
+            DDesc.CullMode = ECullMode::None;
+            DDesc.bDepthTestEnable  = true;
+            DDesc.bDepthWriteEnable = true;
+            DDesc.DepthCompareOp    = ECompareOp::Greater;
+            DDesc.DebugName = "GPUDriven_SWDepthCommitPSO";
+            SWDepthCommitPSO = RHI.CreateGraphicsPipelineState(DDesc);
+        }
+    }
+
+    // Compile UE 5.9 8x8 Tile Substrate Material Binning Compute VisibilityResolve PSOs
+    {
+        const auto TileClsOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ClassifyVisibilityTilesCS", EShaderFrequency::Compute });
+        const auto TileArgOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "BuildVisTileDispatchArgsCS", EShaderFrequency::Compute });
+        const auto TileSmpOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ResolveSimpleTileCS", EShaderFrequency::Compute });
+        const auto TileCmpOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ResolveComplexSubstrateTileCS", EShaderFrequency::Compute });
+        if (TileClsOut.bSuccess && TileArgOut.bSuccess && TileSmpOut.bSuccess && TileCmpOut.bSuccess)
+        {
+            VisTileClassifyPSO    = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, TileClsOut.SpirvBytes, "ClassifyVisibilityTilesCS",     "GPUDriven_TileClassifyCS"), "GPUDriven_TileClassifyPSO");
+            BuildVisTileArgsPSO   = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, TileArgOut.SpirvBytes, "BuildVisTileDispatchArgsCS",    "GPUDriven_TileArgsCS"),     "GPUDriven_TileArgsPSO");
+            ResolveSimpleTilePSO  = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, TileSmpOut.SpirvBytes, "ResolveSimpleTileCS",           "GPUDriven_SimpleTileCS"),   "GPUDriven_SimpleTilePSO");
+            ResolveComplexTilePSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, TileCmpOut.SpirvBytes, "ResolveComplexSubstrateTileCS", "GPUDriven_ComplexTileCS"),  "GPUDriven_ComplexTilePSO");
+        }
     }
 
     const uint32 ZeroCull[4]{};
@@ -475,6 +534,16 @@ void FGPUDrivenVisibilityPass::Shutdown()
     bHasCullStats.store(false, std::memory_order_release);
     BufferInstanceCapacity = 0;
 
+    SimpleTileListBuffer.reset();
+    ComplexTileListBuffer.reset();
+    TileBinCountersBuffer.reset();
+    TileBinIndirectArgsBuffer.reset();
+    TileBinCapacity = 0;
+    ResolveComplexTilePSO.reset();
+    ResolveSimpleTilePSO.reset();
+    BuildVisTileArgsPSO.reset();
+    VisTileClassifyPSO.reset();
+    SWDepthCommitPSO.reset();
     VisResolvePSO.reset();
     CompactVisRasterOpaquePSO.reset();
     CompactVisRasterPSO.reset();
@@ -718,8 +787,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     FGBufferTargets Out;
     Out.GBufferA     = Builder.CreateTexture("GBuffer_AlbedoMetallic",  { W, H, 1, 1, EPixelFormat::R8G8B8A8_UNORM,     RTFlags | ETextureUsageFlags::Storage });
     Out.GBufferB     = Builder.CreateTexture("GBuffer_NormalRoughness", { W, H, 1, 1, EPixelFormat::R16G16B16A16_UNORM, RTFlags | ETextureUsageFlags::Storage });
-    Out.GBufferC     = Builder.CreateTexture("GBuffer_EmissiveAO",      { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, RTFlags });
-    Out.MotionVector = Builder.CreateTexture("MotionVector", { W, H, 1, 1, EPixelFormat::R16G16_SFLOAT,      RTFlags });
+    Out.GBufferC     = Builder.CreateTexture("GBuffer_EmissiveAO",      { W, H, 1, 1, EPixelFormat::R16G16B16A16_SFLOAT, RTFlags | ETextureUsageFlags::Storage });
+    Out.MotionVector = Builder.CreateTexture("MotionVector", { W, H, 1, 1, EPixelFormat::R16G16_SFLOAT,      RTFlags | ETextureUsageFlags::Storage });
     Out.SceneDepth   = Builder.CreateTexture("SceneDepth",   { W, H, 1, 1, EPixelFormat::D32_SFLOAT,         ETextureUsageFlags::DepthStencil | ETextureUsageFlags::Sampled });
 
     if (!GDynamicRHI || !GPUScene.IsValid() || !InstanceCullPSO || !GPUScene.HasClusterDAG())
@@ -1924,8 +1993,136 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     } // if (bUsePrevHiZ)
 
     // ------------------------------------------------------------------------
-    // Pass 5: Visibility Resolve -> Standardized G-Buffer A/B/C + MotionVector
+    // Pass 5: 8x8 Tile Substrate Material Binning Compute Visibility Resolve
     // ------------------------------------------------------------------------
+    const uint32 TilesX = (W + 7u) / 8u;
+    const uint32 TilesY = (H + 7u) / 8u;
+    const uint32 TotalTiles = std::max(1u, TilesX * TilesY);
+    const bool bCanUseTileBinResolve = VisTileClassifyPSO && BuildVisTileArgsPSO && ResolveSimpleTilePSO && ResolveComplexTilePSO;
+    if (bCanUseTileBinResolve && (!SimpleTileListBuffer || TileBinCapacity < TotalTiles))
+    {
+        TileBinCapacity = std::max(TotalTiles, 1024u);
+        SimpleTileListBuffer = GDynamicRHI->CreateBuffer(
+            { static_cast<uint64>(TileBinCapacity) * sizeof(uint32), sizeof(uint32), EBufferUsageFlags::StorageBuffer, "GPUDriven_SimpleTileList" });
+        ComplexTileListBuffer = GDynamicRHI->CreateBuffer(
+            { static_cast<uint64>(TileBinCapacity) * sizeof(uint32), sizeof(uint32), EBufferUsageFlags::StorageBuffer, "GPUDriven_ComplexTileList" });
+        TileBinCountersBuffer = GDynamicRHI->CreateBuffer(
+            { sizeof(FVisTileBinCountersGPU), sizeof(FVisTileBinCountersGPU), EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::TransferDst, "GPUDriven_TileBinCounters" });
+        TileBinIndirectArgsBuffer = GDynamicRHI->CreateBuffer(
+            { 2ull * sizeof(FGPUDrawMeshTasksIndirectCommand), sizeof(FGPUDrawMeshTasksIndirectCommand),
+              EBufferUsageFlags::StorageBuffer | EBufferUsageFlags::IndirectBuffer, "GPUDriven_TileBinIndirectArgs" });
+    }
+
+    if (bCanUseTileBinResolve && SimpleTileListBuffer && ComplexTileListBuffer && TileBinCountersBuffer && TileBinIndirectArgsBuffer)
+    {
+        FRDGBufferHandle SimpleTileH  = Builder.RegisterExternalBuffer("GPUDriven_SimpleTileList", SimpleTileListBuffer, ERHIAccess::UAVCompute);
+        FRDGBufferHandle ComplexTileH = Builder.RegisterExternalBuffer("GPUDriven_ComplexTileList", ComplexTileListBuffer, ERHIAccess::UAVCompute);
+        FRDGBufferHandle TileCntH     = Builder.RegisterExternalBuffer("GPUDriven_TileBinCounters", TileBinCountersBuffer, ERHIAccess::UAVCompute);
+        FRDGBufferHandle TileArgsH    = Builder.RegisterExternalBuffer("GPUDriven_TileBinIndirectArgs", TileBinIndirectArgsBuffer, ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(SimpleTileH,  ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(ComplexTileH, ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(TileCntH,     ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(TileArgsH,    ERHIAccess::UAVCompute);
+
+        TArray<FRDGBufferUsage> BinBufReads;
+        BinBufReads.push_back({ VisClustersH, ERHIAccess::SRVCompute });
+        if (VisBuffer64H.IsValid()) BinBufReads.push_back({ VisBuffer64H, ERHIAccess::SRVCompute });
+        if (GPUScene.GetInstanceBufferRDG().IsValid()) BinBufReads.push_back({ GPUScene.GetInstanceBufferRDG(), ERHIAccess::SRVCompute });
+        if (GPUScene.GetInstanceOverrideBufferRDG().IsValid()) BinBufReads.push_back({ GPUScene.GetInstanceOverrideBufferRDG(), ERHIAccess::SRVCompute });
+
+        Builder.AddPass("GPUDriven_VisibilityResolve",
+            { { VisBuffer, ERHIAccess::SRVCompute } },
+            { { Out.GBufferA, ERHIAccess::UAVCompute }, { Out.GBufferB, ERHIAccess::UAVCompute },
+              { Out.GBufferC, ERHIAccess::UAVCompute }, { Out.MotionVector, ERHIAccess::UAVCompute } },
+            BinBufReads,
+            { { SimpleTileH, ERHIAccess::UAVCompute }, { ComplexTileH, ERHIAccess::UAVCompute },
+              { TileCntH, ERHIAccess::UAVCompute }, { TileArgsH, ERHIAccess::UAVCompute } },
+            [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, View, W, H, TilesX, TilesY, ActiveVis64Idx](FRDGPassExecuteContext& Ctx)
+        {
+            auto& Cmd = Ctx.RHICmdList;
+            Cmd.FillBuffer(TileBinCountersBuffer, 0, sizeof(FVisTileBinCountersGPU), 0u);
+            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+
+            FVisTileResolvePC TPC{};
+            TPC.CameraBufferIdx          = ActiveCamBuf->GetBindlessIndex();
+            TPC.VisBufferSrvIdx          = Ctx.GetTexture(VisBuffer)->GetBindlessIndex();
+            TPC.InstanceBufferIdx        = GPUScene.InstanceBuffer->GetBindlessIndex();
+            TPC.MeshletBufferIdx         = GPUScene.MeshletBuffer->GetBindlessIndex();
+            TPC.MeshletInstanceBufferIdx = VisibleClustersBuffer->GetBindlessIndex();
+            TPC.VertexPoolIdx            = GPUScene.VertexPoolBuffer->GetBindlessIndex();
+            TPC.IndexPoolIdx             = GPUScene.IndexPoolBuffer->GetBindlessIndex();
+            TPC.MaterialBufferIdx        = GPUScene.MaterialBuffer->GetBindlessIndex();
+            TPC.LinearSamplerIdx         = GetMaterialLinearSampler(View.MipLodBias)->GetBindlessIndex();
+            TPC.ViewportWidth            = W;
+            TPC.ViewportHeight           = H;
+            TPC.OverrideBufferIdx        = (GPUScene.HasActiveDitherOverrides() && GPUScene.GetActiveInstanceOverrideBuffer())
+                                           ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
+                                           : 0xFFFFFFFFu;
+            TPC.VisBuffer64Idx           = ActiveVis64Idx;
+            TPC.SimpleTileListBufIdx     = SimpleTileListBuffer->GetBindlessIndex();
+            TPC.ComplexTileListBufIdx    = ComplexTileListBuffer->GetBindlessIndex();
+            TPC.TileCountersBufIdx       = TileBinCountersBuffer->GetBindlessIndex();
+            TPC.TileIndirectArgsBufIdx   = TileBinIndirectArgsBuffer->GetBindlessIndex();
+            TPC.GBufferAUavIdx           = Ctx.GetTexture(Out.GBufferA)->GetBindlessUAVIndex();
+            TPC.GBufferBUavIdx           = Ctx.GetTexture(Out.GBufferB)->GetBindlessUAVIndex();
+            TPC.GBufferCUavIdx           = Ctx.GetTexture(Out.GBufferC)->GetBindlessUAVIndex();
+            TPC.MotionVecUavIdx          = Ctx.GetTexture(Out.MotionVector)->GetBindlessUAVIndex();
+
+            // 1. 8x8 Tile Substrate 3-bit Topology Classification (+ instant sky fast-clear)
+            Cmd.SetComputePipeline(VisTileClassifyPSO);
+            Cmd.SetPushConstants(&TPC, sizeof(TPC));
+            Cmd.Dispatch(TilesX, TilesY, 1u);
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+
+            // 2. Build Indirect Dispatch Arguments for Simple vs Complex Substrate Tile Bins
+            Cmd.SetComputePipeline(BuildVisTileArgsPSO);
+            Cmd.SetPushConstants(&TPC, sizeof(TPC));
+            Cmd.Dispatch(1u, 1u, 1u);
+            Cmd.TransitionBuffer(TileBinIndirectArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+
+            // 3a. Fast-path Low-VGPR Single-Slab Standard PBR Tiles
+            Cmd.SetComputePipeline(ResolveSimpleTilePSO);
+            Cmd.SetPushConstants(&TPC, sizeof(TPC));
+            Cmd.DispatchIndirect(TileBinIndirectArgsBuffer, 0);
+
+            // 3b. Full Multi-Slab ClearCoat/Substrate + Instance Override Tiles
+            Cmd.SetComputePipeline(ResolveComplexTilePSO);
+            Cmd.SetPushConstants(&TPC, sizeof(TPC));
+            Cmd.DispatchIndirect(TileBinIndirectArgsBuffer, sizeof(FGPUDrawMeshTasksIndirectCommand));
+
+            Cmd.TransitionBuffer(TileBinIndirectArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
+        });
+
+        if (ActiveVis64Idx != 0xFFFFFFFFu && SWDepthCommitPSO && VisBuffer64H.IsValid())
+        {
+            Builder.AddPass("GPUDriven_CommitSWDepth",
+                {},
+                { { Out.SceneDepth, ERHIAccess::DSVWrite } },
+                { { VisBuffer64H, ERHIAccess::SRVGraphics } },
+                {},
+                [this, Out, View, W, H, ActiveVis64Idx](FRDGPassExecuteContext& Ctx)
+            {
+                auto& Cmd = Ctx.RHICmdList;
+                FRHIRenderingInfo Info;
+                Info.RenderArea = View.ViewportSize;
+                Info.DepthAttachment = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Load, EStoreOp::Store, 0.0f };
+                Cmd.BeginRendering(Info);
+                Cmd.SetViewport(0, 0, static_cast<float>(W), static_cast<float>(H));
+                Cmd.SetScissor(0, 0, W, H);
+                Cmd.SetGraphicsPipeline(SWDepthCommitPSO);
+                FResolvePC RPC{};
+                RPC.ViewportWidth  = W;
+                RPC.ViewportHeight = H;
+                RPC.VisBuffer64Idx = ActiveVis64Idx;
+                Cmd.SetPushConstants(&RPC, sizeof(RPC));
+                Cmd.Draw(3, 1, 0, 0);
+                Cmd.EndRendering();
+            });
+        }
+    }
+    else
+    {
     TArray<FRDGBufferUsage> ResolveBufReads;
     ResolveBufReads.push_back({ VisClustersH, ERHIAccess::SRVGraphics });
     if (VisBuffer64H.IsValid()) ResolveBufReads.push_back({ VisBuffer64H, ERHIAccess::SRVGraphics });
@@ -1984,6 +2181,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.Draw(3, 1, 0, 0);
         Cmd.EndRendering();
     });
+    } // end fallback graphics VisResolve
 
     // Advance Hi-Z ping-pong state for next frame
     HiZReadIdx = WriteIdx;

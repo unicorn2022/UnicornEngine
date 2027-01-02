@@ -46,6 +46,22 @@ struct FGBufferOutput
     float  Depth        : SV_Depth;
 };
 
+float SWDepthOnlyPS(FVSOutput Input) : SV_Depth
+{
+    int2 Px = int2(Input.Position.xy);
+    if (PC.VisBuffer64Idx == 0xFFFFFFFFu || Px.x < 0 || Px.y < 0 || uint(Px.x) >= PC.ViewportWidth || uint(Px.y) >= PC.ViewportHeight)
+    {
+        discard;
+    }
+    uint FlatIdx = uint(Px.y) * PC.ViewportWidth + uint(Px.x);
+    uint2 Entry2 = BindlessBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].Load<FUInt64ElemGPU>(FlatIdx * sizeof(FUInt64ElemGPU)).Value;
+    if ((Entry2.x | Entry2.y) == 0u)
+    {
+        discard;
+    }
+    return asfloat(Entry2.y);
+}
+
 FVSOutput MainVS(uint VertexID : SV_VertexID)
 {
     FVSOutput Out;

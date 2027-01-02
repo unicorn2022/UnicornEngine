@@ -72,6 +72,16 @@ private:
     FRHIGraphicsPipelineStateRef CompactVisRasterOpaquePSO;
     FRHIGraphicsPipelineStateRef CompactVisRasterPSO;
     FRHIGraphicsPipelineStateRef VisResolvePSO;
+    FRHIGraphicsPipelineStateRef SWDepthCommitPSO;
+    FRHIComputePipelineStateRef VisTileClassifyPSO;
+    FRHIComputePipelineStateRef BuildVisTileArgsPSO;
+    FRHIComputePipelineStateRef ResolveSimpleTilePSO;
+    FRHIComputePipelineStateRef ResolveComplexTilePSO;
+    FRHIBufferRef SimpleTileListBuffer;
+    FRHIBufferRef ComplexTileListBuffer;
+    FRHIBufferRef TileBinCountersBuffer;
+    FRHIBufferRef TileBinIndirectArgsBuffer;
+    uint32 TileBinCapacity = 0;
     FRHIComputePipelineStateRef BuildMeshTaskArgsPSO;
     FRHIComputePipelineStateRef BuildCompactDispatchArgsPSO;
     FRHIComputePipelineStateRef CompactTrianglesPSO;

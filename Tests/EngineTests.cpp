@@ -577,6 +577,18 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI SHARC 无竞态定点原子累加与双阶段确定性融合测试");
     }
 
+    // Sprint2-08 [P1][GPU-Driven]: VisibilityResolve 8x8 Tile Substrate 3-bit topology material binning
+    {
+        static_assert(sizeof(FVisTileBinCountersGPU) == 16, "FVisTileBinCountersGPU must be 16 bytes");
+        auto& SCM = FShaderCompilerManager::Get();
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ClassifyVisibilityTilesCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "BuildVisTileDispatchArgsCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ResolveSimpleTileCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityTileClassify.usf", "ResolveComplexSubstrateTileCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityResolve.usf", "SWDepthOnlyPS", EShaderFrequency::Pixel }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven VisibilityResolve 8x8 Tile Substrate 材质拓扑分桶求值测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

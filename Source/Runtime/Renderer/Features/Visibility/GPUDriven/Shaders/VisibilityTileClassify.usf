@@ -1,0 +1,418 @@
+// ============================================================================
+// UE 5.9 VisibilityResolve 8x8 Tile Substrate Topology Material Binning
+//   Bucket 0 (Sky / Empty Tile)         : Fast-cleared inline with far-plane MV (0 follow-up cost)
+//   Bucket 1 (Single-Slab Standard PBR) : Lightweight low-VGPR Compute Shader fast path
+//   Bucket 2 (Multi-Slab / Overrides)   : Full Substrate ClearCoat/Topology + Instance Override CS
+// ============================================================================
+#include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/UE59ExtendedGpuTypes.h"
+
+[[vk::binding(0, 0)]] Texture2D<uint> BindlessUintTextures[];
+
+struct FVisTileResolvePC
+{
+    uint CameraBufferIdx;
+    uint VisBufferSrvIdx;
+    uint InstanceBufferIdx;
+    uint MeshletBufferIdx;
+    uint MeshletInstanceBufferIdx;
+    uint VertexPoolIdx;
+    uint IndexPoolIdx;
+    uint MaterialBufferIdx;
+    uint LinearSamplerIdx;
+    uint ViewportWidth;
+    uint ViewportHeight;
+    uint OverrideBufferIdx;
+    uint VisBuffer64Idx;
+    uint SimpleTileListBufIdx;
+    uint ComplexTileListBufIdx;
+    uint TileCountersBufIdx;
+    uint TileIndirectArgsBufIdx;
+    uint GBufferAUavIdx;
+    uint GBufferBUavIdx;
+    uint GBufferCUavIdx;
+    uint MotionVecUavIdx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FVisTileResolvePC> PC;
+
+float3 ComputeClipBaryCS(float2 NDC, float3 E0, float3 E1, float3 E2)
+{
+    float3 Ray = float3(NDC.x, NDC.y, 1.0);
+    float3 W = float3(dot(E0, Ray), dot(E1, Ray), dot(E2, Ray));
+    float Sum = W.x + W.y + W.z;
+    return (abs(Sum) > 1e-12) ? (W / Sum) : float3(1.0, 0.0, 0.0);
+}
+
+float EvalPackedDepthCS(
+    uint PackedID,
+    float2 NDC,
+    float4x4 ViewProj,
+    ByteAddressBuffer MLInstBuf,
+    ByteAddressBuffer MLBuf,
+    ByteAddressBuffer InstBuf,
+    ByteAddressBuffer VBuf,
+    ByteAddressBuffer IBuf)
+{
+    uint MeshletInstID = (PackedID >> 7u) - 1u;
+    uint LocalPrimID   = PackedID & 0x7Fu;
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+    FTriangleIndicesGPU Tri  = IBuf.Load<FTriangleIndicesGPU>((ML.FirstDrawIndex + LocalPrimID * 3u) * sizeof(FUIntElemGPU));
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    FStaticMeshVertexGPU V0 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I0) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V1 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I1) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V2 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I2) * sizeof(FStaticMeshVertexGPU));
+    float4 C0 = mul(ViewProj, mul(WorldMat, float4(V0.Position, 1.0)));
+    float4 C1 = mul(ViewProj, mul(WorldMat, float4(V1.Position, 1.0)));
+    float4 C2 = mul(ViewProj, mul(WorldMat, float4(V2.Position, 1.0)));
+    float3 H0 = float3(C0.x, C0.y, C0.w);
+    float3 H1 = float3(C1.x, C1.y, C1.w);
+    float3 H2 = float3(C2.x, C2.y, C2.w);
+    float3 B = ComputeClipBaryCS(NDC, cross(H1, H2), cross(H2, H0), cross(H0, H1));
+    return saturate((C0.z * B.x + C1.z * B.y + C2.z * B.z) / max(C0.w * B.x + C1.w * B.y + C2.w * B.z, 1e-7));
+}
+
+uint ResolveWinningVisIDCS(
+    uint2 Px,
+    float2 NDC,
+    float4x4 ViewProj,
+    ByteAddressBuffer MLInstBuf,
+    ByteAddressBuffer MLBuf,
+    ByteAddressBuffer InstBuf,
+    ByteAddressBuffer VBuf,
+    ByteAddressBuffer IBuf)
+{
+    uint HWPacked = BindlessUintTextures[NonUniformResourceIndex(PC.VisBufferSrvIdx)].Load(int3(int2(Px), 0));
+    uint Packed = HWPacked;
+    if (PC.VisBuffer64Idx != 0xFFFFFFFFu)
+    {
+        uint FlatIdx = Px.y * PC.ViewportWidth + Px.x;
+        uint2 Entry2 = BindlessBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].Load<FUInt64ElemGPU>(FlatIdx * sizeof(FUInt64ElemGPU)).Value;
+        if ((Entry2.x | Entry2.y) != 0u)
+        {
+            float SWDepth = asfloat(Entry2.y);
+            if (HWPacked == 0u || SWDepth > EvalPackedDepthCS(HWPacked, NDC, ViewProj, MLInstBuf, MLBuf, InstBuf, VBuf, IBuf))
+            {
+                Packed = Entry2.x;
+            }
+        }
+    }
+    return Packed;
+}
+
+void WriteSkyPixelCS(uint2 Px, FVisResolveCameraGPU CamU)
+{
+    float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
+    float2 UV = (float2(Px) + 0.5) * InvVP;
+    float4x4 PrevViewProjUnjit = UnpackMat4(CamU.PrevViewProjUnjit);
+    float4x4 InvViewProjUnjit  = UnpackMat4(CamU.InvViewProjUnjit);
+    float3 FarWorld = ReconstructWorldPos(UV, 1e-4, InvViewProjUnjit);
+    float4 PrevClip = mul(PrevViewProjUnjit, float4(FarWorld, 1.0));
+    float2 PrevUV   = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
+    float2 MV       = UV - PrevUV;
+
+    BindlessStorageImages[NonUniformResourceIndex(PC.GBufferAUavIdx)][Px]  = float4(0.0, 0.0, 0.0, 0.0);
+    BindlessStorageImages[NonUniformResourceIndex(PC.GBufferBUavIdx)][Px]  = float4(0.5, 0.5, 0.5, 0.5);
+    BindlessStorageImages[NonUniformResourceIndex(PC.GBufferCUavIdx)][Px]  = float4(0.0, 0.0, 0.0, 1.0);
+    BindlessStorageImages[NonUniformResourceIndex(PC.MotionVecUavIdx)][Px] = float4(MV.x, MV.y, 0.0, 0.0);
+}
+
+groupshared uint gsTileTopologyMask;
+
+[numthreads(8, 8, 1)]
+void ClassifyVisibilityTilesCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID, uint3 DTid : SV_DispatchThreadID)
+{
+    if (GTid.x == 0u && GTid.y == 0u)
+    {
+        gsTileTopologyMask = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    ByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    FVisResolveCameraGPU CamU   = CamBuf.Load<FVisResolveCameraGPU>(0u);
+    bool bInBounds = (DTid.x < PC.ViewportWidth && DTid.y < PC.ViewportHeight);
+
+    uint PixelTopologyBit = 0u;
+    if (bInBounds)
+    {
+        ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+        ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+        ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+        ByteAddressBuffer VBuf      = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+        ByteAddressBuffer IBuf      = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
+        ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+
+        float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
+        float2 NDC   = (float2(DTid.xy) + 0.5) * InvVP * 2.0 - 1.0;
+        uint Packed  = ResolveWinningVisIDCS(DTid.xy, NDC, UnpackMat4(CamU.ViewProj), MLInstBuf, MLBuf, InstBuf, VBuf, IBuf);
+
+        if (Packed != 0u)
+        {
+            uint MeshletInstID = (Packed >> 7u) - 1u;
+            FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+            FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+            FGPUMaterialData Mat     = MatBuf.Load<FGPUMaterialData>(ML.MaterialIndex * sizeof(FGPUMaterialData));
+
+            uint Topology3Bit = uint(round(saturate(Mat.ShadingModelId) * 255.0)) & 0x7u;
+            bool bComplexSubstrate = (Topology3Bit != 0u) || (Mat.ClearCoat > 1e-3) || (PC.OverrideBufferIdx != 0xFFFFFFFFu);
+            PixelTopologyBit = bComplexSubstrate ? (1u << max(Topology3Bit, 1u)) : 1u;
+        }
+    }
+
+    uint WaveMask = WaveActiveBitOr(PixelTopologyBit);
+    if (WaveIsFirstLane() && WaveMask != 0u)
+    {
+        InterlockedOr(gsTileTopologyMask, WaveMask);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint TileMask = gsTileTopologyMask;
+    if (TileMask == 0u)
+    {
+        // Bucket 0: 100% sky/empty tile -> fast-write sky GBuffer & far-plane MV immediately!
+        if (bInBounds)
+        {
+            WriteSkyPixelCS(DTid.xy, CamU);
+        }
+        if (GTid.x == 0u && GTid.y == 0u)
+        {
+            uint Dummy = 0u;
+            BindlessRWBuffers[NonUniformResourceIndex(PC.TileCountersBufIdx)].InterlockedAdd(sizeof(FUInt64ElemGPU), 1u, Dummy);
+        }
+        return;
+    }
+
+    if (GTid.x == 0u && GTid.y == 0u)
+    {
+        uint PackedTileCoord = (Gid.y << 16u) | (Gid.x & 0xFFFFu);
+        RWByteAddressBuffer Counters = BindlessRWBuffers[NonUniformResourceIndex(PC.TileCountersBufIdx)];
+        if ((TileMask & ~1u) == 0u)
+        {
+            // Bucket 1: Pure Single-Slab Standard PBR Fast-Path Tile
+            uint Slot = 0u;
+            Counters.InterlockedAdd(0u, 1u, Slot);
+            FUIntElemGPU Elem;
+            Elem.Value = PackedTileCoord;
+            BindlessRWBuffers[NonUniformResourceIndex(PC.SimpleTileListBufIdx)].Store<FUIntElemGPU>(Slot * sizeof(FUIntElemGPU), Elem);
+        }
+        else
+        {
+            // Bucket 2: Complex Multi-Slab / ClearCoat / Override Substrate Tile
+            uint Slot = 0u;
+            Counters.InterlockedAdd(sizeof(FUIntElemGPU), 1u, Slot);
+            FUIntElemGPU Elem;
+            Elem.Value = PackedTileCoord;
+            BindlessRWBuffers[NonUniformResourceIndex(PC.ComplexTileListBufIdx)].Store<FUIntElemGPU>(Slot * sizeof(FUIntElemGPU), Elem);
+        }
+    }
+}
+
+[numthreads(1, 1, 1)]
+void BuildVisTileDispatchArgsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    FVisTileBinCountersGPU C = BindlessBuffers[NonUniformResourceIndex(PC.TileCountersBufIdx)].Load<FVisTileBinCountersGPU>(0u);
+    RWByteAddressBuffer ArgsOut = BindlessRWBuffers[NonUniformResourceIndex(PC.TileIndirectArgsBufIdx)];
+
+    FGPUDrawMeshTasksIndirectCommand SimpleCmd;
+    SimpleCmd.GroupCountX = C.SimpleTileCount;
+    SimpleCmd.GroupCountY = 1u;
+    SimpleCmd.GroupCountZ = 1u;
+    ArgsOut.Store<FGPUDrawMeshTasksIndirectCommand>(0u, SimpleCmd);
+
+    FGPUDrawMeshTasksIndirectCommand ComplexCmd;
+    ComplexCmd.GroupCountX = C.ComplexTileCount;
+    ComplexCmd.GroupCountY = 1u;
+    ComplexCmd.GroupCountZ = 1u;
+    ArgsOut.Store<FGPUDrawMeshTasksIndirectCommand>(sizeof(FGPUDrawMeshTasksIndirectCommand), ComplexCmd);
+}
+
+void EvaluateBinnedPixelCS(uint2 Px, bool bEnableComplexSubstrate)
+{
+    if (Px.x >= PC.ViewportWidth || Px.y >= PC.ViewportHeight)
+    {
+        return;
+    }
+
+    ByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer VBuf      = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    ByteAddressBuffer IBuf      = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
+    ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+
+    FVisResolveCameraGPU CamU  = CamBuf.Load<FVisResolveCameraGPU>(0u);
+    float4x4 ViewProj          = UnpackMat4(CamU.ViewProj);
+    float2 InvVP               = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
+    float2 PixelCenter         = float2(Px) + 0.5;
+    float2 NDC                 = PixelCenter * InvVP * 2.0 - 1.0;
+
+    uint Packed = ResolveWinningVisIDCS(Px, NDC, ViewProj, MLInstBuf, MLBuf, InstBuf, VBuf, IBuf);
+    if (Packed == 0u)
+    {
+        WriteSkyPixelCS(Px, CamU);
+        return;
+    }
+
+    uint MeshletInstID = (Packed >> 7u) - 1u;
+    uint LocalPrimID   = Packed & 0x7Fu;
+
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst   = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML           = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+    FTriangleIndicesGPU Tri  = IBuf.Load<FTriangleIndicesGPU>((ML.FirstDrawIndex + LocalPrimID * 3u) * sizeof(FUIntElemGPU));
+
+    float4x4 WorldMat     = UnpackMat4FromArray(Inst.WorldMatrix);
+    float4x4 PrevWorldMat = UnpackMat4FromArray(Inst.PrevWorldMatrix);
+
+    FStaticMeshVertexGPU V0 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I0) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V1 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I1) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V2 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I2) * sizeof(FStaticMeshVertexGPU));
+
+    float4 C0 = mul(ViewProj, mul(WorldMat, float4(V0.Position, 1.0)));
+    float4 C1 = mul(ViewProj, mul(WorldMat, float4(V1.Position, 1.0)));
+    float4 C2 = mul(ViewProj, mul(WorldMat, float4(V2.Position, 1.0)));
+
+    float3 H0 = float3(C0.x, C0.y, C0.w);
+    float3 H1 = float3(C1.x, C1.y, C1.w);
+    float3 H2 = float3(C2.x, C2.y, C2.w);
+    float3 E0 = cross(H1, H2);
+    float3 E1 = cross(H2, H0);
+    float3 E2 = cross(H0, H1);
+
+    float3 B   = ComputeClipBaryCS(NDC, E0, E1, E2);
+    float3 Bdx = ComputeClipBaryCS(NDC + float2(2.0 * InvVP.x, 0.0), E0, E1, E2);
+    float3 Bdy = ComputeClipBaryCS(NDC + float2(0.0, 2.0 * InvVP.y), E0, E1, E2);
+
+    float2 UV   = V0.UV * B.x   + V1.UV * B.y   + V2.UV * B.z;
+    float2 UVdx = V0.UV * Bdx.x + V1.UV * Bdx.y + V2.UV * Bdx.z;
+    float2 UVdy = V0.UV * Bdy.x + V1.UV * Bdy.y + V2.UV * Bdy.z;
+
+    float3 LocalPos  = V0.Position * B.x + V1.Position * B.y + V2.Position * B.z;
+    float3 RawLocalN = V0.Normal   * B.x + V1.Normal   * B.y + V2.Normal   * B.z;
+    float3 LocalN    = (dot(RawLocalN, RawLocalN) > 1e-12) ? normalize(RawLocalN) : float3(0.0, 0.0, 1.0);
+    float3 WorldN    = TransformLocalNormalToWorld(LocalN, WorldMat);
+
+    float4 CurrClip = mul(UnpackMat4(CamU.ViewProjUnjit),     mul(WorldMat,     float4(LocalPos, 1.0)));
+    float4 PrevClip = mul(UnpackMat4(CamU.PrevViewProjUnjit), mul(PrevWorldMat, float4(LocalPos, 1.0)));
+    float2 CurrUV   = (CurrClip.xy / max(CurrClip.w, 1e-5)) * 0.5 + 0.5;
+    float2 PrevUV   = (PrevClip.xy / max(PrevClip.w, 1e-5)) * 0.5 + 0.5;
+
+    FGPUMaterialData Mat = MatBuf.Load<FGPUMaterialData>(ML.MaterialIndex * sizeof(FGPUMaterialData));
+    float3 Albedo    = float3(Mat.BaseColor[0], Mat.BaseColor[1], Mat.BaseColor[2]);
+    float  Metallic  = Mat.Metallic;
+    float  Roughness = Mat.Roughness;
+    float3 Emissive  = float3(Mat.EmissiveColor[0], Mat.EmissiveColor[1], Mat.EmissiveColor[2]);
+    uint   AlbedoTexIdx   = Mat.PackTexIndices & 0xFFFFu;
+    uint   MRTexIdx       = Mat.PackTexIndices >> 16u;
+    uint   EmissiveTexIdx = Mat.EmissiveTexIdx & 0xFFFFu;
+    uint   NormalTexIdx   = Mat.EmissiveTexIdx >> 16u;
+
+    float2 RawDUVdx = UVdx - UV;
+    float2 RawDUVdy = UVdy - UV;
+    float2 dUVdx    = clamp(RawDUVdx, -0.25, 0.25);
+    float2 dUVdy    = clamp(RawDUVdy, -0.25, 0.25);
+    SamplerState LinearSamp = BindlessSamplers[NonUniformResourceIndex(PC.LinearSamplerIdx)];
+
+    bool bDoubleSided = ((ML.VertexCount & (1u << 17u)) != 0u) || ((Mat.Flags & 2u) != 0u);
+    if (bDoubleSided && dot(H0, E0) < 0.0) WorldN = -WorldN;
+
+    float3 WorldPos = mul(WorldMat, float4(LocalPos, 1.0)).xyz;
+    if (NormalTexIdx != 0xFFFFu)
+    {
+        float3 NMap = BindlessTextures[NonUniformResourceIndex(NormalTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb * 2.0 - 1.0;
+        NMap.xy *= Mat.NormalScale;
+        float4 InterpT = V0.Tangent * B.x + V1.Tangent * B.y + V2.Tangent * B.z;
+        float3 WorldT  = mul((float3x3)WorldMat, InterpT.xyz);
+        WorldT -= WorldN * dot(WorldT, WorldN);
+        if (dot(WorldT, WorldT) > 1e-8)
+        {
+            float3 T = normalize(WorldT);
+            float3 Bit = cross(WorldN, T) * ((InterpT.w < 0.0) ? -1.0 : 1.0);
+            WorldN = normalize(T * NMap.x + Bit * NMap.y + WorldN * NMap.z);
+        }
+        else
+        {
+            float3 WorldPosDx = mul(WorldMat, float4(V0.Position * Bdx.x + V1.Position * Bdx.y + V2.Position * Bdx.z, 1.0)).xyz;
+            float3 WorldPosDy = mul(WorldMat, float4(V0.Position * Bdy.x + V1.Position * Bdy.y + V2.Position * Bdy.z, 1.0)).xyz;
+            float3 dp2perp = cross(WorldPosDy - WorldPos, WorldN);
+            float3 dp1perp = cross(WorldN, WorldPosDx - WorldPos);
+            float3 T   = dp2perp * RawDUVdx.x + dp1perp * RawDUVdy.x;
+            float3 Bit = dp2perp * RawDUVdx.y + dp1perp * RawDUVdy.y;
+            float InvMax = rsqrt(max(max(dot(T, T), dot(Bit, Bit)), 1e-8));
+            WorldN = normalize(T * (NMap.x * InvMax) + Bit * (NMap.y * InvMax) + WorldN * NMap.z);
+        }
+    }
+
+    if (AlbedoTexIdx != 0xFFFFu)
+    {
+        Albedo *= BindlessTextures[NonUniformResourceIndex(AlbedoTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb;
+    }
+    if (MRTexIdx != 0xFFFFu)
+    {
+        float4 MR = BindlessTextures[NonUniformResourceIndex(MRTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy);
+        Roughness = clamp(Roughness * MR.g, 0.05, 1.0);
+        Metallic  = clamp(Metallic  * MR.b, 0.0,  1.0);
+    }
+    if (EmissiveTexIdx != 0xFFFFu)
+    {
+        Emissive *= BindlessTextures[NonUniformResourceIndex(EmissiveTexIdx)].SampleGrad(LinearSamp, UV, dUVdx, dUVdy).rgb;
+    }
+
+    float PackedCoat = 0.0;
+    if (bEnableComplexSubstrate)
+    {
+        if (PC.OverrideBufferIdx != 0xFFFFFFFFu)
+        {
+            FInstanceMaterialOverrideGPU Ov = BindlessBuffers[NonUniformResourceIndex(PC.OverrideBufferIdx)].Load<FInstanceMaterialOverrideGPU>(Pair.InstanceID * sizeof(FInstanceMaterialOverrideGPU));
+            float HitS = saturate(Ov.HitFlashColorAndStrength[3]);
+            if (HitS > 0.001)
+            {
+                float3 HitCol = float3(Ov.HitFlashColorAndStrength[0], Ov.HitFlashColorAndStrength[1], Ov.HitFlashColorAndStrength[2]);
+                Albedo = lerp(Albedo, HitCol, HitS * 0.65);
+                Emissive += HitCol * (HitS * 2.2);
+            }
+            float RimS = max(Ov.RimColorAndStrength[3], 0.0);
+            if (RimS > 0.001)
+            {
+                float3 RimCol = float3(Ov.RimColorAndStrength[0], Ov.RimColorAndStrength[1], Ov.RimColorAndStrength[2]);
+                float Rim = pow(1.0 - saturate(dot(WorldN, normalize(CamU.CameraPos - WorldPos))), 3.0);
+                Emissive += RimCol * (Rim * RimS);
+            }
+            float Fade = Ov.EffectParams[1];
+            if (Fade < 0.95)
+            {
+                Emissive += float3(0.18, 0.55, 0.85) * ((1.0 - Fade) * 0.25);
+            }
+        }
+        PackedCoat = PackGBufferShadingModelAndCoat((uint)round(saturate(Mat.ShadingModelId) * 255.0), Mat.ClearCoat, Mat.ClearCoatRoughness);
+    }
+
+    float2 MV = CurrUV - PrevUV;
+    BindlessStorageImages[NonUniformResourceIndex(PC.GBufferAUavIdx)][Px]  = float4(Albedo, Metallic);
+    BindlessStorageImages[NonUniformResourceIndex(PC.GBufferBUavIdx)][Px]  = float4(EncodeOctNormal(WorldN), Roughness, PackedCoat);
+    BindlessStorageImages[NonUniformResourceIndex(PC.GBufferCUavIdx)][Px]  = float4(Emissive, 1.0);
+    BindlessStorageImages[NonUniformResourceIndex(PC.MotionVecUavIdx)][Px] = float4(MV.x, MV.y, 0.0, 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void ResolveSimpleTileCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(PC.SimpleTileListBufIdx)].Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
+    uint2 TileCoord = uint2(PackedTile & 0xFFFFu, PackedTile >> 16u);
+    EvaluateBinnedPixelCS(TileCoord * 8u + GTid.xy, false);
+}
+
+[numthreads(8, 8, 1)]
+void ResolveComplexSubstrateTileCS(uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+{
+    uint PackedTile = BindlessBuffers[NonUniformResourceIndex(PC.ComplexTileListBufIdx)].Load<FUIntElemGPU>(Gid.x * sizeof(FUIntElemGPU)).Value;
+    uint2 TileCoord = uint2(PackedTile & 0xFFFFu, PackedTile >> 16u);
+    EvaluateBinnedPixelCS(TileCoord * 8u + GTid.xy, true);
+}

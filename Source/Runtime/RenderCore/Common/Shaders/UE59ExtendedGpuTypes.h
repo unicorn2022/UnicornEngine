@@ -143,6 +143,15 @@ struct FSHARCAccumCellGPU
     UNICORN_UINT SampleCount; // 12..15 (atomic concurrent hit counter)
 };
 
+// 16-byte VisibilityResolve 8x8 Tile Substrate 3-bit Topology Material Binning Counters
+struct FVisTileBinCountersGPU
+{
+    UNICORN_UINT SimpleTileCount;  //  0..3  (pure single-slab standard PBR opaque tiles)
+    UNICORN_UINT ComplexTileCount; //  4..7  (multi-slab ClearCoat/Sheen/Subsurface/Overrides tiles)
+    UNICORN_UINT SkyTileCount;     //  8..11 (100% sky/empty tiles fast-cleared with analytic far MV)
+    UNICORN_UINT TotalTiles;       // 12..15
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
@@ -159,6 +168,7 @@ static_assert(sizeof(FAutoExposureStateGPU) == 32, "FAutoExposureStateGPU must b
 static_assert(sizeof(FReSTIRPrevCameraGPU) == 80, "FReSTIRPrevCameraGPU must be 80 bytes");
 static_assert(sizeof(FPersistentHierarchyQueueStateGPU) == 16, "FPersistentHierarchyQueueStateGPU must be 16 bytes");
 static_assert(sizeof(FSHARCAccumCellGPU) == 16, "FSHARCAccumCellGPU must be 16 bytes");
+static_assert(sizeof(FVisTileBinCountersGPU) == 16, "FVisTileBinCountersGPU must be 16 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 
