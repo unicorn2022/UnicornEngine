@@ -54,6 +54,9 @@ private:
 
     FRenderPassDesc Desc;
     FRHIComputePipelineStateRef InstanceCullPSO;
+    FRHIComputePipelineStateRef Phase2InstanceCullPSO;
+    FRHIBufferRef OccludedInstanceListBuffer;
+    FRHIBufferRef OccludedInstanceCountBuffer;
     FRHIComputePipelineStateRef BuildDispatchArgsPSO;
     FRHIComputePipelineStateRef HierarchyCullPSO;
     FRHIComputePipelineStateRef InitPersistentQueuePSO;

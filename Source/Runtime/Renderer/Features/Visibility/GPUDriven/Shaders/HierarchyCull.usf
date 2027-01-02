@@ -186,6 +186,41 @@ void InstanceCullCS(uint3 DTid : SV_DispatchThreadID)
         return;
     }
 
+    // UE 5.9 Instance-Level Two-Phase Prev-Hi-Z Pre-Cull: skip entire 4-ary BVH traversal for occluded buildings/props!
+    if ((PC.Flags & 1u) != 0u && PC.OccludedBufIdx != 0xFFFFFFFFu && PC.OccludedCountBufIdx != 0xFFFFFFFFu)
+    {
+        float4x4 CurrM = UnpackMat4FromArray(Inst.WorldMatrix);
+        float4x4 PrevM = UnpackMat4FromArray(Inst.PrevWorldMatrix);
+        float CurrScale = MaxAxisScale(CurrM);
+        float PrevScale = MaxAxisScale(PrevM);
+        float3 TransDelta = float3(PrevM._14 - CurrM._14, PrevM._24 - CurrM._24, PrevM._34 - CurrM._34);
+        float3 PrevCenter = Center + TransDelta;
+        float RotDelta = length(float3(PrevM._11 - CurrM._11, PrevM._21 - CurrM._21, PrevM._31 - CurrM._31)) +
+                         length(float3(PrevM._12 - CurrM._12, PrevM._22 - CurrM._22, PrevM._32 - CurrM._32));
+        float ConservativePrevR = Radius * (max(PrevScale, CurrScale) / max(CurrScale, 1e-4)) * (1.0 + min(RotDelta, 1.0));
+
+        if (!TestSphereHiZ(CamU, PrevCenter, ConservativePrevR, true))
+        {
+            RWByteAddressBuffer OccInstOut = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedBufIdx)];
+            RWByteAddressBuffer OccInstCnt = BindlessRWBuffers[NonUniformResourceIndex(PC.OccludedCountBufIdx)];
+            uint WaveSlot = WavePrefixCountBits(true);
+            uint WaveTot  = WaveActiveCountBits(true);
+            uint WaveBase = 0u;
+            if (WaveIsFirstLane())
+            {
+                OccInstCnt.InterlockedAdd(0u, WaveTot, WaveBase);
+            }
+            uint OutSlot = WaveReadLaneFirst(WaveBase) + WaveSlot;
+            if (OutSlot < PC.MaxQueueCapacity)
+            {
+                FUIntElemGPU OccElem;
+                OccElem.Value = InstID;
+                OccInstOut.Store<FUIntElemGPU>(OutSlot * sizeof(FUIntElemGPU), OccElem);
+            }
+            return;
+        }
+    }
+
     FUIntElemGPU RootElem = RootBuf.Load<FUIntElemGPU>(InstID * sizeof(FUIntElemGPU));
     uint RootNodeIdx = RootElem.Value;
     uint WriteIdx = 0u;
@@ -195,6 +230,52 @@ void InstanceCullCS(uint3 DTid : SV_DispatchThreadID)
         FGPUCandidateNode OutNode;
         OutNode.InstanceID = InstID;
         OutNode.NodeIndex = RootNodeIdx;
+        NodeOut.Store<FGPUCandidateNode>(WriteIdx * sizeof(FGPUCandidateNode), OutNode);
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Stage 1b: Phase 2 Instance-Level Disocclusion Re-test against Phase 1 Hi-Z
+// ----------------------------------------------------------------------------
+[numthreads(64, 1, 1)]
+void Phase2InstanceCullCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer OccCntBuf = BindlessBuffers[NonUniformResourceIndex(PC.CountInBufIdx)];
+    uint OccCount = min(OccCntBuf.Load<FUIntElemGPU>(0u).Value, PC.MaxQueueCapacity);
+    if (DTid.x >= OccCount) return;
+
+    ByteAddressBuffer OccInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.QueueInBufIdx)];
+    ByteAddressBuffer CamBuf     = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer InstBuf    = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer RootBuf    = BindlessBuffers[NonUniformResourceIndex(PC.InstanceRootBufIdx)];
+    RWByteAddressBuffer NodeOut  = BindlessRWBuffers[NonUniformResourceIndex(PC.QueueOutBufIdx)];
+    RWByteAddressBuffer CountOut = BindlessRWBuffers[NonUniformResourceIndex(PC.CountOutBufIdx)];
+
+    uint InstID = OccInstBuf.Load<FUIntElemGPU>(DTid.x * sizeof(FUIntElemGPU)).Value;
+    FVisCullCameraGPU CamU = CamBuf.Load<FVisCullCameraGPU>(0u);
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstID * sizeof(FGPUSceneInstance));
+    float3 Center = float3(Inst.WorldBoundsSphere[0], Inst.WorldBoundsSphere[1], Inst.WorldBoundsSphere[2]);
+    float  Radius = Inst.WorldBoundsSphere[3];
+
+    if (!TestSphereHiZ(CamU, Center, Radius, false))
+    {
+        return;
+    }
+
+    uint RootNodeIdx = RootBuf.Load<FUIntElemGPU>(InstID * sizeof(FUIntElemGPU)).Value;
+    uint WaveSlot = WavePrefixCountBits(true);
+    uint WaveTot  = WaveActiveCountBits(true);
+    uint WaveBase = 0u;
+    if (WaveIsFirstLane())
+    {
+        CountOut.InterlockedAdd(0u, WaveTot, WaveBase);
+    }
+    uint WriteIdx = WaveReadLaneFirst(WaveBase) + WaveSlot;
+    if (WriteIdx < PC.MaxQueueCapacity)
+    {
+        FGPUCandidateNode OutNode;
+        OutNode.InstanceID = InstID;
+        OutNode.NodeIndex  = RootNodeIdx;
         NodeOut.Store<FGPUCandidateNode>(WriteIdx * sizeof(FGPUCandidateNode), OutNode);
     }
 }
@@ -642,9 +723,22 @@ void Phase2ClusterCullCS(uint3 DTid : SV_DispatchThreadID)
     FGPUMeshletInstance Cand = CandBuf.Load<FGPUMeshletInstance>(QueueIdx * sizeof(FGPUMeshletInstance));
     FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Cand.InstanceID * sizeof(FGPUSceneInstance));
     FGPUMeshlet ML = MeshletBuf.Load<FGPUMeshlet>(Cand.GlobalMeshletID * sizeof(FGPUMeshlet));
+    if (ML.TriangleCount == 0u) return;
 
     float4x4 WorldM = UnpackMat4FromArray(Inst.WorldMatrix);
     float MaxScale = MaxAxisScale(WorldM);
+    if (PC.ClusterLODInfoBufIdx != 0xFFFFFFFFu && PC.PixelErrorThreshold > 0.0)
+    {
+        ByteAddressBuffer LODInfoBuf = BindlessBuffers[NonUniformResourceIndex(PC.ClusterLODInfoBufIdx)];
+        FGPUClusterLODInfo Info = LODInfoBuf.Load<FGPUClusterLODInfo>(Cand.GlobalMeshletID * sizeof(FGPUClusterLODInfo));
+        float3 LODWorldC = mul(WorldM, float4(Info.LODBoundsCenter[0], Info.LODBoundsCenter[1], Info.LODBoundsCenter[2], 1.0)).xyz;
+        float SelfErrPx = ComputeProjectedErrorPx(LODWorldC, Info.LODError * MaxScale, CamU, PC.ProjScaleY);
+        float ParentErrPx = (Info.ParentLODError >= 1e20) ? 1e30 : ComputeProjectedErrorPx(LODWorldC, Info.ParentLODError * MaxScale, CamU, PC.ProjScaleY);
+        if (!(SelfErrPx <= PC.PixelErrorThreshold && ParentErrPx > PC.PixelErrorThreshold))
+        {
+            return;
+        }
+    }
     float3 WorldC = mul(WorldM, float4(ML.BoundsCenter[0], ML.BoundsCenter[1], ML.BoundsCenter[2], 1.0)).xyz;
     float WorldR = ML.BoundsRadius * MaxScale;
 

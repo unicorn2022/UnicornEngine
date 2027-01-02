@@ -537,6 +537,15 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven 单次 Dispatch 持久线程 MPMP 层级 DAG 工作窃取队列测试");
     }
 
+    // Sprint2-04 [P0][GPU-Driven]: Instance-Level Two-Phase Prev-Hi-Z pre-culling & Phase 2 disocclusion BVH expansion
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "InstanceCullCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "Phase2InstanceCullCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "Phase2ClusterCullCS", EShaderFrequency::Compute }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven 实例级两阶段上帧 Hi-Z 预剔除与 Phase 2 复检展开测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

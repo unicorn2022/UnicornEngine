@@ -203,6 +203,7 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     auto& SCM = FShaderCompilerManager::Get();
 
     const auto InstCullOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "InstanceCullCS",      EShaderFrequency::Compute });
+    const auto P2InstCullOut = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "Phase2InstanceCullCS",EShaderFrequency::Compute });
     const auto BuildArgsOut  = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "BuildDispatchArgsCS", EShaderFrequency::Compute });
     const auto HierCullOut   = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "HierarchyCullCS",     EShaderFrequency::Compute });
     const auto InitPQOut     = SCM.CompileShader({ "/Features/Visibility/GPUDriven/HierarchyCull.usf", "InitPersistentHierarchyQueueCS", EShaderFrequency::Compute });
@@ -223,6 +224,10 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
     }
 
     InstanceCullPSO      = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, InstCullOut.SpirvBytes,  "InstanceCullCS",      "GPUDriven_InstanceCullCS"),      "GPUDriven_InstanceCullPSO");
+    if (P2InstCullOut.bSuccess)
+    {
+        Phase2InstanceCullPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, P2InstCullOut.SpirvBytes, "Phase2InstanceCullCS", "GPUDriven_P2InstCullCS"), "GPUDriven_P2InstCullPSO");
+    }
     BuildDispatchArgsPSO = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, BuildArgsOut.SpirvBytes, "BuildDispatchArgsCS", "GPUDriven_BuildDispatchArgsCS"), "GPUDriven_BuildDispatchArgsPSO");
     HierarchyCullPSO     = RHI.CreateComputePipelineState(RHI.CreateShader(EShaderFrequency::Compute, HierCullOut.SpirvBytes,  "HierarchyCullCS",     "GPUDriven_HierarchyCullCS"),     "GPUDriven_HierarchyCullPSO");
     if (InitPQOut.bSuccess && PersHierOut.bSuccess)
@@ -483,6 +488,9 @@ void FGPUDrivenVisibilityPass::Shutdown()
     InitPersistentQueuePSO.reset();
     HierarchyCullPSO.reset();
     BuildDispatchArgsPSO.reset();
+    OccludedInstanceListBuffer.reset();
+    OccludedInstanceCountBuffer.reset();
+    Phase2InstanceCullPSO.reset();
     InstanceCullPSO.reset();
     for (uint32 i = 0; i < MaxMipBiasSteps; ++i)
     {
@@ -615,6 +623,14 @@ void FGPUDrivenVisibilityPass::EnsureCullBuffers(FDynamicRHI& RHI, uint32 Requir
         { 16, 4,
           EBufferUsageFlags::StorageBuffer,
           "GPUDriven_OccludedCount" });
+    OccludedInstanceListBuffer = RHI.CreateBuffer(
+        { static_cast<uint64>(QueueCap) * sizeof(uint32), sizeof(uint32),
+          EBufferUsageFlags::StorageBuffer,
+          "GPUDriven_OccludedInstances" });
+    OccludedInstanceCountBuffer = RHI.CreateBuffer(
+        { 16, 4,
+          EBufferUsageFlags::StorageBuffer,
+          "GPUDriven_OccludedInstanceCount" });
 
     for (uint32 i = 0; i < 2; ++i)
     {
@@ -862,6 +878,10 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     FRDGBufferHandle DispatchArgsH  = Builder.RegisterExternalBuffer("GPUDriven_IndirectDispatchArgs", IndirectDispatchArgsBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle OccListH       = Builder.RegisterExternalBuffer("GPUDriven_OccludedList", OccludedListBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle OccCntH        = Builder.RegisterExternalBuffer("GPUDriven_OccludedCount", OccludedCountBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle OccInstListH   = Builder.RegisterExternalBuffer("GPUDriven_OccludedInstances", OccludedInstanceListBuffer, ERHIAccess::UAVCompute);
+    FRDGBufferHandle OccInstCntH    = Builder.RegisterExternalBuffer("GPUDriven_OccludedInstanceCount", OccludedInstanceCountBuffer, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(OccInstListH, ERHIAccess::UAVCompute);
+    Builder.QueueBufferExtraction(OccInstCntH, ERHIAccess::UAVCompute);
     FRDGBufferHandle VisClustersH   = Builder.RegisterExternalBuffer("Nanite_VisibleClusters", VisibleClustersBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle VisClusterCntH = Builder.RegisterExternalBuffer("Nanite_VisibleClusterCount", VisibleClusterCountBuffer, ERHIAccess::UAVCompute);
     FRDGBufferHandle SWListH        = Builder.RegisterExternalBuffer("Nanite_SWClusterList", SWClusterListBuffer, ERHIAccess::UAVCompute);
@@ -934,7 +954,14 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     const uint32 BVHDepth = std::clamp(GPUScene.GetMaxBVHDepth(), 1u, 12u);
     const float ProjScaleY = std::abs(View.ProjMatrix.M[1][1]) * static_cast<float>(H) * 0.5f;
 
-    Builder.AddPass("GPUDriven_InstanceCull", {}, {},
+    TArray<FRDGTextureUsage> InstCullTexReads;
+    FRDGTextureHandle SharedPrevHiZH;
+    if (bUsePrevHiZ && PrevHiZTex)
+    {
+        SharedPrevHiZH = Builder.RegisterExternalTexture("HiZPyramid_Prev", PrevHiZTex, ERHIAccess::SRVCompute);
+        InstCullTexReads.push_back({ SharedPrevHiZH, ERHIAccess::SRVCompute });
+    }
+    Builder.AddPass("GPUDriven_InstanceCull", InstCullTexReads, {},
         CullBufReads,
         {
             { NodeQueue0H,     ERHIAccess::UAVCompute },
@@ -942,10 +969,12 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             { CandClusterCntH, ERHIAccess::UAVCompute },
             { DrawCountH,      ERHIAccess::UAVCompute },
             { OccCntH,         ERHIAccess::UAVCompute },
+            { OccInstListH,    ERHIAccess::UAVCompute },
+            { OccInstCntH,     ERHIAccess::UAVCompute },
             { VisClusterCntH,  ERHIAccess::UAVCompute },
             { SWCntH,          ERHIAccess::UAVCompute }
         },
-        [this, &GPUScene, ActiveCamBuf, ActiveReadbackBuf, ReadbackSlot, CamData, InstCount, SceneInstCount](FRDGPassExecuteContext& Ctx)
+        [this, &GPUScene, ActiveCamBuf, ActiveReadbackBuf, ReadbackSlot, CamData, InstCount, SceneInstCount, PrevHiZTex, bUsePrevHiZ, HiZW, HiZH, MipCount](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
@@ -971,6 +1000,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         Cmd.FillBuffer(CandidateClusterCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(DrawCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(OccludedCountBuffer, 0, 4, 0);
+        Cmd.FillBuffer(OccludedInstanceCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(VisibleClusterCountBuffer, 0, 4, 0);
         Cmd.FillBuffer(SWClusterCountBuffer, 0, 4, 0);
         Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
@@ -983,6 +1013,14 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         PC.CountOutBufIdx     = CandidateNodeCountBuffers[0]->GetBindlessIndex();
         PC.ItemCount          = SceneInstCount;
         PC.MaxQueueCapacity   = HierarchyQueueCapacity;
+        PC.HiZTexIdx          = (bUsePrevHiZ && PrevHiZTex) ? PrevHiZTex->GetBindlessIndex() : 0u;
+        PC.SamplerIdx         = NearestClampSampler->GetBindlessIndex();
+        PC.HiZWidth           = HiZW;
+        PC.HiZHeight          = HiZH;
+        PC.HiZMipCount        = MipCount;
+        PC.Flags              = (bUsePrevHiZ && PrevHiZTex) ? 1u : 0u;
+        PC.OccludedBufIdx     = OccludedInstanceListBuffer->GetBindlessIndex();
+        PC.OccludedCountBufIdx= OccludedInstanceCountBuffer->GetBindlessIndex();
 
         Cmd.SetComputePipeline(InstanceCullPSO);
         Cmd.SetPushConstants(&PC, sizeof(PC));
@@ -1089,10 +1127,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // Stage 3a: Phase 1 Candidate Cluster LOD Cut + Frustum/Cone/PrevHiZ Cull
     // ------------------------------------------------------------------------
     TArray<FRDGTextureUsage> Phase1TexReads;
-    if (bUsePrevHiZ && PrevHiZTex)
+    if (SharedPrevHiZH.IsValid())
     {
-        FRDGTextureHandle PrevHiZH = Builder.RegisterExternalTexture("HiZPyramid_Prev", PrevHiZTex, ERHIAccess::SRVCompute);
-        Phase1TexReads.push_back({ PrevHiZH, ERHIAccess::SRVCompute });
+        Phase1TexReads.push_back({ SharedPrevHiZH, ERHIAccess::SRVCompute });
     }
     Builder.AddPass("GPUDriven_Phase1_ClusterCull", Phase1TexReads, {},
         CullBufReads,
@@ -1456,6 +1493,84 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // ------------------------------------------------------------------------
     if (bUsePrevHiZ)
     {
+        if (Phase2InstanceCullPSO && InitPersistentQueuePSO && PersistentHierarchyCullPSO && PersistentQueueStateBuffer)
+        {
+            Builder.AddPass("GPUDriven_Phase2_InstanceDisocclusionExpand",
+                { { CurrHiZHandle, ERHIAccess::SRVCompute } },
+                {},
+                CullBufReads,
+                {
+                    { OccInstListH,    ERHIAccess::SRVCompute },
+                    { OccInstCntH,     ERHIAccess::SRVCompute },
+                    { NodeQueue0H,     ERHIAccess::UAVCompute },
+                    { NodeCount0H,     ERHIAccess::UAVCompute },
+                    { PersQueueStateH, ERHIAccess::UAVCompute },
+                    { CandClusterH,    ERHIAccess::UAVCompute },
+                    { CandClusterCntH, ERHIAccess::UAVCompute },
+                    { DispatchArgsH,   ERHIAccess::UAVCompute },
+                    { OccListH,        ERHIAccess::UAVCompute },
+                    { OccCntH,         ERHIAccess::UAVCompute },
+                    { DrawArgsH,       ERHIAccess::UAVCompute },
+                    { DrawCountH,      ERHIAccess::UAVCompute },
+                    { VisClustersH,    ERHIAccess::UAVCompute },
+                    { VisClusterCntH,  ERHIAccess::UAVCompute },
+                    { SWListH,         ERHIAccess::UAVCompute },
+                    { SWCntH,          ERHIAccess::UAVCompute }
+                },
+                [this, CurrHiZHandle, &GPUScene, ActiveCamBuf, SceneInstCount, HiZW, HiZH, MipCount, ProjScaleY](FRDGPassExecuteContext& Ctx)
+                {
+                    auto& Cmd = Ctx.RHICmdList;
+                    Cmd.FillBuffer(CandidateNodeCountBuffers[0], 0, 4, 0);
+                    Cmd.FillBuffer(CandidateClusterCountBuffer, 0, 4, 0);
+                    Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+
+                    // 1. Re-test occluded whole instances against Phase 1 Hi-Z
+                    FHierarchyCullPC P2IPC{};
+                    P2IPC.CameraBufferIdx    = ActiveCamBuf->GetBindlessIndex();
+                    P2IPC.InstanceBufferIdx  = GPUScene.InstanceBuffer->GetBindlessIndex();
+                    P2IPC.InstanceRootBufIdx = GPUScene.InstanceBVHRootBuffer->GetBindlessIndex();
+                    P2IPC.QueueInBufIdx      = OccludedInstanceListBuffer->GetBindlessIndex();
+                    P2IPC.CountInBufIdx      = OccludedInstanceCountBuffer->GetBindlessIndex();
+                    P2IPC.QueueOutBufIdx     = CandidateNodeQueueBuffers[0]->GetBindlessIndex();
+                    P2IPC.CountOutBufIdx     = CandidateNodeCountBuffers[0]->GetBindlessIndex();
+                    P2IPC.HiZTexIdx          = Ctx.GetTexture(CurrHiZHandle)->GetBindlessIndex();
+                    P2IPC.SamplerIdx         = NearestClampSampler->GetBindlessIndex();
+                    P2IPC.HiZWidth           = HiZW;
+                    P2IPC.HiZHeight          = HiZH;
+                    P2IPC.HiZMipCount        = MipCount;
+                    P2IPC.MaxQueueCapacity   = HierarchyQueueCapacity;
+                    Cmd.SetComputePipeline(Phase2InstanceCullPSO);
+                    Cmd.SetPushConstants(&P2IPC, sizeof(P2IPC));
+                    Cmd.Dispatch(( std::max(1u, SceneInstCount) + 63u ) / 64u, 1u, 1u);
+                    Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+
+                    // 2. Drain BVH of newly disoccluded instances via single-dispatch Persistent Threads queue into CandidateClusterBuffer
+                    FHierarchyCullPC InitPC{};
+                    InitPC.CountInBufIdx    = CandidateNodeCountBuffers[0]->GetBindlessIndex();
+                    InitPC.CountOutBufIdx   = PersistentQueueStateBuffer->GetBindlessIndex();
+                    InitPC.MaxQueueCapacity = HierarchyQueueCapacity;
+                    Cmd.SetComputePipeline(InitPersistentQueuePSO);
+                    Cmd.SetPushConstants(&InitPC, sizeof(InitPC));
+                    Cmd.Dispatch(1u, 1u, 1u);
+                    Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
+
+                    FHierarchyCullPC PersPC{};
+                    PersPC.CameraBufferIdx     = ActiveCamBuf->GetBindlessIndex();
+                    PersPC.InstanceBufferIdx   = GPUScene.InstanceBuffer->GetBindlessIndex();
+                    PersPC.BVHNodeBufferIdx    = GPUScene.BVHNodeBuffer->GetBindlessIndex();
+                    PersPC.QueueInBufIdx       = CandidateNodeQueueBuffers[0]->GetBindlessIndex();
+                    PersPC.CountOutBufIdx      = PersistentQueueStateBuffer->GetBindlessIndex();
+                    PersPC.DrawArgsBufIdx      = OccludedListBuffer->GetBindlessIndex();
+                    PersPC.DrawCountBufIdx     = OccludedCountBuffer->GetBindlessIndex();
+                    PersPC.MaxQueueCapacity    = HierarchyQueueCapacity;
+                    PersPC.PixelErrorThreshold = 1.0f;
+                    PersPC.ProjScaleY          = ProjScaleY;
+                    Cmd.SetComputePipeline(PersistentHierarchyCullPSO);
+                    Cmd.SetPushConstants(&PersPC, sizeof(PersPC));
+                    Cmd.Dispatch(std::clamp((SceneInstCount + 31u) / 32u, 2u, 32u), 1u, 1u);
+                });
+        }
+
         Builder.AddPass("GPUDriven_Phase2_ClusterCull",
         { { CurrHiZHandle, ERHIAccess::SRVCompute } },
         {},
@@ -1498,6 +1613,8 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         PC.CameraBufferIdx           = ActiveCamBuf->GetBindlessIndex();
         PC.InstanceBufferIdx         = GPUScene.InstanceBuffer->GetBindlessIndex();
         PC.MeshletBufferIdx          = GPUScene.MeshletBuffer->GetBindlessIndex();
+        PC.ClusterLODInfoBufIdx      = GPUScene.ClusterLODInfoBuffer->GetBindlessIndex();
+        PC.PixelErrorThreshold       = 1.0f;
         PC.QueueInBufIdx             = OccludedListBuffer->GetBindlessIndex();
         PC.CountInBufIdx             = OccludedCountBuffer->GetBindlessIndex();
         PC.QueueOutBufIdx            = SWClusterListBuffer->GetBindlessIndex();
