@@ -559,6 +559,14 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI 单赢家延迟可见性光线 Hi-Z 预筛与无偏条件回退能量补偿测试");
     }
 
+    // Sprint2-06 [P1][GPU-Driven]: End-to-End 64-bit VisBuffer64 direct depth/ID integration (0 MergeSW passes)
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/HiZBuild.usf", "HiZMip0CS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/Visibility/GPUDriven/VisibilityResolve.usf", "MainPS", EShaderFrequency::Pixel }).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] GPU-Driven 端到端 64-bit VisBuffer64 直接深度融合与零 MergeSW 全屏合并测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

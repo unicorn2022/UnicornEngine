@@ -22,6 +22,10 @@ struct FResolvePC
     uint ViewportWidth;
     uint ViewportHeight;
     uint OverrideBufferIdx;
+    uint VisBuffer64Idx;
+    uint Pad0;
+    uint Pad1;
+    uint Pad2;
 };
 
 [[vk::push_constant]]
@@ -39,6 +43,7 @@ struct FGBufferOutput
     float4 GBufferB     : SV_TARGET1;
     float4 GBufferC     : SV_TARGET2;
     float2 MotionVector : SV_TARGET3;
+    float  Depth        : SV_Depth;
 };
 
 FVSOutput MainVS(uint VertexID : SV_VertexID)
@@ -66,6 +71,38 @@ void LoadVertex(ByteAddressBuffer VBuf, uint VertexIndex, out float3 Pos, out fl
     UV   = V.UV;
 }
 
+float EvalPackedVisDepthReversedZ(
+    uint PackedID,
+    float2 NDC,
+    float4x4 ViewProj,
+    ByteAddressBuffer MLInstBuf,
+    ByteAddressBuffer MLBuf,
+    ByteAddressBuffer InstBuf,
+    ByteAddressBuffer VBuf,
+    ByteAddressBuffer IBuf)
+{
+    uint MeshletInstID = (PackedID >> 7u) - 1u;
+    uint LocalPrimID   = PackedID & 0x7Fu;
+    FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
+    FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(Pair.InstanceID * sizeof(FGPUSceneInstance));
+    FGPUMeshlet ML = MLBuf.Load<FGPUMeshlet>(Pair.GlobalMeshletID * sizeof(FGPUMeshlet));
+    FTriangleIndicesGPU Tri = IBuf.Load<FTriangleIndicesGPU>((ML.FirstDrawIndex + LocalPrimID * 3u) * sizeof(FUIntElemGPU));
+    float4x4 WorldMat = UnpackMat4FromArray(Inst.WorldMatrix);
+    FStaticMeshVertexGPU V0 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I0) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V1 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I1) * sizeof(FStaticMeshVertexGPU));
+    FStaticMeshVertexGPU V2 = VBuf.Load<FStaticMeshVertexGPU>((Inst.BaseVertex + Tri.I2) * sizeof(FStaticMeshVertexGPU));
+    float4 C0 = mul(ViewProj, mul(WorldMat, float4(V0.Position, 1.0)));
+    float4 C1 = mul(ViewProj, mul(WorldMat, float4(V1.Position, 1.0)));
+    float4 C2 = mul(ViewProj, mul(WorldMat, float4(V2.Position, 1.0)));
+    float3 H0 = float3(C0.x, C0.y, C0.w);
+    float3 H1 = float3(C1.x, C1.y, C1.w);
+    float3 H2 = float3(C2.x, C2.y, C2.w);
+    float3 B = ComputeClipBary(NDC, cross(H1, H2), cross(H2, H0), cross(H0, H1));
+    float InterpZ = C0.z * B.x + C1.z * B.y + C2.z * B.z;
+    float InterpW = C0.w * B.x + C1.w * B.y + C2.w * B.z;
+    return saturate(InterpZ / max(InterpW, 1e-7));
+}
+
 FGBufferOutput MainPS(FVSOutput Input)
 {
     FGBufferOutput Out;
@@ -73,14 +110,56 @@ FGBufferOutput MainPS(FVSOutput Input)
     Out.GBufferB = float4(0.5, 0.5, 0.5, 0.5);
     Out.GBufferC = float4(0.0, 0.0, 0.0, 1.0);
     Out.MotionVector = float2(0.0, 0.0);
+    Out.Depth        = 0.0;
 
     ByteAddressBuffer CamBuf    = BindlessBuffers[NonUniformResourceIndex(PC.CameraBufferIdx)];
+    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
+    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
+    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
+    ByteAddressBuffer VBuf      = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
+    ByteAddressBuffer IBuf      = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
+    ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
+
     int2 PixelCoord = int2(Input.Position.xy);
-    uint Packed = BindlessUintTextures[NonUniformResourceIndex(PC.VisBufferUavIdx)].Load(int3(PixelCoord, 0));
+    uint HWPacked = BindlessUintTextures[NonUniformResourceIndex(PC.VisBufferUavIdx)].Load(int3(PixelCoord, 0));
     FVisResolveCameraGPU CamU = CamBuf.Load<FVisResolveCameraGPU>(0u);
+    float4x4 ViewProj          = UnpackMat4(CamU.ViewProj);
+    float4x4 ViewProjUnjit     = UnpackMat4(CamU.ViewProjUnjit);
+    float4x4 PrevViewProjUnjit = UnpackMat4(CamU.PrevViewProjUnjit);
+    float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
+    float2 NDC = Input.Position.xy * InvVP * 2.0 - 1.0;
+
+    uint Packed = HWPacked;
+    bool bPickedSW = false;
+    float SWDepth = 0.0;
+    if (PC.VisBuffer64Idx != 0xFFFFFFFFu &&
+        PixelCoord.x >= 0 && PixelCoord.y >= 0 &&
+        uint(PixelCoord.x) < PC.ViewportWidth && uint(PixelCoord.y) < PC.ViewportHeight)
+    {
+        uint FlatIdx = uint(PixelCoord.y) * PC.ViewportWidth + uint(PixelCoord.x);
+        uint2 Entry2 = BindlessBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].Load<FUInt64ElemGPU>(FlatIdx * sizeof(FUInt64ElemGPU)).Value;
+        if ((Entry2.x | Entry2.y) != 0u)
+        {
+            SWDepth = asfloat(Entry2.y);
+            if (HWPacked == 0u)
+            {
+                Packed = Entry2.x;
+                bPickedSW = true;
+            }
+            else
+            {
+                float HWDepth = EvalPackedVisDepthReversedZ(HWPacked, NDC, ViewProj, MLInstBuf, MLBuf, InstBuf, VBuf, IBuf);
+                if (SWDepth > HWDepth)
+                {
+                    Packed = Entry2.x;
+                    bPickedSW = true;
+                }
+            }
+        }
+    }
+
     if (Packed == 0u)
     {
-        float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
         float2 UV = Input.Position.xy * InvVP;
         float4x4 PrevViewProjUnjit = UnpackMat4(CamU.PrevViewProjUnjit);
         float4x4 InvViewProjUnjit  = UnpackMat4(CamU.InvViewProjUnjit);
@@ -94,20 +173,9 @@ FGBufferOutput MainPS(FVSOutput Input)
     uint MeshletInstID = (Packed >> 7u) - 1u;
     uint LocalPrimID   = Packed & 0x7Fu;
 
-    ByteAddressBuffer MLInstBuf = BindlessBuffers[NonUniformResourceIndex(PC.MeshletInstanceBufferIdx)];
-    ByteAddressBuffer MLBuf     = BindlessBuffers[NonUniformResourceIndex(PC.MeshletBufferIdx)];
-    ByteAddressBuffer InstBuf   = BindlessBuffers[NonUniformResourceIndex(PC.InstanceBufferIdx)];
-    ByteAddressBuffer VBuf      = BindlessBuffers[NonUniformResourceIndex(PC.VertexPoolIdx)];
-    ByteAddressBuffer IBuf      = BindlessBuffers[NonUniformResourceIndex(PC.IndexPoolIdx)];
-    ByteAddressBuffer MatBuf    = BindlessBuffers[NonUniformResourceIndex(PC.MaterialBufferIdx)];
-
     FGPUMeshletInstance Pair = MLInstBuf.Load<FGPUMeshletInstance>(MeshletInstID * sizeof(FGPUMeshletInstance));
     uint InstanceID      = Pair.InstanceID;
     uint GlobalMeshletID = Pair.GlobalMeshletID;
-
-    float4x4 ViewProj          = UnpackMat4(CamU.ViewProj);
-    float4x4 ViewProjUnjit     = UnpackMat4(CamU.ViewProjUnjit);
-    float4x4 PrevViewProjUnjit = UnpackMat4(CamU.PrevViewProjUnjit);
 
     FGPUSceneInstance Inst = InstBuf.Load<FGPUSceneInstance>(InstanceID * sizeof(FGPUSceneInstance));
     float4x4 WorldMat     = UnpackMat4FromArray(Inst.WorldMatrix);
@@ -142,10 +210,10 @@ FGBufferOutput MainPS(FVSOutput Input)
     float3 E1 = cross(H2, H0);
     float3 E2 = cross(H0, H1);
 
-    float2 InvVP = float2(1.0 / max(float(PC.ViewportWidth), 1.0), 1.0 / max(float(PC.ViewportHeight), 1.0));
-    float2 NDC = Input.Position.xy * InvVP * 2.0 - 1.0;
-
     float3 B   = ComputeClipBary(NDC, E0, E1, E2);
+    float InterpClipZ = C0.z * B.x + C1.z * B.y + C2.z * B.z;
+    float InterpClipW = C0.w * B.x + C1.w * B.y + C2.w * B.z;
+    Out.Depth = bPickedSW ? SWDepth : saturate(InterpClipZ / max(InterpClipW, 1e-7));
     float3 Bdx = ComputeClipBary(NDC + float2(2.0 * InvVP.x, 0.0), E0, E1, E2);
     float3 Bdy = ComputeClipBary(NDC + float2(0.0, 2.0 * InvVP.y), E0, E1, E2);
 

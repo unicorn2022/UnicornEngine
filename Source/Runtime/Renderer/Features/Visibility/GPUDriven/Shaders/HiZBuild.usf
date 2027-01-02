@@ -7,21 +7,39 @@
 // ============================================================================
 #define UNICORN_SKIP_DEFAULT_BINDLESS_UAV2
 #include "/Engine/Common/Common.ush"
+#include "/RenderCore/Common/SharedGpuTypes.h"
 
 [[vk::binding(2, 0)]] RWTexture2D<float> BindlessStorageImagesF[];
 
 struct FHiZPushConstants
 {
-    uint SrcIdx;     // Texture2D SRV index for Mip0, or UAV index for Mip >= 1
+    uint SrcIdx;         // Texture2D SRV index for Mip0, or UAV index for Mip >= 1
     uint DstUavIdx;
     uint SrcWidth;
     uint SrcHeight;
     uint DstWidth;
     uint DstHeight;
+    uint VisBuffer64Idx; // Optional 64-bit SW VisBuffer SSBO (0xFFFFFFFF when unused)
+    uint Pad0;
 };
 
 [[vk::push_constant]]
 ConstantBuffer<FHiZPushConstants> PC;
+
+float SampleResolvedSceneDepth(Texture2D DepthTex, int2 Coord)
+{
+    float D = DepthTex.Load(int3(Coord, 0)).r;
+    if (PC.VisBuffer64Idx != 0xFFFFFFFFu)
+    {
+        uint FlatIdx = uint(Coord.y) * PC.SrcWidth + uint(Coord.x);
+        uint2 Entry2 = BindlessBuffers[NonUniformResourceIndex(PC.VisBuffer64Idx)].Load<FUInt64ElemGPU>(FlatIdx * sizeof(FUInt64ElemGPU)).Value;
+        if ((Entry2.x | Entry2.y) != 0u)
+        {
+            D = max(D, asfloat(Entry2.y));
+        }
+    }
+    return D;
+}
 
 struct FHiZSpdTailPC
 {
@@ -50,26 +68,26 @@ void HiZMip0CS(uint3 DTid : SV_DispatchThreadID)
     int2 BaseCoord = int2(DTid.xy * 2);
     int2 MaxCoord = int2(PC.SrcWidth - 1, PC.SrcHeight - 1);
 
-    float D0 = DepthTex.Load(int3(clamp(BaseCoord + int2(0, 0), int2(0, 0), MaxCoord), 0)).r;
-    float D1 = DepthTex.Load(int3(clamp(BaseCoord + int2(1, 0), int2(0, 0), MaxCoord), 0)).r;
-    float D2 = DepthTex.Load(int3(clamp(BaseCoord + int2(0, 1), int2(0, 0), MaxCoord), 0)).r;
-    float D3 = DepthTex.Load(int3(clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord), 0)).r;
+    float D0 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(0, 0), int2(0, 0), MaxCoord));
+    float D1 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(1, 0), int2(0, 0), MaxCoord));
+    float D2 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(0, 1), int2(0, 0), MaxCoord));
+    float D3 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(1, 1), int2(0, 0), MaxCoord));
 
     float MinDepth = min(min(D0, D1), min(D2, D3));
     if ((PC.SrcWidth & 1u) != 0u)
     {
-        float E0 = DepthTex.Load(int3(clamp(BaseCoord + int2(2, 0), int2(0, 0), MaxCoord), 0)).r;
-        float E1 = DepthTex.Load(int3(clamp(BaseCoord + int2(2, 1), int2(0, 0), MaxCoord), 0)).r;
+        float E0 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(2, 0), int2(0, 0), MaxCoord));
+        float E1 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(2, 1), int2(0, 0), MaxCoord));
         MinDepth = min(MinDepth, min(E0, E1));
     }
     if ((PC.SrcHeight & 1u) != 0u)
     {
-        float E2 = DepthTex.Load(int3(clamp(BaseCoord + int2(0, 2), int2(0, 0), MaxCoord), 0)).r;
-        float E3 = DepthTex.Load(int3(clamp(BaseCoord + int2(1, 2), int2(0, 0), MaxCoord), 0)).r;
+        float E2 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(0, 2), int2(0, 0), MaxCoord));
+        float E3 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(1, 2), int2(0, 0), MaxCoord));
         MinDepth = min(MinDepth, min(E2, E3));
         if ((PC.SrcWidth & 1u) != 0u)
         {
-            float E4 = DepthTex.Load(int3(clamp(BaseCoord + int2(2, 2), int2(0, 0), MaxCoord), 0)).r;
+            float E4 = SampleResolvedSceneDepth(DepthTex, clamp(BaseCoord + int2(2, 2), int2(0, 0), MaxCoord));
             MinDepth = min(MinDepth, E4);
         }
     }

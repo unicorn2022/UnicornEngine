@@ -73,7 +73,10 @@ namespace
         uint32 SrcHeight;
         uint32 DstWidth;
         uint32 DstHeight;
+        uint32 VisBuffer64Idx;
+        uint32 Pad0;
     };
+    static_assert(sizeof(FHiZPushConstants) == 32, "FHiZPushConstants must be 32 bytes");
 
     struct FResolvePC
     {
@@ -89,8 +92,12 @@ namespace
         uint32 ViewportWidth;
         uint32 ViewportHeight;
         uint32 OverrideBufferIdx;
+        uint32 VisBuffer64Idx;
+        uint32 Pad0;
+        uint32 Pad1;
+        uint32 Pad2;
     };
-    static_assert(sizeof(FResolvePC) == 48, "FResolvePC must be 48 bytes");
+    static_assert(sizeof(FResolvePC) == 64, "FResolvePC must be 64 bytes");
 
     struct FMeshVisPC
     {
@@ -254,10 +261,10 @@ bool FGPUDrivenVisibilityPass::Initialize(FDynamicRHI& RHI)
             EPixelFormat::R16G16B16A16_SFLOAT, // GBufferC
             EPixelFormat::R16G16_SFLOAT        // MotionVector
         };
-        PDesc.DepthAttachmentFormat = EPixelFormat::Unknown;
+        PDesc.DepthAttachmentFormat = EPixelFormat::D32_SFLOAT;
         PDesc.CullMode = ECullMode::None;
         PDesc.bDepthTestEnable = false;
-        PDesc.bDepthWriteEnable = false;
+        PDesc.bDepthWriteEnable = true;
         PDesc.DebugName = "GPUDriven_VisResolvePSO";
         VisResolvePSO = RHI.CreateGraphicsPipelineState(PDesc);
     }
@@ -724,7 +731,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     const uint32 ClusterInstCount = GPUScene.GetTotalMeshletInstances();
     EnsureCullBuffers(*GDynamicRHI, ClusterInstCount);
 
-    const bool bSWEnabled = bUseNaniteSWRaster && NaniteSWRasterPSO && NaniteMergeSWPSO &&
+    const bool bSWEnabled = bUseNaniteSWRaster && NaniteSWRasterPSO &&
                             GPUScene.MeshletUniqueVerticesBuffer && GPUScene.MeshletLocalTrianglesBuffer;
     if (bSWEnabled && (!VisBuffer64 || VisBuffer64Width != W || VisBuffer64Height != H))
     {
@@ -800,11 +807,12 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     const uint32 MipCount = HiZMipCount;
 
     // Helper lambda to record Hi-Z mip chain build (uses single-dispatch HiZSpdTailCS for all mips <= 64x64)
-    auto RecordHiZBuild = [this, HiZW, HiZH, MipCount, W, H](FRHICommandList& Cmd, const FRHITextureRef& DepthTex, const FRHITextureRef& HiZTex)
+    const uint32 ActiveVis64Idx = (bSWEnabled && VisBuffer64) ? VisBuffer64->GetBindlessIndex() : 0xFFFFFFFFu;
+    auto RecordHiZBuild = [this, HiZW, HiZH, MipCount, W, H, ActiveVis64Idx](FRHICommandList& Cmd, const FRHITextureRef& DepthTex, const FRHITextureRef& HiZTex)
     {
-        // Mip 0: downsample full-res SceneDepth -> half-res HiZ Mip 0
+        // Mip 0: downsample full-res SceneDepth + VisBuffer64 SW depth directly in registers -> half-res HiZ Mip 0
         Cmd.SetComputePipeline(HiZMip0PSO);
-        FHiZPushConstants PC0{ DepthTex->GetBindlessIndex(), HiZTex->GetMipBindlessUAVIndex(0), W, H, HiZW, HiZH };
+        FHiZPushConstants PC0{ DepthTex->GetBindlessIndex(), HiZTex->GetMipBindlessUAVIndex(0), W, H, HiZW, HiZH, ActiveVis64Idx, 0u };
         Cmd.SetPushConstants(&PC0, sizeof(PC0));
         Cmd.Dispatch((HiZW + 7u) / 8u, (HiZH + 7u) / 8u, 1u);
 
@@ -829,7 +837,9 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                         PrevW,
                         PrevH,
                         (U2 & 0xFFFFu) | ((U3 & 0xFFFFu) << 16u),
-                        NumBatch
+                        NumBatch,
+                        0xFFFFFFFFu,
+                        0u
                     };
                     Cmd.SetComputePipeline(HiZSpdTailPSO);
                     Cmd.SetPushConstants(&PCT, sizeof(PCT));
@@ -845,7 +855,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                 {
                     const uint32 DstW = std::max(1u, PrevW / 2u);
                     const uint32 DstH = std::max(1u, PrevH / 2u);
-                    FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1u), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH };
+                    FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1u), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH, 0xFFFFFFFFu, 0u };
                     Cmd.SetComputePipeline(HiZDownsamplePSO);
                     Cmd.SetPushConstants(&PCM, sizeof(PCM));
                     Cmd.Dispatch((DstW + 7u) / 8u, (DstH + 7u) / 8u, 1u);
@@ -1421,7 +1431,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             [this, &GPUScene, View, W, H](FRDGPassExecuteContext& Ctx)
         {
             auto& Cmd = Ctx.RHICmdList;
-            Cmd.FillBuffer(VisBuffer64, 0, static_cast<uint64>(W) * static_cast<uint64>(H) * sizeof(uint64), 0u);
+            // Accumulate Phase 2 disoccluded SW micro-clusters directly onto Phase 1 VisBuffer64 via InterlockedMax64!
 
             FHierarchyCullPC ArgsPC{};
             ArgsPC.CountInBufIdx    = SWClusterCountBuffer->GetBindlessIndex();
@@ -1455,34 +1465,19 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.TransitionBuffer(SWDispatchArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
         });
 
-        Builder.AddPass("GPUDriven_Phase1_MergeSW", {},
-            { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
-            { { VisBuffer64H, ERHIAccess::SRVGraphics } },
-            {},
-            [this, VisBuffer, Out, View, W, H](FRDGPassExecuteContext& Ctx)
-        {
-            auto& Cmd = Ctx.RHICmdList;
-            FRHIRenderingInfo Info;
-            Info.RenderArea = View.ViewportSize;
-            Info.ColorAttachments = { { Ctx.GetTexture(VisBuffer), ELoadOp::Load, EStoreOp::Store } };
-            Info.DepthAttachment  = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Load, EStoreOp::Store, 0.0f };
-            Cmd.BeginRendering(Info);
-            Cmd.SetViewport(0, 0, static_cast<float>(W), static_cast<float>(H));
-            Cmd.SetScissor(0, 0, W, H);
-            Cmd.SetGraphicsPipeline(NaniteMergeSWPSO);
-            FNaniteMergeSWPC MPC{ VisBuffer64->GetBindlessIndex(), W, H, 0u };
-            Cmd.SetPushConstants(&MPC, sizeof(MPC));
-            Cmd.Draw(3, 1, 0, 0);
-            Cmd.EndRendering();
-        });
+        // Zero-MergeSW: VisBuffer64 is consumed directly by HiZMip0CS & VisibilityResolve!
     }
 
     // ------------------------------------------------------------------------
-    // Pass 2: Build Phase 1 Hi-Z Pyramid
+    // Pass 2: Build Phase 1 Hi-Z Pyramid (folds VisBuffer64 SW depth directly!)
     // ------------------------------------------------------------------------
+    TArray<FRDGBufferUsage> HiZP1BufReads;
+    if (VisBuffer64H.IsValid()) HiZP1BufReads.push_back({ VisBuffer64H, ERHIAccess::SRVCompute });
     Builder.AddPass("GPUDriven_BuildHiZ_Phase1",
         { { Out.SceneDepth, ERHIAccess::SRVCompute } },
         { { CurrHiZHandle, ERHIAccess::UAVCompute } },
+        HiZP1BufReads,
+        {},
         [RecordHiZBuild, Out, CurrHiZHandle](FRDGPassExecuteContext& Ctx)
     {
         RecordHiZBuild(Ctx.RHICmdList, Ctx.GetTexture(Out.SceneDepth), Ctx.GetTexture(CurrHiZHandle));
@@ -1868,7 +1863,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.Dispatch(1u, 1u, 1u);
 
             Cmd.TransitionBuffer(SWDispatchArgsBuffer, ERHIAccess::UAVCompute, ERHIAccess::IndirectArgs);
-            Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);
+            Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
 
             FNaniteSWRasterPC SWPC{};
             std::memcpy(SWPC.ViewProj, View.ViewProjMatrix.Data(), sizeof(SWPC.ViewProj));
@@ -1890,7 +1885,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             Cmd.TransitionBuffer(SWDispatchArgsBuffer, ERHIAccess::IndirectArgs, ERHIAccess::UAVCompute);
         });
 
-        Builder.AddPass("GPUDriven_Phase2_MergeSW", {},
+        if (false) Builder.AddPass("GPUDriven_Phase2_MergeSW", {},
             { { VisBuffer, ERHIAccess::RTV }, { Out.SceneDepth, ERHIAccess::DSVWrite } },
             { { VisBuffer64H, ERHIAccess::SRVGraphics } },
             {},
@@ -1913,11 +1908,15 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     }
 
     // ------------------------------------------------------------------------
-    // Pass 4: Build Final Hi-Z Pyramid (for next frame Phase 1 & SSGI)
+    // Pass 4: Build Final Hi-Z Pyramid (folds Phase1+Phase2 VisBuffer64 SW depth directly!)
     // ------------------------------------------------------------------------
+    TArray<FRDGBufferUsage> HiZFinalBufReads;
+    if (VisBuffer64H.IsValid()) HiZFinalBufReads.push_back({ VisBuffer64H, ERHIAccess::SRVCompute });
     Builder.AddPass("GPUDriven_BuildHiZ_Final",
         { { Out.SceneDepth, ERHIAccess::SRVCompute } },
         { { CurrHiZHandle, ERHIAccess::UAVCompute } },
+        HiZFinalBufReads,
+        {},
         [RecordHiZBuild, Out, CurrHiZHandle](FRDGPassExecuteContext& Ctx)
     {
         RecordHiZBuild(Ctx.RHICmdList, Ctx.GetTexture(Out.SceneDepth), Ctx.GetTexture(CurrHiZHandle));
@@ -1929,6 +1928,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     // ------------------------------------------------------------------------
     TArray<FRDGBufferUsage> ResolveBufReads;
     ResolveBufReads.push_back({ VisClustersH, ERHIAccess::SRVGraphics });
+    if (VisBuffer64H.IsValid()) ResolveBufReads.push_back({ VisBuffer64H, ERHIAccess::SRVGraphics });
     if (GPUScene.GetInstanceBufferRDG().IsValid())
     {
         ResolveBufReads.push_back({ GPUScene.GetInstanceBufferRDG(), ERHIAccess::SRVGraphics });
@@ -1940,10 +1940,11 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
     Builder.AddPass("GPUDriven_VisibilityResolve",
         { { VisBuffer, ERHIAccess::SRVGraphics } },
         { { Out.GBufferA, ERHIAccess::RTV }, { Out.GBufferB, ERHIAccess::RTV },
-          { Out.GBufferC, ERHIAccess::RTV }, { Out.MotionVector, ERHIAccess::RTV } },
+          { Out.GBufferC, ERHIAccess::RTV }, { Out.MotionVector, ERHIAccess::RTV },
+          { Out.SceneDepth, ERHIAccess::DSVWrite } },
         ResolveBufReads,
         {},
-        [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, View, W, H](FRDGPassExecuteContext& Ctx)
+        [this, VisBuffer, Out, &GPUScene, ActiveCamBuf, View, W, H, ActiveVis64Idx](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
 
@@ -1955,6 +1956,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             { Ctx.GetTexture(Out.GBufferC),     ELoadOp::DontCare, EStoreOp::Store, FLinearColor(0, 0, 0, 1) },
             { Ctx.GetTexture(Out.MotionVector), ELoadOp::DontCare, EStoreOp::Store, FLinearColor(0, 0, 0, 0) }
         };
+        Info.DepthAttachment = { Ctx.GetTexture(Out.SceneDepth), ELoadOp::Load, EStoreOp::Store, 0.0f };
 
         Cmd.BeginRendering(Info);
         Cmd.SetViewport(0, 0, static_cast<float>(W), static_cast<float>(H));
@@ -1976,6 +1978,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
         RPC.OverrideBufferIdx        = GPUScene.GetActiveInstanceOverrideBuffer()
                                        ? GPUScene.GetActiveInstanceOverrideBuffer()->GetBindlessIndex()
                                        : 0xFFFFFFFFu;
+        RPC.VisBuffer64Idx           = ActiveVis64Idx;
         Cmd.SetPushConstants(&RPC, sizeof(RPC));
 
         Cmd.Draw(3, 1, 0, 0);
@@ -2018,7 +2021,7 @@ void FGPUDrivenVisibilityPass::RebuildHiZAfterDynamicDepth(
         if (!DepthTex || !HiZTex) return;
 
         Cmd.SetComputePipeline(HiZMip0PSO);
-        FHiZPushConstants PC0{ DepthTex->GetBindlessIndex(), HiZTex->GetMipBindlessUAVIndex(0), W, H, HiZW, HiZH };
+        FHiZPushConstants PC0{ DepthTex->GetBindlessIndex(), HiZTex->GetMipBindlessUAVIndex(0), W, H, HiZW, HiZH, 0xFFFFFFFFu, 0u };
         Cmd.SetPushConstants(&PC0, sizeof(PC0));
         Cmd.Dispatch((HiZW + 7u) / 8u, (HiZH + 7u) / 8u, 1u);
 
@@ -2043,7 +2046,9 @@ void FGPUDrivenVisibilityPass::RebuildHiZAfterDynamicDepth(
                         PrevW,
                         PrevH,
                         (U2 & 0xFFFFu) | ((U3 & 0xFFFFu) << 16u),
-                        NumBatch
+                        NumBatch,
+                        0xFFFFFFFFu,
+                        0u
                     };
                     Cmd.SetComputePipeline(HiZSpdTailPSO);
                     Cmd.SetPushConstants(&PCT, sizeof(PCT));
@@ -2059,7 +2064,7 @@ void FGPUDrivenVisibilityPass::RebuildHiZAfterDynamicDepth(
                 {
                     const uint32 DstW = std::max(1u, PrevW / 2u);
                     const uint32 DstH = std::max(1u, PrevH / 2u);
-                    FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1u), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH };
+                    FHiZPushConstants PCM{ HiZTex->GetMipBindlessUAVIndex(Mip - 1u), HiZTex->GetMipBindlessUAVIndex(Mip), PrevW, PrevH, DstW, DstH, 0xFFFFFFFFu, 0u };
                     Cmd.SetComputePipeline(HiZDownsamplePSO);
                     Cmd.SetPushConstants(&PCM, sizeof(PCM));
                     Cmd.Dispatch((DstW + 7u) / 8u, (DstH + 7u) / 8u, 1u);
