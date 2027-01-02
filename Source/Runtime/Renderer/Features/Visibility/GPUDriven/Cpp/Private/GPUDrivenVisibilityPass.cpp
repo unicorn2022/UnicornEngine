@@ -1152,6 +1152,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
             });
         }
 
+        Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute | ERHIAccess::CopySrc | ERHIAccess::CopyDst, ERHIAccess::CopyDst);
         Cmd.UpdateBuffer(ActiveCamBuf, &CamData, sizeof(CamData));
         if (bEnableMultiViewVSM && ActiveMVShadowUBuf)
         {
@@ -1688,6 +1689,7 @@ FGBufferTargets FGPUDrivenVisibilityPass::AddToRDG(
                 [this, CurrHiZHandle, &GPUScene, ActiveCamBuf, SceneInstCount, HiZW, HiZH, MipCount, ProjScaleY](FRDGPassExecuteContext& Ctx)
                 {
                     auto& Cmd = Ctx.RHICmdList;
+                    Cmd.RHIMemoryBarrier(ERHIAccess::UAVCompute | ERHIAccess::CopySrc | ERHIAccess::CopyDst, ERHIAccess::CopyDst);
                     Cmd.FillBuffer(CandidateNodeCountBuffers[0], 0, 4, 0);
                     Cmd.FillBuffer(CandidateClusterCountBuffer, 0, 4, 0);
                     Cmd.RHIMemoryBarrier(ERHIAccess::CopyDst, ERHIAccess::UAVCompute);

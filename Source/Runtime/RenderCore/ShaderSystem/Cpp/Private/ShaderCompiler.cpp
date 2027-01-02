@@ -106,7 +106,7 @@ namespace
     constexpr uint32 GShaderCacheMagic = 0x55534843u; // 'USHC'
     constexpr uint32 GShaderCacheVersion = 3u;
     constexpr const char* GDeclaredDxcToolchainVersion   = "dxc-1.8.2407-vk1.3-ue59";
-    constexpr const char* GDeclaredSlangToolchainVersion = "slang-2024.14.5-spirv1.6-ue59";
+    constexpr const char* GDeclaredSlangToolchainVersion = "slang-2024.14.5-spirv1.6-ue59-epname";
 
     int SpawnProcessSync(const FString& ExePath, const TArray<FString>& Args)
     {
@@ -1071,13 +1071,16 @@ namespace
                 Macros.push_back({ Def.Name.c_str(), Def.Value.c_str() });
             }
 
-            slang::CompilerOptionEntry Opts[2]{};
+            slang::CompilerOptionEntry Opts[3]{};
             Opts[0].name = slang::CompilerOptionName::EmitSpirvDirectly;
             Opts[0].value.kind = slang::CompilerOptionValueKind::Int;
             Opts[0].value.intValue0 = 1;
-            Opts[1].name = slang::CompilerOptionName::ForceCLayout;
+            Opts[1].name = slang::CompilerOptionName::VulkanUseEntryPointName;
             Opts[1].value.kind = slang::CompilerOptionValueKind::Int;
-            Opts[1].value.intValue0 = 0;
+            Opts[1].value.intValue0 = 1;
+            Opts[2].name = slang::CompilerOptionName::GLSLForceScalarLayout;
+            Opts[2].value.kind = slang::CompilerOptionValueKind::Int;
+            Opts[2].value.intValue0 = 1;
 
             slang::SessionDesc SessionDesc{};
             SessionDesc.targets = &Target;
@@ -1088,7 +1091,7 @@ namespace
             SessionDesc.preprocessorMacros = Macros.empty() ? nullptr : Macros.data();
             SessionDesc.preprocessorMacroCount = static_cast<SlangInt>(Macros.size());
             SessionDesc.compilerOptionEntries = Opts;
-            SessionDesc.compilerOptionEntryCount = 1;
+            SessionDesc.compilerOptionEntryCount = 3;
 
             Slang::ComPtr<slang::ISession> Session;
             if (SLANG_FAILED(GlobalSession->createSession(SessionDesc, Session.writeRef())) || !Session)
