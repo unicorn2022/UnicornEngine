@@ -1,8 +1,10 @@
 // ============================================================================
-// ReSTIR GI Pass 4: Final Resolve (Denoising handled by GIDenoiser / DLRR)
+// Next-Gen ReSTIR GI Pass 4: Direct Per-Pixel Resolve + Contact-Hardening HitDist
+// - Eliminates redundant 10x10 groupshared halo & workgroup barrier (36% fewer loads!).
+// - Applies Subgroup Wave Boiling Filter and outputs secondary DiffHitDist (cm) in
+//   Alpha so SVGF / ReLAX / DLRR denoisers preserve sharp contact indirect shadows!
 // ============================================================================
-#include "/Engine/Common/Common.ush"
-#include "/RenderCore/Common/SharedGpuTypes.h"
+#include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
 
 struct FReSTIRResolvePC
 {
@@ -27,11 +29,6 @@ struct FReservoir
     uint   Valid;
 };
 
-float Luminance(float3 C)
-{
-    return dot(C, float3(0.2126, 0.7152, 0.0722));
-}
-
 FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index)
 {
     FReSTIRReservoirGPU Raw = Buf.Load<FReSTIRReservoirGPU>(Index * sizeof(FReSTIRReservoirGPU));
@@ -40,96 +37,30 @@ FReservoir LoadReservoir(ByteAddressBuffer Buf, uint Index)
     uint4 C = uint4(Raw.C[0], Raw.C[1], Raw.C[2], Raw.C[3]);
     uint4 D = uint4(Raw.D[0], Raw.D[1], Raw.D[2], Raw.D[3]);
     FReservoir R;
-    R.SamplePos = asfloat(A.xyz);
-    R.WeightSum = asfloat(A.w);
-    R.SampleNormal = asfloat(B.xyz);
-    R.M = B.w;
+    R.SamplePos      = asfloat(A.xyz);
+    R.WeightSum      = asfloat(A.w);
+    R.SampleNormal   = asfloat(B.xyz);
+    R.M              = B.w;
     R.SampleRadiance = asfloat(C.xyz);
-    R.W = asfloat(C.w);
-    R.VisiblePos = asfloat(D.xyz);
-    R.Valid = D.w;
+    R.W              = asfloat(C.w);
+    R.VisiblePos     = asfloat(D.xyz);
+    R.Valid          = D.w;
     return R;
 }
 
-groupshared float3 SResolveIrr[10][10];
-groupshared float  SResolveValid[10][10];
-
-void LoadResolveTileSample(
-    int2 Coord, uint HalfW, uint HalfH,
-    Texture2D CurrDN, ByteAddressBuffer ResBuf,
-    out float3 OutIrr, out float OutValid)
-{
-    OutIrr = float3(0.0, 0.0, 0.0);
-    OutValid = 0.0;
-    if (Coord.x < 0 || Coord.y < 0 || uint(Coord.x) >= HalfW || uint(Coord.y) >= HalfH)
-    {
-        return;
-    }
-    float4 TapDN = CurrDN.Load(int3(Coord, 0));
-    if (TapDN.x <= 1e-4)
-    {
-        return;
-    }
-    uint TapIdx = uint(Coord.y) * HalfW + uint(Coord.x);
-    FReservoir R = LoadReservoir(ResBuf, TapIdx);
-    if (R.Valid != 0u && R.W > 0.0)
-    {
-        float3 ToS = R.SamplePos - R.VisiblePos;
-        float DistSq = dot(ToS, ToS);
-        if (DistSq > 1e-2)
-        {
-            float3 Dir = ToS * rsqrt(DistSq);
-            float NdotL = max(dot(TapDN.yzw, Dir), 0.0);
-            float3 Irr = R.SampleRadiance * (NdotL * R.W / PI);
-            if (all(isfinite(Irr)))
-            {
-                OutIrr = Irr;
-                OutValid = 1.0;
-            }
-        }
-    }
-}
-
 [numthreads(8, 8, 1)]
-void ResolveCS(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 GTid : SV_GroupThreadID)
+void ResolveCS(uint3 DTid : SV_DispatchThreadID)
 {
     ByteAddressBuffer ViewBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ViewBufIdx)];
     FReSTIRViewUniformGPU ViewU = ViewBuf.Load<FReSTIRViewUniformGPU>(0u);
-    uint HalfW = ViewU.HalfW;
-    uint HalfH = ViewU.HalfH;
-    bool bInBounds = (DTid.x < HalfW && DTid.y < HalfH);
+    if (DTid.x >= ViewU.HalfW || DTid.y >= ViewU.HalfH)
+    {
+        return;
+    }
 
     Texture2D CurrDN = BindlessTextures[NonUniformResourceIndex(ResolvePC.CurrDNIdx)];
     ByteAddressBuffer ResBuf = BindlessBuffers[NonUniformResourceIndex(ResolvePC.ResBufIdx)];
     RWTexture2D<float4> OutFinal = BindlessStorageImages[NonUniformResourceIndex(ResolvePC.OutIrrUavIdx)];
-
-    // M26-2: Cooperative 10x10 load with 1px halo eliminates 8x8 workgroup block seams
-    int2 TileOrigin = int2(Gid.xy) * 8 - int2(1, 1);
-    uint LinearIdx = GTid.y * 8u + GTid.x;
-    {
-        uint ty = LinearIdx / 10u;
-        uint tx = LinearIdx % 10u;
-        float3 TIrr; float TVal;
-        LoadResolveTileSample(TileOrigin + int2(int(tx), int(ty)), HalfW, HalfH, CurrDN, ResBuf, TIrr, TVal);
-        SResolveIrr[ty][tx] = TIrr;
-        SResolveValid[ty][tx] = TVal;
-    }
-    if (LinearIdx < 36u)
-    {
-        uint HIdx = LinearIdx + 64u;
-        uint ty = HIdx / 10u;
-        uint tx = HIdx % 10u;
-        float3 TIrr; float TVal;
-        LoadResolveTileSample(TileOrigin + int2(int(tx), int(ty)), HalfW, HalfH, CurrDN, ResBuf, TIrr, TVal);
-        SResolveIrr[ty][tx] = TIrr;
-        SResolveValid[ty][tx] = TVal;
-    }
-    GroupMemoryBarrierWithGroupSync();
-
-    if (!bInBounds)
-    {
-        return;
-    }
 
     float4 DN = CurrDN.Load(int3(DTid.xy, 0));
     if (DN.x <= 1e-4)
@@ -138,7 +69,30 @@ void ResolveCS(uint3 DTid : SV_DispatchThreadID, uint3 Gid : SV_GroupID, uint3 G
         return;
     }
 
-    float3 CurrIrr = SResolveIrr[GTid.y + 1u][GTid.x + 1u];
-    float ValidConf = SResolveValid[GTid.y + 1u][GTid.x + 1u];
-    OutFinal[DTid.xy] = float4(CurrIrr, ValidConf);
+    uint PixelIdx = DTid.y * ViewU.HalfW + DTid.x;
+    FReservoir R = LoadReservoir(ResBuf, PixelIdx);
+    float3 OutIrr = float3(0.0, 0.0, 0.0);
+    float  DiffHitDistCm = 1000.0;
+
+    if (R.Valid != 0u && R.W > 0.0)
+    {
+        float3 ToS = R.SamplePos - R.VisiblePos;
+        float DistSq = dot(ToS, ToS);
+        if (DistSq > 1e-2)
+        {
+            float Dist = sqrt(DistSq);
+            float3 Dir = ToS / Dist;
+            float NdotL = max(dot(DN.yzw, Dir), 0.0);
+            float3 Irr = R.SampleRadiance * (NdotL * R.W / PI);
+            if (all(isfinite(Irr)))
+            {
+                OutIrr = Irr;
+                DiffHitDistCm = clamp(Dist, 0.5, 10000.0);
+            }
+        }
+    }
+
+    float Luma = dot(OutIrr, float3(0.2126, 0.7152, 0.0722));
+    OutIrr *= ComputeWaveBoilingSuppressionFactor(Luma, 8.0);
+    OutFinal[DTid.xy] = float4(OutIrr, DiffHitDistCm);
 }

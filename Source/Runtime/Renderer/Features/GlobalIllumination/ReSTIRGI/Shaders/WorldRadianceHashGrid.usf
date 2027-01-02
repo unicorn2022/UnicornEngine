@@ -1,0 +1,149 @@
+// ============================================================================
+// Next-Gen ReSTIR GI: 3-Cascade SHARC World-Space Spatial Hash Radiance Cache
+//   1. SHARCAgeAndEvictCS     : Ages cached world cells & evicts stale hashes
+//   2. SHARCInjectReservoirsCS: Compresses validated reservoirs into 32B Hot +
+//      16B Cold split layout AND injects radiance into 3-cascade SHARC world grid!
+// ============================================================================
+#include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
+
+struct FSHARCPushConstants
+{
+    uint SHARCUniformBufIdx;
+    uint SHARCTableUavBufIdx;
+    uint SrcReservoirBufIdx;
+    uint OutHotReservoirUavIdx;
+    uint OutColdSampleUavIdx;
+    uint ReservoirCount;
+    uint SampleStride;
+    uint Pad0;
+};
+
+[[vk::push_constant]]
+ConstantBuffer<FSHARCPushConstants> PC;
+
+[numthreads(64, 1, 1)]
+void SHARCAgeAndEvictCS(uint3 DTid : SV_DispatchThreadID)
+{
+    ByteAddressBuffer UBuf = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)];
+    FSHARCUniformGPU SHARC = UBuf.Load<FSHARCUniformGPU>(0u);
+    uint Slot = DTid.x;
+    if (Slot >= SHARC.TableCapacity)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer Table = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCTableUavBufIdx)];
+    FSHARCCellGPU Cell = Table.Load<FSHARCCellGPU>(Slot * sizeof(FSHARCCellGPU));
+    if (Cell.HashKeyHigh == 0u)
+    {
+        return;
+    }
+
+    uint Count = Cell.SampleCountAndAge & 0xFFFFu;
+    uint Age   = ((Cell.SampleCountAndAge >> 16u) & 0xFFFFu) + 1u;
+    if (Age > SHARC.MaxStaleFrames || Count == 0u)
+    {
+        FSHARCCellGPU EmptyCell = (FSHARCCellGPU)0;
+        Table.Store<FSHARCCellGPU>(Slot * sizeof(FSHARCCellGPU), EmptyCell);
+        return;
+    }
+
+    Cell.SampleCountAndAge = min(Count, 64u) | (Age << 16u);
+    Table.Store<FSHARCCellGPU>(Slot * sizeof(FSHARCCellGPU), Cell);
+}
+
+[numthreads(64, 1, 1)]
+void SHARCInjectReservoirsCS(uint3 DTid : SV_DispatchThreadID)
+{
+    uint ResIdx = DTid.x;
+    if (ResIdx >= PC.ReservoirCount)
+    {
+        return;
+    }
+
+    ByteAddressBuffer UBuf    = BindlessBuffers[NonUniformResourceIndex(PC.SHARCUniformBufIdx)];
+    ByteAddressBuffer SrcBuf  = BindlessBuffers[NonUniformResourceIndex(PC.SrcReservoirBufIdx)];
+    RWByteAddressBuffer Table = BindlessRWBuffers[NonUniformResourceIndex(PC.SHARCTableUavBufIdx)];
+
+    FReSTIRReservoirGPU Raw = SrcBuf.Load<FReSTIRReservoirGPU>(ResIdx * sizeof(FReSTIRReservoirGPU));
+    float3 SamplePos      = asfloat(uint3(Raw.A[0], Raw.A[1], Raw.A[2]));
+    float  WeightSum      = asfloat(Raw.A[3]);
+    float3 SampleNormal   = asfloat(uint3(Raw.B[0], Raw.B[1], Raw.B[2]));
+    uint   M              = Raw.B[3];
+    float3 SampleRadiance = asfloat(uint3(Raw.C[0], Raw.C[1], Raw.C[2]));
+    float  W              = asfloat(Raw.C[3]);
+    float3 VisiblePos     = asfloat(uint3(Raw.D[0], Raw.D[1], Raw.D[2]));
+    uint   Valid          = Raw.D[3];
+
+    // Materialize 32B Hot + 16B Cold split reservoir buffers
+    if (PC.OutHotReservoirUavIdx != 0xFFFFFFFFu && PC.OutColdSampleUavIdx != 0xFFFFFFFFu)
+    {
+        RWByteAddressBuffer HotOut  = BindlessRWBuffers[NonUniformResourceIndex(PC.OutHotReservoirUavIdx)];
+        RWByteAddressBuffer ColdOut = BindlessRWBuffers[NonUniformResourceIndex(PC.OutColdSampleUavIdx)];
+
+        FReSTIRGIHotReservoirGPU Hot;
+        Hot.WeightSum               = WeightSum;
+        Hot.TargetPdf               = dot(SampleRadiance, float3(0.2126, 0.7152, 0.0722));
+        Hot.PackedMAndAge           = (Valid != 0u) ? min(M, 0xFFFFu) : 0u;
+        Hot.PackedRadianceRGB9E5    = ReSTIRNext_PackRGB9E5(SampleRadiance * max(W, 0.0));
+        Hot.SamplePos               = SamplePos;
+        Hot.PackedSampleNormalOct16 = ReSTIRNext_PackOctNormal16x2(SampleNormal);
+        HotOut.Store<FReSTIRGIHotReservoirGPU>(ResIdx * sizeof(FReSTIRGIHotReservoirGPU), Hot);
+
+        FReSTIRGIColdSampleGPU Cold;
+        Cold.VisiblePos              = VisiblePos;
+        Cold.PackedVisNormalAndFlags = Valid & 0xFFu;
+        ColdOut.Store<FReSTIRGIColdSampleGPU>(ResIdx * sizeof(FReSTIRGIColdSampleGPU), Cold);
+    }
+
+    if (Valid == 0u || M == 0u || (ResIdx % max(PC.SampleStride, 1u)) != 0u)
+    {
+        return;
+    }
+
+    FSHARCUniformGPU SHARC = UBuf.Load<FSHARCUniformGPU>(0u);
+    if (SHARC.TableCapacity == 0u || dot(SampleRadiance, SampleRadiance) <= 1e-8)
+    {
+        return;
+    }
+
+    uint KeyLow, KeyHigh;
+    ComputeSHARCKey64(SamplePos, SampleNormal, SHARC.CameraCenter, SHARC.BaseVoxelSizeCm, KeyLow, KeyHigh);
+    uint Mask = SHARC.TableCapacity - 1u;
+    uint BaseSlot = (KeyLow ^ (KeyHigh * 0x9E3779B9u)) & Mask;
+
+    [unroll]
+    for (uint probe = 0u; probe < 4u; ++probe)
+    {
+        uint Slot = (BaseSlot + probe) & Mask;
+        uint ByteOff = Slot * sizeof(FSHARCCellGPU);
+
+        uint PrevHigh = 0u;
+        Table.InterlockedCompareExchange(ByteOff + sizeof(FUIntElemGPU), 0u, KeyHigh, PrevHigh);
+        if (PrevHigh == 0u)
+        {
+            FSHARCCellGPU NewCell;
+            NewCell.HashKeyLow = KeyLow;
+            NewCell.HashKeyHigh = KeyHigh;
+            NewCell.PackedRadianceRGB9E5 = ReSTIRNext_PackRGB9E5(SampleRadiance);
+            NewCell.SampleCountAndAge = 1u;
+            Table.Store<FSHARCCellGPU>(ByteOff, NewCell);
+            break;
+        }
+        else if (PrevHigh == KeyHigh)
+        {
+            FSHARCCellGPU Existing = Table.Load<FSHARCCellGPU>(ByteOff);
+            if (Existing.HashKeyLow == KeyLow)
+            {
+                uint OldCount = Existing.SampleCountAndAge & 0xFFFFu;
+                float3 OldRad = ReSTIRNext_UnpackRGB9E5(Existing.PackedRadianceRGB9E5);
+                float Alpha   = max(1.0 / float(OldCount + 1u), 1.0 - saturate(SHARC.TemporalHysteresis));
+                float3 Blended = lerp(OldRad, SampleRadiance, Alpha);
+                Existing.PackedRadianceRGB9E5 = ReSTIRNext_PackRGB9E5(Blended);
+                Existing.SampleCountAndAge    = min(OldCount + 1u, 64u);
+                Table.Store<FSHARCCellGPU>(ByteOff, Existing);
+                break;
+            }
+        }
+    }
+}

@@ -58,6 +58,12 @@ private:
     bool EnsureHistoryResources(class FDynamicRHI& RHI, uint32 HalfW, uint32 HalfH);
 
     FRenderPassDesc Desc;
+    FRHIComputePipelineStateRef SHARCAgeEvictPSO;
+    FRHIComputePipelineStateRef SHARCInjectPSO;
+    FRHIBufferRef SHARCTableBuffer;
+    FRHIBufferRef SHARCUniformBuffers[GMaxFramesInFlight];
+    FRHIBufferRef HotReservoirBuffer;
+    FRHIBufferRef ColdSampleBuffer;
     FRHISamplerRef LinearClampSampler;
     FRHISamplerRef LinearRepeatSampler;
     FRHISamplerRef NearestClampSampler;

@@ -4,6 +4,7 @@
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 #include "/Engine/Common/RayQueryAlphaMask.ush"
+#include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
 
 struct FReSTIRTemporalPC
 {
@@ -290,7 +291,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
 
         if (all(PrevPos >= -0.5) && all(PrevPos <= HalfSize - 0.5))
         {
-            int2 PrevPx = clamp(int2(round(PrevPos)), int2(0, 0), int2(int(HalfW) - 1, int(HalfH) - 1));
+            int2 HalfBounds = int2(int(HalfW), int(HalfH));
+            int2 PrevPx = clamp(int2(round(PrevPos)), int2(0, 0), HalfBounds - int2(1, 1));
+            // XOR-permuted sub-tile temporal lookup breaks axis-aligned temporal boiling streaks!
+            int2 PermPx = PermuteTemporalHistoryCoord(PrevPx, FrameIdx, HalfBounds);
+            float4 PermDN = PrevDN.Load(int3(PermPx, 0));
+            if (PermDN.x > 1e-4 && (abs(PermDN.x - DN.x) / max(DN.x, 10.0)) < 0.06 && dot(PermDN.yzw, CurrNorm) > 0.90)
+            {
+                PrevPx = PermPx;
+            }
             float4 PDN = PrevDN.Load(int3(PrevPx, 0));
             float DepthDiff = abs(PDN.x - DN.x) / max(DN.x, 10.0);
             float NormDot = dot(PDN.yzw, CurrNorm);
@@ -306,8 +315,8 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                     HistNorm = PDN.yzw;
                     HistBias = max(0.25, PDN.x * 0.0005);
                     float HistPHat = ComputeTargetPdf(Hist, CurrPos, CurrNorm);
-                    float J = ComputeJacobian(Hist, CurrPos);
-                    if (HistM > 0u && HistPHat > 1e-5 && J >= (1.0 / 3.0) && J <= 3.0)
+                    float J = ComputeExactHybridShiftJacobian(CurrPos, HistPos, Hist.SamplePos, Hist.SampleNormal);
+                    if (HistM > 0u && HistPHat > 1e-5 && J > 1e-4 && J <= 32.0)
                     {
                         float RayBias = max(0.25, DN.x * 0.0005);
                         if (CheckTemporalVisibility(ViewU, CurrPos + CurrNorm * RayBias, Hist.SamplePos, RayBias, DepthTex, NearSamp))
@@ -322,9 +331,9 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
                             if (Curr.Valid != 0u && CurrM > 0u && CurrPHat > 1e-5)
                             {
                                 float PHatCurrAtPrev = ComputeTargetPdf(Curr, HistPos, HistNorm);
-                                float JRev = ComputeJacobianBetween(Curr.SamplePos, Curr.SampleNormal, CurrPos, HistPos);
+                                float JRev = ComputeExactHybridShiftJacobian(HistPos, CurrPos, Curr.SamplePos, Curr.SampleNormal);
                                 bool bSameSurf = (length(CurrPos - HistPos) < 0.05);
-                                float pPrev = (PHatCurrAtPrev > 1e-5 && JRev >= (1.0 / 3.0) && JRev <= 3.0 &&
+                                float pPrev = (PHatCurrAtPrev > 1e-5 && JRev > 1e-4 && JRev <= 32.0 &&
                                     (bSameSurf || CheckTemporalVisibility(ViewU, HistPos + HistNorm * HistBias, Curr.SamplePos, HistBias, DepthTex, NearSamp)))
                                     ? (PHatCurrAtPrev * JRev) : 0.0;
                                 BalanceCurr = (float(CurrM) * CurrPHat / max(float(CurrM) * CurrPHat + float(HistM) * pPrev, 1e-8)) * wCurr;
@@ -348,7 +357,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
             }
         }
     }
-    (void)bSelectedHist;
 
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
     if (bDidPairwiseMIS)
@@ -360,5 +368,6 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         OutR.W = (OutR.Valid != 0u && OutR.M > 0u && FinalPHat > 1e-5) ? (OutR.WeightSum / (float(OutR.M) * FinalPHat)) : 0.0;
     }
     if (!isfinite(OutR.W)) OutR.W = 0.0;
+    OutR.W *= ComputeWaveBoilingSuppressionFactor(OutR.W * max(FinalPHat, 1e-4), 10.0);
     StoreReservoir(OutBuf, PixelIdx, OutR);
 }

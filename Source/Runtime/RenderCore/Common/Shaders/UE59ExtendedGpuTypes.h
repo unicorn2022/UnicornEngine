@@ -35,12 +35,56 @@ struct FWindSpringStateGPU
     UNICORN_FLOAT4 VelocityAndStiffness; // xyz = velocity cm/s, w = stiffness scale
 };
 
+// 32-byte Next-Gen ReSTIR GI Hot Reservoir (50% smaller than legacy 64B FReSTIRReservoirGPU!)
+struct FReSTIRGIHotReservoirGPU
+{
+    float          WeightSum;              //  0..3  (UCW or RIS weight sum)
+    float          TargetPdf;              //  4..7  (target integrand p_hat at canonical pixel)
+    UNICORN_UINT   PackedMAndAge;          //  8..11 (low16=M confidence cap, high16=SampleAge)
+    UNICORN_UINT   PackedRadianceRGB9E5;   // 12..15 (HDR indirect radiance L_o(x2 -> x1))
+    UNICORN_FLOAT3 SamplePos;              // 16..27 (secondary hit world position x2)
+    UNICORN_UINT   PackedSampleNormalOct16;// 28..31 (Oct16x2 secondary surface normal n2)
+};
+
+// 16-byte Next-Gen ReSTIR GI Cold Sample Payload (fetched only on accepted spatial/shift candidates)
+struct FReSTIRGIColdSampleGPU
+{
+    UNICORN_FLOAT3 VisiblePos;             //  0..11 (primary creation point x1 for exact Jacobian)
+    UNICORN_UINT   PackedVisNormalAndFlags;// 12..15 (low24=Oct12x2 n1, high8=PathFlags/Cascade)
+};
+
+// 16-byte 3-Cascade SHARC (Spatial Hash Radiance Cache) world-space cell entry
+struct FSHARCCellGPU
+{
+    UNICORN_UINT HashKeyLow;               //  0..3  (open-addressed 64-bit spatial-directional key)
+    UNICORN_UINT HashKeyHigh;              //  4..7
+    UNICORN_UINT PackedRadianceRGB9E5;     //  8..11 (temporally filtered multi-bounce radiance)
+    UNICORN_UINT SampleCountAndAge;        // 12..15 (low16=SampleCount, high16=StaleFrames)
+};
+
+// 64-byte SHARC 3-Cascade World-Space Radiance Cache uniform header
+struct FSHARCUniformGPU
+{
+    UNICORN_FLOAT3 CameraCenter;           //  0..11
+    float          BaseVoxelSizeCm;        // 12..15 (16.0 cm cascade 0; 64 cm cascade 1; 256 cm cascade 2)
+    UNICORN_UINT   TableCapacity;          // 16..19 (power-of-two open-addressed hash capacity)
+    UNICORN_UINT   FrameIndex;             // 20..23
+    float          TemporalHysteresis;     // 24..27
+    UNICORN_UINT   MaxStaleFrames;         // 28..31
+    UNICORN_FLOAT4 SkyFallbackRadiance;    // 32..47
+    UNICORN_UINT   Reserved[4];            // 48..63
+};
+
 // __UE59_STRUCT_ANCHOR__
 
 #ifdef __cplusplus
 static_assert(sizeof(FHalfEdgeTangentAdjGPU) == 16, "FHalfEdgeTangentAdjGPU must be 16 bytes");
 static_assert(sizeof(FDynamicWindFieldGPU) == 32, "FDynamicWindFieldGPU must be 32 bytes");
 static_assert(sizeof(FWindSpringStateGPU) == 32, "FWindSpringStateGPU must be 32 bytes");
+static_assert(sizeof(FReSTIRGIHotReservoirGPU) == 32, "FReSTIRGIHotReservoirGPU must be 32 bytes");
+static_assert(sizeof(FReSTIRGIColdSampleGPU) == 16, "FReSTIRGIColdSampleGPU must be 16 bytes");
+static_assert(sizeof(FSHARCCellGPU) == 16, "FSHARCCellGPU must be 16 bytes");
+static_assert(sizeof(FSHARCUniformGPU) == 64, "FSHARCUniformGPU must be 64 bytes");
 // __UE59_ASSERT_ANCHOR__
 #endif
 

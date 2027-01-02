@@ -6,6 +6,7 @@
 #include "/Engine/Common/Common.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 #include "/Engine/Common/RayQueryAlphaMask.ush"
+#include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
 
 struct FReSTIRSpatialPC
 {
@@ -302,22 +303,15 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         float3 NPos = (NR.Valid != 0u) ? NR.VisiblePos : ReconstructWorldPos(NUV, NDepth, InvViewProj);
         float3 NNorm = NDN.yzw;
 
-        // Evaluate neighbor sample shifted to center pixel (strictly symmetric domain & visibility)
+        // Evaluate neighbor sample shifted to center pixel via Exact Hybrid Shift Jacobian
+        // (Visibility ray is deferred to the SINGLE winning spatial reservoir below -> 4x-8x fewer RT shadow rays!)
         if (NR.Valid != 0u && NR.W > 0.0 && Mi > 0.0)
         {
-            float J_i_to_q = ComputeJacobianBetween(NR.SamplePos, NR.SampleNormal, NR.VisiblePos, CurrPos);
+            float J_i_to_q = ComputeExactHybridShiftJacobian(CurrPos, NR.VisiblePos, NR.SamplePos, NR.SampleNormal);
             float p_q_xi = ComputeTargetPdf(NR, CurrPos, CurrNorm);
-            if (J_i_to_q > 3.0 || J_i_to_q < (1.0 / 3.0))
+            if (J_i_to_q > 32.0 || J_i_to_q <= 1e-4)
             {
                 p_q_xi = 0.0;
-            }
-            else if (p_q_xi > 1e-5)
-            {
-                float RayBias = max(0.25, DN.x * 0.0005);
-                if (!CheckVisibility(View, CurrPos + CurrNorm * RayBias, NR.SamplePos, RayBias, DepthTex, NearSamp))
-                {
-                    p_q_xi = 0.0;
-                }
             }
 
             float p_i_xi = ComputeTargetPdf(NR, NPos, NNorm);
@@ -341,18 +335,10 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         if (Center.Valid != 0u && CenterPHat > 1e-5)
         {
             float p_i_xc = ComputeTargetPdf(Center, NPos, NNorm);
-            float J_q_to_i = ComputeJacobianBetween(Center.SamplePos, Center.SampleNormal, CurrPos, NPos);
-            if (J_q_to_i > 3.0 || J_q_to_i < (1.0 / 3.0))
+            float J_q_to_i = ComputeExactHybridShiftJacobian(NPos, CurrPos, Center.SamplePos, Center.SampleNormal);
+            if (J_q_to_i > 32.0 || J_q_to_i <= 1e-4)
             {
                 p_i_xc = 0.0;
-            }
-            else if (p_i_xc > 1e-5)
-            {
-                float NRayBias = max(0.25, NDN.x * 0.0005);
-                if (!CheckVisibility(View, NPos + NNorm * NRayBias, Center.SamplePos, NRayBias, DepthTex, NearSamp))
-                {
-                    p_i_xc = 0.0;
-                }
             }
             float DenomC = (Mc * InvK) * CenterPHat + Mi * p_i_xc * J_q_to_i;
             CenterMisWeight += (DenomC > 1e-6) ? (InvK * ((Mc * InvK) * CenterPHat) / DenomC) : InvK;
@@ -373,11 +359,24 @@ void MainCS(uint3 DTid : SV_DispatchThreadID)
         }
     }
 
-    // Pairwise MIS weights already normalize across center + K neighbors: W = w_sum / p_hat
+    // Single Deferred Winner Visibility Ray: verify occlusion ONLY if a spatial neighbor won over canonical center!
+    bool bPickedNeighbor = (OutR.Valid != 0u) && any(abs(OutR.SamplePos - Center.SamplePos) > 1e-3);
+    if (bPickedNeighbor)
+    {
+        float RayBias = max(0.25, DN.x * 0.0005);
+        if (!CheckVisibility(View, CurrPos + CurrNorm * RayBias, OutR.SamplePos, RayBias, DepthTex, NearSamp))
+        {
+            OutR.W = 0.0;
+            WeightSum = 0.0;
+            OutR.Valid = 0u;
+        }
+    }
+
     float FinalPHat = ComputeTargetPdf(OutR, CurrPos, CurrNorm);
     OutR.M = uint(min(TotalM, 48.0));
     float RawUCW = (OutR.Valid != 0u && FinalPHat > 1e-5) ? (WeightSum / FinalPHat) : 0.0;
     OutR.W = isfinite(RawUCW) ? min(RawUCW, 2048.0) : 0.0;
+    OutR.W *= ComputeWaveBoilingSuppressionFactor(OutR.W * max(FinalPHat, 1e-4), 8.0);
     OutR.WeightSum = WeightSum;
     OutR.VisiblePos = CurrPos;
     StoreReservoir(DstBuf, PixelIdx, OutR);

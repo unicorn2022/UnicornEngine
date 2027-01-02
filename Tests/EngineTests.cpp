@@ -413,6 +413,35 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] UE5.9 半边1-Ring无原子切线重算与AsyncCompute解析阻尼谐振子物理风场测试");
     }
 
+    // Next-Gen ReSTIR GI (Zero Lumen, Zero 3DGS): 32B Hot + 16B Cold reservoirs, 3-Cascade SHARC, 24-step single-sided emissive, Hybrid Shift & Wave Boiling
+    {
+        static_assert(sizeof(FReSTIRGIHotReservoirGPU) == 32, "FReSTIRGIHotReservoirGPU must be 32 bytes");
+        static_assert(sizeof(FReSTIRGIColdSampleGPU) == 16, "FReSTIRGIColdSampleGPU must be 16 bytes");
+        static_assert(sizeof(FSHARCCellGPU) == 16, "FSHARCCellGPU must be 16 bytes");
+        static_assert(sizeof(FSHARCUniformGPU) == 64, "FSHARCUniformGPU must be 64 bytes");
+
+        auto& SCM = FShaderCompilerManager::Get();
+        SCM.InitializeDefaultMappings();
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCAgeAndEvictCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/WorldRadianceHashGrid.usf", "SHARCInjectReservoirsCS", EShaderFrequency::Compute }).bSuccess);
+        check(SCM.CompileShader({ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIDenoise.usf", "ResolveCS", EShaderFrequency::Compute }).bSuccess);
+        for (bool bRT : { false, true })
+        {
+            FShaderPermutationKey K;
+            K.SetBool("USE_RAY_QUERY", bRT);
+            for (const char* Sh : {
+                "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIInitial.usf",
+                "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGITemporal.usf",
+                "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGISpatial.usf" })
+            {
+                FShaderCompileRequest Req{ Sh, "MainCS", EShaderFrequency::Compute };
+                if (bRT) Req.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+                check(SCM.CompilePermutation(Req, K).bSuccess);
+            }
+        }
+        UNICORN_LOG(LogTemp, Display, "[PASS] Next-Gen ReSTIR GI 32B+16B压缩蓄水池、3级联SHARC世界哈希缓存、混合Shift雅可比、单赢家可见性光线与沸腾抑制双变体编译测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

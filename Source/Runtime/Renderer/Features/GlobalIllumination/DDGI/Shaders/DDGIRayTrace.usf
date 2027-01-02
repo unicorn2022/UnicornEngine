@@ -70,7 +70,7 @@ bool DDGISampleEmissiveTriangle(
     uint Lo = 0u;
     uint Hi = Count - 1u;
     [loop]
-    for (uint iter = 0u; iter < 16u && Lo < Hi; ++iter)
+    for (uint iter = 0u; iter < 24u && Lo < Hi; ++iter)
     {
         uint Mid = (Lo + Hi) >> 1u;
         FGPUEmissiveTriangle MidTri = EmBuf.Load<FGPUEmissiveTriangle>(Mid * sizeof(FGPUEmissiveTriangle));

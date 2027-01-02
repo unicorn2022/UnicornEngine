@@ -16,6 +16,7 @@
 #include "/Engine/Common/Shadows.ush"
 #include "/RenderCore/Common/SharedGpuTypes.h"
 #include "/Engine/Common/RayQueryAlphaMask.ush"
+#include "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGICommon.ush"
 
 struct FReSTIRInitialPC
 {
@@ -124,7 +125,7 @@ bool SampleEmissiveTriangle(
     uint Lo = 0u;
     uint Hi = Count - 1u;
     [loop]
-    for (uint iter = 0u; iter < 16u && Lo < Hi; ++iter)
+    for (uint iter = 0u; iter < 24u && Lo < Hi; ++iter)
     {
         uint Mid = (Lo + Hi) >> 1u;
         FGPUEmissiveTriangle MidTri = EmBuf.Load<FGPUEmissiveTriangle>(Mid * sizeof(FGPUEmissiveTriangle));
@@ -220,7 +221,7 @@ float3 EvalEmissiveNEEAtHit(
         if (DistSq < 1e-2) continue;
         float3 Dir = ToL * rsqrt(DistSq);
         float NdotL = dot(HitN, Dir);
-        float CosL = abs(dot(LNorm, -Dir));
+        float CosL = dot(LNorm, -Dir); // Next-Gen ReSTIR GI: single-sided emitter orientation rejection
         if (NdotL <= 1e-4 || CosL <= 1e-4) continue;
         float SolidAnglePdf = AreaPdf * max(DistSq, 1e-2) / max(CosL, 0.05);
         float Target = Luminance(LEm) * NdotL;
