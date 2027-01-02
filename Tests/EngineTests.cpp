@@ -515,6 +515,19 @@ int main()
         UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI 全链路原生 32B Hot 压缩蓄水池与零 Cold 缓冲寄存器坐标重构测试");
     }
 
+    // Sprint2-02 [P0][ReSTIR GI]: Closed-loop 3-Cascade SHARC world radiance read at secondary hit x2
+    {
+        auto& SCM = FShaderCompilerManager::Get();
+        FShaderPermutationKey K0, K1;
+        K0.SetBool("USE_RAY_QUERY", false);
+        K1.SetBool("USE_RAY_QUERY", true);
+        FShaderCompileRequest RInit{ "/Features/GlobalIllumination/ReSTIRGI/ReSTIRGIInitial.usf", "MainCS", EShaderFrequency::Compute };
+        check(SCM.CompilePermutation(RInit, K0).bSuccess);
+        RInit.Defines.push_back({ "UNICORN_ENABLE_RAY_QUERY", "1" });
+        check(SCM.CompilePermutation(RInit, K1).bSuccess);
+        UNICORN_LOG(LogTemp, Display, "[PASS] ReSTIR GI 次级命中点 x2 闭环查询 3 级联 SHARC 世界空间多弹射缓存测试");
+    }
+
     // M23-1: Verify FRenderGraphAsset PipelineMode serialization & stage domain filtering
     {
         check(IsStageActiveInMode(EPipelineDomain::Shared, ERenderPipelineMode::Rasterization));

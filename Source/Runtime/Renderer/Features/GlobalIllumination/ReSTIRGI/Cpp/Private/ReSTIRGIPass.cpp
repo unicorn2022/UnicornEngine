@@ -20,8 +20,8 @@ namespace
         uint32 NearestSamplerIdx;
         uint32 OutReservoirBufIdx;
         uint32 OutDepthNormUavIdx;
-        uint32 Pad0;
-        uint32 Pad1;
+        uint32 SHARCUniformBufIdx;
+        uint32 SHARCTableBufIdx;
         uint32 Pad2;
     };
 
@@ -420,7 +420,51 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         ? CurrResH
         : Builder.RegisterExternalBuffer("ReSTIRGI_PrevRes", PrevResBuf, ERHIAccess::SRVCompute);
 
-    // 1. Initial candidate sampling (RIS)
+    const bool bSHARCReady = SHARCAgeEvictPSO && SHARCInjectPSO && SHARCTableBuffer && SHARCUniformBuffers[Slot];
+    FRDGBufferHandle SHARCTableH;
+    FRHIBufferRef SHARCUBuf = bSHARCReady ? SHARCUniformBuffers[Slot] : nullptr;
+    if (bSHARCReady)
+    {
+        SHARCTableH = Builder.RegisterExternalBuffer("ReSTIRGI_SHARCTable", SHARCTableBuffer, ERHIAccess::UAVCompute);
+        Builder.QueueBufferExtraction(SHARCTableH, ERHIAccess::SRVCompute);
+
+        FSHARCUniformGPU SHARCU{};
+        SHARCU.CameraCenter        = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
+        SHARCU.BaseVoxelSizeCm     = 20.0f;
+        SHARCU.TableCapacity       = 65536u;
+        SHARCU.FrameIndex          = CurrFrame;
+        SHARCU.TemporalHysteresis  = 0.90f;
+        SHARCU.MaxStaleFrames      = 90u;
+        SHARCU.SkyFallbackRadiance = { 0.08f, 0.11f, 0.16f, 1.0f };
+
+        Builder.AddPass(
+            "ReSTIRGI_SHARCAgeAndEvict",
+            {}, {}, {},
+            { { SHARCTableH, ERHIAccess::UAVCompute } },
+            [this, SHARCUBuf, SHARCU](FRDGPassExecuteContext& Ctx)
+            {
+                auto& Cmd = Ctx.RHICmdList;
+                Cmd.UpdateBuffer(SHARCUBuf, &SHARCU, sizeof(SHARCU));
+                struct FSHARCAgePC
+                {
+                    uint32 SHARCUniformBufIdx;
+                    uint32 SHARCTableUavBufIdx;
+                    uint32 SrcReservoirBufIdx;
+                    uint32 OutHotReservoirUavIdx;
+                    uint32 OutColdSampleUavIdx;
+                    uint32 ReservoirCount;
+                    uint32 SampleStride;
+                    uint32 Pad0;
+                } SPC{};
+                SPC.SHARCUniformBufIdx  = SHARCUBuf->GetBindlessIndex();
+                SPC.SHARCTableUavBufIdx = SHARCTableBuffer->GetBindlessIndex();
+                Cmd.SetComputePipeline(SHARCAgeEvictPSO);
+                Cmd.SetPushConstants(&SPC, sizeof(SPC));
+                Cmd.Dispatch(65536u / 64u, 1u, 1u);
+            });
+    }
+
+    // 1. Initial candidate sampling (RIS) — reads 3-Cascade SHARC world cache at secondary hit x2!
     TArray<FRDGTextureUsage> InitReads = {
         { GBuffer.SceneDepth, ERHIAccess::SRVCompute },
         { GBuffer.GBufferB,   ERHIAccess::SRVCompute }
@@ -432,9 +476,11 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         InitReads.push_back({ ShadowData->ShadowAtlas, ERHIAccess::SRVCompute });
     }
 
+    TArray<FRDGBufferUsage> InitBufReads;
+    if (bSHARCReady) InitBufReads.push_back({ SHARCTableH, ERHIAccess::SRVCompute });
     Builder.AddPass("ReSTIRGI_InitialSample", InitReads, { { CurrDNH, ERHIAccess::UAVCompute } },
-        {}, { { InitResH, ERHIAccess::UAVCompute } },
-        [this, ActiveViewBuf, ViewData, ActiveLightBuf, PackedLights = std::move(PackedLights), GBuffer, HiZHandle, PrevSceneColorHDR, InitResBuf, CurrDNH, bHasHiZ, bHasPrevColor, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
+        InitBufReads, { { InitResH, ERHIAccess::UAVCompute } },
+        [this, ActiveViewBuf, ViewData, ActiveLightBuf, PackedLights = std::move(PackedLights), GBuffer, HiZHandle, PrevSceneColorHDR, InitResBuf, CurrDNH, SHARCUBuf, bSHARCReady, bHasHiZ, bHasPrevColor, GroupsX, GroupsY](FRDGPassExecuteContext& Ctx)
     {
         auto& Cmd = Ctx.RHICmdList;
         Cmd.UpdateBuffer(ActiveViewBuf, &ViewData, sizeof(ViewData));
@@ -454,6 +500,8 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         PC.NearestSamplerIdx  = NearestClampSampler->GetBindlessIndex();
         PC.OutReservoirBufIdx = InitResBuf->GetBindlessIndex();
         PC.OutDepthNormUavIdx = Ctx.GetTexture(CurrDNH)->GetBindlessUAVIndex();
+        PC.SHARCUniformBufIdx = (bSHARCReady && SHARCUBuf) ? SHARCUBuf->GetBindlessIndex() : UINT32_MAX;
+        PC.SHARCTableBufIdx   = (bSHARCReady && SHARCTableBuffer) ? SHARCTableBuffer->GetBindlessIndex() : UINT32_MAX;
 
         Cmd.SetPushConstants(&PC, sizeof(PC));
         Cmd.Dispatch(GroupsX, GroupsY, 1);
@@ -582,31 +630,17 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
         Cmd.Dispatch(GroupsX, GroupsY, 1);
     });
 
-    if (SHARCAgeEvictPSO && SHARCInjectPSO && SHARCTableBuffer && SHARCUniformBuffers[Slot])
+    if (bSHARCReady)
     {
-        FRDGBufferHandle SHARCTableH = Builder.RegisterExternalBuffer("ReSTIRGI_SHARCTable", SHARCTableBuffer, ERHIAccess::UAVCompute);
-        Builder.QueueBufferExtraction(SHARCTableH, ERHIAccess::SRVCompute);
-
-        FSHARCUniformGPU SHARCU{};
-        SHARCU.CameraCenter        = { View.CameraPosition.X, View.CameraPosition.Y, View.CameraPosition.Z };
-        SHARCU.BaseVoxelSizeCm     = 20.0f;
-        SHARCU.TableCapacity       = 65536u;
-        SHARCU.FrameIndex          = CurrFrame;
-        SHARCU.TemporalHysteresis  = 0.90f;
-        SHARCU.MaxStaleFrames      = 90u;
-        SHARCU.SkyFallbackRadiance = { 0.08f, 0.11f, 0.16f, 1.0f };
-        FRHIBufferRef SHARCUBuf    = SHARCUniformBuffers[Slot];
-        const uint32 TotalHalfPx   = HalfW * HalfH;
-
+        const uint32 TotalHalfPx = HalfW * HalfH;
         Builder.AddPass(
-            "ReSTIRGI_SHARCWorldCacheAndHotColdPack",
+            "ReSTIRGI_SHARCInject",
             {}, {},
-            { { TempResH, ERHIAccess::SRVCompute } },
+            { { FinalResH, ERHIAccess::SRVCompute } },
             { { SHARCTableH, ERHIAccess::UAVCompute } },
-            [this, SHARCUBuf, SHARCU, TempResBuf, TotalHalfPx](FRDGPassExecuteContext& Ctx)
+            [this, SHARCUBuf, FinalResBuf, TotalHalfPx](FRDGPassExecuteContext& Ctx)
             {
                 auto& Cmd = Ctx.RHICmdList;
-                Cmd.UpdateBuffer(SHARCUBuf, &SHARCU, sizeof(SHARCU));
                 struct FSHARCPC
                 {
                     uint32 SHARCUniformBufIdx;
@@ -620,17 +654,12 @@ FRDGTextureHandle FReSTIRGIPass::AddToRDG(
                 } SPC{};
                 SPC.SHARCUniformBufIdx    = SHARCUBuf->GetBindlessIndex();
                 SPC.SHARCTableUavBufIdx   = SHARCTableBuffer->GetBindlessIndex();
-                SPC.SrcReservoirBufIdx    = TempResBuf->GetBindlessIndex();
+                SPC.SrcReservoirBufIdx    = FinalResBuf->GetBindlessIndex();
                 SPC.OutHotReservoirUavIdx = UINT32_MAX;
                 SPC.OutColdSampleUavIdx   = UINT32_MAX;
                 SPC.ReservoirCount        = TotalHalfPx;
                 SPC.SampleStride          = 4u;
 
-                Cmd.SetComputePipeline(SHARCAgeEvictPSO);
-                Cmd.SetPushConstants(&SPC, sizeof(SPC));
-                Cmd.Dispatch(65536u / 64u, 1u, 1u);
-
-                Cmd.TransitionBuffer(SHARCTableBuffer, ERHIAccess::UAVCompute, ERHIAccess::UAVCompute);
                 Cmd.SetComputePipeline(SHARCInjectPSO);
                 Cmd.SetPushConstants(&SPC, sizeof(SPC));
                 Cmd.Dispatch((TotalHalfPx + 63u) / 64u, 1u, 1u);
